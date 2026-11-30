@@ -5,6 +5,24 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [0.76.1] — unreleased
+
+### Fixed
+
+- **Consumer-drain isolation — a stalled consumer no longer wedges steady-state delivery.** The
+  ready-set delivery drainer dispatches each ready topic's consumer batch INLINE on a single loop, and
+  a consumer whose per-message step HUNG had no wall-clock bound: the wasmtime epoch deadline and fuel
+  budget bound only *wasm execution*, so a guest suspended in a never-returning host call (a wedged
+  downstream, a blocking `run::emit`), or a hung per-message `signed_context` binding rebuild, stalled
+  the entire node's consumer delivery until the next restart. The per-message step is now
+  wall-clock-bounded at both points: the guest invoke at `max(2 × timeout_ms, 60 s)` — rolling back any
+  open transaction (itself time-bounded, so a hang that was mid-SQL is abandoned rather than re-wedging
+  cleanup) and failing `Timeout` — and the binding rebuild at 10 s. A timed-out message nacks →
+  redelivers → dead-letters after `max_attempts`, so a persistently-hung consumer can no longer starve
+  the lane. The epoch still fires first for an ordinary wasm overrun, so the backstop only ever catches
+  a true host-call / rebuild hang, never a within-budget invocation. The invoke backstop floor is
+  tunable per node via `HandlerEngine::with_consumer_invoke_backstop_floor_ms`.
+
 ## [0.76.0] — 2026-11-27
 
 ### Added
