@@ -49,6 +49,46 @@ forge the project prefix):
 
 So a handler that must reach a `bind-messaging` worker publishes `bus:<topic>`, not a plain topic.
 
+## Delivery modes: batch, delay, TTL, and priority
+
+Beyond the plain `publish`, `messaging-producer` has four more verbs for batching and per-message
+delivery control. They ride the SAME `wasi:messaging` grant as `publish` — no extra capability,
+feature, or posture to turn on.
+
+```wit
+publish-batch: func(messages: list<outgoing>) -> result<_, error>
+```
+
+Publish many `{ topic, data }` messages in ONE host call, committed atomically — the whole batch
+is durably enqueued, or on failure NONE are. Entries may target different topics (each
+host-namespaced independently as above). Bounded: at most 1,024 messages or 64 MiB of combined
+payload per call, rejected whole if exceeded. Reach for this over a loop of `publish` when
+emitting a burst — it is how a guest reaches high publish throughput.
+
+```wit
+publish-delayed: func(topic: string, data: list<u8>, delay-ms: u64) -> result<_, error>
+```
+
+Publish with a visibility **delay**: durably enqueued now, but not claimable by a consumer until
+`delay-ms` elapses. Use it for scheduled/delayed work or delayed retries. `delay-ms == 0` is
+identical to `publish`.
+
+```wit
+publish-with-ttl: func(topic: string, data: list<u8>, ttl-ms: u64) -> result<_, error>
+```
+
+Publish with a per-message **TTL**: a message not consumed within `ttl-ms` is dead-lettered
+(reason `ttl-expired`) instead of delivered, rather than sitting around to be delivered stale.
+Ideal for live-tail / recency-only topics that must self-expire. `ttl-ms == 0` means no expiry.
+
+```wit
+publish-with-priority: func(topic: string, data: list<u8>, priority: u8) -> result<_, error>
+```
+
+Publish at a delivery **priority**: a higher-`priority` message is claimed before lower ones,
+FIFO within the same priority. Work-queue topics only. `priority == 0` is normal (identical to
+`publish`).
+
 ## Read bus stats (`messaging-stats`)
 
 A component that needs to *show* how a flow is doing — "is this customer's sync backed up or

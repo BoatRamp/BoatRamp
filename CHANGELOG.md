@@ -23,6 +23,13 @@ versions.
   a true host-call / rebuild hang, never a within-budget invocation. The invoke backstop floor is
   tunable per node via `HandlerEngine::with_consumer_invoke_backstop_floor_ms`.
 
+### Documentation
+
+- **`messaging-producer` delivery-mode funcs documented.** The guest-facing `publish-batch` /
+  `publish-delayed` / `publish-with-ttl` / `publish-with-priority` functions (shipped on `main`
+  since 2026-09-19) were missing from the mdbook docs. "Use the messaging binding" now covers all
+  four alongside `publish`.
+
 ## [0.76.0] — 2026-11-27
 
 ### Added
