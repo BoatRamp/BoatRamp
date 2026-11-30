@@ -1954,6 +1954,14 @@ pub struct HandlerEngine {
     /// with no `max_concurrency` never enters it and shares the async lane budget exactly as before.
     #[cfg(feature = "messaging")]
     consumer_gates: ConsumerGates,
+    /// Wall-clock BACKSTOP floor (ms) for a consumer invocation (consumer-drain isolation). Seeds the
+    /// `max(2 × timeout_ms, this)` cap `dispatch_message` wraps the guest invoke in, so a guest hung
+    /// in a never-returning host call (which neither the epoch nor fuel can interrupt) can't wedge the
+    /// single inline drain loop. Defaults to [`CONSUMER_INVOKE_BACKSTOP_FLOOR_MS`]; overridable per
+    /// node via [`with_consumer_invoke_backstop_floor_ms`](Self::with_consumer_invoke_backstop_floor_ms)
+    /// so a test can drive the backstop to fire in well under a second.
+    #[cfg(feature = "messaging")]
+    consumer_invoke_backstop_floor_ms: u64,
     /// Per-component serve-path ADMISSION gates (image-serve-latency Ask B), keyed by component blob
     /// hash. Resolved by [`serve_admission`](Self::serve_admission) and acquired by the request
     /// dispatch BEFORE `build_bindings`, so a burst to one component (a gallery firing ~48 `/img`
@@ -2258,6 +2266,8 @@ impl HandlerEngine {
             consumer_cache: Mutex::new(LruCache::new(capacity)),
             #[cfg(feature = "messaging")]
             consumer_gates: ConsumerGates::default(),
+            #[cfg(feature = "messaging")]
+            consumer_invoke_backstop_floor_ms: CONSUMER_INVOKE_BACKSTOP_FLOOR_MS,
             request_gates: KeyedSemaphores::default(),
             #[cfg(feature = "session")]
             session_cache: Mutex::new(LruCache::new(capacity)),
@@ -2382,6 +2392,20 @@ impl HandlerEngine {
     #[must_use]
     pub fn with_streaming_idle_ms(mut self, idle_ms: u64) -> Self {
         self.streaming_idle_ms = idle_ms.max(1_000);
+        self
+    }
+
+    /// Set the consumer-invoke **backstop floor** (ms) — the `this` in the `max(2 × timeout_ms, this)`
+    /// wall-clock cap [`dispatch_message`](Self::dispatch_message) wraps the guest invoke in
+    /// (consumer-drain isolation). The floor keeps the backstop clear of a short default budget so it
+    /// only ever fires on a true host-call hang, never a within-budget invocation (the epoch kills an
+    /// ordinary wasm overrun first). Defaults to [`CONSUMER_INVOKE_BACKSTOP_FLOOR_MS`] (60 s); a test
+    /// drops it to a few hundred ms (paired with a short `timeout_ms`) so a hung consumer is backstopped
+    /// in well under a second. Floored at 100 ms so a fat-fingered `0` can't collapse the headroom.
+    #[cfg(feature = "messaging")]
+    #[must_use]
+    pub fn with_consumer_invoke_backstop_floor_ms(mut self, floor_ms: u64) -> Self {
+        self.consumer_invoke_backstop_floor_ms = floor_ms.max(100);
         self
     }
 
@@ -3453,7 +3477,7 @@ impl HandlerEngine {
         let backstop = std::time::Duration::from_millis(
             eff.timeout_ms
                 .saturating_mul(2)
-                .max(CONSUMER_INVOKE_BACKSTOP_FLOOR_MS),
+                .max(self.consumer_invoke_backstop_floor_ms),
         );
         let result = match tokio::time::timeout(
             backstop,
