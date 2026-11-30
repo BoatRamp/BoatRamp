@@ -4372,6 +4372,17 @@ where
     out
 }
 
+/// Wall-clock BACKSTOP for a consumer's per-message binding rebuild (consumer-drain isolation). The
+/// rebuild is host code with no epoch/fuel bound; the Topics drain runs it INLINE on a single loop,
+/// so a hang (a wedged signed-context verify or capability build) would starve ALL delivery. Capped
+/// here so a timed-out rebuild redelivers instead of wedging the lane. Generous — a real rebuild is
+/// sub-second; this only fires on a true hang. (The guest invoke has its own backstop in the engine.)
+/// Defined at the use site (not with the other `CONSUMER_*` consts in `scheduler`): those are consumed
+/// in `scheduler`, whereas this one is used HERE, and a cross-module `pub(super)` const is not reliably
+/// in scope via `use super::*` across every feature config.
+#[cfg(feature = "handlers")]
+const CONSUMER_REBUILD_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[cfg(feature = "handlers")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_consumer_batch(
