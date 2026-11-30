@@ -354,6 +354,20 @@ pub struct ServeTiming {
 /// `timeout_ms / EPOCH_TICK_MS` ticks.
 const EPOCH_TICK_MS: u64 = 10;
 
+/// Wall-clock BACKSTOP floor (ms) for a consumer invocation (consumer-drain isolation). The epoch
+/// deadline bounds wasm execution but cannot interrupt a guest hung in a never-returning host call;
+/// `dispatch_message` caps the whole invocation at `max(2 × timeout_ms, this)` so a host-call hang
+/// can't wedge the single inline drain loop. A floor (not just `2 × timeout_ms`) keeps the backstop
+/// comfortably clear of a short default budget — it only ever fires on a true hang, never a
+/// within-budget invocation (the epoch kills an ordinary wasm overrun first).
+const CONSUMER_INVOKE_BACKSTOP_FLOOR_MS: u64 = 60_000;
+
+/// Budget (ms) for the best-effort transaction rollback on the invoke-backstop timeout path. The
+/// rollback is itself bounded so that a hang which happened to be mid-SQL (a wedged connection) can't
+/// re-wedge the drain loop inside cleanup — on elapse the store is dropped and the backend rolls the
+/// transaction back on connection close.
+const CONSUMER_TIMEOUT_ROLLBACK_BUDGET_MS: u64 = 5_000;
+
 /// Default streaming-lane idle cap (ms) — a streaming response that emits no body frame for this
 /// long is torn down and its slot reclaimed (PLAN-handler-stream-lifecycle GAP2). 600 s matches the
 /// `[stream]` SSE fan-out's idle window, so a well-behaved heartbeat-sending stream is never killed
@@ -3402,7 +3416,8 @@ impl HandlerEngine {
         // on drop, so a trap/early-return can't leak the count).
         let _cguard = self.stats.enter_component(hash);
         let consumer_pre = self.consumer_pre(hash, wasm)?;
-        let mut store = self.new_store(bindings, self.effective_limits(Lane::Async, limits));
+        let eff = self.effective_limits(Lane::Async, limits);
+        let mut store = self.new_store(bindings, eff);
         let instantiated_at = std::time::Instant::now();
         let consumer = match consumer_pre.instantiate_async(&mut store).await {
             Ok(consumer) => consumer,
@@ -3424,10 +3439,48 @@ impl HandlerEngine {
             topic: topic.to_string(),
             data: data.to_vec(),
         };
-        let result = consumer
-            .boatramp_handlers_messaging_handler()
-            .call_handle(&mut store, &message)
-            .await;
+        // Wall-clock BACKSTOP (consumer-drain isolation). The per-invocation epoch deadline + fuel
+        // bound GUEST execution, but neither can interrupt a guest SUSPENDED in a host call that never
+        // returns (a wedged downstream, a blocking `run::emit`) — the epoch trap fires only when wasm
+        // RESUMES, which it never does. The consumer drain dispatches this invocation INLINE on a
+        // single loop, so such a hang wedges ALL steady-state delivery on the node until a restart
+        // (observed: a stalled consumer silently starved the lane for hours). Cap the whole invocation
+        // at a generous multiple of its wall-clock budget (the epoch still fires FIRST for an ordinary
+        // wasm overrun, so this only ever catches a host-call hang); on elapse, ROLL BACK any open SQL
+        // transaction (never leave it dangling — symmetric with the trap path above) and fail the
+        // invocation `Timeout`, so the drain loop nacks/redelivers and the message dead-letters after
+        // `max_attempts` — a persistently-hung consumer can no longer wedge the lane.
+        let backstop = std::time::Duration::from_millis(
+            eff.timeout_ms
+                .saturating_mul(2)
+                .max(CONSUMER_INVOKE_BACKSTOP_FLOOR_MS),
+        );
+        let result = match tokio::time::timeout(
+            backstop,
+            consumer
+                .boatramp_handlers_messaging_handler()
+                .call_handle(&mut store, &message),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                // The guest is cancelled (the call future is dropped), but the store — and its SQL
+                // session — are intact, so roll back any open transaction before returning. Bound the
+                // rollback too: if the hang was mid-SQL the connection may itself be wedged, so on
+                // elapse we abandon it (the store drops here → the connection closes → the backend
+                // rolls the transaction back on disconnect), never re-wedging the drain loop in cleanup.
+                #[cfg(feature = "sql")]
+                {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(CONSUMER_TIMEOUT_ROLLBACK_BUDGET_MS),
+                        store.data_mut().sql.finalize(false),
+                    )
+                    .await;
+                }
+                return Err(HandlerError::Timeout);
+            }
+        };
         // Close any per-invocation SQL transaction: commit only if the consumer handled the message
         // cleanly. The outcome is NEVER swallowed — a COMMIT that fails after a clean `handle` means
         // the writes were LOST, so the invocation becomes `CommitFailed` and the drain loop

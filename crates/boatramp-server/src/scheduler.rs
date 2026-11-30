@@ -18,6 +18,13 @@ pub(super) const CONSUMER_MAX_ATTEMPTS: u32 = 5;
 /// Messages claimed per consumer per tick.
 #[cfg(feature = "handlers")]
 pub(super) const CONSUMER_BATCH: usize = 16;
+/// Wall-clock BACKSTOP for a consumer's per-message binding rebuild (consumer-drain isolation). The
+/// rebuild is host code with no epoch/fuel bound; the Topics drain runs it INLINE on a single loop,
+/// so a hang (a wedged signed-context verify or capability build) would starve ALL delivery. Capped
+/// here so a timed-out rebuild redelivers instead of wedging the lane. Generous — a real rebuild is
+/// sub-second; this only fires on a true hang. (The guest invoke has its own backstop in the engine.)
+#[cfg(feature = "handlers")]
+pub(super) const CONSUMER_REBUILD_BACKSTOP: Duration = Duration::from_secs(10);
 
 /// Which consumers a scheduler pass drives (event-driven delivery). Selects the topic set only — the
 /// binding-build + claim + dispatch body is identical whichever is chosen.

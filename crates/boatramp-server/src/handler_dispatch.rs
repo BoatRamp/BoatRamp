@@ -4579,13 +4579,35 @@ pub(super) async fn dispatch_consumer_batch(
         // reset to bind-time first (Gap 3: a `present-token` earlier in the batch must not carry to a
         // later message that doesn't present — a cross-tenant misattribution on the async lane).
         let per_msg_bindings = match rebuild {
-            Some(rb) => match rb.bindings_for(msg.signed_context.as_deref()).await {
-                Ok(b) => b,
-                Err(err) => {
+            // Wall-clock BACKSTOP (consumer-drain isolation): the per-message binding rebuild is host
+            // code with no epoch/fuel bound, so a hang here (a wedged signed-context verify or
+            // capability build) would block the single inline drain loop and starve ALL delivery,
+            // exactly like a hung invoke. Cap it; building bindings opens no transaction, so a
+            // timed-out rebuild drops cleanly and the message redelivers (dead-letters after
+            // `max_attempts`).
+            Some(rb) => match tokio::time::timeout(
+                CONSUMER_REBUILD_BACKSTOP,
+                rb.bindings_for(msg.signed_context.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(err)) => {
                     tracing::warn!(
                         id = msg.id,
                         %err,
                         "consumer per-message bindings refused; redelivering"
+                    );
+                    let _ = messaging
+                        .nack_after(&msg, backoff_ms.saturating_mul(u64::from(msg.attempts)))
+                        .await;
+                    continue;
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        id = msg.id,
+                        topic = namespaced_topic,
+                        "consumer per-message rebuild timed out; redelivering"
                     );
                     let _ = messaging
                         .nack_after(&msg, backoff_ms.saturating_mul(u64::from(msg.attempts)))
