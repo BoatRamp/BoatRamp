@@ -814,6 +814,12 @@ mod postgres_backend {
             .max_connections(opts.max_connections)
             .min_connections(opts.min_connections.min(opts.max_connections))
             .acquire_timeout(opts.connect_timeout)
+            // Keep `test_before_acquire` ENABLED (sqlx's default, pinned explicit). The consumer-drain
+            // timeout-abandon path (engine `dispatch_message`) relies on a connection left
+            // protocol-desynced by an abandoned mid-flight ROLLBACK being pinged-and-discarded on the
+            // next acquire, never handed back dirty / in-transaction. Do NOT disable for a perf tweak
+            // without revisiting that path.
+            .test_before_acquire(true)
             .connect_lazy_with(connect_opts))
     }
 
@@ -1201,6 +1207,10 @@ mod mysql_backend {
             .max_connections(opts.max_connections)
             .min_connections(opts.min_connections.min(opts.max_connections))
             .acquire_timeout(opts.connect_timeout)
+            // See the Postgres `build_pool`: `test_before_acquire` stays enabled so the consumer-drain
+            // timeout-abandon path discards a connection desynced by an abandoned ROLLBACK rather than
+            // reusing it dirty.
+            .test_before_acquire(true)
             .connect_lazy_with(connect_opts))
     }
 

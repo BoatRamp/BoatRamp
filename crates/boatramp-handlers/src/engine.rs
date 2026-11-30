@@ -3492,8 +3492,15 @@ impl HandlerEngine {
                 // The guest is cancelled (the call future is dropped), but the store — and its SQL
                 // session — are intact, so roll back any open transaction before returning. Bound the
                 // rollback too: if the hang was mid-SQL the connection may itself be wedged, so on
-                // elapse we abandon it (the store drops here → the connection closes → the backend
-                // rolls the transaction back on disconnect), never re-wedging the drain loop in cleanup.
+                // elapse we ABANDON it and return anyway, never re-wedging the drain loop in cleanup.
+                // Abandoning is safe on every SQL backend: for libsql the transaction OWNS its
+                // connection, so the store dropping here closes it and SQLite rolls the open
+                // transaction back; for the sqlx-POOLED Postgres/MySQL backends the dropped connection
+                // returns to the pool, but the ROLLBACK we issued leaves a mid-flight one
+                // protocol-desynced, so sqlx pings-and-discards it on the next acquire instead of
+                // handing it back dirty/in-transaction — which RELIES on the pool's
+                // `test_before_acquire` staying enabled (pinned explicit at the pool build). RLS GUCs
+                // are transaction-LOCAL, so they can't ride a reused connection regardless.
                 #[cfg(feature = "sql")]
                 {
                     let _ = tokio::time::timeout(
