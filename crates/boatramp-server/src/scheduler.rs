@@ -955,6 +955,9 @@ pub(super) async fn run_scheduler_tick(
                             }
                             None => (format!("{scope}/{}", consumer.topic), format!("{scope}/")),
                         };
+                        // DEBUG-TRACE (bus-consumer-dispatch): per-consumer entry — confirms this
+                        // consumer is iterated on this pass and which pass it is.
+                        tracing::debug!(site, consumer = %consumer.topic, %consumer_topic, maintenance, "sched/trace: consider consumer");
                         // Orphaned-work signal (Item 7): record this active consumer's namespaced
                         // subscription (exact OR `{tenant}` template) on a maintenance pass, so the
                         // post-walk set-difference knows this topic/template IS covered.
@@ -1008,6 +1011,9 @@ pub(super) async fn run_scheduler_tick(
                                 }
                             }
                         };
+                        // DEBUG-TRACE (bus-consumer-dispatch): the targets vector — empty here means
+                        // the ready-set/matching dropped this consumer this pass (no dispatch).
+                        tracing::debug!(site, %consumer_topic, n_targets = targets.len(), targets = ?targets.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), "sched/trace: targets computed");
                         if !targets.is_empty() {
                             let Some(entry) = manifest.files.get(&consumer.component) else {
                                 tracing::warn!(site, component = %consumer.component, "consumer component missing");
@@ -1182,6 +1188,9 @@ pub(super) async fn run_scheduler_tick(
                             // envelope, so every message on it quarantines (fail-closed).
                             let context_anchor = inner.session_signer.get().map(|s| s.public_key());
                             for (concrete, matched) in &targets {
+                                // DEBUG-TRACE (bus-consumer-dispatch): dispatch_consumer_batch is
+                                // about to be called for this concrete topic.
+                                tracing::debug!(site, %concrete, matched = ?matched, "sched/trace: dispatching consumer batch");
                                 let expected_tenant = match matched {
                                     TenantMatch::Exact => None,
                                     TenantMatch::Tenant(t) => Some(t.as_str()),

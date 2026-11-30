@@ -4422,6 +4422,9 @@ pub(super) async fn dispatch_consumer_batch(
     // lane and starve others. `None`/0 ⇒ shares the lane budget as before (no regression).
     consumer_max_concurrency: Option<usize>,
 ) -> usize {
+    // DEBUG-TRACE (bus-consumer-dispatch): entry — confirms dispatch reached the claim machinery,
+    // with the per-consumer knobs that gate it.
+    tracing::debug!(topic = namespaced_topic, group, start = ?start, batch, max_ack_pending = ?max_ack_pending, "dcb/trace: enter");
     // Flow control (P2 MaxAckPending): cap the claim so total leased-but-unacked never exceeds the
     // ceiling, across ticks. `in_flight_count` is the topic's outstanding (a slight over-count for a
     // single group — the safe direction: it caps sooner). At/over the cap, claim nothing this tick.
@@ -4433,6 +4436,13 @@ pub(super) async fn dispatch_consumer_batch(
                 .unwrap_or(0);
             let available = cap.saturating_sub(in_flight);
             if available == 0 {
+                // DEBUG-TRACE (bus-consumer-dispatch): max_ack gate claimed nothing this tick.
+                tracing::debug!(
+                    topic = namespaced_topic,
+                    cap,
+                    in_flight,
+                    "dcb/trace: max_ack gate -> claim 0"
+                );
                 return 0;
             }
             batch.min(available)
@@ -4449,6 +4459,13 @@ pub(super) async fn dispatch_consumer_batch(
             return 0;
         }
     };
+    // DEBUG-TRACE (bus-consumer-dispatch): claim_grouped returned Ok — a first claim registers +
+    // persists the group even at 0 claimed, so `n_claimed` + a subsequent mqgstate pin the result.
+    tracing::debug!(
+        topic = namespaced_topic,
+        n_claimed = claimed.len(),
+        "dcb/trace: claim_grouped ok"
+    );
     let mut acked = 0;
     // Gap 3 isolation: the batch reuses one `Bindings` (hence one shared producer-context cell)
     // across every message. A `tenancy::present-token` earlier in the batch host-seals that cell,
