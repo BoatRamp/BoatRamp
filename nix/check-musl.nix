@@ -161,7 +161,7 @@ let
           --no-fail-fast \
           ${testFilter} 2>&1 | tee "$TMPDIR/test.log"
         ${lib.optionalString (assertMarker != "") ''
-          grep -q ${lib.escapeShellArg assertMarker} "$TMPDIR/test.log" || {
+          grep -qF ${lib.escapeShellArg assertMarker} "$TMPDIR/test.log" || {
             echo "ASSERT FAILED: success marker ${lib.escapeShellArg assertMarker} absent — a filter that matched nothing (0 passed) or a failure" >&2
             exit 1
           }
