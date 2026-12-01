@@ -23,6 +23,17 @@ jobs:
     runs-on: [self-hosted, boatramp-ci, cpu4]
     timeout-minutes: 120
     steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          # The shared /run tmpfs (9.8G) fills with orphaned native target/ + cargo caches from
+          # prior runner-local builds, blocking /run writes. Reclaim what this user owns. (The
+          # durable fix — runner work dir on a big disk — is control-8b's; this is the stopgap.)
+          du -sh /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null | cat || true
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
       - name: Check out the cert-acquisition tip under test
         uses: actions/checkout@v5
         with:
@@ -39,33 +50,33 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
 
-      - name: Disk layout (diagnostic) + pick a disk-backed cargo target
+      - name: Disk layout (diagnostic) + pick a disk-backed cargo base
         id: disk
         run: |
-          df -h | sort -k4 -h | cat
-          # The runner work dir is on /run (small/tmpfs); the native debug build ENOSPC'd there.
-          # Build into the biggest writable DISK mount instead. Prefer /nix/var (same big disk as
-          # the 118G nix build-dir), fall back to /tmp, then $HOME.
-          for cand in /nix/var/boatramp-cargo /tmp/boatramp-cargo "$HOME/boatramp-cargo"; do
-            base=$(dirname "$cand")
-            if mkdir -p "$cand" 2>/dev/null && [ -w "$cand" ]; then
-              echo "target_dir=$cand/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
-              echo "chose cargo target dir: $cand/${GITHUB_RUN_ID} (on $(df -h "$cand" | awk 'NR==2{print $1" "$4" free"}'))"
+          df -h | cat
+          # The runner work dir + default CARGO_HOME are on the shared /run tmpfs (9.8G, fills up);
+          # the native build's target/ AND cargo's registry cache must go to a BIG writable disk.
+          # Prefer the runner's own 108G state disk, then the 118G nix-build disk, then $HOME, /tmp.
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              echo "chose cargo base: $base/${GITHUB_RUN_ID} (on $(df -h "$base" | awk 'NR==2{print $1" "$4" free"}'))"
               break
             fi
           done
 
       - name: dns01 cert_source + BYOCert + per-source isolation e2e against Pebble
         env:
-          # Build off the small /run tmpfs onto a disk mount; strip debuginfo + incremental so the
-          # target tree stays small (mirrors the musl lane's ENOSPC fix). No effect on test results.
-          CARGO_TARGET_DIR: ${{ steps.disk.outputs.target_dir }}
+          # Both the build output AND the registry cache go to the big disk, off the full /run
+          # tmpfs. Strip debuginfo + incremental so the tree stays small (the musl lane's ENOSPC fix).
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
-          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR  CARGO_HOME=$CARGO_HOME"
           # The nix dev shell puts pebble + pebble-challtestsrv (>=2.10) on PATH; the test
           # self-spawns them and binds local ports. --ignored runs the gated test.
           nix develop -c bash -c 'cargo test -p boatramp --features acme-dns control_plane_dual_challenge_against_pebble -- --ignored --nocapture' 2>&1 | tee pebble.log
@@ -77,6 +88,6 @@ jobs:
           }
           echo "pebble dns01 + BYOCert + isolation live gate: GREEN"
 
-      - name: Clean the disk-backed cargo target
+      - name: Clean the disk-backed cargo base
         if: always()
-        run: rm -rf "${{ steps.disk.outputs.target_dir }}" 2>/dev/null || true
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
