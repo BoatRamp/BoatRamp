@@ -40,11 +40,19 @@
   nasm,
   llvmPackages,
   openssl,
+  # A CA bundle for the test op: the hermetic sandbox has no system cert store, so
+  # client-construction tests that load native roots (aws-smithy/reqwest + rustls) panic
+  # ("no valid root certificates parsed"). Pointing SSL_CERT_FILE at this fixes them.
+  cacert,
   # "clippy" (default — the compile backstop) or "test" (run the suite on musl).
   operation ? "clippy",
   # Which feature set to build. Defaults to the whole matrix; a caller passes a lighter
   # set (e.g. "--no-default-features --features boatramp/fs,boatramp/slatedb") for a lane.
   cargoFeatures ? "--all-features",
+  # Extra `cargo test` args for the test op — e.g. `--exclude boatramp-docker` to route a
+  # package whose tests need a real daemon (Docker) to the NixOS-VM path instead of the
+  # hermetic sandbox. Appended after `--workspace`.
+  excludePackages ? "",
 }:
 let
   target = "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
@@ -92,6 +100,10 @@ let
     CARGO_PROFILE_DEV_DEBUG = "0";
     CARGO_PROFILE_TEST_DEBUG = "0";
     CARGO_INCREMENTAL = "0";
+    # The hermetic sandbox has no system trust store; point rustls/openssl at a real CA
+    # bundle so client-construction tests (aws-smithy/reqwest native roots) don't panic.
+    SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
+    SSL_CERT_DIR = "${cacert}/etc/ssl/certs";
   };
 
   # Layer 1 — the third-party dependency closure for musl, compiled once and cached.
@@ -122,7 +134,7 @@ let
         echo "=== cargo-zigbuild test (${cargoFeatures}) for ${target} ==="
         cargo-zigbuild test --offline \
           --target ${target} \
-          --workspace \
+          --workspace ${excludePackages} \
           ${cargoFeatures} \
           --no-fail-fast
       ''
