@@ -1363,9 +1363,7 @@ impl Messaging for RaftMessaging {
                 let rec = raw
                     .as_ref()
                     .and_then(|r| serde_json::from_slice::<messaging::Record>(r).ok());
-                let inline_len = rec
-                    .as_ref()
-                    .and_then(|r| r.inline.as_ref().map(|p| p.len()));
+                let inline_len = rec.as_ref().and_then(|r| r.inline.as_ref().map(Vec::len));
                 let bytes = inline_len
                     .map(|l| l as u64)
                     .unwrap_or_else(|| raw.as_ref().map(|r| r.len() as u64).unwrap_or(0));

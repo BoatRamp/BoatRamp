@@ -3619,9 +3619,7 @@ impl Messaging for LogMessaging {
                 let rec = raw
                     .as_ref()
                     .and_then(|r| serde_json::from_slice::<Record>(r).ok());
-                let inline_len = rec
-                    .as_ref()
-                    .and_then(|r| r.inline.as_ref().map(|p| p.len()));
+                let inline_len = rec.as_ref().and_then(|r| r.inline.as_ref().map(Vec::len));
                 // Reclaimable footprint: the inlined payload bytes if inline, else the index record's
                 // own serialized size (the non-inline payload object's size is not cheaply known here;
                 // the record size is a conservative lower bound — see the size-accounting flag).
