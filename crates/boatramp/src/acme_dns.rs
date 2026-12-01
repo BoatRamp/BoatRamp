@@ -1299,6 +1299,18 @@ pub(crate) fn sni_resolver(entries: Vec<(String, IssuedCert)>) -> Result<Arc<Sni
     Ok(Arc::new(SniCertResolver { entries: resolved }))
 }
 
+/// Build the SNI resolver from PRE-VALIDATED `(SNI-pattern, CertifiedKey)` pairs — no parsing, so it
+/// CANNOT fail (cert-acquisition P2 isolation, MEDIUM-1). Each explicit cert source validates its own
+/// cert independently in [`ExplicitCertSources::refresh`] and only the successes reach here, so one
+/// un-parseable source can never abort the build for the others (the `sni_resolver(entries)` all-at-
+/// once parse DID abort-all on the first bad PEM — the batch-poisoning class, here in the BYOCert path).
+#[cfg(feature = "acme-dns")]
+pub(crate) fn sni_resolver_from_certified(
+    entries: Vec<(String, Arc<CertifiedKey>)>,
+) -> Arc<SniCertResolver> {
+    Arc::new(SniCertResolver { entries })
+}
+
 /// A TCP rustls config from an arbitrary cert resolver (shared by the static + composite builders),
 /// advertising ALPN `h2`/`http/1.1`.
 #[cfg(feature = "acme-dns")]
@@ -1536,6 +1548,12 @@ impl ResolvesServerCert for ExplicitThenFallback {
 pub(crate) struct ExplicitCertSources {
     sources: Vec<(String, boatramp_node::config::CertSourceConfig)>,
     node: NodeCertSource,
+    /// LOW-1 no-evict: the last successfully-built cert per name, served on a transient read/parse
+    /// failure so a momentarily missing/locked file during an atomic operator BYOCert swap doesn't
+    /// EVICT the name (mirrors the DNS-01 `load_servable` no-evict). In-memory, shared across refresh
+    /// passes (cheap `Arc` clone).
+    last_good:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<CertifiedKey>>>>,
 }
 
 #[cfg(feature = "acme-dns")]
@@ -1557,6 +1575,7 @@ impl ExplicitCertSources {
             sources,
             // An empty entry set never fails to build.
             node: NodeCertSource::new(sni_resolver(Vec::new()).expect("empty SNI resolver builds")),
+            last_good: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -1570,12 +1589,14 @@ impl ExplicitCertSources {
         self.sources.iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// Obtain/load EVERY source independently (continue-on-failure — one failing source never drops
-    /// the others), rebuild the SNI resolver from the successes, and hot-swap it into the shared
-    /// [`NodeCertSource`] (every reader picks it up on the next handshake). A BYOCert source reads its
-    /// static PEM (reloaded each pass — hot-reload); a DNS-01 source runs an isolated ACME DNS-01
-    /// obtain via `provider` (zone-routed), reusing the P1 cooldown + per-pass budget in `limits`.
-    /// Call once at init and again on each refresh pass.
+    /// Build EVERY source's cert INDEPENDENTLY (MEDIUM-1 isolation — one failing source never drops
+    /// the others, and a present-but-unparseable BYOCert file can no longer poison the whole set's
+    /// resolver build), then hot-swap the assembled resolver into the shared [`NodeCertSource`] (every
+    /// reader picks it up on the next handshake). A BYOCert source reads + VALIDATES its static PEM
+    /// (reloaded each pass — hot-reload); a DNS-01 source runs an isolated ACME DNS-01 obtain via
+    /// `provider` (zone-routed), reusing the P1 cooldown + per-pass budget in `limits`. On a transient
+    /// per-source failure the LAST-GOOD cert is served (LOW-1 no-evict), so an atomic operator swap or
+    /// a brief CA blip doesn't evict a healthy name. Call once at init and again on each refresh pass.
     pub(crate) async fn refresh(
         &self,
         provider: &dyn DnsProvider,
@@ -1583,77 +1604,124 @@ impl ExplicitCertSources {
         cache: &Path,
         limits: ObtainLimits<'_>,
     ) {
-        let mut entries: Vec<(String, IssuedCert)> = Vec::with_capacity(self.sources.len());
+        let mut certified: Vec<(String, Arc<CertifiedKey>)> =
+            Vec::with_capacity(self.sources.len());
         for (name, method) in &self.sources {
-            match method {
+            // Try to build THIS source's cert fresh — each on its own, so a failure is confined here.
+            let fresh: std::result::Result<Arc<CertifiedKey>, ()> = match method {
                 boatramp_node::config::CertSourceConfig::Byocert {
                     cert_file,
                     key_file,
                 } => match load_byocert(cert_file, key_file) {
-                    Ok(cert) => {
+                    Ok(ck) => {
                         tracing::info!(
                             name,
                             "cert-source byocert: serving the provided static cert"
                         );
-                        entries.push((name.clone(), cert));
+                        Ok(ck)
                     }
-                    Err(err) => tracing::warn!(
-                        name, error = %err,
-                        "cert-source byocert FAILED to load; skipping this name (the other sources \
-                         are unaffected)"
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            name, error = %err,
+                            "cert-source byocert read/parse FAILED this pass (missing/locked/not valid \
+                             PEM); the other sources are unaffected"
+                        );
+                        Err(())
+                    }
                 },
-                boatramp_node::config::CertSourceConfig::Dns01 => {
-                    match obtain_or_load_with(
-                        name,
-                        base,
-                        provider,
-                        cache,
-                        ControlPlaneSolver::Dns01,
-                        limits,
-                    )
-                    .await
-                    {
-                        Ok(cert) => entries.push((name.clone(), cert)),
-                        Err(Error::Quarantined {
-                            retry_after_secs, ..
-                        }) => tracing::info!(
+                boatramp_node::config::CertSourceConfig::Dns01 => match obtain_or_load_with(
+                    name,
+                    base,
+                    provider,
+                    cache,
+                    ControlPlaneSolver::Dns01,
+                    limits,
+                )
+                .await
+                {
+                    Ok(issued) => match certified_key_from_pem(
+                        &issued.certificate_pem,
+                        &issued.private_key_pem,
+                    ) {
+                        Ok(ck) => Ok(Arc::new(ck)),
+                        Err(err) => {
+                            tracing::warn!(
+                                name, error = %err,
+                                "cert-source dns-01 obtained a cert that failed to parse; the other \
+                                 sources are unaffected"
+                            );
+                            Err(())
+                        }
+                    },
+                    Err(Error::Quarantined {
+                        retry_after_secs, ..
+                    }) => {
+                        tracing::info!(
                             name,
                             retry_after_secs,
-                            "cert-source dns-01 cooling down after a recent failure; skipping this \
-                             pass (the other sources are unaffected)"
-                        ),
-                        Err(Error::ObtainDeferred { .. }) => tracing::info!(
-                            name,
-                            "cert-source dns-01 deferred — this pass hit its global obtain cap; \
-                             retries next pass"
-                        ),
-                        Err(err) => tracing::warn!(
-                            name, error = %err,
-                            "cert-source dns-01 obtain FAILED; skipping this name (the other sources \
+                            "cert-source dns-01 cooling down after a recent failure (the other sources \
                              are unaffected)"
-                        ),
+                        );
+                        Err(())
                     }
+                    Err(Error::ObtainDeferred { .. }) => {
+                        tracing::info!(
+                            name,
+                            "cert-source dns-01 deferred — this pass hit its global obtain cap; retries \
+                             next pass"
+                        );
+                        Err(())
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            name, error = %err,
+                            "cert-source dns-01 obtain FAILED; the other sources are unaffected"
+                        );
+                        Err(())
+                    }
+                },
+            };
+            // Success ⇒ serve it + remember as last-good. Failure ⇒ serve the last-good cert if we have
+            // one (LOW-1 no-evict — don't drop a healthy name on a transient blip), else skip this name.
+            let serve = match fresh {
+                Ok(ck) => {
+                    self.last_good
+                        .lock()
+                        .unwrap()
+                        .insert(name.clone(), ck.clone());
+                    Some(ck)
                 }
+                Err(()) => {
+                    let prev = self.last_good.lock().unwrap().get(name).cloned();
+                    if prev.is_some() {
+                        tracing::warn!(
+                            name,
+                            "cert-source: serving the last-good cert for this name, reload/renewal \
+                             deferred (no-evict)"
+                        );
+                    }
+                    prev
+                }
+            };
+            if let Some(ck) = serve {
+                certified.push((name.clone(), ck));
             }
         }
-        match sni_resolver(entries) {
-            Ok(resolver) => self.node.store(resolver),
-            Err(err) => {
-                tracing::error!(error = %err, "cert-source: failed to build the SNI resolver this pass");
-            }
-        }
+        // Assemble from PRE-VALIDATED keys — this cannot fail, so a bad source never aborts the set.
+        self.node.store(sni_resolver_from_certified(certified));
     }
 }
 
-/// Read a BYOCert source's PEM chain + key into an [`IssuedCert`] (cert-acquisition P2). Isolated — a
-/// read error for one name is logged + skipped by the caller, never fatal to the others.
+/// Read AND VALIDATE a BYOCert source's PEM chain + key into a built [`CertifiedKey`]
+/// (cert-acquisition P2, MEDIUM-1). Returns `Err` on a read error OR a PARSE failure — a present,
+/// readable, valid-UTF-8 but NOT-valid-PEM file (empty / truncated / wrong file) is an `Err` here, not
+/// silent garbage that would later poison the whole set's resolver build. The caller logs + skips the
+/// failing source (true per-source isolation), never aborting the others.
 #[cfg(feature = "acme-dns")]
-fn load_byocert(cert_file: &Path, key_file: &Path) -> Result<IssuedCert> {
-    Ok(IssuedCert {
-        certificate_pem: std::fs::read_to_string(cert_file)?,
-        private_key_pem: std::fs::read_to_string(key_file)?,
-    })
+fn load_byocert(cert_file: &Path, key_file: &Path) -> Result<Arc<CertifiedKey>> {
+    let cert_pem = std::fs::read_to_string(cert_file)?;
+    let key_pem = std::fs::read_to_string(key_file)?;
+    Ok(Arc::new(certified_key_from_pem(&cert_pem, &key_pem)?))
 }
 
 #[cfg(test)]
@@ -2041,6 +2109,107 @@ mod tests {
         assert!(
             node.resolve_sni("dns.example").is_none(),
             "a failing dns-01 obtain is isolated (skipped), not fatal to the others"
+        );
+    }
+
+    // MEDIUM-1 (Security): a PRESENT, readable, valid-UTF-8 but NOT-valid-PEM BYOCert file must NOT
+    // poison the whole explicit set. Before the per-source-validate fix, `load_byocert` returned the
+    // garbage as `Ok`, it reached the one-shot `sni_resolver(entries)` build, and that `?`-aborted —
+    // dropping EVERY explicit source (incl. a healthy one) to the node default. RED before the fix.
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_garbage_file_isolated_from_good() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2garbage");
+        let (good_cert, good_key) = write_pem_pair(&dir, "good.example", "good");
+        // Present + readable + valid UTF-8, but NOT valid PEM (truncated / wrong file).
+        let garbage_cert = dir.0.join("garbage.pem");
+        let garbage_key = dir.0.join("garbage.key");
+        std::fs::write(&garbage_cert, "this is not a PEM certificate\n").unwrap();
+        std::fs::write(&garbage_key, "neither is this a key\n").unwrap();
+        let mut m = BTreeMap::new();
+        m.insert(
+            "good.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: good_cert,
+                key_file: good_key,
+            },
+        );
+        m.insert(
+            "garbage.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: garbage_cert,
+                key_file: garbage_key,
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("good.example").is_some(),
+            "a present-but-unparseable BYOCert must NOT poison the good source (MEDIUM-1 isolation)"
+        );
+        assert!(
+            node.resolve_sni("garbage.example").is_none(),
+            "the unparseable BYOCert source is skipped"
+        );
+    }
+
+    // LOW-1 (Security): no-evict — a TRANSIENT read failure (e.g. the file momentarily gone mid atomic
+    // operator swap) must NOT evict the name; the last-good cert keeps serving (mirrors DNS-01's
+    // `load_servable`).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_no_evict_on_transient_read_failure() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2noevict");
+        let (cert_p, key_p) = write_pem_pair(&dir, "swap.example", "swap");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "swap.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p.clone(),
+                key_file: key_p,
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        // Pass 1: the file loads → served + remembered as last-good.
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            sources.node_source().resolve_sni("swap.example").is_some(),
+            "served after the first good load"
+        );
+        // Pass 2: the cert file is momentarily GONE (mid atomic swap) → read fails.
+        std::fs::remove_file(&cert_p).unwrap();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            sources.node_source().resolve_sni("swap.example").is_some(),
+            "a transient read failure must NOT evict the name — the last-good cert keeps serving (LOW-1)"
         );
     }
 
