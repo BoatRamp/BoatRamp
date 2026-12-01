@@ -4918,6 +4918,14 @@ impl CertRefresh {
         // pass + the renewal loop), threaded into the per-domain obtain.
         cooldown: &crate::acme_dns::CertCooldown,
     ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
+        // A fresh obtain budget per pass (MEDIUM-2 flood backstop): the init pass, the deferred
+        // TLS-ALPN-01 pass, and each renewal pass each get their own cap. The cooldown, by contrast,
+        // is the shared cross-pass instance. Bundle both into the obtain context.
+        let budget = crate::acme_dns::ObtainBudget::new(crate::acme_dns::MAX_OBTAINS_PER_PASS);
+        let limits = crate::acme_dns::ObtainLimits {
+            cooldown: Some(cooldown),
+            budget: Some(&budget),
+        };
         match self {
             Self::Local => {
                 obtain_all(
@@ -4926,7 +4934,7 @@ impl CertRefresh {
                     provider.as_ref(),
                     cache,
                     control_plane,
-                    cooldown,
+                    limits,
                 )
                 .await
             }
@@ -4943,7 +4951,7 @@ impl CertRefresh {
                     base,
                     cache,
                     control_plane,
-                    cooldown,
+                    limits,
                 )
                 .await
             }
@@ -5022,7 +5030,7 @@ async fn cluster_refresh_certs(
     base: &boatramp_acme::acme::CertRequest,
     cache: &Path,
     control_plane: &crate::acme_dns::ControlPlaneTls,
-    cooldown: &crate::acme_dns::CertCooldown,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5042,19 +5050,59 @@ async fn cluster_refresh_certs(
             // owns an `Arc` (the challenge cache), so it crosses the boundary (CHANGE 2).
             let solver = control_plane.solver_for(&domain);
             let (provider, base, cache) = (provider.clone(), base.clone(), cache.to_path_buf());
-            // Share the per-domain obtain cooldown into the leader's issuance (rate-limit awareness).
-            let cooldown = cooldown.clone();
+            // Own the rate-limit context for this per-domain future (the leader may issue several
+            // concurrently): clone the shared cooldown + the per-pass budget (both cheap Arc clones).
+            let cooldown = limits.cooldown.cloned();
+            let budget = limits.budget.cloned();
             async move {
-                let issued = crate::acme_dns::obtain_or_load_with(
+                let limits = crate::acme_dns::ObtainLimits {
+                    cooldown: cooldown.as_ref(),
+                    budget: budget.as_ref(),
+                };
+                match crate::acme_dns::obtain_or_load_with(
                     &domain,
                     &base,
                     provider.as_ref(),
                     &cache,
                     solver,
-                    Some(&cooldown),
+                    limits,
                 )
-                .await?;
-                Ok::<_, crate::acme_dns::Error>(crate::cluster_tls::issued_to_stored(&issued, now))
+                .await
+                {
+                    Ok(issued) => Ok::<_, crate::acme_dns::Error>(
+                        crate::cluster_tls::issued_to_stored(&issued, now),
+                    ),
+                    // Log the obtain outcome at the right level while the TYPED error is still
+                    // visible (`ensure_cert` stringifies it into `CertError::Issue`). An expected
+                    // cooldown/budget defer is info (LOW-5 — mirrors `collect_obtained`); a genuine
+                    // obtain failure is a warn. `ensure_cert` then keeps serving any still-valid
+                    // *stored* cert; only a domain with no valid cert anywhere reaches
+                    // `refresh_entries`' skip.
+                    Err(e) => {
+                        match &e {
+                            crate::acme_dns::Error::Quarantined {
+                                retry_after_secs, ..
+                            } => tracing::info!(
+                                %domain,
+                                retry_after_secs,
+                                "cluster-tls: obtain cooling down after a recent failure; deferring \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                            crate::acme_dns::Error::ObtainDeferred { .. } => tracing::info!(
+                                %domain,
+                                "cluster-tls: per-pass obtain cap reached; deferring (any still-valid \
+                                 stored cert keeps serving)"
+                            ),
+                            other => tracing::warn!(
+                                %domain,
+                                error = %other,
+                                "cluster-tls: control-plane cert obtain FAILED; will retry next pass \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                        }
+                        Err(e)
+                    }
+                }
             }
         },
     )
@@ -5417,6 +5465,13 @@ where
                      pass and serving the other domains"
                 );
             }
+            Err(crate::acme_dns::Error::ObtainDeferred { .. }) => {
+                tracing::info!(
+                    domain,
+                    "control-plane cert obtain deferred — this pass hit its global obtain cap; \
+                     skipping this pass and serving the other domains (retries next pass)"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     domain,
@@ -5437,11 +5492,11 @@ async fn obtain_all(
     provider: &dyn boatramp_acme::dns::DnsProvider,
     cache: &Path,
     control_plane: &crate::acme_dns::ControlPlaneTls,
-    cooldown: &crate::acme_dns::CertCooldown,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
-    // Each domain obtained independently (continue-on-failure) + cooldown-gated. `async move` gives the
-    // per-domain future ownership of `domain`; the other args are `Copy` `&`-refs whose referents
-    // (base/provider/cache/control_plane/cooldown) outlive the sequential awaits in `collect_obtained`.
+    // Each domain obtained independently (continue-on-failure) + cooldown/budget-gated. `async move`
+    // gives the per-domain future ownership of `domain`; the other args are `Copy` `&`-refs (and
+    // `limits` is itself `Copy`) whose referents outlive the sequential awaits in `collect_obtained`.
     Ok(collect_obtained(domains, |domain| async move {
         crate::acme_dns::obtain_or_load_with(
             &domain,
@@ -5449,7 +5504,7 @@ async fn obtain_all(
             provider,
             cache,
             control_plane.solver_for(&domain),
-            Some(cooldown),
+            limits,
         )
         .await
     })

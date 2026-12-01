@@ -2811,7 +2811,7 @@ mod tests {
             provider.as_ref(),
             &dir,
             control_plane.solver_for(DNS_DOMAIN),
-            None,
+            crate::acme_dns::ObtainLimits::default(),
         )
         .await
         .expect("obtain the DNS-01 control-plane cert against Pebble");
@@ -2828,7 +2828,7 @@ mod tests {
             provider.as_ref(),
             &dir,
             control_plane.solver_for(ALPN_DOMAIN),
-            None,
+            crate::acme_dns::ObtainLimits::default(),
         )
         .await
         .expect("obtain the TLS-ALPN-01 control-plane cert against Pebble (validated on the edge)");
@@ -2837,11 +2837,60 @@ mod tests {
             "a real Pebble-issued chain for the TLS-ALPN-01 control-plane domain"
         );
 
+        // cert-acquisition P1 — ISOLATION through the REAL `obtain_or_load_with` against Pebble: a
+        // good domain (its DNS-01 challenge CAN be presented) alongside a doomed domain (its
+        // challenge CANNOT — the provider refuses to publish the TXT, so Pebble validation fails).
+        // Driven exactly as the serve refresh loop drives it (continue-on-failure); the good cert
+        // must still be issued and the doomed domain merely skipped — one bad name never poisons the
+        // batch. This is the pebble-backed counterpart to the unit `collect_obtained` isolation test.
+        struct FailingProvider;
+        #[async_trait]
+        impl DnsProvider for FailingProvider {
+            async fn upsert(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Err(DnsError::Backend(
+                    "isolation test: this domain's challenge cannot be presented".to_string(),
+                ))
+            }
+            async fn delete(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Ok(())
+            }
+        }
+        let good_provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+        let bad_provider: Arc<dyn DnsProvider> = Arc::new(FailingProvider);
+        const ISO_GOOD: &str = "iso-good.cp.test";
+        const ISO_DOOMED: &str = "iso-doomed.cp.test";
+        let mut served = Vec::new();
+        for (name, prov) in [(ISO_GOOD, &good_provider), (ISO_DOOMED, &bad_provider)] {
+            // Continue-on-failure — mirrors `serve::collect_obtained`.
+            if let Ok(cert) = crate::acme_dns::obtain_or_load_with(
+                name,
+                &base,
+                prov.as_ref(),
+                &dir,
+                control_plane.solver_for(name),
+                crate::acme_dns::ObtainLimits::default(),
+            )
+            .await
+            {
+                served.push((name, cert));
+            }
+        }
+        let served_names: Vec<&str> = served.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            served_names,
+            vec![ISO_GOOD],
+            "ISOLATION: a domain whose challenge can't be presented must NOT drop the good \
+             domain's cert (one bad name never poisons the batch)"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
         println!(
-            "CONTROL-PLANE DUAL-CHALLENGE LIVE GATE OK: `{DNS_DOMAIN}` issued via DNS-01 and \
-             `{ALPN_DOMAIN}` issued via TLS-ALPN-01 (validated on the node's own :443 edge), both \
-             through the per-domain control-plane routing (Concept 1)"
+            "CONTROL-PLANE DUAL-CHALLENGE + ISOLATION LIVE GATE OK: `{DNS_DOMAIN}` issued via \
+             DNS-01 and `{ALPN_DOMAIN}` via TLS-ALPN-01 (validated on the node's own :443 edge); \
+             and `{ISO_GOOD}` was still issued while `{ISO_DOOMED}` (un-presentable challenge) was \
+             isolated and skipped"
         );
     }
 }

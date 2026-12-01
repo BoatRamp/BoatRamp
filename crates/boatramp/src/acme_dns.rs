@@ -64,6 +64,12 @@ pub enum Error {
         domain: String,
         retry_after_secs: u64,
     },
+    /// An obtain for `domain` was skipped because this refresh pass has reached its global obtain
+    /// cap (cert-acquisition P1 — account-level flood backstop, MEDIUM-2). Like
+    /// [`Error::Quarantined`] this is NOT a hard failure: the caller logs it and serves the other
+    /// domains; the domain is retried on the next pass (with a fresh budget).
+    #[error("obtain for {domain} skipped: per-pass obtain cap reached")]
+    ObtainDeferred { domain: String },
 }
 
 /// `acme_dns` module result; `Err` is [`Error`].
@@ -575,6 +581,46 @@ fn load_fresh(cache_dir: &Path, domain: &str) -> Result<Option<IssuedCert>> {
     }))
 }
 
+/// Treat a cached cert as *servable* (usable as the renewal-failure fallback) until this long after
+/// issuance — the assumed cert lifetime, with a safety margin below the CA's real validity so we
+/// never serve an actually-expired cert. Let's Encrypt certs live ~90 days; 89 days leaves a ~1-day
+/// margin. MUST exceed [`RENEW_AFTER_SECS`] (renewal starts at 60d) so there is a real fallback
+/// window (60d..89d). Matches the assumed-lifetime heuristic the rest of the stack already uses
+/// (the on-demand + cluster stores both stamp an assumed expiry rather than parsing `notAfter`); a
+/// cert-acquisition follow-up can switch all three to the parsed real `notAfter` together if a CA
+/// shortens lifetimes (tracked in PLAN-cert-acquisition.md).
+#[cfg(feature = "acme-dns")]
+const SERVABLE_AFTER_SECS: u64 = 89 * 24 * 3600;
+
+/// Load a cached cert for `domain` iff it exists and is **still within its assumed validity**
+/// ([`SERVABLE_AFTER_SECS`]) — *regardless of the renewal threshold* (cert-acquisition P1
+/// hardening, HIGH-1). [`load_fresh`] returns `None` once a cert crosses [`RENEW_AFTER_SECS`] (60d,
+/// triggering re-issuance), but the cert stays usable for weeks more. If that re-issuance then
+/// *fails*, [`obtain_or_load_with`] serves THIS still-valid cert rather than EVICTING the domain —
+/// dropping a usable cert on a transient obtain blip is exactly the batch-poisoning outage class P1
+/// closes. Returns `None` when absent or past the assumed lifetime (the caller then correctly drops
+/// the domain — nothing servable). Same stamp/heuristic model as [`load_fresh`], just a later
+/// horizon.
+#[cfg(feature = "acme-dns")]
+fn load_servable(cache_dir: &Path, domain: &str) -> Result<Option<IssuedCert>> {
+    let (cert_p, key_p, stamp_p) = cache_paths(cache_dir, domain);
+    if !cert_p.exists() || !key_p.exists() || !stamp_p.exists() {
+        return Ok(None);
+    }
+    let issued_at: u64 = std::fs::read_to_string(&stamp_p)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    // Past the assumed lifetime → treat as expired; don't serve a likely-dead cert.
+    if now_unix().saturating_sub(issued_at) >= SERVABLE_AFTER_SECS {
+        return Ok(None);
+    }
+    Ok(Some(IssuedCert {
+        certificate_pem: std::fs::read_to_string(&cert_p)?,
+        private_key_pem: std::fs::read_to_string(&key_p)?,
+    }))
+}
+
 /// Per-domain ACME-obtain cooldown (cert-acquisition P1 — rate-limit awareness). After a failed
 /// *obtain* for a domain, further obtains are held off for [`COOLDOWN_SECS`], so a persistently
 /// un-validatable name (e.g. a mesh-only name mistakenly added to the control-plane set) is retried
@@ -605,7 +651,7 @@ impl CertCooldown {
     pub(crate) fn blocked(&self, domain: &str) -> Option<u64> {
         let now = now_unix();
         let guard = self.failures.lock().unwrap();
-        guard.get(domain).and_then(|&last| {
+        guard.get(&canon_domain(domain)).and_then(|&last| {
             let ready = last.saturating_add(COOLDOWN_SECS);
             (ready > now).then_some(ready - now)
         })
@@ -616,13 +662,84 @@ impl CertCooldown {
         self.failures
             .lock()
             .unwrap()
-            .insert(domain.to_string(), now_unix());
+            .insert(canon_domain(domain), now_unix());
     }
 
     /// Clear `domain`'s cooldown (a successful obtain or a fresh cache hit).
     pub(crate) fn clear(&self, domain: &str) {
-        self.failures.lock().unwrap().remove(domain);
+        self.failures.lock().unwrap().remove(&canon_domain(domain));
     }
+}
+
+/// Canonical form of a DNS name for keying (LOW-4): DNS names are case-insensitive (ASCII), so a
+/// mixed-case duplicate must map to one key — otherwise `Mail.EXAMPLE.com` and `mail.example.com`
+/// would get independent cooldown windows (and `server_domains` would double the obtain). Matches
+/// the lowercasing `server_domains` applies to the served set.
+#[cfg(feature = "acme-dns")]
+fn canon_domain(domain: &str) -> String {
+    domain.to_ascii_lowercase()
+}
+
+/// The maximum number of *actual CA obtains* a single refresh pass attempts (cert-acquisition P1
+/// hardening, MEDIUM-2 — account-level flood backstop). Cached/fresh domains short-circuit at
+/// [`load_fresh`] and cost no budget, so this caps only genuine CA round-trips. Generous enough
+/// that no realistic node hits it on a cold start (a handful of control-plane names), low enough
+/// that a fat-fingered list of many *new* names can't burst the CA's account-level new-order /
+/// failed-validation limits in one pass (Let's Encrypt ~300 new orders / 3h / account; two boot
+/// passes of 50 stay well under). The per-domain [`CertCooldown`] is the primary throttle; this is
+/// the global backstop. NOTE: this is a *soft* defer today (control-plane names are operator-set +
+/// static); it MUST become a blocking admission gate once a phase lets a dynamic/remote source add
+/// control-plane names (tracked in PLAN-cert-acquisition.md).
+#[cfg(feature = "acme-dns")]
+pub(crate) const MAX_OBTAINS_PER_PASS: usize = 50;
+
+/// A per-pass budget of actual CA obtains (cert-acquisition P1 hardening, MEDIUM-2). Created fresh
+/// each refresh pass; shared (cheap `Arc` clone) across that pass's per-domain obtains so a
+/// concurrent cluster refresh and a sequential single-node refresh both honor one global cap.
+#[cfg(feature = "acme-dns")]
+#[derive(Clone)]
+pub(crate) struct ObtainBudget {
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ObtainBudget {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(max)),
+        }
+    }
+
+    /// Atomically consume one obtain: `true` if one was available (proceed with the CA call),
+    /// `false` if the pass's cap is exhausted (defer this domain to the next pass, serving a
+    /// still-valid cached cert if one exists). A compare-exchange loop (portable across toolchains;
+    /// no deprecated `fetch_update`): decrement only while positive.
+    pub(crate) fn try_take(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut cur = self.remaining.load(SeqCst);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match self
+                .remaining
+                .compare_exchange_weak(cur, cur - 1, SeqCst, SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// The optional rate-limit context threaded into an obtain (cert-acquisition P1): the cross-pass
+/// per-domain [`CertCooldown`] and the per-pass global [`ObtainBudget`]. Both optional — the
+/// one-shot CLI / live-gate path passes neither (`ObtainLimits::default()`).
+#[cfg(feature = "acme-dns")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ObtainLimits<'a> {
+    pub(crate) cooldown: Option<&'a CertCooldown>,
+    pub(crate) budget: Option<&'a ObtainBudget>,
 }
 
 fn write_cache(cache_dir: &Path, domain: &str, cert: &IssuedCert) -> Result<()> {
@@ -772,14 +889,14 @@ pub async fn obtain_or_load(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
 ) -> Result<IssuedCert> {
-    // No cooldown on the CLI/live-gate path (single explicit obtain, not a shared refresh loop).
+    // No cooldown/budget on the CLI/live-gate path (single explicit obtain, not a shared refresh loop).
     obtain_or_load_with(
         domain,
         base,
         provider,
         cache_dir,
         ControlPlaneSolver::Dns01,
-        None,
+        ObtainLimits::default(),
     )
     .await
 }
@@ -797,27 +914,57 @@ pub(crate) async fn obtain_or_load_with(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
     solver: ControlPlaneSolver,
-    // P1 rate-limit awareness: an optional shared per-domain obtain cooldown. `None` on the one-shot
-    // CLI/live-gate path; `Some` on the serve refresh loop so a persistently-failing name isn't
-    // re-attempted every pass. Only the OBTAIN below is gated — the cache hit above always serves.
-    cooldown: Option<&CertCooldown>,
+    // P1 rate-limit awareness: the optional per-domain cooldown + per-pass obtain budget. Empty
+    // (`ObtainLimits::default()`) on the one-shot CLI / live-gate path; populated on the serve
+    // refresh loop. Only the OBTAIN below is gated — a fresh cache hit above always serves.
+    limits: ObtainLimits<'_>,
 ) -> Result<IssuedCert> {
     if let Some(cert) = load_fresh(cache_dir, domain)? {
         tracing::info!(domain, "using cached certificate");
         // A healthy (cached) domain clears any stale cooldown from an earlier transient failure.
-        if let Some(cd) = cooldown {
+        if let Some(cd) = limits.cooldown {
             cd.clear(domain);
         }
         return Ok(cert);
     }
-    // No fresh cert — an obtain is needed. Hold off if this name is still cooling down after a recent
-    // failure (never re-hit the CA inside the window — the rate-limit caveat). Not a hard error; the
-    // caller skips this domain and keeps serving the others.
-    if let Some(cd) = cooldown {
+    // No fresh cert — a renewal/issuance is needed. Load any still-VALID (not-yet-expired) cached
+    // cert up front: if the obtain can't proceed or fails below, we serve THIS rather than evict a
+    // usable cert (HIGH-1 — a transient obtain blip, a cooldown window, or a hit obtain cap must not
+    // drop a domain that already has a valid cert). `None` only when nothing valid is on disk.
+    let servable = load_servable(cache_dir, domain)?;
+    // (1) Per-domain cooldown: inside the backoff window after a recent failure, don't re-hit the CA.
+    if let Some(cd) = limits.cooldown {
         if let Some(retry_after_secs) = cd.blocked(domain) {
+            if let Some(cert) = servable {
+                tracing::info!(
+                    domain,
+                    retry_after_secs,
+                    "obtain cooling down after a recent failure; serving the still-valid cached \
+                     cert, renewal deferred"
+                );
+                return Ok(cert);
+            }
             return Err(Error::Quarantined {
                 domain: domain.to_string(),
                 retry_after_secs,
+            });
+        }
+    }
+    // (2) Per-pass global obtain budget: once a pass has made its cap of CA calls, defer the rest
+    // (account-level flood backstop). A still-valid cached cert keeps serving; a never-issued
+    // domain is skipped until the next pass's fresh budget.
+    if let Some(b) = limits.budget {
+        if !b.try_take() {
+            if let Some(cert) = servable {
+                tracing::info!(
+                    domain,
+                    "per-pass obtain cap reached; serving the still-valid cached cert, renewal \
+                     deferred"
+                );
+                return Ok(cert);
+            }
+            return Err(Error::ObtainDeferred {
+                domain: domain.to_string(),
             });
         }
     }
@@ -865,13 +1012,26 @@ pub(crate) async fn obtain_or_load_with(
     let cert = match obtained {
         Ok(cert) => cert,
         Err(err) => {
-            if let Some(cd) = cooldown {
+            if let Some(cd) = limits.cooldown {
                 cd.record_failure(domain);
+            }
+            // HIGH-1: the obtain failed, but if a still-valid cert is on disk, serve it rather than
+            // dropping the domain — renewal simply retries next pass (throttled by the cooldown
+            // just recorded). Only a domain with NOTHING valid propagates the error (the caller
+            // then skips it — the correct init/never-issued case).
+            if let Some(cert) = servable {
+                tracing::warn!(
+                    domain,
+                    error = %err,
+                    "control-plane cert obtain FAILED; serving the still-valid cached cert, renewal \
+                     deferred (will retry after the cooldown window)"
+                );
+                return Ok(cert);
             }
             return Err(err);
         }
     };
-    if let Some(cd) = cooldown {
+    if let Some(cd) = limits.cooldown {
         cd.clear(domain);
     }
     // A genuine CA issuance/renewal (cache hits returned above) — count it for
@@ -885,11 +1045,20 @@ pub(crate) async fn obtain_or_load_with(
 /// `--acme-domain` apex, plus its `*.deploy.<host>` wildcard when preview TLS
 /// is on. The pattern and the certified domain are the same string.
 pub fn server_domains(acme_domains: &[String], wildcard_preview: bool) -> Vec<String> {
-    let mut out = Vec::new();
+    // Canonicalize (lowercase) and dedupe (LOW-4): DNS names are case-insensitive, so a mixed-case
+    // or repeated `--acme-domain` must not double an obtain or split a cooldown key. Order of first
+    // appearance is preserved.
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for domain in acme_domains {
-        out.push(domain.clone());
+        let mut candidates = vec![domain.to_ascii_lowercase()];
         if wildcard_preview {
-            out.push(preview_wildcard(domain));
+            candidates.push(preview_wildcard(domain).to_ascii_lowercase());
+        }
+        for d in candidates {
+            if seen.insert(d.clone()) {
+                out.push(d);
+            }
         }
     }
     out
@@ -1328,6 +1497,249 @@ mod tests {
         assert!(
             cd.blocked("bad.example").is_none(),
             "clear() (a success or cache hit) must lift the cooldown"
+        );
+    }
+
+    // ---- cert-acquisition P1 hardening (HIGH-1 servable fallback, MEDIUM-2 budget, LOW-4) --------
+
+    /// A unique RAII scratch cert-cache dir (`tempfile` isn't a dep of this crate). Removed on drop,
+    /// even on panic. `seed_cert` writes a cached cert whose issuance stamp is `age_secs` in the
+    /// past, so `load_fresh`/`load_servable` see a cert of a controlled age (the content is opaque —
+    /// the servable check is stamp-based, like `load_fresh`).
+    #[cfg(feature = "acme-dns")]
+    struct ScratchDir(PathBuf);
+    #[cfg(feature = "acme-dns")]
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "boatramp-acme-{tag}-{}-{}",
+                std::process::id(),
+                now_unix()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn seed_cert(&self, domain: &str, age_secs: u64, tag: &str) {
+            let (cert_p, key_p, stamp_p) = cache_paths(&self.0, domain);
+            std::fs::create_dir_all(cert_p.parent().unwrap()).unwrap();
+            std::fs::write(&cert_p, format!("CERT-{tag}")).unwrap();
+            std::fs::write(&key_p, format!("KEY-{tag}")).unwrap();
+            std::fs::write(&stamp_p, now_unix().saturating_sub(age_secs).to_string()).unwrap();
+        }
+    }
+    #[cfg(feature = "acme-dns")]
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An ACME base pointing at an unreachable directory (loopback port 1 → connection refused
+    /// immediately), so a real `obtain_or_load_with` obtain genuinely FAILS fast without a live CA.
+    #[cfg(feature = "acme-dns")]
+    fn unreachable_base() -> CertRequest {
+        CertRequest {
+            directory_url: "http://127.0.0.1:1/dir".to_string(),
+            contact_email: None,
+            domains: Vec::new(),
+            dns_ttl: 1,
+            propagation_wait: std::time::Duration::from_millis(0),
+            propagation_poll_interval: std::time::Duration::from_millis(1),
+            timeout: std::time::Duration::from_secs(5),
+            extra_root_ca: None,
+        }
+    }
+
+    // HIGH-1: once a cert passes the 60d renew threshold, `load_fresh` returns None (reissue) but
+    // `load_servable` keeps serving it until the 89d assumed-lifetime horizon (the renewal-failure
+    // fallback window); past the horizon it too returns None (nothing servable).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn load_servable_serves_past_renew_but_drops_past_lifetime() {
+        let s = ScratchDir::new("servable");
+        s.seed_cert("stale.example", 61 * 24 * 3600, "stale"); // past renew, inside 89d
+        assert!(
+            load_fresh(&s.0, "stale.example").unwrap().is_none(),
+            "a 61-day-old cert is past the renew threshold (load_fresh = None)"
+        );
+        assert_eq!(
+            load_servable(&s.0, "stale.example")
+                .unwrap()
+                .map(|c| c.certificate_pem),
+            Some("CERT-stale".to_string()),
+            "a 61-day-old cert is still servable as the renewal-failure fallback"
+        );
+        s.seed_cert("dead.example", 90 * 24 * 3600, "dead"); // past the 89d horizon
+        assert!(
+            load_servable(&s.0, "dead.example").unwrap().is_none(),
+            "a 90-day-old cert is past the assumed lifetime and must NOT be served"
+        );
+    }
+
+    // HIGH-1 must-fix: a renewal-pass OBTAIN FAILURE for a domain that still holds a valid
+    // (past-renew, not-expired) cert must SERVE that cert, not evict it. Drives the REAL
+    // `obtain_or_load_with` against an unreachable ACME directory so the obtain genuinely fails.
+    // RED before the servable fallback — the obtain error would propagate and the domain be dropped
+    // (the batch-poisoning outage class).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_or_load_with_serves_stale_valid_cert_when_the_obtain_fails() {
+        let s = ScratchDir::new("fallback");
+        s.seed_cert("blog.example", 61 * 24 * 3600, "blog");
+        let provider = ManualDnsProvider::new(); // never reached — obtain fails at the directory fetch
+        let base = unreachable_base();
+        let cooldown = CertCooldown::new();
+        let got = obtain_or_load_with(
+            "blog.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: None,
+            },
+        )
+        .await
+        .expect("a failed renewal must fall back to the still-valid cached cert, not error");
+        assert_eq!(got.certificate_pem, "CERT-blog");
+        assert!(
+            cooldown.blocked("blog.example").is_some(),
+            "the failed obtain must still record a cooldown even though we served the cached cert"
+        );
+    }
+
+    // HIGH-1 corollary: an obtain failure for a domain with NOTHING servable (never issued) correctly
+    // DROPS it (propagates a genuine error, not a defer) — the init/never-issued case the isolation
+    // loop then skips.
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_or_load_with_drops_domain_when_obtain_fails_and_nothing_cached() {
+        let s = ScratchDir::new("nocache");
+        let provider = ManualDnsProvider::new();
+        let base = unreachable_base();
+        let cooldown = CertCooldown::new();
+        // `IssuedCert` isn't `Debug`, so match rather than `expect_err`.
+        let Err(err) = obtain_or_load_with(
+            "new.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: None,
+            },
+        )
+        .await
+        else {
+            panic!("with no cached cert, a failed obtain must propagate (the domain is dropped)");
+        };
+        assert!(
+            !matches!(
+                err,
+                Error::Quarantined { .. } | Error::ObtainDeferred { .. }
+            ),
+            "a first-time obtain failure is a real error, not a defer: {err}"
+        );
+        assert!(
+            cooldown.blocked("new.example").is_some(),
+            "the failure arms the cooldown"
+        );
+    }
+
+    // MEDIUM-2: the per-pass budget gates ACTUAL CA obtains. A 0 budget defers an obtain — served
+    // from a still-valid cached cert if present, else `ObtainDeferred` (never a CA call).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_budget_defers_obtains_when_exhausted() {
+        let s = ScratchDir::new("budget");
+        let provider = ManualDnsProvider::new();
+        let base = unreachable_base();
+        let budget = ObtainBudget::new(0);
+
+        // (a) No cached cert → deferred (ObtainDeferred), NOT the unreachable-directory error (which
+        //     proves no CA call was attempted once the budget was exhausted).
+        let Err(err) = obtain_or_load_with(
+            "fresh.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: None,
+                budget: Some(&budget),
+            },
+        )
+        .await
+        else {
+            panic!("a 0 budget must defer the obtain");
+        };
+        assert!(
+            matches!(err, Error::ObtainDeferred { .. }),
+            "expected a budget-exhausted defer, got {err}"
+        );
+
+        // (b) A still-valid cached cert → served despite the exhausted budget (renewal deferred).
+        s.seed_cert("served.example", 61 * 24 * 3600, "served");
+        let got = obtain_or_load_with(
+            "served.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: None,
+                budget: Some(&budget),
+            },
+        )
+        .await
+        .expect("an exhausted budget still serves a valid cached cert");
+        assert_eq!(got.certificate_pem, "CERT-served");
+    }
+
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn obtain_budget_try_take_counts_down() {
+        let b = ObtainBudget::new(2);
+        assert!(b.try_take());
+        assert!(b.try_take());
+        assert!(!b.try_take(), "the 3rd take on a budget of 2 must fail");
+    }
+
+    // LOW-4: the cooldown keys on the canonical (lowercased) domain, so a mixed-case name shares one
+    // window with its canonical form (no per-case bypass).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn cert_cooldown_canonicalizes_domain_case() {
+        let cd = CertCooldown::new();
+        cd.record_failure("API.Example.COM");
+        assert!(
+            cd.blocked("api.example.com").is_some(),
+            "a mixed-case failure must block the canonical (lowercase) form"
+        );
+        cd.clear("Api.Example.Com");
+        assert!(
+            cd.blocked("api.example.com").is_none(),
+            "clear() must lift the window regardless of case"
+        );
+    }
+
+    // LOW-4: server_domains lowercases and dedupes, so a mixed-case or repeated `--acme-domain`
+    // can't double an obtain or split a cooldown key.
+    #[test]
+    fn server_domains_lowercases_and_dedupes() {
+        let got = server_domains(
+            &[
+                "Mail.Example.COM".to_string(),
+                "mail.example.com".to_string(),
+                "other.test".to_string(),
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec!["mail.example.com".to_string(), "other.test".to_string()]
         );
     }
 
