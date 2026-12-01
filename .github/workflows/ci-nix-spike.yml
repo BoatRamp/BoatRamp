@@ -26,6 +26,10 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # Cap concurrency so wall-clock-timing tests (e.g. the drain-backstop gate) aren't
+      # starved by 4 parallel musl builds sharing the VM — a timing-fragile test flaked
+      # under full 4-way contention. control-8b will retune per-runner cores/count.
+      max-parallel: 2
       matrix:
         check:
           - test-lean
