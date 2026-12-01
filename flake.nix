@@ -357,13 +357,20 @@
           # seam, with the test's own success marker asserted (anti-silent-skip). All run a
           # real embedded libsql engine — sandbox-safe (no daemon/network/real-DB).
           mkMuslScopedTest =
-            { cargoSelect, testFilter ? "", assertMarker ? "", testCountFloor ? null }:
+            {
+              cargoSelect,
+              testFilter ? "",
+              assertMarker ? "",
+              assertMarkers ? [ ],
+              testCountFloor ? null,
+            }:
             pkgs.callPackage ./nix/check-musl.nix {
               inherit
                 craneLib
                 cargoSelect
                 testFilter
                 assertMarker
+                assertMarkers
                 testCountFloor
                 ;
               src = workspaceSrc;
@@ -424,6 +431,23 @@
             cargoSelect = "-p boatramp-handlers --features sql";
             testFilter = "scoped_unscoped_write_cross_surface_gate -- --nocapture";
             assertMarker = "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK";
+          };
+          # test-ondemand-tls group (server-features sub-gates under acme-dns,cluster — a
+          # feature set the union doesn't carry): the on-demand abuse gate + the listener
+          # composite, one invocation, BOTH markers asserted (grouped multi-marker check).
+          boatrampMuslOnDemandTlsGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp --features acme-dns,cluster";
+            testFilter = "on_demand_tls::tests::on_demand_abuse_gate acme_dns::tests::listener_composite -- --nocapture";
+            assertMarkers = [
+              "ON-DEMAND ABUSE GATE OK"
+              "LISTENER ON-DEMAND TLS COMPOSITE OK"
+            ];
+          };
+          # test-tcp-listener gate (server-features sub-gate under the tcp-listener feature).
+          boatrampMuslTcpListenerGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features tcp-listener";
+            testFilter = "tcp_listener_dispatch_gate -- --nocapture";
+            assertMarker = "TCP-LISTENER DISPATCH OK";
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1190,6 +1214,8 @@
             test-handlers = boatrampMuslHandlersTest;
             test-orm-tenancy = boatrampMuslOrmTenancyTest;
             test-handlers-sql = boatrampMuslHandlersSqlGate;
+            test-ondemand-tls = boatrampMuslOnDemandTlsGate;
+            test-tcp-listener = boatrampMuslTcpListenerGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

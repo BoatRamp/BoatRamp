@@ -75,6 +75,8 @@ jobs:
           - test-rawsql-own-confinement
           - test-orm-tenancy
           - test-handlers-sql
+          - test-ondemand-tls
+          - test-tcp-listener
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)

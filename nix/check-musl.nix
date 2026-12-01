@@ -75,6 +75,11 @@
   # / `#[cfg]` mistake that silently drops a whole module shrinks the count and FAILS the gate
   # instead of passing quietly (how the GraphQL surface once went dark). null ⇒ no floor.
   testCountFloor ? null,
+  # SCOPED test: a LIST of success markers, each of which must appear in the run log — for a
+  # GROUPED check that runs several named sub-gates in one `cargo test` invocation (several
+  # test-name filters in `testFilter`). Every marker is asserted; a missing one (a skipped or
+  # failed gate in the group) fails the build. Complements single `assertMarker`.
+  assertMarkers ? [ ],
 }:
 let
   target = "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
@@ -177,6 +182,12 @@ let
             exit 1
           }
         ''}
+        ${lib.concatMapStringsSep "\n" (m: ''
+          grep -qF ${lib.escapeShellArg m} "$TMPDIR/test.log" || {
+            echo "ASSERT FAILED: grouped success marker ${lib.escapeShellArg m} absent — a sub-gate in this group was skipped or failed" >&2
+            exit 1
+          }
+        '') assertMarkers}
         ${lib.optionalString (testCountFloor != null) ''
           # Anti-silent-drop tripwire (mirrors ci.yml's test-count-baseline). `-- --list`
           # re-enumerates the already-built test binaries (no recompile); count the SAME way
