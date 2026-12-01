@@ -1,0 +1,54 @@
+# Release-critical DNS-01 live gate for v0.77.0's cert-acquisition feature, pulled forward as
+# the first Phase-B live gate. Runs the `#[ignore]`d control_plane_dual_challenge_against_pebble
+# e2e against a REAL local Pebble CA on the self-hosted pool (Linux + nix dev shell provides
+# pebble + pebble-challtestsrv). Per ignore-gated-tests-not-evidence, the dns01 cert_source can
+# only ship if this runs GREEN — asserted on the success marker, not eyeballed.
+#
+# Pinned to the exact cert tip (not the branch ref) so the gate tests precisely what ships.
+name: cert-pebble-gate
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [feat/ci-cutover]
+    paths: [.github/workflows/cert-pebble-gate.yml]
+
+concurrency:
+  group: cert-pebble-gate
+  cancel-in-progress: true
+
+jobs:
+  pebble:
+    name: "cert dns01 + BYOCert + isolation live gate (pebble)"
+    runs-on: [self-hosted, boatramp-ci, cpu4]
+    timeout-minutes: 120
+    steps:
+      - name: Check out the cert-acquisition tip under test
+        uses: actions/checkout@v5
+        with:
+          ref: 0d7f3880a375694d8c1aa02fd280706b7a083240
+
+      - name: Guard — assert the exact commit under test
+        run: |
+          got=$(git rev-parse HEAD)
+          want=0d7f3880a375694d8c1aa02fd280706b7a083240
+          [ "$got" = "$want" ] || { echo "::error::expected $want, got $got" >&2; exit 1; }
+
+      - name: Wire the in-VM attic cache
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: dns01 cert_source + BYOCert + per-source isolation e2e against Pebble
+        run: |
+          set -o pipefail
+          # The nix dev shell puts pebble + pebble-challtestsrv (>=2.10) on PATH; the test
+          # self-spawns them and binds local ports. --ignored runs the gated test.
+          nix develop -c bash -c 'cargo test -p boatramp --features acme-dns control_plane_dual_challenge_against_pebble -- --ignored --nocapture' 2>&1 | tee pebble.log
+          # Hard success-marker gate: a silent skip (pebble absent) prints a "skipping" line and
+          # NOT this marker, so the grep fails the job rather than passing quietly.
+          grep -q 'CONTROL-PLANE DUAL-CHALLENGE + ISOLATION LIVE GATE OK' pebble.log || {
+            echo "::error::pebble dual-challenge live gate marker absent — the dns01 cert_source / BYOCert / isolation e2e did not pass (or was skipped)" >&2
+            exit 1
+          }
+          echo "pebble dns01 + BYOCert + isolation live gate: GREEN"
