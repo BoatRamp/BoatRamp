@@ -55,6 +55,11 @@
   # Whole-workspace test: packages to exclude (route a daemon-dependent pkg to the VM path),
   # e.g. "--exclude boatramp-docker". Appended after `--workspace`.
   excludePackages ? "",
+  # Whole-workspace test: space-separated test names to `--skip` — for wall-clock-TIMING
+  # tests that flake under the pool's parallel-build contention (the hermetic crane check
+  # starves them). Route these to a non-contended tier (Phase-2 VM / nightly / lighthouse),
+  # matching how the sibling promote-splice gate was moved off the per-push gate.
+  skipTests ? "",
   # SCOPED test (null ⇒ whole-workspace): the `-p <pkg> --features <X>` selector shared by
   # the dep layer and the run stage, e.g. "-p boatramp-server --features handlers,oidc".
   cargoSelect ? null,
@@ -174,7 +179,7 @@ let
           --target ${target} \
           --workspace ${excludePackages} \
           ${cargoFeatures} \
-          --no-fail-fast
+          --no-fail-fast ${lib.optionalString (skipTests != "") "-- ${lib.concatMapStringsSep " " (t: "--skip ${t}") (lib.splitString " " skipTests)}"}
       '';
   resultMarker =
     if operation == "test" then "tests passed for ${target}" else "clippy clean for ${target} (${cargoFeatures})";
