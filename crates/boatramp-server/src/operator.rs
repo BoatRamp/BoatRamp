@@ -1465,6 +1465,12 @@ pub(super) struct BusQueuePolicyRequest {
     max_rate_per_sec: Option<u32>,
     #[serde(default)]
     max_unflushed: Option<usize>,
+    /// Per-bus-topic work-queue retention window (ms, time axis) override of the node default.
+    #[serde(default)]
+    retention_ms: Option<u64>,
+    /// Per-bus-topic work-queue retention cap (bytes, size axis) override of the node default.
+    #[serde(default)]
+    retention_bytes: Option<u64>,
 }
 
 /// Project-bus flow-control MUTATION (`POST …/bus/queue/policy`, write → `Project·Admin`): set a
@@ -1487,6 +1493,8 @@ pub(super) async fn operator_bus_queue_policy(
         max_depth: req.max_depth,
         max_rate_per_sec: req.max_rate_per_sec,
         max_unflushed: req.max_unflushed,
+        retention_ms: req.retention_ms,
+        retention_bytes: req.retention_bytes,
     };
     queue_policy_core(messaging.as_ref(), &namespaced, &site_req).await
 }
