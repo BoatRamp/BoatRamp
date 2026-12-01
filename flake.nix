@@ -452,6 +452,24 @@
             testFilter = "tcp_listener_dispatch_gate -- --nocapture";
             assertMarker = "TCP-LISTENER DISPATCH OK";
           };
+          # test-engine-gates group (server-features sub-gates under the engine feature): blob
+          # tenant-confinement + tcp-egress allowlist + dynamic connect-decision. (The union's
+          # blob_dimension0_gate marker is covered by test-server-features, not here.)
+          boatrampMuslEngineGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine";
+            testFilter = "-- blob_tenant_confinement_gate tcp_egress_allowlist_gate dynamic_connect_decision_gates_posture_ssrf_and_name --nocapture";
+            assertMarkers = [
+              "BLOB TENANT-CONFINEMENT OK"
+              "TCP-EGRESS ALLOWLIST OK"
+              "DYNAMIC EGRESS GATE OK"
+            ];
+          };
+          # test-session-egress gate (sub-gate under handlers,tcp-egress,session).
+          boatrampMuslSessionEgressGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,tcp-egress,session";
+            testFilter = "session_egress_parity_gate -- --nocapture";
+            assertMarker = "SESSION EGRESS PARITY OK";
+          };
 
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
@@ -1219,6 +1237,8 @@
             test-handlers-sql = boatrampMuslHandlersSqlGate;
             test-ondemand-tls = boatrampMuslOnDemandTlsGate;
             test-tcp-listener = boatrampMuslTcpListenerGate;
+            test-engine-gates = boatrampMuslEngineGates;
+            test-session-egress = boatrampMuslSessionEgressGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
