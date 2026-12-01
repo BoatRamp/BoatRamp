@@ -2794,6 +2794,7 @@ mod tests {
             crate::acme_dns::sni_resolver(Vec::new()).unwrap(),
             None,
             Some(control_plane.challenge_cache().clone()),
+            None,
         ));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", TLS_ALPN_PORT))
             .await
@@ -2884,6 +2885,50 @@ mod tests {
             "ISOLATION: a domain whose challenge can't be presented must NOT drop the good \
              domain's cert (one bad name never poisons the batch)"
         );
+
+        // cert-acquisition P2: an explicit DNS-01 `cert_source` obtains its cert via the SAME pebble
+        // provider (independent of the --acme-domain batch), alongside a BYOCert source — both served
+        // from the one `ExplicitCertSources` handle. Proves the real DNS-01 source path end-to-end and
+        // that a BYOCert source serves its static cert; one failing never drops the other.
+        {
+            use boatramp_node::config::CertSourceConfig;
+            let byo_kp =
+                rcgen::generate_simple_self_signed(vec!["byo.cp.test".to_string()]).unwrap();
+            let byo_cert = dir.join("byo.pem");
+            let byo_key = dir.join("byo.key");
+            std::fs::write(&byo_cert, byo_kp.cert.pem()).unwrap();
+            std::fs::write(&byo_key, byo_kp.key_pair.serialize_pem()).unwrap();
+            let mut sources_cfg = std::collections::BTreeMap::new();
+            sources_cfg.insert("src-dns.cp.test".to_string(), CertSourceConfig::Dns01);
+            sources_cfg.insert(
+                "byo.cp.test".to_string(),
+                CertSourceConfig::Byocert {
+                    cert_file: byo_cert,
+                    key_file: byo_key,
+                },
+            );
+            let sources = crate::acme_dns::ExplicitCertSources::from_config(&sources_cfg).unwrap();
+            let p2_provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+                client: reqwest::Client::new(),
+            });
+            sources
+                .refresh(
+                    p2_provider.as_ref(),
+                    &base,
+                    &dir,
+                    crate::acme_dns::ObtainLimits::default(),
+                )
+                .await;
+            let node = sources.node_source();
+            assert!(
+                node.resolve_sni("src-dns.cp.test").is_some(),
+                "the DNS-01 cert_source obtained a real cert via its provider (independent of the batch)"
+            );
+            assert!(
+                node.resolve_sni("byo.cp.test").is_some(),
+                "the BYOCert cert_source serves its static cert"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         println!(

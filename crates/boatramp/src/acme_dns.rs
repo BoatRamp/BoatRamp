@@ -933,40 +933,39 @@ pub(crate) async fn obtain_or_load_with(
     // drop a domain that already has a valid cert). `None` only when nothing valid is on disk.
     let servable = load_servable(cache_dir, domain)?;
     // (1) Per-domain cooldown: inside the backoff window after a recent failure, don't re-hit the CA.
-    if let Some(cd) = limits.cooldown {
-        if let Some(retry_after_secs) = cd.blocked(domain) {
-            if let Some(cert) = servable {
-                tracing::info!(
-                    domain,
-                    retry_after_secs,
-                    "obtain cooling down after a recent failure; serving the still-valid cached \
-                     cert, renewal deferred"
-                );
-                return Ok(cert);
-            }
-            return Err(Error::Quarantined {
-                domain: domain.to_string(),
+    if let Some(cd) = limits.cooldown
+        && let Some(retry_after_secs) = cd.blocked(domain)
+    {
+        if let Some(cert) = servable {
+            tracing::info!(
+                domain,
                 retry_after_secs,
-            });
+                "obtain cooling down after a recent failure; serving the still-valid cached cert, \
+                 renewal deferred"
+            );
+            return Ok(cert);
         }
+        return Err(Error::Quarantined {
+            domain: domain.to_string(),
+            retry_after_secs,
+        });
     }
     // (2) Per-pass global obtain budget: once a pass has made its cap of CA calls, defer the rest
     // (account-level flood backstop). A still-valid cached cert keeps serving; a never-issued
     // domain is skipped until the next pass's fresh budget.
-    if let Some(b) = limits.budget {
-        if !b.try_take() {
-            if let Some(cert) = servable {
-                tracing::info!(
-                    domain,
-                    "per-pass obtain cap reached; serving the still-valid cached cert, renewal \
-                     deferred"
-                );
-                return Ok(cert);
-            }
-            return Err(Error::ObtainDeferred {
-                domain: domain.to_string(),
-            });
+    if let Some(b) = limits.budget
+        && !b.try_take()
+    {
+        if let Some(cert) = servable {
+            tracing::info!(
+                domain,
+                "per-pass obtain cap reached; serving the still-valid cached cert, renewal deferred"
+            );
+            return Ok(cert);
         }
+        return Err(Error::ObtainDeferred {
+            domain: domain.to_string(),
+        });
     }
     let request = CertRequest {
         directory_url: base.directory_url.clone(),
@@ -1385,14 +1384,18 @@ pub(crate) fn build_server_config_maybe_from_resolver(
     resolver: Arc<SniCertResolver>,
     on_demand: Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
     node_challenge: Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source resolver, layered IN FRONT (served first; a
+    // non-source name falls through unchanged). `None` ⇒ byte-for-byte-unchanged behaviour.
+    explicit: Option<&NodeCertSource>,
 ) -> rustls::ServerConfig {
     match (on_demand, node_challenge) {
         // The common DNS-01 edge with no on-demand engine and no control-plane TLS-ALPN-01 challenge:
-        // the static resolver alone with the serving ALPN (byte-for-byte unchanged).
+        // the static resolver alone with the serving ALPN (byte-for-byte unchanged when no explicit
+        // sources; with sources, the explicit tier wraps it in front).
         (None, None) => {
             let mut config = rustls::ServerConfig::builder()
                 .with_no_client_auth()
-                .with_cert_resolver(resolver);
+                .with_cert_resolver(wrap_explicit(resolver, explicit));
             config.alpn_protocols = boatramp_server::alpn_h1_h2();
             config
         }
@@ -1414,7 +1417,7 @@ pub(crate) fn build_server_config_maybe_from_resolver(
                 catch_all_on_demand: catch_all,
                 node_challenge,
             });
-            let mut config = server_config_from(composite);
+            let mut config = server_config_from(wrap_explicit(composite, explicit));
             // The CA validates a control-plane TLS-ALPN-01 challenge with an `acme-tls/1` handshake; rustls
             // only NEGOTIATES that ALPN if the config advertises it. Add it ONLY when a control-plane
             // TLS-ALPN-01 tier is wired (so the common DNS-01 / on-demand edge ALPN is unchanged).
@@ -1426,6 +1429,20 @@ pub(crate) fn build_server_config_maybe_from_resolver(
     }
 }
 
+/// Layer the cert-acquisition-P2 explicit per-name sources IN FRONT of a base resolver: an
+/// explicit-source name is served its own cert, everything else falls through to `base` unchanged.
+/// `None` ⇒ the base resolver as-is (no wrapping, no behaviour change).
+#[cfg(feature = "acme-dns")]
+fn wrap_explicit(
+    base: Arc<dyn ResolvesServerCert>,
+    explicit: Option<&NodeCertSource>,
+) -> Arc<dyn ResolvesServerCert> {
+    match explicit {
+        Some(e) => Arc::new(ExplicitThenFallback::new(e.clone(), base)),
+        None => base,
+    }
+}
+
 /// The TCP + h3 edge configs from a **pre-built** static resolver (the renewal-safe shared-handle seam
 /// — see [`build_server_config_maybe_from_resolver`]). Both configs share the one resolver so they
 /// serve identical certs, and the TCP leg advertises `h2`/`http-1.1` while the h3 leg advertises `h3`.
@@ -1434,28 +1451,32 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
     resolver: Arc<SniCertResolver>,
     on_demand: Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
     node_challenge: Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source resolver, layered in front of BOTH legs.
+    explicit: Option<&NodeCertSource>,
 ) -> (rustls::ServerConfig, rustls::ServerConfig) {
     let serves_alpn_challenge = node_challenge.is_some();
+    let base: Arc<dyn ResolvesServerCert> = match (on_demand, node_challenge) {
+        (None, None) => resolver,
+        (on_demand, node_challenge) => {
+            let (od, catch_all) = match on_demand {
+                Some(r) => (r, true),
+                None => (crate::on_demand_tls::OnDemandResolver::dead(), false),
+            };
+            Arc::new(CompositeResolver {
+                static_resolver: resolver,
+                on_demand: od,
+                default_cert: None,
+                managed_names: Vec::new(),
+                node_certs: None,
+                catch_all_on_demand: catch_all,
+                node_challenge,
+            })
+        }
+    };
+    // Both the TCP and h3 legs serve the edge, so both get the explicit tier in front (shared handle).
+    let wrapped = wrap_explicit(base, explicit);
     let (tcp_resolver, h3_resolver): (Arc<dyn ResolvesServerCert>, Arc<dyn ResolvesServerCert>) =
-        match (on_demand, node_challenge) {
-            (None, None) => (resolver.clone(), resolver),
-            (on_demand, node_challenge) => {
-                let (od, catch_all) = match on_demand {
-                    Some(r) => (r, true),
-                    None => (crate::on_demand_tls::OnDemandResolver::dead(), false),
-                };
-                let composite: Arc<dyn ResolvesServerCert> = Arc::new(CompositeResolver {
-                    static_resolver: resolver,
-                    on_demand: od,
-                    default_cert: None,
-                    managed_names: Vec::new(),
-                    node_certs: None,
-                    catch_all_on_demand: catch_all,
-                    node_challenge,
-                });
-                (composite.clone(), composite)
-            }
-        };
+        (wrapped.clone(), wrapped);
     let mut tcp = server_config_from(tcp_resolver);
     // Only the TCP leg answers a control-plane TLS-ALPN-01 validation (it is a TCP/TLS challenge); the
     // h3/QUIC leg advertises `h3` alone, unchanged.
@@ -1467,6 +1488,172 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
         .with_cert_resolver(h3_resolver);
     h3.alpn_protocols = vec![b"h3".to_vec()];
     (tcp, h3)
+}
+
+// ---- cert-acquisition P2: explicit, independent per-name cert SOURCES ------------------------------
+
+/// A resolver that serves a name from the EXPLICIT per-name sources first (`[serve.cert_sources]` —
+/// BYOCert + isolated DNS-01, cert-acquisition P2), falling through to the node-default resolver for
+/// every other name. This is how an explicit source works under ANY `--tls` mode: it sits in FRONT of
+/// whatever the node default is — the rustls-acme TLS-ALPN-01 resolver under `--tls acme`, or the
+/// `:443` edge resolver under `--tls acme-dns`. An explicit name is served its own cert; a name with
+/// no explicit source falls through and is served exactly as before, so an absent/empty `cert_sources`
+/// is byte-for-byte unchanged.
+#[cfg(feature = "acme-dns")]
+#[derive(Debug)]
+pub(crate) struct ExplicitThenFallback {
+    explicit: NodeCertSource,
+    fallback: Arc<dyn ResolvesServerCert>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ExplicitThenFallback {
+    pub(crate) fn new(explicit: NodeCertSource, fallback: Arc<dyn ResolvesServerCert>) -> Self {
+        Self { explicit, fallback }
+    }
+}
+
+#[cfg(feature = "acme-dns")]
+impl ResolvesServerCert for ExplicitThenFallback {
+    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        // An explicit-source name is served its own cert; everything else falls through unchanged.
+        if let Some(sni) = client_hello.server_name()
+            && let Some(ck) = self.explicit.resolve_sni(sni)
+        {
+            return Some(ck);
+        }
+        self.fallback.resolve(client_hello)
+    }
+}
+
+/// The parsed, independent per-name cert SOURCES (`[serve.cert_sources]`, cert-acquisition P2) plus the
+/// hot-swappable [`NodeCertSource`] the edge serves them from. Each source is obtained/loaded on its
+/// OWN (continue-on-failure, the P1 isolation guarantee): one name's failure never affects another's
+/// cert. Built once, refreshed at init and on each pass; the shared `node` handle is wrapped in front
+/// of the node-default resolver via [`ExplicitThenFallback`] in both `--tls` serve paths.
+#[cfg(feature = "acme-dns")]
+#[derive(Clone)]
+pub(crate) struct ExplicitCertSources {
+    sources: Vec<(String, boatramp_node::config::CertSourceConfig)>,
+    node: NodeCertSource,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ExplicitCertSources {
+    /// Parse `[serve.cert_sources]` into the source set with an EMPTY initial resolver (populated by
+    /// the first [`refresh`](Self::refresh)). `None` when no sources are configured — the caller then
+    /// skips all P2 wiring (byte-for-byte-unchanged behaviour).
+    pub(crate) fn from_config(
+        cert_sources: &std::collections::BTreeMap<String, boatramp_node::config::CertSourceConfig>,
+    ) -> Option<Self> {
+        if cert_sources.is_empty() {
+            return None;
+        }
+        let sources = cert_sources
+            .iter()
+            .map(|(name, method)| (name.clone(), method.clone()))
+            .collect();
+        Some(Self {
+            sources,
+            // An empty entry set never fails to build.
+            node: NodeCertSource::new(sni_resolver(Vec::new()).expect("empty SNI resolver builds")),
+        })
+    }
+
+    /// The shared, hot-swappable handle the edge resolver wraps (see [`ExplicitThenFallback`]).
+    pub(crate) fn node_source(&self) -> NodeCertSource {
+        self.node.clone()
+    }
+
+    /// The configured source names (diagnostics / logging).
+    pub(crate) fn names(&self) -> Vec<&str> {
+        self.sources.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// Obtain/load EVERY source independently (continue-on-failure — one failing source never drops
+    /// the others), rebuild the SNI resolver from the successes, and hot-swap it into the shared
+    /// [`NodeCertSource`] (every reader picks it up on the next handshake). A BYOCert source reads its
+    /// static PEM (reloaded each pass — hot-reload); a DNS-01 source runs an isolated ACME DNS-01
+    /// obtain via `provider` (zone-routed), reusing the P1 cooldown + per-pass budget in `limits`.
+    /// Call once at init and again on each refresh pass.
+    pub(crate) async fn refresh(
+        &self,
+        provider: &dyn DnsProvider,
+        base: &CertRequest,
+        cache: &Path,
+        limits: ObtainLimits<'_>,
+    ) {
+        let mut entries: Vec<(String, IssuedCert)> = Vec::with_capacity(self.sources.len());
+        for (name, method) in &self.sources {
+            match method {
+                boatramp_node::config::CertSourceConfig::Byocert {
+                    cert_file,
+                    key_file,
+                } => match load_byocert(cert_file, key_file) {
+                    Ok(cert) => {
+                        tracing::info!(
+                            name,
+                            "cert-source byocert: serving the provided static cert"
+                        );
+                        entries.push((name.clone(), cert));
+                    }
+                    Err(err) => tracing::warn!(
+                        name, error = %err,
+                        "cert-source byocert FAILED to load; skipping this name (the other sources \
+                         are unaffected)"
+                    ),
+                },
+                boatramp_node::config::CertSourceConfig::Dns01 => {
+                    match obtain_or_load_with(
+                        name,
+                        base,
+                        provider,
+                        cache,
+                        ControlPlaneSolver::Dns01,
+                        limits,
+                    )
+                    .await
+                    {
+                        Ok(cert) => entries.push((name.clone(), cert)),
+                        Err(Error::Quarantined {
+                            retry_after_secs, ..
+                        }) => tracing::info!(
+                            name,
+                            retry_after_secs,
+                            "cert-source dns-01 cooling down after a recent failure; skipping this \
+                             pass (the other sources are unaffected)"
+                        ),
+                        Err(Error::ObtainDeferred { .. }) => tracing::info!(
+                            name,
+                            "cert-source dns-01 deferred — this pass hit its global obtain cap; \
+                             retries next pass"
+                        ),
+                        Err(err) => tracing::warn!(
+                            name, error = %err,
+                            "cert-source dns-01 obtain FAILED; skipping this name (the other sources \
+                             are unaffected)"
+                        ),
+                    }
+                }
+            }
+        }
+        match sni_resolver(entries) {
+            Ok(resolver) => self.node.store(resolver),
+            Err(err) => {
+                tracing::error!(error = %err, "cert-source: failed to build the SNI resolver this pass");
+            }
+        }
+    }
+}
+
+/// Read a BYOCert source's PEM chain + key into an [`IssuedCert`] (cert-acquisition P2). Isolated — a
+/// read error for one name is logged + skipped by the caller, never fatal to the others.
+#[cfg(feature = "acme-dns")]
+fn load_byocert(cert_file: &Path, key_file: &Path) -> Result<IssuedCert> {
+    Ok(IssuedCert {
+        certificate_pem: std::fs::read_to_string(cert_file)?,
+        private_key_pem: std::fs::read_to_string(key_file)?,
+    })
 }
 
 #[cfg(test)]
@@ -1743,6 +1930,120 @@ mod tests {
         );
     }
 
+    // ---- cert-acquisition P2: explicit, independent per-name cert sources -----------------------
+
+    /// Write a valid self-signed PEM chain + key for `name` into the scratch dir, returning the paths
+    /// (for a BYOCert source — the cert must parse, so a real rcgen pair, not opaque bytes).
+    #[cfg(feature = "acme-dns")]
+    fn write_pem_pair(dir: &ScratchDir, name: &str, tag: &str) -> (PathBuf, PathBuf) {
+        let kp = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        let cert_p = dir.0.join(format!("{tag}.pem"));
+        let key_p = dir.0.join(format!("{tag}.key"));
+        std::fs::write(&cert_p, kp.cert.pem()).unwrap();
+        std::fs::write(&key_p, kp.key_pair.serialize_pem()).unwrap();
+        (cert_p, key_p)
+    }
+
+    // from_config: no sources ⇒ None (the caller skips all P2 wiring); some ⇒ Some with the names.
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn explicit_cert_sources_from_config_none_when_empty() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        assert!(ExplicitCertSources::from_config(&BTreeMap::new()).is_none());
+        let mut m = BTreeMap::new();
+        m.insert("a.example".to_string(), CertSourceConfig::Dns01);
+        let s = ExplicitCertSources::from_config(&m).expect("non-empty ⇒ Some");
+        assert_eq!(s.names(), vec!["a.example"]);
+    }
+
+    // P2 (a) BYOCert + ISOLATION: a valid BYOCert source is served; a BYOCert source whose files are
+    // missing fails to load and is SKIPPED — it never drops the good one (independent sources).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_served_and_a_failing_source_is_isolated() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2byo");
+        let (cert_p, key_p) = write_pem_pair(&dir, "good.example", "good");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "good.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p,
+                key_file: key_p,
+            },
+        );
+        // Missing files → load fails, isolated.
+        m.insert(
+            "bad.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: dir.0.join("nope.pem"),
+                key_file: dir.0.join("nope.key"),
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new(); // never reached (no dns-01 source here)
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("good.example").is_some(),
+            "a valid BYOCert source is served"
+        );
+        assert!(
+            node.resolve_sni("bad.example").is_none(),
+            "a failing BYOCert source is skipped, never dropping the good one"
+        );
+    }
+
+    // P2 (b) + ISOLATION: a DNS-01 source whose obtain fails (unreachable directory) is isolated from
+    // a healthy BYOCert source in the same set — the BYOCert name is still served. (The REAL dns-01
+    // success path is exercised against Pebble in `on_demand_tls`; here we prove the ISOLATION of a
+    // real failing obtain from the other sources, deterministically.)
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_dns01_failure_is_isolated_from_byocert() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2dns");
+        let (cert_p, key_p) = write_pem_pair(&dir, "static.example", "static");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "static.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p,
+                key_file: key_p,
+            },
+        );
+        m.insert("dns.example".to_string(), CertSourceConfig::Dns01); // obtain fails (unreachable dir)
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("static.example").is_some(),
+            "the BYOCert source is served even though the dns-01 source's obtain failed"
+        );
+        assert!(
+            node.resolve_sni("dns.example").is_none(),
+            "a failing dns-01 obtain is isolated (skipped), not fatal to the others"
+        );
+    }
+
     #[cfg(all(feature = "http3", feature = "acme-dns"))]
     #[test]
     fn build_server_configs_sets_h3_alpn() {
@@ -1752,8 +2053,12 @@ mod tests {
         // Empty entries → empty SNI resolver; we only assert the ALPN wiring (the
         // TCP listener advertises h2+http/1.1 for the serve stack; the h3 listener
         // advertises `h3`).
-        let (tcp, h3) =
-            build_server_configs_maybe_from_resolver(sni_resolver(Vec::new()).unwrap(), None, None);
+        let (tcp, h3) = build_server_configs_maybe_from_resolver(
+            sni_resolver(Vec::new()).unwrap(),
+            None,
+            None,
+            None,
+        );
         assert_eq!(
             tcp.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -1781,6 +2086,7 @@ mod tests {
         let cfg = build_server_config_maybe_from_resolver(
             sni_resolver(Vec::new()).unwrap(),
             Some(resolver),
+            None,
             None,
         );
         assert_eq!(
@@ -2004,6 +2310,72 @@ mod tests {
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .map(|c| c.as_ref().to_vec())
+        }
+
+        // cert-acquisition P2: ExplicitThenFallback serves an explicit-source name from the explicit
+        // tier and falls through to the node-default (fallback) resolver for every other name — the
+        // layering that lets a per-name source work in front of ANY `--tls` resolver. A name in
+        // neither tier is refused.
+        #[test]
+        fn explicit_then_fallback_serves_explicit_first_then_delegates() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ex_cert, ex_key) = self_signed("explicit.example.test");
+            let explicit = NodeCertSource::new(
+                sni_resolver(vec![(
+                    "explicit.example.test".to_string(),
+                    IssuedCert {
+                        certificate_pem: ex_cert,
+                        private_key_pem: ex_key,
+                    },
+                )])
+                .unwrap(),
+            );
+            let (fb_cert, fb_key) = self_signed("fallback.example.test");
+            let fallback: std::sync::Arc<dyn rustls::server::ResolvesServerCert> =
+                sni_resolver(vec![(
+                    "fallback.example.test".to_string(),
+                    IssuedCert {
+                        certificate_pem: fb_cert,
+                        private_key_pem: fb_key,
+                    },
+                )])
+                .unwrap();
+            let resolver: std::sync::Arc<dyn rustls::server::ResolvesServerCert> =
+                std::sync::Arc::new(ExplicitThenFallback::new(explicit, fallback));
+            let mut cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+            cfg.alpn_protocols = boatramp_server::alpn_h1_h2();
+            let config = std::sync::Arc::new(cfg);
+
+            let served_explicit = served_cert(
+                &config,
+                ServerName::try_from("explicit.example.test").unwrap(),
+            );
+            let served_fallback = served_cert(
+                &config,
+                ServerName::try_from("fallback.example.test").unwrap(),
+            );
+            assert!(
+                served_explicit.is_some(),
+                "the explicit-source name is served from the explicit tier"
+            );
+            assert!(
+                served_fallback.is_some(),
+                "a non-source name falls through to the node-default resolver"
+            );
+            assert_ne!(
+                served_explicit, served_fallback,
+                "explicit + fallback serve DISTINCT certs (correct per-name routing, no cross-serve)"
+            );
+            assert!(
+                served_cert(
+                    &config,
+                    ServerName::try_from("unknown.example.test").unwrap()
+                )
+                .is_none(),
+                "a name in neither tier is refused (fail-closed)"
+            );
         }
 
         #[test]
@@ -2395,6 +2767,7 @@ mod tests {
                 static_resolver,
                 None,
                 Some(cache),
+                None,
             ));
             assert!(
                 config.alpn_protocols.iter().any(|p| p == b"acme-tls/1"),

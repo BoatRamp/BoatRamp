@@ -143,6 +143,18 @@ pub enum ConfigError {
         /// A trailing remediation hint.
         cure: &'static str,
     },
+    /// A `[serve.cert_sources]` per-name cert source (cert-acquisition P2) is invalid: a blank name
+    /// key, or a `byocert` source with a blank `cert_file`/`key_file`. Refused at config load
+    /// (fail-closed, boot-LOUD) rather than serving the wrong/no cert for the name.
+    #[error("cert source {name:?}: {reason}{cure}")]
+    InvalidCertSource {
+        /// The offending `cert_sources` map key (the served name).
+        name: String,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
     #[error("inbound TCP listener {name:?}: {reason}{cure}")]
     InvalidListener {
         /// The offending listener key (the `listeners` map key).
@@ -439,6 +451,7 @@ impl ServerConfig {
         config.validate_blob_backend_projects()?;
         config.validate_listeners()?;
         config.validate_control_plane_tls()?;
+        config.validate_cert_sources()?;
         config.validate_serve_limits()?;
         Ok(config)
     }
@@ -839,6 +852,39 @@ impl ServerConfig {
                              control of one concrete name on the `:443` edge)",
                     cure: " — use `challenge = \"dns-01\"` for a wildcard (only DNS-01 can), or name a \
                            concrete host",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.cert_sources]` (cert-acquisition P2): a non-blank name key, and for a
+    /// `byocert` source non-blank `cert_file`/`key_file` paths. Fail-closed at load rather than serving
+    /// the wrong/no cert. (The DNS provider for a `dns01` source is resolved at serve time via
+    /// `[serve.dns_providers]`; a missing provider surfaces there as an isolated per-name obtain
+    /// failure, not a boot refusal — a `dns01` source must not block boot for the other names.)
+    fn validate_cert_sources(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        for (name, source) in &serve.cert_sources {
+            if name.trim().is_empty() {
+                return Err(ConfigError::InvalidCertSource {
+                    name: name.clone(),
+                    reason: "the map key must be a non-blank served name",
+                    cure: " — key each entry by the hostname it serves a cert for",
+                });
+            }
+            if let CertSourceConfig::Byocert {
+                cert_file,
+                key_file,
+            } = source
+                && (cert_file.as_os_str().is_empty() || key_file.as_os_str().is_empty())
+            {
+                return Err(ConfigError::InvalidCertSource {
+                    name: name.clone(),
+                    reason: "a `byocert` source needs both a non-blank `cert_file` and `key_file`",
+                    cure: " — set both to the PEM chain + PEM key paths",
                 });
             }
         }
@@ -3086,6 +3132,20 @@ pub struct ServeConfig {
     /// `dns_providers`). See [`ControlPlaneDomainTls`] and `crates/boatramp/DESIGN-acme-concept-decouple.md`.
     #[serde(default)]
     pub control_plane_tls: Vec<ControlPlaneDomainTls>,
+    /// `[serve.cert_sources]` — per-name independent cert SOURCES (cert-acquisition P2). A map from a
+    /// served name to the SOURCE its certificate comes from, INDEPENDENT of the node-wide `--tls` mode
+    /// and of every other name: `dns-01` (an isolated ACME DNS-01 obtain via `[serve.dns_providers]`,
+    /// zone-routed) or `byocert` (a provided static `cert_file`/`key_file`). A name with no entry keeps
+    /// the node default (its `--tls`-mode cert), so a config without this key is byte-for-byte
+    /// unchanged (**absent/empty ⇒ current behaviour**). Each source is obtained/served on its own: one
+    /// name's (or one method's) failure can never affect another's cert (the P1 isolation guarantee).
+    /// Unlike `control_plane_tls` (which only reroutes the CHALLENGE for a `--acme-domain` name, and
+    /// ONLY under `--tls acme-dns`), a `cert_sources` entry works under ANY `--tls` mode — the mechanism
+    /// the mesh-only rigil cert needs (the gap behind that outage). File-only (like
+    /// `dns_providers`/`control_plane_tls`). NOTE: config SHAPE is owner-review-pending. See
+    /// [`CertSourceConfig`].
+    #[serde(default)]
+    pub cert_sources: BTreeMap<String, CertSourceConfig>,
     /// `[serve.alerts]` — the node/system-health ALERTING subsystem (node-health-alerting
     /// Stage 2). Off unless `enabled`. Declares the evaluation cadence, the disk /
     /// managed-SQL / orphan-replica signal thresholds + graces, the webhook/email delivery
@@ -3300,6 +3360,37 @@ pub struct ControlPlaneDomainTls {
     pub domain: String,
     /// The challenge to obtain `domain`'s control-plane cert with (`dns-01` / `tls-alpn-01`).
     pub challenge: ControlPlaneChallenge,
+}
+
+/// One `[serve.cert_sources]` value: the SOURCE a served name's certificate comes from
+/// (cert-acquisition P2). The map key is the served name; this enum is the method. Each source is
+/// independent (P1 isolation) and works under ANY `--tls` mode. **Config shape is owner-review-pending.**
+///
+/// RON (map keyed by name):
+/// ```ron
+/// cert_sources: {
+///     "rigil.bytesoba.net": dns01,                    // isolated ACME DNS-01 via [serve.dns_providers]
+///     "legacy.example.com": byocert(
+///         cert_file: "/etc/boatramp/certs/legacy.pem",
+///         key_file:  "/etc/boatramp/certs/legacy.key",
+///     ),
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertSourceConfig {
+    /// Obtain this name's cert via an **isolated ACME DNS-01 order**, routed through
+    /// `[serve.dns_providers]` by the name's zone (longest `zone_root` suffix match) — independent of
+    /// the node-wide `--tls` mode and of the `--acme-domain` batch. This is the mesh-only-name
+    /// mechanism (`control_plane_tls` could not provide it: it is `--tls acme-dns`-only and only
+    /// *downgrades* to TLS-ALPN-01). Per-name provider SELECTION (vs. zone routing) is deferred to P3.
+    Dns01,
+    /// Serve this name from a **provided static cert/key** (BYOCert) — `cert_file` (PEM chain) +
+    /// `key_file` (PEM key). No ACME; isolated and reloaded each refresh pass. Both paths are required.
+    Byocert {
+        cert_file: std::path::PathBuf,
+        key_file: std::path::PathBuf,
+    },
 }
 
 /// `[serve.listeners.<name>]` — a **host-owned inbound-TCP listener** (PLAN-handler-tcp-inbound). The
@@ -6760,6 +6851,51 @@ mod tests {
             r#"( serve: ( control_plane_tls: [ ( domain: "mail.example.test", challenge: "tls-alpn-01" ) ] ) )"#,
         )
         .expect("a concrete control-plane domain via TLS-ALPN-01 is valid");
+    }
+
+    #[test]
+    fn cert_sources_config_parses_and_validates() {
+        // cert-acquisition P2: a `dns-01` source + a `byocert` source parse into the right variants.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( cert_sources: {
+                "rigil.bytesoba.net": dns01,
+                "legacy.example.com": byocert( cert_file: "/etc/c.pem", key_file: "/etc/k.pem" ),
+            } ) )"#,
+        )
+        .expect("cert_sources parses");
+        let sources = cfg.serve.unwrap().cert_sources;
+        assert_eq!(sources.len(), 2);
+        assert!(matches!(
+            sources.get("rigil.bytesoba.net"),
+            Some(CertSourceConfig::Dns01)
+        ));
+        assert!(matches!(
+            sources.get("legacy.example.com"),
+            Some(CertSourceConfig::Byocert { cert_file, key_file })
+                if cert_file.to_str() == Some("/etc/c.pem") && key_file.to_str() == Some("/etc/k.pem")
+        ));
+
+        // A `byocert` source with a blank `cert_file` ⇒ refused (fail-closed at load).
+        let err = ServerConfig::parse(
+            r#"( serve: ( cert_sources: { "x.example": byocert( cert_file: "", key_file: "/k.pem" ) } ) )"#,
+        )
+        .expect_err("a blank byocert cert_file must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidCertSource { .. }),
+            "{err:?}"
+        );
+
+        // A blank name key ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( cert_sources: { "  ": dns01 } ) )"#)
+            .expect_err("a blank cert_source name must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidCertSource { .. }),
+            "{err:?}"
+        );
+
+        // Absent cert_sources ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged).
+        let cfg = ServerConfig::parse(r#"( serve: () )"#).expect("no cert_sources is fine");
+        assert!(cfg.serve.unwrap().cert_sources.is_empty());
     }
 
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON
