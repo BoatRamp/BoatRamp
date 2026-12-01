@@ -345,6 +345,38 @@
             excludePackages = "--exclude boatramp-docker";
           };
 
+          # ---- PLAN-ci-nix-native Phase 1: scoped pure-job crane checks -------
+          # Each mirrors one hosted CI job's exact `cargo-zigbuild test -p <pkg> --features
+          # <X> --lib/--test …` on the shipped musl target, via the `cargoSelect`/`testFilter`
+          # seam, with the test's own success marker asserted (anti-silent-skip). All run a
+          # real embedded libsql engine — sandbox-safe (no daemon/network/real-DB).
+          mkMuslScopedTest =
+            { cargoSelect, testFilter, assertMarker ? "" }:
+            pkgs.callPackage ./nix/check-musl.nix {
+              inherit craneLib cargoSelect testFilter assertMarker;
+              src = workspaceSrc;
+              operation = "test";
+            };
+          # test-gdc-target: GDC @tenant(scope: target) read confines to B's public subset.
+          boatrampMuslGdcTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc";
+            testFilter = "--lib gdc_target_read_isolates_to_b_public_subset_on_a_real_engine -- --ignored --nocapture";
+            assertMarker = "GDC TARGET-TENANT ISOLATION OK";
+          };
+          # test-target-plain-wasm: the non-federated Tenancy::Target orm+raw-sql read/write
+          # isolation battery (6 tests) on a real libsql engine.
+          boatrampMuslPlainWasmTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc";
+            testFilter = "--lib plain_wasm_target -- --ignored --nocapture";
+            assertMarker = "PLAIN-WASM TARGET ISOLATION OK";
+          };
+          # test-rawsql-own-confinement: raw-SQL own/session AST confinement on real libsql.
+          boatrampMuslRawsqlTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--test rawsql_own_confinement -- --ignored --nocapture";
+            assertMarker = "RAWSQL OWN-CONFINEMENT AST OK [libsql]";
+          };
+
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
           # real-path verification — constrained-CPU benches, live-integration,
@@ -1100,6 +1132,10 @@
             # PLAN-ci-nix-native Phase 1 (proof-of-concept): the lean fs+slatedb test lane
             # run on the shipped musl target as a crane check (see boatrampMuslLeanTest).
             test-lean = boatrampMuslLeanTest;
+            # Phase-1 scoped pure-job checks (libsql, sandbox-safe) — see mkMuslScopedTest.
+            test-gdc-target = boatrampMuslGdcTest;
+            test-target-plain-wasm = boatrampMuslPlainWasmTest;
+            test-rawsql-own-confinement = boatrampMuslRawsqlTest;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

@@ -1,8 +1,7 @@
-# PLAN-ci-nix-native Phase 1 — hybrid spike. Runs the lean musl test lane as a crane
-# flake check on the self-hosted proxima pool (`boatramp-ci`), wired to the mesh-free
-# in-VM attic cache. Lives alongside the existing hosted CI (which is untouched) so we
-# measure the real warm-cache delta before migrating any production job. Delete once the
-# migration lands.
+# PLAN-ci-nix-native Phase 1 — crane-check matrix on the self-hosted proxima pool
+# (`boatramp-ci`), wired to the mesh-free in-VM attic. Runs each migrated pure-job check as
+# a parallel matrix leg alongside the untouched hosted CI, so we verify green + measure the
+# warm-cache delta before any ci.yml cutover. Delete once the migration lands.
 name: ci-nix-spike
 
 on:
@@ -15,16 +14,24 @@ on:
       - nix/**
       - .github/workflows/ci-nix-spike.yml
 
-# One spike at a time; a newer push supersedes an in-flight run.
+# One matrix at a time per ref; a newer push supersedes an in-flight run.
 concurrency:
   group: ci-nix-spike-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test-lean:
-    name: spike — lean fs+slatedb test (musl, crane, pool)
+  check:
+    name: "crane: ${{ matrix.check }}"
     runs-on: [self-hosted, boatramp-ci]
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - test-lean
+          - test-gdc-target
+          - test-target-plain-wasm
+          - test-rawsql-own-confinement
     steps:
       - uses: actions/checkout@v5
 
@@ -34,9 +41,9 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
 
-      - name: Build the lean musl test check (crane)
+      - name: Build the ${{ matrix.check }} crane check
         run: |
-          nix build -L --print-build-logs .#checks.x86_64-linux.test-lean
+          nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
 
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
