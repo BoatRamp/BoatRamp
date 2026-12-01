@@ -3976,12 +3976,7 @@ mod tests {
         );
         mq.set_topic_policy(
             ptopic,
-            messaging::TopicPolicy {
-                max_depth: Some(2),
-                max_rate_per_sec: None,
-                max_unflushed: None,
-                ..Default::default()
-            },
+            messaging::TopicPolicy::new().with_max_depth(Some(2)),
         )
         .await
         .unwrap();

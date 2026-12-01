@@ -1019,24 +1019,57 @@ pub(super) async fn operator_queue_policy(
 /// on any backend that doesn't support per-topic policy — surfaced as a `501 Not Implemented` so an
 /// operator's cap is never silently dropped.
 #[cfg(feature = "handlers")]
+/// Overlay a `queue policy` request's SET fields onto the stored policy (Security F-A — a MERGE, not
+/// a full replace): a field the operator omitted keeps its existing value, so a partial edit never
+/// silently resets a prior per-topic opt-out (e.g. `--retention-ms 0`) back to the default. A pure
+/// function so the merge is unit-tested without a live backend.
+#[cfg(feature = "handlers")]
+fn merged_policy(
+    existing: &boatramp_core::messaging::TopicPolicy,
+    req: &QueuePolicyRequest,
+) -> boatramp_core::messaging::TopicPolicy {
+    boatramp_core::messaging::TopicPolicy::new()
+        .with_max_depth(req.max_depth.or(existing.max_depth))
+        .with_max_rate_per_sec(req.max_rate_per_sec.or(existing.max_rate_per_sec))
+        .with_max_unflushed(req.max_unflushed.or(existing.max_unflushed))
+        .with_retention_ms(req.retention_ms.or(existing.retention_ms))
+        .with_retention_bytes(req.retention_bytes.or(existing.retention_bytes))
+}
+
 async fn queue_policy_core(
     messaging: &dyn boatramp_core::messaging::Messaging,
     namespaced: &str,
     req: &QueuePolicyRequest,
 ) -> Response {
-    let policy = boatramp_core::messaging::TopicPolicy {
-        max_depth: req.max_depth,
-        max_rate_per_sec: req.max_rate_per_sec,
-        max_unflushed: req.max_unflushed,
-        retention_ms: req.retention_ms,
-        retention_bytes: req.retention_bytes,
-    };
+    // MERGE, not replace (Security F-A): a partial `queue policy` edit preserves the stored value of
+    // any axis the operator did NOT specify — so omitting `--retention-ms` never silently resets a
+    // prior `--retention-ms 0` opt-out back to the default-on window (surprise dead-lettering of
+    // backlog the operator meant to keep). The whole default-on safety story rests on a durable
+    // per-topic opt-out, so the update overlays only the request's set fields onto the stored policy.
+    let existing = messaging
+        .topic_policy(namespaced)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let policy = merged_policy(&existing, req);
+    // Report the EFFECTIVE (merged) policy, so the operator sees the resulting state, not just the
+    // fields this request named.
+    let (max_depth, max_rate_per_sec, max_unflushed, retention_ms, retention_bytes) = (
+        policy.max_depth,
+        policy.max_rate_per_sec,
+        policy.max_unflushed,
+        policy.retention_ms,
+        policy.retention_bytes,
+    );
     match messaging.set_topic_policy(namespaced, policy).await {
         Ok(()) => Json(serde_json::json!({
             "ok": true,
-            "max_depth": req.max_depth,
-            "max_rate_per_sec": req.max_rate_per_sec,
-            "max_unflushed": req.max_unflushed,
+            "max_depth": max_depth,
+            "max_rate_per_sec": max_rate_per_sec,
+            "max_unflushed": max_unflushed,
+            "retention_ms": retention_ms,
+            "retention_bytes": retention_bytes,
         }))
         .into_response(),
         Err(boatramp_core::messaging::MessagingError::Unsupported(msg)) => {
@@ -1902,4 +1935,46 @@ pub(super) async fn prometheus_metrics(
         body,
     )
         .into_response()
+}
+
+#[cfg(all(test, feature = "handlers"))]
+mod retention_merge_tests {
+    use super::*;
+    use boatramp_core::messaging::TopicPolicy;
+
+    /// Security F-A: a partial `queue policy` edit MERGES — an omitted axis keeps its stored value,
+    /// so it never silently resets a prior `--retention-ms 0` opt-out back to the default-on window.
+    #[test]
+    fn partial_policy_update_preserves_an_omitted_retention_optout() {
+        // The operator first opts the topic OUT of time-based retention and sets a depth cap.
+        let existing = TopicPolicy::new()
+            .with_retention_ms(Some(0))
+            .with_max_depth(Some(5));
+        // A LATER edit that touches only the rate cap (omits every other axis).
+        let req = QueuePolicyRequest {
+            topic: "t".into(),
+            alias: None,
+            max_depth: None,
+            max_rate_per_sec: Some(10),
+            max_unflushed: None,
+            retention_ms: None,
+            retention_bytes: None,
+        };
+        let merged = merged_policy(&existing, &req);
+        assert_eq!(
+            merged.retention_ms,
+            Some(0),
+            "the retention opt-out is PRESERVED, not reset to the default-on window (F-A)"
+        );
+        assert_eq!(
+            merged.max_depth,
+            Some(5),
+            "the pre-existing depth cap is preserved by the partial edit"
+        );
+        assert_eq!(
+            merged.max_rate_per_sec,
+            Some(10),
+            "the newly-specified axis is applied"
+        );
+    }
 }

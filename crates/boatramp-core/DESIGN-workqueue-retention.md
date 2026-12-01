@@ -107,11 +107,28 @@ rule — the decision is made once, by the leader, and replicated as a concrete 
 - Dead-letter vs hard-drop: **dead-letter** default (hard-drop only as an explicit non-default policy).
 - TTL interaction: keep both; a per-message TTL (producer deadline) takes precedence when shorter
   than the retention window (operator backstop).
-- For the build: the size-accounting mechanism (running tally vs on-sweep scan); the run tombstone
-  shape; sensible generous default values (propose; flag for owner/Security on the numbers).
-- Security review MUST cover: the never-sweep-live-consumer invariant (data-loss), tenancy (reclaim
-  stays within the owning scope — no cross-tenant victim set), and the cluster replicated-explicit-
-  delete / mixed-version-divergence constraint.
+- Policy update is a **MERGE**, not a replace (Security F-A): a partial `queue policy` edit preserves
+  the stored value of any axis the operator omitted, so it can never silently reset a prior
+  `--retention-ms 0` opt-out back to the default-on window. The whole default-on safety story rests on
+  a durable per-topic opt-out, so the update must not clobber it. (Tradeoff: you can no longer *clear*
+  an axis to "inherit" by omission — set it explicitly; omission preserves.)
+- **Size accounting is inline-accurate** (Security caveat, non-blocking — under-reclaim, never
+  over-drop): the footprint counts an inline payload exactly but approximates a non-inline
+  (object-store) payload by its index-record size. The cap bounds the inline event-leak case (the
+  `plm` target) tightly; it under-reclaims a topic of large object-store payloads. Follow-up: a real
+  per-topic byte tally + delete the dead-letter's payload object (today a dead-letter keeps its
+  payload for redrive, so only a size-axis hard-drop frees a non-inline payload).
+- `TopicPolicy` is now `#[non_exhaustive]` + builder (v0.77.0 — the last unsealed `TopicPolicy`
+  break; the 2 retention fields were taken with the seal). External crates construct via `::new()` +
+  `with_*`.
+- LOW / noted, not changed: a malformed record id → `id_millis` 0 → treated as ancient → dead-lettered
+  (recoverable, not dropped — F-C); the lease re-check between scan and act is orphan-gated (no
+  consumer ⇒ no new lease — F-D).
+- Still open for the build: the run tombstone shape; the run-sweep SIZE axis (time-only today);
+  sensible generous default values (7d / 256 MiB proposed — owner/Security to sign off).
+- Security review (done — SHIP-WITH-FIXES, F-A/F-B folded in) covered: the never-sweep-live-consumer
+  invariant (test-proven), the size-drop-never-evicts-live guard (test-proven), tenancy (per-topic,
+  no cross-tenant victim set), and the cluster replicated-explicit-delete / mixed-version constraint.
 
 ---
 

@@ -182,6 +182,7 @@ impl MessagingError {
 /// all) is exactly the pre-v0.4.24 behavior. Set via [`Messaging::set_topic_policy`], read (cached)
 /// on the publish hot path via [`Messaging::topic_policy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TopicPolicy {
     /// **Backlog cap (fail-closed).** When set, a publish is rejected with
     /// [`MessagingError::DepthExceeded`] if the topic's current [`backlog`](Messaging::backlog) is
@@ -220,6 +221,41 @@ pub struct TopicPolicy {
     /// inherit the node default; `Some(0)` ⇒ disable the size axis for this topic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_bytes: Option<u64>,
+}
+
+impl TopicPolicy {
+    /// Start from an empty (all-`None`, inherit-everything) policy — the builder entry point.
+    /// `TopicPolicy` is `#[non_exhaustive]` (it grows as new per-topic axes are added — this was its
+    /// last unsealed break, v0.77.0), so external crates construct it through this builder + the
+    /// `with_*` setters rather than a struct literal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Set the backlog cap (fail-closed publish reject at/above this depth). `None` ⇒ unbounded.
+    pub fn with_max_depth(mut self, v: Option<usize>) -> Self {
+        self.max_depth = v;
+        self
+    }
+    /// Set the per-node publish rate cap (tokens/sec). `None` ⇒ unlimited.
+    pub fn with_max_rate_per_sec(mut self, v: Option<u32>) -> Self {
+        self.max_rate_per_sec = v;
+        self
+    }
+    /// Set the per-topic relaxed-durability budget (single-node). `None` ⇒ inherit the node default.
+    pub fn with_max_unflushed(mut self, v: Option<usize>) -> Self {
+        self.max_unflushed = v;
+        self
+    }
+    /// Set the work-queue retention window, time axis (ms). `None` ⇒ inherit; `Some(0)` ⇒ disable.
+    pub fn with_retention_ms(mut self, v: Option<u64>) -> Self {
+        self.retention_ms = v;
+        self
+    }
+    /// Set the work-queue retention cap, size axis (bytes). `None` ⇒ inherit; `Some(0)` ⇒ disable.
+    pub fn with_retention_bytes(mut self, v: Option<u64>) -> Self {
+        self.retention_bytes = v;
+        self
+    }
 }
 
 /// What a [`Messaging::work_queue_retention_sweep`] pass reclaimed on one topic (v0.77.0): how many
@@ -697,6 +733,15 @@ pub trait Messaging: Send + Sync {
     /// * **Size** (`retention_bytes`): when the topic's reclaimable footprint exceeds the cap, the
     ///   OLDEST records are **hard-dropped** (payload + index) until back under — the size axis exists
     ///   to bound storage, so it reclaims real bytes rather than moving them to the DLQ.
+    ///
+    /// **Size accounting is INLINE-accurate (Security caveat).** The footprint counts a record's
+    /// *inlined* payload exactly, but approximates a NON-inline (object-store) payload by its index
+    /// record's size — a conservative under-count. So the cap bounds inline-payload topics tightly
+    /// (the no-consumer event-leak case it targets, e.g. small `plm` events) but UNDER-reclaims a
+    /// topic of large object-store payloads: it never over-drops (safe), it just frees fewer bytes
+    /// than the cap implies. Follow-up: a true per-topic byte tally + deleting the dead-letter's
+    /// payload object (today a dead-letter keeps its payload object for redrive, so the time axis
+    /// never frees it — only a size-axis hard-drop deletes a non-inline payload).
     ///
     /// **Data-loss guards.** The CALLER restricts this to the true-orphan set (the scheduler's
     /// orphan-detection pass: no covering consumer, no registered group) — a live/slow-consumer topic
