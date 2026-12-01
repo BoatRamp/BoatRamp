@@ -142,9 +142,15 @@ attic-wire (before) and attic-push (after) steps.
 Attic-wire step (before every build) and attic-push step (after, `if: always()`): copy verbatim
 from `.github/workflows/ci-pool.yml`.
 
-### Not flipped (stay hosted) until Phase B / release
-Impure: all `live-gate-*`, `test-cluster`, `test-orm-tenancy-sqlx` (PG), `test-kv-sql-backend`,
-the docker tests. Release/other: Windows release-only target, Mobile cross-compile SDK job.
+### Stays hosted — INTENTIONAL (not an omission)
+- **Fast lint gates — no heavy compile, no pool benefit** (deliberate, per the capacity logic): `quick`
+  (fmt·typos·bans), `deny` (cargo-deny), `guard-gate-mutation-not-shipped`, `docs-drift`
+  (`cargo xtask gen-docs --check`). These are already fast on hosted; moving them onto the
+  core-constrained pool adds contention for ~no speedup, against the whole point (get the *slow*
+  gates faster). They keep `runs-on: ubuntu-latest`, required-check `name:`s unchanged.
+- **Impure (pending Phase B):** all `live-gate-*`, `test-cluster`, `test-orm-tenancy-sqlx` (PG),
+  `test-kv-sql-backend`, the docker tests, and `test-name-allowlist`'s `sql-postgres` step.
+- **Release/other:** Windows release-only target, Mobile cross-compile SDK job.
 Leave `on:` / `concurrency:` unchanged.
 
 ### Apply procedure (for the signed-off step)
