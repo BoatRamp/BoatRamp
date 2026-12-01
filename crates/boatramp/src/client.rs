@@ -2802,6 +2802,7 @@ impl ControlPlane {
 
     /// Set a topic's per-topic operator flow-control policy (`POST …/_boatramp/queue/policy`,
     /// v0.4.24). Each cap is optional (`None` = uncapped on that axis).
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_topic_policy(
         &self,
         scope: OpScope<'_>,
@@ -2809,6 +2810,8 @@ impl ControlPlane {
         max_depth: Option<usize>,
         max_rate_per_sec: Option<u32>,
         max_unflushed: Option<usize>,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
     ) -> Result<()> {
         let url = self.op_url(scope, "queue/policy");
         let client = &self.http;
@@ -2823,6 +2826,10 @@ impl ControlPlane {
             max_rate_per_sec: Option<u32>,
             #[serde(skip_serializing_if = "Option::is_none")]
             max_unflushed: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            retention_ms: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            retention_bytes: Option<u64>,
         }
         client
             .post(url)
@@ -2832,6 +2839,8 @@ impl ControlPlane {
                 max_depth,
                 max_rate_per_sec,
                 max_unflushed,
+                retention_ms,
+                retention_bytes,
             })
             .send()
             .await?

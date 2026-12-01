@@ -1320,6 +1320,166 @@ impl Messaging for RaftMessaging {
         Ok(ids.len())
     }
 
+    async fn work_queue_retention_sweep(
+        &self,
+        topic: &str,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
+    ) -> Result<messaging::RetentionOutcome, MessagingError> {
+        // The LEADER computes the EXACT reclaim set from its applied state and proposes EXPLICIT
+        // Put/Delete ops (version-independent apply on every replica) — NEVER a re-evaluated-param
+        // sweep that would diverge a mixed-version cluster (same discipline as the grouped
+        // `retention_sweep` + `purge_work_queue`). The caller (scheduler orphan block) is leader-gated
+        // and passes only true-orphan topics; object-store payloads + the SA1 inline budget are
+        // node-local (never replicated) and cleaned up after the batch applies.
+        let time_win = retention_ms.filter(|&m| m > 0);
+        let size_cap = retention_bytes.filter(|&b| b > 0);
+        if time_win.is_none() && size_cap.is_none() {
+            return Ok(messaging::RetentionOutcome::default());
+        }
+        let now = now_unix_ms();
+        struct Rec {
+            dead: bool,
+            id: String,
+            millis: u64,
+            bytes: u64,
+            inline_len: Option<usize>,
+            expires_at_ms: u64,
+            leased: bool,
+        }
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut footprint: u64 = 0;
+        for (dead, ids) in [
+            (false, self.work_queue_ids(topic).await),
+            (true, self.dead_ids(topic).await),
+        ] {
+            for id in ids {
+                let key = if dead {
+                    messaging::dead_key(topic, &id)
+                } else {
+                    messaging::meta_key(topic, &id)
+                };
+                let raw = self.state.get(&key).await;
+                let rec = raw
+                    .as_ref()
+                    .and_then(|r| serde_json::from_slice::<messaging::Record>(r).ok());
+                let inline_len = rec.as_ref().and_then(|r| r.inline.as_ref().map(Vec::len));
+                let bytes = inline_len
+                    .map(|l| l as u64)
+                    .unwrap_or_else(|| raw.as_ref().map(|r| r.len() as u64).unwrap_or(0));
+                let expires_at_ms = rec.as_ref().map(|r| r.expires_at_ms).unwrap_or(0);
+                let leased = !dead
+                    && rec
+                        .as_ref()
+                        .map(|r| r.lease_until_ms > now)
+                        .unwrap_or(false);
+                footprint = footprint.saturating_add(bytes);
+                recs.push(Rec {
+                    dead,
+                    millis: messaging::id_millis(&id),
+                    id,
+                    bytes,
+                    inline_len,
+                    expires_at_ms,
+                    leased,
+                });
+            }
+        }
+        let mut ops: Vec<WriteOp> = Vec::new();
+        let mut object_drops: Vec<String> = Vec::new();
+        let mut inline_release = 0usize;
+        let mut outcome = messaging::RetentionOutcome::default();
+        let mut reclaimed: std::collections::HashSet<(bool, String)> = Default::default();
+
+        // Time axis: a LIVE record past the effective expiry (window OR shorter TTL) → dead-letter.
+        // DLQ records are NOT touched here — the size axis is their sole bound (a dead-letter keeps a
+        // real recovery window rather than being re-dropped one tick later). Same decision as the
+        // single-node sweep. Capped per pass (bounds the replicated batch size).
+        for r in &recs {
+            if outcome.total() >= messaging::WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                break;
+            }
+            if r.leased || r.dead {
+                continue;
+            }
+            let ttl = (r.expires_at_ms > 0).then_some(r.expires_at_ms);
+            let (expiry, reason) = match (time_win.map(|w| r.millis.saturating_add(w)), ttl) {
+                (Some(ret), Some(t)) if t < ret => (Some(t), "ttl-expired"),
+                (Some(ret), _) => (Some(ret), "retention-expired"),
+                (None, Some(t)) => (Some(t), "ttl-expired"),
+                (None, None) => (None, ""),
+            };
+            if let Some(exp) = expiry
+                && exp < now
+                && let Some(raw) = self.state.get(&messaging::meta_key(topic, &r.id)).await
+                && let Ok(mut record) = serde_json::from_slice::<messaging::Record>(&raw)
+            {
+                record.last_error = Some(messaging::sanitize_reason(reason));
+                record.lease_until_ms = 0;
+                if let Ok(json) = serde_json::to_vec(&record) {
+                    // Put the dead record, delete the live one — the payload stays at its shared key
+                    // (reachable from the DLQ), exactly like the single-node move. Never an object drop.
+                    ops.push(WriteOp::Put {
+                        key: messaging::dead_key(topic, &r.id),
+                        value: json,
+                    });
+                    ops.push(WriteOp::Delete {
+                        key: messaging::meta_key(topic, &r.id),
+                    });
+                    reclaimed.insert((false, r.id.clone()));
+                    outcome.dead_lettered += 1;
+                }
+            }
+        }
+        // Size axis: oldest-first (DLQ before live at equal age) hard-drop until under cap.
+        if let Some(cap) = size_cap
+            && footprint > cap
+        {
+            let mut order: Vec<&Rec> = recs
+                .iter()
+                .filter(|r| !r.leased && !reclaimed.contains(&(r.dead, r.id.clone())))
+                .collect();
+            order.sort_by(|a, b| a.millis.cmp(&b.millis).then(b.dead.cmp(&a.dead)));
+            for r in order {
+                if footprint <= cap
+                    || outcome.total() >= messaging::WORK_QUEUE_RETENTION_MAX_PER_SWEEP
+                {
+                    break;
+                }
+                let key = if r.dead {
+                    messaging::dead_key(topic, &r.id)
+                } else {
+                    messaging::meta_key(topic, &r.id)
+                };
+                ops.push(WriteOp::Delete { key });
+                match r.inline_len {
+                    Some(l) => inline_release += l,
+                    None => object_drops.push(r.id.clone()),
+                }
+                footprint = footprint.saturating_sub(r.bytes);
+                outcome.dropped += 1;
+            }
+        }
+        if ops.is_empty() {
+            return Ok(outcome);
+        }
+        self.propose(WriteOp::Batch(ops)).await?;
+        for id in &object_drops {
+            self.storage
+                .delete(&messaging::payload_key(topic, id))
+                .await
+                .map_err(|e| MessagingError::Backend(e.to_string()))?;
+        }
+        if inline_release > 0 {
+            let _ =
+                self.inline_inflight_bytes
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(inline_release))
+                    });
+        }
+        Ok(outcome)
+    }
+
     async fn redrive_dead_letters(&self, topic: &str) -> Result<usize, MessagingError> {
         let ids = self.dead_ids(topic).await;
         let grouped = self.grouped_dead(topic).await;
@@ -2699,6 +2859,71 @@ mod tests {
         shutdown(rafts).await;
     }
 
+    /// v0.77.0 (ROADMAP #15/#17b) cluster: the work-queue retention sweep reclaims a TRUE-ORPHAN
+    /// topic's backlog via an EXPLICIT replicated delete batch routed through the leader — never a
+    /// raw local delete, never a re-evaluated-param sweep. The SIZE axis (fresh records + a tiny cap)
+    /// hard-drops, and the deletes APPLY ON EVERY NODE. Polls the leader AND both followers to
+    /// convergence (openraft commits before it applies — [[cluster-raft-tests-poll-every-node]]).
+    #[tokio::test]
+    async fn cluster_work_queue_retention_sweep_replicates_to_every_node() {
+        let (rafts, mqs) = cluster_mq(3).await;
+        let t = "acme/orphan-with-no-consumer";
+        // Four fresh records, NO consumer ever registered (a true orphan — the sweep's class).
+        for _ in 0..4 {
+            mqs[&2].publish(t, &[7u8; 64]).await.unwrap();
+        }
+        for _ in 0..50 {
+            if mqs[&1].backlog(t).await.unwrap() == 4 && mqs[&2].backlog(t).await.unwrap() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            mqs[&1].backlog(t).await.unwrap(),
+            4,
+            "four records enqueued"
+        );
+
+        // Leader-gated in production → call on the leader (node 1). A 1-byte cap forces every record
+        // (each ≫ 1 byte) to be hard-dropped oldest-first; no time axis.
+        let out = mqs[&1]
+            .work_queue_retention_sweep(t, None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(out.dropped, 4, "every over-cap record hard-dropped");
+        assert_eq!(
+            out.dead_lettered, 0,
+            "the size axis drops, it does not dead-letter"
+        );
+
+        // Replicates to EVERY node (leader + both followers) — poll each to convergence.
+        for _ in 0..50 {
+            let mut all_zero = true;
+            for n in [1, 2, 3] {
+                if mqs[&n].backlog(t).await.unwrap() != 0 {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for n in [1, 2, 3] {
+            assert_eq!(
+                mqs[&n].backlog(t).await.unwrap(),
+                0,
+                "node {n} applied the replicated retention drops"
+            );
+            assert_eq!(
+                mqs[&n].dead_letter_count(t).await.unwrap(),
+                0,
+                "node {n}: size-axis drops reclaim bytes, never relocate to the DLQ"
+            );
+        }
+        shutdown(rafts).await;
+    }
+
     /// A [`Forwarder`] that RECORDS every proposed op (flattening `Batch`es) instead of replicating —
     /// so a test can assert how a purge splits its delete set, with no live cluster.
     #[derive(Default)]
@@ -3751,11 +3976,7 @@ mod tests {
         );
         mq.set_topic_policy(
             ptopic,
-            messaging::TopicPolicy {
-                max_depth: Some(2),
-                max_rate_per_sec: None,
-                max_unflushed: None,
-            },
+            messaging::TopicPolicy::new().with_max_depth(Some(2)),
         )
         .await
         .unwrap();

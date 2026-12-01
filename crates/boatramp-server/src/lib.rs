@@ -707,6 +707,12 @@ struct HandlerRuntimeInner {
     /// posture-OFF by default; this only tunes how promptly a terminal/abandoned run is reclaimed).
     #[cfg(feature = "run-streaming")]
     run_sweep_ttls: std::sync::OnceLock<boatramp_core::run::RunSweepTtls>,
+    /// The node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the default-on
+    /// time + size windows the leader's maintenance retention sweep applies to a TRUE-ORPHAN topic,
+    /// overridable per-topic via [`boatramp_core::messaging::TopicPolicy`]. **Unset ⇒ the built-in
+    /// default-on defaults** ([`boatramp_core::messaging::MessagingRetention::default`]). Set once at
+    /// startup via [`HandlerRuntime::set_messaging_retention`].
+    messaging_retention: std::sync::OnceLock<boatramp_core::messaging::MessagingRetention>,
     /// Count of async invocations claimed by the **unsharded safety-net** pass rather than the sharded
     /// fast path (B10/B14 observability). A rising counter is the "wake/ownership gap" early warning —
     /// work IS getting drained, but only by the coarse backstop, not the owning node's fast path — so
@@ -948,6 +954,14 @@ impl HandlerRuntimeInner {
         self.run_sweep_ttls.get().copied().unwrap_or_default()
     }
 
+    /// The resolved node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the
+    /// operator override if set, else [`boatramp_core::messaging::MessagingRetention::default`]
+    /// (default-on: 7-day time window + 256 MiB/topic size cap). Read by the scheduler's leader-gated
+    /// orphan-detection pass to bound a true-orphan topic's no-consumer backlog.
+    fn messaging_retention(&self) -> boatramp_core::messaging::MessagingRetention {
+        self.messaging_retention.get().copied().unwrap_or_default()
+    }
+
     /// **Does THIS node own the async-lane work for `key`?** (B10 — the async-lane shard gate.) The
     /// key is a function/cron identity (see [`async_shard_key_function`]/[`async_shard_key_site_cron`]).
     ///
@@ -1125,6 +1139,7 @@ impl HandlerRuntime {
                 delivery_config: std::sync::OnceLock::new(),
                 #[cfg(feature = "run-streaming")]
                 run_sweep_ttls: std::sync::OnceLock::new(),
+                messaging_retention: std::sync::OnceLock::new(),
                 safetynet_only_drains: std::sync::atomic::AtomicU64::new(0),
             })),
         }
@@ -2298,6 +2313,18 @@ impl HandlerRuntime {
     pub fn set_run_sweep_ttls(&self, ttls: boatramp_core::run::RunSweepTtls) {
         if let Some(inner) = self.inner.as_ref() {
             let _ = inner.run_sweep_ttls.set(ttls);
+        }
+    }
+
+    /// Set the node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b) from the node
+    /// config. Set once at startup; a no-op runtime ignores it, and an unset runtime uses
+    /// [`boatramp_core::messaging::MessagingRetention::default`] (default-on: 7-day window + 256
+    /// MiB/topic cap). Bounds a true-orphan topic's no-consumer backlog; never touches a live-consumer
+    /// topic or the per-topic tenancy fence.
+    #[cfg(feature = "handlers")]
+    pub fn set_messaging_retention(&self, retention: boatramp_core::messaging::MessagingRetention) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.messaging_retention.set(retention);
         }
     }
 
@@ -6686,6 +6713,70 @@ mod tests {
         assert!(
             !orphaned.contains_key("default/bus/sync/acme/import"),
             "a topic WITH a matching {{tenant}} consumer does NOT raise the signal: {orphaned:?}"
+        );
+    }
+
+    /// **Gate — retention sweep data-loss guard (v0.77.0, ROADMAP #15/#17b).** The leader's
+    /// maintenance retention sweep reclaims an UNCOVERED (true-orphan) topic's no-consumer backlog but
+    /// NEVER a COVERED (live-consumer) topic's — the sweep runs over exactly the orphan set. With an
+    /// aggressive node retention (1-byte size cap) the orphan drains in one tick; the covered topic is
+    /// never even classified as an orphan, so the sweep is never called for it.
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retention_sweep_reclaims_orphan_but_spares_the_covered_topic() {
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let (rt, deploy) = setup_consumer_topic(
+            storage,
+            kv.clone(),
+            messaging.clone(),
+            "bus:sync/{tenant}/import",
+            "loader",
+            signer.clone(),
+        )
+        .await;
+        let inner = rt.inner.clone().unwrap();
+        // Aggressive node retention (1-byte size cap) so the orphan's fresh record is reclaimed in a
+        // single tick — the default 7d/256 MiB would (correctly) leave a fresh small record alone.
+        rt.set_messaging_retention(boatramp_core::messaging::MessagingRetention {
+            retention_ms: None,
+            retention_bytes: Some(1),
+        });
+        // A COVERED topic with work (the `{tenant}` consumer drains it).
+        let acme = seal_ctx(&signer, "acme").await;
+        messaging
+            .publish_ctx("default/bus/sync/acme/import", b"ok", Some(&acme))
+            .await
+            .unwrap();
+        // An UNCOVERED (true-orphan) topic with work.
+        messaging
+            .publish("default/bus/nobody/listening", b"stuck")
+            .await
+            .unwrap();
+
+        run_ticks(&inner, &deploy, 1).await;
+
+        // The orphan WAS swept: its no-consumer backlog is reclaimed (size cap 1 hard-drops it).
+        assert_eq!(
+            messaging
+                .backlog("default/bus/nobody/listening")
+                .await
+                .unwrap(),
+            0,
+            "the orphan topic's no-consumer backlog is reclaimed by the retention sweep"
+        );
+        // The covered topic was NEVER classified as an orphan → the sweep was never called for it.
+        // (A live-consumer topic is never reclaimed — the data-loss guard.)
+        assert!(
+            !inner
+                .metrics
+                .orphaned_topics()
+                .contains_key("default/bus/sync/acme/import"),
+            "a covered (live-consumer) topic is never an orphan, so the retention sweep never \
+             touches it"
         );
     }
 
