@@ -81,6 +81,17 @@ let
       export XDG_CACHE_HOME="$TMPDIR/.cache"
       mkdir -p "$XDG_CACHE_HOME"
     '';
+  }
+  // lib.optionalAttrs (operation == "test") {
+    # Mirror the hosted CI's lean build env (ci.yml: `CARGO_PROFILE_*_DEBUG=0`,
+    # `CARGO_INCREMENTAL=0`): strip debuginfo + disable incremental so the musl build
+    # artifacts stay small. The cold lean build hit `No space left on device` at the
+    # default debuginfo=2 (dep closure + workspace with full debug info). No effect on
+    # test RESULTS (debuginfo only affects backtraces). Applied to `test` only so the
+    # clippy derivation's env — and its cached ~2.5h dep layer — is left untouched.
+    CARGO_PROFILE_DEV_DEBUG = "0";
+    CARGO_PROFILE_TEST_DEBUG = "0";
+    CARGO_INCREMENTAL = "0";
   };
 
   # Layer 1 — the third-party dependency closure for musl, compiled once and cached.
