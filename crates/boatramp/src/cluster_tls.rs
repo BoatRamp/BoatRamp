@@ -77,7 +77,7 @@ where
 {
     let mut entries = Vec::with_capacity(domains.len());
     for domain in domains {
-        let stored = ensure_cert(
+        let stored = match ensure_cert(
             store,
             domain,
             is_leader,
@@ -85,7 +85,26 @@ where
             RENEW_BEFORE_SECS,
             || issue(domain.clone()),
         )
-        .await?;
+        .await
+        {
+            Ok(stored) => stored,
+            // ISOLATION (cert-acquisition P1): one domain's issuance/store failure must NOT drop the
+            // others — skip it and keep going, so the rest of the set still serves (the per-domain
+            // obtain cooldown throttles the leader's re-attempts). Mirrors `obtain_all` on the
+            // single-node path. The *reason* (cooldown/budget defer → info, genuine failure → warn)
+            // is logged by the `issue` closure where the typed error is visible, and `ensure_cert`
+            // already warns when it keeps serving a still-valid stored cert; reaching here means no
+            // valid cert exists for this domain at all, so this is a terse debug, not another warn.
+            Err(err) => {
+                tracing::debug!(
+                    %domain,
+                    error = %err,
+                    "cluster-tls: no servable cert for this domain this pass; skipping (reason \
+                     logged above)"
+                );
+                continue;
+            }
+        };
         if let Some(stored) = stored {
             entries.push((domain.clone(), stored_to_issued(&stored)));
         } else {
@@ -149,6 +168,7 @@ mod tests {
             crate::acme_dns::sni_resolver(entries).expect("rustls config from stored cert"),
             None,
             None,
+            None,
         );
     }
 
@@ -171,6 +191,7 @@ mod tests {
             crate::acme_dns::sni_resolver(entries).expect("rustls config"),
             None,
             None,
+            None,
         );
     }
 
@@ -184,5 +205,33 @@ mod tests {
         .await
         .unwrap();
         assert!(entries.is_empty());
+    }
+
+    // cert-acquisition P1 — ISOLATION on the cluster path: one domain's issuance failure (with no
+    // still-valid stored cert) must NOT drop the others. `refresh_entries` skips the bad one and
+    // still returns the good one. Mirrors `collect_obtained` on the single-node path. RED before
+    // P1 (the old `ensure_cert(...).await?` aborted the whole refresh on the first failure).
+    #[tokio::test]
+    async fn refresh_entries_isolates_a_failing_domain() {
+        let s = store();
+        let domains = vec![
+            "good.example.com".to_string(),
+            "bad.example.com".to_string(),
+        ];
+        let entries = refresh_entries(&s, &domains, true, 1000, |d| async move {
+            if d == "bad.example.com" {
+                Err::<StoredCert, String>("simulated issuance failure".into())
+            } else {
+                Ok(fixture_cert())
+            }
+        })
+        .await
+        .unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["good.example.com"],
+            "a failing domain must not drop the healthy ones"
+        );
     }
 }

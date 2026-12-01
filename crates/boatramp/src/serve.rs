@@ -2819,7 +2819,21 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
             )
             .await
         }
-        TlsMode::Acme => serve_acme(&args, addr, deploy, auth, handlers, options).await,
+        TlsMode::Acme => {
+            serve_acme(
+                &args,
+                addr,
+                deploy,
+                auth,
+                handlers,
+                options,
+                #[cfg(feature = "acme-dns")]
+                dns_registry,
+                #[cfg(feature = "acme-dns")]
+                &serve_cfg.cert_sources,
+            )
+            .await
+        }
         TlsMode::Rpk => serve_rpk(&args, addr, deploy, auth, handlers, options, &data_dir).await,
         #[cfg(feature = "acme-dns")]
         TlsMode::AcmeDns => {
@@ -2836,6 +2850,7 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
                 #[cfg(feature = "tcp-listener")]
                 &serve_cfg.listeners,
                 &serve_cfg.control_plane_tls,
+                &serve_cfg.cert_sources,
                 #[cfg(feature = "http3")]
                 resolve_anycast_node_id(&args, &serve_cfg),
                 #[cfg(feature = "http3")]
@@ -4914,9 +4929,30 @@ impl CertRefresh {
         cache: &Path,
         // Concept-1 per-domain challenge routing (CHANGE 2): picks DNS-01 or TLS-ALPN-01 per domain.
         control_plane: &crate::acme_dns::ControlPlaneTls,
+        // P1 rate-limit awareness: the shared per-domain obtain cooldown (same instance across the init
+        // pass + the renewal loop), threaded into the per-domain obtain.
+        cooldown: &crate::acme_dns::CertCooldown,
     ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
+        // A fresh obtain budget per pass (MEDIUM-2 flood backstop): the init pass, the deferred
+        // TLS-ALPN-01 pass, and each renewal pass each get their own cap. The cooldown, by contrast,
+        // is the shared cross-pass instance. Bundle both into the obtain context.
+        let budget = crate::acme_dns::ObtainBudget::new(crate::acme_dns::MAX_OBTAINS_PER_PASS);
+        let limits = crate::acme_dns::ObtainLimits {
+            cooldown: Some(cooldown),
+            budget: Some(&budget),
+        };
         match self {
-            Self::Local => obtain_all(domains, base, provider.as_ref(), cache, control_plane).await,
+            Self::Local => {
+                obtain_all(
+                    domains,
+                    base,
+                    provider.as_ref(),
+                    cache,
+                    control_plane,
+                    limits,
+                )
+                .await
+            }
             #[cfg(feature = "cluster")]
             Self::Replicated {
                 cert_store,
@@ -4930,6 +4966,7 @@ impl CertRefresh {
                     base,
                     cache,
                     control_plane,
+                    limits,
                 )
                 .await
             }
@@ -4999,6 +5036,11 @@ struct CloudBlobUpload {
 /// One leader-gated refresh pass: per domain, the leader issues (live CA, via
 /// `obtain_or_load`) + stores; every node loads the stored cert. Returns the
 /// `(domain, cert)` entries to serve.
+// The cooldown + budget are already bundled into `limits`; the remaining args (cert store, domain
+// set, leader flag, and the 4-part obtain context: provider/base/cache/control_plane) are each owned
+// by a different binding at the one call site (`CertRefresh::run`), so a further wrapper struct would
+// ripple into the single-node path without aiding readability. Mirrors `serve_acme_dns`'s allow.
+#[allow(clippy::too_many_arguments)]
 #[cfg(all(feature = "cluster", feature = "acme-dns"))]
 async fn cluster_refresh_certs(
     cert_store: &Arc<dyn boatramp_core::cert::CertStore>,
@@ -5008,6 +5050,7 @@ async fn cluster_refresh_certs(
     base: &boatramp_acme::acme::CertRequest,
     cache: &Path,
     control_plane: &crate::acme_dns::ControlPlaneTls,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5027,16 +5070,59 @@ async fn cluster_refresh_certs(
             // owns an `Arc` (the challenge cache), so it crosses the boundary (CHANGE 2).
             let solver = control_plane.solver_for(&domain);
             let (provider, base, cache) = (provider.clone(), base.clone(), cache.to_path_buf());
+            // Own the rate-limit context for this per-domain future (the leader may issue several
+            // concurrently): clone the shared cooldown + the per-pass budget (both cheap Arc clones).
+            let cooldown = limits.cooldown.cloned();
+            let budget = limits.budget.cloned();
             async move {
-                let issued = crate::acme_dns::obtain_or_load_with(
+                let limits = crate::acme_dns::ObtainLimits {
+                    cooldown: cooldown.as_ref(),
+                    budget: budget.as_ref(),
+                };
+                match crate::acme_dns::obtain_or_load_with(
                     &domain,
                     &base,
                     provider.as_ref(),
                     &cache,
                     solver,
+                    limits,
                 )
-                .await?;
-                Ok::<_, crate::acme_dns::Error>(crate::cluster_tls::issued_to_stored(&issued, now))
+                .await
+                {
+                    Ok(issued) => Ok::<_, crate::acme_dns::Error>(
+                        crate::cluster_tls::issued_to_stored(&issued, now),
+                    ),
+                    // Log the obtain outcome at the right level while the TYPED error is still
+                    // visible (`ensure_cert` stringifies it into `CertError::Issue`). An expected
+                    // cooldown/budget defer is info (LOW-5 — mirrors `collect_obtained`); a genuine
+                    // obtain failure is a warn. `ensure_cert` then keeps serving any still-valid
+                    // *stored* cert; only a domain with no valid cert anywhere reaches
+                    // `refresh_entries`' skip.
+                    Err(e) => {
+                        match &e {
+                            crate::acme_dns::Error::Quarantined {
+                                retry_after_secs, ..
+                            } => tracing::info!(
+                                %domain,
+                                retry_after_secs,
+                                "cluster-tls: obtain cooling down after a recent failure; deferring \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                            crate::acme_dns::Error::ObtainDeferred { .. } => tracing::info!(
+                                %domain,
+                                "cluster-tls: per-pass obtain cap reached; deferring (any still-valid \
+                                 stored cert keeps serving)"
+                            ),
+                            other => tracing::warn!(
+                                %domain,
+                                error = %other,
+                                "cluster-tls: control-plane cert obtain FAILED; will retry next pass \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                        }
+                        Err(e)
+                    }
+                }
             }
         },
     )
@@ -5054,6 +5140,60 @@ pub(crate) fn parse_dns_provider(value: &str) -> Result<crate::acme_dns::DnsProv
     use clap::ValueEnum;
     crate::acme_dns::DnsProviderKind::from_str(value, true)
         .map_err(|_| Error::UnknownDnsProvider(value.to_string()))
+}
+
+/// Populate the explicit per-name cert SOURCES (`[serve.cert_sources]`, cert-acquisition P2) once
+/// (awaited, so a BYOCert / reachable source is ready before serving), then keep them fresh on a
+/// background loop — BYOCert hot-reload + DNS-01 renewal — INDEPENDENT of the `--acme-domain` batch
+/// (the P1 isolation guarantee; one source's failure never touches another). Returns the shared
+/// hot-swappable handle both `--tls` serve paths layer in front of their node-default resolver.
+/// Shared by `serve_acme` and `serve_acme_dns` (one loop, not mirrored per path).
+#[cfg(feature = "acme-dns")]
+async fn init_and_spawn_explicit(
+    explicit: crate::acme_dns::ExplicitCertSources,
+    provider: Arc<dyn boatramp_acme::dns::DnsProvider>,
+    base: boatramp_acme::acme::CertRequest,
+    cache: std::path::PathBuf,
+    interval: std::time::Duration,
+) -> crate::acme_dns::NodeCertSource {
+    use crate::acme_dns::{CertCooldown, MAX_OBTAINS_PER_PASS, ObtainBudget, ObtainLimits};
+    tracing::info!(
+        sources = ?explicit.names(),
+        "cert-sources: initial obtain/load of the explicit, independent per-name sources"
+    );
+    // One shared cooldown spanning the init pass + the loop (P1 rate-limit awareness).
+    let cooldown = CertCooldown::new();
+    let init_budget = ObtainBudget::new(MAX_OBTAINS_PER_PASS);
+    explicit
+        .refresh(
+            provider.as_ref(),
+            &base,
+            &cache,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: Some(&init_budget),
+            },
+        )
+        .await;
+    let node = explicit.node_source();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let budget = ObtainBudget::new(MAX_OBTAINS_PER_PASS);
+            explicit
+                .refresh(
+                    provider.as_ref(),
+                    &base,
+                    &cache,
+                    ObtainLimits {
+                        cooldown: Some(&cooldown),
+                        budget: Some(&budget),
+                    },
+                )
+                .await;
+        }
+    });
+    node
 }
 
 /// Serve HTTPS with ACME **DNS-01** certificates (wildcards included) — the ONE handler for single-
@@ -5089,6 +5229,9 @@ async fn serve_acme_dns(
     // lets each `--acme-domain` be obtained via DNS-01 or TLS-ALPN-01. Empty ⇒ every domain uses the
     // `--tls acme-dns` default (DNS-01); the common path is unchanged.
     control_plane_tls: &[boatramp_node::config::ControlPlaneDomainTls],
+    // cert-acquisition P2: the per-name independent cert SOURCES (`[serve.cert_sources]` — BYOCert +
+    // isolated DNS-01), layered in front of the edge resolver. Empty ⇒ no P2 wiring (unchanged edge).
+    cert_sources: &std::collections::BTreeMap<String, boatramp_node::config::CertSourceConfig>,
     // AC-3: the per-node Anycast QUIC Connection-ID node id (routable CIDs) + whether to advertise h3.
     #[cfg(feature = "http3")] anycast_node_id: Option<u8>,
     #[cfg(feature = "http3")] advertise_h3: bool,
@@ -5159,6 +5302,30 @@ async fn serve_acme_dns(
     };
     let domains = crate::acme_dns::server_domains(&args.acme_domain, args.acme_wildcard_preview);
     let cache = args.acme_cache.clone();
+    // ONE shared per-domain obtain cooldown (cert-acquisition P1 — rate-limit awareness), used by the
+    // init pass, the deferred TLS-ALPN-01 pass, and the renewal loop alike, so a failing name's
+    // backoff window spans all of them. Cheap `Arc` clone.
+    let cert_cooldown = crate::acme_dns::CertCooldown::new();
+
+    // cert-acquisition P2: parse `[serve.cert_sources]` into the explicit, independent per-name sources
+    // (BYOCert + isolated DNS-01), populate them once (awaited) + on their OWN background loop —
+    // INDEPENDENT of the `--acme-domain` batch (isolation). The shared handle is layered in FRONT of
+    // the edge resolver below via the builders' `explicit` param. `None` ⇒ no sources ⇒ the edge is
+    // byte-for-byte unchanged. The sources route DNS-01 through the SAME `provider` (zone-routed).
+    let explicit_node: Option<crate::acme_dns::NodeCertSource> =
+        match crate::acme_dns::ExplicitCertSources::from_config(cert_sources) {
+            Some(explicit) => Some(
+                init_and_spawn_explicit(
+                    explicit,
+                    provider.clone(),
+                    base.clone(),
+                    cache.clone(),
+                    Duration::from_secs(6 * 3600),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
     // Initial pass: obtain/load the static set (cluster: the leader issues + stores; every node loads).
     // CHANGE 2: a TLS-ALPN-01 control-plane domain CANNOT be obtained before the `:443` edge is up (the
@@ -5171,7 +5338,14 @@ async fn serve_acme_dns(
         .cloned()
         .collect();
     let entries = cert_refresh
-        .run(&init_domains, &base, &provider, &cache, &control_plane)
+        .run(
+            &init_domains,
+            &base,
+            &provider,
+            &cache,
+            &control_plane,
+            &cert_cooldown,
+        )
         .await?;
     // An empty static set with NO on-demand engine means there is nothing to serve yet — the cluster
     // follower "awaiting the leader to issue" semantics (preserved). With an on-demand engine, serve
@@ -5216,6 +5390,7 @@ async fn serve_acme_dns(
             static_resolver.clone(),
             on_demand_resolver.clone(),
             node_challenge.clone(),
+            explicit_node.as_ref(),
         );
         let endpoint = boatramp_server::http3_endpoint(
             addr,
@@ -5229,6 +5404,7 @@ async fn serve_acme_dns(
                 static_resolver.clone(),
                 on_demand_resolver.clone(),
                 node_challenge.clone(),
+                explicit_node.as_ref(),
             ),
             None,
         )
@@ -5238,6 +5414,7 @@ async fn serve_acme_dns(
         static_resolver.clone(),
         on_demand_resolver.clone(),
         node_challenge.clone(),
+        explicit_node.as_ref(),
     );
     let tls = boatramp_server::ReloadableTls::new(config);
 
@@ -5270,6 +5447,11 @@ async fn serve_acme_dns(
             control_plane.clone(),
             node_challenge.clone(),
         );
+        // Share the per-domain obtain cooldown into the renewal task (same backoff window as init).
+        let cooldown_renew = cert_cooldown.clone();
+        // cert-acquisition P2: the explicit per-name source handle (its own loop refreshes it; the
+        // edge rebuild here just re-wraps it in front so a `cert_sources` name keeps being served).
+        let explicit_renew = explicit_node.clone();
         #[cfg(feature = "http3")]
         let h3_renew = h3_endpoint.clone();
         tokio::spawn(async move {
@@ -5287,10 +5469,12 @@ async fn serve_acme_dns(
                     &provider,
                     &cache,
                     &control_plane,
+                    &cooldown_renew,
                     &node_certs,
                     &tls,
                     &on_demand_resolver,
                     &node_challenge,
+                    explicit_renew.as_ref(),
                     #[cfg(feature = "http3")]
                     &h3_renew,
                 )
@@ -5306,10 +5490,12 @@ async fn serve_acme_dns(
                     &provider,
                     &cache,
                     &control_plane,
+                    &cooldown_renew,
                     &node_certs,
                     &tls,
                     &on_demand_resolver,
                     &node_challenge,
+                    explicit_renew.as_ref(),
                     #[cfg(feature = "http3")]
                     &h3_renew,
                 )
@@ -5353,6 +5539,57 @@ async fn serve_acme_dns(
 
 /// Obtain (or load) every domain's cert via its Concept-1 solver (DNS-01 or TLS-ALPN-01, CHANGE 2),
 /// returning `(SNI-pattern, cert)` pairs.
+/// Run `obtain` for every domain, collecting the successes. **ISOLATION (cert-acquisition P1):** a
+/// per-domain failure is logged and SKIPPED — it never aborts the set, so every succeeding domain's
+/// cert is still returned and served. (The old `?` in the obtain loop aborted the whole set the moment
+/// one domain failed — the batch-poisoning outage: one un-validatable mesh-only name dropped all 9
+/// public vhosts.) A `Quarantined` outcome is an expected cooldown skip (info); any other error is a
+/// warn. Generic over the obtain fn so the isolation is unit-testable without a live CA.
+#[cfg(feature = "acme-dns")]
+async fn collect_obtained<F, Fut>(
+    domains: &[String],
+    mut obtain: F,
+) -> Vec<(String, boatramp_acme::acme::IssuedCert)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<boatramp_acme::acme::IssuedCert, crate::acme_dns::Error>,
+        >,
+{
+    let mut entries = Vec::with_capacity(domains.len());
+    for domain in domains {
+        match obtain(domain.clone()).await {
+            Ok(cert) => entries.push((domain.clone(), cert)),
+            Err(crate::acme_dns::Error::Quarantined {
+                retry_after_secs, ..
+            }) => {
+                tracing::info!(
+                    domain,
+                    retry_after_secs,
+                    "control-plane cert obtain cooling down after a recent failure; skipping this \
+                     pass and serving the other domains"
+                );
+            }
+            Err(crate::acme_dns::Error::ObtainDeferred { .. }) => {
+                tracing::info!(
+                    domain,
+                    "control-plane cert obtain deferred — this pass hit its global obtain cap; \
+                     skipping this pass and serving the other domains (retries next pass)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    domain,
+                    error = %err,
+                    "control-plane cert obtain FAILED; skipping this domain and serving the others \
+                     (will retry after the cooldown window)"
+                );
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(feature = "acme-dns")]
 async fn obtain_all(
     domains: &[String],
@@ -5360,20 +5597,23 @@ async fn obtain_all(
     provider: &dyn boatramp_acme::dns::DnsProvider,
     cache: &Path,
     control_plane: &crate::acme_dns::ControlPlaneTls,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
-    let mut entries = Vec::with_capacity(domains.len());
-    for domain in domains {
-        let cert = crate::acme_dns::obtain_or_load_with(
-            domain,
+    // Each domain obtained independently (continue-on-failure) + cooldown/budget-gated. `async move`
+    // gives the per-domain future ownership of `domain`; the other args are `Copy` `&`-refs (and
+    // `limits` is itself `Copy`) whose referents outlive the sequential awaits in `collect_obtained`.
+    Ok(collect_obtained(domains, |domain| async move {
+        crate::acme_dns::obtain_or_load_with(
+            &domain,
             base,
             provider,
             cache,
-            control_plane.solver_for(domain),
+            control_plane.solver_for(&domain),
+            limits,
         )
-        .await?;
-        entries.push((domain.clone(), cert));
-    }
-    Ok(entries)
+        .await
+    })
+    .await)
 }
 
 /// One cert refresh-and-serve pass shared by the deferred initial TLS-ALPN-01 pass AND the 6h renewal
@@ -5392,14 +5632,18 @@ async fn refresh_and_reload_edge(
     provider: &Arc<dyn boatramp_acme::dns::DnsProvider>,
     cache: &Path,
     control_plane: &crate::acme_dns::ControlPlaneTls,
+    cooldown: &crate::acme_dns::CertCooldown,
     node_certs: &crate::acme_dns::NodeCertSource,
     tls: &boatramp_server::ReloadableTls,
     on_demand_resolver: &Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
     node_challenge: &Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source handle (a separate loop refreshes it); the
+    // rebuilt edge config must re-wrap it in front so a `cert_sources` name keeps being served.
+    explicit: Option<&crate::acme_dns::NodeCertSource>,
     #[cfg(feature = "http3")] h3_endpoint: &Option<boatramp_server::Http3Endpoint>,
 ) {
     match refresh
-        .run(domains, base, provider, cache, control_plane)
+        .run(domains, base, provider, cache, control_plane, cooldown)
         .await
     {
         Ok(entries) if !entries.is_empty() => {
@@ -5417,6 +5661,7 @@ async fn refresh_and_reload_edge(
                     resolver.clone(),
                     on_demand_resolver.clone(),
                     node_challenge.clone(),
+                    explicit,
                 );
                 tls.reload(tcp);
                 match boatramp_server::quinn_server_config(h3) {
@@ -5428,6 +5673,7 @@ async fn refresh_and_reload_edge(
                     resolver.clone(),
                     on_demand_resolver.clone(),
                     node_challenge.clone(),
+                    explicit,
                 ));
             }
             #[cfg(not(feature = "http3"))]
@@ -5435,6 +5681,7 @@ async fn refresh_and_reload_edge(
                 resolver,
                 on_demand_resolver.clone(),
                 node_challenge.clone(),
+                explicit,
             ));
         }
         Ok(_) => {} // nothing stored yet (cluster follower awaiting the leader)
@@ -5777,6 +6024,10 @@ async fn serve_rpk(
     .await
 }
 
+// The two trailing args (the DNS registry + the per-name `cert_sources`) are `acme-dns`-only P2
+// wiring; under the feature union they bring the count to 8. A wrapper struct for two optional,
+// feature-gated params would obscure more than it helps.
+#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "tls")]
 async fn serve_acme(
     args: &ServeArgs,
@@ -5785,6 +6036,17 @@ async fn serve_acme(
     auth: boatramp_server::Auth,
     handlers: boatramp_server::HandlerRuntime,
     options: boatramp_server::ServerOptions,
+    // cert-acquisition P2: the multi-zone DNS registry (for an isolated DNS-01 `cert_source`) + the
+    // per-name sources. `serve_acme` (TLS-ALPN-01) otherwise has no DNS provider; a `dns01` source
+    // needs one, so it is passed in (zone-routed). Only compiled with `acme-dns` (DNS-01 needs it);
+    // under `--tls acme` without `acme-dns`, `cert_sources` is unsupported and the edge is unchanged.
+    #[cfg(feature = "acme-dns")] dns_registry: Option<
+        Arc<boatramp_acme::routing::RoutingDnsProvider>,
+    >,
+    #[cfg(feature = "acme-dns")] cert_sources: &std::collections::BTreeMap<
+        String,
+        boatramp_node::config::CertSourceConfig,
+    >,
 ) -> Result<()> {
     use futures::StreamExt;
     use rustls_acme::{AcmeConfig, caches::DirCache};
@@ -5811,7 +6073,60 @@ async fn serve_acme(
     // recognizes the negotiated `acme-tls/1` and completes-then-drops that handshake, serving
     // everything else as HTTP. One config, no separate acceptor — and no hyper. The ACME runtime
     // (the state stream + renewal poller) stays here, in the binary.
-    let rustls_config = boatramp_node::tls::acme_alpn_server_config(state.resolver());
+    //
+    // cert-acquisition P2: layer the explicit, independent per-name sources (`[serve.cert_sources]` —
+    // BYOCert + isolated DNS-01) IN FRONT of the rustls-acme TLS-ALPN-01 resolver. A `cert_sources`
+    // name is served its OWN cert, independent of the node-wide `--tls acme` default (the mechanism
+    // the mesh-only rigil cert needs — `control_plane_tls` could not provide it under `--tls acme`);
+    // every `--acme-domain` name falls through to rustls-acme unchanged, including its `acme-tls/1`
+    // validation handshake. Absent/empty `cert_sources` ⇒ byte-for-byte the pre-P2 resolver.
+    #[cfg(feature = "acme-dns")]
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+        match crate::acme_dns::ExplicitCertSources::from_config(cert_sources) {
+            Some(explicit) => {
+                // The DNS provider for an isolated DNS-01 source: the multi-zone registry when
+                // configured, else the single env-seeded provider (`--acme-dns-provider`, default
+                // `manual`). A missing/incapable provider surfaces as an ISOLATED per-name obtain
+                // failure — it never blocks the other sources or the `--acme-domain` set.
+                let provider: Arc<dyn boatramp_acme::dns::DnsProvider> = match dns_registry {
+                    Some(registry) => registry,
+                    None => {
+                        let kind = parse_dns_provider(&args.acme_dns_provider)?;
+                        crate::acme_dns::build_provider(kind).await?.into()
+                    }
+                };
+                let base = boatramp_acme::acme::CertRequest {
+                    directory_url: args.acme_directory.clone(),
+                    contact_email: args.acme_contact.clone(),
+                    domains: Vec::new(),
+                    dns_ttl: 60,
+                    propagation_wait: std::time::Duration::from_secs(
+                        args.acme_propagation_wait_secs,
+                    ),
+                    propagation_poll_interval: std::time::Duration::from_secs(
+                        args.acme_propagation_poll_interval_secs,
+                    ),
+                    timeout: std::time::Duration::from_secs(120),
+                    extra_root_ca: args.acme_ca_cert.clone(),
+                };
+                let node = init_and_spawn_explicit(
+                    explicit,
+                    provider,
+                    base,
+                    args.acme_cache.clone(),
+                    std::time::Duration::from_secs(6 * 3600),
+                )
+                .await;
+                Arc::new(crate::acme_dns::ExplicitThenFallback::new(
+                    node,
+                    state.resolver(),
+                ))
+            }
+            None => state.resolver(),
+        };
+    #[cfg(not(feature = "acme-dns"))]
+    let resolver = state.resolver();
+    let rustls_config = boatramp_node::tls::acme_alpn_server_config(resolver);
     tokio::spawn(async move {
         loop {
             match state.next().await {
@@ -5875,6 +6190,53 @@ async fn serve_rpk(
 
 #[cfg(test)]
 mod tests {
+    // cert-acquisition P1 — ISOLATION: `collect_obtained` must obtain each domain independently; one
+    // domain failing (a real error OR a cooldown `Quarantined` skip) must NEVER drop the others. This
+    // locks in the continue-on-failure behavior that replaced the batch-poisoning `?`-abort (which
+    // dropped all 9 vhosts when one un-validatable name was added).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn collect_obtained_isolates_a_failing_domain() {
+        use boatramp_acme::acme::IssuedCert;
+        fn cert(tag: &str) -> IssuedCert {
+            IssuedCert {
+                certificate_pem: format!("CERT-{tag}"),
+                private_key_pem: format!("KEY-{tag}"),
+            }
+        }
+        let domains = vec![
+            "ok1".to_string(),
+            "bad".to_string(), // a genuine obtain failure
+            "ok2".to_string(),
+            "cooling".to_string(), // a cooldown skip (Quarantined)
+        ];
+        let got = super::collect_obtained(&domains, |d| async move {
+            match d.as_str() {
+                "bad" => Err(crate::acme_dns::Error::NoCertificates),
+                "cooling" => Err(crate::acme_dns::Error::Quarantined {
+                    domain: d,
+                    retry_after_secs: 300,
+                }),
+                other => Ok(cert(other)),
+            }
+        })
+        .await;
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["ok1", "ok2"],
+            "a failing/cooling domain must not drop the healthy ones"
+        );
+        assert_eq!(
+            got.iter()
+                .find(|(n, _)| n == "ok1")
+                .unwrap()
+                .1
+                .certificate_pem,
+            "CERT-ok1"
+        );
+    }
+
     // Every OTHER test remaining in this module is `cluster`-gated; the import is unused
     // in a lean build (the single-node auth tests moved to `boatramp_node::auth`).
     #[cfg(feature = "cluster")]

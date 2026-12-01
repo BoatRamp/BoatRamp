@@ -211,9 +211,32 @@ where
         // Followers never issue — they serve the leader's replicated cert.
         return Ok(existing);
     }
-    let cert = issue().await.map_err(|e| CertError::Issue(e.to_string()))?;
-    store.put(domain, &cert).await?;
-    Ok(Some(cert))
+    match issue().await {
+        Ok(cert) => {
+            store.put(domain, &cert).await?;
+            Ok(Some(cert))
+        }
+        Err(e) => {
+            // Issuance/renewal failed. If a still-VALID cert is already stored (not yet expired —
+            // merely past the renew threshold), keep serving it rather than discarding it: dropping
+            // a usable cert on a transient issuance blip re-opens the outage class (cert-acquisition
+            // P1 hardening, HIGH-1). Only a domain with NO still-valid stored cert — never issued,
+            // or genuinely expired — surfaces the error, which the caller isolates (skips this
+            // domain, serves the rest). Mirrors the single-node `obtain_or_load_with` fallback.
+            if existing
+                .as_ref()
+                .is_some_and(|c| c.not_after_unix > now_unix)
+            {
+                tracing::warn!(
+                    domain,
+                    error = %e,
+                    "cert issuance FAILED; serving the still-valid stored cert, renewal deferred"
+                );
+                return Ok(existing);
+            }
+            Err(CertError::Issue(e.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +321,16 @@ mod tests {
         }
     }
 
+    /// A fake issuer that counts calls and always FAILS (a simulated CA/transient outage).
+    fn failing_issuer(
+        calls: &AtomicUsize,
+    ) -> impl FnOnce() -> std::future::Ready<Result<StoredCert, String>> + '_ {
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err("simulated issuance failure".to_string()))
+        }
+    }
+
     #[tokio::test]
     async fn kv_cert_store_round_trips() {
         let s = store();
@@ -372,5 +405,52 @@ mod tests {
             "near-expiry cert must renew"
         );
         assert_eq!(c.unwrap().not_after_unix, 99_999);
+    }
+
+    // cert-acquisition P1 hardening (HIGH-1): a renewal that FAILS on the leader must keep serving a
+    // still-VALID stored cert (past the renew threshold but not expired) rather than discard it —
+    // dropping a usable cert on a transient issuance blip re-opens the outage class. RED before the
+    // fallback (the old `issue().await?` propagated the error, dropping the domain).
+    #[tokio::test]
+    async fn leader_serves_valid_existing_when_renewal_fails() {
+        let s = store();
+        let calls = AtomicUsize::new(0);
+        // not_after=1000: past the renew threshold (now=900 + renew_before=200 = 1100 ≥ 1000 →
+        // renew attempted) yet NOT expired (1000 > 900). A failed renewal must keep serving it.
+        s.put("d", &StoredCert::new("VALID-OLD", "KEY", 1000))
+            .await
+            .unwrap();
+        let c = ensure_cert(&s, "d", true, 900, 200, failing_issuer(&calls))
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the leader attempted to renew"
+        );
+        assert_eq!(
+            c.unwrap().chain_pem,
+            "VALID-OLD",
+            "a failed renewal must keep serving the still-valid stored cert"
+        );
+    }
+
+    // HIGH-1 corollary: if the stored cert is genuinely EXPIRED and renewal fails, there is nothing
+    // valid to serve — the error propagates (the caller then isolates/skips the domain). Preserves
+    // the "never-issued ⇒ refuse" behaviour (a never-issued domain is likewise `existing = None`).
+    #[tokio::test]
+    async fn leader_errors_when_renewal_fails_and_existing_is_expired() {
+        let s = store();
+        let calls = AtomicUsize::new(0);
+        // not_after=800 < now=900 → expired. Renewal attempted, fails, nothing servable → Err.
+        s.put("d", &StoredCert::new("EXPIRED", "KEY", 800))
+            .await
+            .unwrap();
+        let got = ensure_cert(&s, "d", true, 900, 200, failing_issuer(&calls)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(got, Err(CertError::Issue(_))),
+            "an expired stored cert + a failed renewal must surface the error, not serve a dead cert"
+        );
     }
 }

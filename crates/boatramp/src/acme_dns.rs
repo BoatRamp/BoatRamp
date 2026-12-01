@@ -56,6 +56,20 @@ pub enum Error {
     /// A filesystem error reading/writing the cert cache or parsing PEM input.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// An obtain for `domain` was skipped because it is cooling down after a recent failure
+    /// (cert-acquisition P1 — rate-limit awareness). NOT a hard failure: the caller logs it and
+    /// serves the other domains; `retry_after_secs` is when the obtain becomes allowed again.
+    #[error("obtain for {domain} skipped: cooling down {retry_after_secs}s after a recent failure")]
+    Quarantined {
+        domain: String,
+        retry_after_secs: u64,
+    },
+    /// An obtain for `domain` was skipped because this refresh pass has reached its global obtain
+    /// cap (cert-acquisition P1 — account-level flood backstop, MEDIUM-2). Like
+    /// [`Error::Quarantined`] this is NOT a hard failure: the caller logs it and serves the other
+    /// domains; the domain is retried on the next pass (with a fresh budget).
+    #[error("obtain for {domain} skipped: per-pass obtain cap reached")]
+    ObtainDeferred { domain: String },
 }
 
 /// `acme_dns` module result; `Err` is [`Error`].
@@ -567,6 +581,167 @@ fn load_fresh(cache_dir: &Path, domain: &str) -> Result<Option<IssuedCert>> {
     }))
 }
 
+/// Treat a cached cert as *servable* (usable as the renewal-failure fallback) until this long after
+/// issuance — the assumed cert lifetime, with a safety margin below the CA's real validity so we
+/// never serve an actually-expired cert. Let's Encrypt certs live ~90 days; 89 days leaves a ~1-day
+/// margin. MUST exceed [`RENEW_AFTER_SECS`] (renewal starts at 60d) so there is a real fallback
+/// window (60d..89d). Matches the assumed-lifetime heuristic the rest of the stack already uses
+/// (the on-demand + cluster stores both stamp an assumed expiry rather than parsing `notAfter`); a
+/// cert-acquisition follow-up can switch all three to the parsed real `notAfter` together if a CA
+/// shortens lifetimes (tracked in PLAN-cert-acquisition.md).
+#[cfg(feature = "acme-dns")]
+const SERVABLE_AFTER_SECS: u64 = 89 * 24 * 3600;
+
+/// Load a cached cert for `domain` iff it exists and is **still within its assumed validity**
+/// ([`SERVABLE_AFTER_SECS`]) — *regardless of the renewal threshold* (cert-acquisition P1
+/// hardening, HIGH-1). [`load_fresh`] returns `None` once a cert crosses [`RENEW_AFTER_SECS`] (60d,
+/// triggering re-issuance), but the cert stays usable for weeks more. If that re-issuance then
+/// *fails*, [`obtain_or_load_with`] serves THIS still-valid cert rather than EVICTING the domain —
+/// dropping a usable cert on a transient obtain blip is exactly the batch-poisoning outage class P1
+/// closes. Returns `None` when absent or past the assumed lifetime (the caller then correctly drops
+/// the domain — nothing servable). Same stamp/heuristic model as [`load_fresh`], just a later
+/// horizon.
+#[cfg(feature = "acme-dns")]
+fn load_servable(cache_dir: &Path, domain: &str) -> Result<Option<IssuedCert>> {
+    let (cert_p, key_p, stamp_p) = cache_paths(cache_dir, domain);
+    if !cert_p.exists() || !key_p.exists() || !stamp_p.exists() {
+        return Ok(None);
+    }
+    let issued_at: u64 = std::fs::read_to_string(&stamp_p)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    // Past the assumed lifetime → treat as expired; don't serve a likely-dead cert.
+    if now_unix().saturating_sub(issued_at) >= SERVABLE_AFTER_SECS {
+        return Ok(None);
+    }
+    Ok(Some(IssuedCert {
+        certificate_pem: std::fs::read_to_string(&cert_p)?,
+        private_key_pem: std::fs::read_to_string(&key_p)?,
+    }))
+}
+
+/// Per-domain ACME-obtain cooldown (cert-acquisition P1 — rate-limit awareness). After a failed
+/// *obtain* for a domain, further obtains are held off for [`COOLDOWN_SECS`], so a persistently
+/// un-validatable name (e.g. a mesh-only name mistakenly added to the control-plane set) is retried
+/// at most once per window instead of on every refresh pass — respecting the CA's failed-validation
+/// rate limit (Let's Encrypt: ~5 failed validations / hostname / hour; one obtain / 15 min = 4/hr,
+/// comfortably under). ONLY the obtain is gated: a fresh *cached* cert still loads (see
+/// [`obtain_or_load_with`]), so a healthy domain is never affected. Shared (cheap `Arc` clone)
+/// between the init pass and the renewal loop so the window spans passes.
+#[cfg(feature = "acme-dns")]
+pub(crate) const COOLDOWN_SECS: u64 = 15 * 60;
+
+#[cfg(feature = "acme-dns")]
+#[derive(Clone, Default)]
+pub(crate) struct CertCooldown {
+    /// `domain -> unix-secs of the last failed obtain`. An obtain is allowed iff
+    /// `now >= last_fail + COOLDOWN_SECS`.
+    failures: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl CertCooldown {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// `Some(retry_after_secs)` while an obtain for `domain` is still cooling down after a recent
+    /// failure; `None` if an obtain is allowed now (never failed, or the window elapsed).
+    pub(crate) fn blocked(&self, domain: &str) -> Option<u64> {
+        let now = now_unix();
+        let guard = self.failures.lock().unwrap();
+        guard.get(&canon_domain(domain)).and_then(|&last| {
+            let ready = last.saturating_add(COOLDOWN_SECS);
+            (ready > now).then_some(ready - now)
+        })
+    }
+
+    /// Record that an obtain for `domain` just failed; starts/extends its cooldown window.
+    pub(crate) fn record_failure(&self, domain: &str) {
+        self.failures
+            .lock()
+            .unwrap()
+            .insert(canon_domain(domain), now_unix());
+    }
+
+    /// Clear `domain`'s cooldown (a successful obtain or a fresh cache hit).
+    pub(crate) fn clear(&self, domain: &str) {
+        self.failures.lock().unwrap().remove(&canon_domain(domain));
+    }
+}
+
+/// Canonical form of a DNS name for keying (LOW-4): DNS names are case-insensitive (ASCII), so a
+/// mixed-case duplicate must map to one key — otherwise `Mail.EXAMPLE.com` and `mail.example.com`
+/// would get independent cooldown windows (and `server_domains` would double the obtain). Matches
+/// the lowercasing `server_domains` applies to the served set.
+#[cfg(feature = "acme-dns")]
+fn canon_domain(domain: &str) -> String {
+    domain.to_ascii_lowercase()
+}
+
+/// The maximum number of *actual CA obtains* a single refresh pass attempts (cert-acquisition P1
+/// hardening, MEDIUM-2 — account-level flood backstop). Cached/fresh domains short-circuit at
+/// [`load_fresh`] and cost no budget, so this caps only genuine CA round-trips. Generous enough
+/// that no realistic node hits it on a cold start (a handful of control-plane names), low enough
+/// that a fat-fingered list of many *new* names can't burst the CA's account-level new-order /
+/// failed-validation limits in one pass (Let's Encrypt ~300 new orders / 3h / account; two boot
+/// passes of 50 stay well under). The per-domain [`CertCooldown`] is the primary throttle; this is
+/// the global backstop. NOTE: this is a *soft* defer today (control-plane names are operator-set +
+/// static); it MUST become a blocking admission gate once a phase lets a dynamic/remote source add
+/// control-plane names (tracked in PLAN-cert-acquisition.md).
+#[cfg(feature = "acme-dns")]
+pub(crate) const MAX_OBTAINS_PER_PASS: usize = 50;
+
+/// A per-pass budget of actual CA obtains (cert-acquisition P1 hardening, MEDIUM-2). Created fresh
+/// each refresh pass; shared (cheap `Arc` clone) across that pass's per-domain obtains so a
+/// concurrent cluster refresh and a sequential single-node refresh both honor one global cap.
+#[cfg(feature = "acme-dns")]
+#[derive(Clone)]
+pub(crate) struct ObtainBudget {
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ObtainBudget {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(max)),
+        }
+    }
+
+    /// Atomically consume one obtain: `true` if one was available (proceed with the CA call),
+    /// `false` if the pass's cap is exhausted (defer this domain to the next pass, serving a
+    /// still-valid cached cert if one exists). A compare-exchange loop (portable across toolchains;
+    /// no deprecated `fetch_update`): decrement only while positive.
+    pub(crate) fn try_take(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut cur = self.remaining.load(SeqCst);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match self
+                .remaining
+                .compare_exchange_weak(cur, cur - 1, SeqCst, SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// The optional rate-limit context threaded into an obtain (cert-acquisition P1): the cross-pass
+/// per-domain [`CertCooldown`] and the per-pass global [`ObtainBudget`]. Both optional — the
+/// one-shot CLI / live-gate path passes neither (`ObtainLimits::default()`).
+#[cfg(feature = "acme-dns")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ObtainLimits<'a> {
+    pub(crate) cooldown: Option<&'a CertCooldown>,
+    pub(crate) budget: Option<&'a ObtainBudget>,
+}
+
 fn write_cache(cache_dir: &Path, domain: &str, cert: &IssuedCert) -> Result<()> {
     let (cert_p, key_p, stamp_p) = cache_paths(cache_dir, domain);
     if let Some(parent) = cert_p.parent() {
@@ -714,7 +889,16 @@ pub async fn obtain_or_load(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
 ) -> Result<IssuedCert> {
-    obtain_or_load_with(domain, base, provider, cache_dir, ControlPlaneSolver::Dns01).await
+    // No cooldown/budget on the CLI/live-gate path (single explicit obtain, not a shared refresh loop).
+    obtain_or_load_with(
+        domain,
+        base,
+        provider,
+        cache_dir,
+        ControlPlaneSolver::Dns01,
+        ObtainLimits::default(),
+    )
+    .await
 }
 
 /// Obtain a cert for `domain` (single-SAN) via the chosen Concept-1 `solver`, reusing a fresh cached one
@@ -730,10 +914,58 @@ pub(crate) async fn obtain_or_load_with(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
     solver: ControlPlaneSolver,
+    // P1 rate-limit awareness: the optional per-domain cooldown + per-pass obtain budget. Empty
+    // (`ObtainLimits::default()`) on the one-shot CLI / live-gate path; populated on the serve
+    // refresh loop. Only the OBTAIN below is gated — a fresh cache hit above always serves.
+    limits: ObtainLimits<'_>,
 ) -> Result<IssuedCert> {
     if let Some(cert) = load_fresh(cache_dir, domain)? {
         tracing::info!(domain, "using cached certificate");
+        // A healthy (cached) domain clears any stale cooldown from an earlier transient failure.
+        if let Some(cd) = limits.cooldown {
+            cd.clear(domain);
+        }
         return Ok(cert);
+    }
+    // No fresh cert — a renewal/issuance is needed. Load any still-VALID (not-yet-expired) cached
+    // cert up front: if the obtain can't proceed or fails below, we serve THIS rather than evict a
+    // usable cert (HIGH-1 — a transient obtain blip, a cooldown window, or a hit obtain cap must not
+    // drop a domain that already has a valid cert). `None` only when nothing valid is on disk.
+    let servable = load_servable(cache_dir, domain)?;
+    // (1) Per-domain cooldown: inside the backoff window after a recent failure, don't re-hit the CA.
+    if let Some(cd) = limits.cooldown
+        && let Some(retry_after_secs) = cd.blocked(domain)
+    {
+        if let Some(cert) = servable {
+            tracing::info!(
+                domain,
+                retry_after_secs,
+                "obtain cooling down after a recent failure; serving the still-valid cached cert, \
+                 renewal deferred"
+            );
+            return Ok(cert);
+        }
+        return Err(Error::Quarantined {
+            domain: domain.to_string(),
+            retry_after_secs,
+        });
+    }
+    // (2) Per-pass global obtain budget: once a pass has made its cap of CA calls, defer the rest
+    // (account-level flood backstop). A still-valid cached cert keeps serving; a never-issued
+    // domain is skipped until the next pass's fresh budget.
+    if let Some(b) = limits.budget
+        && !b.try_take()
+    {
+        if let Some(cert) = servable {
+            tracing::info!(
+                domain,
+                "per-pass obtain cap reached; serving the still-valid cached cert, renewal deferred"
+            );
+            return Ok(cert);
+        }
+        return Err(Error::ObtainDeferred {
+            domain: domain.to_string(),
+        });
     }
     let request = CertRequest {
         directory_url: base.directory_url.clone(),
@@ -745,32 +977,62 @@ pub(crate) async fn obtain_or_load_with(
         timeout: base.timeout,
         extra_root_ca: base.extra_root_ca.clone(),
     };
-    let cert = match solver {
-        ControlPlaneSolver::Dns01 => {
-            tracing::info!(
-                domain,
-                "obtaining control-plane certificate via ACME DNS-01"
-            );
-            boatramp_acme::acme::obtain_certificate(&request, provider).await?
-        }
-        ControlPlaneSolver::TlsAlpn01 { challenge_cache } => {
-            tracing::info!(
-                domain,
-                "obtaining control-plane certificate via ACME TLS-ALPN-01"
-            );
-            // A throwaway account (same model as the DNS-01 convenience) + the REUSED on-demand
-            // TLS-ALPN-01 solver, which installs the ephemeral challenge cert into `challenge_cache`; the
-            // `:443` edge serves it on the `acme-tls/1` validation handshake.
-            let (account, _creds) = boatramp_acme::acme::create_account(
-                &request.directory_url,
-                request.contact_email.as_deref(),
-                request.extra_root_ca.as_deref(),
-            )
-            .await?;
-            let solver = crate::on_demand_tls::TlsAlpn01Solver::new(challenge_cache);
-            boatramp_acme::acme::obtain_certificate_with(&account, &request, &solver).await?
+    // Run the obtain capturing the Result (rather than `?`-ing out) so a failure records the cooldown
+    // before propagating — the caller then logs it and serves the rest of the set.
+    let obtained: Result<IssuedCert> = async {
+        Ok(match solver {
+            ControlPlaneSolver::Dns01 => {
+                tracing::info!(
+                    domain,
+                    "obtaining control-plane certificate via ACME DNS-01"
+                );
+                boatramp_acme::acme::obtain_certificate(&request, provider).await?
+            }
+            ControlPlaneSolver::TlsAlpn01 { challenge_cache } => {
+                tracing::info!(
+                    domain,
+                    "obtaining control-plane certificate via ACME TLS-ALPN-01"
+                );
+                // A throwaway account (same model as the DNS-01 convenience) + the REUSED on-demand
+                // TLS-ALPN-01 solver, which installs the ephemeral challenge cert into `challenge_cache`;
+                // the `:443` edge serves it on the `acme-tls/1` validation handshake.
+                let (account, _creds) = boatramp_acme::acme::create_account(
+                    &request.directory_url,
+                    request.contact_email.as_deref(),
+                    request.extra_root_ca.as_deref(),
+                )
+                .await?;
+                let solver = crate::on_demand_tls::TlsAlpn01Solver::new(challenge_cache);
+                boatramp_acme::acme::obtain_certificate_with(&account, &request, &solver).await?
+            }
+        })
+    }
+    .await;
+    let cert = match obtained {
+        Ok(cert) => cert,
+        Err(err) => {
+            if let Some(cd) = limits.cooldown {
+                cd.record_failure(domain);
+            }
+            // HIGH-1: the obtain failed, but if a still-valid cert is on disk, serve it rather than
+            // dropping the domain — renewal simply retries next pass (throttled by the cooldown
+            // just recorded). Only a domain with NOTHING valid propagates the error (the caller
+            // then skips it — the correct init/never-issued case).
+            if let Some(cert) = servable {
+                tracing::warn!(
+                    domain,
+                    error = %err,
+                    "control-plane cert obtain FAILED; serving the still-valid cached cert, renewal \
+                     deferred (will retry after the cooldown window)"
+                );
+                return Ok(cert);
+            }
+            return Err(err);
         }
     };
+    if let Some(cd) = limits.cooldown {
+        cd.clear(domain);
+    }
     // A genuine CA issuance/renewal (cache hits returned above) — count it for
     // the Prometheus `boatramp_cert_renewals_total` counter.
     boatramp_server::server_metrics().record_cert_renewal();
@@ -782,11 +1044,20 @@ pub(crate) async fn obtain_or_load_with(
 /// `--acme-domain` apex, plus its `*.deploy.<host>` wildcard when preview TLS
 /// is on. The pattern and the certified domain are the same string.
 pub fn server_domains(acme_domains: &[String], wildcard_preview: bool) -> Vec<String> {
-    let mut out = Vec::new();
+    // Canonicalize (lowercase) and dedupe (LOW-4): DNS names are case-insensitive, so a mixed-case
+    // or repeated `--acme-domain` must not double an obtain or split a cooldown key. Order of first
+    // appearance is preserved.
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for domain in acme_domains {
-        out.push(domain.clone());
+        let mut candidates = vec![domain.to_ascii_lowercase()];
         if wildcard_preview {
-            out.push(preview_wildcard(domain));
+            candidates.push(preview_wildcard(domain).to_ascii_lowercase());
+        }
+        for d in candidates {
+            if seen.insert(d.clone()) {
+                out.push(d);
+            }
         }
     }
     out
@@ -1028,6 +1299,18 @@ pub(crate) fn sni_resolver(entries: Vec<(String, IssuedCert)>) -> Result<Arc<Sni
     Ok(Arc::new(SniCertResolver { entries: resolved }))
 }
 
+/// Build the SNI resolver from PRE-VALIDATED `(SNI-pattern, CertifiedKey)` pairs — no parsing, so it
+/// CANNOT fail (cert-acquisition P2 isolation, MEDIUM-1). Each explicit cert source validates its own
+/// cert independently in [`ExplicitCertSources::refresh`] and only the successes reach here, so one
+/// un-parseable source can never abort the build for the others (the `sni_resolver(entries)` all-at-
+/// once parse DID abort-all on the first bad PEM — the batch-poisoning class, here in the BYOCert path).
+#[cfg(feature = "acme-dns")]
+pub(crate) fn sni_resolver_from_certified(
+    entries: Vec<(String, Arc<CertifiedKey>)>,
+) -> Arc<SniCertResolver> {
+    Arc::new(SniCertResolver { entries })
+}
+
 /// A TCP rustls config from an arbitrary cert resolver (shared by the static + composite builders),
 /// advertising ALPN `h2`/`http/1.1`.
 #[cfg(feature = "acme-dns")]
@@ -1113,14 +1396,18 @@ pub(crate) fn build_server_config_maybe_from_resolver(
     resolver: Arc<SniCertResolver>,
     on_demand: Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
     node_challenge: Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source resolver, layered IN FRONT (served first; a
+    // non-source name falls through unchanged). `None` ⇒ byte-for-byte-unchanged behaviour.
+    explicit: Option<&NodeCertSource>,
 ) -> rustls::ServerConfig {
     match (on_demand, node_challenge) {
         // The common DNS-01 edge with no on-demand engine and no control-plane TLS-ALPN-01 challenge:
-        // the static resolver alone with the serving ALPN (byte-for-byte unchanged).
+        // the static resolver alone with the serving ALPN (byte-for-byte unchanged when no explicit
+        // sources; with sources, the explicit tier wraps it in front).
         (None, None) => {
             let mut config = rustls::ServerConfig::builder()
                 .with_no_client_auth()
-                .with_cert_resolver(resolver);
+                .with_cert_resolver(wrap_explicit(resolver, explicit));
             config.alpn_protocols = boatramp_server::alpn_h1_h2();
             config
         }
@@ -1142,7 +1429,7 @@ pub(crate) fn build_server_config_maybe_from_resolver(
                 catch_all_on_demand: catch_all,
                 node_challenge,
             });
-            let mut config = server_config_from(composite);
+            let mut config = server_config_from(wrap_explicit(composite, explicit));
             // The CA validates a control-plane TLS-ALPN-01 challenge with an `acme-tls/1` handshake; rustls
             // only NEGOTIATES that ALPN if the config advertises it. Add it ONLY when a control-plane
             // TLS-ALPN-01 tier is wired (so the common DNS-01 / on-demand edge ALPN is unchanged).
@@ -1154,6 +1441,20 @@ pub(crate) fn build_server_config_maybe_from_resolver(
     }
 }
 
+/// Layer the cert-acquisition-P2 explicit per-name sources IN FRONT of a base resolver: an
+/// explicit-source name is served its own cert, everything else falls through to `base` unchanged.
+/// `None` ⇒ the base resolver as-is (no wrapping, no behaviour change).
+#[cfg(feature = "acme-dns")]
+fn wrap_explicit(
+    base: Arc<dyn ResolvesServerCert>,
+    explicit: Option<&NodeCertSource>,
+) -> Arc<dyn ResolvesServerCert> {
+    match explicit {
+        Some(e) => Arc::new(ExplicitThenFallback::new(e.clone(), base)),
+        None => base,
+    }
+}
+
 /// The TCP + h3 edge configs from a **pre-built** static resolver (the renewal-safe shared-handle seam
 /// — see [`build_server_config_maybe_from_resolver`]). Both configs share the one resolver so they
 /// serve identical certs, and the TCP leg advertises `h2`/`http-1.1` while the h3 leg advertises `h3`.
@@ -1162,28 +1463,32 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
     resolver: Arc<SniCertResolver>,
     on_demand: Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
     node_challenge: Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source resolver, layered in front of BOTH legs.
+    explicit: Option<&NodeCertSource>,
 ) -> (rustls::ServerConfig, rustls::ServerConfig) {
     let serves_alpn_challenge = node_challenge.is_some();
+    let base: Arc<dyn ResolvesServerCert> = match (on_demand, node_challenge) {
+        (None, None) => resolver,
+        (on_demand, node_challenge) => {
+            let (od, catch_all) = match on_demand {
+                Some(r) => (r, true),
+                None => (crate::on_demand_tls::OnDemandResolver::dead(), false),
+            };
+            Arc::new(CompositeResolver {
+                static_resolver: resolver,
+                on_demand: od,
+                default_cert: None,
+                managed_names: Vec::new(),
+                node_certs: None,
+                catch_all_on_demand: catch_all,
+                node_challenge,
+            })
+        }
+    };
+    // Both the TCP and h3 legs serve the edge, so both get the explicit tier in front (shared handle).
+    let wrapped = wrap_explicit(base, explicit);
     let (tcp_resolver, h3_resolver): (Arc<dyn ResolvesServerCert>, Arc<dyn ResolvesServerCert>) =
-        match (on_demand, node_challenge) {
-            (None, None) => (resolver.clone(), resolver),
-            (on_demand, node_challenge) => {
-                let (od, catch_all) = match on_demand {
-                    Some(r) => (r, true),
-                    None => (crate::on_demand_tls::OnDemandResolver::dead(), false),
-                };
-                let composite: Arc<dyn ResolvesServerCert> = Arc::new(CompositeResolver {
-                    static_resolver: resolver,
-                    on_demand: od,
-                    default_cert: None,
-                    managed_names: Vec::new(),
-                    node_certs: None,
-                    catch_all_on_demand: catch_all,
-                    node_challenge,
-                });
-                (composite.clone(), composite)
-            }
-        };
+        (wrapped.clone(), wrapped);
     let mut tcp = server_config_from(tcp_resolver);
     // Only the TCP leg answers a control-plane TLS-ALPN-01 validation (it is a TCP/TLS challenge); the
     // h3/QUIC leg advertises `h3` alone, unchanged.
@@ -1197,9 +1502,716 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
     (tcp, h3)
 }
 
+// ---- cert-acquisition P2: explicit, independent per-name cert SOURCES ------------------------------
+
+/// A resolver that serves a name from the EXPLICIT per-name sources first (`[serve.cert_sources]` —
+/// BYOCert + isolated DNS-01, cert-acquisition P2), falling through to the node-default resolver for
+/// every other name. This is how an explicit source works under ANY `--tls` mode: it sits in FRONT of
+/// whatever the node default is — the rustls-acme TLS-ALPN-01 resolver under `--tls acme`, or the
+/// `:443` edge resolver under `--tls acme-dns`. An explicit name is served its own cert; a name with
+/// no explicit source falls through and is served exactly as before, so an absent/empty `cert_sources`
+/// is byte-for-byte unchanged.
+#[cfg(feature = "acme-dns")]
+#[derive(Debug)]
+pub(crate) struct ExplicitThenFallback {
+    explicit: NodeCertSource,
+    fallback: Arc<dyn ResolvesServerCert>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ExplicitThenFallback {
+    pub(crate) fn new(explicit: NodeCertSource, fallback: Arc<dyn ResolvesServerCert>) -> Self {
+        Self { explicit, fallback }
+    }
+}
+
+#[cfg(feature = "acme-dns")]
+impl ResolvesServerCert for ExplicitThenFallback {
+    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        // An explicit-source name is served its own cert; everything else falls through unchanged.
+        if let Some(sni) = client_hello.server_name()
+            && let Some(ck) = self.explicit.resolve_sni(sni)
+        {
+            return Some(ck);
+        }
+        self.fallback.resolve(client_hello)
+    }
+}
+
+/// The parsed, independent per-name cert SOURCES (`[serve.cert_sources]`, cert-acquisition P2) plus the
+/// hot-swappable [`NodeCertSource`] the edge serves them from. Each source is obtained/loaded on its
+/// OWN (continue-on-failure, the P1 isolation guarantee): one name's failure never affects another's
+/// cert. Built once, refreshed at init and on each pass; the shared `node` handle is wrapped in front
+/// of the node-default resolver via [`ExplicitThenFallback`] in both `--tls` serve paths.
+#[cfg(feature = "acme-dns")]
+#[derive(Clone)]
+pub(crate) struct ExplicitCertSources {
+    sources: Vec<(String, boatramp_node::config::CertSourceConfig)>,
+    node: NodeCertSource,
+    /// LOW-1 no-evict: the last successfully-built cert per name, served on a transient read/parse
+    /// failure so a momentarily missing/locked file during an atomic operator BYOCert swap doesn't
+    /// EVICT the name (mirrors the DNS-01 `load_servable` no-evict). In-memory, shared across refresh
+    /// passes (cheap `Arc` clone).
+    last_good:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<CertifiedKey>>>>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl ExplicitCertSources {
+    /// Parse `[serve.cert_sources]` into the source set with an EMPTY initial resolver (populated by
+    /// the first [`refresh`](Self::refresh)). `None` when no sources are configured — the caller then
+    /// skips all P2 wiring (byte-for-byte-unchanged behaviour).
+    pub(crate) fn from_config(
+        cert_sources: &std::collections::BTreeMap<String, boatramp_node::config::CertSourceConfig>,
+    ) -> Option<Self> {
+        if cert_sources.is_empty() {
+            return None;
+        }
+        let sources = cert_sources
+            .iter()
+            .map(|(name, method)| (name.clone(), method.clone()))
+            .collect();
+        Some(Self {
+            sources,
+            // An empty entry set never fails to build.
+            node: NodeCertSource::new(sni_resolver(Vec::new()).expect("empty SNI resolver builds")),
+            last_good: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        })
+    }
+
+    /// The shared, hot-swappable handle the edge resolver wraps (see [`ExplicitThenFallback`]).
+    pub(crate) fn node_source(&self) -> NodeCertSource {
+        self.node.clone()
+    }
+
+    /// The configured source names (diagnostics / logging).
+    pub(crate) fn names(&self) -> Vec<&str> {
+        self.sources.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// Build EVERY source's cert INDEPENDENTLY (MEDIUM-1 isolation — one failing source never drops
+    /// the others, and a present-but-unparseable BYOCert file can no longer poison the whole set's
+    /// resolver build), then hot-swap the assembled resolver into the shared [`NodeCertSource`] (every
+    /// reader picks it up on the next handshake). A BYOCert source reads + VALIDATES its static PEM
+    /// (reloaded each pass — hot-reload); a DNS-01 source runs an isolated ACME DNS-01 obtain via
+    /// `provider` (zone-routed), reusing the P1 cooldown + per-pass budget in `limits`. On a transient
+    /// per-source failure the LAST-GOOD cert is served (LOW-1 no-evict), so an atomic operator swap or
+    /// a brief CA blip doesn't evict a healthy name. Call once at init and again on each refresh pass.
+    pub(crate) async fn refresh(
+        &self,
+        provider: &dyn DnsProvider,
+        base: &CertRequest,
+        cache: &Path,
+        limits: ObtainLimits<'_>,
+    ) {
+        let mut certified: Vec<(String, Arc<CertifiedKey>)> =
+            Vec::with_capacity(self.sources.len());
+        for (name, method) in &self.sources {
+            // Try to build THIS source's cert fresh — each on its own, so a failure is confined here.
+            let fresh: std::result::Result<Arc<CertifiedKey>, ()> = match method {
+                boatramp_node::config::CertSourceConfig::Byocert {
+                    cert_file,
+                    key_file,
+                } => match load_byocert(cert_file, key_file) {
+                    Ok(ck) => {
+                        tracing::info!(
+                            name,
+                            "cert-source byocert: serving the provided static cert"
+                        );
+                        Ok(ck)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            name, error = %err,
+                            "cert-source byocert read/parse FAILED this pass (missing/locked/not valid \
+                             PEM); the other sources are unaffected"
+                        );
+                        Err(())
+                    }
+                },
+                boatramp_node::config::CertSourceConfig::Dns01 => match obtain_or_load_with(
+                    name,
+                    base,
+                    provider,
+                    cache,
+                    ControlPlaneSolver::Dns01,
+                    limits,
+                )
+                .await
+                {
+                    Ok(issued) => match certified_key_from_pem(
+                        &issued.certificate_pem,
+                        &issued.private_key_pem,
+                    ) {
+                        Ok(ck) => Ok(Arc::new(ck)),
+                        Err(err) => {
+                            tracing::warn!(
+                                name, error = %err,
+                                "cert-source dns-01 obtained a cert that failed to parse; the other \
+                                 sources are unaffected"
+                            );
+                            Err(())
+                        }
+                    },
+                    Err(Error::Quarantined {
+                        retry_after_secs, ..
+                    }) => {
+                        tracing::info!(
+                            name,
+                            retry_after_secs,
+                            "cert-source dns-01 cooling down after a recent failure (the other sources \
+                             are unaffected)"
+                        );
+                        Err(())
+                    }
+                    Err(Error::ObtainDeferred { .. }) => {
+                        tracing::info!(
+                            name,
+                            "cert-source dns-01 deferred — this pass hit its global obtain cap; retries \
+                             next pass"
+                        );
+                        Err(())
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            name, error = %err,
+                            "cert-source dns-01 obtain FAILED; the other sources are unaffected"
+                        );
+                        Err(())
+                    }
+                },
+            };
+            // Success ⇒ serve it + remember as last-good. Failure ⇒ serve the last-good cert if we have
+            // one (LOW-1 no-evict — don't drop a healthy name on a transient blip), else skip this name.
+            let serve = match fresh {
+                Ok(ck) => {
+                    self.last_good
+                        .lock()
+                        .unwrap()
+                        .insert(name.clone(), ck.clone());
+                    Some(ck)
+                }
+                Err(()) => {
+                    let prev = self.last_good.lock().unwrap().get(name).cloned();
+                    if prev.is_some() {
+                        tracing::warn!(
+                            name,
+                            "cert-source: serving the last-good cert for this name, reload/renewal \
+                             deferred (no-evict)"
+                        );
+                    }
+                    prev
+                }
+            };
+            if let Some(ck) = serve {
+                certified.push((name.clone(), ck));
+            }
+        }
+        // Assemble from PRE-VALIDATED keys — this cannot fail, so a bad source never aborts the set.
+        self.node.store(sni_resolver_from_certified(certified));
+    }
+}
+
+/// Read AND VALIDATE a BYOCert source's PEM chain + key into a built [`CertifiedKey`]
+/// (cert-acquisition P2, MEDIUM-1). Returns `Err` on a read error OR a PARSE failure — a present,
+/// readable, valid-UTF-8 but NOT-valid-PEM file (empty / truncated / wrong file) is an `Err` here, not
+/// silent garbage that would later poison the whole set's resolver build. The caller logs + skips the
+/// failing source (true per-source isolation), never aborting the others.
+#[cfg(feature = "acme-dns")]
+fn load_byocert(cert_file: &Path, key_file: &Path) -> Result<Arc<CertifiedKey>> {
+    let cert_pem = std::fs::read_to_string(cert_file)?;
+    let key_pem = std::fs::read_to_string(key_file)?;
+    Ok(Arc::new(certified_key_from_pem(&cert_pem, &key_pem)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // cert-acquisition P1 — rate-limit awareness: a just-failed obtain is held off for the cooldown
+    // window (blocked() returns a positive retry hint ≤ COOLDOWN_SECS), a never-failed domain is
+    // allowed, and clear() (a success / cache hit) lifts it. Only the OBTAIN is gated — a fresh cached
+    // cert still loads above this check (see obtain_or_load_with).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn cert_cooldown_blocks_then_clears() {
+        let cd = CertCooldown::new();
+        assert!(
+            cd.blocked("fresh.example").is_none(),
+            "a never-failed domain must be allowed to obtain"
+        );
+        cd.record_failure("bad.example");
+        let retry = cd.blocked("bad.example");
+        assert!(retry.is_some(), "a just-failed domain must be cooling down");
+        let retry = retry.unwrap();
+        assert!(
+            retry > 0 && retry <= COOLDOWN_SECS,
+            "retry hint {retry} must be within (0, {COOLDOWN_SECS}]"
+        );
+        cd.clear("bad.example");
+        assert!(
+            cd.blocked("bad.example").is_none(),
+            "clear() (a success or cache hit) must lift the cooldown"
+        );
+    }
+
+    // ---- cert-acquisition P1 hardening (HIGH-1 servable fallback, MEDIUM-2 budget, LOW-4) --------
+
+    /// A unique RAII scratch cert-cache dir (`tempfile` isn't a dep of this crate). Removed on drop,
+    /// even on panic. `seed_cert` writes a cached cert whose issuance stamp is `age_secs` in the
+    /// past, so `load_fresh`/`load_servable` see a cert of a controlled age (the content is opaque —
+    /// the servable check is stamp-based, like `load_fresh`).
+    #[cfg(feature = "acme-dns")]
+    struct ScratchDir(PathBuf);
+    #[cfg(feature = "acme-dns")]
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "boatramp-acme-{tag}-{}-{}",
+                std::process::id(),
+                now_unix()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn seed_cert(&self, domain: &str, age_secs: u64, tag: &str) {
+            let (cert_p, key_p, stamp_p) = cache_paths(&self.0, domain);
+            std::fs::create_dir_all(cert_p.parent().unwrap()).unwrap();
+            std::fs::write(&cert_p, format!("CERT-{tag}")).unwrap();
+            std::fs::write(&key_p, format!("KEY-{tag}")).unwrap();
+            std::fs::write(&stamp_p, now_unix().saturating_sub(age_secs).to_string()).unwrap();
+        }
+    }
+    #[cfg(feature = "acme-dns")]
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An ACME base pointing at an unreachable directory (loopback port 1 → connection refused
+    /// immediately), so a real `obtain_or_load_with` obtain genuinely FAILS fast without a live CA.
+    #[cfg(feature = "acme-dns")]
+    fn unreachable_base() -> CertRequest {
+        CertRequest {
+            directory_url: "http://127.0.0.1:1/dir".to_string(),
+            contact_email: None,
+            domains: Vec::new(),
+            dns_ttl: 1,
+            propagation_wait: std::time::Duration::from_millis(0),
+            propagation_poll_interval: std::time::Duration::from_millis(1),
+            timeout: std::time::Duration::from_secs(5),
+            extra_root_ca: None,
+        }
+    }
+
+    // HIGH-1: once a cert passes the 60d renew threshold, `load_fresh` returns None (reissue) but
+    // `load_servable` keeps serving it until the 89d assumed-lifetime horizon (the renewal-failure
+    // fallback window); past the horizon it too returns None (nothing servable).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn load_servable_serves_past_renew_but_drops_past_lifetime() {
+        let s = ScratchDir::new("servable");
+        s.seed_cert("stale.example", 61 * 24 * 3600, "stale"); // past renew, inside 89d
+        assert!(
+            load_fresh(&s.0, "stale.example").unwrap().is_none(),
+            "a 61-day-old cert is past the renew threshold (load_fresh = None)"
+        );
+        assert_eq!(
+            load_servable(&s.0, "stale.example")
+                .unwrap()
+                .map(|c| c.certificate_pem),
+            Some("CERT-stale".to_string()),
+            "a 61-day-old cert is still servable as the renewal-failure fallback"
+        );
+        s.seed_cert("dead.example", 90 * 24 * 3600, "dead"); // past the 89d horizon
+        assert!(
+            load_servable(&s.0, "dead.example").unwrap().is_none(),
+            "a 90-day-old cert is past the assumed lifetime and must NOT be served"
+        );
+    }
+
+    // HIGH-1 must-fix: a renewal-pass OBTAIN FAILURE for a domain that still holds a valid
+    // (past-renew, not-expired) cert must SERVE that cert, not evict it. Drives the REAL
+    // `obtain_or_load_with` against an unreachable ACME directory so the obtain genuinely fails.
+    // RED before the servable fallback — the obtain error would propagate and the domain be dropped
+    // (the batch-poisoning outage class).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_or_load_with_serves_stale_valid_cert_when_the_obtain_fails() {
+        let s = ScratchDir::new("fallback");
+        s.seed_cert("blog.example", 61 * 24 * 3600, "blog");
+        let provider = ManualDnsProvider::new(); // never reached — obtain fails at the directory fetch
+        let base = unreachable_base();
+        let cooldown = CertCooldown::new();
+        let got = obtain_or_load_with(
+            "blog.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: None,
+            },
+        )
+        .await
+        .expect("a failed renewal must fall back to the still-valid cached cert, not error");
+        assert_eq!(got.certificate_pem, "CERT-blog");
+        assert!(
+            cooldown.blocked("blog.example").is_some(),
+            "the failed obtain must still record a cooldown even though we served the cached cert"
+        );
+    }
+
+    // HIGH-1 corollary: an obtain failure for a domain with NOTHING servable (never issued) correctly
+    // DROPS it (propagates a genuine error, not a defer) — the init/never-issued case the isolation
+    // loop then skips.
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_or_load_with_drops_domain_when_obtain_fails_and_nothing_cached() {
+        let s = ScratchDir::new("nocache");
+        let provider = ManualDnsProvider::new();
+        let base = unreachable_base();
+        let cooldown = CertCooldown::new();
+        // `IssuedCert` isn't `Debug`, so match rather than `expect_err`.
+        let Err(err) = obtain_or_load_with(
+            "new.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: None,
+            },
+        )
+        .await
+        else {
+            panic!("with no cached cert, a failed obtain must propagate (the domain is dropped)");
+        };
+        assert!(
+            !matches!(
+                err,
+                Error::Quarantined { .. } | Error::ObtainDeferred { .. }
+            ),
+            "a first-time obtain failure is a real error, not a defer: {err}"
+        );
+        assert!(
+            cooldown.blocked("new.example").is_some(),
+            "the failure arms the cooldown"
+        );
+    }
+
+    // MEDIUM-2: the per-pass budget gates ACTUAL CA obtains. A 0 budget defers an obtain — served
+    // from a still-valid cached cert if present, else `ObtainDeferred` (never a CA call).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn obtain_budget_defers_obtains_when_exhausted() {
+        let s = ScratchDir::new("budget");
+        let provider = ManualDnsProvider::new();
+        let base = unreachable_base();
+        let budget = ObtainBudget::new(0);
+
+        // (a) No cached cert → deferred (ObtainDeferred), NOT the unreachable-directory error (which
+        //     proves no CA call was attempted once the budget was exhausted).
+        let Err(err) = obtain_or_load_with(
+            "fresh.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: None,
+                budget: Some(&budget),
+            },
+        )
+        .await
+        else {
+            panic!("a 0 budget must defer the obtain");
+        };
+        assert!(
+            matches!(err, Error::ObtainDeferred { .. }),
+            "expected a budget-exhausted defer, got {err}"
+        );
+
+        // (b) A still-valid cached cert → served despite the exhausted budget (renewal deferred).
+        s.seed_cert("served.example", 61 * 24 * 3600, "served");
+        let got = obtain_or_load_with(
+            "served.example",
+            &base,
+            &provider,
+            &s.0,
+            ControlPlaneSolver::Dns01,
+            ObtainLimits {
+                cooldown: None,
+                budget: Some(&budget),
+            },
+        )
+        .await
+        .expect("an exhausted budget still serves a valid cached cert");
+        assert_eq!(got.certificate_pem, "CERT-served");
+    }
+
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn obtain_budget_try_take_counts_down() {
+        let b = ObtainBudget::new(2);
+        assert!(b.try_take());
+        assert!(b.try_take());
+        assert!(!b.try_take(), "the 3rd take on a budget of 2 must fail");
+    }
+
+    // LOW-4: the cooldown keys on the canonical (lowercased) domain, so a mixed-case name shares one
+    // window with its canonical form (no per-case bypass).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn cert_cooldown_canonicalizes_domain_case() {
+        let cd = CertCooldown::new();
+        cd.record_failure("API.Example.COM");
+        assert!(
+            cd.blocked("api.example.com").is_some(),
+            "a mixed-case failure must block the canonical (lowercase) form"
+        );
+        cd.clear("Api.Example.Com");
+        assert!(
+            cd.blocked("api.example.com").is_none(),
+            "clear() must lift the window regardless of case"
+        );
+    }
+
+    // LOW-4: server_domains lowercases and dedupes, so a mixed-case or repeated `--acme-domain`
+    // can't double an obtain or split a cooldown key.
+    #[test]
+    fn server_domains_lowercases_and_dedupes() {
+        let got = server_domains(
+            &[
+                "Mail.Example.COM".to_string(),
+                "mail.example.com".to_string(),
+                "other.test".to_string(),
+            ],
+            false,
+        );
+        assert_eq!(
+            got,
+            vec!["mail.example.com".to_string(), "other.test".to_string()]
+        );
+    }
+
+    // ---- cert-acquisition P2: explicit, independent per-name cert sources -----------------------
+
+    /// Write a valid self-signed PEM chain + key for `name` into the scratch dir, returning the paths
+    /// (for a BYOCert source — the cert must parse, so a real rcgen pair, not opaque bytes).
+    #[cfg(feature = "acme-dns")]
+    fn write_pem_pair(dir: &ScratchDir, name: &str, tag: &str) -> (PathBuf, PathBuf) {
+        let kp = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+        let cert_p = dir.0.join(format!("{tag}.pem"));
+        let key_p = dir.0.join(format!("{tag}.key"));
+        std::fs::write(&cert_p, kp.cert.pem()).unwrap();
+        std::fs::write(&key_p, kp.key_pair.serialize_pem()).unwrap();
+        (cert_p, key_p)
+    }
+
+    // from_config: no sources ⇒ None (the caller skips all P2 wiring); some ⇒ Some with the names.
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn explicit_cert_sources_from_config_none_when_empty() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        assert!(ExplicitCertSources::from_config(&BTreeMap::new()).is_none());
+        let mut m = BTreeMap::new();
+        m.insert("a.example".to_string(), CertSourceConfig::Dns01);
+        let s = ExplicitCertSources::from_config(&m).expect("non-empty ⇒ Some");
+        assert_eq!(s.names(), vec!["a.example"]);
+    }
+
+    // P2 (a) BYOCert + ISOLATION: a valid BYOCert source is served; a BYOCert source whose files are
+    // missing fails to load and is SKIPPED — it never drops the good one (independent sources).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_served_and_a_failing_source_is_isolated() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2byo");
+        let (cert_p, key_p) = write_pem_pair(&dir, "good.example", "good");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "good.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p,
+                key_file: key_p,
+            },
+        );
+        // Missing files → load fails, isolated.
+        m.insert(
+            "bad.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: dir.0.join("nope.pem"),
+                key_file: dir.0.join("nope.key"),
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new(); // never reached (no dns-01 source here)
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("good.example").is_some(),
+            "a valid BYOCert source is served"
+        );
+        assert!(
+            node.resolve_sni("bad.example").is_none(),
+            "a failing BYOCert source is skipped, never dropping the good one"
+        );
+    }
+
+    // P2 (b) + ISOLATION: a DNS-01 source whose obtain fails (unreachable directory) is isolated from
+    // a healthy BYOCert source in the same set — the BYOCert name is still served. (The REAL dns-01
+    // success path is exercised against Pebble in `on_demand_tls`; here we prove the ISOLATION of a
+    // real failing obtain from the other sources, deterministically.)
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_dns01_failure_is_isolated_from_byocert() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2dns");
+        let (cert_p, key_p) = write_pem_pair(&dir, "static.example", "static");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "static.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p,
+                key_file: key_p,
+            },
+        );
+        m.insert("dns.example".to_string(), CertSourceConfig::Dns01); // obtain fails (unreachable dir)
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("static.example").is_some(),
+            "the BYOCert source is served even though the dns-01 source's obtain failed"
+        );
+        assert!(
+            node.resolve_sni("dns.example").is_none(),
+            "a failing dns-01 obtain is isolated (skipped), not fatal to the others"
+        );
+    }
+
+    // MEDIUM-1 (Security): a PRESENT, readable, valid-UTF-8 but NOT-valid-PEM BYOCert file must NOT
+    // poison the whole explicit set. Before the per-source-validate fix, `load_byocert` returned the
+    // garbage as `Ok`, it reached the one-shot `sni_resolver(entries)` build, and that `?`-aborted —
+    // dropping EVERY explicit source (incl. a healthy one) to the node default. RED before the fix.
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_garbage_file_isolated_from_good() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2garbage");
+        let (good_cert, good_key) = write_pem_pair(&dir, "good.example", "good");
+        // Present + readable + valid UTF-8, but NOT valid PEM (truncated / wrong file).
+        let garbage_cert = dir.0.join("garbage.pem");
+        let garbage_key = dir.0.join("garbage.key");
+        std::fs::write(&garbage_cert, "this is not a PEM certificate\n").unwrap();
+        std::fs::write(&garbage_key, "neither is this a key\n").unwrap();
+        let mut m = BTreeMap::new();
+        m.insert(
+            "good.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: good_cert,
+                key_file: good_key,
+            },
+        );
+        m.insert(
+            "garbage.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: garbage_cert,
+                key_file: garbage_key,
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        let node = sources.node_source();
+        assert!(
+            node.resolve_sni("good.example").is_some(),
+            "a present-but-unparseable BYOCert must NOT poison the good source (MEDIUM-1 isolation)"
+        );
+        assert!(
+            node.resolve_sni("garbage.example").is_none(),
+            "the unparseable BYOCert source is skipped"
+        );
+    }
+
+    // LOW-1 (Security): no-evict — a TRANSIENT read failure (e.g. the file momentarily gone mid atomic
+    // operator swap) must NOT evict the name; the last-good cert keeps serving (mirrors DNS-01's
+    // `load_servable`).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn explicit_byocert_no_evict_on_transient_read_failure() {
+        use boatramp_node::config::CertSourceConfig;
+        use std::collections::BTreeMap;
+        let dir = ScratchDir::new("p2noevict");
+        let (cert_p, key_p) = write_pem_pair(&dir, "swap.example", "swap");
+        let mut m = BTreeMap::new();
+        m.insert(
+            "swap.example".to_string(),
+            CertSourceConfig::Byocert {
+                cert_file: cert_p.clone(),
+                key_file: key_p,
+            },
+        );
+        let sources = ExplicitCertSources::from_config(&m).unwrap();
+        let provider = ManualDnsProvider::new();
+        // Pass 1: the file loads → served + remembered as last-good.
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            sources.node_source().resolve_sni("swap.example").is_some(),
+            "served after the first good load"
+        );
+        // Pass 2: the cert file is momentarily GONE (mid atomic swap) → read fails.
+        std::fs::remove_file(&cert_p).unwrap();
+        sources
+            .refresh(
+                &provider,
+                &unreachable_base(),
+                &dir.0,
+                ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            sources.node_source().resolve_sni("swap.example").is_some(),
+            "a transient read failure must NOT evict the name — the last-good cert keeps serving (LOW-1)"
+        );
+    }
 
     #[cfg(all(feature = "http3", feature = "acme-dns"))]
     #[test]
@@ -1210,8 +2222,12 @@ mod tests {
         // Empty entries → empty SNI resolver; we only assert the ALPN wiring (the
         // TCP listener advertises h2+http/1.1 for the serve stack; the h3 listener
         // advertises `h3`).
-        let (tcp, h3) =
-            build_server_configs_maybe_from_resolver(sni_resolver(Vec::new()).unwrap(), None, None);
+        let (tcp, h3) = build_server_configs_maybe_from_resolver(
+            sni_resolver(Vec::new()).unwrap(),
+            None,
+            None,
+            None,
+        );
         assert_eq!(
             tcp.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -1239,6 +2255,7 @@ mod tests {
         let cfg = build_server_config_maybe_from_resolver(
             sni_resolver(Vec::new()).unwrap(),
             Some(resolver),
+            None,
             None,
         );
         assert_eq!(
@@ -1462,6 +2479,72 @@ mod tests {
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .map(|c| c.as_ref().to_vec())
+        }
+
+        // cert-acquisition P2: ExplicitThenFallback serves an explicit-source name from the explicit
+        // tier and falls through to the node-default (fallback) resolver for every other name — the
+        // layering that lets a per-name source work in front of ANY `--tls` resolver. A name in
+        // neither tier is refused.
+        #[test]
+        fn explicit_then_fallback_serves_explicit_first_then_delegates() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ex_cert, ex_key) = self_signed("explicit.example.test");
+            let explicit = NodeCertSource::new(
+                sni_resolver(vec![(
+                    "explicit.example.test".to_string(),
+                    IssuedCert {
+                        certificate_pem: ex_cert,
+                        private_key_pem: ex_key,
+                    },
+                )])
+                .unwrap(),
+            );
+            let (fb_cert, fb_key) = self_signed("fallback.example.test");
+            let fallback: std::sync::Arc<dyn rustls::server::ResolvesServerCert> =
+                sni_resolver(vec![(
+                    "fallback.example.test".to_string(),
+                    IssuedCert {
+                        certificate_pem: fb_cert,
+                        private_key_pem: fb_key,
+                    },
+                )])
+                .unwrap();
+            let resolver: std::sync::Arc<dyn rustls::server::ResolvesServerCert> =
+                std::sync::Arc::new(ExplicitThenFallback::new(explicit, fallback));
+            let mut cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+            cfg.alpn_protocols = boatramp_server::alpn_h1_h2();
+            let config = std::sync::Arc::new(cfg);
+
+            let served_explicit = served_cert(
+                &config,
+                ServerName::try_from("explicit.example.test").unwrap(),
+            );
+            let served_fallback = served_cert(
+                &config,
+                ServerName::try_from("fallback.example.test").unwrap(),
+            );
+            assert!(
+                served_explicit.is_some(),
+                "the explicit-source name is served from the explicit tier"
+            );
+            assert!(
+                served_fallback.is_some(),
+                "a non-source name falls through to the node-default resolver"
+            );
+            assert_ne!(
+                served_explicit, served_fallback,
+                "explicit + fallback serve DISTINCT certs (correct per-name routing, no cross-serve)"
+            );
+            assert!(
+                served_cert(
+                    &config,
+                    ServerName::try_from("unknown.example.test").unwrap()
+                )
+                .is_none(),
+                "a name in neither tier is refused (fail-closed)"
+            );
         }
 
         #[test]
@@ -1853,6 +2936,7 @@ mod tests {
                 static_resolver,
                 None,
                 Some(cache),
+                None,
             ));
             assert!(
                 config.alpn_protocols.iter().any(|p| p == b"acme-tls/1"),
