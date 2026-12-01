@@ -1,8 +1,17 @@
 # PLAN-ci-nix-native — the MIGRATED merge gates on the self-hosted `boatramp-ci` pool.
-# This is the cutover staging workflow: it runs the pure/musl merge gates as crane flake
-# checks on the pool (~5 min warm vs 30-47 min hosted), wired to the mesh-free in-VM attic.
-# Proven green here on a test branch BEFORE ci.yml's `runs-on` is flipped. The hosted ci.yml
-# keeps gating merges until the owner signs off on the flip.
+# Cutover staging workflow: runs the pure/musl merge gates as crane flake checks on the
+# pool (~5-12 min warm, attic-cached, vs 30-47 min hosted), wired to the mesh-free in-VM
+# attic. Proven green here on a test branch BEFORE ci.yml's `runs-on` is flipped.
+#
+# LANE SHAPE (control-8a capacity answer, fixed to the CURRENT pool — 1 runner VM, 12 vCPU
+# on 6 P-cores, 4 lanes; cores are the binding constraint, NO oversubscription, so this is
+# sized for the lanes, not for more runner instances):
+#   * cpu4        (ci-1, ci-2) — the HEAVY gates: all-features musl clippy + the
+#                 server-feature-union test matrix. max-parallel <= 2 (2 fat lanes).
+#   * cpu2        (ci-3, ci-4) — the lighter scoped test lanes + lint/quick. Pack more.
+#   * cpu4-timing (ci-1)       — reserved for the drain-backstop WALL-CLOCK timing test, on
+#                 its own lane so parallel builds can't starve its deadline (Phase-2 VM gate).
+# This waves 3-4 branches' heavy gates through in ~2 waves (~10-12 min warm).
 name: ci-pool
 
 on:
@@ -15,39 +24,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ---- Pure + musl merge gates as crane checks (Phase A) ----------------------
-  # Each is an exact mirror of a hosted ci.yml job, run on the shipped musl target via
-  # crane with the attic-substituted dep closure. `musl-clippy` is the all-features
-  # compile backstop (the 32-min hosted gate); the rest are the sandbox-safe libsql
-  # test lanes already proven in ci-nix-spike.
-  check:
-    name: "pool: ${{ matrix.check }}"
-    runs-on: [self-hosted, boatramp-ci]
+  # ---- HEAVY gates → cpu4 lane, max-parallel <= 2 (Phase A) -------------------
+  # The all-features musl clippy compile backstop (the 32-min hosted gate). The
+  # server-feature-union test matrix joins this lane as its ~50 scoped sub-gates are
+  # migrated into grouped crane checks (see CUTOVER remaining work).
+  heavy:
+    name: "pool/cpu4: ${{ matrix.check }}"
+    runs-on: [self-hosted, boatramp-ci, cpu4]
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # control-8b is retuning per-runner cores/count for 3-4 parallel branch CIs; until
-      # then cap at 2 so the timing-fragile lanes aren't starved by parallel musl builds.
       max-parallel: 2
       matrix:
         check:
           - musl-clippy
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+      - name: Build the ${{ matrix.check }} crane check
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi
+
+  # ---- LIGHTER scoped test lanes → cpu2 (pack more) --------------------------
+  # The sandbox-safe libsql test lanes already proven in ci-nix-spike. These share the
+  # musl dep closure with the heavy lane (attic-substituted), so they compile only their
+  # own scoped test crate.
+  tests:
+    name: "pool/cpu2: ${{ matrix.check }}"
+    runs-on: [self-hosted, boatramp-ci, cpu2]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
           - test-lean
           - test-gdc-target
           - test-target-plain-wasm
           - test-rawsql-own-confinement
     steps:
       - uses: actions/checkout@v5
-
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
-
       - name: Build the ${{ matrix.check }} crane check
-        run: |
-          nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
-
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         run: |
