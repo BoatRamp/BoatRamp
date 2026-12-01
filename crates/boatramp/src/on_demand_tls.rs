@@ -2811,6 +2811,7 @@ mod tests {
             provider.as_ref(),
             &dir,
             control_plane.solver_for(DNS_DOMAIN),
+            None,
         )
         .await
         .expect("obtain the DNS-01 control-plane cert against Pebble");
@@ -2827,6 +2828,7 @@ mod tests {
             provider.as_ref(),
             &dir,
             control_plane.solver_for(ALPN_DOMAIN),
+            None,
         )
         .await
         .expect("obtain the TLS-ALPN-01 control-plane cert against Pebble (validated on the edge)");

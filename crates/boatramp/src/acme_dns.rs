@@ -56,6 +56,14 @@ pub enum Error {
     /// A filesystem error reading/writing the cert cache or parsing PEM input.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// An obtain for `domain` was skipped because it is cooling down after a recent failure
+    /// (cert-acquisition P1 — rate-limit awareness). NOT a hard failure: the caller logs it and
+    /// serves the other domains; `retry_after_secs` is when the obtain becomes allowed again.
+    #[error("obtain for {domain} skipped: cooling down {retry_after_secs}s after a recent failure")]
+    Quarantined {
+        domain: String,
+        retry_after_secs: u64,
+    },
 }
 
 /// `acme_dns` module result; `Err` is [`Error`].
@@ -567,6 +575,56 @@ fn load_fresh(cache_dir: &Path, domain: &str) -> Result<Option<IssuedCert>> {
     }))
 }
 
+/// Per-domain ACME-obtain cooldown (cert-acquisition P1 — rate-limit awareness). After a failed
+/// *obtain* for a domain, further obtains are held off for [`COOLDOWN_SECS`], so a persistently
+/// un-validatable name (e.g. a mesh-only name mistakenly added to the control-plane set) is retried
+/// at most once per window instead of on every refresh pass — respecting the CA's failed-validation
+/// rate limit (Let's Encrypt: ~5 failed validations / hostname / hour; one obtain / 15 min = 4/hr,
+/// comfortably under). ONLY the obtain is gated: a fresh *cached* cert still loads (see
+/// [`obtain_or_load_with`]), so a healthy domain is never affected. Shared (cheap `Arc` clone)
+/// between the init pass and the renewal loop so the window spans passes.
+#[cfg(feature = "acme-dns")]
+pub(crate) const COOLDOWN_SECS: u64 = 15 * 60;
+
+#[cfg(feature = "acme-dns")]
+#[derive(Clone, Default)]
+pub(crate) struct CertCooldown {
+    /// `domain -> unix-secs of the last failed obtain`. An obtain is allowed iff
+    /// `now >= last_fail + COOLDOWN_SECS`.
+    failures: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+#[cfg(feature = "acme-dns")]
+impl CertCooldown {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// `Some(retry_after_secs)` while an obtain for `domain` is still cooling down after a recent
+    /// failure; `None` if an obtain is allowed now (never failed, or the window elapsed).
+    pub(crate) fn blocked(&self, domain: &str) -> Option<u64> {
+        let now = now_unix();
+        let guard = self.failures.lock().unwrap();
+        guard.get(domain).and_then(|&last| {
+            let ready = last.saturating_add(COOLDOWN_SECS);
+            (ready > now).then_some(ready - now)
+        })
+    }
+
+    /// Record that an obtain for `domain` just failed; starts/extends its cooldown window.
+    pub(crate) fn record_failure(&self, domain: &str) {
+        self.failures
+            .lock()
+            .unwrap()
+            .insert(domain.to_string(), now_unix());
+    }
+
+    /// Clear `domain`'s cooldown (a successful obtain or a fresh cache hit).
+    pub(crate) fn clear(&self, domain: &str) {
+        self.failures.lock().unwrap().remove(domain);
+    }
+}
+
 fn write_cache(cache_dir: &Path, domain: &str, cert: &IssuedCert) -> Result<()> {
     let (cert_p, key_p, stamp_p) = cache_paths(cache_dir, domain);
     if let Some(parent) = cert_p.parent() {
@@ -714,7 +772,16 @@ pub async fn obtain_or_load(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
 ) -> Result<IssuedCert> {
-    obtain_or_load_with(domain, base, provider, cache_dir, ControlPlaneSolver::Dns01).await
+    // No cooldown on the CLI/live-gate path (single explicit obtain, not a shared refresh loop).
+    obtain_or_load_with(
+        domain,
+        base,
+        provider,
+        cache_dir,
+        ControlPlaneSolver::Dns01,
+        None,
+    )
+    .await
 }
 
 /// Obtain a cert for `domain` (single-SAN) via the chosen Concept-1 `solver`, reusing a fresh cached one
@@ -730,10 +797,29 @@ pub(crate) async fn obtain_or_load_with(
     provider: &dyn DnsProvider,
     cache_dir: &Path,
     solver: ControlPlaneSolver,
+    // P1 rate-limit awareness: an optional shared per-domain obtain cooldown. `None` on the one-shot
+    // CLI/live-gate path; `Some` on the serve refresh loop so a persistently-failing name isn't
+    // re-attempted every pass. Only the OBTAIN below is gated — the cache hit above always serves.
+    cooldown: Option<&CertCooldown>,
 ) -> Result<IssuedCert> {
     if let Some(cert) = load_fresh(cache_dir, domain)? {
         tracing::info!(domain, "using cached certificate");
+        // A healthy (cached) domain clears any stale cooldown from an earlier transient failure.
+        if let Some(cd) = cooldown {
+            cd.clear(domain);
+        }
         return Ok(cert);
+    }
+    // No fresh cert — an obtain is needed. Hold off if this name is still cooling down after a recent
+    // failure (never re-hit the CA inside the window — the rate-limit caveat). Not a hard error; the
+    // caller skips this domain and keeps serving the others.
+    if let Some(cd) = cooldown {
+        if let Some(retry_after_secs) = cd.blocked(domain) {
+            return Err(Error::Quarantined {
+                domain: domain.to_string(),
+                retry_after_secs,
+            });
+        }
     }
     let request = CertRequest {
         directory_url: base.directory_url.clone(),
@@ -745,32 +831,49 @@ pub(crate) async fn obtain_or_load_with(
         timeout: base.timeout,
         extra_root_ca: base.extra_root_ca.clone(),
     };
-    let cert = match solver {
-        ControlPlaneSolver::Dns01 => {
-            tracing::info!(
-                domain,
-                "obtaining control-plane certificate via ACME DNS-01"
-            );
-            boatramp_acme::acme::obtain_certificate(&request, provider).await?
-        }
-        ControlPlaneSolver::TlsAlpn01 { challenge_cache } => {
-            tracing::info!(
-                domain,
-                "obtaining control-plane certificate via ACME TLS-ALPN-01"
-            );
-            // A throwaway account (same model as the DNS-01 convenience) + the REUSED on-demand
-            // TLS-ALPN-01 solver, which installs the ephemeral challenge cert into `challenge_cache`; the
-            // `:443` edge serves it on the `acme-tls/1` validation handshake.
-            let (account, _creds) = boatramp_acme::acme::create_account(
-                &request.directory_url,
-                request.contact_email.as_deref(),
-                request.extra_root_ca.as_deref(),
-            )
-            .await?;
-            let solver = crate::on_demand_tls::TlsAlpn01Solver::new(challenge_cache);
-            boatramp_acme::acme::obtain_certificate_with(&account, &request, &solver).await?
+    // Run the obtain capturing the Result (rather than `?`-ing out) so a failure records the cooldown
+    // before propagating — the caller then logs it and serves the rest of the set.
+    let obtained: Result<IssuedCert> = async {
+        Ok(match solver {
+            ControlPlaneSolver::Dns01 => {
+                tracing::info!(
+                    domain,
+                    "obtaining control-plane certificate via ACME DNS-01"
+                );
+                boatramp_acme::acme::obtain_certificate(&request, provider).await?
+            }
+            ControlPlaneSolver::TlsAlpn01 { challenge_cache } => {
+                tracing::info!(
+                    domain,
+                    "obtaining control-plane certificate via ACME TLS-ALPN-01"
+                );
+                // A throwaway account (same model as the DNS-01 convenience) + the REUSED on-demand
+                // TLS-ALPN-01 solver, which installs the ephemeral challenge cert into `challenge_cache`;
+                // the `:443` edge serves it on the `acme-tls/1` validation handshake.
+                let (account, _creds) = boatramp_acme::acme::create_account(
+                    &request.directory_url,
+                    request.contact_email.as_deref(),
+                    request.extra_root_ca.as_deref(),
+                )
+                .await?;
+                let solver = crate::on_demand_tls::TlsAlpn01Solver::new(challenge_cache);
+                boatramp_acme::acme::obtain_certificate_with(&account, &request, &solver).await?
+            }
+        })
+    }
+    .await;
+    let cert = match obtained {
+        Ok(cert) => cert,
+        Err(err) => {
+            if let Some(cd) = cooldown {
+                cd.record_failure(domain);
+            }
+            return Err(err);
         }
     };
+    if let Some(cd) = cooldown {
+        cd.clear(domain);
+    }
     // A genuine CA issuance/renewal (cache hits returned above) — count it for
     // the Prometheus `boatramp_cert_renewals_total` counter.
     boatramp_server::server_metrics().record_cert_renewal();
@@ -1200,6 +1303,33 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // cert-acquisition P1 — rate-limit awareness: a just-failed obtain is held off for the cooldown
+    // window (blocked() returns a positive retry hint ≤ COOLDOWN_SECS), a never-failed domain is
+    // allowed, and clear() (a success / cache hit) lifts it. Only the OBTAIN is gated — a fresh cached
+    // cert still loads above this check (see obtain_or_load_with).
+    #[cfg(feature = "acme-dns")]
+    #[test]
+    fn cert_cooldown_blocks_then_clears() {
+        let cd = CertCooldown::new();
+        assert!(
+            cd.blocked("fresh.example").is_none(),
+            "a never-failed domain must be allowed to obtain"
+        );
+        cd.record_failure("bad.example");
+        let retry = cd.blocked("bad.example");
+        assert!(retry.is_some(), "a just-failed domain must be cooling down");
+        let retry = retry.unwrap();
+        assert!(
+            retry > 0 && retry <= COOLDOWN_SECS,
+            "retry hint {retry} must be within (0, {COOLDOWN_SECS}]"
+        );
+        cd.clear("bad.example");
+        assert!(
+            cd.blocked("bad.example").is_none(),
+            "clear() (a success or cache hit) must lift the cooldown"
+        );
+    }
 
     #[cfg(all(feature = "http3", feature = "acme-dns"))]
     #[test]

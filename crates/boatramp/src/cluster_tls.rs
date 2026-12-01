@@ -77,7 +77,7 @@ where
 {
     let mut entries = Vec::with_capacity(domains.len());
     for domain in domains {
-        let stored = ensure_cert(
+        let stored = match ensure_cert(
             store,
             domain,
             is_leader,
@@ -85,7 +85,22 @@ where
             RENEW_BEFORE_SECS,
             || issue(domain.clone()),
         )
-        .await?;
+        .await
+        {
+            Ok(stored) => stored,
+            // ISOLATION (cert-acquisition P1): one domain's issuance/store failure must NOT drop the
+            // others — log and keep going, so the rest of the set still serves (the per-domain obtain
+            // cooldown throttles the leader's re-attempts). Mirrors `obtain_all` on the single-node path.
+            Err(err) => {
+                tracing::warn!(
+                    %domain,
+                    error = %err,
+                    "cluster-tls: cert refresh FAILED for this domain; serving the others, will retry \
+                     next pass"
+                );
+                continue;
+            }
+        };
         if let Some(stored) = stored {
             entries.push((domain.clone(), stored_to_issued(&stored)));
         } else {
