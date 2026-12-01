@@ -124,7 +124,7 @@ let
     if scoped then
       ''
         echo "=== cargo-zigbuild build DEPS (${cargoSelect}) for ${target} ==="
-        cargo zigbuild build --offline \
+        cargo zigbuild --offline \
           --target ${target} \
           ${cargoSelect} --tests
       ''
