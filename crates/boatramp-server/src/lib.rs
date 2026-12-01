@@ -707,6 +707,12 @@ struct HandlerRuntimeInner {
     /// posture-OFF by default; this only tunes how promptly a terminal/abandoned run is reclaimed).
     #[cfg(feature = "run-streaming")]
     run_sweep_ttls: std::sync::OnceLock<boatramp_core::run::RunSweepTtls>,
+    /// The node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the default-on
+    /// time + size windows the leader's maintenance retention sweep applies to a TRUE-ORPHAN topic,
+    /// overridable per-topic via [`boatramp_core::messaging::TopicPolicy`]. **Unset ⇒ the built-in
+    /// default-on defaults** ([`boatramp_core::messaging::MessagingRetention::default`]). Set once at
+    /// startup via [`HandlerRuntime::set_messaging_retention`].
+    messaging_retention: std::sync::OnceLock<boatramp_core::messaging::MessagingRetention>,
     /// Count of async invocations claimed by the **unsharded safety-net** pass rather than the sharded
     /// fast path (B10/B14 observability). A rising counter is the "wake/ownership gap" early warning —
     /// work IS getting drained, but only by the coarse backstop, not the owning node's fast path — so
@@ -948,6 +954,14 @@ impl HandlerRuntimeInner {
         self.run_sweep_ttls.get().copied().unwrap_or_default()
     }
 
+    /// The resolved node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the
+    /// operator override if set, else [`boatramp_core::messaging::MessagingRetention::default`]
+    /// (default-on: 7-day time window + 256 MiB/topic size cap). Read by the scheduler's leader-gated
+    /// orphan-detection pass to bound a true-orphan topic's no-consumer backlog.
+    fn messaging_retention(&self) -> boatramp_core::messaging::MessagingRetention {
+        self.messaging_retention.get().copied().unwrap_or_default()
+    }
+
     /// **Does THIS node own the async-lane work for `key`?** (B10 — the async-lane shard gate.) The
     /// key is a function/cron identity (see [`async_shard_key_function`]/[`async_shard_key_site_cron`]).
     ///
@@ -1125,6 +1139,7 @@ impl HandlerRuntime {
                 delivery_config: std::sync::OnceLock::new(),
                 #[cfg(feature = "run-streaming")]
                 run_sweep_ttls: std::sync::OnceLock::new(),
+                messaging_retention: std::sync::OnceLock::new(),
                 safetynet_only_drains: std::sync::atomic::AtomicU64::new(0),
             })),
         }
@@ -2298,6 +2313,17 @@ impl HandlerRuntime {
     pub fn set_run_sweep_ttls(&self, ttls: boatramp_core::run::RunSweepTtls) {
         if let Some(inner) = self.inner.as_ref() {
             let _ = inner.run_sweep_ttls.set(ttls);
+        }
+    }
+
+    /// Set the node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b) from the node
+    /// config. Set once at startup; a no-op runtime ignores it, and an unset runtime uses
+    /// [`boatramp_core::messaging::MessagingRetention::default`] (default-on: 7-day window + 256
+    /// MiB/topic cap). Bounds a true-orphan topic's no-consumer backlog; never touches a live-consumer
+    /// topic or the per-topic tenancy fence.
+    pub fn set_messaging_retention(&self, retention: boatramp_core::messaging::MessagingRetention) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.messaging_retention.set(retention);
         }
     }
 

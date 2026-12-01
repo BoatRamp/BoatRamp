@@ -988,6 +988,14 @@ pub(super) struct QueuePolicyRequest {
     /// Per-topic relaxed-durability budget override (single-node only; inert on the cluster).
     #[serde(default)]
     max_unflushed: Option<usize>,
+    /// Per-topic work-queue retention window (ms, time axis) override of the node default — a
+    /// never-claimed orphan record older than this is dead-lettered. `Some(0)` disables for the topic.
+    #[serde(default)]
+    retention_ms: Option<u64>,
+    /// Per-topic work-queue retention cap (bytes, size axis) override of the node default — an orphan
+    /// topic over this has its oldest records hard-dropped. `Some(0)` disables for the topic.
+    #[serde(default)]
+    retention_bytes: Option<u64>,
 }
 
 /// Operator flow-control MUTATION (`POST …/_boatramp/queue/policy`, write → `Site·Write`): set a
@@ -1020,6 +1028,8 @@ async fn queue_policy_core(
         max_depth: req.max_depth,
         max_rate_per_sec: req.max_rate_per_sec,
         max_unflushed: req.max_unflushed,
+        retention_ms: req.retention_ms,
+        retention_bytes: req.retention_bytes,
     };
     match messaging.set_topic_policy(namespaced, policy).await {
         Ok(()) => Json(serde_json::json!({

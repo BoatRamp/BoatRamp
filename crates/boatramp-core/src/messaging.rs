@@ -202,7 +202,103 @@ pub struct TopicPolicy {
     /// default. Inert on the cluster (its durability is replication, a different axis).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unflushed: Option<usize>,
+    /// **Per-topic work-queue retention window, time axis (v0.77.0).** Overrides the node default
+    /// [`messaging.retention_ms`](crate) FOR THIS TOPIC: a never-claimed work-queue record on an
+    /// ORPHANED topic (no consumer covers it) older than this is **dead-lettered** (`retention-expired`)
+    /// by the leader's maintenance retention sweep — recoverable/redrivable via the DLQ, never a silent
+    /// drop. Bounds the unbounded no-consumer backlog leak without touching a live-consumer topic (the
+    /// sweep only ever runs over the true-orphan set). `None` ⇒ inherit the node default; `Some(0)` ⇒
+    /// disable the time axis for this topic (opt a produce-now/consume-later topic out). A per-message
+    /// TTL ([`publish_with_ttl_ctx`](Messaging::publish_with_ttl_ctx)) takes precedence when shorter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    /// **Per-topic work-queue retention cap, size axis (v0.77.0).** Overrides the node default
+    /// [`messaging.retention_bytes`](crate) FOR THIS TOPIC: when an ORPHANED topic's reclaimable
+    /// footprint exceeds this, the retention sweep **hard-drops oldest-first** until back under the cap
+    /// (the size axis bounds storage even when the time window has not elapsed — it reclaims real bytes,
+    /// so unlike the time axis it drops rather than dead-letters; logged, never silent). `None` ⇒
+    /// inherit the node default; `Some(0)` ⇒ disable the size axis for this topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_bytes: Option<u64>,
 }
+
+/// What a [`Messaging::work_queue_retention_sweep`] pass reclaimed on one topic (v0.77.0): how many
+/// records it **dead-lettered** (the time axis — recoverable via the DLQ) versus **hard-dropped** (the
+/// size axis — real bytes reclaimed). Kept distinct so the scheduler can log/meter the two
+/// dispositions separately (a non-zero `dropped` is the visible "size cap engaged, data reclaimed"
+/// signal; `dead_lettered` is the gentler recoverable path). `is_empty()` ⇒ the topic was within both
+/// windows (the common idle/covered case) and nothing was touched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    /// Records moved to the DLQ (`retention-expired` / `ttl-expired`) — recoverable/redrivable.
+    pub dead_lettered: usize,
+    /// Records hard-dropped (payload + index) under size-cap pressure — storage reclaimed, lossy.
+    pub dropped: usize,
+}
+
+impl RetentionOutcome {
+    /// Nothing was reclaimed (the topic was within both the time and size windows).
+    pub fn is_empty(&self) -> bool {
+        self.dead_lettered == 0 && self.dropped == 0
+    }
+    /// Total records reclaimed on either axis.
+    pub fn total(&self) -> usize {
+        self.dead_lettered + self.dropped
+    }
+}
+
+/// Node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b, owner decision 2026-12-01:
+/// **default-on, configurable by time and size**). The leader's maintenance retention sweep applies
+/// these to a TRUE-ORPHAN topic (no consumer covers it), overridable per-topic via [`TopicPolicy`]
+/// (`retention_ms`/`retention_bytes`). Default-on with **generous** windows so a produce-now /
+/// consume-later topic consumed within the window is never touched; an operator tightens or disables
+/// (`Some(0)` an axis, or `None`) per node or per topic. Never applies to a live-consumer topic — the
+/// sweep only ever runs over the orphan set the scheduler already computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessagingRetention {
+    /// **Time axis.** Dead-letter (`retention-expired`, recoverable) a never-claimed orphan record
+    /// older than this. `None`/`Some(0)` ⇒ time axis off.
+    pub retention_ms: Option<u64>,
+    /// **Size axis.** Hard-drop oldest orphan records once a topic's reclaimable footprint exceeds
+    /// this (bounds the leak even before the time window elapses — reclaims real bytes). `None`/
+    /// `Some(0)` ⇒ size axis off.
+    pub retention_bytes: Option<u64>,
+}
+
+impl Default for MessagingRetention {
+    fn default() -> Self {
+        Self {
+            // 7 days: only LONG-orphaned work ages out; a topic consumed within a week is untouched.
+            // Dead-lettered (recoverable via the DLQ), never silently dropped. (Generous default —
+            // flagged for owner/Security sign-off on the exact figure.)
+            retention_ms: Some(7 * 24 * 60 * 60 * 1000),
+            // 256 MiB/topic: a hard storage backstop for a runaway no-consumer backlog, bounding the
+            // leak even when the time window has not elapsed. Hard-drops oldest-first. (Generous
+            // default — flagged for owner/Security sign-off.)
+            retention_bytes: Some(256 * 1024 * 1024),
+        }
+    }
+}
+
+impl MessagingRetention {
+    /// Resolve the EFFECTIVE policy for a topic: a per-topic [`TopicPolicy`] override wins field-wise,
+    /// else the node default. `Some(0)` in the policy disables that axis for the topic (distinct from
+    /// `None` = inherit). Returns the `(retention_ms, retention_bytes)` the sweep should apply.
+    pub fn effective_for(&self, policy: Option<&TopicPolicy>) -> (Option<u64>, Option<u64>) {
+        let ms = policy.and_then(|p| p.retention_ms).or(self.retention_ms);
+        let bytes = policy
+            .and_then(|p| p.retention_bytes)
+            .or(self.retention_bytes);
+        (ms, bytes)
+    }
+}
+
+/// Max records ONE [`Messaging::work_queue_retention_sweep`] pass reclaims for a topic (v0.77.0):
+/// bounds a single maintenance tick's work AND — critically — the size of the one replicated Raft
+/// batch on the cluster, so a huge pre-existing backlog (e.g. the tf-dev `plm` leak) drains over
+/// several ticks rather than one enormous proposal. The remainder reclaims on later ticks (the sweep
+/// runs ~once a minute). Oldest-first, so progress is monotonic.
+pub const WORK_QUEUE_RETENTION_MAX_PER_SWEEP: usize = 5_000;
 
 /// A durable pub/sub topic substrate with at-least-once consumer delivery. The
 /// concrete coordinator (single-node mutex, cluster Raft leader, Cloudflare
@@ -587,6 +683,37 @@ pub trait Messaging: Send + Sync {
         _retention_ms: u64,
     ) -> Result<usize, MessagingError> {
         Ok(0)
+    }
+
+    /// **Work-queue retention sweep (v0.77.0 — ROADMAP #15/#17b).** Bound the unbounded no-consumer
+    /// backlog leak: an ungrouped `mq/{topic}/{id}` record on an ORPHANED topic (no consumer covers it,
+    /// delete-on-ack) is immortal, because deletion happens only on ack-after-claim and a never-claimed
+    /// record is never acked (its `publish_with_ttl` is evaluated in `plan_claim`, which never runs
+    /// with no consumer). This sweep reclaims that record off the hot path, on two axes:
+    ///
+    /// * **Time** (`retention_ms`): a record older than the window is **dead-lettered**
+    ///   (`retention-expired`) — recoverable/redrivable via the operator DLQ, never a silent drop. A
+    ///   per-message TTL (`expires_at_ms`) takes precedence when shorter (dead-lettered `ttl-expired`).
+    /// * **Size** (`retention_bytes`): when the topic's reclaimable footprint exceeds the cap, the
+    ///   OLDEST records are **hard-dropped** (payload + index) until back under — the size axis exists
+    ///   to bound storage, so it reclaims real bytes rather than moving them to the DLQ.
+    ///
+    /// **Data-loss guards.** The CALLER restricts this to the true-orphan set (the scheduler's
+    /// orphan-detection pass: no covering consumer, no registered group) — a live/slow-consumer topic
+    /// is NEVER passed here. Defensively, a record with a live lease (`lease_until_ms > now`, i.e.
+    /// claimed/in-flight) is skipped on BOTH axes. `retention_ms == Some(0)` / `retention_bytes ==
+    /// Some(0)` disable that axis; both `None`/`0` ⇒ no-op. On the CLUSTER the index IS the Raft state
+    /// machine, so the durable backend overrides this to reclaim via an **explicit replicated delete
+    /// proposal routed through the leader** (never a raw local delete, never a re-evaluated-param sweep
+    /// that would diverge a mixed-version cluster). Default no-op (`RetentionOutcome::default`) for a
+    /// backend without a work-queue index.
+    async fn work_queue_retention_sweep(
+        &self,
+        _topic: &str,
+        _retention_ms: Option<u64>,
+        _retention_bytes: Option<u64>,
+    ) -> Result<RetentionOutcome, MessagingError> {
+        Ok(RetentionOutcome::default())
     }
 
     /// **Completely purge** every durable trace of `topic` — the work-queue index + payloads, the
@@ -2457,6 +2584,71 @@ impl LogMessaging {
         Ok(out)
     }
 
+    /// Move a never-claimed work-queue record to the DLQ, preserving its payload + signed-context
+    /// (redrivable) and stamping `reason` — the retention-sweep (v0.77.0) analog of the claim-path
+    /// dead-letter move, for a record that no consumer will ever claim. Idempotent (a raced/absent
+    /// record is a no-op). A non-inlined payload stays at its shared `payload_key` (same id) and is
+    /// reachable from the DLQ record, exactly as the claim-path move leaves it.
+    async fn dead_letter_work_record(
+        &self,
+        topic: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), MessagingError> {
+        let mkey = meta_key(topic, id);
+        let Some(raw) = self.kv.get(&mkey).await.map_err(MessagingError::backend)? else {
+            return Ok(());
+        };
+        let mut record: Record = serde_json::from_slice(&raw).map_err(MessagingError::backend)?;
+        record.last_error = Some(sanitize_reason(reason));
+        record.lease_until_ms = 0;
+        let json = serde_json::to_vec(&record).map_err(MessagingError::backend)?;
+        self.kv
+            .put(&dead_key(topic, id), json)
+            .await
+            .map_err(MessagingError::backend)?;
+        self.kv
+            .delete(&mkey)
+            .await
+            .map_err(MessagingError::backend)?;
+        Ok(())
+    }
+
+    /// Hard-drop one work-queue record (payload + index) from the live `mq/` lane (`dead = false`) or
+    /// the `mqdead/` DLQ (`dead = true`) — the size-axis reclaim (v0.77.0). Mirrors the per-record
+    /// disposal in `purge_work_queue` / `purge_dead_letters`: release the SA1 inline budget for an
+    /// inlined payload (saturating), else delete the object-store payload, then drop the index key.
+    async fn drop_work_record(
+        &self,
+        topic: &str,
+        id: &str,
+        dead: bool,
+        inline_len: Option<usize>,
+    ) -> Result<(), MessagingError> {
+        match inline_len {
+            Some(len) => {
+                let _ = self.inline_inflight_bytes.try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(len)),
+                );
+            }
+            None => {
+                let _ = self.storage.delete(&payload_key(topic, id)).await;
+            }
+        }
+        let key = if dead {
+            dead_key(topic, id)
+        } else {
+            meta_key(topic, id)
+        };
+        self.kv
+            .delete(&key)
+            .await
+            .map_err(MessagingError::backend)?;
+        Ok(())
+    }
+
     /// **Retention sweep** for a grouped topic — a *separate* periodic action,
     /// deliberately **not** on the hot claim path. Reclaims every retained log
     /// entry + payload that **no** registered group still needs, with the id's
@@ -3383,6 +3575,138 @@ impl Messaging for LogMessaging {
             .await
             .map_err(MessagingError::backend)?;
         Ok(purged)
+    }
+
+    async fn work_queue_retention_sweep(
+        &self,
+        topic: &str,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
+    ) -> Result<RetentionOutcome, MessagingError> {
+        let time_win = retention_ms.filter(|&m| m > 0);
+        let size_cap = retention_bytes.filter(|&b| b > 0);
+        if time_win.is_none() && size_cap.is_none() {
+            return Ok(RetentionOutcome::default()); // retention disabled for this topic
+        }
+        let now = now_unix_ms();
+        // One pass over the live work-queue lane AND the DLQ lane: both are reclaimable footprint for
+        // the size axis, and a DLQ record past the window has had its recovery window. Gather each
+        // direct-child record's lane, id, publish-millis, footprint-bytes, inline-len, per-message TTL,
+        // and whether it is leased (in-flight — never reclaim).
+        struct Rec {
+            dead: bool,
+            id: String,
+            millis: u64,
+            bytes: u64,
+            inline_len: Option<usize>,
+            expires_at_ms: u64,
+            leased: bool,
+        }
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut footprint: u64 = 0;
+        for (dead, prefix) in [(false, meta_prefix(topic)), (true, dead_prefix(topic))] {
+            for key in self
+                .kv
+                .list_prefix(&prefix)
+                .await
+                .map_err(MessagingError::backend)?
+            {
+                if !is_direct_child(&key, &prefix) {
+                    continue;
+                }
+                let id = key[prefix.len()..].to_string();
+                let raw = self.kv.get(&key).await.map_err(MessagingError::backend)?;
+                let rec = raw
+                    .as_ref()
+                    .and_then(|r| serde_json::from_slice::<Record>(r).ok());
+                let inline_len = rec
+                    .as_ref()
+                    .and_then(|r| r.inline.as_ref().map(|p| p.len()));
+                // Reclaimable footprint: the inlined payload bytes if inline, else the index record's
+                // own serialized size (the non-inline payload object's size is not cheaply known here;
+                // the record size is a conservative lower bound — see the size-accounting flag).
+                let bytes = inline_len
+                    .map(|l| l as u64)
+                    .unwrap_or_else(|| raw.as_ref().map(|r| r.len() as u64).unwrap_or(0));
+                let expires_at_ms = rec.as_ref().map(|r| r.expires_at_ms).unwrap_or(0);
+                // A live lease ⇒ a consumer holds this record in-flight — never reclaim it (defensive;
+                // an orphan topic has no consumer, so normally never true). DLQ records are terminal.
+                let leased = !dead
+                    && rec
+                        .as_ref()
+                        .map(|r| r.lease_until_ms > now)
+                        .unwrap_or(false);
+                footprint = footprint.saturating_add(bytes);
+                recs.push(Rec {
+                    dead,
+                    millis: id_millis(&id),
+                    id,
+                    bytes,
+                    inline_len,
+                    expires_at_ms,
+                    leased,
+                });
+            }
+        }
+        let mut outcome = RetentionOutcome::default();
+        let mut reclaimed: std::collections::HashSet<(bool, String)> =
+            std::collections::HashSet::new();
+
+        // --- Time axis: a LIVE record past its effective expiry (the retention window, OR a shorter
+        //     per-message TTL) is DEAD-LETTERED (recoverable via the DLQ). DLQ records are NOT touched
+        //     here — the size axis is their sole bound, so a dead-letter keeps a real recovery window
+        //     (until size pressure evicts it oldest-first) rather than being re-dropped one tick later.
+        //     With no time window, a per-message TTL still fires here (nothing else evaluates it on a
+        //     no-consumer topic). Capped at WORK_QUEUE_RETENTION_MAX_PER_SWEEP (bounds one tick's work).
+        for r in &recs {
+            if outcome.total() >= WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                break;
+            }
+            if r.leased || r.dead {
+                continue;
+            }
+            // Live record: effective expiry = min(retention-window expiry, per-message TTL if shorter).
+            let ttl = (r.expires_at_ms > 0).then_some(r.expires_at_ms);
+            let (expiry, reason) = match (time_win.map(|w| r.millis.saturating_add(w)), ttl) {
+                (Some(ret), Some(t)) if t < ret => (Some(t), "ttl-expired"),
+                (Some(ret), _) => (Some(ret), "retention-expired"),
+                (None, Some(t)) => (Some(t), "ttl-expired"),
+                (None, None) => (None, ""),
+            };
+            if let Some(exp) = expiry
+                && exp < now
+            {
+                self.dead_letter_work_record(topic, &r.id, reason).await?;
+                // bytes move from mq/ to mqdead/ — footprint unchanged (still charged to the topic).
+                reclaimed.insert((false, r.id.clone()));
+                outcome.dead_lettered += 1;
+            }
+        }
+
+        // --- Size axis: if the combined (live + DLQ) footprint exceeds the cap, HARD-DROP oldest-first
+        //     until under — DLQ records before live ones at equal age (terminal before the live leak).
+        //     Never a leased record, never one already dead-lettered above. This is what actually bounds
+        //     storage (the time axis only relocates bytes to the DLQ); capped per sweep as above.
+        if let Some(cap) = size_cap
+            && footprint > cap
+        {
+            let mut order: Vec<&Rec> = recs
+                .iter()
+                .filter(|r| !r.leased && !reclaimed.contains(&(r.dead, r.id.clone())))
+                .collect();
+            order.sort_by(|a, b| a.millis.cmp(&b.millis).then(b.dead.cmp(&a.dead)));
+            for r in order {
+                if footprint <= cap || outcome.total() >= WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                    break;
+                }
+                self.drop_work_record(topic, &r.id, r.dead, r.inline_len)
+                    .await?;
+                footprint = footprint.saturating_sub(r.bytes);
+                outcome.dropped += 1;
+            }
+        }
+
+        Ok(outcome)
     }
 
     async fn redrive_dead_letters(&self, topic: &str) -> Result<usize, MessagingError> {
@@ -6253,6 +6577,7 @@ mod tests {
                 max_depth: Some(5),
                 max_rate_per_sec: None,
                 max_unflushed: Some(3),
+                ..Default::default()
             },
         )
         .await
@@ -6652,6 +6977,173 @@ mod tests {
             storage.list("mqgp/t/").await.unwrap().len(),
             3,
             "the grouped retained payloads are untouched"
+        );
+    }
+
+    /// Build a work-queue index record directly in the KV with an explicit id (so its embedded
+    /// publish-millis — hence age — is deterministic) and inline payload. The retention-sweep tests
+    /// craft records this way because `publish` always stamps `now`, which can't be aged in a test.
+    #[cfg(test)]
+    async fn craft_wq_record(
+        kv: &Arc<dyn KvStore>,
+        topic: &str,
+        id: &str,
+        body: &[u8],
+        expires_at_ms: u64,
+        lease_until_ms: u64,
+    ) {
+        let mut rec = Record::fresh(None);
+        rec.inline = Some(body.to_vec());
+        rec.expires_at_ms = expires_at_ms;
+        rec.lease_until_ms = lease_until_ms;
+        kv.put(&meta_key(topic, id), serde_json::to_vec(&rec).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// v0.77.0 (ROADMAP #15/#17b) — TIME axis: a never-claimed orphan record older than the window is
+    /// DEAD-LETTERED (recoverable, reason `retention-expired`); a fresh one is kept live.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_dead_letters_aged_live_records_and_keeps_fresh() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        let fresh_id = format!("{}-bbbb", now_unix_ms());
+        craft_wq_record(&kv, "t", "1000-aaaa", b"old", 0, 0).await;
+        craft_wq_record(&kv, "t", &fresh_id, b"fresh", 0, 0).await;
+
+        let out = mq
+            .work_queue_retention_sweep("t", Some(60 * 60 * 1000), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.dead_lettered, 1,
+            "only the aged record is dead-lettered"
+        );
+        assert_eq!(out.dropped, 0, "nothing hard-dropped (no size cap)");
+        assert!(
+            kv.get(&meta_key("t", "1000-aaaa")).await.unwrap().is_none(),
+            "the aged live record left the mq/ lane"
+        );
+        let dead = kv.get(&dead_key("t", "1000-aaaa")).await.unwrap();
+        assert!(
+            dead.is_some(),
+            "the aged record is now in the DLQ (recoverable/redrivable)"
+        );
+        let dead: Record = serde_json::from_slice(&dead.unwrap()).unwrap();
+        assert_eq!(dead.last_error.as_deref(), Some("retention-expired"));
+        assert!(
+            kv.get(&meta_key("t", &fresh_id)).await.unwrap().is_some(),
+            "the fresh record is kept live"
+        );
+    }
+
+    /// The per-message TTL takes precedence when shorter: a record whose `expires_at_ms` has passed is
+    /// dead-lettered `ttl-expired` even well inside the (longer) retention window.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_honors_a_shorter_per_message_ttl() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        let id = format!("{}-cccc", now_unix_ms()); // fresh publish-millis (inside any window)
+        craft_wq_record(&kv, "t", &id, b"ttl", 1, 0).await; // ...but a long-passed TTL
+        let out = mq
+            .work_queue_retention_sweep("t", Some(7 * 24 * 60 * 60 * 1000), None)
+            .await
+            .unwrap();
+        assert_eq!(out.dead_lettered, 1);
+        let dead: Record =
+            serde_json::from_slice(&kv.get(&dead_key("t", &id)).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            dead.last_error.as_deref(),
+            Some("ttl-expired"),
+            "the shorter per-message TTL reason wins over the window"
+        );
+    }
+
+    /// SIZE axis: hard-drop OLDEST-first until under the cap, freeing real bytes (NOT relocating to the
+    /// DLQ), leaving the newest.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_size_cap_hard_drops_oldest_first() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        for id in ["1000-a", "2000-b", "3000-c", "4000-d"] {
+            craft_wq_record(&kv, "t", id, &[0u8; 100], 0, 0).await; // footprint 100 bytes each
+        }
+        // 4×100 = 400 over a 250 cap → drop the two oldest (→ 200 ≤ 250), keep the two newest.
+        let out = mq
+            .work_queue_retention_sweep("t", None, Some(250))
+            .await
+            .unwrap();
+        assert_eq!(out.dropped, 2, "oldest-first until under the cap");
+        assert_eq!(
+            out.dead_lettered, 0,
+            "the size axis drops, it does not dead-letter"
+        );
+        assert!(kv.get(&meta_key("t", "1000-a")).await.unwrap().is_none());
+        assert!(kv.get(&meta_key("t", "2000-b")).await.unwrap().is_none());
+        assert!(
+            kv.get(&meta_key("t", "3000-c")).await.unwrap().is_some(),
+            "newer survives"
+        );
+        assert!(
+            kv.get(&meta_key("t", "4000-d")).await.unwrap().is_some(),
+            "newest survives"
+        );
+        assert!(
+            kv.get(&dead_key("t", "1000-a")).await.unwrap().is_none(),
+            "a size-dropped record is NOT relocated to the DLQ — its bytes are reclaimed"
+        );
+    }
+
+    /// Data-loss guard (defensive): a record with a LIVE lease (in-flight) is never reclaimed on either
+    /// axis, even when aged and over the cap — belt-and-braces beneath the caller's live-topic exclusion.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_skips_a_leased_record() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        craft_wq_record(&kv, "t", "1000-leased", b"busy", 0, now_unix_ms() + 60_000).await;
+        let out = mq
+            .work_queue_retention_sweep("t", Some(1000), Some(1))
+            .await
+            .unwrap();
+        assert!(
+            out.is_empty(),
+            "a leased in-flight record is reclaimed on neither axis"
+        );
+        assert!(
+            kv.get(&meta_key("t", "1000-leased"))
+                .await
+                .unwrap()
+                .is_some(),
+            "the leased record is untouched"
+        );
+    }
+
+    /// Both axes disabled (`None` or `Some(0)`) ⇒ a pure no-op, even over an aged backlog.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_noop_when_both_axes_disabled() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        craft_wq_record(&kv, "t", "1000-x", b"keep", 0, 0).await;
+        assert!(
+            mq.work_queue_retention_sweep("t", None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mq.work_queue_retention_sweep("t", Some(0), Some(0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.get(&meta_key("t", "1000-x")).await.unwrap().is_some(),
+            "nothing touched when retention is disabled"
         );
     }
 

@@ -1478,6 +1478,15 @@ pub(super) async fn run_scheduler_tick(
                     crate::bus_webhook::active_sink_bus_topics(&inner.kv, deploy).await;
                 let indexed_set: std::collections::HashSet<&String> = indexed.iter().collect();
                 let mut orphaned = std::collections::BTreeMap::new();
+                // v0.77.0 retention (ROADMAP #15/#17b): the node-default work-queue retention policy
+                // (default-on), resolved per topic below over any per-topic `TopicPolicy` override.
+                // The reclaim runs over EXACTLY this true-orphan set — a live/slow-consumer topic
+                // never reaches here (it was `covered`/grouped above), so the sweep can never touch
+                // live work. Accumulated across the set for ONE summary line (the #17c WARN throttle)
+                // plus a reclaim total.
+                let node_retention = inner.messaging_retention();
+                let mut swept = boatramp_core::messaging::RetentionOutcome::default();
+                let mut sweep_failures = 0usize;
                 for topic in &indexed {
                     // Covered if ANY active subscription matches this concrete topic (an exact
                     // literal or a `{tenant}` template) — reuse the SAME matcher the dispatch uses,
@@ -1522,14 +1531,48 @@ pub(super) async fn run_scheduler_tick(
                     {
                         continue;
                     }
-                    tracing::warn!(
-                        topic = %topic,
-                        claimable = backlog,
-                        "orphaned ready topic: claimable work with NO active consumer \
-                         subscription covering it (a declared-but-un-routable consumer, or a \
-                         producer with no consumer) — messages will never be delivered"
-                    );
+                    // Retention reclaim (v0.77.0 — ROADMAP #15/#17b): bound this true-orphan topic's
+                    // no-consumer backlog. The effective policy is the per-topic `TopicPolicy` override
+                    // (if any) over the node default; both default-on. Continue-on-failure — one
+                    // topic's sweep error never aborts the rest ([[consolidate-duplicates]] note: the
+                    // sweep itself lives in the `Messaging` backend, single/cluster parity).
+                    let policy = messaging.topic_policy(topic).await.ok().flatten();
+                    let (ret_ms, ret_bytes) = node_retention.effective_for(policy.as_ref());
+                    match messaging
+                        .work_queue_retention_sweep(topic, ret_ms, ret_bytes)
+                        .await
+                    {
+                        Ok(o) => {
+                            swept.dead_lettered += o.dead_lettered;
+                            swept.dropped += o.dropped;
+                        }
+                        Err(err) => {
+                            sweep_failures += 1;
+                            tracing::debug!(topic = %topic, %err, "orphan retention sweep failed");
+                        }
+                    }
                     orphaned.insert(topic.clone(), backlog as u64);
+                }
+                // #17c WARN throttle: ONE summary line per pass (was one warn per orphan topic — the
+                // ~100/sec journal churn the operator saw). The per-topic detail lives in the
+                // `boatramp_orphaned_ready_topic` gauge (queryable, no log churn). A non-zero `dropped`
+                // is the visible "size cap engaged — data hard-reclaimed" signal (lossy, so surfaced).
+                if !orphaned.is_empty() {
+                    let total_claimable: u64 = orphaned.values().sum();
+                    let sample: Vec<&String> = orphaned.keys().take(5).collect();
+                    tracing::warn!(
+                        orphan_topics = orphaned.len(),
+                        total_claimable,
+                        reclaimed = swept.total(),
+                        dead_lettered = swept.dead_lettered,
+                        dropped = swept.dropped,
+                        sweep_failures,
+                        sample = ?sample,
+                        "orphaned ready topics: claimable work with NO active consumer covering it \
+                         (producers with no consumer, or un-routable consumers) — see the \
+                         boatramp_orphaned_ready_topic gauge for the full set; retention sweep \
+                         dead-lettered aged records and hard-dropped oldest under size pressure"
+                    );
                 }
                 inner.metrics.set_orphaned_topics(orphaned);
             }
