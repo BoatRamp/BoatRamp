@@ -338,6 +338,11 @@
             src = workspaceSrc;
             operation = "test";
             cargoFeatures = "--no-default-features --features boatramp/fs,boatramp/slatedb";
+            # boatramp-docker's tests drive a real Docker daemon (bind-mode volumes,
+            # cap-add, writable-root) — absent in the hermetic sandbox. Route that package
+            # to the Phase-2 NixOS-VM path (which has Docker); the cert-needing aws/azure
+            # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix.
+            excludePackages = "--exclude boatramp-docker";
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
