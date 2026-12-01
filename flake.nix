@@ -437,7 +437,10 @@
           # composite, one invocation, BOTH markers asserted (grouped multi-marker check).
           boatrampMuslOnDemandTlsGate = mkMuslScopedTest {
             cargoSelect = "-p boatramp --features acme-dns,cluster";
-            testFilter = "on_demand_tls::tests::on_demand_abuse_gate acme_dns::tests::listener_composite -- --nocapture";
+            # Two distinct test paths in one invocation: both filters go AFTER `--` (libtest ORs
+            # multiple filter args). `cargo test name1 name2` before `--` is rejected — cargo takes
+            # only one TESTNAME positional.
+            testFilter = "-- on_demand_tls::tests::on_demand_abuse_gate acme_dns::tests::listener_composite --nocapture";
             assertMarkers = [
               "ON-DEMAND ABUSE GATE OK"
               "LISTENER ON-DEMAND TLS COMPOSITE OK"
