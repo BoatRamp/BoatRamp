@@ -1015,10 +1015,6 @@ pub(super) async fn operator_queue_policy(
     queue_policy_core(messaging.as_ref(), &namespaced, &req).await
 }
 
-/// Shared inner logic of the policy MUTATION, over an already-namespaced topic. Refuses (fail-closed)
-/// on any backend that doesn't support per-topic policy — surfaced as a `501 Not Implemented` so an
-/// operator's cap is never silently dropped.
-#[cfg(feature = "handlers")]
 /// Overlay a `queue policy` request's SET fields onto the stored policy (Security F-A — a MERGE, not
 /// a full replace): a field the operator omitted keeps its existing value, so a partial edit never
 /// silently resets a prior per-topic opt-out (e.g. `--retention-ms 0`) back to the default. A pure
@@ -1036,6 +1032,10 @@ fn merged_policy(
         .with_retention_bytes(req.retention_bytes.or(existing.retention_bytes))
 }
 
+/// Shared inner logic of the policy MUTATION, over an already-namespaced topic. Refuses (fail-closed)
+/// on any backend that doesn't support per-topic policy — surfaced as a `501 Not Implemented` so an
+/// operator's cap is never silently dropped.
+#[cfg(feature = "handlers")]
 async fn queue_policy_core(
     messaging: &dyn boatramp_core::messaging::Messaging,
     namespaced: &str,

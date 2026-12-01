@@ -2321,6 +2321,7 @@ impl HandlerRuntime {
     /// [`boatramp_core::messaging::MessagingRetention::default`] (default-on: 7-day window + 256
     /// MiB/topic cap). Bounds a true-orphan topic's no-consumer backlog; never touches a live-consumer
     /// topic or the per-topic tenancy fence.
+    #[cfg(feature = "handlers")]
     pub fn set_messaging_retention(&self, retention: boatramp_core::messaging::MessagingRetention) {
         if let Some(inner) = self.inner.as_ref() {
             let _ = inner.messaging_retention.set(retention);
