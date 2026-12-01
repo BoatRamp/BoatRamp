@@ -484,6 +484,47 @@ serve: (
 )
 ```
 
+### `serve.cert_sources` (v0.77.0)
+
+A **map** of `name → cert source` that backs a served name with its OWN certificate source,
+resolved **ahead of** the node's `--acme-domain` batch and independent of every other name
+and of the node-wide `--tls` mode. Unlike [`control_plane_tls`](#servecontrol_plane_tls)
+(which only changes HOW a `--acme-domain` name is challenged), a `cert_sources` entry is a
+**first-class, isolated source** for that one name: one source failing never affects any
+other name's certificate. A name with no entry keeps the node default. **Empty/absent (the
+default) ⇒ behaviour byte-for-byte unchanged.** File-only (like
+[`dns_providers`](#servedns_providers)). Only on a build with the `acme-dns` feature.
+
+Two methods:
+
+- **`byocert( cert_file, key_file )`** — serve a provided static PEM certificate + key.
+  Reloaded each refresh pass; the last-good cert keeps serving across a transient read
+  failure, so an atomic operator swap never drops the name. Both paths required.
+- **`dns01`** — obtain an independent ACME **DNS-01** certificate for the name via the
+  configured [`serve.dns_providers`](#servedns_providers) (zone-routed; fail-closed if the
+  name's zone is not configured). Reuses the node's per-domain cooldown + obtain budget.
+
+This is the mechanism for a mesh-only / control-plane name that must be served
+independently of the public `--acme-domain` batch — one failing name can no longer poison
+the whole batch's renewal.
+
+```ron
+serve: (
+    cert_sources: {
+        // a mesh-only control-plane name, obtained via DNS-01 independent of the batch
+        "node7.internal.example.net": dns01,
+        // a legacy host served from a provided static cert
+        "legacy.example.com": byocert(
+            cert_file: "/etc/boatramp/certs/legacy.pem",
+            key_file:  "/etc/boatramp/certs/legacy.key",
+        ),
+    },
+)
+```
+
+Validation (fail-closed, boot-loud): a blank name is refused, and a `byocert` entry missing
+either `cert_file` or `key_file` is refused at config load.
+
 ### `serve.alerts`
 
 **Node/system-health alerting** (node-health-alerting Stage 2). Off unless `enabled`. A

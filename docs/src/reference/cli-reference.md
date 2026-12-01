@@ -3384,6 +3384,8 @@ Set a per-topic operator flow-control policy (v0.4.24). Omit a flag to leave tha
 | `--max-depth <MAX_DEPTH>` | — | — | — | Reject a publish once the backlog is at/above this (fail-closed). Omit = unbounded |
 | `--max-rate <MAX_RATE>` | — | — | — | Per-node publish rate cap (messages/sec, best-effort token bucket). Omit = unlimited |
 | `--max-unflushed <MAX_UNFLUSHED>` | — | — | — | Per-topic relaxed-durability budget override (single-node only). Omit = node default |
+| `--retention-ms <RETENTION_MS>` | — | — | — | Per-topic work-queue RETENTION window, time axis (v0.77.0): a never-claimed record on a no-consumer (orphan) topic older than this many ms is dead-lettered (recoverable). Omit = node default (7d); `0` disables the time axis for this topic |
+| `--retention-bytes <RETENTION_BYTES>` | — | — | — | Per-topic work-queue RETENTION cap, size axis (v0.77.0): once an orphan topic's footprint exceeds this many bytes, its OLDEST records are hard-dropped. Omit = node default (256 MiB); `0` disables the size axis for this topic |
 | `--alias <ALIAS>` | — | — | — | Background-alias scope (`{site}/{alias}`); omit for the live site |
 
 ### `boatramp queue purge`

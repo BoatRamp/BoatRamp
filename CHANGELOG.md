@@ -5,6 +5,47 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [0.77.0] — 2026-12-02
+
+### Added
+
+- **Independent per-name TLS certificate sources.** A served name can now be backed by its own
+  certificate source, resolved ahead of the node's `--acme-domain` batch and independent of every
+  other name and of the node's `--tls` mode: `byocert(cert_file, key_file)` serves a provided static
+  certificate (hot-reloaded each pass; the last-good cert is retained across a transient read
+  failure), and `dns01` obtains an independent ACME DNS-01 certificate via the configured
+  `[serve.dns_providers]` (zone-routed, fail-closed on an unconfigured zone). Declared under
+  `[serve.cert_sources]` (a `name → method` map; absent/empty ⇒ behaviour byte-for-byte unchanged).
+  One source's failure never drops another's certificate — the per-source isolation is verified
+  end-to-end against a live ACME (Pebble) CA. This closes the mesh-only control-plane-name gap in
+  which a single failing name could poison a whole batch's renewal.
+
+- **Default-on durable-topic retention / reclaim.** A leader-gated maintenance sweep now reclaims the
+  backlog of a *true-orphan* (no-consumer) messaging topic — and an ended run's event log — bounding
+  the previously unbounded `mq/` and run-log accumulation. Two independent, configurable axes: a
+  **time** window (`retention_ms`, default 7 days) dead-letters aged records (recoverable via the
+  dead-letter queue, honouring a shorter per-message TTL), and a **size** cap (`retention_bytes`,
+  default 256 MiB per topic) hard-drops the oldest records once a topic's footprint exceeds it. Node
+  defaults plus per-topic overrides on `TopicPolicy` (`queue policy --retention-ms` /
+  `--retention-bytes`). It never sweeps a topic with a live consumer, skips leased in-flight records,
+  and on a cluster reclaims via an explicit replicated-delete proposal (mixed-version safe). The
+  per-sweep orphan-ready warning is now throttled to one summary line per topic.
+
+### Fixed
+
+- **Certificate renewal no longer evicts a still-valid certificate on a transient failure.** The edge
+  cert-refresh pass is now continue-on-failure with a per-domain cooldown and a bounded per-pass
+  obtain budget: a renewal/issuance blip for one domain serves its last-good still-valid certificate
+  rather than dropping the domain or aborting the whole pass (single-node and cluster).
+
+### Changed
+
+- **(Library, breaking)** `boatramp-core::messaging::TopicPolicy` is now `#[non_exhaustive]` with a
+  builder (`TopicPolicy::new().with_*()`) and gains `retention_ms` / `retention_bytes`
+  (`#[serde(default)]`). A partial `queue policy` update now MERGES — an omitted axis preserves its
+  stored value — rather than replacing, so an unrelated edit can no longer silently reset a retention
+  opt-out. External exhaustive struct-literal constructors of `TopicPolicy` must move to the builder.
+
 ## [0.76.1] — 2026-11-30
 
 ### Fixed
