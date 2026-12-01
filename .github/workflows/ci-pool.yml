@@ -1,0 +1,58 @@
+# PLAN-ci-nix-native — the MIGRATED merge gates on the self-hosted `boatramp-ci` pool.
+# This is the cutover staging workflow: it runs the pure/musl merge gates as crane flake
+# checks on the pool (~5 min warm vs 30-47 min hosted), wired to the mesh-free in-VM attic.
+# Proven green here on a test branch BEFORE ci.yml's `runs-on` is flipped. The hosted ci.yml
+# keeps gating merges until the owner signs off on the flip.
+name: ci-pool
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [feat/ci-cutover]
+
+concurrency:
+  group: ci-pool-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---- Pure + musl merge gates as crane checks (Phase A) ----------------------
+  # Each is an exact mirror of a hosted ci.yml job, run on the shipped musl target via
+  # crane with the attic-substituted dep closure. `musl-clippy` is the all-features
+  # compile backstop (the 32-min hosted gate); the rest are the sandbox-safe libsql
+  # test lanes already proven in ci-nix-spike.
+  check:
+    name: "pool: ${{ matrix.check }}"
+    runs-on: [self-hosted, boatramp-ci]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # control-8b is retuning per-runner cores/count for 3-4 parallel branch CIs; until
+      # then cap at 2 so the timing-fragile lanes aren't starved by parallel musl builds.
+      max-parallel: 2
+      matrix:
+        check:
+          - musl-clippy
+          - test-lean
+          - test-gdc-target
+          - test-target-plain-wasm
+          - test-rawsql-own-confinement
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Build the ${{ matrix.check }} crane check
+        run: |
+          nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
+
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi
