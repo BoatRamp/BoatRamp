@@ -470,6 +470,25 @@
             testFilter = "session_egress_parity_gate -- --nocapture";
             assertMarker = "SESSION EGRESS PARITY OK";
           };
+          # test-tcp-egress group (sub-gates under the tcp-egress feature): the dynamic HTTP-egress
+          # gate, the egress-register scope gate, and the whole `tcp_egress::` TLS-wrap/gate-reuse/
+          # STARTTLS module (8 markers). The hosted job's extra `tcpegress_tls_wrap_gate` /
+          # `starttls_round_trip` / `connect_tls_opportunistic` invocations are BOATRAMP_*_MUTATION
+          # anti-regression sub-loops of module tests already covered here (noted in CUTOVER).
+          boatrampMuslTcpEgressGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features tcp-egress";
+            testFilter = "-- http_egress_dynamic_gate runtime_egress_overlay tcp_egress:: --nocapture";
+            assertMarkers = [
+              "HTTP-EGRESS DYNAMIC GATE OK"
+              "EGRESS-REGISTER SCOPE GATE OK"
+              "TCP-EGRESS TLS WRAP OK"
+              "TCP-EGRESS GATE REUSE OK"
+              "TCP-EGRESS PROMOTE DIALER GATE REUSE OK"
+              "TCP-EGRESS GATE REUSE PLAINTEXT OK"
+              "TCP-EGRESS STARTTLS OK"
+              "TCP-EGRESS STARTTLS OPPORTUNISTIC OK"
+            ];
+          };
 
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
@@ -1239,6 +1258,7 @@
             test-tcp-listener = boatrampMuslTcpListenerGate;
             test-engine-gates = boatrampMuslEngineGates;
             test-session-egress = boatrampMuslSessionEgressGate;
+            test-tcp-egress = boatrampMuslTcpEgressGates;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
