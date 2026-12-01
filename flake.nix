@@ -327,6 +327,19 @@
             src = workspaceSrc;
           };
 
+          # The lean `fs,slatedb` test lane on the shipped musl target, as a crane flake
+          # check (PLAN-ci-nix-native Phase 1): the same `cargo-zigbuild test … --target
+          # …-musl --no-default-features --features boatramp/fs,boatramp/slatedb` the hosted
+          # `test` job runs, but dependency-split + pushed to the in-VM attic so the heavy
+          # dep closure is substituted (not recompiled) across runs. Shares the musl/crane
+          # machinery with the clippy check via the `operation` seam.
+          boatrampMuslLeanTest = pkgs.callPackage ./nix/check-musl.nix {
+            inherit craneLib;
+            src = workspaceSrc;
+            operation = "test";
+            cargoFeatures = "--no-default-features --features boatramp/fs,boatramp/slatedb";
+          };
+
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
           # real-path verification — constrained-CPU benches, live-integration,
@@ -1078,6 +1091,10 @@
             # Compile-lint the whole feature matrix for the shipped musl target — the
             # backstop against a musl-only build break reaching a release tag.
             musl-clippy = boatrampMuslClippy;
+
+            # PLAN-ci-nix-native Phase 1 (proof-of-concept): the lean fs+slatedb test lane
+            # run on the shipped musl target as a crane check (see boatrampMuslLeanTest).
+            test-lean = boatrampMuslLeanTest;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

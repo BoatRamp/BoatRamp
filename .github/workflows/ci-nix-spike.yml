@@ -1,0 +1,51 @@
+# PLAN-ci-nix-native Phase 1 — hybrid spike. Runs the lean musl test lane as a crane
+# flake check on the self-hosted proxima pool (`boatramp-ci`), wired to the mesh-free
+# in-VM attic cache. Lives alongside the existing hosted CI (which is untouched) so we
+# measure the real warm-cache delta before migrating any production job. Delete once the
+# migration lands.
+name: ci-nix-spike
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [feat/ci-nix-native]
+    paths:
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - .github/workflows/ci-nix-spike.yml
+
+# One spike at a time; a newer push supersedes an in-flight run.
+concurrency:
+  group: ci-nix-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-lean:
+    name: spike — lean fs+slatedb test (musl, crane, pool)
+    runs-on: [self-hosted, boatramp-ci]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # VM-local token file (github-runner-readable); never a GH secret.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Build the lean musl test check (crane)
+        run: |
+          nix build -L --print-build-logs .#checks.x86_64-linux.test-lean
+
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: |
+          # Push the FULL build-time closure (crane cargoArtifacts dep layer + result), not
+          # just result's runtime closure, so the aggressive store-GC can't evict the dep
+          # layer — attic is the durable cache that survives GC.
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi
