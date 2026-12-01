@@ -357,9 +357,15 @@
           # seam, with the test's own success marker asserted (anti-silent-skip). All run a
           # real embedded libsql engine — sandbox-safe (no daemon/network/real-DB).
           mkMuslScopedTest =
-            { cargoSelect, testFilter, assertMarker ? "" }:
+            { cargoSelect, testFilter ? "", assertMarker ? "", testCountFloor ? null }:
             pkgs.callPackage ./nix/check-musl.nix {
-              inherit craneLib cargoSelect testFilter assertMarker;
+              inherit
+                craneLib
+                cargoSelect
+                testFilter
+                assertMarker
+                testCountFloor
+                ;
               src = workspaceSrc;
               operation = "test";
             };
@@ -381,6 +387,18 @@
             cargoSelect = "-p boatramp-storage --features sql";
             testFilter = "--test rawsql_own_confinement -- --ignored --nocapture";
             assertMarker = "RAWSQL OWN-CONFINEMENT AST OK [libsql]";
+          };
+          # test-server-features: the server feature-union merge-gate lane (the BULK of the
+          # hosted gate's time) — the whole boatramp-server suite under the shipped feature
+          # union, with the anti-silent-drop floor (SERVER_FEATURES_MIN=344 in
+          # .github/test-count-baseline). No testFilter ⇒ run everything in scope; the floor
+          # catches a `#[cfg]`/feature-gate mistake that silently drops a module. Heavy → cpu4.
+          # (The ~50 named sub-gates in the hosted job — admission/secret-floor/blob/egress/
+          # compute-shim — run WITHIN this suite; grouped per-feature sub-checks that assert
+          # their individual markers are the remaining Phase-A tranche, see CUTOVER-ci-pool.md.)
+          boatrampMuslServerFeaturesTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns";
+            testCountFloor = 344;
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1142,6 +1160,8 @@
             test-gdc-target = boatrampMuslGdcTest;
             test-target-plain-wasm = boatrampMuslPlainWasmTest;
             test-rawsql-own-confinement = boatrampMuslRawsqlTest;
+            # The server feature-union lane + anti-silent-drop floor (the bulk of the gate).
+            test-server-features = boatrampMuslServerFeaturesTest;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

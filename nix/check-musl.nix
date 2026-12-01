@@ -69,6 +69,12 @@
   # SCOPED test: a success marker the test prints; the run fails if it's absent (catches a
   # filter that matched nothing → "0 passed" → false green). Empty ⇒ exit-code only.
   assertMarker ? "",
+  # SCOPED test: anti-silent-drop tripwire. The minimum LIVE test count for this `cargoSelect`
+  # scope (mirrors ci.yml's `.github/test-count-baseline` floors). After the run, `-- --list`
+  # re-enumerates the built test binaries and the count must be >= this floor — a feature-gate
+  # / `#[cfg]` mistake that silently drops a whole module shrinks the count and FAILS the gate
+  # instead of passing quietly (how the GraphQL surface once went dark). null ⇒ no floor.
+  testCountFloor ? null,
 }:
 let
   target = "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
@@ -170,6 +176,17 @@ let
             echo "ASSERT FAILED: success marker ${lib.escapeShellArg assertMarker} absent — a filter that matched nothing (0 passed) or a failure" >&2
             exit 1
           }
+        ''}
+        ${lib.optionalString (testCountFloor != null) ''
+          # Anti-silent-drop tripwire (mirrors ci.yml's test-count-baseline). `-- --list`
+          # re-enumerates the already-built test binaries (no recompile); count the SAME way
+          # the hosted lane does. A shrink below the floor fails the gate rather than passing.
+          live=$(cargo-zigbuild test --offline --target ${target} ${cargoSelect} -- --list 2>/dev/null | grep -cE ': test$')
+          echo "=== test-count tripwire: live=$live floor=${toString testCountFloor} ==="
+          if [ "$live" -lt ${toString testCountFloor} ]; then
+            echo "SILENT-DROP TRIPWIRE FIRED: live test count $live < floor ${toString testCountFloor} — a feature-gate / #[cfg] mistake may have dropped a whole test module. If the drop is intentional, lower the floor deliberately." >&2
+            exit 1
+          fi
         ''}
       ''
     else

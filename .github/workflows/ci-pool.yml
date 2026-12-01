@@ -38,6 +38,7 @@ jobs:
       matrix:
         check:
           - musl-clippy
+          - test-server-features
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
