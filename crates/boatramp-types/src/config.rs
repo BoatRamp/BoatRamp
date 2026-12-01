@@ -2278,6 +2278,16 @@ pub struct SiteConfig {
         skip_serializing_if = "crate::gateway::GatewaySiteCaps::is_empty"
     )]
     pub gateway_caps: crate::gateway::GatewaySiteCaps,
+    /// Per-name cert SOURCES for THIS site's OWN domains (cert-acquisition P3): a map host ->
+    /// `dns01 | byocert(...)`. The project owner declares where each of its domains' certs come from,
+    /// independent of the node's global `[serve.cert_sources]` and of every other name. **SECURITY: a
+    /// source is admitted (and served) ONLY for a host this (project, site) OWNS — verified
+    /// structurally at the config-write chokepoint, fail-closed; a host the site does not own (another
+    /// project's, or a node/control-plane name) is REFUSED.** The feature is gated by the node
+    /// operator's `[serve] allow_project_cert_sources` (off by default), and the number of obtainable
+    /// (`dns01`) sources is capped per project. Absent/empty ⇒ byte-for-byte unchanged.
+    #[serde(default)]
+    pub cert_sources: std::collections::BTreeMap<String, CertSourceConfig>,
 }
 
 impl Default for SiteConfig {
@@ -2291,6 +2301,7 @@ impl Default for SiteConfig {
             compression: CompressionConfig::default(),
             gateway: None,
             gateway_caps: crate::gateway::GatewaySiteCaps::default(),
+            cert_sources: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -3251,6 +3262,36 @@ impl DomainConfig {
             .into_iter()
             .chain(self.aliases.iter().map(String::as_str))
     }
+}
+
+/// One cert-source method — the SOURCE a served name's certificate comes from (cert-acquisition).
+/// The canonical definition (so BOTH the node-level `[serve.cert_sources]` (P2) and the per-project
+/// `SiteConfig.cert_sources` (P3) use the one type); `boatramp_node::config` re-exports it. Each
+/// source is independent (P1 per-source isolation) and works under ANY `--tls` mode.
+///
+/// RON (map keyed by the served name):
+/// ```ron
+/// cert_sources: {
+///     "www.tenant.example": dns01,                    // isolated ACME DNS-01 via the DNS registry
+///     "legacy.tenant.example": byocert(
+///         cert_file: "/path/cert.pem",
+///         key_file:  "/path/key.pem",
+///     ),
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertSourceConfig {
+    /// Obtain this name's cert via an **isolated ACME DNS-01 order**, routed through the DNS provider
+    /// registry by the name's zone — independent of the node-wide `--tls` mode and of every other
+    /// name. (Node-level: `[serve.dns_providers]`. Per-project: the same registry, gated by ownership.)
+    Dns01,
+    /// Serve this name from a **provided static cert/key** (BYOCert) — `cert_file` (PEM chain) +
+    /// `key_file` (PEM key). No ACME; isolated and reloaded each refresh pass. Both paths are required.
+    Byocert {
+        cert_file: std::path::PathBuf,
+        key_file: std::path::PathBuf,
+    },
 }
 
 /// Site-scoped **transport security** (the site config tier owns transport

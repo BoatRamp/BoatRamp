@@ -424,6 +424,81 @@ pub(super) async fn check_added_domains_verified(
     Ok(DomainGuard::Ok)
 }
 
+/// The per-PROJECT hard cap on obtainable (`dns01`) cert sources (cert-acquisition P3 #2 — the
+/// MEDIUM-2 flood backstop, now a BLOCKING admission gate): a project declaring more than this many
+/// `dns01` cert sources is REFUSED at the config-write chokepoint, so one tenant cannot flood the CA
+/// into a rate-limit exhaustion that starves other tenants' + the node's certs. BYOCert sources make
+/// no CA call and are not counted.
+pub(super) const MAX_PROJECT_DNS01_CERT_SOURCES: usize = 20;
+
+/// **THE tenant-facing cert authz boundary (cert-acquisition P3 #1/#2), fail-closed.** For a
+/// site-config write, ensure every `[cert_sources]` entry is for a domain this (project, site)
+/// actually OWNS, decided STRUCTURALLY — never a string/marker heuristic:
+///
+/// - **Ownership-VERIFIED** for THIS (project, site): `is_domain_verified` — the control proof. A
+///   node/control-plane name, or another project's domain, has no verification record under this
+///   project/site ⇒ refused.
+/// - **Not claimed by a DIFFERENT (project, site)** in the exclusive routing index
+///   (`resolve_site_by_host`): an unclaimed host is allowed (this write exclusively claims it via the
+///   store's `ensure_host_claimable` backstop under the deploy lock); a host already owned by ANOTHER
+///   project/site is refused. So a project can never point a cert source at a host it does not control
+///   (verification) nor one another project already owns (routing).
+///
+/// Plus the per-project `dns01` flood cap ([`MAX_PROJECT_DNS01_CERT_SOURCES`]). Any store error
+/// propagates (`?`) and the write is rejected — fail-closed. Shared by the HTTP [`put_site_config`]
+/// and the guest `admin` site-config path so NEITHER surface can bypass the boundary.
+pub(super) async fn check_cert_sources_owned(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    site: &str,
+    next: &SiteConfig,
+) -> Result<DomainGuard, boatramp_core::error::DeployError> {
+    // (0) Flood backstop first — cheap, no I/O.
+    let dns01_count = next
+        .cert_sources
+        .values()
+        .filter(|m| matches!(m, boatramp_core::config::CertSourceConfig::Dns01))
+        .count();
+    if dns01_count > MAX_PROJECT_DNS01_CERT_SOURCES {
+        return Ok(DomainGuard::Unverified(format!(
+            "project {} declares {dns01_count} dns-01 cert sources on site {site}; the per-project cap \
+             is {MAX_PROJECT_DNS01_CERT_SOURCES} (a flood backstop against CA rate-limit exhaustion) — \
+             reduce the obtainable cert sources",
+            project.as_str()
+        )));
+    }
+    // (1) Per-host structural ownership. Fail-closed on any gap.
+    for raw_host in next.cert_sources.keys() {
+        let host = canon_domain_entry(raw_host);
+        // Exclusive routing ownership: unclaimed (this write will claim it, store-gated) or already
+        // ours — a host owned by a DIFFERENT (project, site) is refused outright.
+        let owner = deploy.resolve_site_by_host(&host).await?;
+        let claim_ok = match &owner {
+            None => true,
+            Some(o) => o.project == project.as_str() && o.site == site,
+        };
+        if !claim_ok {
+            return Ok(DomainGuard::Unverified(format!(
+                "cert source {host} is owned by another project/site; a project may set a cert source \
+                 ONLY for a domain it owns"
+            )));
+        }
+        // Ownership-VERIFIED for THIS (project, site) — the control proof (also rejects node/control-
+        // plane names + unverified hosts, which carry no verification record here).
+        if !deploy
+            .is_domain_verified(project, &boatramp_core::site::SiteName::new(site), &host)
+            .await?
+        {
+            return Ok(DomainGuard::Unverified(format!(
+                "cert source {host} is not ownership-verified for project {} / site {site}; a project \
+                 may set a cert source ONLY for a domain it owns (verify the domain first)",
+                project.as_str()
+            )));
+        }
+    }
+    Ok(DomainGuard::Ok)
+}
+
 pub(super) async fn put_site_config(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
@@ -436,6 +511,15 @@ pub(super) async fn put_site_config(
         return resp;
     }
     match check_added_domains_verified(&deploy, project.as_ref(), &site, &config).await {
+        Ok(DomainGuard::Ok) => {}
+        Ok(DomainGuard::Unverified(reason)) => {
+            return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+        }
+        Err(err) => return deploy_error_response(err),
+    }
+    // cert-acquisition P3: the tenant-facing cert-source authz boundary — a project may set a cert
+    // source ONLY for a domain it OWNS (structural, fail-closed), within the per-project obtain cap.
+    match check_cert_sources_owned(&deploy, project.as_ref(), &site, &config).await {
         Ok(DomainGuard::Ok) => {}
         Ok(DomainGuard::Unverified(reason)) => {
             return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
@@ -7228,6 +7312,103 @@ mod tests {
             Arc::new(NullStorage),
             Arc::new(boatramp_core::kv::MemoryKv::new()),
         )
+    }
+
+    /// Seed a VERIFIED + ATTACHED domain owned by `(project, site)` — the verification record + the
+    /// exclusive routing-index claim the cert-source authz boundary reads (`start → mark → attach`).
+    async fn seed_owned_domain(store: &DeployStore, project: &str, site: &str, host: &str) {
+        use boatramp_core::domain_verify::VerificationMethod;
+        use boatramp_core::project::ProjectRef;
+        use boatramp_core::site::SiteName;
+        let p = ProjectRef::new(project);
+        let s = SiteName::new(site);
+        store
+            .start_domain_verification(p, &s, host, VerificationMethod::Dns, 1)
+            .await
+            .unwrap();
+        store.mark_domain_verified(p, &s, host).await.unwrap();
+        store.attach_verified_domain(p, &s, host).await.unwrap();
+    }
+
+    // cert-acquisition P3 — THE multi-tenant authz boundary (the security proof). A project may set a
+    // cert source ONLY for a domain it OWNS; another project's domain, a node/control-plane name, and
+    // an over-cap flood are all REFUSED (fail-closed, structural). Seeds ≥2 projects.
+    #[tokio::test]
+    async fn cert_sources_authz_boundary_is_fail_closed_cross_tenant() {
+        use boatramp_core::config::CertSourceConfig;
+        use boatramp_core::project::ProjectRef;
+        let store = store();
+        // Project A owns a.example.test (site "sa"); project B owns b.example.test (site "sb").
+        seed_owned_domain(&store, "proj-a", "sa", "a.example.test").await;
+        seed_owned_domain(&store, "proj-b", "sb", "b.example.test").await;
+        let a = ProjectRef::new("proj-a");
+        // A's attached site config (has a.example.test in `domains`); mutate its cert_sources per case.
+        let base = store.get_site_config(a, "sa").await.unwrap().unwrap();
+
+        // (1) A's OWN, owned+verified domain ⇒ allowed.
+        let mut ok = base.clone();
+        ok.cert_sources
+            .insert("a.example.test".into(), CertSourceConfig::Dns01);
+        assert!(
+            matches!(
+                check_cert_sources_owned(&store, a, "sa", &ok)
+                    .await
+                    .unwrap(),
+                DomainGuard::Ok
+            ),
+            "a project may set a cert source for a domain it owns"
+        );
+
+        // (2) THE authz test: A points a cert source at project B's domain ⇒ REFUSED.
+        let mut cross = base.clone();
+        cross
+            .cert_sources
+            .insert("b.example.test".into(), CertSourceConfig::Dns01);
+        assert!(
+            matches!(
+                check_cert_sources_owned(&store, a, "sa", &cross)
+                    .await
+                    .unwrap(),
+                DomainGuard::Unverified(_)
+            ),
+            "a project must NOT set a cert source for ANOTHER project's domain (cross-tenant)"
+        );
+
+        // (3) A points a cert source at a node/control-plane name (unclaimed + unverified) ⇒ REFUSED.
+        let mut node = base.clone();
+        node.cert_sources.insert(
+            "node.control.example".into(),
+            CertSourceConfig::Byocert {
+                cert_file: "/c.pem".into(),
+                key_file: "/k.pem".into(),
+            },
+        );
+        assert!(
+            matches!(
+                check_cert_sources_owned(&store, a, "sa", &node)
+                    .await
+                    .unwrap(),
+                DomainGuard::Unverified(_)
+            ),
+            "a project must NOT set a cert source for a node/control-plane name"
+        );
+
+        // (4) Flood backstop: more than the per-project dns-01 cap ⇒ REFUSED (blocking admission gate).
+        let mut flood = base.clone();
+        for i in 0..=MAX_PROJECT_DNS01_CERT_SOURCES {
+            flood
+                .cert_sources
+                .insert(format!("f{i}.a.example.test"), CertSourceConfig::Dns01);
+        }
+        assert!(
+            matches!(
+                check_cert_sources_owned(&store, a, "sa", &flood)
+                    .await
+                    .unwrap(),
+                DomainGuard::Unverified(_)
+            ),
+            "a project exceeding the per-project dns-01 cap is refused (CA-flood backstop)"
+        );
     }
 
     /// Build a persisted-replica record.

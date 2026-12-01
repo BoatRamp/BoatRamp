@@ -3146,6 +3146,14 @@ pub struct ServeConfig {
     /// [`CertSourceConfig`].
     #[serde(default)]
     pub cert_sources: BTreeMap<String, CertSourceConfig>,
+    /// `[serve] allow_project_cert_sources` — the OPERATOR opt-in that lets PROJECT owners declare
+    /// their own per-name cert sources in `SiteConfig.cert_sources` (cert-acquisition P3, a
+    /// tenant-facing feature). **Default OFF (fail-closed):** when off, a project's `cert_sources` are
+    /// refused at the config-write chokepoint and never served; a tenant cannot enable this itself (it
+    /// is node config). The per-domain OWNERSHIP authz (a project may only source a domain it OWNS) is
+    /// enforced regardless — this toggle gates whether the feature is available AT ALL, not the authz.
+    #[serde(default)]
+    pub allow_project_cert_sources: bool,
     /// `[serve.alerts]` — the node/system-health ALERTING subsystem (node-health-alerting
     /// Stage 2). Off unless `enabled`. Declares the evaluation cadence, the disk /
     /// managed-SQL / orphan-replica signal thresholds + graces, the webhook/email delivery
@@ -3362,36 +3370,11 @@ pub struct ControlPlaneDomainTls {
     pub challenge: ControlPlaneChallenge,
 }
 
-/// One `[serve.cert_sources]` value: the SOURCE a served name's certificate comes from
-/// (cert-acquisition P2). The map key is the served name; this enum is the method. Each source is
-/// independent (P1 isolation) and works under ANY `--tls` mode. **Config shape is owner-review-pending.**
-///
-/// RON (map keyed by name):
-/// ```ron
-/// cert_sources: {
-///     "rigil.bytesoba.net": dns01,                    // isolated ACME DNS-01 via [serve.dns_providers]
-///     "legacy.example.com": byocert(
-///         cert_file: "/etc/boatramp/certs/legacy.pem",
-///         key_file:  "/etc/boatramp/certs/legacy.key",
-///     ),
-/// }
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CertSourceConfig {
-    /// Obtain this name's cert via an **isolated ACME DNS-01 order**, routed through
-    /// `[serve.dns_providers]` by the name's zone (longest `zone_root` suffix match) — independent of
-    /// the node-wide `--tls` mode and of the `--acme-domain` batch. This is the mesh-only-name
-    /// mechanism (`control_plane_tls` could not provide it: it is `--tls acme-dns`-only and only
-    /// *downgrades* to TLS-ALPN-01). Per-name provider SELECTION (vs. zone routing) is deferred to P3.
-    Dns01,
-    /// Serve this name from a **provided static cert/key** (BYOCert) — `cert_file` (PEM chain) +
-    /// `key_file` (PEM key). No ACME; isolated and reloaded each refresh pass. Both paths are required.
-    Byocert {
-        cert_file: std::path::PathBuf,
-        key_file: std::path::PathBuf,
-    },
-}
+// `CertSourceConfig` (the per-name cert-source method — cert-acquisition P2) is defined canonically
+// in `boatramp_types::config` (next to `SiteConfig`, so the per-PROJECT P3 `SiteConfig.cert_sources`
+// can use the SAME type), and re-exported here so the node-level `[serve.cert_sources]` keeps naming
+// it unqualified. One type for both the node-level and per-project cert sources.
+pub use boatramp_core::config::CertSourceConfig;
 
 /// `[serve.listeners.<name>]` — a **host-owned inbound-TCP listener** (PLAN-handler-tcp-inbound). The
 /// node binds + listens + accepts on `bind` and dispatches each accepted connection to the guest

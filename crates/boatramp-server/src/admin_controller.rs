@@ -28,7 +28,7 @@ use boatramp_core::secret_store::SecretStore;
 use boatramp_core::site::SiteName;
 use boatramp_handlers::{AdminController, AdminError, DomainChallenge};
 
-use crate::admin_api::{DomainGuard, check_added_domains_verified};
+use crate::admin_api::{DomainGuard, check_added_domains_verified, check_cert_sources_owned};
 use crate::ratelimit::RateLimiter;
 
 /// Sustained per-project admin-mutation rate. Config changes are rare, so this is low; a burst
@@ -377,6 +377,16 @@ impl AdminController for ServerAdminController {
         }
         // The routing-hijack guard: a config write can't attach an unverified domain.
         match check_added_domains_verified(&self.deploy, self.project(), site, &next)
+            .await
+            .map_err(deploy_err)?
+        {
+            DomainGuard::Ok => {}
+            DomainGuard::Unverified(reason) => return Err(AdminError::NotVerified(reason)),
+        }
+        // cert-acquisition P3: the tenant-facing cert-source authz boundary — a project may set a
+        // cert source ONLY for a domain it OWNS (structural, fail-closed), within the obtain cap.
+        // SAME guard as the HTTP `put_site_config`, so neither config-write surface can bypass it.
+        match check_cert_sources_owned(&self.deploy, self.project(), site, &next)
             .await
             .map_err(deploy_err)?
         {
