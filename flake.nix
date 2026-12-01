@@ -404,12 +404,12 @@
             # the crane lane (documented in CUTOVER-ci-pool.md). Raise it when adding tests.
             testCountFloor = 900;
           };
-          # test-handlers: the whole boatramp-handlers suite (all features) on musl + the
-          # HANDLERS_MIN=225 floor. (Observe the live `--list` count on the pool and tighten the
-          # floor toward it, as done for server-features — documented in CUTOVER-ci-pool.md.)
+          # test-handlers: the whole boatramp-handlers suite (all features) on musl. Floor
+          # tightened to the observed pool `--list` count (361) minus a ~6-test drift margin;
+          # the loose historical baseline was HANDLERS_MIN=225. Raise it when adding tests.
           boatrampMuslHandlersTest = mkMuslScopedTest {
             cargoSelect = "-p boatramp-handlers --all-features";
-            testCountFloor = 225;
+            testCountFloor = 355;
           };
           # test-orm-tenancy: ORM in-site tenant isolation on a real libsql engine (scoped,
           # `#[ignore]`d live battery, marker-asserted).

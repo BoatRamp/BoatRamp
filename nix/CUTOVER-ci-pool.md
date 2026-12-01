@@ -19,15 +19,23 @@ timing flake we fixed). Lanes:
 Waves 3-4 branches' heavy gates through in ~2 waves. Further core-scale = a separate
 owner/hardware decision (control-8a → jwk directly); do not design for it.
 
-## Done + PROVEN green on the pool (ci-pool.yml)
+## Done + PROVEN green on the pool (run 46740768124, all 9 green; floors verified)
 
-- `musl-clippy` — all-features musl clippy, the 32-min hosted gate → `cpu4`. **The headline.**
-- `test-lean`, `test-gdc-target`, `test-target-plain-wasm`, `test-rawsql-own-confinement`
-  — libsql scoped test lanes → `cpu2`. (Already proven in ci-nix-spike; re-homed to lanes.)
+| check | lane | ~time | floor (live) |
+|-------|------|-------|--------------|
+| `musl-clippy` (all-features musl, the 32-min hosted gate) | cpu4 | ~4 min | — |
+| `test-server-features` (feature-union suite) | cpu4 | ~3 min | **900** (live 908) |
+| `test-handlers` (boatramp-handlers all-features) | cpu4 | ~5.5 min | **355** (live 361) |
+| `test-handlers-sql` (scoped/unscoped-write cross-surface sub-gate) | cpu2 | ~6 min | marker |
+| `test-orm-tenancy` (ORM in-site isolation, libsql) | cpu2 | ~1 min | marker |
+| `test-lean` | cpu2 | ~7 min | — |
+| `test-gdc-target` / `test-target-plain-wasm` / `test-rawsql-own-confinement` | cpu2 | 1–2 min | marker |
 
-All are already exposed as `.#checks.x86_64-linux.<name>` in flake.nix. Attic substitution
-of the heavy dep closure (wasmtime/cranelift/cedar) confirmed — only boatramp's own crates
-recompile per run.
+All exposed as `.#checks.x86_64-linux.<name>`. Attic substitution of the heavy dep closure
+(wasmtime/cranelift/cedar) confirmed — only boatramp's own crates recompile. The
+`testCountFloor` tripwire is proven both ways: evaluates against the real `--list` count, and
+FIRES on a drop (controlled green→red flip). Floors tightened from the loose historical
+baselines (344→900, 225→355) with a small drift margin so a *meaningful* silent drop trips.
 
 ## Phase A remaining — pure crane checks (the bulk of the merge-gate time)
 
@@ -48,13 +56,30 @@ marker), on `cpu4`:
 - `-p boatramp --features acme-dns,cluster` — `on_demand_tls::tests::on_demand_abuse_gate`,
   `acme_dns::tests::listener_composite`.
 - `-p boatramp-server --features handlers,tcp-egress,session` — `session_egress_parity_gate`.
-**TODO seam:** add a `testCountFloor` param to check-musl.nix (run `--list | count >= floor`,
-anti-silent-drop) to preserve the `test-count-baseline` tripwire faithfully.
+**Seam: DONE** — `check-musl.nix` has the `testCountFloor` param (post-run `-- --list | grep -cE
+': test$' >= floor`, the exact hosted count method), proven to evaluate (live=908 vs floor) and
+to FIRE on a drop (controlled green→red flip). The union lane uses floor **900** (tightened from
+the loose historical 344, an 8-test drift margin below the real 908).
+**Sub-gate progress:** `test-handlers-sql` (the `sql`-feature `scoped_unscoped_write_cross_surface_gate`,
+marker `SCOPED UNSCOPED-WRITE CROSS-SURFACE OK`) is migrated. The remaining ~40 sub-gates are the
+`grep -q '… OK'` marker assertions in ci.yml 442-1783, grouped by feature set (above); each mirrors
+as a scoped crane check with its marker (a multi-marker seam groups several gates per check).
 
-### Other pure test-* jobs → `mkMuslScopedTest` on `cpu2`
-`test-handlers` (floor `HANDLERS_MIN`), `test-slatedb-wal-recovery` (slatedb),
-`test-orm-tenancy` (libsql), `test-name-allowlist`, `test-wildcard-consumer`. Each: read its
-`cargo-zigbuild test -p <pkg> --features <X> <names>` + marker from ci.yml, mirror 1:1.
+### Other test-* jobs — MIXED toolchains (checked against ci.yml)
+- **DONE + migrated** (musl crane checks, this branch): `test-handlers`
+  (`-p boatramp-handlers --all-features`, floor 225 — tighten toward its observed pool
+  `--list` count), `test-orm-tenancy` (`-p boatramp-storage --features sql --test
+  orm_tenant_isolation -- --ignored`, marker `ORM IN-SITE TENANT ISOLATION OK`).
+- **`test-slatedb-wal-recovery` — GLIBC (host toolchain), NOT musl.** It runs `cargo test`
+  (not `cargo-zigbuild`) deliberately — the WAL incident was toolchain-sensitive. Needs a
+  **glibc** crane check variant (a `check-glibc` sibling of check-musl.nix), not the musl path.
+  Markers: `EMPTY WAL TAIL RECOVERED OK` + the WAL-repair/close battery.
+- **`test-wildcard-consumer` — musl, but TWO invocations** (`-p boatramp-server --features
+  handlers --lib` AND `-p boatramp-core --lib`). Needs either two crane checks or a seam that
+  runs two scoped selects under one job.
+- **`test-name-allowlist` — PARTLY IMPURE.** Host `cargo test -p boatramp-server --features
+  oidc --test name_allowlist_gate` (glibc) PLUS a `--features sql-postgres` step needing a
+  **real Postgres** → that step is Phase B (VM). Split: the glibc gate now, the PG step with Phase B.
 
 ### Pure non-test gates
 `deny` (cargo-deny) → a nix check or keep hosted (fast). `docs-drift` (needs `cargo xtask
@@ -86,10 +111,18 @@ requirement).
 |------------|--------------|------|----------------|
 | `shipped-clippy` | `musl-clippy` | cpu4 | `clippy (shipped config — all features, musl)` |
 | `test` (lean fs,slatedb) | `test-lean` | cpu2 | (its current `name:`) |
-| `test-server-features` | `test-server-features` | cpu4 | `test (server feature union)` |
+| `test-server-features` | `test-server-features` + its sub-gate checks (`test-handlers-sql`, + the per-feature groups below) | cpu4 | `test (server feature union)` |
 | `test-gdc-target` | `test-gdc-target` | cpu2 | `test (GDC target-tenant read isolation)` |
 | `test-target-plain-wasm` | `test-target-plain-wasm` | cpu2 | `test (plain-wasm target-tenant read isolation)` |
 | `test-rawsql-own-confinement` | `test-rawsql-own-confinement` | cpu2 | (its current `name:`) |
+| `test-handlers` | `test-handlers` | cpu4 | `test (handlers engine — unit + serve integration)` |
+| `test-orm-tenancy` | `test-orm-tenancy` | cpu2 | `test (ORM in-site tenant isolation)` |
+
+**One hosted job can map to MANY pool checks** (`test-server-features` is the union suite PLUS
+~50 scoped sub-gates under other feature sets). In the flip, the single migrated job (preserving
+the one required-check `name:`) runs all its pool checks — a `nix build` of each, or an inner
+matrix — so the one required check still gates the whole set. `test-handlers-sql` is the first
+such sub-gate migrated; the rest are the per-feature groups below.
 
 ### Transformation (two shapes)
 
