@@ -39,6 +39,7 @@ jobs:
         check:
           - musl-clippy
           - test-server-features
+          - test-handlers
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
@@ -72,6 +73,8 @@ jobs:
           - test-gdc-target
           - test-target-plain-wasm
           - test-rawsql-own-confinement
+          - test-orm-tenancy
+          - test-handlers-sql
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)

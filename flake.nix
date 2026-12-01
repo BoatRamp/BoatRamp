@@ -398,7 +398,32 @@
           # their individual markers are the remaining Phase-A tranche, see CUTOVER-ci-pool.md.)
           boatrampMuslServerFeaturesTest = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns";
-            testCountFloor = 344;
+            # Tightened to the real pool `--list` count (908) minus a small drift margin, so the
+            # tripwire catches a MEANINGFUL silent drop (~9+ tests), not only a catastrophic one.
+            # The hosted baseline 344 was a loose historical floor; this is a deliberate bump for
+            # the crane lane (documented in CUTOVER-ci-pool.md). Raise it when adding tests.
+            testCountFloor = 900;
+          };
+          # test-handlers: the whole boatramp-handlers suite (all features) on musl + the
+          # HANDLERS_MIN=225 floor. (Observe the live `--list` count on the pool and tighten the
+          # floor toward it, as done for server-features — documented in CUTOVER-ci-pool.md.)
+          boatrampMuslHandlersTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --all-features";
+            testCountFloor = 225;
+          };
+          # test-orm-tenancy: ORM in-site tenant isolation on a real libsql engine (scoped,
+          # `#[ignore]`d live battery, marker-asserted).
+          boatrampMuslOrmTenancyTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--test orm_tenant_isolation -- --ignored --nocapture";
+            assertMarker = "ORM IN-SITE TENANT ISOLATION OK";
+          };
+          # test-handlers-sql: the scoped/unscoped write cross-surface gate — one of the ~50
+          # server-features sub-gates, run under the `sql` feature the union doesn't carry.
+          boatrampMuslHandlersSqlGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features sql";
+            testFilter = "scoped_unscoped_write_cross_surface_gate -- --nocapture";
+            assertMarker = "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK";
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1162,6 +1187,9 @@
             test-rawsql-own-confinement = boatrampMuslRawsqlTest;
             # The server feature-union lane + anti-silent-drop floor (the bulk of the gate).
             test-server-features = boatrampMuslServerFeaturesTest;
+            test-handlers = boatrampMuslHandlersTest;
+            test-orm-tenancy = boatrampMuslOrmTenancyTest;
+            test-handlers-sql = boatrampMuslHandlersSqlGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
