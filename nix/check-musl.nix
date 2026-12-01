@@ -80,9 +80,18 @@
   # test-name filters in `testFilter`). Every marker is asserted; a missing one (a skipped or
   # failed gate in the group) fails the build. Complements single `assertMarker`.
   assertMarkers ? [ ],
+  # Build for the native GLIBC target with the plain toolchain instead of cross-compiling to musl
+  # via cargo-zigbuild. For the handful of host-toolchain gates (e.g. the SlateDB WAL-recovery
+  # battery, which SIGSEGVs on musl teardown and is run on the host on purpose). glibc=false keeps
+  # the exact musl/cargo-zigbuild path unchanged.
+  glibc ? false,
 }:
 let
-  target = "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
+  arch = stdenv.hostPlatform.parsed.cpu.name;
+  target = if glibc then "${arch}-unknown-linux-gnu" else "${arch}-unknown-linux-musl";
+  # Dep-layer and run-stage command verbs: plain `cargo` natively vs `cargo[-]zigbuild` for musl.
+  depVerb = if glibc then "cargo build" else "cargo zigbuild";
+  runBin = if glibc then "cargo" else "cargo-zigbuild";
   scoped = operation == "test" && cargoSelect != null;
 
   commonArgs = {
@@ -92,15 +101,21 @@ let
     # whole-workspace-test derivation names (and cache keys) stable; a scoped check gets a
     # distinct name from its selector.
     pname =
-      if scoped then "boatramp-musl-test-${builtins.hashString "sha1" cargoSelect}" else "boatramp-musl-${operation}";
+      let
+        libc = if glibc then "glibc" else "musl";
+      in
+      if scoped then "boatramp-${libc}-test-${builtins.hashString "sha1" cargoSelect}" else "boatramp-${libc}-${operation}";
     version = "0.1.0";
     # crane's own check phase is off; the op runs in `buildPhaseCargoCommand` below.
     doCheck = false;
 
+    # cargo-zigbuild + zig only cross-compile to musl; the native glibc build uses the plain toolchain.
     nativeBuildInputs = [
       pkg-config
       cmake
       nasm
+    ]
+    ++ lib.optionals (!glibc) [
       cargo-zigbuild
       zig
     ];
@@ -139,15 +154,15 @@ let
   depCmd =
     if scoped then
       ''
-        echo "=== cargo-zigbuild build DEPS (${cargoSelect}) for ${target} ==="
-        cargo zigbuild --offline \
+        echo "=== ${depVerb} DEPS (${cargoSelect}) for ${target} ==="
+        ${depVerb} --offline \
           --target ${target} \
           ${cargoSelect} --tests
       ''
     else
       ''
-        echo "=== cargo-zigbuild build DEPS (${cargoFeatures}) for ${target} ==="
-        cargo zigbuild --offline \
+        echo "=== ${depVerb} DEPS (${cargoFeatures}) for ${target} ==="
+        ${depVerb} --offline \
           --target ${target} \
           --workspace --all-targets \
           ${cargoFeatures}
@@ -160,8 +175,8 @@ let
   buildCmd =
     if operation != "test" then
       ''
-        echo "=== cargo-zigbuild clippy (${cargoFeatures}) for ${target} ==="
-        cargo-zigbuild clippy --offline \
+        echo "=== ${runBin} clippy (${cargoFeatures}) for ${target} ==="
+        ${runBin} clippy --offline \
           --target ${target} \
           --workspace --all-targets \
           ${cargoFeatures} \
@@ -170,8 +185,8 @@ let
     else if scoped then
       ''
         set -o pipefail
-        echo "=== cargo-zigbuild test (${cargoSelect} ${testFilter}) for ${target} ==="
-        cargo-zigbuild test --offline \
+        echo "=== ${runBin} test (${cargoSelect} ${testFilter}) for ${target} ==="
+        ${runBin} test --offline \
           --target ${target} \
           ${cargoSelect} \
           --no-fail-fast \
@@ -192,7 +207,7 @@ let
           # Anti-silent-drop tripwire (mirrors ci.yml's test-count-baseline). `-- --list`
           # re-enumerates the already-built test binaries (no recompile); count the SAME way
           # the hosted lane does. A shrink below the floor fails the gate rather than passing.
-          live=$(cargo-zigbuild test --offline --target ${target} ${cargoSelect} -- --list 2>/dev/null | grep -cE ': test$')
+          live=$(${runBin} test --offline --target ${target} ${cargoSelect} -- --list 2>/dev/null | grep -cE ': test$')
           echo "=== test-count tripwire: live=$live floor=${toString testCountFloor} ==="
           if [ "$live" -lt ${toString testCountFloor} ]; then
             echo "SILENT-DROP TRIPWIRE FIRED: live test count $live < floor ${toString testCountFloor} — a feature-gate / #[cfg] mistake may have dropped a whole test module. If the drop is intentional, lower the floor deliberately." >&2
@@ -202,8 +217,8 @@ let
       ''
     else
       ''
-        echo "=== cargo-zigbuild test (${cargoFeatures}) for ${target} ==="
-        cargo-zigbuild test --offline \
+        echo "=== ${runBin} test (${cargoFeatures}) for ${target} ==="
+        ${runBin} test --offline \
           --target ${target} \
           --workspace ${excludePackages} \
           ${cargoFeatures} \

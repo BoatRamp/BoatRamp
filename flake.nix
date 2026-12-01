@@ -363,6 +363,8 @@
               assertMarker ? "",
               assertMarkers ? [ ],
               testCountFloor ? null,
+              # Native glibc toolchain instead of the musl cross — for host-toolchain gates.
+              glibc ? false,
             }:
             pkgs.callPackage ./nix/check-musl.nix {
               inherit
@@ -372,6 +374,7 @@
                 assertMarker
                 assertMarkers
                 testCountFloor
+                glibc
                 ;
               src = workspaceSrc;
               operation = "test";
@@ -509,6 +512,16 @@
           boatrampMuslWildcardCore = mkMuslScopedTest {
             cargoSelect = "-p boatramp-core --lib";
             testFilter = "-- messaging::tests::tenant_tmpl_matches_exact_is_literal_and_binds_no_tenant messaging::tests::tenant_tmpl_matches_template_captures_the_tenant_segment messaging::tests::tenant_tmpl_matches_is_single_segment_never_crosses_slash messaging::tests::tenant_tmpl_matches_repeated_slots_must_agree messaging::tests::dead_letter_quarantines_a_claimed_message_terminally messaging::tests::indexed_topics_enumerates_concrete_topics --nocapture";
+          };
+          # test-slatedb-wal-recovery: the empty-tail WAL incident test. GLIBC (native toolchain) —
+          # the on-disk close→reopen SIGSEGVs on process exit under the static-musl harness, so the
+          # hosted job runs it on the host on purpose; the glibc=true path mirrors that faithfully.
+          # `#[ignore]`d (heavy on-disk battery), run unignored here + marker-asserted.
+          boatrampGlibcSlatedbWal = mkMuslScopedTest {
+            glibc = true;
+            cargoSelect = "-p boatramp-storage --features slatedb --lib";
+            testFilter = "empty_tail_wal_object_is_tolerated_and_data_survives -- --ignored --nocapture";
+            assertMarker = "EMPTY WAL TAIL RECOVERED OK";
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1283,6 +1296,8 @@
             test-egress-register = boatrampMuslEgressRegisterGate;
             test-wildcard-server = boatrampMuslWildcardServer;
             test-wildcard-core = boatrampMuslWildcardCore;
+            # GLIBC-native host-toolchain gate (musl teardown SIGSEGVs; run on the host).
+            test-slatedb-wal-recovery = boatrampGlibcSlatedbWal;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
