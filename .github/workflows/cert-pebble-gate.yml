@@ -39,9 +39,33 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
 
+      - name: Disk layout (diagnostic) + pick a disk-backed cargo target
+        id: disk
+        run: |
+          df -h | sort -k4 -h | cat
+          # The runner work dir is on /run (small/tmpfs); the native debug build ENOSPC'd there.
+          # Build into the biggest writable DISK mount instead. Prefer /nix/var (same big disk as
+          # the 118G nix build-dir), fall back to /tmp, then $HOME.
+          for cand in /nix/var/boatramp-cargo /tmp/boatramp-cargo "$HOME/boatramp-cargo"; do
+            base=$(dirname "$cand")
+            if mkdir -p "$cand" 2>/dev/null && [ -w "$cand" ]; then
+              echo "target_dir=$cand/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              echo "chose cargo target dir: $cand/${GITHUB_RUN_ID} (on $(df -h "$cand" | awk 'NR==2{print $1" "$4" free"}'))"
+              break
+            fi
+          done
+
       - name: dns01 cert_source + BYOCert + per-source isolation e2e against Pebble
+        env:
+          # Build off the small /run tmpfs onto a disk mount; strip debuginfo + incremental so the
+          # target tree stays small (mirrors the musl lane's ENOSPC fix). No effect on test results.
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.target_dir }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
           # The nix dev shell puts pebble + pebble-challtestsrv (>=2.10) on PATH; the test
           # self-spawns them and binds local ports. --ignored runs the gated test.
           nix develop -c bash -c 'cargo test -p boatramp --features acme-dns control_plane_dual_challenge_against_pebble -- --ignored --nocapture' 2>&1 | tee pebble.log
@@ -52,3 +76,7 @@ jobs:
             exit 1
           }
           echo "pebble dns01 + BYOCert + isolation live gate: GREEN"
+
+      - name: Clean the disk-backed cargo target
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.target_dir }}" 2>/dev/null || true
