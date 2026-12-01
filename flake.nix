@@ -387,10 +387,6 @@
             cargoSelect = "-p boatramp-storage --features sql";
             testFilter = "--test rawsql_own_confinement -- --ignored --nocapture";
             assertMarker = "RAWSQL OWN-CONFINEMENT AST OK [libsql]";
-            # TRIPWIRE FIRE-PROOF (temporary): a floor far above this scope's live count must
-            # FAIL the build with "SILENT-DROP TRIPWIRE FIRED" — proving the seam catches a drop.
-            # Reverted in the next commit.
-            testCountFloor = 100000;
           };
           # test-server-features: the server feature-union merge-gate lane (the BULK of the
           # hosted gate's time) — the whole boatramp-server suite under the shipped feature
