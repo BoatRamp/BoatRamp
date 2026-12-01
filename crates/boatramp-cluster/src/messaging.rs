@@ -2861,6 +2861,71 @@ mod tests {
         shutdown(rafts).await;
     }
 
+    /// v0.77.0 (ROADMAP #15/#17b) cluster: the work-queue retention sweep reclaims a TRUE-ORPHAN
+    /// topic's backlog via an EXPLICIT replicated delete batch routed through the leader — never a
+    /// raw local delete, never a re-evaluated-param sweep. The SIZE axis (fresh records + a tiny cap)
+    /// hard-drops, and the deletes APPLY ON EVERY NODE. Polls the leader AND both followers to
+    /// convergence (openraft commits before it applies — [[cluster-raft-tests-poll-every-node]]).
+    #[tokio::test]
+    async fn cluster_work_queue_retention_sweep_replicates_to_every_node() {
+        let (rafts, mqs) = cluster_mq(3).await;
+        let t = "acme/orphan-with-no-consumer";
+        // Four fresh records, NO consumer ever registered (a true orphan — the sweep's class).
+        for _ in 0..4 {
+            mqs[&2].publish(t, &[7u8; 64]).await.unwrap();
+        }
+        for _ in 0..50 {
+            if mqs[&1].backlog(t).await.unwrap() == 4 && mqs[&2].backlog(t).await.unwrap() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            mqs[&1].backlog(t).await.unwrap(),
+            4,
+            "four records enqueued"
+        );
+
+        // Leader-gated in production → call on the leader (node 1). A 1-byte cap forces every record
+        // (each ≫ 1 byte) to be hard-dropped oldest-first; no time axis.
+        let out = mqs[&1]
+            .work_queue_retention_sweep(t, None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(out.dropped, 4, "every over-cap record hard-dropped");
+        assert_eq!(
+            out.dead_lettered, 0,
+            "the size axis drops, it does not dead-letter"
+        );
+
+        // Replicates to EVERY node (leader + both followers) — poll each to convergence.
+        for _ in 0..50 {
+            let mut all_zero = true;
+            for n in [1, 2, 3] {
+                if mqs[&n].backlog(t).await.unwrap() != 0 {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for n in [1, 2, 3] {
+            assert_eq!(
+                mqs[&n].backlog(t).await.unwrap(),
+                0,
+                "node {n} applied the replicated retention drops"
+            );
+            assert_eq!(
+                mqs[&n].dead_letter_count(t).await.unwrap(),
+                0,
+                "node {n}: size-axis drops reclaim bytes, never relocate to the DLQ"
+            );
+        }
+        shutdown(rafts).await;
+    }
+
     /// A [`Forwarder`] that RECORDS every proposed op (flattening `Batch`es) instead of replicating —
     /// so a test can assert how a purge splits its delete set, with no live cluster.
     #[derive(Default)]
