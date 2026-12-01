@@ -1,0 +1,51 @@
+# Release gate (v0.77.0): the cert DNS-01 + BYOCert + per-source isolation e2e, run as a
+# crane/nix CHECK in the 118G nix-build sandbox (not a runner-local cargo build) so it avoids
+# the full /run tmpfs. The sandbox brings up loopback with no external network — pebble +
+# pebble-challtestsrv + the test all talk over 127.0.0.1. Marker-gated.
+name: cert-pebble-sandbox
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [cert-pebble-sandbox]
+
+concurrency:
+  group: cert-pebble-sandbox
+  cancel-in-progress: true
+
+jobs:
+  pebble:
+    name: "cert dns01 + BYOCert + isolation live gate (nix sandbox)"
+    runs-on: [self-hosted, boatramp-ci, cpu4]
+    timeout-minutes: 120
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned runner-local builds)
+        run: |
+          du -sh /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null | cat || true
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Build + run the pebble dual-challenge gate (nix sandbox, 118G build-dir)
+        run: |
+          nix build -L --print-build-logs ".#checks.x86_64-linux.cert-pebble-dual-challenge"
+          # The check itself asserts the marker; a build success means the gate passed. Echo the
+          # recorded result for the log.
+          cat ./result 2>/dev/null || true
+
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi

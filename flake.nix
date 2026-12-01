@@ -419,6 +419,60 @@
               }
             );
 
+          # Release gate (v0.77.0): the cert-acquisition DNS-01 + BYOCert + per-source isolation
+          # e2e, RUN in the hermetic nix sandbox (118G build-dir) so it avoids the runner /run
+          # tmpfs. The nix sandbox brings up loopback (127.0.0.1/::1) with no external network —
+          # exactly what pebble + pebble-challtestsrv + the test need (they talk only over
+          # localhost). Runs the `#[ignore]`d lib test and asserts its success marker (a skip or a
+          # breach fails the build). `pebble` provides both the `pebble` and `pebble-challtestsrv`
+          # binaries. See crates/boatramp/src/on_demand_tls.rs::control_plane_dual_challenge_against_pebble.
+          pebbleDualChallengeGate =
+            let
+              common = {
+                pname = "boatramp-cert-pebble-dual-challenge";
+                version = "0.1.0";
+                src = workspaceSrc;
+                strictDeps = true;
+                nativeBuildInputs = nativeBuildInputs ++ [
+                  pkgs.cmake
+                  pkgs.nasm
+                  pebble
+                ];
+                inherit buildInputs;
+              };
+            in
+            craneLib.mkCargoDerivation (
+              common
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly (
+                  common
+                  // {
+                    pname = "boatramp-cert-pebble-dual-challenge-deps";
+                    cargoExtraArgs = "-p boatramp --features acme-dns --tests";
+                  }
+                );
+                doInstallCargoArtifacts = false;
+                doCheck = false;
+                buildPhaseCargoCommand = ''
+                  set -o pipefail
+                  # cargo + the test's temp pebble config/data dir need a writable HOME/TMPDIR.
+                  export HOME="$TMPDIR"
+                  echo "=== pebble dual-challenge live gate (localhost ACME in the nix sandbox) ==="
+                  cargo test -p boatramp --features acme-dns \
+                    control_plane_dual_challenge_against_pebble -- --ignored --nocapture \
+                    2>&1 | tee "$TMPDIR/pebble.log"
+                  grep -q 'CONTROL-PLANE DUAL-CHALLENGE + ISOLATION LIVE GATE OK' "$TMPDIR/pebble.log" || {
+                    echo "ASSERT FAILED: pebble dual-challenge marker absent — the dns01 cert_source / BYOCert / isolation e2e did not pass (or was skipped)" >&2
+                    exit 1
+                  }
+                '';
+                installPhaseCommand = ''
+                  mkdir -p "$out"
+                  echo "cert pebble dual-challenge + isolation live gate GREEN" > "$out/result"
+                '';
+              }
+            );
+
           # #3 (overlay tunneler R2) — the privileged TUN test binary (device + route +
           # embedded DNS + the systemd-resolved split-DNS path), shipped into the
           # `tunnel-tun` gate VM below.
@@ -1078,6 +1132,11 @@
             # Compile-lint the whole feature matrix for the shipped musl target — the
             # backstop against a musl-only build break reaching a release tag.
             musl-clippy = boatrampMuslClippy;
+
+            # Release gate (v0.77.0): cert DNS-01 + BYOCert + per-source isolation e2e against a
+            # real local Pebble CA, RUN in the nix sandbox (loopback-only; avoids the runner /run
+            # tmpfs). `nix build .#checks.x86_64-linux.cert-pebble-dual-challenge`.
+            cert-pebble-dual-challenge = pebbleDualChallengeGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
