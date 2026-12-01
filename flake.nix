@@ -477,10 +477,13 @@
           # anti-regression sub-loops of module tests already covered here (noted in CUTOVER).
           boatrampMuslTcpEgressGates = mkMuslScopedTest {
             cargoSelect = "-p boatramp-handlers --features tcp-egress";
-            testFilter = "-- http_egress_dynamic_gate runtime_egress_overlay tcp_egress:: --nocapture";
+            # http_egress_dynamic_gate + the whole tcp_egress:: TLS/gate-reuse/STARTTLS module (7
+            # markers, all proven green). `runtime_egress_overlay` writes a different marker and
+            # `EGRESS-REGISTER SCOPE GATE OK` is a separate boatramp-server/egress-register test —
+            # split out below (test-egress-register), not conflated here.
+            testFilter = "-- http_egress_dynamic_gate tcp_egress:: --nocapture";
             assertMarkers = [
               "HTTP-EGRESS DYNAMIC GATE OK"
-              "EGRESS-REGISTER SCOPE GATE OK"
               "TCP-EGRESS TLS WRAP OK"
               "TCP-EGRESS GATE REUSE OK"
               "TCP-EGRESS PROMOTE DIALER GATE REUSE OK"
@@ -488,6 +491,24 @@
               "TCP-EGRESS STARTTLS OK"
               "TCP-EGRESS STARTTLS OPPORTUNISTIC OK"
             ];
+          };
+          # test-egress-register gate (sub-gate under the egress-register feature, boatramp-server):
+          # the per-workload scope-write gate.
+          boatrampMuslEgressRegisterGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features egress-register";
+            testFilter = "per_workload_scope_write_targets_only_the_baked_key -- --nocapture";
+            assertMarker = "EGRESS-REGISTER SCOPE GATE OK";
+          };
+          # test-wildcard-consumer: the fan-in queue-consumer gate — TWO package scopes (server
+          # + core), exit-code gated (no OK marker in the hosted job; the exact test filters
+          # passing IS the gate). Mirrored 1:1 as two scoped checks.
+          boatrampMuslWildcardServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers --lib";
+            testFilter = "-- tests::tenant_template_fans_in_over_concrete_topics_each_own_dlq tests::non_template_consumer_still_exact_matches tests::bind_verify_quarantines_a_tenant_seal_mismatch tests::orphaned_signal_fires_only_for_an_uncovered_topic --nocapture";
+          };
+          boatrampMuslWildcardCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --lib";
+            testFilter = "-- messaging::tests::tenant_tmpl_matches_exact_is_literal_and_binds_no_tenant messaging::tests::tenant_tmpl_matches_template_captures_the_tenant_segment messaging::tests::tenant_tmpl_matches_is_single_segment_never_crosses_slash messaging::tests::tenant_tmpl_matches_repeated_slots_must_agree messaging::tests::dead_letter_quarantines_a_claimed_message_terminally messaging::tests::indexed_topics_enumerates_concrete_topics --nocapture";
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1259,6 +1280,9 @@
             test-engine-gates = boatrampMuslEngineGates;
             test-session-egress = boatrampMuslSessionEgressGate;
             test-tcp-egress = boatrampMuslTcpEgressGates;
+            test-egress-register = boatrampMuslEgressRegisterGate;
+            test-wildcard-server = boatrampMuslWildcardServer;
+            test-wildcard-core = boatrampMuslWildcardCore;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
