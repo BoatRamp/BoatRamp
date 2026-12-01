@@ -90,6 +90,10 @@ let
   arch = stdenv.hostPlatform.parsed.cpu.name;
   target = if glibc then "${arch}-unknown-linux-gnu" else "${arch}-unknown-linux-musl";
   # Dep-layer and run-stage command verbs: plain `cargo` natively vs `cargo[-]zigbuild` for musl.
+  # NB: only the COMMAND lines interpolate these — the `echo ===` lines stay literal
+  # "cargo-zigbuild …" so that for glibc=false the `buildPhaseCargoCommand` string is
+  # BYTE-IDENTICAL to the pre-glibc version and the ~2.5h attic-cached musl dep/clippy
+  # derivations are still cache hits (a text change here would invalidate them → cold rebuild).
   depVerb = if glibc then "cargo build" else "cargo zigbuild";
   runBin = if glibc then "cargo" else "cargo-zigbuild";
   scoped = operation == "test" && cargoSelect != null;
@@ -154,14 +158,14 @@ let
   depCmd =
     if scoped then
       ''
-        echo "=== ${depVerb} DEPS (${cargoSelect}) for ${target} ==="
+        echo "=== cargo-zigbuild build DEPS (${cargoSelect}) for ${target} ==="
         ${depVerb} --offline \
           --target ${target} \
           ${cargoSelect} --tests
       ''
     else
       ''
-        echo "=== ${depVerb} DEPS (${cargoFeatures}) for ${target} ==="
+        echo "=== cargo-zigbuild build DEPS (${cargoFeatures}) for ${target} ==="
         ${depVerb} --offline \
           --target ${target} \
           --workspace --all-targets \
@@ -175,7 +179,7 @@ let
   buildCmd =
     if operation != "test" then
       ''
-        echo "=== ${runBin} clippy (${cargoFeatures}) for ${target} ==="
+        echo "=== cargo-zigbuild clippy (${cargoFeatures}) for ${target} ==="
         ${runBin} clippy --offline \
           --target ${target} \
           --workspace --all-targets \
@@ -185,7 +189,7 @@ let
     else if scoped then
       ''
         set -o pipefail
-        echo "=== ${runBin} test (${cargoSelect} ${testFilter}) for ${target} ==="
+        echo "=== cargo-zigbuild test (${cargoSelect} ${testFilter}) for ${target} ==="
         ${runBin} test --offline \
           --target ${target} \
           ${cargoSelect} \
@@ -217,7 +221,7 @@ let
       ''
     else
       ''
-        echo "=== ${runBin} test (${cargoFeatures}) for ${target} ==="
+        echo "=== cargo-zigbuild test (${cargoFeatures}) for ${target} ==="
         ${runBin} test --offline \
           --target ${target} \
           --workspace ${excludePackages} \
