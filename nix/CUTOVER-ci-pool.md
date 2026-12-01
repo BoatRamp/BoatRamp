@@ -73,13 +73,50 @@ hosted or a nix check). `quick` (fmt/typos) → `cpu2`.
 - the drain-backstop wall-clock timing test (`hung_host_call_is_backstopped_not_wedged`,
   skipped in `test-lean`) → `cpu4-timing` lane VM gate.
 
-## The ci.yml flip (DO NOT do until owner sign-off)
+## READY ci.yml flip (Phase-A jobs) — DO NOT apply to main until owner sign-off
 
-1. For each migrated job: `runs-on: ubuntu-latest` → `runs-on: [self-hosted, boatramp-ci, <lane>]`
-   and replace the hosted build steps with the attic-wire + `nix build .#checks...` + attic-push
-   steps (as in ci-pool.yml). **Preserve the job `name:`** so branch-protection required-check
-   names still match (else the merge gate silently stops requiring them).
-2. Keep GitHub-hosted ONLY for: the Windows release-only target, the Mobile cross-compile SDK job.
-3. Preserve `on:`/`concurrency:` unchanged.
-4. Prove the full migrated ci.yml green on a test branch, then PAUSE — a flaky pool blocks
-   everyone's merges; the flip is the one high-stakes step.
+Incremental flip: move the Phase-A jobs (proven on the pool) now; leave the impure jobs
+HOSTED until Phase B lands them on the VM framework. Each flip is mechanical and preserves
+the job `name:` (= the branch-protection required-check name — changing it silently drops the
+requirement).
+
+### Job → pool check → lane → required-check `name:` (PRESERVE the name verbatim)
+
+| ci.yml job | → pool check | lane | `name:` (keep) |
+|------------|--------------|------|----------------|
+| `shipped-clippy` | `musl-clippy` | cpu4 | `clippy (shipped config — all features, musl)` |
+| `test` (lean fs,slatedb) | `test-lean` | cpu2 | (its current `name:`) |
+| `test-server-features` | `test-server-features` | cpu4 | `test (server feature union)` |
+| `test-gdc-target` | `test-gdc-target` | cpu2 | `test (GDC target-tenant read isolation)` |
+| `test-target-plain-wasm` | `test-target-plain-wasm` | cpu2 | `test (plain-wasm target-tenant read isolation)` |
+| `test-rawsql-own-confinement` | `test-rawsql-own-confinement` | cpu2 | (its current `name:`) |
+
+### Transformation (two shapes)
+
+**A. nix-check jobs** (e.g. `shipped-clippy`, already runs `nix build .#checks…`): keep the
+`name:`; `runs-on: ubuntu-latest` → `runs-on: [self-hosted, boatramp-ci, cpu4]`; DELETE the
+`Free disk space` / `Add swap` / `DeterminateSystems/nix-installer-action` / `cachix/cachix-action`
+steps (the pool has nix + attic); keep the `nix build .#checks.x86_64-linux.musl-clippy …` step,
+prefixed by the attic-wire step and followed by the attic-push step (verbatim from ci-pool.yml).
+
+**B. scoped-test jobs** (e.g. `test-gdc-target`, which run `cargo-zigbuild test …` directly):
+keep the `name:`; `runs-on` → `[self-hosted, boatramp-ci, cpu2]`; DELETE the `setup-musl` +
+`Swatinem/rust-cache` steps; REPLACE the whole `cargo-zigbuild test … | tee … | grep marker`
+step with the single `nix build -L .#checks.x86_64-linux.<check>` step (the crane check already
+runs the same test + asserts the same marker + now the test-count floor), between the same
+attic-wire (before) and attic-push (after) steps.
+
+Attic-wire step (before every build) and attic-push step (after, `if: always()`): copy verbatim
+from `.github/workflows/ci-pool.yml`.
+
+### Not flipped (stay hosted) until Phase B / release
+Impure: all `live-gate-*`, `test-cluster`, `test-orm-tenancy-sqlx` (PG), `test-kv-sql-backend`,
+the docker tests. Release/other: Windows release-only target, Mobile cross-compile SDK job.
+Leave `on:` / `concurrency:` unchanged.
+
+### Apply procedure (for the signed-off step)
+1. On a TEST branch, apply the table's flips, push, and confirm the migrated jobs go green on
+   the pool via `gh run view --json conclusion` (not `watch --exit-status`).
+2. Confirm the required-check `name:`s are byte-identical to branch protection's list.
+3. Only then merge to main. A flaky pool blocks everyone's merges — this is the one high-stakes
+   step, gated on the owner.
