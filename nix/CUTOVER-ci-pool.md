@@ -32,11 +32,21 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
 - **LANE REBALANCE — DONE** (`ci-pool.yml`): full matrix grown to all **38** checks, split 19/19
   (heavy-compile → cpu4 max-parallel 2; light/attic-warm → cpu2). Cross-checked 1:1 against flake
   check keys. (Prove with the first post-Batch-2 full `ci-pool` run — warm, both lanes ~balanced.)
-- **PHASE B (live gates) — WIRED, pending a pool cycle:** new `.github/workflows/ci-pool-phaseb.yml`
-  runs the 10 `live-gate-*` gates (13 test-binary steps) DIRECTLY on the runner (proven
-  `cert-pebble-gate.yml` pattern: `nix develop` supplies the musl cross-toolchain, disk-backed cargo
-  base), serialized on the uncontended `cpu4-timing` lane. Invocations byte-faithful to ci.yml
-  ~1784-2212. **Not yet proven on the pool.**
+- **PHASE B (live gates) — PROVEN GREEN 13/13** (`.github/workflows/ci-pool-phaseb.yml`, run
+  46920810658): all 10 `live-gate-*` gates (13 test-binary steps — tcp-listener, dns-publish ×4,
+  kv-stratum-sync, compute-status, connect ×5) run DIRECTLY on the runner (proven `cert-pebble-gate.yml`
+  pattern: `nix develop` musl cross-toolchain + disk-backed cargo base), serialized on the uncontended
+  `cpu4-timing` lane. Invocations byte-faithful to ci.yml ~1784-2212, each grepping marker(s)+pass count.
+  (tcp-listener needs `passcount: 5` — 5 `#[test]`s in the binary; a stale default-1 grep bit the first
+  run.) This workflow is the HOME for the pool-provable timing-sensitive impure gates.
+- **PHASE B (pool-provable timing gates) — the buffering gate WIRED into ci-pool-phaseb (passcount 4,
+  no marker — the 4 proxy.rs gateway-buffering tests, definitively skipped in test-lean AND
+  test-server-features). `test-cluster` is NOT a one-liner:** its ci.yml job is a GRAB-BAG — the
+  in-process raft suite (`-p boatramp-cluster --features raft,http`, whole suite + conformance DLQ
+  matrix ×4 markers + async-shard multinode marker) AND ~10 colocated `-p boatramp-server --features
+  handlers --test conformance <name>` marker gates (messaging-stats, tenant-secrets, secret-allowlist,
+  edge-visibility, …). Those server-conformance gates are sandbox-safe CRANE-check candidates; the raft
+  suite wants the cpu4-timing lane. Extract per-sub-gate next pass.
 - **PHASE B (VM tranche) — NOT STARTED** (next): real-DB/docker gates via `mkBoatrampVmTest`
   (nix/vmtest.nix; `export-import-live` is the working template, incl. an offline docker-registry
   mirror + PG/MySQL containers): `test-orm-tenancy-sqlx` + `test-kv-sql-backend` (both need real

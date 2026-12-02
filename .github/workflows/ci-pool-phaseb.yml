@@ -43,6 +43,14 @@ jobs:
             # 5 #[test]s in the binary (echo/idle/spin-preempt/peer-drop, TLS, STARTTLS, session, greeting).
             passcount: "5"
             markers: "TCP-LISTENER LIVE OK;TCP-LISTENER-TLS LIVE OK;TCP-LISTENER-STARTTLS LIVE OK;SESSION-LISTENER LIVE OK;SESSION CONNECT GREETING OK"
+          # gateway-buffering (proxy.rs): the 4 wall-clock/resource/tempfile-sensitive tests that are
+          # SKIPPED in both test-lean and test-server-features — run here faithfully, uncontended. No
+          # marker; passcount=4 catches a filter typo. Same server feature-union scope as test-server-features.
+          - gate: gateway-buffering
+            buildargs: "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib"
+            flags: "-- native_client_buffers_length_unknown_body_to_fixed_length buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile buffer_body_to_length_in_completes_slow_but_steady_upload gateway_buffering_cap_503_when_saturated_then_reusable --nocapture"
+            passcount: "4"
+            markers: ""
           # dns-publish WS3: in-zone / out-of-zone / apex-NS / posture-off / NS-delegation.
           - gate: dns-publish
             buildargs: "-p boatramp-handlers --features dns-publish --test dns_publish_live"
