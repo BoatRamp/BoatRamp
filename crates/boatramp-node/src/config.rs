@@ -6881,6 +6881,57 @@ mod tests {
         assert!(cfg.serve.unwrap().cert_sources.is_empty());
     }
 
+    /// cert-acquisition scratch-proof (generalized): the FULL per-name `dns01` cert_source shape — a
+    /// mesh-only name plus the NET-NEW cloudflare `[serve.dns_providers]` entry it routes through —
+    /// parses + passes `validate_cert_sources`. `zone_id` is a non-secret LITERAL; `token` is a sealed
+    /// `boatramp:` ref (a plaintext secret literal in a secret field is refused at serve-time build,
+    /// `dns_provider_ref`). This is the config a mesh-only control-plane name uses to get its own
+    /// isolated DNS-01 cert independent of the `--tls acme` TLS-ALPN-01 batch.
+    #[test]
+    fn cert_sources_dns01_with_cloudflare_dns_provider_parses_and_validates() {
+        let cfg = ServerConfig::parse(
+            r#"(
+                serve: (
+                    addr: "0.0.0.0:443",
+                    cert_sources: {
+                        "mesh.example.test": dns01,
+                    },
+                    dns_providers: [
+                        (
+                            name:      "cloudflare-example",
+                            kind:      "cloudflare",
+                            zone_root: "example.test",
+                            zone_id:   "9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c",
+                            token:     "boatramp:cloudflare_example_token",
+                        ),
+                    ],
+                ),
+            )"#,
+        )
+        .expect("the mesh-name dns01 cert config parses + passes validate_cert_sources");
+        let serve = cfg.serve.unwrap();
+        assert_eq!(serve.cert_sources.len(), 1);
+        assert!(matches!(
+            serve.cert_sources.get("mesh.example.test"),
+            Some(CertSourceConfig::Dns01)
+        ));
+        assert_eq!(serve.dns_providers.len(), 1);
+        let p = &serve.dns_providers[0];
+        assert_eq!(p.name, "cloudflare-example");
+        assert_eq!(p.kind, Some(DnsProviderKind::Cloudflare));
+        assert_eq!(p.zone_root, "example.test");
+        assert_eq!(
+            p.zone_id.as_deref(),
+            Some("9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c"),
+            "zone_id is a non-secret literal"
+        );
+        assert_eq!(
+            p.token.as_deref(),
+            Some("boatramp:cloudflare_example_token"),
+            "token is a sealed `boatramp:` ref — a plaintext secret literal is refused at serve-time build"
+        );
+    }
+
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON
     /// parses to the same publish target.
     #[test]

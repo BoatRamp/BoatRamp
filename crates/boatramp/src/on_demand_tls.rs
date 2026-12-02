@@ -2938,4 +2938,417 @@ mod tests {
              isolated and skipped"
         );
     }
+
+    /// SCRATCH-PROOF (cert-source outage class) — cert-acquisition P2 for the mesh-only name
+    /// `mesh.example.test`, end to end against a local Pebble CA via **DNS-01** through the
+    /// `[serve.cert_sources]` path (challtestsrv stands in for Cloudflare — no live edge, no real creds):
+    ///
+    /// - (B) OBTAIN: a `dns01` cert_source obtains a REAL Pebble-issued cert for `mesh.example.test`,
+    ///   and [`ExplicitCertSources`] then SERVES it (resolve_sni ⇒ Some).
+    /// - (C) ISOLATION (the outage class): when mesh's `dns01` source FAILS (provider unreachable),
+    ///   the `--acme-domain` batch names STILL serve from the fallback resolver through the real
+    ///   [`ExplicitThenFallback`] layering — mesh can't poison the batch.
+    ///
+    /// DNS-01 only (no TLS-ALPN edge), so it runs on darwin. `#[ignore]`d — needs `pebble` +
+    /// `pebble-challtestsrv` (>= 2.10, `-dnsserver` flag) on PATH + binds local ports. Run:
+    /// `cargo test -p boatramp --features acme-dns,cluster cert_source_dns01_isolation_against_pebble -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs pebble + pebble-challtestsrv on PATH (nix dev shell); binds local ports"]
+    async fn cert_source_dns01_isolation_against_pebble() {
+        use boatramp_acme::dns::{DnsError, DnsProvider, DnsRecord};
+        use boatramp_node::config::CertSourceConfig;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{ClientConnection, DigitallySignedStruct, ServerConnection, SignatureScheme};
+        use std::time::Duration;
+
+        const CHALLTESTSRV_MGMT: &str = "http://127.0.0.1:8156";
+        const DIRECTORY_URL: &str = "https://localhost:14001/dir";
+        const MESH: &str = "mesh.example.test";
+        // Stand-ins for mesh's `--acme-domain` (BOATRAMP_ACME_DOMAINS) TLS-ALPN-01 batch — the names
+        // whose certs sit in the fallback resolver, independent of the P2 `cert_sources` tier.
+        const BATCH_A: &str = "edge1.example.test";
+        const BATCH_B: &str = "edge2.example.test";
+
+        /// A `DnsProvider` backed by challtestsrv's management API (the `_acme-challenge` TXT for DNS-01).
+        struct ChallTestSrv {
+            client: reqwest::Client,
+        }
+        #[async_trait]
+        impl DnsProvider for ChallTestSrv {
+            async fn upsert(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/set-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name), "value": record.kind.flat_value() }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+            async fn delete(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/clear-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name) }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+        }
+        /// mesh's dns01 source FAILS: the provider cannot present the challenge (unreachable
+        /// provider / unconfigured zone — the outage class). Every obtain through it fails.
+        struct FailingProvider;
+        #[async_trait]
+        impl DnsProvider for FailingProvider {
+            async fn upsert(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Err(DnsError::Backend(
+                    "isolation: mesh's cloudflare/example provider is unreachable".to_string(),
+                ))
+            }
+            async fn delete(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Ok(())
+            }
+        }
+        struct Child(tokio::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.start_kill();
+            }
+        }
+        fn on_path(bin: &str) -> bool {
+            std::process::Command::new(bin)
+                .arg("-help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        }
+        fn mint_certs(dir: &std::path::Path) -> std::path::PathBuf {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+            let ca_path = dir.join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+            std::fs::write(dir.join("cert.pem"), leaf_cert.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+            ca_path
+        }
+        /// A client verifier that accepts any server cert — the test asserts WHICH cert the handshake
+        /// yielded (or that it failed), not trust-chain validity.
+        #[derive(Debug)]
+        struct AcceptAny;
+        impl ServerCertVerifier for AcceptAny {
+            fn verify_server_cert(
+                &self,
+                _e: &CertificateDer<'_>,
+                _i: &[CertificateDer<'_>],
+                _n: &ServerName<'_>,
+                _o: &[u8],
+                _t: UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _m: &[u8],
+                _c: &CertificateDer<'_>,
+                _d: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _m: &[u8],
+                _c: &CertificateDer<'_>,
+                _d: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+        /// The leaf cert a client handshaking with `name` is served, or `None` if the handshake fails
+        /// (the resolver yielded no cert for that SNI).
+        fn served_leaf(config: &Arc<rustls::ServerConfig>, name: &str) -> Option<Vec<u8>> {
+            let cc = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth();
+            let mut client = ClientConnection::new(
+                Arc::new(cc),
+                ServerName::try_from(name.to_string()).unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(config.clone()).unwrap();
+            let mut ok = false;
+            for _ in 0..32 {
+                let mut c2s = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut c2s).unwrap();
+                }
+                if !c2s.is_empty() {
+                    let mut rd: &[u8] = &c2s;
+                    while !rd.is_empty() {
+                        server.read_tls(&mut rd).unwrap();
+                    }
+                    if server.process_new_packets().is_err() {
+                        return None;
+                    }
+                }
+                let mut s2c = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut s2c).unwrap();
+                }
+                if !s2c.is_empty() {
+                    let mut rd: &[u8] = &s2c;
+                    while !rd.is_empty() {
+                        client.read_tls(&mut rd).unwrap();
+                    }
+                    if client.process_new_packets().is_err() {
+                        return None;
+                    }
+                }
+                if !client.is_handshaking() && !server.is_handshaking() {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return None;
+            }
+            client
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref().to_vec())
+        }
+
+        if !on_path("pebble") || !on_path("pebble-challtestsrv") {
+            eprintln!(
+                "skipping: pebble / pebble-challtestsrv not on PATH (run inside `nix develop`)"
+            );
+            return;
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("br-certsrc-pebble-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = mint_certs(&dir);
+        let config = serde_json::json!({ "pebble": {
+            "listenAddress": "[::]:14001", "managementListenAddress": "[::]:15001",
+            "certificate": dir.join("cert.pem"), "privateKey": dir.join("key.pem"),
+            "httpPort": 5102, "tlsPort": 5101, "ocspResponderURL": "" } });
+        let config_path = dir.join("pebble.json");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        // challtestsrv >= 2.10: `-dnsserver` (was `-dns01`); disable the HTTP/TLS-ALPN/DoH responders
+        // (DNS-01 needs only the DNS + management interfaces); IPv4 loopback so Pebble's resolver + the
+        // management POSTs agree.
+        let _challtestsrv = Child(
+            tokio::process::Command::new("pebble-challtestsrv")
+                .args([
+                    "-dnsserver",
+                    "127.0.0.1:8153",
+                    "-management",
+                    "127.0.0.1:8156",
+                ])
+                .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
+                .args(["-defaultIPv4", "127.0.0.1", "-defaultIPv6", ""])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble-challtestsrv"),
+        );
+        let _pebble = Child(
+            tokio::process::Command::new("pebble")
+                .args(["-config", config_path.to_str().unwrap()])
+                .args(["-dnsserver", "127.0.0.1:8153"])
+                .env("PEBBLE_VA_NOSLEEP", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble"),
+        );
+        let probe = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .user_agent("boatramp-mesh-pebble-test")
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if probe
+                .get(DIRECTORY_URL)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(ready, "Pebble directory did not become ready");
+        let mut cts_ready = false;
+        for _ in 0..50 {
+            if probe.get(CHALLTESTSRV_MGMT).send().await.is_ok() {
+                cts_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            cts_ready,
+            "pebble-challtestsrv management API did not come up"
+        );
+
+        let base = boatramp_acme::acme::CertRequest {
+            directory_url: DIRECTORY_URL.to_string(),
+            contact_email: Some("ops@example.test".to_string()),
+            domains: Vec::new(),
+            dns_ttl: 60,
+            propagation_wait: Duration::from_secs(2),
+            propagation_poll_interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(120),
+            extra_root_ca: Some(ca_path.clone()),
+        };
+        let good: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+
+        // ===== (B) OBTAIN: mesh.example.test via the dns01 cert_source =============================
+        // The direct obtain captures the REAL Pebble-issued chain (this is the exact call
+        // `ExplicitCertSources::refresh` makes for a Dns01 source — `ControlPlaneSolver::Dns01`).
+        let issued = crate::acme_dns::obtain_or_load_with(
+            MESH,
+            &base,
+            good.as_ref(),
+            &dir,
+            crate::acme_dns::ControlPlaneSolver::Dns01,
+            crate::acme_dns::ObtainLimits::default(),
+        )
+        .await
+        .expect("obtain mesh.example.test via DNS-01 against Pebble");
+        assert!(
+            issued.certificate_pem.contains("BEGIN CERTIFICATE"),
+            "a real Pebble-issued chain for mesh.example.test"
+        );
+        // Now drive it through the cert_source wiring: ExplicitCertSources parses
+        // `cert_sources { "mesh.example.test": dns01 }`, refreshes (reuses the cached obtain), and
+        // SERVES mesh from the node source.
+        let mut mesh_cfg = std::collections::BTreeMap::new();
+        mesh_cfg.insert(MESH.to_string(), CertSourceConfig::Dns01);
+        let sources = crate::acme_dns::ExplicitCertSources::from_config(&mesh_cfg).unwrap();
+        sources
+            .refresh(
+                good.as_ref(),
+                &base,
+                &dir,
+                crate::acme_dns::ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            sources.node_source().resolve_sni(MESH).is_some(),
+            "the `mesh.example.test` dns01 cert_source SERVES its obtained cert"
+        );
+        println!(
+            "MESH OBTAIN OK: `{MESH}` obtained a REAL Pebble-issued cert via DNS-01 through the \
+             cert_source path and is served (resolve_sni ⇒ Some). Chain:\n{}",
+            issued.certificate_pem
+        );
+
+        // ===== (C) ISOLATION: mesh's source FAILS, the --acme-domain batch STILL serves ============
+        // The batch (TLS-ALPN-01 `--acme-domain` names) is represented by its certs in the fallback
+        // resolver — here obtained for real via DNS-01, since the TLS-ALPN-01 edge validation cannot
+        // run on darwin. The ISOLATION mechanism under test (independent cert_source vs. batch tiers,
+        // layered by ExplicitThenFallback) is identical regardless of the batch's challenge type.
+        let batch_a = crate::acme_dns::obtain_or_load_with(
+            BATCH_A,
+            &base,
+            good.as_ref(),
+            &dir,
+            crate::acme_dns::ControlPlaneSolver::Dns01,
+            crate::acme_dns::ObtainLimits::default(),
+        )
+        .await
+        .expect("obtain batch name edge1");
+        let batch_b = crate::acme_dns::obtain_or_load_with(
+            BATCH_B,
+            &base,
+            good.as_ref(),
+            &dir,
+            crate::acme_dns::ControlPlaneSolver::Dns01,
+            crate::acme_dns::ObtainLimits::default(),
+        )
+        .await
+        .expect("obtain batch name edge2");
+        let fallback: Arc<dyn rustls::server::ResolvesServerCert> =
+            crate::acme_dns::sni_resolver(vec![
+                (BATCH_A.to_string(), batch_a),
+                (BATCH_B.to_string(), batch_b),
+            ])
+            .unwrap();
+
+        // mesh's dns01 source now FAILS (provider unreachable) — refresh obtains nothing for mesh.
+        let bad: Arc<dyn DnsProvider> = Arc::new(FailingProvider);
+        let mut mesh_fail_cfg = std::collections::BTreeMap::new();
+        mesh_fail_cfg.insert(MESH.to_string(), CertSourceConfig::Dns01);
+        // A FRESH cache dir so the earlier successful obtain can't mask the failure.
+        let fail_dir = dir.join("fail");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let mesh_failing =
+            crate::acme_dns::ExplicitCertSources::from_config(&mesh_fail_cfg).unwrap();
+        mesh_failing
+            .refresh(
+                bad.as_ref(),
+                &base,
+                &fail_dir,
+                crate::acme_dns::ObtainLimits::default(),
+            )
+            .await;
+        assert!(
+            mesh_failing.node_source().resolve_sni(MESH).is_none(),
+            "mesh's dns01 source FAILED to obtain (unreachable provider) — it serves nothing"
+        );
+
+        // The real serve layering: the per-name cert_source tier (mesh, failed) IN FRONT of the
+        // batch fallback resolver.
+        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(
+            crate::acme_dns::ExplicitThenFallback::new(mesh_failing.node_source(), fallback),
+        );
+        let mut server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        server_cfg.alpn_protocols = boatramp_server::alpn_h1_h2();
+        let server_cfg = Arc::new(server_cfg);
+
+        let mesh_served = served_leaf(&server_cfg, MESH).is_some();
+        let batch_served = [BATCH_A, BATCH_B]
+            .iter()
+            .filter(|n| served_leaf(&server_cfg, n).is_some())
+            .count();
+        assert!(
+            !mesh_served,
+            "ISOLATION: mesh's FAILED cert_source serves nothing (skipped)"
+        );
+        assert_eq!(
+            batch_served, 2,
+            "ISOLATION: the --acme-domain batch STILL serves both names while mesh is skipped — \
+             mesh can't poison the batch"
+        );
+        println!(
+            "MESH ISOLATION OK: mesh dns01 source FAILED → served={} (0); --acme-domain batch \
+             STILL serves {}/2 ({BATCH_A}, {BATCH_B}) — one bad mesh name never poisons the batch",
+            mesh_served as usize, batch_served
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
