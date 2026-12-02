@@ -4,6 +4,67 @@ Goal: move the slow merge gates off GitHub-hosted (`ubuntu-latest`, 30-47 min) o
 nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml` (branch
 `feat/ci-cutover`); `ci.yml`'s `runs-on` is flipped only after the owner signs off.
 
+## ⇒ HANDOFF (fresh fork picks up here)
+
+**Branch:** `feat/ci-cutover` (pushed to origin; `git log --oneline` for the exact tip — the
+`--lib`/skip fixes for server-features + lean are the last code commits, both confirmed GREEN on
+the pool via the `ci-pool-focus` diagnostic). Synced with `main` (v0.77.0) as of the merge commit.
+Also: branch `cert-pebble-sandbox` (`b7a7ffeb`) holds a nix-sandbox pebble-gate pattern for Phase-B.
+
+**PROVEN GREEN on the pool** (all in `ci-pool.yml`'s matrix; crane checks in `flake.nix` `checks`):
+musl-clippy (all-features musl), test-handlers (floor 355), test-server-features (feature-union
+**--lib**, floor 745, 4 buffering tests skipped — see gotcha 3), test-lean (fs,slatedb
+**--workspace --lib**), test-gdc-target, test-target-plain-wasm, test-rawsql-own-confinement,
+test-orm-tenancy, test-handlers-sql, test-ondemand-tls (acme-dns+cluster, 2 markers),
+test-tcp-listener, test-engine-gates (3 markers), test-session-egress, test-tcp-egress (7 markers),
+test-egress-register, test-wildcard-server, test-wildcard-core, test-name-allowlist-core/-core-authz/
+-container, test-mut-record-verify (the first `*-gate-mutation` has-teeth gate), test-slatedb-wal-recovery
+(glibc). Reusable seams in `nix/check-musl.nix`: `testCountFloor` (anti-silent-drop), `assertMarkers`
+(multi-marker groups), `mutationEnv`+`mutations` (inverted has-teeth), `useGlibc`, `libOnly`.
+
+**REMAINS (the long tail):**
+1. **~19 more `*-gate-mutation` has-teeth gates** — reuse the proven `mutationEnv`/`mutations` seam
+   (template: `boatrampMuslRecordVerifyGate`). Extract each gate's (pkg, feature, test, mutationEnv,
+   mutation-list, marker) from the `for mut in …` loops in ci.yml ~442-1783. Audited feature sets:
+   `-p boatramp-types --features {record-verify,gateway}-gate-mutation` (record-verify DONE),
+   `-p boatramp-core --features {default-scope,system-principal,authz,system-principal}-gate-mutation`,
+   `-p boatramp-storage --features {default-scope,s3-blob-fault}-gate-mutation`,
+   `-p boatramp-server --features handlers,…,{system-principal,issuer-trust,consumer-scope,default-scope}-mutation`,
+   `-p boatramp-handlers --features engine,{sql-pass,blob-list}-mutation`,
+   `-p boatramp-node --features handlers,blob-perproject-gate-mutation`.
+2. **name-allowlist leftovers:** the `-p boatramp-server --features oidc --test name_allowlist_gate`
+   slice + the `-p boatramp --lib token::offline_mint` slice (musl); the `sql-postgres` G6 step → Phase B.
+3. **ALL of Phase B** (impure VM gates via `mkBoatrampVmTest`, `nix/vmtest.nix`): docker, PG+MySQL
+   DB-coverage, the ~10 `live-gate-*`, `test-cluster`, `test-orm-tenancy-sqlx` (PG), `test-kv-sql-backend`,
+   the drain-backstop timing test on the `cpu4-timing` lane, AND the 4 skipped server-features buffering
+   tests (route here, where they run faithfully). Template: `cert-pebble-gate` (proven) /
+   `cert-pebble-sandbox`.
+4. **Fast lint gates STAY HOSTED** (deliberate): quick/deny/guard-gate/docs-drift — see "Stays hosted".
+5. **The `ci.yml` flip** — whole-cutover-then-flip, owner sign-off (see "READY ci.yml flip").
+
+**GOTCHAS (do not re-derive):**
+1. **ZFS/virtiofs is FINE — do NOT flip a build-dir to zvol.** The big-build "1s/0-byte" fast-fails
+   were OUR OWN nix eval bug: a param named `glibc` collided with `pkgs.glibc`, which `callPackage`
+   auto-fills (a derivation) into the direct check-musl.nix calls that omit it → `if glibc then`
+   got a derivation. Fixed by renaming the param to **`useGlibc`**. (I briefly misdiagnosed this as
+   a virtiofs issue and told control-8a; corrected — stand down on the zvol.)
+2. **`*_live`-crash → `--lib`:** a whole-suite run executes the `*_live.rs` integration binaries
+   (`#[ignore]`d Phase-B live gates, 0 tests) which crash on teardown in the hermetic sandbox
+   (slatedb/libsql class). Scope such checks to `--lib` (scoped) / `--workspace --lib` (`libOnly`).
+3. **Sandbox-flaky timing/resource tests → `--skip` + route to Phase B/hosted:** 4 gateway-buffering
+   tests in `boatramp-server/src/proxy.rs` + the drain-backstop `hung_host_call_is_backstopped_not_wedged`
+   pass on the hosted runner but flake in the CPU-bound sandbox. `--skip` them (they still LIST, so the
+   floor is unaffected) and run them in a faithful tier.
+4. **LANE BALANCE (do before the flip):** the matrix currently stacks ~18 light checks on the 2 `cpu2`
+   lanes (ci-3/ci-4) → they serialize into ~9 waves → full-matrix runs take ~20-40 min, and per-job
+   logs are only fetchable AFTER the whole run completes (slow diagnosis). Rebalance across the 4 lanes
+   (some light checks → the 2 `cpu4` lanes alongside the heavy ones) before the flip, and keep the
+   required-check `name:`s stable.
+5. **Discipline:** NO AI-attribution trailers; `PRE_COMMIT_ALLOW_NO_CONFIG=1` to commit; push via the
+   SSH remote; `gh run view --json conclusion` (NOT `watch`/`watch --exit-status`, which lie).
+6. **Delete `ci-pool-focus.yml`** once the tail is done — it's a temporary 2-check diagnostic to dodge
+   the slow full-matrix runs during iteration.
+
 ## Pool shape (control-8a, FIXED — design to this, not to more runners)
 
 1 runner VM, 12 vCPU on 6 P-cores, 4 lanes. **Cores are the binding constraint; NO
