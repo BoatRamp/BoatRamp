@@ -2806,6 +2806,22 @@ pub struct HandlerGraphqlConfig {
     /// the ordinary topic-fan-out path, byte-identical — opt-in only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_subscriptions: Vec<String>,
+    /// **Operator-declared CORS origin allowlist for the host-served GraphQL subscription
+    /// stream** (`run_subscriptions` and the topic-fan-out graphql-sse path both go through the
+    /// host, not the guest — see [`StreamConfig::cors_allowed_origins`], whose semantics this
+    /// mirrors). A host-served subscription has no guest in the loop to emit
+    /// `Access-Control-*`, so a cross-origin browser `EventSource`/`fetch` to `/graphql` is
+    /// blocked unless the operator lists the calling origins here. Each entry is an exact
+    /// `scheme://host[:port]` origin; a single `"*"` entry permits any origin (still echoed
+    /// back specifically, never literal `*`, and always `Vary: Origin` — so it stays
+    /// cache-safe). Empty (the default) ⇒ **no CORS headers at all** (same-origin only), so an
+    /// existing deploy is byte-for-byte unchanged. The host answers the preflight `OPTIONS`
+    /// itself and echoes `Access-Control-Allow-Origin` for a matched origin ONLY — a
+    /// non-allowlisted origin gets nothing, and `Access-Control-Allow-Credentials` is never set
+    /// (bearer-token auth, not cookies). The allowlist is config, never request-derived. Does
+    /// not affect ordinary (non-subscription) GraphQL query/mutation requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 /// The declarative GraphQL data connector's configuration (see

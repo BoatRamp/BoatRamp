@@ -6165,6 +6165,257 @@ async fn stream_cors_off_by_default_no_headers() {
     );
 }
 
+// ---- CORS for the host-served GraphQL subscription SSE stream
+// (HandlerGraphqlConfig::cors_allowed_origins) ----
+//
+// Capability parity with the native-stream CORS above: a GraphQL subscription is ALSO served by
+// the host as a graphql-sse stream (`serve_graphql_subscription` / `serve_graphql_run_subscription`
+// in `stream.rs`), with no guest in the loop to emit `Access-Control-*`, so the same allowlist knob
+// + the same control-plane CORS machinery apply to the `/graphql` endpoint.
+
+#[cfg(feature = "handlers")]
+const GRAPHQL_CORS_ORIGIN: &str = "https://app-dev.example";
+
+/// Build a router serving a `/graphql` handler (topic-fan-out subscriptions, same fixture as
+/// `graphql_subscription_scope_is_project_qualified_and_isolates_foreign_tenants`), with the given
+/// per-endpoint CORS `allowlist`. Mirrors `stream_cors_app`.
+#[cfg(feature = "handlers")]
+async fn graphql_cors_app(
+    allowlist: &[&str],
+) -> (
+    axum::Router,
+    std::sync::Arc<boatramp_core::messaging::LogMessaging>,
+) {
+    use boatramp_core::config::{
+        HandlerConfig, HandlerGraphqlConfig, HandlersSiteConfig, SiteConfig,
+    };
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    // The `/graphql` handler's component is never run for a subscription (the graphql edge frames
+    // the messaging topic as a graphql-sse stream and returns before loading the blob), but the
+    // route must route to the handler and the manifest needs a valid entry — point it at http-200.
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+
+    let gw_hash = sha256_hex(HTTP_200);
+    let gw_stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(HTTP_200)) }).boxed();
+    deploy.put_blob(&gw_hash, gw_stream).await.unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "gw.wasm".to_string(),
+        FileEntry {
+            hash: gw_hash.clone(),
+            size: HTTP_200.len() as u64,
+            content_type: None,
+            variants: BTreeMap::new(),
+        },
+    );
+    let manifest = Manifest {
+        files,
+        config: DeployConfig {
+            handlers: vec![HandlerConfig {
+                verify_caller: None,
+                no_secrets: false,
+                secrets: Vec::new(),
+                tenancy: None,
+                token_claims: None,
+                route: "/graphql".into(),
+                methods: Vec::new(),
+                component: "gw.wasm".into(),
+                imports: Vec::new(),
+                streaming: false,
+                limits: None,
+                env: BTreeMap::new(),
+                invoke_targets: Vec::new(),
+                stats_topics: Vec::new(),
+                tenant_secret_names: Vec::new(),
+                upload_containers: Vec::new(),
+                blobstore_containers: Vec::new(),
+                egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
+                dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
+                dns_publish_ns_targets: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "blog", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "blog",
+            &SiteConfig {
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            cors_allowed_origins: allowlist
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect(),
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let messaging: Arc<dyn Messaging> = log.clone();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, Some(messaging));
+    let app = router(deploy, Auth::disabled(), runtime);
+    (app, log)
+}
+
+#[cfg(feature = "handlers")]
+fn graphql_cors_conn(mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40003))));
+    req
+}
+
+/// A preflight `OPTIONS` to `/graphql` from an allowed origin is answered by the host (the
+/// subscription path is served by the host with no guest in the loop, so without this it would
+/// fall through to the handler component): `204` + echoed origin, the stream allow-methods
+/// (`GET, POST, OPTIONS`), and `Vary: Origin`.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_preflight_from_allowed_origin() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_METHODS],
+        "GET, POST, OPTIONS"
+    );
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// A preflight from a NON-allowlisted origin is answered (allowlist is configured) but carries
+/// **no** `Access-Control-*` headers — so the browser blocks the cross-origin subscription.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_preflight_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+/// A subscription POST from an allowed origin echoes `Access-Control-Allow-Origin` +
+/// `Vary: Origin` onto the graphql-sse response, and the stream still opens
+/// (`200 text/event-stream`) — CORS doesn't disturb the subscription.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_subscription_echoes_allowed_origin() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// A subscription POST from a NON-allowlisted origin gets no `Access-Control-Allow-Origin` — the
+/// host never reflects an unmatched origin — though the stream still opens (same-origin clients
+/// are unaffected).
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_subscription_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
 /// #14 — the host `stream` subscription scope is project-qualified, so (a) a publish at the
 /// PROJECT-QUALIFIED scope `default/blog/<topic>` — exactly where a deployed handler's
 /// `wasi:messaging` binding lands (`ProjectRef::qualified`) — DOES fan out to the subscriber (the

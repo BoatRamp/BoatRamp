@@ -135,6 +135,25 @@ pub(super) async fn dispatch_handler(
         .as_ref()
         .filter(|g| g.enabled && is_graphql_endpoint(g))
     {
+        // CORS preflight for the graphql endpoint: the subscription path below is served by the
+        // HOST (graphql-sse), with no guest in the loop to emit `Access-Control-*`, so a browser
+        // preflight to a cross-origin `/graphql` would otherwise fall through to the handler
+        // component (and typically 404/405). Answer it HERE when the site declares a
+        // `cors_allowed_origins` allowlist (empty ⇒ not short-circuited, so the same-origin
+        // default stays byte-for-byte unchanged) — reusing the exact control-plane allowlist
+        // machinery the native-stream preflight uses (`cors_preflight_response`).
+        if request.method() == Method::OPTIONS
+            && !gql.cors_allowed_origins.is_empty()
+            && request
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+        {
+            return cors_preflight_response(
+                &gql.cors_allowed_origins,
+                request.headers(),
+                CORS_STREAM_ALLOW_METHODS,
+            );
+        }
         // GraphiQL explorer: a browser GET (Accept: text/html) gets the IDE, which posts
         // queries back to the same URL.
         if gql.graphiql && request.method() == Method::GET {
@@ -163,6 +182,12 @@ pub(super) async fn dispatch_handler(
             });
             if !is_upload {
                 let (parts, body) = request.into_parts();
+                // Capture the CORS-allowlisted origin (if any) BEFORE the body is consumed below,
+                // mirroring the native-stream serving path: a subscription opened by this request
+                // is served by the host as a long-lived graphql-sse response, which (below) echoes
+                // `Access-Control-Allow-Origin` for it. `None` (empty allowlist, or a
+                // non-allowlisted/absent origin) ⇒ no CORS headers (unchanged).
+                let cors_origin = cors_matched_origin(&gql.cors_allowed_origins, &parts.headers);
                 // Buffer up to the cap regardless of Content-Length; a body over the cap
                 // is refused (a GraphQL request is small, and an unbounded body must not
                 // slip past the guard). `to_bytes` also enforces the cap, so this can
@@ -316,10 +341,12 @@ pub(super) async fn dispatch_handler(
                             .get("last-event-id")
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.trim().parse::<u64>().ok());
-                        return crate::stream::serve_graphql_run_subscription(
+                        let mut response = crate::stream::serve_graphql_run_subscription(
                             inner, project, &run_scope, &run_id, after_seq, client_ip,
                         )
                         .await;
+                        cors_apply_actual(&mut response, cors_origin.as_deref());
+                        return response;
                     }
                     // GraphQL subscription: serve it as a graphql-sse event stream,
                     // deriving the messaging topic from the subscription's root field. A
@@ -352,7 +379,7 @@ pub(super) async fn dispatch_handler(
                                 .get("last-event-id")
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_string);
-                            return crate::stream::serve_graphql_subscription(
+                            let mut response = crate::stream::serve_graphql_subscription(
                                 inner,
                                 project,
                                 site,
@@ -363,6 +390,8 @@ pub(super) async fn dispatch_handler(
                                 preview,
                             )
                             .await;
+                            cors_apply_actual(&mut response, cors_origin.as_deref());
+                            return response;
                         }
                     }
                     // Both server-side GraphQL paths (the federation gateway and the data
