@@ -363,6 +363,9 @@
               assertMarker ? "",
               assertMarkers ? [ ],
               testCountFloor ? null,
+              # Mutation "has-teeth" guard: env var + mutation list (each must FAIL the gate).
+              mutationEnv ? "",
+              mutations ? [ ],
               # Native glibc toolchain instead of the musl cross — for host-toolchain gates.
               glibc ? false,
             }:
@@ -374,6 +377,8 @@
                 assertMarker
                 assertMarkers
                 testCountFloor
+                mutationEnv
+                mutations
                 glibc
                 ;
               src = workspaceSrc;
@@ -540,6 +545,22 @@
           boatrampMuslNameAllowlistContainer = mkMuslScopedTest {
             cargoSelect = "-p boatramp-container";
             testFilter = "--lib resolvconf::tests::newline_in_project_cannot_inject_a_second_nameserver_line -- --nocapture";
+          };
+          # MUTATION "has-teeth" gate PATTERN (the #503 convention) — first of the ~20. The
+          # record-verify DNS-match gate (boatramp-types, small crate → provable even while the
+          # big-build infra issue persists): base run passes + marker, then each mutation
+          # (missing_is_ok / mismatch_is_ok / accept_illegal_mode) MUST fail the gate. Validates
+          # the inverted mutation seam that the remaining mutation gates reuse.
+          boatrampMuslRecordVerifyGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --features record-verify-gate-mutation";
+            testFilter = "record_verify_match_gate -- --nocapture";
+            assertMarker = "RECORD-VERIFY MATCH OK";
+            mutationEnv = "BOATRAMP_RECORDVERIFY_MUTATION";
+            mutations = [
+              "missing_is_ok"
+              "mismatch_is_ok"
+              "accept_illegal_mode"
+            ];
           };
 
           # ---- NixOS-VM real-path test framework ----------------------------
@@ -1320,6 +1341,8 @@
             test-name-allowlist-core = boatrampMuslNameAllowlistCore;
             test-name-allowlist-core-authz = boatrampMuslNameAllowlistCoreAuthz;
             test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
+            # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
+            test-mut-record-verify = boatrampMuslRecordVerifyGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

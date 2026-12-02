@@ -80,6 +80,13 @@
   # test-name filters in `testFilter`). Every marker is asserted; a missing one (a skipped or
   # failed gate in the group) fails the build. Complements single `assertMarker`.
   assertMarkers ? [ ],
+  # SCOPED test: a MUTATION "has-teeth" guard (the #503 convention). After the base run passes, the
+  # SAME test is re-run once per mutation with `<mutationEnv>=<mut>` set; each re-run MUST FAIL — a
+  # PASS under mutation means the gate is hollow (the security property isn't actually enforced), so
+  # the check fails. `mutationEnv` is the env var that selects the mutation (e.g.
+  # BOATRAMP_RECORDVERIFY_MUTATION); `mutations` is the list of mutation names. Empty ⇒ no guard.
+  mutationEnv ? "",
+  mutations ? [ ],
   # Build for the native GLIBC target with the plain toolchain instead of cross-compiling to musl
   # via cargo-zigbuild. For the handful of host-toolchain gates (e.g. the SlateDB WAL-recovery
   # battery, which SIGSEGVs on musl teardown and is run on the host on purpose). glibc=false keeps
@@ -207,6 +214,19 @@ let
             exit 1
           }
         '') assertMarkers}
+        ${lib.optionalString (mutations != [ ]) ''
+          # Mutation "has-teeth" guard (#503): each mutation MUST make the gate FAIL. A PASS under
+          # mutation = a hollow gate (the property isn't enforced) → fail the check. Re-runs the
+          # SAME scoped test with ${mutationEnv}=<mut> set.
+          for mut in ${lib.concatStringsSep " " mutations}; do
+            echo "=== mutation guard: ${mutationEnv}=$mut (must FAIL the gate) ==="
+            if ${mutationEnv}="$mut" ${runBin} test --offline --target ${target} ${cargoSelect} ${testFilter} > "$TMPDIR/mut-$mut.log" 2>&1; then
+              echo "HOLLOW GATE: ${cargoSelect} passed under mutation '$mut' — the security property is NOT actually enforced" >&2
+              exit 1
+            fi
+            echo "mutation verified: '$mut' fails the gate as expected"
+          done
+        ''}
         ${lib.optionalString (testCountFloor != null) ''
           # Anti-silent-drop tripwire (mirrors ci.yml's test-count-baseline). `-- --list`
           # re-enumerates the already-built test binaries (no recompile); count the SAME way

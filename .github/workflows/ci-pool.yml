@@ -87,6 +87,7 @@ jobs:
           - test-name-allowlist-core
           - test-name-allowlist-core-authz
           - test-name-allowlist-container
+          - test-mut-record-verify
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
