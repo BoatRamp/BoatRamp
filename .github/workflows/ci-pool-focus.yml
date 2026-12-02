@@ -1,7 +1,10 @@
-# TEMPORARY focused diagnostic — runs ONLY the two whole-suite checks being fixed
-# (test-server-features --lib, test-lean --workspace --lib) so their logs are available in ~10
-# min instead of waiting out the full ~18-check cpu2 serialization. Delete after the --lib fix
+# TEMPORARY focused diagnostic — runs ONLY a named batch of checks so their logs are available in
+# ~10 min instead of waiting out the full ~18-check cpu2 serialization. Delete after the long tail
 # is banked green; the full matrix lives in ci-pool.yml.
+#
+# CURRENT BATCH: the mutation "has-teeth" guards added to the already-green Phase-A checks (no
+# dep-layer change → the base is attic-cached, only the mutation re-runs are new). Proving the
+# generalized mutationEnv/mutationsFull seam before building the heavier new-dep-layer checks.
 name: ci-pool-focus
 
 on:
@@ -24,8 +27,14 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          - test-server-features
-          - test-lean
+          - test-handlers-sql
+          - test-tcp-listener
+          - test-engine-gates
+          - test-session-egress
+          - test-egress-register
+          - test-tcp-egress
+          - test-rawsql-own-confinement
+          - test-ondemand-tls
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache

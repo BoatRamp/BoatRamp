@@ -372,6 +372,8 @@
               # Mutation "has-teeth" guard: env var + mutation list (each must FAIL the gate).
               mutationEnv ? "",
               mutations ? [ ],
+              # General mutation form (multi-env / NAME-encoded / narrower-filter / positive).
+              mutationsFull ? [ ],
               # Native glibc toolchain instead of the musl cross — for host-toolchain gates.
               # NB: NOT named `glibc` — that collides with `pkgs.glibc`, which callPackage would
               # auto-fill (a derivation) into any direct check-musl.nix call that omits it.
@@ -387,6 +389,7 @@
                 testCountFloor
                 mutationEnv
                 mutations
+                mutationsFull
                 useGlibc
                 ;
               src = workspaceSrc;
@@ -410,6 +413,13 @@
             cargoSelect = "-p boatramp-storage --features sql";
             testFilter = "--test rawsql_own_confinement -- --ignored --nocapture";
             assertMarker = "RAWSQL OWN-CONFINEMENT AST OK [libsql]";
+            # has-teeth: reverting the confinement to the OLD escapable string marker, and to
+            # no-confinement, each MUST turn the AST own-confinement gate RED.
+            mutationEnv = "RAWSQL_CONFINE_MUTATION";
+            mutations = [
+              "string-marker"
+              "no-confinement"
+            ];
           };
           # test-server-features: the server feature-union merge-gate lane (the BULK of the
           # hosted gate's time) — the whole boatramp-server suite under the shipped feature
@@ -457,6 +467,15 @@
             cargoSelect = "-p boatramp-handlers --features sql";
             testFilter = "scoped_unscoped_write_cross_surface_gate -- --nocapture";
             assertMarker = "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK";
+            # #503 has-teeth: each mutation widens/arms one way and MUST turn the gate RED.
+            mutationEnv = "BOATRAMP_503_MUTATION";
+            mutations = [
+              "m1_widen_allowlist"
+              "m2_arm_before_resolve"
+              "m3_widen_read"
+              "m6_target_allow"
+              "m7_raw_exemption_reintroduced"
+            ];
           };
           # test-ondemand-tls group (server-features sub-gates under acme-dns,cluster — a
           # feature set the union doesn't carry): the on-demand abuse gate + the listener
@@ -471,12 +490,23 @@
               "ON-DEMAND ABUSE GATE OK"
               "LISTENER ON-DEMAND TLS COMPOSITE OK"
             ];
+            # has-teeth: neutering the #02 verified-domain allowlist MUST turn the abuse gate RED
+            # (listener_composite re-runs too and still passes — the abuse-gate failure fails the run).
+            mutationEnv = "BOATRAMP_ONDEMAND_MUTATION";
+            mutations = [ "skip_allowlist" ];
           };
           # test-tcp-listener gate (server-features sub-gate under the tcp-listener feature).
           boatrampMuslTcpListenerGate = mkMuslScopedTest {
             cargoSelect = "-p boatramp-handlers --features tcp-listener";
             testFilter = "tcp_listener_dispatch_gate -- --nocapture";
             assertMarker = "TCP-LISTENER DISPATCH OK";
+            # has-teeth: each mutation drops one inbound-TCP dispatch/no-raw-sockets property → RED.
+            mutationEnv = "BOATRAMP_TCPLISTENER_MUTATION";
+            mutations = [
+              "drop_posture"
+              "admit_undeclared"
+              "add_socket_authority"
+            ];
           };
           # test-engine-gates group (server-features sub-gates under the engine feature): blob
           # tenant-confinement + tcp-egress allowlist + dynamic connect-decision. (The union's
@@ -489,12 +519,26 @@
               "TCP-EGRESS ALLOWLIST OK"
               "DYNAMIC EGRESS GATE OK"
             ];
+            # has-teeth: the three engine sub-gates each read a DIFFERENT mutation env; every
+            # mutation re-runs the whole 3-test filter and MUST turn it RED (the targeted test fails).
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_BLOBCONFINE_MUTATION";
+                val = v;
+              }) [ "cross_tenant_open" "no_tenant_expands" "multitenant_open" "disabled_denied" "shared_denied" "traversal_allowed" ])
+              ++ (map (v: {
+                env = "BOATRAMP_TCPEGRESS_MUTATION";
+                val = v;
+              }) [ "admit_unallowlisted" "admit_bind_listen" "drop_posture" "drop_dynamic_posture" "admit_unallowlisted_dynamic" ]);
           };
           # test-session-egress gate (sub-gate under handlers,tcp-egress,session).
           boatrampMuslSessionEgressGate = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features handlers,tcp-egress,session";
             testFilter = "session_egress_parity_gate -- --nocapture";
             assertMarker = "SESSION EGRESS PARITY OK";
+            # has-teeth: reverting the synthesis to deny-all MUST turn the parity gate RED.
+            mutationEnv = "BOATRAMP_TCPEGRESS_MUTATION";
+            mutations = [ "drop_session_egress" ];
           };
           # test-tcp-egress group (sub-gates under the tcp-egress feature): the dynamic HTTP-egress
           # gate, the egress-register scope gate, and the whole `tcp_egress::` TLS-wrap/gate-reuse/
@@ -517,6 +561,40 @@
               "TCP-EGRESS STARTTLS OK"
               "TCP-EGRESS STARTTLS OPPORTUNISTIC OK"
             ];
+            # has-teeth: the http-egress gate (shared BR-REQ-2 env + http-specific seam) and the
+            # TLS-wrap module gate (Build A/B), each re-run NARROWED to the affected test. The
+            # opportunistic-on-pull case is a POSITIVE mutation — it must still PASS but flip
+            # connect-tls to ADMIT (printing `MUTATION ADMITTED`), proving the refusal is load-bearing.
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_TCPEGRESS_MUTATION";
+                val = v;
+                filter = "http_egress_dynamic_gate -- --nocapture";
+              }) [ "admit_unallowlisted_dynamic" "drop_dynamic_posture" ])
+              ++ (map (v: {
+                env = "BOATRAMP_HTTPEGRESS_MUTATION";
+                val = v;
+                filter = "http_egress_dynamic_gate -- --nocapture";
+              }) [ "skip_tls_wrap" "skip_response_cap" "skip_head_bound" ])
+              ++ [
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "skip_tls_wrap";
+                  filter = "tcpegress_tls_wrap_gate -- --nocapture";
+                }
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "skip_start_tls_wrap";
+                  filter = "starttls_round_trip_upgrades_to_real_tls -- --nocapture";
+                }
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "admit_opportunistic_on_pull";
+                  filter = "connect_tls_opportunistic_mutation_seam -- --nocapture";
+                  expect = "pass";
+                  marker = "MUTATION ADMITTED";
+                }
+              ];
           };
           # test-egress-register gate (sub-gate under the egress-register feature, boatramp-server):
           # the per-workload scope-write gate.
@@ -524,6 +602,9 @@
             cargoSelect = "-p boatramp-server --features egress-register";
             testFilter = "per_workload_scope_write_targets_only_the_baked_key -- --nocapture";
             assertMarker = "EGRESS-REGISTER SCOPE GATE OK";
+            # has-teeth: neutering the baked key (a guest writes ANOTHER workload's egress) → RED.
+            mutationEnv = "BOATRAMP_EGRESSREG_MUTATION";
+            mutations = [ "cross_workload" ];
           };
           # test-wildcard-consumer: the fan-in queue-consumer gate — TWO package scopes (server
           # + core), exit-code gated (no OK marker in the hosted job; the exact test filters

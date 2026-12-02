@@ -87,6 +87,20 @@
   # BOATRAMP_RECORDVERIFY_MUTATION); `mutations` is the list of mutation names. Empty ⇒ no guard.
   mutationEnv ? "",
   mutations ? [ ],
+  # SCOPED test: the GENERAL mutation form, for gates whose mutations don't fit the single
+  # `mutationEnv` + value-list shape above: a group that arms SEVERAL env vars (e.g. an `engine`
+  # check whose blob/tcp-egress sub-gates each read a different `BOATRAMP_*_MUTATION`), a
+  # `BOATRAMP_*_MUTATE_<name>=1` var whose NAME encodes the mutation, a mutation that re-runs a
+  # NARROWER test filter than the base, or a POSITIVE mutation (one that must still PASS but flip to
+  # a different behavior, printing a distinct marker — the tcp-egress opportunistic-on-pull proof).
+  # Each entry is `{ env, val, filter ? testFilter, expect ? "fail", marker ? "" }`:
+  #   * expect = "fail" (default): `env <env>=<val> cargo test … <filter>` MUST exit non-zero
+  #     (a PASS = a hollow gate -> the check fails), exactly like the simple `mutations` loop.
+  #   * expect = "pass": the SAME run MUST exit zero AND print `marker` (the structural positive
+  #     proof — the mutation flips behavior without breaking the test).
+  # `filter` defaults to the base `testFilter`; set it to re-run a single named test. Composes with
+  # the simple `mutationEnv`/`mutations` loop (both run). Empty ⇒ not used.
+  mutationsFull ? [ ],
   # Build for the native GLIBC target with the plain toolchain instead of cross-compiling to musl
   # via cargo-zigbuild. For the handful of host-toolchain gates (e.g. the SlateDB WAL-recovery
   # battery, which SIGSEGVs on musl teardown and is run on the host on purpose). glibc=false keeps
@@ -232,6 +246,40 @@ let
             echo "mutation verified: '$mut' fails the gate as expected"
           done
         ''}
+        ${lib.concatStringsSep "\n" (
+          lib.imap0 (
+            i: e:
+            let
+              filt = if e.filter or null != null then e.filter else testFilter;
+              expect = e.expect or "fail";
+              logf = "\"$TMPDIR/mutfull-${toString i}.log\"";
+              run = "env ${e.env}=${lib.escapeShellArg e.val} ${runBin} test --offline --target ${target} ${cargoSelect} ${filt}";
+            in
+            if expect == "pass" then
+              ''
+                echo "=== positive mutation: ${e.env}=${e.val} (must PASS + print the marker) ==="
+                if ! ${run} > ${logf} 2>&1; then
+                  echo "POSITIVE MUTATION FAILED TO RUN: ${cargoSelect} did not pass under ${e.env}=${e.val} (it should still PASS, just flip behavior)" >&2
+                  cat ${logf} >&2
+                  exit 1
+                fi
+                grep -qF ${lib.escapeShellArg (e.marker or "")} ${logf} || {
+                  echo "HOLLOW GATE: positive mutation ${e.env}=${e.val} did not print its marker ${lib.escapeShellArg (e.marker or "")} — the structural claim is unproven" >&2
+                  exit 1
+                }
+                echo "positive mutation verified: ${e.env}=${e.val} flips behavior and prints its marker"
+              ''
+            else
+              ''
+                echo "=== mutation guard: ${e.env}=${e.val} (must FAIL the gate) ==="
+                if ${run} > ${logf} 2>&1; then
+                  echo "HOLLOW GATE: ${cargoSelect} passed under mutation ${e.env}=${e.val} — the security property is NOT actually enforced" >&2
+                  exit 1
+                fi
+                echo "mutation verified: ${e.env}=${e.val} fails the gate as expected"
+              ''
+          ) mutationsFull
+        )}
         ${lib.optionalString (testCountFloor != null) ''
           # Anti-silent-drop tripwire (mirrors ci.yml's test-count-baseline). `-- --list`
           # re-enumerates the already-built test binaries (no recompile); count the SAME way
