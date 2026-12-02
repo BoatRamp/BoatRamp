@@ -914,6 +914,72 @@
             ];
           };
 
+          # test-cluster grab-bag → the s3/blob NAME-encoded `BOATRAMP_*_MUTATE_<x>=1` has-teeth gates
+          # (ci.yml 4068-4316). All `--lib`, sandbox-safe; each marker-asserted + every mutation must go
+          # RED (via the mutationsFull NAME-encoded form). Toolchain matches ci.yml: s3-ingress + blob-upload
+          # on musl; the s3/fs cloud-adjacent ones on glibc (the host-toolchain precedent — s3-sealed-cred's
+          # `s3` feature drags the cloud-SDK musl-crypto clash; the fs-only ones are colocated there).
+          boatrampMuslS3IngressGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features s3-ingress-gate-mutation --lib";
+            testFilter = "s3_ingress::gate::battery::s3_ingress_scoped_and_sigv4_gate -- --nocapture";
+            assertMarker = "S3 INGRESS SCOPED+SIGV4 OK";
+            mutationsFull = map (m: {
+              env = "BOATRAMP_S3INGRESS_MUTATE_${m}";
+              val = "1";
+            }) [ "SKIP_SCOPE" "SKIP_SIGV4" "SKIP_SHA256" "SKIP_CREATE_ONLY" "SKIP_STANDALONE_SITE" ];
+          };
+          boatrampMuslBlobUploadGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features blob-upload";
+            testFilter = "--test conformance blob_upload_tenant_template_scoped -- --nocapture";
+            assertMarker = "BLOB-UPLOAD TENANT-TEMPLATE SCOPED OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOB_TENANT_TEMPLATE_MUTATE_SKIP_HOST_FORCE";
+                val = "1";
+              }
+            ];
+          };
+          boatrampGlibcS3SealedCredGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --features s3-sealed-cred-gate-mutation --lib";
+            testFilter = "s3_credential::gate::s3_sealed_cred_sourcing_gate -- --nocapture";
+            assertMarker = "S3 SEALED-CRED SOURCING OK";
+            mutationsFull = map (m: {
+              env = "BOATRAMP_S3SEALED_MUTATE_${m}";
+              val = "1";
+            }) [ "READ_ENV" "ENV_FALLBACK" "PLAIN_DEBUG" ];
+          };
+          boatrampGlibcBlobMigrateGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-storage --features blob-migrate-gate-mutation --lib";
+            testFilter = "blob_migrate::gate::blob_migrate_complete_gate -- --nocapture";
+            assertMarker = "BLOB MIGRATE COMPLETE OK";
+            mutationsFull = map (m: {
+              env = "BOATRAMP_BLOBMIG_MUTATE_${m}";
+              val = "1";
+            }) [ "DROP_LAST" "SKIP_ALWAYS" "REWRITE_KEY" "DELETE_SOURCE" ];
+          };
+          boatrampGlibcBlobDrainGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-server --features blob-drain-gate-mutation --lib";
+            testFilter = "blob_drain::gate::blob_drain_daemon_mediated_gate -- --nocapture";
+            assertMarker = "BLOB DRAIN DAEMON-MEDIATED OK";
+            mutationsFull = map (m: {
+              env = "BOATRAMP_BLOBDRAIN_MUTATE_${m}";
+              val = "1";
+            }) [ "REVERSE_DIRECTION" "DELETE_SOURCE" "IGNORE_NO_FALLBACK" "LOWER_AUTHZ" ];
+          };
+          boatrampGlibcBlobFallbackGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --features blob-fallback-gate-mutation --lib";
+            testFilter = "blob_fallback::gate::blob_fallback_zero_gap_gate -- --nocapture";
+            assertMarker = "BLOB FALLBACK ZERO-GAP OK";
+            mutationsFull = map (m: {
+              env = "BOATRAMP_BLOBFB_MUTATE_${m}";
+              val = "1";
+            }) [ "NO_FALLBACK" "REVERSE_PRECEDENCE" "WRITE_SECONDARY" "FALLBACK_ON_ERROR" "ALLOW_CP_FALLBACK" "PRUNE_ANYWAY" "REWRITE_KEY" "MAPPED_FALLBACK" ];
+          };
+
           # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
           # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
           # gate + its 3 mutations are new work.
@@ -1727,6 +1793,13 @@
             test-mut-blob-perproject = boatrampMuslBlobPerProjectGate;
             test-mut-blob-dim0 = boatrampMuslBlobDim0Gate;
             test-conformance-markers = boatrampMuslConformanceMarkers;
+            # test-cluster grab-bag → the s3/blob NAME-encoded has-teeth gates (Batch 3b).
+            test-mut-s3-ingress = boatrampMuslS3IngressGate;
+            test-mut-blob-upload = boatrampMuslBlobUploadGate;
+            test-mut-s3-sealed-cred = boatrampGlibcS3SealedCredGate;
+            test-mut-blob-migrate = boatrampGlibcBlobMigrateGate;
+            test-mut-blob-drain = boatrampGlibcBlobDrainGate;
+            test-mut-blob-fallback = boatrampGlibcBlobFallbackGate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

@@ -27,8 +27,13 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          # Batch 3a: the test-cluster grab-bag's 5 server-conformance marker gates (one grouped check).
-          - test-conformance-markers
+          # Batch 3b: the test-cluster grab-bag's s3/blob NAME-encoded has-teeth gates.
+          - test-mut-s3-ingress
+          - test-mut-blob-upload
+          - test-mut-s3-sealed-cred
+          - test-mut-blob-migrate
+          - test-mut-blob-drain
+          - test-mut-blob-fallback
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache
