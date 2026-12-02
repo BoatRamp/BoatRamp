@@ -4,6 +4,50 @@ Goal: move the slow merge gates off GitHub-hosted (`ubuntu-latest`, 30-47 min) o
 nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml` (branch
 `feat/ci-cutover`); `ci.yml`'s `runs-on` is flipped only after the owner signs off.
 
+## ⇒ SESSION-2 PROGRESS (long-tail pass; newest first — supersedes the stale "REMAINS" below where they overlap)
+
+- **Mutation seam GENERALIZED** (`nix/check-musl.nix`): new `mutationsFull` param — a list of
+  `{env, val, filter?, expect?("fail"|"pass"), marker?}` — covers gates whose mutations span several
+  env vars, use a NAME-encoded `BOATRAMP_*_MUTATE_<x>=1` var, re-run a narrower test filter, or are a
+  POSITIVE flip-and-still-pass proof (tcp-egress opportunistic-on-pull). The simple `mutationEnv`/
+  `mutations` loop is kept; threaded through `mkMuslScopedTest`. Validated end-to-end by Batch 1.
+- **Batch 1 — PROVEN GREEN (8/8, focus run 46892325736):** mutation guards added to the already-green
+  Phase-A checks WITHOUT a cargoSelect change (attic dep layers untouched; only the cheap mutation
+  re-runs are new): `test-handlers-sql` (#503 ×5), `test-tcp-listener` (×3), `test-engine-gates`
+  (blob-confine ×6 + tcp-egress ×5, multi-env), `test-session-egress`, `test-egress-register`,
+  `test-tcp-egress` (http-egress ×5 + TLS-wrap ×2 + the opportunistic POSITIVE proof),
+  `test-rawsql-own-confinement` (×2), `test-ondemand-tls` (skip_allowlist).
+- **Batch 2 — WIRED + PROVING (focus run 46895371687):** 14 NEW scoped mutation checks grouped one
+  dep-layer-per-feature-set: `test-mut-gateway-extmethod`, `test-mut-compute-shim`,
+  `test-mut-compute-messaging`, `test-mut-issuer-sysp-server`, `test-mut-sysp-core`,
+  `test-mut-consumer-scope`, `test-mut-default-scope-{core,server,storage}`, `test-mut-blob-fault`,
+  `test-mut-blob-list`, `test-mut-pass`, `test-mut-blob-perproject`, `test-mut-blob-dim0` (reuses the
+  server-union `--lib` dep layer). All dry-run-eval clean + feature/test names source-verified. Light
+  crates green first; heavy server/handlers/node still building at hand-off — **confirm via
+  `gh run view 46895371687 --json conclusion`.**
+- **Name-allowlist slices — WIRED + PROVING:** `test-name-allowlist-server` (`-p boatramp-server
+  --features oidc --test name_allowlist_gate`) + `test-token-offline-mint` (`-p boatramp --lib
+  token::offline_mint`). The G6 escape-hatch step needs real Postgres → VM tranche.
+- **LANE REBALANCE — DONE** (`ci-pool.yml`): full matrix grown to all **38** checks, split 19/19
+  (heavy-compile → cpu4 max-parallel 2; light/attic-warm → cpu2). Cross-checked 1:1 against flake
+  check keys. (Prove with the first post-Batch-2 full `ci-pool` run — warm, both lanes ~balanced.)
+- **PHASE B (live gates) — WIRED, pending a pool cycle:** new `.github/workflows/ci-pool-phaseb.yml`
+  runs the 10 `live-gate-*` gates (13 test-binary steps) DIRECTLY on the runner (proven
+  `cert-pebble-gate.yml` pattern: `nix develop` supplies the musl cross-toolchain, disk-backed cargo
+  base), serialized on the uncontended `cpu4-timing` lane. Invocations byte-faithful to ci.yml
+  ~1784-2212. **Not yet proven on the pool.**
+- **PHASE B (VM tranche) — NOT STARTED** (next): real-DB/docker gates via `mkBoatrampVmTest`
+  (nix/vmtest.nix; `export-import-live` is the working template, incl. an offline docker-registry
+  mirror + PG/MySQL containers): `test-orm-tenancy-sqlx` + `test-kv-sql-backend` (both need real
+  PG+MySQL — GitHub `services:` in ci.yml, env `BOATRAMP_TEST_PG_URL`/`MYSQL_URL`), the `boatramp-docker`
+  tests (real Docker daemon), the PG/MySQL anti-hollow mutation jobs (ci.yml ~3664-3822), the
+  name-allowlist G6 PG step. **NOTE — `test-cluster` is NOT a true VM gate:** ci.yml runs it as plain
+  `cargo-zigbuild test -p boatramp-cluster --features raft,http` (a 3-node IN-PROCESS raft analog, no
+  external services) → it can be a CRANE check (likely on the `cpu4-timing` lane for raft-timing
+  safety), a real simplification. Also: the drain-backstop wall-clock test → `cpu4-timing`; the 4
+  gateway-buffering tests → a faithful tier. None of these are wired to a workflow yet.
+- **`ci.yml` flip:** still UN-APPLIED (owner sign-off). `ci-pool-focus.yml` kept (delete at the very end).
+
 ## ⇒ HANDOFF (fresh fork picks up here)
 
 **Branch:** `feat/ci-cutover` (pushed to origin; `git log --oneline` for the exact tip — the
