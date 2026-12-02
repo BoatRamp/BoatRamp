@@ -40,6 +40,8 @@ jobs:
           - gate: tcp-listener
             buildargs: "-p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live"
             flags: "-- --nocapture"
+            # 5 #[test]s in the binary (echo/idle/spin-preempt/peer-drop, TLS, STARTTLS, session, greeting).
+            passcount: "5"
             markers: "TCP-LISTENER LIVE OK;TCP-LISTENER-TLS LIVE OK;TCP-LISTENER-STARTTLS LIVE OK;SESSION-LISTENER LIVE OK;SESSION CONNECT GREETING OK"
           # dns-publish WS3: in-zone / out-of-zone / apex-NS / posture-off / NS-delegation.
           - gate: dns-publish
