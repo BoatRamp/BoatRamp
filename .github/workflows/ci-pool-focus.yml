@@ -1,0 +1,44 @@
+# TEMPORARY focused diagnostic — runs ONLY the two whole-suite checks being fixed
+# (test-server-features --lib, test-lean --workspace --lib) so their logs are available in ~10
+# min instead of waiting out the full ~18-check cpu2 serialization. Delete after the --lib fix
+# is banked green; the full matrix lives in ci-pool.yml.
+name: ci-pool-focus
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [feat/ci-cutover]
+    paths: [.github/workflows/ci-pool-focus.yml]
+
+concurrency:
+  group: ci-pool-focus
+  cancel-in-progress: true
+
+jobs:
+  focus:
+    name: "pool-focus: ${{ matrix.check }}"
+    runs-on: [self-hosted, boatramp-ci, cpu4]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        check:
+          - test-server-features
+          - test-lean
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+      - name: Build ${{ matrix.check }}
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
+      - name: Push outputs to attic
+        if: always()
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi
