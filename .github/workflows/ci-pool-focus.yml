@@ -27,13 +27,10 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          # Batch 3b: the test-cluster grab-bag's s3/blob NAME-encoded has-teeth gates.
-          - test-mut-s3-ingress
-          - test-mut-blob-upload
-          - test-mut-s3-sealed-cred
-          - test-mut-blob-migrate
-          - test-mut-blob-drain
-          - test-mut-blob-fallback
+          # Batch 3c: the remaining non-timing test-cluster crane gates.
+          - test-managed-db-declare
+          - test-managed-db-authz
+          - test-async-shard-b10
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache
