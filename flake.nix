@@ -645,6 +645,18 @@
             cargoSelect = "-p boatramp-container";
             testFilter = "--lib resolvconf::tests::newline_in_project_cannot_inject_a_second_nameserver_line -- --nocapture";
           };
+          # The server-side name-allowlist gate binary (G1–G7 + the OIDC feeder G2c). Pure-logic /
+          # local-mock, so run on musl (reuses the musl machinery); exit-code gated like the hosted job.
+          # (The hosted job's G6 escape-hatch step needs a real Postgres → routed to Phase B.)
+          boatrampMuslNameAllowlistServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features oidc";
+            testFilter = "--test name_allowlist_gate";
+          };
+          # The CLI offline-mint feeder refusal (end-to-end, in the batteries-included `boatramp` bin).
+          boatrampMuslTokenOfflineMint = mkMuslScopedTest {
+            cargoSelect = "-p boatramp";
+            testFilter = "--lib token::tests::offline_mint_refuses_nonconforming_role_target -- --nocapture";
+          };
           # MUTATION "has-teeth" gate PATTERN (the #503 convention) — first of the ~20. The
           # record-verify DNS-match gate (boatramp-types, small crate → provable even while the
           # big-build infra issue persists): base run passes + marker, then each mutation
@@ -1678,6 +1690,8 @@
             test-name-allowlist-core = boatrampMuslNameAllowlistCore;
             test-name-allowlist-core-authz = boatrampMuslNameAllowlistCoreAuthz;
             test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
+            test-name-allowlist-server = boatrampMuslNameAllowlistServer;
+            test-token-offline-mint = boatrampMuslTokenOfflineMint;
             # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
             test-mut-record-verify = boatrampMuslRecordVerifyGate;
             # The remaining *-gate-mutation has-teeth gates (ci.yml ~442-1783), grouped per feature set.
