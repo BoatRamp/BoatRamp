@@ -662,6 +662,244 @@
             ];
           };
 
+          # ---- Remaining *-gate-mutation has-teeth gates (the long tail) -----
+          # Each mirrors one of the mutation-verified sub-gates embedded in the hosted
+          # `test-server-features` job (ci.yml ~442-1783), migrated as its own scoped crane check
+          # reusing the mutationEnv / mutationsFull seam. Grouped by `cargoSelect` so each distinct
+          # feature set is ONE dep layer. Markers + mutation-RED proofs are faithful to the hosted job.
+
+          # types gates (LIGHT, no wasmtime): the two-tier gateway gate + the ext-method routing gate
+          # in one boatramp-types check. gateway needs its `-gate-mutation` feature compiled in (env
+          # inert until armed); ext-method is feature-independent and rides along.
+          boatrampMuslGatewayExtMethodGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --features gateway-gate-mutation";
+            testFilter = "-- gateway::tests::gateway_mutation_gate ext_method_routing_gate --nocapture";
+            assertMarkers = [
+              "GATEWAY MUTATION GATE OK"
+              "EXT-METHOD ROUTING OK"
+            ];
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_GATEWAY_MUTATION";
+                val = v;
+                filter = "gateway::tests::gateway_mutation_gate -- --nocapture";
+              }) [ "skip_reserved" "skip_egress" ])
+              ++ (map (v: {
+                env = "BOATRAMP_EXTMETHOD_MUTATION";
+                val = v;
+                filter = "ext_method_routing_gate -- --nocapture";
+              }) [ "drop_ext_match" "drop_wildcard" "admit_nontoken" ]);
+          };
+
+          # compute blob-shim (scoped + LIST) + kv-shim, one boatramp-server `handlers` check. Each
+          # mutation re-runs the affected test(s) and MUST go RED (env-armed, no extra feature).
+          boatrampMuslComputeShimGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate compute_kv_shim_scoped_gate --nocapture";
+            assertMarkers = [
+              "COMPUTE BLOB-SHIM SCOPED OK"
+              "COMPUTE BLOB-SHIM LIST SCOPED OK"
+              "COMPUTE KV-SHIM SCOPED OK"
+            ];
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_COMPUTEBLOB_MUTATION";
+                val = v;
+                filter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate --nocapture";
+              }) [ "allow_cross_container" "allow_traversal" "admit_unmatched" "skip_marker" "list_no_strip" "escape_prefix" "show_marker" ])
+              ++ (map (v: {
+                env = "BOATRAMP_COMPUTEKV_MUTATION";
+                val = v;
+                filter = "compute_kv_shim_scoped_gate -- --nocapture";
+              }) [ "allow_cross_bucket" "admit_unmatched" ]);
+          };
+          # compute messaging-shim — the hosted job runs it under BARE boatramp-server (no handlers
+          # feature), so keep it faithful as its own check rather than folding into the handlers group.
+          boatrampMuslComputeMessagingGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server";
+            testFilter = "compute_messaging_shim_scoped_gate -- --nocapture";
+            assertMarker = "COMPUTE MESSAGING-SHIM SCOPED OK";
+            mutationEnv = "BOATRAMP_COMPUTEMESSAGING_MUTATION";
+            mutations = [
+              "allow_cross_topic"
+              "allow_traversal"
+              "admit_unmatched"
+            ];
+          };
+
+          # multi-issuer trust + system-principal P1/deploy-class, one boatramp-server handlers,oidc
+          # check carrying BOTH `-gate-mutation` features (independent test-only seams, additive).
+          boatrampMuslIssuerSyspServerGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc,issuer-trust-gate-mutation,system-principal-gate-mutation";
+            testFilter = "--lib -- issuer_trust_policy_discovery_and_ssrf_gates p1_system_when_with_a_non_exact_issuer_fails_closed deploy_class_is_system_only_for_a_global_system_admin --nocapture";
+            assertMarkers = [
+              "MULTI-ISSUER TRUST OK"
+              "SYSTEM PRINCIPAL EXACT-ISSUER OK"
+              "SYSTEM PRINCIPAL DEPLOY-CLASS OK"
+            ];
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_ISSUERTRUST_MUTATION";
+                val = v;
+                filter = "--lib issuer_trust_policy_discovery_and_ssrf_gates";
+              }) [ "skip_iss_policy" "loosen_suffix_anchor" "skip_jwks_host_pin" "skip_ssrf_guard" ])
+              ++ [
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "skip_exact_issuer";
+                  filter = "--lib p1_system_when_with_a_non_exact_issuer_fails_closed";
+                }
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "deploy_class_any_is_system";
+                  filter = "--lib deploy_class_is_system_only_for_a_global_system_admin";
+                }
+              ];
+          };
+
+          # system-principal activation + seal, one boatramp-core check (authz carries the COSE signer
+          # the seal test needs; the activation test is unaffected by authz being on).
+          boatrampMuslSyspCoreGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features authz,system-principal-gate-mutation";
+            testFilter = "--lib -- activation_principal_is_per_site_and_fail_closed system_signed_context_is_positive_marker_only_and_tenant_free --nocapture";
+            assertMarkers = [
+              "SYSTEM PRINCIPAL ACTIVATION OK"
+              "SYSTEM PRINCIPAL SEAL OK"
+            ];
+            mutationsFull =
+              (map (v: {
+                env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                val = v;
+                filter = "--lib activation_principal_is_per_site_and_fail_closed";
+              }) [ "content_keyed" "skip_clear" ])
+              ++ [
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "infer_system_from_missing_tenant";
+                  filter = "--lib system_signed_context_is_positive_marker_only_and_tenant_free";
+                }
+              ];
+          };
+
+          # consumer/cron blob-scope gate (boatramp-server handlers + its mutation feature).
+          boatrampMuslConsumerScopeGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,consumer-scope-gate-mutation";
+            testFilter = "--lib consumer_scope_is_project_qualified_and_isolated -- --nocapture";
+            assertMarker = "CONSUMER BLOB SCOPE OK";
+            mutationEnv = "BOATRAMP_CONSUMERSCOPE_MUTATION";
+            mutations = [ "bare_scope" ];
+          };
+
+          # default-scope Finding-8 gates — NAME-encoded `BOATRAMP_DEFAULTSCOPE_MUTATE_<x>=1` seams,
+          # one check per crate (core disjointness / server reservation / storage blob fallback+retire).
+          boatrampMuslDefaultScopeCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features default-scope-gate-mutation";
+            testFilter = "default_scope_disjoint_gate -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE DISJOINT OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_BARE_QUALIFIED";
+                val = "1";
+              }
+            ];
+          };
+          boatrampMuslDefaultScopeServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features default-scope-gate-mutation";
+            testFilter = "create_project_reserves_default -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE RESERVE OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_ACCEPT_DEFAULT";
+                val = "1";
+              }
+            ];
+          };
+          boatrampMuslDefaultScopeStorage = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features default-scope-gate-mutation";
+            testFilter = "default_scope_fallback_gate -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE FALLBACK OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_DISABLE_FALLBACK";
+                val = "1";
+              }
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_RETIRE_BEFORE_VERIFY";
+                val = "1";
+              }
+            ];
+          };
+
+          # blob-read fault-class gate (boatramp-storage s3). The mutation feature is compiled in for
+          # both runs; the base (env unset) prints the marker, flatten_403 re-runs the classifier → RED.
+          boatrampMuslBlobFaultGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features s3,blob-fault-gate-mutation";
+            testFilter = "blob_fault -- --nocapture";
+            assertMarker = "BLOB READ FAULT CLASS OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOBFAULT_MUTATION";
+                val = "flatten_403";
+                filter = "blob_fault::tests::classifier_distinguishes_every_read_outcome";
+              }
+            ];
+          };
+
+          # blob-list prefix-confinement gate (boatramp-handlers engine + its mutation feature).
+          boatrampMuslBlobListGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine,blob-list-gate-mutation";
+            testFilter = "blob_list_prefix_confinement_gate -- --nocapture";
+            assertMarker = "BLOB LIST PREFIX-CONFINEMENT OK";
+            mutationEnv = "BOATRAMP_BLOBLIST_MUTATION";
+            mutations = [
+              "escape_prefix"
+              "no_strip"
+              "show_marker"
+            ];
+          };
+
+          # on_unresolved:pass confinement gate (boatramp-handlers engine,sql + its mutation feature);
+          # deny_pass must turn BOTH surfaces (blob + sql_marker) RED (the run fails ⇒ verified).
+          boatrampMuslPassGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine,sql,pass-gate-mutation";
+            testFilter = "on_unresolved_pass_confinement_gate -- --nocapture";
+            assertMarkers = [
+              "ON-UNRESOLVED PASS OK (blob)"
+              "ON-UNRESOLVED PASS OK (sql_marker)"
+            ];
+            mutationEnv = "BOATRAMP_PASS_MUTATION";
+            mutations = [ "deny_pass" ];
+          };
+
+          # blob per-project isolation gate (boatramp-node handlers + its mutation feature).
+          boatrampMuslBlobPerProjectGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-node --features handlers,blob-perproject-gate-mutation";
+            testFilter = "--lib blob_per_project_isolation_gate -- --nocapture";
+            assertMarker = "BLOB PER-PROJECT ISOLATION OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOB_PERPROJECT_MUTATION";
+                val = "1";
+                filter = "--lib blob_per_project_isolation_gate";
+              }
+            ];
+          };
+
+          # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
+          # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
+          # gate + its 3 mutations are new work.
+          boatrampMuslBlobDim0Gate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib";
+            testFilter = "blob_dimension0_gate -- --nocapture";
+            assertMarker = "BLOB DIMENSION-0 GATE OK";
+            mutationEnv = "BOATRAMP_BLOBDIM0_MUTATION";
+            mutations = [
+              "undeclared_binds"
+              "disabled_refused"
+              "scoped_refused"
+            ];
+          };
+
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
           # real-path verification — constrained-CPU benches, live-integration,
@@ -1442,6 +1680,21 @@
             test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
             # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
             test-mut-record-verify = boatrampMuslRecordVerifyGate;
+            # The remaining *-gate-mutation has-teeth gates (ci.yml ~442-1783), grouped per feature set.
+            test-mut-gateway-extmethod = boatrampMuslGatewayExtMethodGates;
+            test-mut-compute-shim = boatrampMuslComputeShimGates;
+            test-mut-compute-messaging = boatrampMuslComputeMessagingGate;
+            test-mut-issuer-sysp-server = boatrampMuslIssuerSyspServerGates;
+            test-mut-sysp-core = boatrampMuslSyspCoreGates;
+            test-mut-consumer-scope = boatrampMuslConsumerScopeGate;
+            test-mut-default-scope-core = boatrampMuslDefaultScopeCore;
+            test-mut-default-scope-server = boatrampMuslDefaultScopeServer;
+            test-mut-default-scope-storage = boatrampMuslDefaultScopeStorage;
+            test-mut-blob-fault = boatrampMuslBlobFaultGate;
+            test-mut-blob-list = boatrampMuslBlobListGate;
+            test-mut-pass = boatrampMuslPassGate;
+            test-mut-blob-perproject = boatrampMuslBlobPerProjectGate;
+            test-mut-blob-dim0 = boatrampMuslBlobDim0Gate;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
