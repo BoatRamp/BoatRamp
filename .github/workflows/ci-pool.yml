@@ -84,6 +84,9 @@ jobs:
           - test-egress-register
           - test-wildcard-server
           - test-wildcard-core
+          - test-name-allowlist-core
+          - test-name-allowlist-core-authz
+          - test-name-allowlist-container
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)

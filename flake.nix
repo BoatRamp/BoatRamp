@@ -523,6 +523,24 @@
             testFilter = "empty_tail_wal_object_is_tolerated_and_data_survives -- --ignored --nocapture";
             assertMarker = "EMPTY WAL TAIL RECOVERED OK";
           };
+          # test-name-allowlist (resource-name allowlist gate) — a multi-package glibc job in ci.yml;
+          # run here on musl (these are toolchain-independent pure-logic gates, so musl reuses the
+          # cached dep closure). Small-crate slices (core/container) that build even while the big
+          # boatramp-server slices are infra-blocked; exit-code gated like the hosted job.
+          # The boatramp-server (name_allowlist_gate) + boatramp-default (token::offline_mint) slices
+          # and the sql-postgres (G6) step are tracked separately (server-build infra + Phase B).
+          boatrampMuslNameAllowlistCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core";
+            testFilter = "--lib -- project::tests::resource_name_rejects_unicode_homoglyphs project::tests::validator_matches_the_slug_oracle --nocapture";
+          };
+          boatrampMuslNameAllowlistCoreAuthz = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features authz";
+            testFilter = "--lib cedar::tests::cedar_matches_oracle_default_policy -- --nocapture";
+          };
+          boatrampMuslNameAllowlistContainer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-container";
+            testFilter = "--lib resolvconf::tests::newline_in_project_cannot_inject_a_second_nameserver_line -- --nocapture";
+          };
 
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
@@ -1298,6 +1316,10 @@
             test-wildcard-core = boatrampMuslWildcardCore;
             # GLIBC-native host-toolchain gate (musl teardown SIGSEGVs; run on the host).
             test-slatedb-wal-recovery = boatrampGlibcSlatedbWal;
+            # test-name-allowlist small-crate slices (core/container); server+Phase-B slices tracked.
+            test-name-allowlist-core = boatrampMuslNameAllowlistCore;
+            test-name-allowlist-core-authz = boatrampMuslNameAllowlistCoreAuthz;
+            test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
