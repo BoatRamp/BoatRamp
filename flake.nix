@@ -349,6 +349,9 @@
             # non-contended tier (Phase-2 VM / nightly), as the repo already does for the
             # sibling promote-splice gate; keep the rest of the lane in the fast crane check.
             skipTests = "hung_host_call_is_backstopped_not_wedged";
+            # Run workspace LIB tests only: the integration `*_live.rs` binaries are #[ignore]d LIVE
+            # gates (Phase B) and one crashes on teardown in the hermetic sandbox (slatedb/libsql).
+            libOnly = true;
           };
 
           # ---- PLAN-ci-nix-native Phase 1: scoped pure-job crane checks -------

@@ -92,6 +92,11 @@
   # battery, which SIGSEGVs on musl teardown and is run on the host on purpose). glibc=false keeps
   # the exact musl/cargo-zigbuild path unchanged.
   useGlibc ? false,
+  # WHOLE-WORKSPACE test: restrict the RUN to `--lib` (workspace lib tests only), excluding the
+  # integration `*_live.rs` binaries — those are #[ignore]d LIVE gates (Phase B) that crash on
+  # teardown in the hermetic sandbox. The dep layer still builds `--all-targets`; only the run
+  # narrows. No effect on the scoped path.
+  libOnly ? false,
 }:
 let
   arch = stdenv.hostPlatform.parsed.cpu.name;
@@ -244,7 +249,7 @@ let
         echo "=== cargo-zigbuild test (${cargoFeatures}) for ${target} ==="
         ${runBin} test --offline \
           --target ${target} \
-          --workspace ${excludePackages} \
+          --workspace ${lib.optionalString libOnly "--lib"} ${excludePackages} \
           ${cargoFeatures} \
           --no-fail-fast ${lib.optionalString (skipTests != "") "-- ${lib.concatMapStringsSep " " (t: "--skip ${t}") (lib.splitString " " skipTests)}"}
       '';
