@@ -27,8 +27,24 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
 - **Name-allowlist slices — PROVEN GREEN:** `test-name-allowlist-server` (`-p boatramp-server
   --features oidc --test name_allowlist_gate`) + `test-token-offline-mint` (`-p boatramp --lib
   token::offline_mint`). The G6 escape-hatch step needs real Postgres → VM tranche.
-- **⇒ ALL of Phase A is now PROVEN on the pool** (the 8 Batch-1 + 16 Batch-2 + the earlier ~22). Next
-  pool run proves them in the REBALANCED full `ci-pool` matrix (and the Phase-B live gates).
+- **⇒ ALL of Phase A is now PROVEN on the pool** (the 8 Batch-1 + 16 Batch-2 + the earlier ~22), proven
+  in the REBALANCED full `ci-pool` matrix (run 46904718243, 38/38).
+- **Batch 3 (test-cluster grab-bag migration) — PROVEN:** 3a conformance-markers (5 server `conformance`
+  marker gates, one grouped check — run 46933663251); 3b the 6 s3/blob NAME-encoded `BOATRAMP_*_MUTATE_<x>=1`
+  has-teeth gates (s3-ingress + blob-upload musl, s3-sealed-cred/blob-migrate/blob-drain/blob-fallback
+  glibc — run 46933973750, exercises the mutationsFull NAME-encoded + useGlibc paths); 3c managed-db
+  declaration + authz + async-shard B10 (run 46935164703). The full `ci-pool` matrix is now grown to **48
+  checks (24 cpu4 / 24 cpu2)** incl. all Batch 3 — cross-checked 1:1 vs flake keys; the next full run is
+  the definitive in-matrix proof.
+- **test-cluster LEFTOVERS (need small ci-pool-phaseb enhancements — next pass):** `deploy_does_not_stall_healthz_on_a_single_worker`
+  (#499, `-p boatramp-server --features handlers --test conformance`, marker DEPLOY DOES-NOT-STALL-HEALTHZ
+  OK, TIMING + a `BOATRAMP_499_INLINE_COMPILE_MUTATION=1` must-fail mutation → phaseb needs an optional
+  per-gate mutation step) and the raft cluster-timing suite (`-p boatramp-cluster --features raft,http`
+  whole suite + `conformance` DLQ 4 markers + `gate_async_shard_multinode_node_loss…` → phaseb needs a
+  pass-count-SKIP for a whole-suite run). Plus two glibc CRANE gates: s3-ingress cloud invariant-9
+  (`-p boatramp-server --features s3-ingress-gate-mutation,blob-upload-cloud --lib` same test, assert
+  `9 invariants`) and blob-purge (`cargo test -p boatramp-storage --features blob-purge-gate`, a pure
+  predicate — read ci.yml 4317+ for its exact shape).
 - **LANE REBALANCE — DONE** (`ci-pool.yml`): full matrix grown to all **38** checks, split 19/19
   (heavy-compile → cpu4 max-parallel 2; light/attic-warm → cpu2). Cross-checked 1:1 against flake
   check keys. (Prove with the first post-Batch-2 full `ci-pool` run — warm, both lanes ~balanced.)
