@@ -999,6 +999,34 @@
             testFilter = "b10_async_shard_tests -- --nocapture";
             assertMarker = "ASYNC-SHARD NODE-LOSS OK";
           };
+          # test-cluster grab-bag → the GLIBC crane leftovers (host-toolchain, like ci.yml):
+          # s3-ingress cloud invariant-9 (the AWS/GCS/Azure policy builders — cloud SDK, musl-crypto
+          # clash → glibc), and the robust-successor EXIT-CODE gates (no marker): blob-purge (two
+          # packages in one invocation) + config-json (node + batteries boatramp). (ci.yml 4109-4356.)
+          boatrampGlibcS3IngressCloudGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-server --features s3-ingress-gate-mutation,blob-upload-cloud --lib";
+            testFilter = "s3_ingress::gate::battery::s3_ingress_scoped_and_sigv4_gate -- --nocapture";
+            assertMarkers = [
+              "9 invariants"
+              "S3 INGRESS SCOPED+SIGV4 OK"
+            ];
+          };
+          boatrampGlibcBlobPurgeGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-storage --features blob-purge-gate -p boatramp-server";
+            testFilter = "blob_purge -- --nocapture";
+          };
+          boatrampGlibcConfigJsonNode = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --lib";
+            testFilter = "config_json -- --nocapture";
+          };
+          boatrampGlibcConfigJsonBoatramp = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp --lib";
+            testFilter = "config_json -- --nocapture";
+          };
 
           # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
           # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
@@ -1823,6 +1851,10 @@
             test-managed-db-declare = boatrampMuslManagedDbDeclare;
             test-managed-db-authz = boatrampMuslManagedDbAuthz;
             test-async-shard-b10 = boatrampMuslAsyncShardB10;
+            test-s3-ingress-cloud = boatrampGlibcS3IngressCloudGate;
+            test-blob-purge = boatrampGlibcBlobPurgeGate;
+            test-config-json-node = boatrampGlibcConfigJsonNode;
+            test-config-json-boatramp = boatrampGlibcConfigJsonBoatramp;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

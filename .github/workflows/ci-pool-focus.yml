@@ -27,10 +27,11 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          # Batch 3c: the remaining non-timing test-cluster crane gates.
-          - test-managed-db-declare
-          - test-managed-db-authz
-          - test-async-shard-b10
+          # Batch 3 leftovers (glibc crane): s3-ingress cloud invariant-9 + the exit-code gates.
+          - test-s3-ingress-cloud
+          - test-blob-purge
+          - test-config-json-node
+          - test-config-json-boatramp
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache
