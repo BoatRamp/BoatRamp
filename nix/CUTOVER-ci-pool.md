@@ -47,6 +47,31 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
   handlers --test conformance <name>` marker gates (messaging-stats, tenant-secrets, secret-allowlist,
   edge-visibility, …). Those server-conformance gates are sandbox-safe CRANE-check candidates; the raft
   suite wants the cpu4-timing lane. Extract per-sub-gate next pass.
+  - **FULL `test-cluster` inventory (ci.yml 3863-4357, ~18 sub-gates — the next crane batch):**
+    TIMING → phaseb/cpu4-timing: raft+http whole suite + `conformance` DLQ-matrix (4 markers: MESSAGING
+    WQ/GROUPED DLQ MATRIX OK [single-node]/[cluster]) + `gate_async_shard_multinode_node_loss…`
+    (ASYNC-SHARD MULTINODE NODE-LOSS OK), all `-p boatramp-cluster --features raft,http`.
+    CRANE (sandbox-safe) → cpu2: `-p boatramp-server --features handlers --test conformance <t>` + marker:
+    messaging_stats_reads_own_tenant (MESSAGING-STATS TENANT-SCOPED OK), tenant_secrets_scoped_end_to_end
+    (TENANT SECRETS SCOPED OK), handler_secret_allowlist_scopes_the_site_pool_end_to_end (SECRET ALLOWLIST
+    SCOPED OK), edge_visibility_hides_an_internal_op… (EDGE VISIBILITY INTERNAL OK),
+    graphql_edge_is_scoped_to_the_endpoint_route… (GRAPHQL EDGE ROUTE-SCOPED OK); plus async-shard
+    single-node (`-p boatramp-server`, ASYNC-SHARD NODE-LOSS OK) and deploy-502/#499
+    (`-p boatramp-server --features handlers --test conformance`, DEPLOY DOES-NOT-STALL-HEALTHZ OK, with
+    a `BOATRAMP_499_INLINE_COMPILE_MUTATION=1` must-fail mutation → mutationsFull), and managed-db
+    (`-p boatramp-node --features sql-postgres,handlers --lib managed_db_declaration_scoped_gate`,
+    MANAGED-DB DECLARATION SCOPED OK — sql-postgres is compile-only, no real PG). The NAME-encoded
+    `BOATRAMP_*_MUTATE_<X>=1` s3/blob gates (ALL `-p boatramp-server --features <feat>-gate-mutation --lib`,
+    sandbox-safe, each has a marker + a mutation list the new `mutationsFull` seam covers): s3-ingress
+    (S3 INGRESS SCOPED+SIGV4 OK; muts SKIP_SCOPE SKIP_SIGV4 SKIP_SHA256 SKIP_CREATE_ONLY SKIP_STANDALONE_SITE
+    — + a `blob-upload-cloud` variant), blob-upload (BLOB-UPLOAD TENANT-TEMPLATE SCOPED OK; mut
+    SKIP_HOST_FORCE), s3-sealed-cred (S3 SEALED-CRED SOURCING OK; muts READ_ENV ENV_FALLBACK PLAIN_DEBUG),
+    blob-migrate (BLOB MIGRATE COMPLETE OK; muts DROP_LAST SKIP_ALWAYS REWRITE_KEY DELETE_SOURCE),
+    blob-drain (BLOB DRAIN DAEMON-MEDIATED OK; muts REVERSE_DIRECTION DELETE_SOURCE IGNORE_NO_FALLBACK
+    LOWER_AUTHZ), blob-fallback (BLOB FALLBACK ZERO-GAP OK; muts NO_FALLBACK REVERSE_PRECEDENCE
+    WRITE_SECONDARY FALLBACK_ON_ERROR ALLOW_CP_FALLBACK PRUNE_ANYWAY REWRITE_KEY MAPPED_FALLBACK); plus a
+    `blob-purge-gate` glibc `cargo test -p boatramp-storage` gate (useGlibc) and a `-p boatramp-types` one.
+    (Exact lines in scratchpad / grep `cargo-zigbuild test` within 3863-4357.)
 - **PHASE B (VM tranche) — NOT STARTED** (next): real-DB/docker gates via `mkBoatrampVmTest`
   (nix/vmtest.nix; `export-import-live` is the working template, incl. an offline docker-registry
   mirror + PG/MySQL containers): `test-orm-tenancy-sqlx` + `test-kv-sql-backend` (both need real
