@@ -24,10 +24,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ---- HEAVY gates → cpu4 lane, max-parallel <= 2 (Phase A) -------------------
-  # The all-features musl clippy compile backstop (the 32-min hosted gate). The
-  # server-feature-union test matrix joins this lane as its ~50 scoped sub-gates are
-  # migrated into grouped crane checks (see CUTOVER remaining work).
+  # ---- HEAVY/medium-compile gates → cpu4 lane, max-parallel <= 2 (Phase A) ----
+  # LANE BALANCE (the long-tail rebalance): the matrix below carries the heaviest-compile checks
+  # (all-features clippy, the server feature-union + all-features handlers suites, the batteries
+  # `boatramp`/`acme-dns,cluster` builds, and the wasmtime-heavy server/handlers/node *-gate-mutation
+  # checks). The lighter crate-scoped checks (types/core/storage/container, and the attic-cached
+  # already-warm scoped lanes) go on the cpu2 `tests` job below, so the two lanes finish around the
+  # same wall-clock instead of ~18 checks stacking on cpu2 into ~9 serialized waves. cpu4 has 2 runners
+  # (ci-1, ci-2) → max-parallel 2 (one per runner, no core oversubscription).
   heavy:
     name: "pool/cpu4: ${{ matrix.check }}"
     runs-on: [self-hosted, boatramp-ci, cpu4]
@@ -41,6 +45,21 @@ jobs:
           - test-server-features
           - test-handlers
           - test-slatedb-wal-recovery
+          - test-ondemand-tls
+          - test-token-offline-mint
+          - test-gdc-target
+          - test-target-plain-wasm
+          - test-handlers-sql
+          - test-mut-issuer-sysp-server
+          - test-mut-compute-shim
+          - test-mut-compute-messaging
+          - test-mut-consumer-scope
+          - test-mut-default-scope-server
+          - test-mut-blob-perproject
+          - test-mut-pass
+          - test-mut-blob-list
+          - test-mut-blob-dim0
+          - test-name-allowlist-server
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
@@ -59,9 +78,10 @@ jobs:
           fi
 
   # ---- LIGHTER scoped test lanes → cpu2 (pack more) --------------------------
-  # The sandbox-safe libsql test lanes already proven in ci-nix-spike. These share the
-  # musl dep closure with the heavy lane (attic-substituted), so they compile only their
-  # own scoped test crate.
+  # The light crate-scoped lanes (types/core/storage/container) + the already-warm attic-cached
+  # handlers/server scoped checks. These compile only their own scoped test crate on top of the
+  # attic-substituted dep closure, so they are fast and pack onto the 2 cpu2 runners (ci-3, ci-4,
+  # ~2 at a time). Roughly count-balanced with the cpu4 heavy lane above.
   tests:
     name: "pool/cpu2: ${{ matrix.check }}"
     runs-on: [self-hosted, boatramp-ci, cpu2]
@@ -71,12 +91,8 @@ jobs:
       matrix:
         check:
           - test-lean
-          - test-gdc-target
-          - test-target-plain-wasm
           - test-rawsql-own-confinement
           - test-orm-tenancy
-          - test-handlers-sql
-          - test-ondemand-tls
           - test-tcp-listener
           - test-engine-gates
           - test-session-egress
@@ -88,6 +104,11 @@ jobs:
           - test-name-allowlist-core-authz
           - test-name-allowlist-container
           - test-mut-record-verify
+          - test-mut-gateway-extmethod
+          - test-mut-sysp-core
+          - test-mut-default-scope-core
+          - test-mut-default-scope-storage
+          - test-mut-blob-fault
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
