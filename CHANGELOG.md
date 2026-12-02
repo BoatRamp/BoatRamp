@@ -5,6 +5,22 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [0.77.1] — 2026-12-03
+
+### Fixed
+
+- **CORS for the host-served GraphQL subscription stream.** A browser on another origin can now read a
+  host-served GraphQL subscription (a `run_subscriptions` run-attach stream, or the topic-fan-out
+  graphql-sse path) when the operator lists its origin under `handlers.graphql.cors_allowed_origins` —
+  closing a parity gap with the native stream routes, which already take a `cors_allowed_origins`
+  allowlist. The host answers the `OPTIONS` preflight itself and echoes `Access-Control-Allow-Origin`
+  for a matched origin only (a single `"*"` permits any, still echoed specifically — never literal `*`),
+  always with `Vary: Origin`; `Access-Control-Allow-Credentials` is never set (bearer auth, not cookies).
+  Empty (the default) ⇒ no CORS headers at all (same-origin only), so an existing deploy is byte-for-byte
+  unchanged. Ordinary (non-subscription) GraphQL query/mutation responses are unaffected — the guest
+  handler already sets their CORS. The field reuses the control-plane CORS machinery end-to-end and is
+  covered by preflight/subscription allowed-and-disallowed conformance tests.
+
 ## [0.77.0] — 2026-12-02
 
 ### Added
