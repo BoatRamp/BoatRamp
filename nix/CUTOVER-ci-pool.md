@@ -17,17 +17,18 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
   (blob-confine ×6 + tcp-egress ×5, multi-env), `test-session-egress`, `test-egress-register`,
   `test-tcp-egress` (http-egress ×5 + TLS-wrap ×2 + the opportunistic POSITIVE proof),
   `test-rawsql-own-confinement` (×2), `test-ondemand-tls` (skip_allowlist).
-- **Batch 2 — WIRED + PROVING (focus run 46895371687):** 14 NEW scoped mutation checks grouped one
+- **Batch 2 — PROVEN GREEN (16/16, focus run 46895371687):** 14 NEW scoped mutation checks grouped one
   dep-layer-per-feature-set: `test-mut-gateway-extmethod`, `test-mut-compute-shim`,
   `test-mut-compute-messaging`, `test-mut-issuer-sysp-server`, `test-mut-sysp-core`,
   `test-mut-consumer-scope`, `test-mut-default-scope-{core,server,storage}`, `test-mut-blob-fault`,
   `test-mut-blob-list`, `test-mut-pass`, `test-mut-blob-perproject`, `test-mut-blob-dim0` (reuses the
-  server-union `--lib` dep layer). All dry-run-eval clean + feature/test names source-verified. Light
-  crates green first; heavy server/handlers/node still building at hand-off — **confirm via
-  `gh run view 46895371687 --json conclusion`.**
-- **Name-allowlist slices — WIRED + PROVING:** `test-name-allowlist-server` (`-p boatramp-server
+  server-union `--lib` dep layer). The combined `issuer-trust-gate-mutation,system-principal-gate-mutation`
+  server check and all bare/handlers server groupings compiled + passed.
+- **Name-allowlist slices — PROVEN GREEN:** `test-name-allowlist-server` (`-p boatramp-server
   --features oidc --test name_allowlist_gate`) + `test-token-offline-mint` (`-p boatramp --lib
   token::offline_mint`). The G6 escape-hatch step needs real Postgres → VM tranche.
+- **⇒ ALL of Phase A is now PROVEN on the pool** (the 8 Batch-1 + 16 Batch-2 + the earlier ~22). Next
+  pool run proves them in the REBALANCED full `ci-pool` matrix (and the Phase-B live gates).
 - **LANE REBALANCE — DONE** (`ci-pool.yml`): full matrix grown to all **38** checks, split 19/19
   (heavy-compile → cpu4 max-parallel 2; light/attic-warm → cpu2). Cross-checked 1:1 against flake
   check keys. (Prove with the first post-Batch-2 full `ci-pool` run — warm, both lanes ~balanced.)
