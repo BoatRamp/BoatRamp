@@ -897,6 +897,23 @@
             ];
           };
 
+          # test-cluster grab-bag → the 5 sandbox-safe boatramp-server `conformance` marker gates in ONE
+          # grouped check (shared `-p boatramp-server --features handlers` dep layer, attic-cached from
+          # the compute-shim check). Each is marker-asserted; `--test conformance` + the 5 filters run
+          # them in one invocation. (messaging-stats / tenant-secrets / secret-allowlist / edge-visibility
+          # / graphql-edge-scope — ci.yml 3921-3975.)
+          boatrampMuslConformanceMarkers = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site --nocapture";
+            assertMarkers = [
+              "MESSAGING-STATS TENANT-SCOPED OK"
+              "TENANT SECRETS SCOPED OK"
+              "SECRET ALLOWLIST SCOPED OK"
+              "EDGE VISIBILITY INTERNAL OK"
+              "GRAPHQL EDGE ROUTE-SCOPED OK"
+            ];
+          };
+
           # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
           # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
           # gate + its 3 mutations are new work.
@@ -1709,6 +1726,7 @@
             test-mut-pass = boatrampMuslPassGate;
             test-mut-blob-perproject = boatrampMuslBlobPerProjectGate;
             test-mut-blob-dim0 = boatrampMuslBlobDim0Gate;
+            test-conformance-markers = boatrampMuslConformanceMarkers;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an

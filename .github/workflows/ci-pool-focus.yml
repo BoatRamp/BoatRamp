@@ -27,22 +27,8 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          - test-mut-gateway-extmethod
-          - test-mut-sysp-core
-          - test-mut-default-scope-core
-          - test-mut-default-scope-storage
-          - test-mut-blob-fault
-          - test-mut-default-scope-server
-          - test-mut-compute-shim
-          - test-mut-compute-messaging
-          - test-mut-consumer-scope
-          - test-mut-issuer-sysp-server
-          - test-mut-blob-list
-          - test-mut-pass
-          - test-mut-blob-perproject
-          - test-mut-blob-dim0
-          - test-name-allowlist-server
-          - test-token-offline-mint
+          # Batch 3a: the test-cluster grab-bag's 5 server-conformance marker gates (one grouped check).
+          - test-conformance-markers
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache
