@@ -367,7 +367,9 @@
               mutationEnv ? "",
               mutations ? [ ],
               # Native glibc toolchain instead of the musl cross — for host-toolchain gates.
-              glibc ? false,
+              # NB: NOT named `glibc` — that collides with `pkgs.glibc`, which callPackage would
+              # auto-fill (a derivation) into any direct check-musl.nix call that omits it.
+              useGlibc ? false,
             }:
             pkgs.callPackage ./nix/check-musl.nix {
               inherit
@@ -379,7 +381,7 @@
                 testCountFloor
                 mutationEnv
                 mutations
-                glibc
+                useGlibc
                 ;
               src = workspaceSrc;
               operation = "test";
@@ -523,7 +525,7 @@
           # hosted job runs it on the host on purpose; the glibc=true path mirrors that faithfully.
           # `#[ignore]`d (heavy on-disk battery), run unignored here + marker-asserted.
           boatrampGlibcSlatedbWal = mkMuslScopedTest {
-            glibc = true;
+            useGlibc = true;
             cargoSelect = "-p boatramp-storage --features slatedb --lib";
             testFilter = "empty_tail_wal_object_is_tolerated_and_data_survives -- --ignored --nocapture";
             assertMarker = "EMPTY WAL TAIL RECOVERED OK";

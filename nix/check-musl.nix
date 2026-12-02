@@ -91,18 +91,18 @@
   # via cargo-zigbuild. For the handful of host-toolchain gates (e.g. the SlateDB WAL-recovery
   # battery, which SIGSEGVs on musl teardown and is run on the host on purpose). glibc=false keeps
   # the exact musl/cargo-zigbuild path unchanged.
-  glibc ? false,
+  useGlibc ? false,
 }:
 let
   arch = stdenv.hostPlatform.parsed.cpu.name;
-  target = if glibc then "${arch}-unknown-linux-gnu" else "${arch}-unknown-linux-musl";
+  target = if useGlibc then "${arch}-unknown-linux-gnu" else "${arch}-unknown-linux-musl";
   # Dep-layer and run-stage command verbs: plain `cargo` natively vs `cargo[-]zigbuild` for musl.
   # NB: only the COMMAND lines interpolate these — the `echo ===` lines stay literal
   # "cargo-zigbuild …" so that for glibc=false the `buildPhaseCargoCommand` string is
   # BYTE-IDENTICAL to the pre-glibc version and the ~2.5h attic-cached musl dep/clippy
   # derivations are still cache hits (a text change here would invalidate them → cold rebuild).
-  depVerb = if glibc then "cargo build" else "cargo zigbuild";
-  runBin = if glibc then "cargo" else "cargo-zigbuild";
+  depVerb = if useGlibc then "cargo build" else "cargo zigbuild";
+  runBin = if useGlibc then "cargo" else "cargo-zigbuild";
   scoped = operation == "test" && cargoSelect != null;
 
   commonArgs = {
@@ -113,7 +113,7 @@ let
     # distinct name from its selector.
     pname =
       let
-        libc = if glibc then "glibc" else "musl";
+        libc = if useGlibc then "glibc" else "musl";
       in
       if scoped then "boatramp-${libc}-test-${builtins.hashString "sha1" cargoSelect}" else "boatramp-${libc}-${operation}";
     version = "0.1.0";
@@ -126,7 +126,7 @@ let
       cmake
       nasm
     ]
-    ++ lib.optionals (!glibc) [
+    ++ lib.optionals (!useGlibc) [
       cargo-zigbuild
       zig
     ];
