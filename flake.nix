@@ -980,6 +980,26 @@
             }) [ "NO_FALLBACK" "REVERSE_PRECEDENCE" "WRITE_SECONDARY" "FALLBACK_ON_ERROR" "ALLOW_CP_FALLBACK" "PRUNE_ANYWAY" "REWRITE_KEY" "MAPPED_FALLBACK" ];
           };
 
+          # test-cluster grab-bag → the remaining sandbox-safe crane gates (Batch 3c, non-timing).
+          # managed-db declaration (#501): node, sql-postgres is compile-only (no real PG). + its authz
+          # axis (#501 Stage B): a boatramp-types pure gate (publisher refused / admin allowed).
+          boatrampMuslManagedDbDeclare = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-node --features sql-postgres,handlers --lib";
+            testFilter = "managed_db_declaration_scoped_gate -- --nocapture";
+            assertMarker = "MANAGED-DB DECLARATION SCOPED OK";
+          };
+          boatrampMuslManagedDbAuthz = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --lib";
+            testFilter = "databases_surface_is_project_admin_not_publisher -- --nocapture";
+          };
+          # B10 async-lane sharding battery (8 gates, marker ASYNC-SHARD NODE-LOSS OK) — reuses the
+          # attic-cached `-p boatramp-server --features handlers` dep layer.
+          boatrampMuslAsyncShardB10 = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers --lib";
+            testFilter = "b10_async_shard_tests -- --nocapture";
+            assertMarker = "ASYNC-SHARD NODE-LOSS OK";
+          };
+
           # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
           # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
           # gate + its 3 mutations are new work.
@@ -1800,6 +1820,9 @@
             test-mut-blob-migrate = boatrampGlibcBlobMigrateGate;
             test-mut-blob-drain = boatrampGlibcBlobDrainGate;
             test-mut-blob-fallback = boatrampGlibcBlobFallbackGate;
+            test-managed-db-declare = boatrampMuslManagedDbDeclare;
+            test-managed-db-authz = boatrampMuslManagedDbAuthz;
+            test-async-shard-b10 = boatrampMuslAsyncShardB10;
 
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
