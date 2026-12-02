@@ -34,8 +34,9 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
   has-teeth gates (s3-ingress + blob-upload musl, s3-sealed-cred/blob-migrate/blob-drain/blob-fallback
   glibc — run 46933973750, exercises the mutationsFull NAME-encoded + useGlibc paths); 3c managed-db
   declaration + authz + async-shard B10 (run 46935164703). The full `ci-pool` matrix is now grown to **48
-  checks (24 cpu4 / 24 cpu2)** incl. all Batch 3 — cross-checked 1:1 vs flake keys; the next full run is
-  the definitive in-matrix proof.
+  checks (24 cpu4 / 24 cpu2)** incl. all Batch 3 — cross-checked 1:1 vs flake keys. **The full 48-check
+  rebalanced `ci-pool` matrix is PROVEN GREEN 48/48 (run 46935781197)** — the definitive in-matrix proof
+  of the whole migration.
 - **test-cluster LEFTOVERS (need small ci-pool-phaseb enhancements — next pass):** `deploy_does_not_stall_healthz_on_a_single_worker`
   (#499, `-p boatramp-server --features handlers --test conformance`, marker DEPLOY DOES-NOT-STALL-HEALTHZ
   OK, TIMING + a `BOATRAMP_499_INLINE_COMPILE_MUTATION=1` must-fail mutation → phaseb needs an optional
