@@ -2,9 +2,9 @@
 # ~10 min instead of waiting out the full ~18-check cpu2 serialization. Delete after the long tail
 # is banked green; the full matrix lives in ci-pool.yml.
 #
-# CURRENT BATCH: the mutation "has-teeth" guards added to the already-green Phase-A checks (no
-# dep-layer change → the base is attic-cached, only the mutation re-runs are new). Proving the
-# generalized mutationEnv/mutationsFull seam before building the heavier new-dep-layer checks.
+# CURRENT BATCH: the NEW-dep-layer *-gate-mutation checks + name-allowlist slices (Batch 2). Each
+# builds its own scoped dep layer (several are wasmtime-heavy first-time, then attic-cached); fail-fast
+# off so one cycle surfaces every failing check at once.
 name: ci-pool-focus
 
 on:
@@ -27,14 +27,22 @@ jobs:
       max-parallel: 2
       matrix:
         check:
-          - test-handlers-sql
-          - test-tcp-listener
-          - test-engine-gates
-          - test-session-egress
-          - test-egress-register
-          - test-tcp-egress
-          - test-rawsql-own-confinement
-          - test-ondemand-tls
+          - test-mut-gateway-extmethod
+          - test-mut-sysp-core
+          - test-mut-default-scope-core
+          - test-mut-default-scope-storage
+          - test-mut-blob-fault
+          - test-mut-default-scope-server
+          - test-mut-compute-shim
+          - test-mut-compute-messaging
+          - test-mut-consumer-scope
+          - test-mut-issuer-sysp-server
+          - test-mut-blob-list
+          - test-mut-pass
+          - test-mut-blob-perproject
+          - test-mut-blob-dim0
+          - test-name-allowlist-server
+          - test-token-offline-mint
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache
