@@ -1,0 +1,13 @@
+name: pool KVM diag
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  kvm-diag:
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    steps:
+      - name: KVM host diagnostic
+        run: |
+          echo "=== uname ==="; uname -r
+          echo "=== kvm modules ==="; lsmod | grep -i kvm || echo NO-KVM-MODULE
+          echo "=== /dev/kvm ==="; ls -l /dev/kvm || echo NO-DEV-KVM
+          echo "=== dmesg kvm ==="; dmesg 2>/dev/null | grep -i kvm | tail -5 || echo "(no dmesg access)"
