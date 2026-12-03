@@ -3670,9 +3670,22 @@ pub(crate) fn cors_matched_origin(allowed: &[String], req_headers: &HeaderMap) -
 /// Echo `Access-Control-Allow-Origin` (+ append `Vary: Origin`) onto an actual
 /// (non-preflight) response for a `cors_matched_origin`. `None` ⇒ nothing is set,
 /// so a disallowed/absent origin gets no `Access-Control-*` header and the
-/// browser blocks the cross-origin read. Never emits `*` and never sets
-/// `Access-Control-Allow-Credentials`.
-pub(crate) fn cors_apply_actual(response: &mut Response, origin: Option<&str>) {
+/// browser blocks the cross-origin read. `allow_credentials` (opt-in; the
+/// control-plane API always passes `false`) additionally emits
+/// `Access-Control-Allow-Credentials: true` — but ONLY when the echoed `origin`
+/// is a genuine specific value, never literal `*`. `origin` is ordinarily always
+/// specific (`cors_matched_origin` echoes the caller's own `Origin` header, never
+/// the allowlist's `*` sentinel) — the `!= "*"` check is a defense-in-depth
+/// backstop against a crafted literal `Origin: *` request header (no real browser
+/// ever sends one) hitting a `["*"]` allowlist, which would otherwise pair
+/// `ACAO: *` with `ACAC: true`: the one combination the Fetch spec disallows for a
+/// credentialed request (browsers already refuse to honor it, but it's
+/// scanner-flaggable audit noise worth never emitting in the first place).
+pub(crate) fn cors_apply_actual(
+    response: &mut Response,
+    origin: Option<&str>,
+    allow_credentials: bool,
+) {
     if let Some(origin) = origin {
         let headers = response.headers_mut();
         set_header(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -3681,6 +3694,9 @@ pub(crate) fn cors_apply_actual(response: &mut Response, origin: Option<&str>) {
         if let Ok(value) = HeaderValue::from_str("Origin") {
             headers.append(header::VARY, value);
         }
+        if allow_credentials && origin != "*" {
+            set_header(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+        }
     }
 }
 
@@ -3688,12 +3704,23 @@ pub(crate) fn cors_apply_actual(response: &mut Response, origin: Option<&str>) {
 /// advertising `allow_methods`. For an allowlisted `Origin` it echoes
 /// `Access-Control-Allow-Origin` + `Vary: Origin` + the allow-methods/-headers +
 /// max-age; a disallowed/absent origin gets a bare `204` with **no**
-/// `Access-Control-*` headers. Shared by the control-plane middleware and the
+/// `Access-Control-*` headers. `allow_credentials` (opt-in; the control-plane API
+/// always passes `false`) additionally echoes `Access-Control-Allow-Credentials:
+/// true` for a matched origin ONLY — never alongside an unmatched/absent origin.
+/// `origin` is ordinarily always a genuine specific value (`cors_matched_origin`
+/// echoes the caller's own `Origin` header, never the allowlist's `*` sentinel);
+/// the extra `!= "*"` check is a defense-in-depth backstop against a crafted
+/// literal `Origin: *` request header (no real browser ever sends one) hitting a
+/// `["*"]` allowlist, which would otherwise pair `ACAO: *` with `ACAC: true` — the
+/// one combination the Fetch spec disallows for a credentialed request (browsers
+/// already refuse to honor it, but it's scanner-flaggable audit noise worth never
+/// emitting in the first place). Shared by the control-plane middleware and the
 /// native-stream serving path so there is one audited preflight builder.
 pub(crate) fn cors_preflight_response(
     allowed: &[String],
     req_headers: &HeaderMap,
     allow_methods: &str,
+    allow_credentials: bool,
 ) -> Response {
     let origin = cors_matched_origin(allowed, req_headers);
     // Echo the browser's requested headers when present, else our known set.
@@ -3715,6 +3742,9 @@ pub(crate) fn cors_preflight_response(
             &allow_headers,
         );
         set_header(headers, header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE);
+        if allow_credentials && origin != "*" {
+            set_header(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+        }
     }
     response
 }
@@ -3736,11 +3766,13 @@ async fn cors(
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     if is_preflight {
-        return cors_preflight_response(&allowed.0, request.headers(), CORS_ALLOW_METHODS);
+        return cors_preflight_response(&allowed.0, request.headers(), CORS_ALLOW_METHODS, false);
     }
     let origin = cors_matched_origin(&allowed.0, request.headers());
     let mut response = next.run(request).await;
-    cors_apply_actual(&mut response, origin.as_deref());
+    // The control-plane API authenticates with a Bearer token (not cookies), so credentials are
+    // never enabled here — see `ServerOptions::cors_allowed_origins`.
+    cors_apply_actual(&mut response, origin.as_deref(), false);
     response
 }
 

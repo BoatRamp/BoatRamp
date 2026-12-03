@@ -1228,6 +1228,7 @@ async fn serve_resolved(
                     &stream.cors_allowed_origins,
                     request.headers(),
                     CORS_STREAM_ALLOW_METHODS,
+                    stream.cors_allow_credentials,
                 ),
                 &vary,
             );
@@ -1290,7 +1291,11 @@ async fn serve_resolved(
                         preview,
                     )
                     .await;
-                    cors_apply_actual(&mut response, cors_origin.as_deref());
+                    cors_apply_actual(
+                        &mut response,
+                        cors_origin.as_deref(),
+                        stream.cors_allow_credentials,
+                    );
                     return apply_vary(response, &vary);
                 }
                 // Pull the owned bits the serve + authz need from the request: `&Request` is not
@@ -1331,7 +1336,11 @@ async fn serve_resolved(
                     connect_stream_wire,
                 )
                 .await;
-                cors_apply_actual(&mut response, cors_origin.as_deref());
+                cors_apply_actual(
+                    &mut response,
+                    cors_origin.as_deref(),
+                    stream.cors_allow_credentials,
+                );
                 return apply_vary(response, &vary);
             }
             // A stream route on a site with handlers disabled / no runtime

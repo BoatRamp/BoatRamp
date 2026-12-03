@@ -258,11 +258,22 @@ blocked by default (same-origin only). List the calling origins in
 Each entry is an exact `scheme://host[:port]` origin. The host answers the preflight
 `OPTIONS` itself and echoes `Access-Control-Allow-Origin` for a **matched** origin
 only (a non-allowlisted origin gets nothing), always with `Vary: Origin` so a cache
-never serves one origin's response to another. `Access-Control-Allow-Credentials` is
-**never** set (stream auth is a bearer token, not a cookie), and a single `"*"` entry
-permits any origin but is still echoed back specifically — never literal `*`-with-
-credentials. The allowlist is config, never request-derived. Empty (the default) ⇒
-no CORS headers at all, so an existing deploy is byte-for-byte unchanged.
+never serves one origin's response to another. A single `"*"` entry permits any
+origin but is still echoed back specifically — never literal `*`. By default
+`Access-Control-Allow-Credentials` is not set (bearer-token auth, not cookies); for
+a cookie-auth (`credentials: "include"`) browser client, also set
+`cors_allow_credentials: true`:
+
+```ron
+( route: "/live/inbox", topics: ["bus:inbox.presence"],
+  cors_allowed_origins: ["https://app.example.com"],
+  cors_allow_credentials: true ),
+```
+
+— emitted only alongside the specific echoed origin, never with `*`. It's opt-in
+(default `false`) because a credentialed cross-origin grant is materially bigger than
+a bearer-only allowlist. The allowlist is config, never request-derived. Empty (the
+default) ⇒ no CORS headers at all, so an existing deploy is byte-for-byte unchanged.
 
 ### Per-subscriber scoped streams (`authz`)
 

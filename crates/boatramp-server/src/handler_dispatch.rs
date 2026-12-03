@@ -152,6 +152,7 @@ pub(super) async fn dispatch_handler(
                 &gql.cors_allowed_origins,
                 request.headers(),
                 CORS_STREAM_ALLOW_METHODS,
+                gql.cors_allow_credentials,
             );
         }
         // GraphiQL explorer: a browser GET (Accept: text/html) gets the IDE, which posts
@@ -345,7 +346,11 @@ pub(super) async fn dispatch_handler(
                             inner, project, &run_scope, &run_id, after_seq, client_ip,
                         )
                         .await;
-                        cors_apply_actual(&mut response, cors_origin.as_deref());
+                        cors_apply_actual(
+                            &mut response,
+                            cors_origin.as_deref(),
+                            gql.cors_allow_credentials,
+                        );
                         return response;
                     }
                     // GraphQL subscription: serve it as a graphql-sse event stream,
@@ -390,7 +395,11 @@ pub(super) async fn dispatch_handler(
                                 preview,
                             )
                             .await;
-                            cors_apply_actual(&mut response, cors_origin.as_deref());
+                            cors_apply_actual(
+                                &mut response,
+                                cors_origin.as_deref(),
+                                gql.cors_allow_credentials,
+                            );
                             return response;
                         }
                     }

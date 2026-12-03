@@ -5900,11 +5900,13 @@ fn base64_encode_bytes(bytes: &[u8]) -> String {
 const STREAM_CORS_ORIGIN: &str = "https://app.example.com";
 
 /// Build a router serving an SSE stream at `/_sites/blog/events` over `orders/created`, with the
-/// given per-stream CORS `allowlist`. Returns the app (one-shot) plus the `LogMessaging` handle so a
-/// test can publish into the fan-out. Mirrors `stream_route_fans_out_text_and_binary_events`.
+/// given per-stream CORS `allowlist` and `allow_credentials` (`StreamConfig::cors_allow_credentials`).
+/// Returns the app (one-shot) plus the `LogMessaging` handle so a test can publish into the fan-out.
+/// Mirrors `stream_route_fans_out_text_and_binary_events`.
 #[cfg(feature = "handlers")]
 async fn stream_cors_app(
     allowlist: &[&str],
+    allow_credentials: bool,
 ) -> (
     axum::Router,
     std::sync::Arc<boatramp_core::messaging::LogMessaging>,
@@ -5924,6 +5926,7 @@ async fn stream_cors_app(
                 StreamConfig::builder("/events")
                     .topics(vec!["orders/created".to_string()])
                     .cors_allowed_origins(allowlist.iter().map(|s| (*s).to_string()).collect())
+                    .cors_allow_credentials(allow_credentials)
                     .build(),
             ],
             ..Default::default()
@@ -5976,7 +5979,7 @@ fn stream_cors_vary_has_origin(headers: &axum::http::HeaderMap) -> bool {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_cors_preflight_from_allowed_origin() {
-    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN]).await;
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
 
     let req = stream_cors_conn(
         Request::builder()
@@ -6013,7 +6016,7 @@ async fn stream_cors_preflight_from_allowed_origin() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_cors_preflight_from_disallowed_origin_gets_no_headers() {
-    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN]).await;
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
 
     let req = stream_cors_conn(
         Request::builder()
@@ -6041,7 +6044,7 @@ async fn stream_cors_preflight_from_disallowed_origin_gets_no_headers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_cors_sse_get_echoes_allowed_origin_and_streams() {
     use std::time::Duration;
-    let (app, log) = stream_cors_app(&[STREAM_CORS_ORIGIN]).await;
+    let (app, log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
 
     let req = stream_cors_conn(
         Request::builder()
@@ -6088,7 +6091,7 @@ async fn stream_cors_sse_get_echoes_allowed_origin_and_streams() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_cors_sse_get_from_disallowed_origin_gets_no_headers() {
-    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN]).await;
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
 
     let req = stream_cors_conn(
         Request::builder()
@@ -6122,7 +6125,7 @@ async fn stream_cors_sse_get_from_disallowed_origin_gets_no_headers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_cors_off_by_default_no_headers() {
     // GET with an Origin but no allowlist → served, no CORS headers.
-    let (app, _log) = stream_cors_app(&[]).await;
+    let (app, _log) = stream_cors_app(&[], false).await;
     let req = stream_cors_conn(
         Request::builder()
             .method("GET")
@@ -6147,7 +6150,7 @@ async fn stream_cors_off_by_default_no_headers() {
     );
 
     // OPTIONS preflight with no allowlist → not short-circuited (no CORS headers).
-    let (app2, _log2) = stream_cors_app(&[]).await;
+    let (app2, _log2) = stream_cors_app(&[], false).await;
     let req2 = stream_cors_conn(
         Request::builder()
             .method("OPTIONS")
@@ -6165,6 +6168,160 @@ async fn stream_cors_off_by_default_no_headers() {
     );
 }
 
+// ---- Opt-in credentialed CORS for native streams (StreamConfig::cors_allow_credentials) ----
+//
+// A cookie-auth (`credentials: "include"`) SPA needs `Access-Control-Allow-Credentials: true` on
+// BOTH the preflight and the actual response before the browser lets a credentialed cross-origin
+// request through. Opt-in, default `false` (asserted above by every `stream_cors_app(..., false)`
+// case, none of which ever carries `ACAC`); with the flag `true` it is emitted alongside the
+// SPECIFIC echoed origin only (never `*`).
+
+/// With `cors_allow_credentials: true`, the preflight `OPTIONS` from an allowed origin carries
+/// `Access-Control-Allow-Credentials: true` alongside the specific echoed origin + `Vary: Origin`.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_preflight_from_allowed_origin_sets_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], true).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// With `cors_allow_credentials: true`, the actual SSE `GET` response from an allowed origin also
+/// carries `Access-Control-Allow-Credentials: true` alongside the echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_sse_get_echoes_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], true).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+        "true"
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// With the flag at its default `false`, the preflight + actual response for an allowed origin
+/// carry NO `Access-Control-Allow-Credentials` — the v0.77.1 behavior, unchanged.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_default_false_omits_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+    let req2 = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+}
+
+/// Security hardening: a `["*"]` allowlist + `cors_allow_credentials: true`, hit with a CRAFTED
+/// literal `Origin: *` request header (no real browser ever sends one — a genuine browser origin
+/// is always `scheme://host[:port]` or `null`), must NEVER pair `ACAC: true` with `ACAO: *` — the
+/// one combination the Fetch spec disallows for a credentialed request. `ACAO: *` is still echoed
+/// (that pre-existing echo-the-caller's-literal-origin behavior is unchanged); only the NEW `ACAC`
+/// emission is guarded off when the echoed origin is literal `*`. Covers both the preflight and
+/// the actual response.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_literal_wildcard_origin_never_gets_acac() {
+    let (app, _log) = stream_cors_app(&["*"], true).await;
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = stream_cors_app(&["*"], true).await;
+    let req2 = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "*")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+}
+
 // ---- CORS for the host-served GraphQL subscription SSE stream
 // (HandlerGraphqlConfig::cors_allowed_origins) ----
 //
@@ -6178,10 +6335,12 @@ const GRAPHQL_CORS_ORIGIN: &str = "https://app-dev.example";
 
 /// Build a router serving a `/graphql` handler (topic-fan-out subscriptions, same fixture as
 /// `graphql_subscription_scope_is_project_qualified_and_isolates_foreign_tenants`), with the given
-/// per-endpoint CORS `allowlist`. Mirrors `stream_cors_app`.
+/// per-endpoint CORS `allowlist` and `allow_credentials`
+/// (`HandlerGraphqlConfig::cors_allow_credentials`). Mirrors `stream_cors_app`.
 #[cfg(feature = "handlers")]
 async fn graphql_cors_app(
     allowlist: &[&str],
+    allow_credentials: bool,
 ) -> (
     axum::Router,
     std::sync::Arc<boatramp_core::messaging::LogMessaging>,
@@ -6265,6 +6424,7 @@ async fn graphql_cors_app(
                                 .iter()
                                 .map(|s| (*s).to_string())
                                 .collect(),
+                            cors_allow_credentials: allow_credentials,
                             ..Default::default()
                         }))
                         .build(),
@@ -6297,7 +6457,7 @@ fn graphql_cors_conn(mut req: Request<Body>) -> Request<Body> {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphql_cors_preflight_from_allowed_origin() {
-    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
 
     let req = graphql_cors_conn(
         Request::builder()
@@ -6328,7 +6488,7 @@ async fn graphql_cors_preflight_from_allowed_origin() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphql_cors_preflight_from_disallowed_origin_gets_no_headers() {
-    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
 
     let req = graphql_cors_conn(
         Request::builder()
@@ -6355,7 +6515,7 @@ async fn graphql_cors_preflight_from_disallowed_origin_gets_no_headers() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphql_cors_subscription_echoes_allowed_origin() {
-    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
 
     let req = graphql_cors_conn(
         Request::builder()
@@ -6392,7 +6552,7 @@ async fn graphql_cors_subscription_echoes_allowed_origin() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphql_cors_subscription_from_disallowed_origin_gets_no_headers() {
-    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN]).await;
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
 
     let req = graphql_cors_conn(
         Request::builder()
@@ -6413,6 +6573,121 @@ async fn graphql_cors_subscription_from_disallowed_origin_gets_no_headers() {
         !response
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+// ---- Opt-in credentialed CORS for the GraphQL subscription stream
+// (HandlerGraphqlConfig::cors_allow_credentials) ----
+//
+// Capability parity with the native-stream credentialed CORS above: a cookie-auth SPA
+// subscribing to `/graphql` needs `Access-Control-Allow-Credentials: true` on both the preflight
+// and the subscription response, or the browser blocks even the preflight. Opt-in, default
+// `false` (asserted above by every `graphql_cors_app(..., false)` case, none of which ever
+// carries `ACAC`).
+
+/// With `cors_allow_credentials: true`, the preflight `OPTIONS` to `/graphql` from an allowed
+/// origin carries `Access-Control-Allow-Credentials: true` alongside the specific echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_preflight_from_allowed_origin_sets_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], true).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// With `cors_allow_credentials: true`, the actual subscription response from an allowed origin
+/// also carries `Access-Control-Allow-Credentials: true` alongside the echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_subscription_echoes_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], true).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+        "true"
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// With the flag at its default `false`, the preflight + subscription response for an allowed
+/// origin carry NO `Access-Control-Allow-Credentials` — the v0.77.1 behavior, unchanged.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_default_false_omits_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+    let req2 = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
     );
 }
 

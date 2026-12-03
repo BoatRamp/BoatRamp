@@ -1947,17 +1947,32 @@ pub struct StreamConfig {
     /// (the default) ⇒ **no CORS headers at all** (same-origin only), so an existing deploy is
     /// byte-for-byte unchanged. The host answers the preflight `OPTIONS` itself and echoes
     /// `Access-Control-Allow-Origin` for a matched origin ONLY — a non-allowlisted origin gets
-    /// nothing, and `Access-Control-Allow-Credentials` is never set (bearer-token auth, not cookies).
-    /// The allowlist is config, never request-derived.
+    /// nothing. By default `Access-Control-Allow-Credentials` is never set (bearer-token auth, not
+    /// cookies); see [`Self::cors_allow_credentials`] to opt in for a cookie-auth client. The
+    /// allowlist is config, never request-derived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cors_allowed_origins: Vec<String>,
+    /// **Opt-in: also emit `Access-Control-Allow-Credentials: true`** alongside the echoed origin
+    /// above, for a cookie-auth (`credentials: "include"`) browser client. A browser requires
+    /// `Access-Control-Allow-Credentials: true` on BOTH the preflight and the actual response before
+    /// it will let a credentialed cross-origin request through — without it, the browser blocks even
+    /// the `OPTIONS` preflight. This is safe to set `true` precisely because `cors_allowed_origins`
+    /// never echoes literal `*` alongside it: the matched-origin machinery always echoes the
+    /// specific caller origin (even for a `"*"` allowlist entry), and `Access-Control-Allow-Credentials`
+    /// is only ever emitted alongside that specific echoed origin — the one combination the Fetch spec
+    /// permits for a credentialed request. **Default `false`** (today's behavior, byte-for-byte
+    /// unchanged) — credentialed cross-origin is a materially bigger trust grant than a bearer-only
+    /// allowlist (a matched origin's cookies ride along), so it is opt-in even when
+    /// `cors_allowed_origins` is already set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cors_allow_credentials: bool,
 }
 
 impl StreamConfig {
     /// Start building a stream config from its required core — the route it is served at.
     /// Every other field defaults (no topics, SSE not WebSocket, no `publish_topic`, no
-    /// `authz`, no CORS allowlist) and is set with the returned [`StreamConfigBuilder`]'s
-    /// methods. This is the supported construction path: `StreamConfig` is
+    /// `authz`, no CORS allowlist, no credentialed CORS) and is set with the returned
+    /// [`StreamConfigBuilder`]'s methods. This is the supported construction path: `StreamConfig` is
     /// `#[non_exhaustive]`, so a downstream crate cannot (and need not) use a struct literal,
     /// and a field added in a later release stays a non-breaking change.
     ///
@@ -1983,6 +1998,7 @@ impl StreamConfig {
                 publish_topic: None,
                 authz: None,
                 cors_allowed_origins: Vec::new(),
+                cors_allow_credentials: false,
             },
         }
     }
@@ -2026,6 +2042,13 @@ impl StreamConfigBuilder {
     #[must_use]
     pub fn cors_allowed_origins(mut self, cors_allowed_origins: Vec<String>) -> Self {
         self.inner.cors_allowed_origins = cors_allowed_origins;
+        self
+    }
+    /// Opt in to `Access-Control-Allow-Credentials: true` for a cookie-auth cross-origin client.
+    /// Default `false`; see [`StreamConfig::cors_allow_credentials`].
+    #[must_use]
+    pub fn cors_allow_credentials(mut self, cors_allow_credentials: bool) -> Self {
+        self.inner.cors_allow_credentials = cors_allow_credentials;
         self
     }
     /// Finish building the [`StreamConfig`].
@@ -2817,11 +2840,29 @@ pub struct HandlerGraphqlConfig {
     /// cache-safe). Empty (the default) ⇒ **no CORS headers at all** (same-origin only), so an
     /// existing deploy is byte-for-byte unchanged. The host answers the preflight `OPTIONS`
     /// itself and echoes `Access-Control-Allow-Origin` for a matched origin ONLY — a
-    /// non-allowlisted origin gets nothing, and `Access-Control-Allow-Credentials` is never set
-    /// (bearer-token auth, not cookies). The allowlist is config, never request-derived. Does
-    /// not affect ordinary (non-subscription) GraphQL query/mutation requests.
+    /// non-allowlisted origin gets nothing. By default `Access-Control-Allow-Credentials` is
+    /// never set (bearer-token auth, not cookies); see [`Self::cors_allow_credentials`] to opt in
+    /// for a cookie-auth client. The allowlist is config, never request-derived. Does not affect
+    /// ordinary (non-subscription) GraphQL query/mutation requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cors_allowed_origins: Vec<String>,
+    /// **Opt-in: also emit `Access-Control-Allow-Credentials: true`** alongside the echoed origin
+    /// above, for a cookie-auth (`credentials: "include"`) browser client subscribing to the
+    /// host-served GraphQL stream. A browser requires `Access-Control-Allow-Credentials: true` on
+    /// BOTH the preflight and the actual (graphql-sse) response before it will let a credentialed
+    /// cross-origin subscription through — without it, the browser blocks even the `OPTIONS`
+    /// preflight, and setting `cors_allowed_origins` alone on a cookie-auth SPA breaks its
+    /// credentialed queries once the host preflight takes over `/graphql`. This is safe to set
+    /// `true` precisely because `cors_allowed_origins` never echoes literal `*` alongside it: the
+    /// matched-origin machinery always echoes the specific caller origin (even for a `"*"`
+    /// allowlist entry), and `Access-Control-Allow-Credentials` is only ever emitted alongside
+    /// that specific echoed origin — the one combination the Fetch spec permits for a
+    /// credentialed request. **Default `false`** (today's behavior, byte-for-byte unchanged) —
+    /// credentialed cross-origin is a materially bigger trust grant than a bearer-only allowlist
+    /// (a matched origin's cookies ride along), so it is opt-in even when `cors_allowed_origins`
+    /// is already set. Mirrors [`StreamConfig::cors_allow_credentials`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cors_allow_credentials: bool,
 }
 
 /// The declarative GraphQL data connector's configuration (see
