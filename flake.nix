@@ -2704,11 +2704,6 @@
                 pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
                 my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
 
-                # DIAGNOSTIC (temporary): dump what this harness binary actually thinks it has
-                # compiled in, before trusting any name-filter run — a feature/cfg mismatch
-                # between this build and ci.yml's would show up here first.
-                print(machine.succeed("kvsql-storage-pg --list 2>&1"))
-
                 def check_red(mut, names, binname, env, envname):
                     cmd = (
                         f"{envname}={env} BOATRAMP_KVSQL_MUTATION={mut} "

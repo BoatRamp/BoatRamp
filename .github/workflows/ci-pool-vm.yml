@@ -53,9 +53,17 @@ jobs:
           # dmesg "Hypervisor detected: KVM") before the rest of the VM tranche was wired.
           - tunnel-tun
           # STEP 2 — the real-DB tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)"),
-          # wired one at a time now that /dev/kvm is proven. kv-sql-backend first: real
-          # Postgres + MySQL live batteries + their anti-hollow mutation loops.
+          # wired one at a time now that /dev/kvm is proven. kv-sql-backend: real Postgres +
+          # MySQL live batteries + their anti-hollow mutation loops. Approach decision
+          # (control-8a, 2026-12-03): STAY on this hermetic-VM path, not a re-point of the
+          # hosted `services:` jobs onto the pool's docker-labeled runners — the pool's 4
+          # runner agents share ONE persistent VM, so a re-pointed job's FIXED host ports
+          # (ci.yml's `5432:5432`/`3306:3306`) would collide across concurrent runs; each
+          # mkBoatrampVmTest boot gets its own private netns, immune by construction.
           - test-kv-sql-backend
+          # orm-tenancy-sqlx: the ORM/RLS/migrate live-DB tranche (16 ci.yml steps, byte-
+          # faithful — test names, feature sets, "N passed" counts, every marker).
+          - test-orm-tenancy-sqlx
     steps:
       - uses: actions/checkout@v5
 
