@@ -1,0 +1,77 @@
+# PLAN-ci-nix-native Phase B — the VM-TRANCHE merge gates on the self-hosted `boatramp-ci`
+# pool's `kvm`-labeled runner(s): nixosTest-based `mkBoatrampVmTest` checks (nix/vmtest.nix) —
+# real-DB/docker/NixOS-VM gates that cannot be crane checks because they need a booted kernel.
+# Distinct from `ci-pool-phaseb.yml`, which runs the impure LIVE-SEAM gates directly on the
+# runner (sockets/process-spawns, no VM). jwk decision (2026-12-03): ALL boatramp gates,
+# including this privileged VM tranche, run on the private self-hosted pool rather than
+# GitHub-hosted — so this workflow targets the pool's `kvm`-labeled runner(s), never
+# `ubuntu-latest`.
+#
+# STEP 1 (de-risk before wiring the rest): wire ONLY the cheapest `mkBoatrampVmTest` gate —
+# `tunnel-tun` (a single VM, no sidecar nodes, the boatramp service disabled; already PROVEN
+# on hosted `ubuntu-latest` via preflight-matrix.yml) — to confirm /dev/kvm passes through
+# end to end into the pool's nix sandbox for this harness, before wiring the rest of the VM
+# tranche (test-orm-tenancy-sqlx, test-kv-sql-backend, the `boatramp-docker` tests, the
+# PG/MySQL anti-hollow mutation jobs, the name-allowlist G6 PG step — see
+# nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)"). Grow the matrix below only once this is
+# confirmed green on a kvm-labeled runner.
+#
+# KVM mechanics (why a bad device/feature config fails LOUD, not as a silent slow TCG
+# fallback): nixpkgs' VM-test derivations declare `requiredSystemFeatures = [ "kvm" ]`. Nix
+# bind-mounts the host's real /dev/kvm into the sandboxed build for such a derivation ONLY IF
+# the local machine's `system-features` (control-8a's nix.conf on the kvm-labeled runner) also
+# declares `kvm` — so a missing/misconfigured passthrough fails the build outright (a
+# "feature ... required" scheduling error, or QEMU's "Could not access KVM kernel module"),
+# never a silent green on software emulation.
+name: ci-pool-vm
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [feat/ci-cutover]
+    paths: [.github/workflows/ci-pool-vm.yml]
+
+concurrency:
+  group: ci-pool-vm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vm-gate:
+    name: "pool/kvm: ${{ matrix.check }}"
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          # STEP 1 ONLY — the cheapest mkBoatrampVmTest gate (single VM, no sidecar nodes,
+          # the boatramp service disabled). Proves /dev/kvm end to end before the rest of
+          # the VM tranche is wired (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)").
+          - tunnel-tun
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Confirm /dev/kvm + the nix "kvm" system-feature on this runner
+        run: |
+          test -e /dev/kvm && ls -l /dev/kvm \
+            || { echo "::error::no /dev/kvm on this kvm-labeled runner — infra-side device passthrough (control-8a)" >&2; exit 1; }
+          nix show-config | grep -E '^system-features' | tee /dev/stderr \
+            | grep -qw kvm \
+            || { echo "::error::nix system-features on this runner does not advertise 'kvm' — the sandboxed VM-test build cannot get /dev/kvm (control-8a)" >&2; exit 1; }
+
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Build the ${{ matrix.check }} VM-test crane check
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.${{ matrix.check }}"
+
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            [ -n "$paths" ] && attic push boatramp $paths || true
+          fi
