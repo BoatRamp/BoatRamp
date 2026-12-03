@@ -112,6 +112,22 @@ jobs:
             buildargs: "-p boatramp-server --features handlers,compression --test connect_client_server_stream_live"
             flags: "-- --include-ignored --nocapture"
             markers: "CONNECT CLIENT SERVER-STREAM LIVE OK"
+          # test-cluster's CORE raft-timing suite (ci.yml ~3872-3873, "Test (raft + http)" --
+          # the bare, unfiltered `-p boatramp-cluster --features raft,http` run). The one part of
+          # test-cluster NOT already covered by a crane marker/mutation check (those re-run
+          # NAMED sub-gates; this is the WHOLE in-process 3-node raft suite, incl. the
+          # cluster_purge convergence-poll family -- 1s->10s->60s budget history, see
+          # nix/CUTOVER-ci-pool.md). jwk decision (2026-12-03): ALL-on-pool, including
+          # test-cluster -- this gate is the first real-contention proof for that call. No fixed
+          # passcount (ci.yml itself asserts only the bare exit code, not a count; the crate's
+          # #[test] count will drift) -- `minpassed` (below) is a loose anti-silent-drop floor
+          # (62 #[test]/#[tokio::test] attrs in the crate at last count; not all are raft,http-
+          # gated, so the floor is set well under that, not an exact count).
+          - gate: cluster-raft-suite
+            buildargs: "-p boatramp-cluster --features raft,http"
+            flags: ""
+            minpassed: "40"
+            markers: ""
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
         run: |
@@ -149,18 +165,66 @@ jobs:
           log="${{ matrix.gate }}.log"
           # The dev shell puts cargo-zigbuild + zig + the musl std on PATH; run the SHIPPED musl target,
           # exactly as the hosted live-gate-* jobs do, but directly on an uncontended runner.
+          #
+          # BUILD/BOOT-vs-MEASUREMENT split (control-8a's durable approach, 2026-12-03): the
+          # compile is cached/attic-warm and NOT timing-sensitive -- it can run off-lane on any
+          # contended core. Only the actual test RUN (process boot + the timing-sensitive
+          # assertions) needs the isolated/pinned lane. Splitting into two `::group::`s (each
+          # with its own wall-clock, printed as a greppable `GATE_TIMING` line) makes that split
+          # a first-class per-gate number instead of one opaque combined duration -- the datum
+          # control-8a needs to size the pinned-lane layout.
+          echo "::group::build (${{ matrix.gate }})"
+          build_start=$(date +%s)
+          nix develop -c bash -c \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl ${{ matrix.buildargs }} --no-run' \
+            2>&1 | tee "$log.build"
+          build_rc=$?
+          build_end=$(date +%s)
+          echo "::endgroup::"
+          build_seconds=$((build_end - build_start))
+          echo "GATE_TIMING gate=${{ matrix.gate }} phase=build seconds=${build_seconds}"
+          if [ "$build_rc" -ne 0 ]; then
+            echo "::error::${{ matrix.gate }} live gate failed to BUILD (--no-run, exit $build_rc)" >&2
+            exit 1
+          fi
+
+          echo "::group::measurement (${{ matrix.gate }})"
+          measure_start=$(date +%s)
           nix develop -c bash -c \
             'cargo-zigbuild test --target x86_64-unknown-linux-musl ${{ matrix.buildargs }} ${{ matrix.flags }}' \
             2>&1 | tee "$log"
-          grep -qE 'test result: ok\. ${{ matrix.passcount || 1 }} passed' "$log" \
-            || { echo "::error::${{ matrix.gate }} live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
+          measure_rc=$?
+          measure_end=$(date +%s)
+          echo "::endgroup::"
+          measure_seconds=$((measure_end - measure_start))
+          echo "GATE_TIMING gate=${{ matrix.gate }} phase=measurement seconds=${measure_seconds}"
+          if [ "$measure_rc" -ne 0 ]; then
+            echo "::error::${{ matrix.gate }} live gate failed during the measurement run (exit $measure_rc)" >&2
+            exit 1
+          fi
+
+          # Anti-silent-drop: either an EXACT pass count (the existing per-gate convention) or,
+          # for a gate whose test count legitimately drifts (e.g. a whole-crate suite), a loose
+          # `minpassed` FLOOR summed across every "test result:" line the run printed (a whole-
+          # crate run with lib + integration binaries can print more than one).
+          if [ -n "${{ matrix.minpassed }}" ]; then
+            total_passed=$(grep -oE '[0-9]+ passed' "$log" | awk '{s+=$1} END{print s+0}')
+            echo "GATE_TIMING gate=${{ matrix.gate }} phase=measurement passed=${total_passed} floor=${{ matrix.minpassed }}"
+            if [ "$total_passed" -lt "${{ matrix.minpassed }}" ]; then
+              echo "::error::${{ matrix.gate }} live gate: $total_passed passed is below the floor ${{ matrix.minpassed }} (a silent drop, or the suite shrank for real -- re-check the floor if intentional)" >&2
+              exit 1
+            fi
+          else
+            grep -qE 'test result: ok\. ${{ matrix.passcount || 1 }} passed' "$log" \
+              || { echo "::error::${{ matrix.gate }} live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
+          fi
           IFS=';' read -ra MK <<< "${{ matrix.markers }}"
           for m in "${MK[@]}"; do
             [ -z "$m" ] && continue
             grep -qF "$m" "$log" \
               || { echo "::error::${{ matrix.gate }} live gate never reached its marker: $m" >&2; exit 1; }
           done
-          echo "${{ matrix.gate }} live gate: GREEN"
+          echo "${{ matrix.gate }} live gate: GREEN (build=${build_seconds}s measurement=${measure_seconds}s)"
 
       - name: Clean the disk-backed cargo base
         if: always()
