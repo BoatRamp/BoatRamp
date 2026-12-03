@@ -5,6 +5,22 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [0.77.3] — 2026-12-03
+
+### Added
+
+- **Opt-in credentialed CORS for host-served streams (`cors_allow_credentials`).** The host-served
+  CORS added in 0.77.1 (`cors_allowed_origins` on the `handlers.graphql` and stream-route blocks)
+  echoed `Access-Control-Allow-Origin` + `Vary` but never `Access-Control-Allow-Credentials`, so a
+  browser SPA fetching with `credentials: include` against a specific allowed origin was blocked
+  (browsers require that header). A new `cors_allow_credentials` flag (default **false**) on
+  `StreamConfig` and `HandlerGraphqlConfig` makes the host emit `Access-Control-Allow-Credentials:
+  true` alongside the specific echoed origin. Default-false is byte-for-byte identical to 0.77.1. The
+  header is emitted **only** with a matched specific origin — never with literal `*`, including a guard
+  against a crafted `Origin: *` on a `["*"]` allowlist. It does **not** by itself unlock cookie
+  cross-origin authentication: the GraphQL cookie-auth path gates on its own separate
+  `cookie_auth.allowed_origins` (same-origin default, no wildcard), unchanged here.
+
 ## [0.77.2] — 2026-12-03
 
 ### Fixed
