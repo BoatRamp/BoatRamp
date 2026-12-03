@@ -2829,10 +2829,13 @@ mod tests {
         // `propose().await` returns on COMMIT; the state-machine APPLY lags slightly, so the LEADER
         // can momentarily still show the pre-purge state just like a follower (an immediate leader read
         // raced ~20% of the time). Poll BOTH nodes to convergence, then assert granularly. The budget
-        // is deliberately generous (~10s) because the 3-node purge replicate+apply can take well over a
-        // second on a slow/contended CI runner — the loop breaks the instant it converges, so the extra
-        // budget only costs wall-time when the runner is actually slow (it never slows the common case).
-        for _ in 0..500 {
+        // is deliberately generous (~60s nominal, longer under load since each poll iteration is itself
+        // slower when contended): under the FULL parallel test suite the 3-node purge replicate+apply
+        // gets CPU-starved and occasionally takes far longer than a second to converge — a 10s budget
+        // still flaked here on heavily-loaded CI runners (merge-CI + release preflight). The loop breaks
+        // the instant it converges, so the big budget only costs wall-time on a genuinely slow/contended
+        // runner, never the common case; a timeout here then means a real non-convergence, not a race.
+        for _ in 0..3000 {
             if mqs[&1].list_groups(t).await.unwrap().is_empty()
                 && mqs[&1].backlog(t).await.unwrap() == 0
                 && mqs[&2].list_groups(t).await.unwrap().is_empty()
@@ -2875,7 +2878,7 @@ mod tests {
         for _ in 0..4 {
             mqs[&2].publish(t, &[7u8; 64]).await.unwrap();
         }
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if mqs[&1].backlog(t).await.unwrap() == 4 && mqs[&2].backlog(t).await.unwrap() == 4 {
                 break;
             }
@@ -2900,7 +2903,7 @@ mod tests {
         );
 
         // Replicates to EVERY node (leader + both followers) — poll each to convergence.
-        for _ in 0..500 {
+        for _ in 0..3000 {
             let mut all_zero = true;
             for n in [1, 2, 3] {
                 if mqs[&n].backlog(t).await.unwrap() != 0 {
