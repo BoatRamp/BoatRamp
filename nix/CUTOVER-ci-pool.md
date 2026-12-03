@@ -186,7 +186,12 @@ before it's actually run.
 **The whole-cutover is content-complete.** Every gate in the original migration scope is now
 PROVEN GREEN on the pool, read from the actual logs (not just `conclusion: success`):
 
-- **Phase A (pure crane checks): 48/48** — see SESSION-2 below.
+- **Phase A (pure crane checks): 57/57** — the original 48 (SESSION-2) + `test-name-allowlist-g6`
+  + the 4 `test-cluster` glibc leftovers + the 4 kv-sql no-DB checks (all added this round),
+  all proven green together in run
+  [47122073428](https://github.com/BoatRamp/BoatRamp/actions/runs/47122073428) (57/57, read
+  from the logs — e.g. `test-blob-purge`'s real 7+12 passed across its two packages, not the
+  `0 passed` noise from its other non-matching binaries).
 - **Phase B live-gates (direct-on-pool, no VM): 13/13** — `ci-pool-phaseb.yml`, see SESSION-2.
 - **Phase B VM tranche (`mkBoatrampVmTest`, `ci-pool-vm.yml`): 5/5** — `tunnel-tun`,
   `test-kv-sql-backend`, `test-orm-tenancy-sqlx`, `test-boatramp-docker`, and
