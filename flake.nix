@@ -1189,8 +1189,16 @@
                 '';
                 installPhaseCommand = ''
                   mkdir -p $out/bin
+                  # NEWEST by mtime, not just the first `find` happens to list: the dep-only
+                  # layer's own dummy-sourced `--tests` build (buildDepsOnly) can leave a STALE
+                  # same-named lib-test harness (compiled from crane's placeholder source, so it
+                  # has ZERO real `#[test]`s) sitting in target/release/deps alongside the REAL
+                  # one this derivation just compiled from the actual source — a bare `head -n1`
+                  # on an unsorted listing can silently pick the stale stub (a binary that runs
+                  # fine and reports "running 0 tests", not a build failure).
                   bin=$(find target/release/deps -maxdepth 1 -type f -perm -u+x \
-                    -name '${libCrateName}-*' ! -name '*.d' | head -n1)
+                    -name '${libCrateName}-*' ! -name '*.d' -printf '%T@ %p\n' \
+                    | sort -rn | head -n1 | cut -d' ' -f2-)
                   if [ -z "$bin" ]; then
                     echo "mkWorkspaceLibTestBin(${pname}): no ${libCrateName} lib-test binary under target/release/deps" >&2
                     exit 1
