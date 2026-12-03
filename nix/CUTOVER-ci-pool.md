@@ -4,6 +4,40 @@ Goal: move the slow merge gates off GitHub-hosted (`ubuntu-latest`, 30-47 min) o
 nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml` (branch
 `feat/ci-cutover`); `ci.yml`'s `runs-on` is flipped only after the owner signs off.
 
+## ⇒ SESSION-3 (VM-tranche de-risk) — BLOCKED on infra, do not retry until control-8a confirms
+
+jwk decision (2026-12-03): ALL boatramp gates, including the privileged VM tranche, run on
+the private self-hosted pool, never GitHub-hosted. `ci.yml`'s flip stays owner-gated and
+UNTOUCHED (see below) — this session only tried to de-risk the VM tranche.
+
+- **New `.github/workflows/ci-pool-vm.yml`** — the intended home for the VM-tranche
+  `mkBoatrampVmTest` checks on the pool's `kvm`-labeled runner(s) (distinct from
+  `ci-pool-phaseb.yml`, which runs the impure live-seam gates directly, no VM). Step 1 wired
+  ONLY the cheapest existing VM check — `tunnel-tun` (single VM, no sidecar nodes, boatramp
+  service disabled, already proven on hosted `ubuntu-latest` via `preflight-matrix.yml`) — to
+  prove `/dev/kvm` passes through before wiring the rest of the tranche.
+- **RESULT: FAILED — `/dev/kvm` does NOT exist on the pool** (run
+  [47063304897](https://github.com/BoatRamp/BoatRamp/actions/runs/47063304897), job
+  `pool/kvm: tunnel-tun` on runner `proxima-boatramp-ci-2`). The pre-build diagnostic step
+  (`test -e /dev/kvm`) failed outright — the device node is absent, so the build never even
+  started (no nix/sandbox ambiguity to chase).
+- **All 4 pool runners (`proxima-boatramp-ci-1..4`) already carry the `kvm` label**
+  (confirmed via `gh api orgs/BoatRamp/actions/runners`: each lists
+  `[..., nix, kvm, docker, boatramp-ci, cpu{2,4}[,-timing]]`) — so the label was added, but
+  the actual device passthrough was not completed. Per the pool shape doc above, all 4 are
+  runner AGENTS on the SAME single `proxima` VM, so this is one underlying box/hypervisor
+  issue, not a per-runner fluke — nested virtualization is not enabled for (or /dev/kvm is
+  not passed into) that VM.
+- **This is control-8a's infra side, not ours** — do not try to work around it (no software
+  emulation fallback was added deliberately: a silent TCG fallback would be a FALSE green,
+  see the workflow's own "KVM mechanics" comment). **Step 2 (wiring
+  `test-orm-tenancy-sqlx`/`test-kv-sql-backend`/`boatramp-docker`/the PG+MySQL anti-hollow
+  jobs/the name-allowlist G6 step) is NOT started** — gated on control-8a fixing the device
+  passthrough and a rerun of `ci-pool-vm.yml` going green first.
+- `ci-pool-vm.yml` is left in place (harmless — only triggers on `workflow_dispatch` or a push
+  touching its own path) so the very next step, once infra is fixed, is just: re-dispatch it,
+  confirm green, then grow its matrix.
+
 ## ⇒ SESSION-2 PROGRESS (long-tail pass; newest first — supersedes the stale "REMAINS" below where they overlap)
 
 - **Mutation seam GENERALIZED** (`nix/check-musl.nix`): new `mutationsFull` param — a list of
@@ -89,7 +123,9 @@ nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml`
     WRITE_SECONDARY FALLBACK_ON_ERROR ALLOW_CP_FALLBACK PRUNE_ANYWAY REWRITE_KEY MAPPED_FALLBACK); plus a
     `blob-purge-gate` glibc `cargo test -p boatramp-storage` gate (useGlibc) and a `-p boatramp-types` one.
     (Exact lines in scratchpad / grep `cargo-zigbuild test` within 3863-4357.)
-- **PHASE B (VM tranche) — NOT STARTED** (next): real-DB/docker gates via `mkBoatrampVmTest`
+- **PHASE B (VM tranche) — ATTEMPTED, BLOCKED on infra** (see SESSION-3 above: `/dev/kvm`
+  absent on the pool; `ci-pool-vm.yml` wired + proven RED for the right reason). Still real-DB/
+  docker gates via `mkBoatrampVmTest`
   (nix/vmtest.nix; `export-import-live` is the working template, incl. an offline docker-registry
   mirror + PG/MySQL containers): `test-orm-tenancy-sqlx` + `test-kv-sql-backend` (both need real
   PG+MySQL — GitHub `services:` in ci.yml, env `BOATRAMP_TEST_PG_URL`/`MYSQL_URL`), the `boatramp-docker`
