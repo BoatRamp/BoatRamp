@@ -1149,6 +1149,7 @@
               package,
               features,
               libCrateName,
+              binName, # the SHORT name installed under $out/bin — what the VM's testScript invokes
             }:
             let
               featArgs = lib.optionalString (features != "") "--features ${features}";
@@ -1185,7 +1186,7 @@
                     echo "mkWorkspaceLibTestBin(${pname}): no ${libCrateName} lib-test binary under target/release/deps" >&2
                     exit 1
                   fi
-                  install -m755 "$bin" "$out/bin/${pname}"
+                  install -m755 "$bin" "$out/bin/${binName}"
                 '';
               }
             );
@@ -1275,18 +1276,21 @@
             package = "boatramp-storage";
             features = "sql,sql-postgres,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
             libCrateName = "boatramp_storage";
+            binName = "kvsql-storage-pg";
           };
           kvsqlServerPgTestBin = mkWorkspaceLibTestBin {
             pname = "boatramp-kvsql-server-pg-test";
             package = "boatramp-server";
             features = "handlers,sql-postgres,shared-mode-gate-mutation";
             libCrateName = "boatramp_server";
+            binName = "kvsql-server-pg";
           };
           kvsqlStorageMysqlTestBin = mkWorkspaceLibTestBin {
             pname = "boatramp-kvsql-storage-mysql-test";
             package = "boatramp-storage";
             features = "sql,sql-mysql,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
             libCrateName = "boatramp_storage";
+            binName = "kvsql-storage-mysql";
           };
 
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
