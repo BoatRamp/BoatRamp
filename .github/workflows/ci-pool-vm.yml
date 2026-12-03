@@ -17,12 +17,16 @@
 # confirmed green on a kvm-labeled runner.
 #
 # KVM mechanics (why a bad device/feature config fails LOUD, not as a silent slow TCG
-# fallback): nixpkgs' VM-test derivations declare `requiredSystemFeatures = [ "kvm" ]`. Nix
-# bind-mounts the host's real /dev/kvm into the sandboxed build for such a derivation ONLY IF
-# the local machine's `system-features` (control-8a's nix.conf on the kvm-labeled runner) also
-# declares `kvm` — so a missing/misconfigured passthrough fails the build outright (a
-# "feature ... required" scheduling error, or QEMU's "Could not access KVM kernel module"),
-# never a silent green on software emulation.
+# fallback): `mkBoatrampVmTest` (nix/vmtest.nix) wraps `pkgs.testers.runNixOSTest`, whose
+# derivation auto-declares `requiredSystemFeatures = [ "kvm" "nixos-test" ]` — nixpkgs itself,
+# not us. Nix bind-mounts the host's real /dev/kvm into THAT SANDBOXED BUILD (not the job's
+# own shell — the runner's bare job shell has no /dev/kvm at all, confirmed by control-8a) for
+# such a derivation ONLY IF the local machine's `system-features` declares `kvm` too — so a
+# missing/misconfigured passthrough fails the `nix build` itself outright (a "feature ...
+# required" scheduling error, or QEMU's "Could not access KVM kernel module" inside the build
+# log), never a silent green on software emulation. (A prior revision of this workflow added a
+# bare `test -e /dev/kvm` pre-build step in the job's own shell — that tests the WRONG context
+# and produced a false-alarm RED; removed.)
 name: ci-pool-vm
 
 on:
@@ -50,14 +54,6 @@ jobs:
           - tunnel-tun
     steps:
       - uses: actions/checkout@v5
-
-      - name: Confirm /dev/kvm + the nix "kvm" system-feature on this runner
-        run: |
-          test -e /dev/kvm && ls -l /dev/kvm \
-            || { echo "::error::no /dev/kvm on this kvm-labeled runner — infra-side device passthrough (control-8a)" >&2; exit 1; }
-          nix show-config | grep -E '^system-features' | tee /dev/stderr \
-            | grep -qw kvm \
-            || { echo "::error::nix system-features on this runner does not advertise 'kvm' — the sandboxed VM-test build cannot get /dev/kvm (control-8a)" >&2; exit 1; }
 
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
