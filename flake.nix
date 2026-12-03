@@ -647,10 +647,19 @@
           };
           # The server-side name-allowlist gate binary (G1–G7 + the OIDC feeder G2c). Pure-logic /
           # local-mock, so run on musl (reuses the musl machinery); exit-code gated like the hosted job.
-          # (The hosted job's G6 escape-hatch step needs a real Postgres → routed to Phase B.)
           boatrampMuslNameAllowlistServer = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features oidc";
             testFilter = "--test name_allowlist_gate";
+          };
+          # G6 escape-hatch containment. CORRECTION (was tracked as needing a real Postgres / routed
+          # to Phase B — WRONG): `derived_managed_db_workload` is a pure (project,name)->workload
+          # string function with zero DB I/O; `--features sql-postgres` only compiles the module in
+          # (it lives behind that feature gate), it is NOT a live-Postgres dependency. Read the test
+          # body (crates/boatramp-storage/src/tenant_provision.rs) before routing a gate to the VM
+          # tranche on a stale assumption. Pure-logic, so musl like its siblings above.
+          boatrampMuslNameAllowlistG6 = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql-postgres";
+            testFilter = "--lib tenant_provision::tests::escape_hatch_workload_differs_by_project -- --nocapture";
           };
           # The CLI offline-mint feeder refusal (end-to-end, in the batteries-included `boatramp` bin).
           boatrampMuslTokenOfflineMint = mkMuslScopedTest {
@@ -1293,6 +1302,101 @@
             binName = "kvsql-storage-mysql";
           };
 
+          # orm-tenancy-sqlx VM tranche (ci.yml `test-orm-tenancy-sqlx`, ~3113-3562) — every step
+          # is a `--test <name>` integration binary (mkWorkspaceTestBin, no new helper needed),
+          # byte-faithfully ported except the one no-live-DB step ("MySQL refusal + guard UNIT
+          # tests") which needs no service and is left for a future crane-check batch.
+          ormSqlxTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-sqlx-test";
+            package = "boatramp-storage";
+            features = "sql-postgres,sql-mysql";
+            testName = "orm_tenant_isolation_sqlx_live";
+          };
+          ormRawsqlConfinementTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rawsql-confinement-test";
+            package = "boatramp-storage";
+            features = "sql-postgres,sql-mysql";
+            testName = "rawsql_own_confinement";
+          };
+          ormRlsGucTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-guc-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "rls_guc_sqlx_live";
+          };
+          ormRlsNonownerTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-nonowner-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "managed_rls_nonowner_runtime_sqlx_live";
+          };
+          ormRlsSingleModeTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-single-mode-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "managed_rls_single_mode_sqlx_live";
+          };
+          ormRlsAdoptTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-adopt-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "rls_adopt_existing_db_live";
+          };
+          ormRlsEngageTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-engage-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "rls_engage_live";
+          };
+          ormMigrateOwnerRoleTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-owner-role-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "migrate_owner_role_sqlx_live";
+          };
+          ormDynCredPgTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-dyncred-pg-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "dynamic_creds_ownership_sqlx_live";
+          };
+          ormDynCredMysqlTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-dyncred-mysql-test";
+            package = "boatramp-storage";
+            features = "sql-mysql";
+            testName = "dynamic_creds_mysql_live";
+          };
+          ormMigrateRunnerPgTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-runner-pg-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "migrate_runner_sqlx_live";
+          };
+          ormRepairReconcileTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-repair-reconcile-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "repair_reconcile_pg_live";
+          };
+          ormMigrateFunctionTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-function-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "migrate_function_live";
+          };
+          ormMigrateRunnerMysqlTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-runner-mysql-test";
+            package = "boatramp-node";
+            features = "sql-mysql,migrate";
+            testName = "migrate_runner_mysql_live";
+          };
+          ormDdlBuilderPgvectorTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-ddl-builder-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "ddl_builder_sqlx_live";
+          };
+
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
           # ship the *same* batteries-included binary and differ only in runtime
           # posture: the base `container` runs as root so it can own a mounted state
@@ -1900,11 +2004,14 @@
             test-wildcard-core = boatrampMuslWildcardCore;
             # GLIBC-native host-toolchain gate (musl teardown SIGSEGVs; run on the host).
             test-slatedb-wal-recovery = boatrampGlibcSlatedbWal;
-            # test-name-allowlist small-crate slices (core/container); server+Phase-B slices tracked.
+            # test-name-allowlist small-crate slices (core/container/G6).
             test-name-allowlist-core = boatrampMuslNameAllowlistCore;
             test-name-allowlist-core-authz = boatrampMuslNameAllowlistCoreAuthz;
             test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
             test-name-allowlist-server = boatrampMuslNameAllowlistServer;
+            # G6 escape-hatch containment — a PURE function test (corrected: no live Postgres
+            # needed, see the comment on boatrampMuslNameAllowlistG6 above), crane not VM.
+            test-name-allowlist-g6 = boatrampMuslNameAllowlistG6;
             test-token-offline-mint = boatrampMuslTokenOfflineMint;
             # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
             test-mut-record-verify = boatrampMuslRecordVerifyGate;
@@ -2589,6 +2696,11 @@
                 pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
                 my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
 
+                # DIAGNOSTIC (temporary): dump what this harness binary actually thinks it has
+                # compiled in, before trusting any name-filter run — a feature/cfg mismatch
+                # between this build and ci.yml's would show up here first.
+                print(machine.succeed("kvsql-storage-pg --list 2>&1"))
+
                 def check_red(mut, names, binname, env, envname):
                     cmd = (
                         f"{envname}={env} BOATRAMP_KVSQL_MUTATION={mut} "
@@ -2723,6 +2835,287 @@
                 )
 
                 machine.succeed("docker rm -f kvsql-pg kvsql-mysql || true")
+              '';
+            };
+
+            # VM tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)") — ci.yml
+            # `test-orm-tenancy-sqlx`'s full live-DB surface (~3113-3562), byte-faithfully: every
+            # step's exact test-name/feature-set, "N passed" count, and every marker, in the SAME
+            # order ci.yml runs them. The one step that step needs no live service ("Schema-
+            # migration MySQL refusal + guard UNIT tests") is left for a future crane-check batch —
+            # it isn't gated on /dev/kvm either. The DDL-builder pgvector gate gets its OWN third
+            # docker container (a distinct superuser Postgres with the vector extension), exactly
+            # mirroring the hosted job's separate `docker run … pgvector/pgvector:pg16` on port 5456.
+            test-orm-tenancy-sqlx = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-orm-tenancy-sqlx";
+              kind = "gate";
+              memoryMB = 6144;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 10000;
+                environment.systemPackages = [
+                  ormSqlxTestBin
+                  ormRawsqlConfinementTestBin
+                  ormRlsGucTestBin
+                  ormRlsNonownerTestBin
+                  ormRlsSingleModeTestBin
+                  ormRlsAdoptTestBin
+                  ormRlsEngageTestBin
+                  ormMigrateOwnerRoleTestBin
+                  ormDynCredPgTestBin
+                  ormDynCredMysqlTestBin
+                  ormMigrateRunnerPgTestBin
+                  ormRepairReconcileTestBin
+                  ormMigrateFunctionTestBin
+                  ormMigrateRunnerMysqlTestBin
+                  ormDdlBuilderPgvectorTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.postgres} library/postgres:16
+                    copy ${exportImportImages.mysql}    library/mysql:8.0
+                    copy ${exportImportImages.pgvector}  pgvector/pgvector:pg16
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                machine.succeed(
+                    "docker run -d --name orm-pg -e POSTGRES_USER=boatramp "
+                    "-e POSTGRES_PASSWORD=boatramp -e POSTGRES_DB=boatramp postgres:16"
+                )
+                machine.succeed(
+                    "docker run -d --name orm-mysql -e MYSQL_USER=boatramp "
+                    "-e MYSQL_PASSWORD=boatramp -e MYSQL_DATABASE=boatramp "
+                    "-e MYSQL_ROOT_PASSWORD=boatramp mysql:8.0"
+                )
+                # The DDL-builder gate's OWN distinct Postgres (pgvector-enabled, the postgres:16
+                # service has no pgvector) — mirrors the hosted job's separate container on :5456.
+                machine.succeed(
+                    "docker run -d --name orm-pgvector -e POSTGRES_PASSWORD=postgres "
+                    "pgvector/pgvector:pg16"
+                )
+                machine.wait_until_succeeds("docker exec orm-pg pg_isready -U boatramp", timeout=120)
+                machine.wait_until_succeeds(
+                    "docker exec orm-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
+                    timeout=180,
+                )
+                machine.wait_until_succeeds(
+                    "docker exec orm-pgvector pg_isready -U postgres", timeout=120
+                )
+
+                pg_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-pg"
+                ).strip()
+                my_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-mysql"
+                ).strip()
+                pgvec_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-pgvector"
+                ).strip()
+                print(f"pg={pg_ip} mysql={my_ip} pgvector={pgvec_ip}")
+
+                pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
+                my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
+                my_root_url = f"mysql://root:boatramp@{my_ip}:3306/mysql"
+                pgvec_url = f"postgres://postgres:postgres@{pgvec_ip}:5432/postgres"
+
+                def run(binname, env):
+                    out = machine.succeed(f"{env} {binname} --nocapture --test-threads=1 2>&1")
+                    print(out)
+                    return out
+
+                def assert_passed(out, n, label):
+                    assert re.search(rf"test result: ok\. {n} passed", out), (
+                        f"{label}: not all {n} test(s) ran (silent skip?)"
+                    )
+
+                def assert_markers(out, markers, label):
+                    for m in markers:
+                        assert m in out, f"{label}: missing marker: {m}"
+
+                # 1) ORM tenant isolation on real Postgres + MySQL.
+                out = run("orm_tenant_isolation_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url}")
+                assert_passed(out, 2, "orm-tenancy")
+                assert_markers(out, [
+                    "ORM IN-SITE TENANT ISOLATION OK [postgres]",
+                    "ORM IN-SITE TENANT ISOLATION OK [mysql]",
+                    "ORM PER-TABLE-KEY TENANCY OK [postgres]",
+                    "ORM PER-TABLE-KEY TENANCY OK [mysql]",
+                    "ORM TENANT-OR-SESSION DISJUNCT OK [postgres]",
+                    "ORM TENANT-OR-SESSION DISJUNCT OK [mysql]",
+                    "ORM JSONB LITERAL OK [postgres]",
+                    "ORM UPSERT GUARD OK [postgres]",
+                    "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [postgres]",
+                    "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [mysql]",
+                ], "orm-tenancy")
+
+                # 2) Raw-SQL own/session AST confinement on real Postgres + MySQL.
+                rawsql_env = f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url}"
+                out = run("rawsql_own_confinement", rawsql_env)
+                assert_passed(out, 2, "rawsql-confinement")
+                assert_markers(out, [
+                    "RAWSQL OWN-CONFINEMENT AST OK [postgres]",
+                    "RAWSQL OWN-CONFINEMENT AST OK [mysql]",
+                ], "rawsql-confinement")
+
+                # 3) Mutation-verify the raw-SQL confinement gate (each MUST go RED).
+                for mut in ["string-marker", "no-confinement"]:
+                    machine.fail(
+                        f"RAWSQL_CONFINE_MUTATION={mut} {rawsql_env} "
+                        f"rawsql_own_confinement --test-threads=1"
+                    )
+                    print(f"mutation verified RED: {mut}")
+
+                # 4) RLS tenant session GUC backstop on a real non-superuser Postgres role.
+                out = run("rls_guc_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "rls-guc")
+                assert_markers(out, [
+                    "RLS TENANT GUC OK [postgres]",
+                    "RLS ALL-READ MARKER OK [postgres]",
+                ], "rls-guc")
+
+                # 5) rls_session NON-OWNER runtime tenancy invariant.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} managed_rls_nonowner_runtime_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 2, "rls-nonowner")
+                assert_markers(out, [
+                    "MANAGED RLS NON-OWNER RUNTIME OK [postgres]",
+                    "MANAGED RLS SERVE-AS POSTURE OK [postgres]",
+                ], "rls-nonowner")
+
+                # 6) rls_session non-superuser app-role tenancy invariant (single-mode + Shared+default).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} managed_rls_single_mode_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 3, "rls-single-mode")
+                assert_markers(out, [
+                    "MANAGED RLS SINGLE-MODE OK [postgres]",
+                    "MANAGED RLS SHARED-DEFAULT OK [postgres]",
+                    "MANAGED RLS SHARED-DEFAULT CONNECT-LOCKDOWN OK [postgres]",
+                ], "rls-single-mode")
+
+                # 7) rls_session ADOPTION on an already-provisioned managed Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} rls_adopt_existing_db_live --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "rls-adopt")
+                assert_markers(out, ["RLS ADOPT EXISTING DB OK [postgres]"], "rls-adopt")
+
+                # 8) rls_session ENGAGE on the SERVE path.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} rls_engage_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 2, "rls-engage")
+                assert_markers(out, [
+                    "RLS ENGAGE LIVE OK [provision-then-serve]",
+                    "RLS ENGAGE LIVE OK [live-apply]",
+                ], "rls-engage")
+
+                # 9) Owner-gated schema-migration owner-role confinement.
+                out = run("migrate_owner_role_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-owner-role")
+                assert_markers(out, ["MIGRATE OWNER-ROLE CONFINEMENT OK [postgres]"], "migrate-owner-role")
+
+                # 10) Ownership-safe per-replica DYNAMIC credentials on a real Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} dynamic_creds_ownership_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "dyncred-pg")
+                assert_markers(out, ["DYNAMIC CRED OWNERSHIP OK [postgres]"], "dyncred-pg")
+
+                # 11) Ownership-safe per-replica DYNAMIC credentials on a real MySQL (root creds,
+                # the `mysql` system db -- exactly as ci.yml's step connects).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_root_url} dynamic_creds_mysql_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "dyncred-mysql")
+                assert_markers(out, ["DYNAMIC CRED OWNERSHIP OK [mysql]"], "dyncred-mysql")
+
+                # 12) Owner-gated schema-migration SUBSTRATE ledger.
+                out = run("migrate_runner_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-runner-ledger")
+                assert_markers(out, ["MIGRATE RUNNER LEDGER OK [postgres]"], "migrate-runner-ledger")
+
+                # 13) Provisioning drift-repair reconcile.
+                out = run("repair_reconcile_pg_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "repair-reconcile")
+                assert_markers(out, ["PROVISION REPAIR RECONCILE OK"], "repair-reconcile")
+
+                # 14) Owner-gated schema-migration FUNCTION-STEP path.
+                out = run("migrate_function_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-function-step")
+                assert_markers(out, ["MIGRATE FUNCTION-STEP OK [postgres]"], "migrate-function-step")
+
+                # 15) Schema-migration MySQL parity SUBSTRATE (a DDL identity DISTINCT from the
+                # runtime user -- the root creds are passed as separate env vars, never folded into
+                # the runtime URL, exactly as ci.yml does).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_url} BOATRAMP_TEST_MYSQL_ROOT_USER=root "
+                    f"BOATRAMP_TEST_MYSQL_ROOT_PASSWORD=boatramp migrate_runner_mysql_live "
+                    "--nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "migrate-mysql-parity")
+                assert_markers(out, ["MIGRATE MYSQL PARITY OK"], "migrate-mysql-parity")
+
+                # 16) Typed DDL builder tenant-scoped vector, on the dedicated pgvector Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pgvec_url} ddl_builder_sqlx_live "
+                    "--nocapture --test-threads=1 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "ddl-builder")
+                assert_markers(out, [
+                    "DDL BUILDER TENANT-SCOPED KNN OK [postgres]",
+                    "DDL BUILDER HNSW INDEX SCAN OK [postgres]",
+                ], "ddl-builder")
+
+                machine.succeed("docker rm -f orm-pg orm-mysql orm-pgvector || true")
               '';
             };
           }
