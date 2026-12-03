@@ -1,5 +1,12 @@
 name: pool KVM diag
-on: { workflow_dispatch: {} }
+on:
+  workflow_dispatch: {}
+  # workflow_dispatch alone can't be invoked by filename until the workflow exists on the
+  # default branch; a path-filtered push (same convention as ci-pool-focus.yml/
+  # ci-pool-phaseb.yml/ci-pool-vm.yml) registers + fires it on this feature branch instead.
+  push:
+    branches: [feat/ci-cutover]
+    paths: [.github/workflows/pool-kvm-diag.yml]
 permissions: { contents: read }
 jobs:
   kvm-diag:
