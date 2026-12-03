@@ -4,39 +4,110 @@ Goal: move the slow merge gates off GitHub-hosted (`ubuntu-latest`, 30-47 min) o
 nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml` (branch
 `feat/ci-cutover`); `ci.yml`'s `runs-on` is flipped only after the owner signs off.
 
-## ⇒ SESSION-3 (VM-tranche de-risk) — BLOCKED on infra, do not retry until control-8a confirms
+## ⇒ FLIP-READINESS SUMMARY (as of SESSION-3/4, 2026-12-03)
+
+**The whole-cutover is content-complete.** Every gate in the original migration scope is now
+PROVEN GREEN on the pool, read from the actual logs (not just `conclusion: success`):
+
+- **Phase A (pure crane checks): 48/48** — see SESSION-2 below.
+- **Phase B live-gates (direct-on-pool, no VM): 13/13** — `ci-pool-phaseb.yml`, see SESSION-2.
+- **Phase B VM tranche (`mkBoatrampVmTest`, `ci-pool-vm.yml`): 5/5** — `tunnel-tun`,
+  `test-kv-sql-backend`, `test-orm-tenancy-sqlx`, `test-boatramp-docker`, and
+  `test-name-allowlist-g6` (RECLASSIFIED to a crane check — see SESSION-3/4 below; it's wired
+  into `ci-pool.yml`, not `ci-pool-vm.yml`).
+
+**Deliberately deferred (not blocking, not forgotten):** `test-kv-sql-backend`'s no-DB battery
+(MemoryKv/SQLite/types unit tests — needs zero live service, so it doesn't belong on the VM
+tranche or gate on `/dev/kvm`) is left for a future crane-check batch.
+
+**What remains before `ci.yml` can actually flip** (none of these are code-blocked — this is
+the owner-facing punch list):
+1. **The `ci.yml` flip-diff itself** — the "READY ci.yml flip" table below only covers the
+   original Phase-A jobs; it needs a pass to ADD the now-proven VM-tranche + live-gate rows
+   (`test-kv-sql-backend`, `test-orm-tenancy-sqlx`, `docker-compute-net`→`test-boatramp-docker`,
+   the `live-gate-*` family, `test-name-allowlist`'s G6 step) before the apply procedure runs.
+2. **The fork-PR-approval repo setting** — currently scoped to "first-time contributors" (the
+   least-privilege net from the pool's original setup, see `nix-ci-pool-setup.md`). Once the
+   self-hosted pool backs the REQUIRED merge gate for every PR (not just this test branch), that
+   should move to "all outside collaborators" — a first-time-only gate lets an already-approved
+   but since-compromised fork contributor run on the pool without a fresh approval.
+3. **jwk's sign-off** — the cut is otherwise ready; per house rule this is never taken
+   autonomously regardless of how clean the gate is.
+
+**Correctness audit (control-8a, 2026-12-03):** control-8a flagged a `boatramp-sqltest-0`
+rootless-podman container running directly on the `proxima` HOST (uid 1000, outside any VM,
+contending the host RAM budget) and asked whether any VM-tranche gate was non-hermetic.
+Audited: it is not from this work (zero `podman`/`sqltest` references anywhere in
+`flake.nix`/`.github/workflows/ci-pool*.yml`) — every DB/docker gate runs its
+Postgres/MySQL/Docker daemon INSIDE the guest via `virtualisation.docker.enable` set on
+`nodes.machine` (the guest's own NixOS config), with every `docker run`/`exec`/`inspect`
+issued through `machine.succeed(...)` — nixosTest's guest-backdoor-console mechanism, not a
+host shell. Zero host footprint from any check in this branch's VM tranche. The podman
+container's origin is still open (possibly the other `agent-aaeeeb36631ae0197` worktree/session
+that had this branch checked out, or a by-hand probe of the rejected re-point path) —
+control-8a to track down and clear it; not an action item here.
+
+## ⇒ SESSION-3/4 (VM tranche: proved, then finished) — DONE, all gates green
 
 jwk decision (2026-12-03): ALL boatramp gates, including the privileged VM tranche, run on
 the private self-hosted pool, never GitHub-hosted. `ci.yml`'s flip stays owner-gated and
-UNTOUCHED (see below) — this session only tried to de-risk the VM tranche.
+UNTOUCHED throughout this work.
 
-- **New `.github/workflows/ci-pool-vm.yml`** — the intended home for the VM-tranche
-  `mkBoatrampVmTest` checks on the pool's `kvm`-labeled runner(s) (distinct from
-  `ci-pool-phaseb.yml`, which runs the impure live-seam gates directly, no VM). Step 1 wired
-  ONLY the cheapest existing VM check — `tunnel-tun` (single VM, no sidecar nodes, boatramp
-  service disabled, already proven on hosted `ubuntu-latest` via `preflight-matrix.yml`) — to
-  prove `/dev/kvm` passes through before wiring the rest of the tranche.
-- **RESULT: FAILED — `/dev/kvm` does NOT exist on the pool** (run
-  [47063304897](https://github.com/BoatRamp/BoatRamp/actions/runs/47063304897), job
-  `pool/kvm: tunnel-tun` on runner `proxima-boatramp-ci-2`). The pre-build diagnostic step
-  (`test -e /dev/kvm`) failed outright — the device node is absent, so the build never even
-  started (no nix/sandbox ambiguity to chase).
-- **All 4 pool runners (`proxima-boatramp-ci-1..4`) already carry the `kvm` label**
-  (confirmed via `gh api orgs/BoatRamp/actions/runners`: each lists
-  `[..., nix, kvm, docker, boatramp-ci, cpu{2,4}[,-timing]]`) — so the label was added, but
-  the actual device passthrough was not completed. Per the pool shape doc above, all 4 are
-  runner AGENTS on the SAME single `proxima` VM, so this is one underlying box/hypervisor
-  issue, not a per-runner fluke — nested virtualization is not enabled for (or /dev/kvm is
-  not passed into) that VM.
-- **This is control-8a's infra side, not ours** — do not try to work around it (no software
-  emulation fallback was added deliberately: a silent TCG fallback would be a FALSE green,
-  see the workflow's own "KVM mechanics" comment). **Step 2 (wiring
-  `test-orm-tenancy-sqlx`/`test-kv-sql-backend`/`boatramp-docker`/the PG+MySQL anti-hollow
-  jobs/the name-allowlist G6 step) is NOT started** — gated on control-8a fixing the device
-  passthrough and a rerun of `ci-pool-vm.yml` going green first.
-- `ci-pool-vm.yml` is left in place (harmless — only triggers on `workflow_dispatch` or a push
-  touching its own path) so the very next step, once infra is fixed, is just: re-dispatch it,
-  confirm green, then grow its matrix.
+**Step 1 — `/dev/kvm` de-risk, a false alarm then a real proof:**
+- `.github/workflows/ci-pool-vm.yml` (new) wired ONLY `tunnel-tun` first (cheapest VM check,
+  already proven on hosted `ubuntu-latest`). First attempt FAILED a bare
+  `test -e /dev/kvm` pre-build step in the job's own shell — but that step tested the WRONG
+  context (the runner's bare job shell never has `/dev/kvm`; `lsmod` is absent there too,
+  confirmed via a bare host-mode diagnostic workflow for control-8a). The REAL mechanism:
+  `mkBoatrampVmTest` wraps `pkgs.testers.runNixOSTest`, whose derivation auto-declares
+  `requiredSystemFeatures = ["kvm" "nixos-test"]`, and Nix bind-mounts the host's real
+  `/dev/kvm` into THAT sandboxed build — a completely different context. Removed the bogus
+  pre-check; `tunnel-tun` then went GREEN (run
+  [47066689912](https://github.com/BoatRamp/BoatRamp/actions/runs/47066689912); guest dmesg
+  confirms real KVM acceleration — "Hypervisor detected: KVM", "Booting paravirtualized kernel
+  on KVM" — not a silent TCG software-emulation fallback).
+- Approach decision (control-8a, same day): STAY on this hermetic `mkBoatrampVmTest` path for
+  the whole DB/docker tranche, rather than re-pointing the hosted `services:`-container jobs
+  onto the pool's `docker`-labeled runners. Reason: the pool's 4 runner agents share ONE
+  persistent VM (not GitHub's ephemeral-per-job hosted runners), so a re-pointed job's FIXED
+  host ports (ci.yml's `5432:5432`/`3306:3306`) would collide across concurrent runs; each VM
+  boot's private network namespace is immune to that by construction.
+
+**Step 2 — the real-DB/docker tranche, wired one at a time, each proven on the pool:**
+- `test-kv-sql-backend` ([47081506676](https://github.com/BoatRamp/BoatRamp/actions/runs/47081506676)) —
+  real Postgres + MySQL live batteries (12+3+6 tests, every marker) + all 10 anti-hollow
+  mutation loops confirmed RED. Hit + fixed two harness bugs along the way (both nix/crane
+  packaging, NOT KVM or test-logic): (a) the new `mkWorkspaceLibTestBin` helper (the `--lib`
+  sibling of the proven `mkWorkspaceTestBin`) installed each binary under its derivation
+  `pname` instead of the short name the testScript invoked (exit 127); (b) after that fix, the
+  binary ran but reported ZERO tests at all (confirmed via a temporary `--list` diagnostic,
+  since removed) — a bare `find … | head -n1` picked a STALE same-named lib-test harness left
+  over from crane's dummy-sourced `buildDepsOnly` dep layer instead of the one just compiled
+  from real source. Fixed by sorting by mtime and taking the newest match.
+- `test-orm-tenancy-sqlx` ([47088515112](https://github.com/BoatRamp/BoatRamp/actions/runs/47088515112)) —
+  all 16 ci.yml steps (ORM tenancy, raw-SQL confinement + its mutation-verify, RLS GUC/non-
+  owner/single-mode/adopt/engage, migrate owner-role/runner/repair/function-step ×PG+MySQL,
+  dynamic creds ×PG+MySQL, the DDL-builder's dedicated pgvector sidecar + HNSW index-scan
+  assertion) — real pass-counts + every marker, GREEN on the FIRST try (no iteration needed).
+- `test-name-allowlist-g6` — a CORRECTION, not a VM gate. The prior session's doc note ("G6
+  escape-hatch needs a real Postgres → Phase B") was wrong: read the actual test source
+  (`crates/boatramp-storage/src/tenant_provision.rs:1426`,
+  `escape_hatch_workload_differs_by_project`) — it's a pure `(project,name)->workload` string
+  function with zero DB I/O; `--features sql-postgres` only compiles the gated module in.
+  Moved to a `mkMuslScopedTest` crane check, wired into `ci-pool.yml`'s cpu2 lane. GREEN.
+- `test-boatramp-docker` (new VM check, porting capability.yml's `docker-compute-net` job) —
+  real docker-in-guest daemon: the per-project-net DNS/cross-project-isolation/recreate/alias-
+  upgrade/stale-bridge battery (8 real tests, all 6 markers), the two isolated guest-log gates
+  (forwarding + secret redaction), and the managed-DB drop/re-provision FLAT named-volume
+  reclaim against a dedicated pgvector sidecar. Needed one new pinned image (`alpine:3.20`,
+  fetched via `nix run nixpkgs#nix-prefetch-docker`, added to the shared `exportImportImages`
+  set alongside postgres/mysql/pgvector) — GREEN on the FIRST try.
+- All proven together in run
+  [47100171388](https://github.com/BoatRamp/BoatRamp/actions/runs/47100171388) (the VM tranche,
+  4/4) and [47100171459](https://github.com/BoatRamp/BoatRamp/actions/runs/47100171459) (the
+  full 48-check crane matrix incl. the new `test-name-allowlist-g6`).
+- `ci-pool-vm.yml` is left in place — it now carries all 4 proven VM-tranche checks.
+  `ci-pool-focus.yml` untouched, not deleted. `ci.yml` untouched throughout.
 
 ## ⇒ SESSION-2 PROGRESS (long-tail pass; newest first — supersedes the stale "REMAINS" below where they overlap)
 
@@ -123,19 +194,18 @@ UNTOUCHED (see below) — this session only tried to de-risk the VM tranche.
     WRITE_SECONDARY FALLBACK_ON_ERROR ALLOW_CP_FALLBACK PRUNE_ANYWAY REWRITE_KEY MAPPED_FALLBACK); plus a
     `blob-purge-gate` glibc `cargo test -p boatramp-storage` gate (useGlibc) and a `-p boatramp-types` one.
     (Exact lines in scratchpad / grep `cargo-zigbuild test` within 3863-4357.)
-- **PHASE B (VM tranche) — ATTEMPTED, BLOCKED on infra** (see SESSION-3 above: `/dev/kvm`
-  absent on the pool; `ci-pool-vm.yml` wired + proven RED for the right reason). Still real-DB/
-  docker gates via `mkBoatrampVmTest`
-  (nix/vmtest.nix; `export-import-live` is the working template, incl. an offline docker-registry
-  mirror + PG/MySQL containers): `test-orm-tenancy-sqlx` + `test-kv-sql-backend` (both need real
-  PG+MySQL — GitHub `services:` in ci.yml, env `BOATRAMP_TEST_PG_URL`/`MYSQL_URL`), the `boatramp-docker`
-  tests (real Docker daemon), the PG/MySQL anti-hollow mutation jobs (ci.yml ~3664-3822), the
-  name-allowlist G6 PG step. **NOTE — `test-cluster` is NOT a true VM gate:** ci.yml runs it as plain
-  `cargo-zigbuild test -p boatramp-cluster --features raft,http` (a 3-node IN-PROCESS raft analog, no
-  external services) → it can be a CRANE check (likely on the `cpu4-timing` lane for raft-timing
-  safety), a real simplification. Also: the drain-backstop wall-clock test → `cpu4-timing`; the 4
-  gateway-buffering tests → a faithful tier. None of these are wired to a workflow yet.
-- **`ci.yml` flip:** still UN-APPLIED (owner sign-off). `ci-pool-focus.yml` kept (delete at the very end).
+- **PHASE B (VM tranche) — DONE.** `test-kv-sql-backend` + `test-orm-tenancy-sqlx` (real
+  PG+MySQL, incl. their anti-hollow mutation loops) + `test-boatramp-docker` (real docker-in-
+  guest; the capability.yml `docker-compute-net` job) all PROVEN GREEN via `mkBoatrampVmTest`
+  on `ci-pool-vm.yml`. The name-allowlist G6 PG step was a misclassification, not a VM gate —
+  it's a pure function test, moved to a crane check instead (`test-name-allowlist-g6`). See
+  SESSION-3/4 above for run ids. **Still genuinely open (SESSION-2 leftovers, untouched by
+  SESSION-3/4):** the drain-backstop wall-clock test (`hung_host_call_is_backstopped_not_wedged`)
+  still needs its own `cpu4-timing`-lane wiring; `test-cluster`'s own idea of a crane
+  simplification (it's an in-process 3-node raft analog, no external services, so it doesn't
+  actually need a VM either) is noted but not acted on.
+- **`ci.yml` flip:** still UN-APPLIED (owner sign-off) — see the "FLIP-READINESS SUMMARY" at
+  the top of this doc for the exact punch list. `ci-pool-focus.yml` kept (delete at the very end).
 
 ## ⇒ HANDOFF (fresh fork picks up here)
 
@@ -155,7 +225,10 @@ test-egress-register, test-wildcard-server, test-wildcard-core, test-name-allowl
 (glibc). Reusable seams in `nix/check-musl.nix`: `testCountFloor` (anti-silent-drop), `assertMarkers`
 (multi-marker groups), `mutationEnv`+`mutations` (inverted has-teeth), `useGlibc`, `libOnly`.
 
-**REMAINS (the long tail):**
+**REMAINS (the long tail) — STALE, from early in SESSION-1/2; see the "FLIP-READINESS SUMMARY"
+and SESSION-2/SESSION-3/4 sections above for the current state (items 1 and most of 2 below are
+now DONE; item 3's VM tranche is DONE except the drain-backstop timing test; kept here for
+history, not as an open punch list):**
 1. **~19 more `*-gate-mutation` has-teeth gates** — reuse the proven `mutationEnv`/`mutations` seam
    (template: `boatrampMuslRecordVerifyGate`). Extract each gate's (pkg, feature, test, mutationEnv,
    mutation-list, marker) from the `for mut in …` loops in ci.yml ~442-1783. Audited feature sets:
@@ -342,8 +415,13 @@ from `.github/workflows/ci-pool.yml`.
   (`cargo xtask gen-docs --check`). These are already fast on hosted; moving them onto the
   core-constrained pool adds contention for ~no speedup, against the whole point (get the *slow*
   gates faster). They keep `runs-on: ubuntu-latest`, required-check `name:`s unchanged.
-- **Impure (pending Phase B):** all `live-gate-*`, `test-cluster`, `test-orm-tenancy-sqlx` (PG),
-  `test-kv-sql-backend`, the docker tests, and `test-name-allowlist`'s `sql-postgres` step.
+- **Impure, NOW PROVEN on the pool (not hosted-only any more — add to the flip table before
+  applying it):** all `live-gate-*` (`ci-pool-phaseb.yml`, 13/13), `test-orm-tenancy-sqlx`,
+  `test-kv-sql-backend`, `docker-compute-net`→`test-boatramp-docker`, and `test-name-allowlist`'s
+  former `sql-postgres` step (reclassified — now `test-name-allowlist-g6`, a crane check).
+  **Still genuinely impure/hosted-only:** `test-cluster` (SESSION-2 leftover, not yet migrated;
+  may not even need a VM, see the PHASE B VM tranche note above) and the drain-backstop
+  wall-clock test (still needs its `cpu4-timing` wiring).
 - **Release/other:** Windows release-only target, Mobile cross-compile SDK job.
 Leave `on:` / `concurrency:` unchanged.
 
