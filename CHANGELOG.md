@@ -5,6 +5,33 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [0.77.2] — 2026-12-03
+
+### Fixed
+
+- **A rejected config apply can no longer take a live domain offline.** Two robustness fixes close the
+  apply-outage class. (1) **Validate-before-mutate:** the handler secret-ref admission previously
+  enforced only at `activate` now runs at the config PUT, *before* any store — a rejectable
+  `handlers.secrets` config (a plain literal where a `boatramp:`/`env:` reference belongs) fails with a
+  400 and zero live-state change, instead of being stored-and-served and then refused at activation
+  after the site's verified domain had already been dropped from routing. (2) **Verified-domain
+  preservation:** a cooperative `apply` that omits an out-of-band-attached verified host (primary,
+  alias, or wildcard) no longer strands it — only verified-in-store hosts are re-added (ownership-oracle
+  gated); a merely-declared host is still pruned.
+
+- **`boatramp apply --dry-run` now validates the site config server-side** (`?dry_run=true`, zero
+  mutation) — so a pre-deploy dry-run catches a rejectable config, including the secret-ref class above,
+  before any live change rather than only at activation.
+
+### Changed
+
+- **`boatramp domain rm` is now a single atomic server-side detach** (`DELETE
+  /api/sites/{site}/domains/{host}`): it clears the host from routing and drops its ownership-
+  verification record under one lock, writing the config non-cooperatively so the verified host being
+  removed can't be silently re-preserved by the write. (The previous PUT-then-remove-verification
+  sequence could re-persist the host.) Routing is cleared first, so an interrupted `rm` never leaves a
+  host routing without a verification record. Site-scoped `Config·Write`, unchanged authorization.
+
 ## [0.77.1] — 2026-12-03
 
 ### Fixed
