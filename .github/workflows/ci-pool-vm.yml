@@ -62,8 +62,13 @@ jobs:
           # mkBoatrampVmTest boot gets its own private netns, immune by construction.
           - test-kv-sql-backend
           # orm-tenancy-sqlx: the ORM/RLS/migrate live-DB tranche (16 ci.yml steps, byte-
-          # faithful — test names, feature sets, "N passed" counts, every marker).
+          # faithful — test names, feature sets, "N passed" counts, every marker). PROVEN
+          # GREEN (run 47088515112): all 16 steps ran their real pass-counts + every marker,
+          # incl. the DDL-builder's dedicated pgvector sidecar + HNSW index-scan assertion.
           - test-orm-tenancy-sqlx
+          # STEP 3 — boatramp-docker (capability.yml `docker-compute-net`): real docker-in-
+          # guest daemon, compute-net + guest-log + managed-DB volume-reclaim gates.
+          - test-boatramp-docker
     steps:
       - uses: actions/checkout@v5
 

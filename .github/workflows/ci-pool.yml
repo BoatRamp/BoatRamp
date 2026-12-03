@@ -109,6 +109,10 @@ jobs:
           - test-name-allowlist-core
           - test-name-allowlist-core-authz
           - test-name-allowlist-container
+          # G6 escape-hatch containment -- CORRECTED from "needs a real Postgres" (it's a pure
+          # (project,name)->workload string function, zero DB I/O; `sql-postgres` only compiles
+          # the module in) -- crane, not the VM tranche. See nix/CUTOVER-ci-pool.md.
+          - test-name-allowlist-g6
           - test-mut-record-verify
           - test-mut-gateway-extmethod
           - test-mut-sysp-core

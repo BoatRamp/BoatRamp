@@ -1239,16 +1239,18 @@
             testName = "project_sync_cross_node_source_independent_live";
           };
 
-          # The exact Docker-Hub images the live export/import round-trip drives — pulled
-          # reproducibly from the nix store as fixed-output derivations (digest + output hash both pinned) so the
-          # hermetic `export-import-live` VM can serve them from its own offline registry
-          # mirror with no internet. These are the SAME tags the nightly host-runner job
-          # uses and the SAME tags the driver's version->image map asks for:
+          # The exact Docker-Hub images the hermetic VM-tranche gates drive — pulled reproducibly
+          # from the nix store as fixed-output derivations (digest + output hash both pinned) so
+          # each VM can serve them from its own offline registry mirror with no internet. Shared
+          # across every VM check that needs one of these (export-import-live, kv-sql-backend,
+          # orm-tenancy-sqlx, boatramp-docker) — same pinned derivation, no re-fetch. SAME tags
+          # the nightly host-runner jobs use:
           #   • pgvector/pgvector:pg16 — the pg16 server AND its pg_dump/pg_restore/psql client
           #   • postgres:16            — the version-probe psql client image
           #   • mysql:8.0              — the mysql server AND its mysqldump/mysql client
           #   • mysql:8.0-debian       — the mysqlbinlog-bearing client for the binlog true-delta
           #                              capture/replay (the Oracle-Linux `mysql:8.0` omits it)
+          #   • alpine:3.20            — the boatramp-docker compute-net test-double image
           # Digests + hashes are produced with `nix run nixpkgs#nix-prefetch-docker`.
           exportImportImages = {
             pgvector = pkgs.dockerTools.pullImage {
@@ -1280,6 +1282,13 @@
               hash = "sha256-9nBCHhhjnBOXzxWojZRm53JYTnp8BGLDIoX+PzfAZ/A=";
               finalImageName = "mysql";
               finalImageTag = "8.0-debian";
+            };
+            alpine = pkgs.dockerTools.pullImage {
+              imageName = "alpine";
+              imageDigest = "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
+              hash = "sha256-Un7bFCKUUsBqoEyT1v28F+HE6gqximz/eTMY4sSiWME=";
+              finalImageName = "alpine";
+              finalImageTag = "3.20";
             };
           };
 
@@ -1403,6 +1412,21 @@
             package = "boatramp-storage";
             features = "sql-postgres";
             testName = "ddl_builder_sqlx_live";
+          };
+
+          # boatramp-docker VM tranche (capability.yml `docker-compute-net`, ~1341-1470) — the
+          # real-Docker-daemon compute-net + guest-log + managed-DB-volume-reclaim gates.
+          dockerComputeNetTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-compute-net-test";
+            package = "boatramp-docker";
+            features = "";
+            testName = "docker_live";
+          };
+          dockerSingleReconcileTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-single-reconcile-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "single_reconcile_docker_live";
           };
 
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
@@ -3119,6 +3143,138 @@
                 ], "ddl-builder")
 
                 machine.succeed("docker rm -f orm-pg orm-mysql orm-pgvector || true")
+              '';
+            };
+
+            # VM tranche — the boatramp-docker gates (capability.yml `docker-compute-net`,
+            # ~1341-1470): per-project-net DNS + cross-project isolation + recreate-on-redeploy +
+            # ephemeral default-bridge + long-name SD + alias-upgrade heal + stale-bridge upgrade,
+            # guest-log forwarding + secret redaction, and the managed-DB drop/re-provision FLAT
+            # named-volume reclaim — all against a REAL docker-in-guest daemon (well-supported in
+            # a NixOS VM test; same `virtualisation.docker.enable` shape as export-import-live).
+            # alpine:3.20 is a pure test-double (no managed-DB image needed for it); pgvector is
+            # only needed for the later managed-DB reconcile step, exactly mirroring the hosted
+            # job's own two separate "pre-pull" steps.
+            test-boatramp-docker = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-docker";
+              kind = "gate";
+              memoryMB = 4096;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 8000;
+                environment.systemPackages = [
+                  dockerComputeNetTestBin
+                  dockerSingleReconcileTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.alpine}   library/alpine:3.20
+                    copy ${exportImportImages.pgvector}  pgvector/pgvector:pg16
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                # 1) Pre-pull the alpine test-double image (mirrors the hosted job's own step).
+                machine.succeed("docker pull alpine:3.20")
+
+                # 2) Per-project-net DNS + cross-project isolation + recreate/resolution +
+                # ephemeral default-bridge + long managed-DB SD + alias-upgrade heal + stale-
+                # bridge upgrade — the whole docker_live binary, --ignored, no name filter
+                # (exactly as the hosted job runs it: a plain "test result: ok" + every marker).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live --ignored --nocapture 2>&1",
+                    timeout=600,
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker compute-net gates did not pass (a failure or silent skip)"
+                )
+                for marker in [
+                    "DOCKER PROJECT-NET DNS + CROSS-PROJECT ISOLATION OK",
+                    "DOCKER RECREATE-ON-REDEPLOY + RESOLUTION OK",
+                    "DOCKER EPHEMERAL DEFAULT-BRIDGE OK",
+                    "DOCKER LONG MANAGED-DB SD OK",
+                    "DOCKER MANAGED-DB ALIAS UPGRADE HEAL OK",
+                    "DOCKER STALE-BRIDGE UPGRADE OK",
+                ]:
+                    assert marker in out, f"docker compute-net: missing marker: {marker}"
+
+                # 3) Guest-log forwarding to the shared sink (isolated by test name — it owns the
+                # process-global tracing subscriber the assertion captures).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_forwarding --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker guest-log forwarding gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER GUEST-LOG FORWARDING OK" in out, (
+                    "docker guest-log forwarding never reached its success marker"
+                )
+
+                # 4) Guest-log secret redaction (same isolation reasoning).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_redaction --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker guest-log redaction gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER GUEST-LOG REDACTION OK" in out, (
+                    "docker guest-log redaction never reached its success marker"
+                )
+
+                # 5) Pre-pull the managed-Postgres (pgvector) image.
+                machine.succeed("docker pull pgvector/pgvector:pg16")
+
+                # 6) Managed-DB drop/re-provision volume reclaim on the docker backend (the FLAT
+                # named-volume layout, Finding 1 sibling) — --test-threads=1 so the one launch
+                # does not contend; generous timeout (ci.yml wraps this in `timeout -k 30 600`).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 single_reconcile_docker_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=650,
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker managed-DB re-provision gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER SINGLE RECONCILE OK:" in out, (
+                    "docker managed-DB reachable/authenticate never reached its success marker"
+                )
+                assert "DOCKER SINGLE REPROVISION OK:" in out, (
+                    "docker managed-DB drop/re-provision never reached its marker"
+                )
               '';
             };
           }
