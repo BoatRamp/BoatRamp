@@ -4,6 +4,182 @@ Goal: move the slow merge gates off GitHub-hosted (`ubuntu-latest`, 30-47 min) o
 nix-native crane/VM pool (~5-12 min warm, attic-cached). Staged on `ci-pool.yml` (branch
 `feat/ci-cutover`); `ci.yml`'s `runs-on` is flipped only after the owner signs off.
 
+## ⇒ DRAFT ci.yml FLIP-DIFF — for jwk's review, NOT applied (ci.yml is zero-diff)
+
+**This is a draft for review, not a change.** `ci.yml` has zero diff on this branch (verified:
+`git diff ba377d21 HEAD -- .github/workflows/ci.yml` is empty) and stays that way until jwk
+signs off and the apply procedure (bottom of this doc) actually runs. `capability.yml` is
+out of scope for this flip entirely — its privileged capability gates (KVM boot, root+criu,
+etc.) stay on GitHub-hosted `ubuntu-latest` EPHEMERAL runners by design (a fresh, single-use,
+no-stored-secrets VM per job is the whole point of that posture — see its own header comment);
+nothing in this draft touches it or proposes moving it.
+
+### Net job-set — every current `ci.yml` merge-gate job, mapped (30 jobs, nothing dropped)
+
+| ci.yml job | required `name:` (preserved verbatim) | → destination |
+|---|---|---|
+| `quick` | `fmt · typos · bans` | **STAYS HOSTED** — fast lint, no pool benefit |
+| `docs-drift` | `docs drift (generated reference)` | **STAYS HOSTED** — floated as a future crane candidate in the original plan, never built; not part of this flip |
+| `shipped-clippy` | `clippy (shipped config — all features, musl)` | → pool `musl-clippy` (cpu4) |
+| `helm-chart` | `operator Helm chart (lint + CRD drift)` | **STAYS HOSTED** — small, deliberate |
+| `test` | `test (lean fs+slatedb run)` | → pool `test-lean` (cpu2). **Coupling:** this job's 4 gateway-buffering tests are sandbox-flaky and were `--skip`ped in the crane port; they're covered by `ci-pool-phaseb.yml`'s NEW `gateway-buffering` gate instead (see "open questions" below — this needs its own required-check entry, it never had one before) |
+| `test-server-features` | `test (server feature union)` | → pool `test-server-features` (cpu4) **+ ~45 scoped sub-gate checks** across cpu2/cpu4 (the `test-mut-*`/`test-handlers-sql`/etc. family — one hosted job maps to MANY pool checks, all must be required). Same gateway-buffering coupling as `test` above (shared tests) |
+| `live-gate-tcp-listener` | `live gate (tcp-listener)` | → `ci-pool-phaseb.yml` gate `tcp-listener` (cpu4-timing) |
+| `live-gate-dns-publish` | `live gate (dns-publish)` | → phaseb gate `dns-publish` |
+| `live-gate-dns-publish-tenant-creds` | `live gate (dns-publish tenant-creds)` | → phaseb gate `dns-publish-tenant-creds` |
+| `live-gate-dns-oauth-exchange` | `live gate (dns oauth exchange)` | → phaseb gate `dns-oauth-exchange` |
+| `live-gate-dns-publish-serve-wiring` | `live gate (dns-publish serve wiring)` | → phaseb gates `dns-publish-serve-wiring` **+** `dns-publish-serve-install-boot` (1 job → 2 gates, same N:1 pattern) |
+| `live-gate-kv-stratum-sync` | `live gate (project-sync KV strata)` | → phaseb gate `kv-stratum-sync` |
+| `live-gate-compute-status-project-scope` | `live gate (compute-status project-scope)` | → phaseb gate `compute-status-project-scope` |
+| `live-gate-connect-unary` | `live gate (connect-unary)` | → phaseb gate `connect-unary` |
+| `live-gate-connect-server-stream` | `live gate (connect-server-stream)` | → phaseb gates `connect-server-stream-fanout` **+** `connect-server-stream-guest` (1 job → 2 gates) |
+| `live-gate-connect-client` | `live gate (connect-client)` | → phaseb gates `connect-client-unary` **+** `connect-client-server-stream` (1 job → 2 gates) |
+| `test-handlers` | `test (handlers engine — unit + serve integration)` | → pool `test-handlers` (cpu4) |
+| `test-slatedb-wal-recovery` | `test (slatedb WAL recovery)` | → pool `test-slatedb-wal-recovery` (cpu4, glibc variant) |
+| `test-orm-tenancy` | `test (ORM in-site tenant isolation)` | → pool `test-orm-tenancy` (cpu2) |
+| `test-rawsql-own-confinement` | `test (raw-SQL own-confinement AST)` | → pool `test-rawsql-own-confinement` (cpu2) |
+| `test-name-allowlist` | `test (resource-name allowlist gate)` | → pool `test-name-allowlist-server` + `test-name-allowlist-g6` + `test-name-allowlist-container` + `test-token-offline-mint` + `test-name-allowlist-core` + `test-name-allowlist-core-authz` (1 job → 6 checks, its 5 steps split across cpu2/cpu4) |
+| `test-wildcard-consumer` | `test (wildcard queue-consumer fan-in gate)` | → pool `test-wildcard-server` + `test-wildcard-core` (1 job → 2 checks) |
+| `test-gdc-target` | `test (GDC target-tenant read isolation)` | → pool `test-gdc-target` (cpu2) |
+| `test-target-plain-wasm` | `test (plain-wasm target-tenant read isolation)` | → pool `test-target-plain-wasm` (cpu4) |
+| `test-orm-tenancy-sqlx` | `test (ORM tenant isolation on Postgres + MySQL)` | → VM check `test-orm-tenancy-sqlx` (`ci-pool-vm.yml`, `kvm` lane) — PROVEN this session |
+| `test-kv-sql-backend` | `test (kv-sql backend + shared-mode security gates)` | → VM check `test-kv-sql-backend` (`ci-pool-vm.yml`, `kvm` lane) — PROVEN this session, **except** its no-DB battery step (MemoryKv/SQLite/types, no live service) isn't a crane check yet — see open questions |
+| `guard-gate-mutation-not-shipped` | `guard (no *-gate-mutation in the shipped build)` | **STAYS HOSTED** — floated as a future crane candidate, never built; cheap `cargo metadata` resolve anyway, no pool benefit |
+| `test-cluster` | `test (cluster consensus)` | **PARTIAL — recommend staying HOSTED for this flip.** ~18 of its sub-gates ARE proven as crane checks (`test-conformance-markers`, the 6 s3/blob mutation gates, `test-managed-db-declare`/`-authz`, `test-async-shard-b10`, plus 4 more — `test-s3-ingress-cloud`/`test-blob-purge`/`test-config-json-node`/`test-config-json-boatramp` — proven via `ci-pool-focus.yml` but NOT yet added to the standing `ci-pool.yml` matrix). But the CORE in-process 3-node raft+http suite + the conformance DLQ-matrix (4 markers) + `gate_async_shard_multinode_node_loss…` is not migrated anywhere (needs the `cpu4-timing` lane, phaseb-style) — see open questions |
+| `deny` | `cargo-deny` | **STAYS HOSTED** — deliberate |
+| `coverage-gate` | `coverage ratchet (llvm-cov)` | **STAYS HOSTED** — never discussed for migration; coverage tooling, not evaluated as a pool candidate |
+
+### The transformation shapes (one concrete before→after per shape, not all 30 jobs — the shape repeats mechanically)
+
+**Shape A — nix-check job** (already runs `nix build .#checks…`, e.g. `shipped-clippy`):
+```yaml
+# BEFORE
+  shipped-clippy:
+    name: clippy (shipped config — all features, musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free disk space
+        run: | ...
+      - name: Add swap
+        run: | ...
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: cachix/cachix-action@v15
+        with: { name: boatramp, authToken: ${{ secrets.CACHIX_AUTH_TOKEN }} }
+      - name: musl clippy (all-features, shipped target)
+        run: nix build .#checks.x86_64-linux.musl-clippy --print-build-logs --max-jobs 1 --cores 4
+
+# AFTER
+  shipped-clippy:
+    name: clippy (shipped config — all features, musl)        # name: UNCHANGED
+    runs-on: [self-hosted, boatramp-ci, cpu4]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+      - name: Build the musl-clippy crane check
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.musl-clippy"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: | ...  # verbatim from ci-pool.yml
+```
+
+**Shape B — scoped-test job** (runs `cargo-zigbuild test … | grep marker`, e.g. `test-gdc-target`):
+same transform — `runs-on` → `[self-hosted, boatramp-ci, cpu2]`, delete `setup-musl` +
+`Swatinem/rust-cache`, replace the whole `cargo-zigbuild test … | tee … | grep` step with
+`nix build -L ".#checks.x86_64-linux.test-gdc-target"` between the same attic-wire/push steps.
+
+**Shape C — VM-tranche job** (NEW this session, e.g. `test-kv-sql-backend`):
+```yaml
+# AFTER
+  test-kv-sql-backend:
+    name: test (kv-sql backend + shared-mode security gates)   # name: UNCHANGED
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: | ...  # verbatim from ci-pool-vm.yml
+      - name: Build the test-kv-sql-backend VM-test crane check
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-kv-sql-backend"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        run: | ...
+```
+(Its `services:` block — the GitHub-managed postgres/mysql containers — is deleted entirely;
+the VM check stands up its own docker-in-guest postgres/mysql, so there's nothing left for
+`services:` to do. The no-DB battery gap means the job's FIRST step, "kv-sql no-DB gates",
+has no pool replacement yet — either it needs its own crane check added first, or it stays as
+a small residual hosted step alongside the VM-check call, which would make this one job a
+HYBRID shape, not pictured above.)
+
+**Shape D — live-gate job** (direct-exec on the pool, no VM, e.g. `live-gate-tcp-listener`):
+```yaml
+# AFTER
+  live-gate-tcp-listener:
+    name: live gate (tcp-listener)                              # name: UNCHANGED
+    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    timeout-minutes: 120
+    steps:
+      - name: Free the shared /run tmpfs (best-effort)
+        run: | ...  # verbatim from ci-pool-phaseb.yml
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache
+        run: | ...
+      - name: Pick a disk-backed cargo base
+        id: disk
+        run: | ...
+      - name: "live gate: tcp-listener"
+        env: { CARGO_TARGET_DIR: ..., CARGO_HOME: ... }
+        run: |
+          nix develop -c bash -c 'cargo-zigbuild test --target x86_64-unknown-linux-musl \
+            -p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live \
+            -- --nocapture' 2>&1 | tee tcp-listener.log
+          grep -qE 'test result: ok\. 5 passed' tcp-listener.log || exit 1
+          for m in 'TCP-LISTENER LIVE OK' 'TCP-LISTENER-TLS LIVE OK' ...; do grep -qF "$m" tcp-listener.log || exit 1; done
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: | ...
+```
+(Since the `cpu4-timing` lane is ONE runner, `max-parallel: 1` — the 10 `live-gate-*` jobs that
+currently run in PARALLEL on separate hosted ephemeral runners would need to serialize onto
+that single lane post-flip. Worth flagging: this could lengthen wall-clock for that slice of
+the merge gate, even though each individual gate is faster warm — see open questions.)
+
+### Open questions for jwk (need a decision, not just a mechanical transform)
+
+1. **`gateway-buffering` has no pre-existing required-check name.** It covers 4 tests that
+   were previously inside `test`'s and `test-server-features`'s bigger suites (never
+   individually required). Post-flip it needs to become its OWN required check — what should
+   its `name:` be? (A plausible pick: `live gate (gateway-buffering)`, matching the other
+   `live gate (…)` names, but it's new — your call.)
+2. **`test-cluster` is not fully migrated.** Recommend it stays entirely hosted for this flip
+   (its raft-timing core isn't on the pool yet) rather than flipping the ~18 sub-gates that ARE
+   proven while leaving the rest hosted under the same job — splitting one required check into
+   "half moved, half not" is messier than just deferring the whole job. Agree, or split it?
+3. **The 4 orphaned `test-cluster` glibc checks** (`test-s3-ingress-cloud`, `test-blob-purge`,
+   `test-config-json-node`, `test-config-json-boatramp`) exist in `flake.nix` and were proven
+   once via the temporary `ci-pool-focus.yml`, but were never added to the standing
+   `ci-pool.yml` matrix — so they have no repeatable pool coverage today. Should be added to
+   `ci-pool.yml` before/alongside the flip regardless of the `test-cluster` decision above
+   (small, mechanical — happy to do this on request).
+4. **`test-kv-sql-backend`'s no-DB battery** (MemoryKv/SQLite/types, ~4 sub-invocations, no
+   live service) has no crane check yet. Add one (small, mechanical) before flipping that job,
+   or accept the hybrid shape noted above?
+5. **The `cpu4-timing` serialization** on the 10 `live-gate-*` jobs (today parallel on hosted
+   ephemeral runners, would serialize onto ONE pool lane) — acceptable wall-clock trade, or
+   does this need its own lane-capacity conversation with control-8a first?
+
+### `ci-pool-focus.yml` and `ci.yml`'s own flip
+`ci-pool-focus.yml` stays — it's deleted only at the actual flip (not before, not as part of
+this draft). The apply procedure for the real flip (once jwk signs off + the 5 questions above
+are answered) is unchanged from the existing "READY ci.yml flip" → "Apply procedure" section
+further down this doc; that section's job→check table should be extended with the rows above
+before it's actually run.
+
 ## ⇒ FLIP-READINESS SUMMARY (as of SESSION-3/4, 2026-12-03)
 
 **The whole-cutover is content-complete.** Every gate in the original migration scope is now
