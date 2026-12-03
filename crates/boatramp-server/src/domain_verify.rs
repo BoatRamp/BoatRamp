@@ -709,6 +709,29 @@ pub(crate) async fn remove_domain_verification(
     }
 }
 
+/// `DELETE /api/sites/{site}/domains/{host}` — atomically DETACH a host: clear it from routing AND
+/// drop its ownership-verification record under one `domain_claim_lock` (the server backing for
+/// `boatramp domain rm`). Unlike a cooperative config `apply` that merely omits a host (which
+/// preserves a still-verified one), a detach always drops it. Site-scoped `Config·Write`, via the
+/// same `domains/*` authz mapping as the verification DELETE.
+pub(crate) async fn detach_domain(
+    State(deploy): State<DeployStore>,
+    Extension(project): Extension<crate::ProjectContext>,
+    Path((site, host)): Path<(String, String)>,
+) -> Response {
+    match deploy
+        .detach_domain(
+            project.as_ref(),
+            &boatramp_core::site::SiteName::new(site.as_str()),
+            &host,
+        )
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
 /// `POST …/verification/check` — run the probe; on success mark verified and
 /// attach the host to the site's config.
 pub(crate) async fn check_domain_verification(

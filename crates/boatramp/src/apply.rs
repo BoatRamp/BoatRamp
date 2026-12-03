@@ -214,6 +214,11 @@ impl ControlPlane for client::ControlPlane {
             .await
             .map_err(|e| CpError::Client(Box::new(e)))
     }
+    async fn validate_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()> {
+        self.validate_site_config(site, config)
+            .await
+            .map_err(|e| CpError::Client(Box::new(e)))
+    }
     async fn activate(&self, site: &str, id: &str) -> CpResult<()> {
         self.activate(site, id)
             .await

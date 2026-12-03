@@ -193,6 +193,13 @@ pub fn router_with_fast(
                 .post(domain_verify::start_domain_verification)
                 .delete(domain_verify::remove_domain_verification),
         )
+        // Atomic DETACH (`boatramp domain rm`): clear the host from routing + drop its verification
+        // record under ONE lock, so a still-verified host is never silently re-preserved by the
+        // config write. Site-scoped `Config·Write` via the `domains/*` authz mapping.
+        .route(
+            "/api/sites/{site}/domains/{host}",
+            axum::routing::delete(domain_verify::detach_domain),
+        )
         .route(
             "/api/sites/{site}/domains/{host}/verification/check",
             post(domain_verify::check_domain_verification),

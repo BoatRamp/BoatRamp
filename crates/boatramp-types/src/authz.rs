@@ -2021,6 +2021,17 @@ mod tests {
                     Action::Write,
                 )),
             ),
+            // Atomic domain DETACH (`boatramp domain rm`): site-scoped `Write`, the SAME gate as the
+            // verification DELETE — never node-global, never unauthorized.
+            (
+                "DELETE",
+                "/api/sites/blog/domains/x.example.com",
+                Some(Right::new(
+                    Resource::Site,
+                    Some("default/blog".into()),
+                    Action::Write,
+                )),
+            ),
             (
                 "POST",
                 "/api/sites/blog/domains/x.example.com/verification/check",

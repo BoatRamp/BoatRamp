@@ -1754,22 +1754,54 @@ impl DeployStore {
         }
 
         // --- effective config: the persisted blob is declarative-only. On the cooperative path
-        // (apply / operator / guest whole-config PUT), re-add any stored alias that is a VERIFIED
-        // (attached) domain — a host attached through the domain-verify lifecycle survives an
-        // `apply` that only declares the wildcard — while a merely-declared alias the incoming
-        // config drops is pruned (manifest-authoritative). The verification store is the ownership
-        // oracle. Raw callers (attach / domain writers, `cooperative = false`) use their computed
-        // aliases verbatim. Contexts are STRIPPED from the blob (they live in the store);
-        // routing sources them from `effective_ctx` below.
+        // (apply / operator / guest whole-config PUT), re-add any stored host that is a VERIFIED
+        // (attached) domain the incoming config drops — the PRIMARY, an alias, OR a wildcard — so a
+        // whole-config `apply` that omits (or changes) an out-of-band-attached live domain can NEVER
+        // strand it. A stranded host loses its routing-index entry in the delete/rewrite below and
+        // then serves the verification placeholder — the apply-outage this guards (a rejected apply
+        // must never take a live domain down). A merely-*declared* host the incoming config drops is
+        // still pruned (manifest-authoritative). The verification store is the ownership oracle. A
+        // dropped verified exact host is restored as the PRIMARY when the incoming config declares
+        // none (preserving its canonical-redirect / tenant-tag role), else as an ALIAS (which routes
+        // identically — only the apex↔www canonical role differs, which serving does not need); a
+        // dropped verified wildcard is restored as a wildcard. Raw callers (attach / domain writers,
+        // `cooperative = false`) use their computed domains verbatim. Contexts are STRIPPED from the
+        // blob (they live in the store); routing sources them from `effective_ctx` below.
         let mut effective = config.clone();
         if cooperative && let Some(o) = &old {
             let site_name = SiteName::new(site);
-            for alias in &o.domains.aliases {
-                if effective.domains.aliases.contains(alias) {
+            // Exact hosts the incoming config already serves (primary + aliases), snapshotted as
+            // owned strings so the re-add below can mutate `effective` without a borrow tangle.
+            let incoming_exact: Vec<String> = effective
+                .domains
+                .exact_hosts()
+                .map(str::to_string)
+                .collect();
+            for host in o.domains.exact_hosts() {
+                if incoming_exact.iter().any(|h| h == host) {
                     continue;
                 }
-                if self.is_domain_verified(project, &site_name, alias).await? {
-                    effective.domains.aliases.push(alias.clone());
+                if self.is_domain_verified(project, &site_name, host).await? {
+                    // Keep a dropped verified host serving. Prefer restoring the old primary AS
+                    // primary (only when the incoming config left primary unset), else as an alias.
+                    if effective.domains.primary.is_none()
+                        && o.domains.primary.as_deref() == Some(host)
+                    {
+                        effective.domains.primary = Some(host.to_string());
+                    } else {
+                        effective.domains.aliases.push(host.to_string());
+                    }
+                }
+            }
+            for wildcard in &o.domains.wildcards {
+                if effective.domains.wildcards.contains(wildcard) {
+                    continue;
+                }
+                if self
+                    .is_domain_verified(project, &site_name, wildcard)
+                    .await?
+                {
+                    effective.domains.wildcards.push(wildcard.clone());
                 }
             }
         }
@@ -3118,6 +3150,20 @@ impl DeployStore {
         host: &str,
     ) -> Result<bool, DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
+        self.remove_domain_verification_locked(project, site, host)
+            .await
+    }
+
+    /// [`remove_domain_verification`](Self::remove_domain_verification) assuming the
+    /// [`domain_claim_lock`](DeployStoreInner::domain_claim_lock) is **already held** — so
+    /// [`detach_domain`](Self::detach_domain) can drop the proof in the SAME critical section that
+    /// clears the host from routing (the lock is not reentrant).
+    async fn remove_domain_verification_locked(
+        &self,
+        project: ProjectRef<'_>,
+        site: &SiteName,
+        host: &str,
+    ) -> Result<bool, DeployError> {
         let Some(v) = self.get_domain_verification(project, site, host).await? else {
             return Ok(false);
         };
@@ -3135,6 +3181,59 @@ impl DeployStore {
         // state change — advance the frontier synchronously so it cannot silently reappear.
         self.kv.write_batch_checkpointed(ops).await?;
         Ok(true)
+    }
+
+    /// Detach `host` from the site: clear it from routing (primary / aliases / wildcards) AND drop
+    /// its ownership-verification record, as ONE [`domain_claim_lock`](DeployStoreInner::domain_claim_lock)
+    /// critical section — the inverse of [`attach_verified_domain`](Self::attach_verified_domain) and
+    /// the server-atomic backing for `boatramp domain rm`.
+    ///
+    /// The config is rewritten **non-cooperatively** (the host is stripped verbatim), so — unlike a
+    /// cooperative config `apply` that merely OMITS a still-verified host (which
+    /// [`set_site_config_locked`](Self::set_site_config_locked) deliberately PRESERVES, the
+    /// apply-outage fix) — a deliberate detach always drops it. This is the distinguisher between the
+    /// two: the cooperative path keeps a verified host; this path removes it. Because the write is
+    /// non-cooperative, correctness does NOT depend on the verification record already being gone —
+    /// the host is removed regardless.
+    ///
+    /// Routing is cleared FIRST, then the verification record, so a crash between the two KV batches
+    /// leaves the host already OUT of routing (never unverified-but-still-routing); a leftover
+    /// verification record for a non-routing host is harmless (`is_host_issuance_authorized` fails
+    /// closed on an unroutable host) and a retry clears it. Returns whether anything changed.
+    pub async fn detach_domain(
+        &self,
+        project: ProjectRef<'_>,
+        site: &SiteName,
+        host: &str,
+    ) -> Result<bool, DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        // 1. Clear the host from routing FIRST, non-cooperatively (the exact stripped config lands;
+        //    the still-present verification record can NOT re-preserve it, unlike a cooperative apply).
+        let mut config = self
+            .get_site_config(project, site.as_str())
+            .await?
+            .unwrap_or_default();
+        let mut changed = false;
+        if config.domains.primary.as_deref() == Some(host) {
+            config.domains.primary = None;
+            changed = true;
+        }
+        let before = config.domains.aliases.len();
+        config.domains.aliases.retain(|alias| alias != host);
+        changed |= config.domains.aliases.len() != before;
+        let before = config.domains.wildcards.len();
+        config.domains.wildcards.retain(|wildcard| wildcard != host);
+        changed |= config.domains.wildcards.len() != before;
+        if changed {
+            self.set_site_config_locked(project, site.as_str(), &config, false, None)
+                .await?;
+        }
+        // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
+        //    clear so the happy path never leaves the host unverified-but-still-routing.
+        let removed = self
+            .remove_domain_verification_locked(project, site, host)
+            .await?;
+        Ok(changed || removed)
     }
 
     /// Attach a verified `host` to the site's [`SiteConfig`] so it routes by
@@ -5814,6 +5913,260 @@ mod tests {
                 .aliases
                 .contains(&"attached.example.com".to_string()),
             "an unverified declared alias prunes on an omitting apply (declarative-authoritative)"
+        );
+    }
+
+    // Control-plane robustness invariant: a cooperative apply must NEVER strand a verified/attached
+    // live domain. Both a verified PRIMARY and a verified WILDCARD survive an apply whose config
+    // names NEITHER — the incident shape (a `boatramp apply` from a config file that never lists the
+    // out-of-band-attached live domains). Before the fix only a verified ALIAS was preserved (see
+    // `aliases_oracle_keeps_verified_prunes_unverified_on_omit`), so an omitting apply dropped the
+    // primary/wildcard routing index and the host served the verification placeholder — the API down.
+    #[tokio::test]
+    async fn cooperative_apply_keeps_verified_primary_and_wildcard_on_omit() {
+        use crate::config::{DomainConfig, SiteConfig};
+        use crate::domain_verify::VerificationMethod;
+        use crate::kv::MemoryKv;
+
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let site = SiteName::new("portal");
+
+        // Attach a verified primary (the first attach becomes the primary) and a DNS-verified
+        // wildcard — both live, ownership-verified domains attached via the domain lifecycle.
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "live.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "*.exampleorg.com",
+                VerificationMethod::Dns,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+
+        // The primary is stored as `domains.primary`; both route before the apply.
+        assert_eq!(
+            store
+                .get_site_config(ProjectRef::DEFAULT, "portal")
+                .await
+                .unwrap()
+                .unwrap()
+                .domains
+                .primary
+                .as_deref(),
+            Some("live.example.com")
+        );
+        for host in ["live.example.com", "t1.exampleorg.com"] {
+            assert_eq!(
+                store
+                    .resolve_site_by_host(host)
+                    .await
+                    .unwrap()
+                    .map(|o| o.site)
+                    .as_deref(),
+                Some("portal")
+            );
+        }
+
+        // A declarative apply whose config names NEITHER domain (empty `domains`) — the shape a
+        // tenant's `apply` from a file that omits the out-of-band-attached hosts produces.
+        let omitting = SiteConfig {
+            domains: DomainConfig::default(),
+            ..Default::default()
+        };
+        store
+            .set_site_config_cooperative(ProjectRef::DEFAULT, "portal", &omitting)
+            .await
+            .unwrap();
+
+        // Both STILL serve — neither verified host was stranded by the omitting apply.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "a verified PRIMARY survives an apply that omits it (never stranded)"
+        );
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "a verified WILDCARD survives an apply that omits it (never stranded)"
+        );
+    }
+
+    // SECURITY REGRESSION GATE (the counterpart to the omit-preserves test above): a deliberate
+    // `boatramp domain rm` — the server-atomic `detach_domain` — MUST actually detach: the host is
+    // gone from routing AND its verification record removed. The two cases must diverge: a cooperative
+    // `apply` that OMITS a still-verified host keeps it (the test above); a detach drops it (this one).
+    // Finding reproduction: `detach_domain` writes the stripped config NON-cooperatively; flip that to
+    // cooperative and the still-present verification re-adds the host (the exact pre-fix `domain rm`
+    // bug: PUT-cooperative-then-remove-verification left the host routing-but-unverified) — this test
+    // then fails on the routing assertions.
+    #[tokio::test]
+    async fn domain_rm_detaches_host_and_removes_verification() {
+        use crate::domain_verify::VerificationMethod;
+        use crate::kv::MemoryKv;
+
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let site = SiteName::new("portal");
+
+        // Attach a verified primary + a DNS-verified wildcard.
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "live.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "*.exampleorg.com",
+                VerificationMethod::Dns,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        // Both route, both verified.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal")
+        );
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal")
+        );
+
+        // `domain rm` the primary.
+        let changed = store
+            .detach_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        assert!(
+            changed,
+            "detaching an attached+verified host reports a change"
+        );
+        // Gone from routing AND unverified — no re-persist, no unverified-but-routing leftover.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site),
+            None,
+            "domain rm actually detaches the host from routing"
+        );
+        assert!(
+            !store
+                .is_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+                .await
+                .unwrap(),
+            "domain rm removes the ownership-verification record"
+        );
+        // The wildcard is independent — still attached + routing after the primary's detach.
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "detaching one host leaves the site's other verified hosts serving"
+        );
+
+        // `domain rm` the wildcard too.
+        store
+            .detach_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site),
+            None,
+            "domain rm detaches a wildcard from routing"
+        );
+        assert!(
+            !store
+                .is_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+                .await
+                .unwrap(),
+            "domain rm removes the wildcard's verification record"
+        );
+        // Detaching an absent host is an idempotent no-op (false = nothing changed).
+        assert!(
+            !store
+                .detach_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+                .await
+                .unwrap(),
+            "re-detaching an already-gone host changes nothing"
         );
     }
 

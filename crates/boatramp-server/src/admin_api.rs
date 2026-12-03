@@ -424,16 +424,48 @@ pub(super) async fn check_added_domains_verified(
     Ok(DomainGuard::Ok)
 }
 
+/// Query options for [`put_site_config`]. `dry_run=true` runs every pre-store validation — the
+/// hoisted handler-secrets admission, the added-domain verify gate, the egress-overlay grammar +
+/// facet authz, and the `graphql.subgraphs` check — and returns the SAME 4xx a real PUT would, but
+/// stores NOTHING and mutates ZERO live state. It is the server half of `boatramp apply --dry-run`'s
+/// pre-deploy gate, so a tenant's dry-run catches a rejectable config (e.g. a `handlers.secrets`
+/// literal where a `boatramp:`/`env:` reference belongs) BEFORE any live change, instead of only at
+/// activation after the config has already been applied.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PutSiteConfigQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+// Axum extractors: the `dry_run` Query is the 8th, one past clippy's default — a handler signature,
+// not a refactor target.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_site_config(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
     Extension(auth): Extension<crate::auth::Auth>,
+    Extension(handlers): Extension<Arc<HandlerRuntime>>,
     principal: Option<Extension<crate::auth::VerifiedPrincipal>>,
     Path(site): Path<String>,
+    Query(opts): Query<PutSiteConfigQuery>,
     Json(config): Json<SiteConfig>,
 ) -> Response {
     if let Some(resp) = reject_invalid_name("site", &site) {
         return resp;
+    }
+    // Invariant: a rejectable config must fail at VALIDATE, before any live mutation. The
+    // handler-secrets admission `activate` enforces (`precheck_activation`) is hoisted HERE, ahead of
+    // the store, so a `secrets` map the control plane will reject — a plain literal where a
+    // `boatramp:`/`env:` reference belongs (the incident shape), a bare/`env:` ref under the
+    // multi-tenant posture, or an unsupported scheme — fails with a 400 and ZERO live-state change.
+    // Previously such a config was stored and SERVED, then refused only at `activate` (a 422), after
+    // the PUT had already dropped the site's verified-attached live domain from routing.
+    if let Err(reason) = handlers.validate_site_secret_refs(&config) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("site \"{site}\": {reason}\n"),
+        )
+            .into_response();
     }
     match check_added_domains_verified(&deploy, project.as_ref(), &site, &config).await {
         Ok(DomainGuard::Ok) => {}
@@ -530,6 +562,14 @@ pub(super) async fn put_site_config(
             )
                 .into_response();
         }
+    }
+    // Validate-only (`apply --dry-run`): every pre-store gate above has passed and the next step is
+    // the live write — stop HERE, reporting success WITHOUT storing, so the dry-run is a true
+    // zero-mutation preview. This is what makes the hoisted validation (and the domain-verify /
+    // egress / graphql gates) reachable from a tenant's pre-deploy `apply --dry-run`, catching a
+    // rejectable config BEFORE any live change rather than only at activation.
+    if opts.dry_run {
+        return StatusCode::NO_CONTENT.into_response();
     }
     // Cooperative (apply-merge-contexts): a whole-config PUT preserves imperatively-written
     // `domains.contexts`/`aliases` the incoming config doesn't mention — so a declarative `apply`
@@ -6934,6 +6974,207 @@ mod tests {
         assert!(
             a != removed,
             "removing all hosts IS a change (requires HandlerPolicy·Write)"
+        );
+    }
+
+    /// REGRESSION (control-plane apply outage): a site with a VERIFIED, ATTACHED live domain + an
+    /// `apply` of a config whose `handlers.secrets` carries a plain LITERAL where a `boatramp:`/`env:`
+    /// reference is required (the tokenfield shape) must (1) FAIL at VALIDATE — a 400 at the PUT, not
+    /// a store-then-422-at-activate — and (2) leave the verified domain STILL attached + serving.
+    /// Pre-fix the PUT returned 204 (storing + serving the bad config, which dropped the primary from
+    /// routing) and only `activate` 422'd — the live API went down. This test fails against that code.
+    #[cfg(feature = "handlers")]
+    #[tokio::test]
+    async fn put_site_config_rejects_literal_secret_at_validate_and_keeps_verified_domain() {
+        use boatramp_core::domain_verify::VerificationMethod;
+
+        let deploy = store();
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let site = boatramp_core::site::SiteName::new("web");
+        // A live, ownership-verified domain, attached out of band (becomes the site primary).
+        deploy
+            .start_domain_verification(
+                project,
+                &site,
+                "api.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            deploy
+                .resolve_site_by_host("api.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("web"),
+            "precondition: the verified domain serves the site"
+        );
+
+        // The tenant's `apply` config: handlers ON, with a `secrets` LITERAL (the exact incident
+        // shape — a value belonging in `handlers.env`, not a `boatramp:`/`env:` reference) and NO
+        // domains (the apply file never lists the out-of-band-attached host).
+        let bad = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "tokenfield-dev".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+
+        // A `disabled()` runtime resolves `allow_env_secret_refs = false` — the multi-tenant posture
+        // under which a bare host-env ref (a colon-free literal) is refused, exactly as at activate.
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: false }),
+            Json(bad),
+        )
+        .await;
+
+        // (1) Rejected at VALIDATE with a 4xx — never stored, never a 422-at-activate.
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // (2) The verified/attached live domain is STILL serving (the bad config never landed).
+        assert_eq!(
+            deploy
+                .resolve_site_by_host("api.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("web"),
+            "the verified/attached live domain must keep serving after a rejected apply"
+        );
+        // Zero live-state change: nothing from the rejected config was stored.
+        assert!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .and_then(|c| c.handlers)
+                .is_none(),
+            "a rejected config must not be stored (zero live-state change)"
+        );
+    }
+
+    /// The hoisted validation is reachable from `apply --dry-run`: a validate-only PUT
+    /// (`?dry_run=true`) runs the SAME secret-ref admission and returns the SAME 400 for a rejectable
+    /// config — while a VALID config's dry-run stores NOTHING (zero mutation). This is what lets a
+    /// tenant's pre-deploy `apply --dry-run` catch the literal-in-secrets class before any live change.
+    #[cfg(feature = "handlers")]
+    #[tokio::test]
+    async fn put_site_config_dry_run_validates_without_storing() {
+        use boatramp_core::domain_verify::VerificationMethod;
+
+        let deploy = store();
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let site = boatramp_core::site::SiteName::new("web");
+        deploy
+            .start_domain_verification(
+                project,
+                &site,
+                "api.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(project, &site, "api.example.com")
+            .await
+            .unwrap();
+
+        // A DRY-RUN of the bad config fails validation exactly as a real PUT would.
+        let bad = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "tokenfield-dev".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: true }),
+            Json(bad),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "a dry-run must catch the rejectable config (the pre-deploy gate)"
+        );
+
+        // A DRY-RUN of a VALID config succeeds but mutates NOTHING.
+        let good = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "boatramp:tf-issuer".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: true }),
+            Json(good),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "a dry-run of a valid config reports success"
+        );
+        // Zero mutation: the dry-run of the valid config did NOT store its handlers block.
+        assert!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .and_then(|c| c.handlers)
+                .is_none(),
+            "a dry-run must not store anything (zero mutation)"
         );
     }
 

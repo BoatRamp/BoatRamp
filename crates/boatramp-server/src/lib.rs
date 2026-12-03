@@ -2203,6 +2203,34 @@ impl HandlerRuntime {
             .unwrap_or(false)
     }
 
+    /// Validate a site config's `[handlers].secrets` refs against the live posture — the SAME
+    /// admission [`precheck_activation`](Self::precheck_activation) applies (via
+    /// [`admit_secret_refs`](crate::handler_dispatch::admit_secret_refs)), hoisted so a rejectable
+    /// `secrets` map fails at the config-write (the `put_site_config` PUT) BEFORE it is stored and
+    /// served — never stored, then refused at `activate` with the config already live and the site's
+    /// verified domain stranded in the window between the two. Well-formedness only: a `boatramp:`
+    /// ref (and, under the single-tenant posture, a bare/`env:` ref) is admitted without requiring
+    /// the referenced secret to exist; a bare/`env:` ref under the multi-tenant posture and any
+    /// unsupported scheme are refused — matching exactly what `activate` rejects on. `Ok` when the
+    /// config has no ENABLED handlers block (the pool is inert then, so its refs are not a live
+    /// surface — mirroring `precheck_activation`, which only reaches the admission for an enabled
+    /// site).
+    #[cfg(feature = "handlers")]
+    pub(crate) fn validate_site_secret_refs(&self, config: &SiteConfig) -> Result<(), String> {
+        let Some(handlers) = config.handlers.as_ref().filter(|h| h.enabled) else {
+            return Ok(());
+        };
+        crate::handler_dispatch::admit_secret_refs(&handlers.secrets, self.allow_env_secret_refs())
+            .map_err(|err| format!("handler secrets: {err}"))
+    }
+
+    /// Without the `handlers` feature there is no secret resolver and no activation admission, so
+    /// there is nothing to hoist — accept every config (parity with the no-op `precheck_activation`).
+    #[cfg(not(feature = "handlers"))]
+    pub(crate) fn validate_site_secret_refs(&self, _config: &SiteConfig) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Gate cron firing on a predicate (cluster mode: the node is the Raft
     /// leader), so a cron fires exactly once cluster-wide.
     /// Set once at startup; a no-op runtime ignores it. Consumers are never

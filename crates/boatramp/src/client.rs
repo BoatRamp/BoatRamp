@@ -1043,6 +1043,27 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Validate a site's config server-side WITHOUT storing it (`?dry_run=true`) — the
+    /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
+    /// `put_site_config` does and returns the SAME 4xx (surfaced here as an error) while mutating
+    /// NOTHING, so a dry-run catches a rejectable config (e.g. a `handlers.secrets` literal) before
+    /// any live change.
+    pub async fn validate_site_config(&self, site: &str, config: &SiteConfig) -> Result<()> {
+        let seg = self.sites_seg();
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        client
+            .put(format!("{server}/api/{seg}/{site}/config?dry_run=true"))
+            .json(config)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// List the NAMES of the project's sealed secrets (`GET /api/secrets` — names + metadata, never
     /// values). Used by `project sync` to detect a site config whose `[handlers].secrets` references
     /// a `boatramp:<name>` secret not yet sealed on the destination, so it can DEFER that config to a
@@ -2239,8 +2260,11 @@ impl ControlPlane {
             .await?)
     }
 
-    /// Drop a host's ownership challenge (when detaching the host).
-    pub async fn remove_domain_verification(&self, site: &str, host: &str) -> Result<()> {
+    /// Detach a host from a site (`DELETE .../domains/{host}`): the server atomically clears it from
+    /// routing AND drops its verification record under one lock (backs `boatramp domain rm`), so a
+    /// still-verified host can't be silently re-preserved by the config write (which a cooperative
+    /// apply deliberately does for an omitted-but-verified host).
+    pub async fn detach_domain(&self, site: &str, host: &str) -> Result<()> {
         let seg = self.sites_seg();
         let Self {
             http: client,
@@ -2249,7 +2273,7 @@ impl ControlPlane {
         } = self;
         client
             .delete(format!(
-                "{server}/api/{seg}/{site}/domains/{}/verification",
+                "{server}/api/{seg}/{site}/domains/{}",
                 host_segment(host)
             ))
             .send()

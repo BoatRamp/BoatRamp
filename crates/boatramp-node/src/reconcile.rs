@@ -98,6 +98,13 @@ pub trait ControlPlane {
     async fn upload_blob_source(&self, hash: &str, source: &BlobSource) -> CpResult<()>;
     /// PUT a site's mutable config (applied before activation).
     async fn put_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()>;
+    /// Validate a site config server-side WITHOUT storing it (`PUT .../config?dry_run=true`) — the
+    /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
+    /// [`put_site_config`](Self::put_site_config) does (the handler-secrets admission, added-domain
+    /// verify, egress grammar + authz, graphql subgraphs) and returns the SAME 4xx without mutating
+    /// any state, so a dry-run catches a rejectable config (e.g. a `handlers.secrets` literal) BEFORE
+    /// any live change rather than only at activation.
+    async fn validate_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()>;
     /// Flip a site live to a deployment id.
     async fn activate(&self, site: &str, id: &str) -> CpResult<()>;
     /// Stage a local file as a content-addressed blob, returning its hash.
@@ -590,6 +597,14 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
         // Surface (and validate) the declared safelisted ops at plan time, so a
         // misconfig (both sources set, or an unreadable file) fails the dry-run early.
         let safelist_ops = apply_safelists(cp, site, manifest_dir, true).await?;
+        // Validate the site config server-side at plan time (ZERO mutation), so `apply --dry-run`
+        // catches a config the control plane will reject — e.g. a `handlers.secrets` literal where a
+        // `boatramp:`/`env:` reference is required — BEFORE any live apply. The server runs the SAME
+        // pre-store validations a real config PUT does (`?dry_run=true`) without storing anything, so
+        // the tenant's pre-deploy gate fails non-zero here instead of taking a site down at activation.
+        if let Some(site_config) = &site.config {
+            cp.validate_site_config(&site.name, site_config).await?;
+        }
         return Ok(Some(PlanSite {
             name: site.name.clone(),
             dir: dir.display().to_string(),
@@ -963,6 +978,9 @@ mod tests {
     struct MockCp {
         calls: Mutex<Vec<String>>,
         project_exists: bool,
+        /// When set, `validate_site_config` records its call then refuses — the server rejecting a
+        /// config on the `apply --dry-run` pre-deploy gate (so a dry-run of a bad config fails closed).
+        validate_fails: bool,
     }
 
     impl MockCp {
@@ -1010,6 +1028,16 @@ mod tests {
         async fn put_site_config(&self, site: &str, _config: &SiteConfig) -> CpResult<()> {
             self.rec(format!("put_site_config {site}"));
             Ok(())
+        }
+        async fn validate_site_config(&self, site: &str, _config: &SiteConfig) -> CpResult<()> {
+            self.rec(format!("validate_site_config {site}"));
+            if self.validate_fails {
+                Err(CpError::Client(
+                    "site config rejected at validate (HTTP 400)".into(),
+                ))
+            } else {
+                Ok(())
+            }
         }
         async fn activate(&self, site: &str, id: &str) -> CpResult<()> {
             self.rec(format!("activate {site} {id}"));
@@ -1125,6 +1153,9 @@ mod tests {
             self.rec(format!("put_site_config {site}"));
             *self.config_landed.lock().unwrap() = true;
             Ok(())
+        }
+        async fn validate_site_config(&self, _site: &str, _config: &SiteConfig) -> CpResult<()> {
+            unreachable!("the precheck fixture exercises the real apply, not --dry-run")
         }
         async fn activate(&self, site: &str, id: &str) -> CpResult<()> {
             self.rec(format!("activate {site} {id}"));
@@ -1373,6 +1404,45 @@ mod tests {
                 "put_site_config www",
                 "activate www dep-1"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_site_dry_run_validates_config_and_fails_closed_on_rejection() {
+        // `apply --dry-run` pre-deploy gate: the dry-run runs the server-side site-config VALIDATE
+        // (zero mutation) and, when the server REJECTS the config (e.g. a `handlers.secrets` literal),
+        // fails the dry-run non-zero WITHOUT any mutating call — so a tenant's `--dry-run` catches a
+        // rejectable config BEFORE any live change rather than taking a site down at activation.
+        let builder = MockBuilder;
+        let site = a_plain_site("web");
+
+        // Happy path: the config validates; the dry-run issues ONLY the read-only validate, no
+        // create_deployment / put_site_config / activate.
+        let ok = MockCp::default();
+        let planned = apply_site(&ok, &builder, &site, Path::new("."), false, true)
+            .await
+            .unwrap();
+        assert!(
+            planned.is_some(),
+            "a dry-run returns a plan entry for the site"
+        );
+        assert_eq!(ok.calls(), ["validate_site_config web"]);
+
+        // Rejection: the server refuses the config → the dry-run errors (non-zero), and the ONLY
+        // control-plane call made is the read-only validate (never a mutation).
+        let bad = MockCp {
+            validate_fails: true,
+            ..Default::default()
+        };
+        let err = apply_site(&bad, &builder, &site, Path::new("."), false, true).await;
+        assert!(
+            matches!(err, Err(ReconcileError::Cp(CpError::Client(_)))),
+            "a rejected config fails the dry-run, got {err:?}"
+        );
+        assert_eq!(
+            bad.calls(),
+            ["validate_site_config web"],
+            "a rejected dry-run makes no mutating call"
         );
     }
 
@@ -1705,10 +1775,18 @@ mod tests {
         };
         let plan = reconcile_project(&cp, &builder, &req).await.unwrap();
 
+        // A dry-run issues NO mutating control-plane call. The one server interaction it does make
+        // is the read-only site-config VALIDATE (`?dry_run=true`) for each declared site config — the
+        // pre-deploy gate that catches a rejectable config before any live change (zero mutation).
+        let calls = cp.calls();
         assert!(
-            cp.calls().is_empty(),
-            "dry-run issues no control-plane write, got {:?}",
-            cp.calls()
+            calls.iter().all(|c| c.starts_with("validate_site_config")),
+            "dry-run issues only read-only site-config validation, no mutation, got {calls:?}"
+        );
+        assert_eq!(
+            calls,
+            ["validate_site_config www"],
+            "the one declared site config is validated server-side on dry-run"
         );
         assert_eq!(plan.ensure_project.as_deref(), Some("acme"));
         assert_eq!(plan.tenancy_tables, Some(2));
