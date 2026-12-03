@@ -48,10 +48,14 @@ jobs:
       fail-fast: false
       matrix:
         check:
-          # STEP 1 ONLY — the cheapest mkBoatrampVmTest gate (single VM, no sidecar nodes,
-          # the boatramp service disabled). Proves /dev/kvm end to end before the rest of
-          # the VM tranche is wired (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)").
+          # STEP 1 — the cheapest mkBoatrampVmTest gate (single VM, no sidecar nodes, the
+          # boatramp service disabled). Proved /dev/kvm end to end (run 47066689912, guest
+          # dmesg "Hypervisor detected: KVM") before the rest of the VM tranche was wired.
           - tunnel-tun
+          # STEP 2 — the real-DB tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)"),
+          # wired one at a time now that /dev/kvm is proven. kv-sql-backend first: real
+          # Postgres + MySQL live batteries + their anti-hollow mutation loops.
+          - test-kv-sql-backend
     steps:
       - uses: actions/checkout@v5
 

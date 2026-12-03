@@ -1135,6 +1135,61 @@
               }
             );
 
+          # The `--lib` sibling of `mkWorkspaceTestBin` above: same crane shape (a dep-only layer
+          # built once per (package,features), then the real test binary compiled + installed
+          # under a stable name), but for a VM-tranche gate whose ci.yml step runs
+          # `cargo test -p <pkg> --features <feats> --lib -- <named tests...>` against a REAL
+          # Postgres/MySQL rather than a `--test <name>` integration file (kv-sql-backend,
+          # orm-tenancy-sqlx). Cargo names a `--lib` unit-test harness binary
+          # `<crate_name_with_underscores>-<hash>` — `libCrateName` is that underscored prefix
+          # (e.g. "boatramp_storage" for the `boatramp-storage` crate).
+          mkWorkspaceLibTestBin =
+            {
+              pname,
+              package,
+              features,
+              libCrateName,
+            }:
+            let
+              featArgs = lib.optionalString (features != "") "--features ${features}";
+              commonCrane = {
+                inherit pname;
+                version = "0.1.0";
+                src = workspaceSrc;
+                strictDeps = true;
+                nativeBuildInputs = nativeBuildInputs ++ [
+                  pkgs.cmake
+                  pkgs.nasm
+                ];
+                inherit buildInputs;
+              };
+              depArgs = commonCrane // {
+                pname = "${pname}-deps";
+                cargoExtraArgs = "-p ${package} ${featArgs} --tests";
+              };
+            in
+            craneLib.mkCargoDerivation (
+              commonCrane
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly depArgs;
+                doInstallCargoArtifacts = false;
+                doCheck = false;
+                buildPhaseCargoCommand = ''
+                  cargo test -p ${package} ${featArgs} --lib --no-run --release --locked
+                '';
+                installPhaseCommand = ''
+                  mkdir -p $out/bin
+                  bin=$(find target/release/deps -maxdepth 1 -type f -perm -u+x \
+                    -name '${libCrateName}-*' ! -name '*.d' | head -n1)
+                  if [ -z "$bin" ]; then
+                    echo "mkWorkspaceLibTestBin(${pname}): no ${libCrateName} lib-test binary under target/release/deps" >&2
+                    exit 1
+                  fi
+                  install -m755 "$bin" "$out/bin/${pname}"
+                '';
+              }
+            );
+
           # #3 (overlay tunneler R2) — the privileged TUN test binary (device + route +
           # embedded DNS + the systemd-resolved split-DNS path), shipped into the
           # `tunnel-tun` gate VM below.
@@ -1208,6 +1263,30 @@
               finalImageName = "mysql";
               finalImageTag = "8.0-debian";
             };
+          };
+
+          # kv-sql-backend VM tranche (ci.yml `test-kv-sql-backend`, ~3577-3830) — the REAL
+          # Postgres + MySQL live gate batteries + their anti-hollow mutation loops. Each ci.yml
+          # step's package+feature-set combo gets ONE `--lib` harness binary (reused across that
+          # combo's "live battery" AND its "mutation loop" step — same binary, re-invoked with
+          # `BOATRAMP_KVSQL_MUTATION=<x>` + a narrower name filter, exactly like the hosted job).
+          kvsqlStoragePgTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-storage-pg-test";
+            package = "boatramp-storage";
+            features = "sql,sql-postgres,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
+            libCrateName = "boatramp_storage";
+          };
+          kvsqlServerPgTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-server-pg-test";
+            package = "boatramp-server";
+            features = "handlers,sql-postgres,shared-mode-gate-mutation";
+            libCrateName = "boatramp_server";
+          };
+          kvsqlStorageMysqlTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-storage-mysql-test";
+            package = "boatramp-storage";
+            features = "sql,sql-mysql,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
+            libCrateName = "boatramp_storage";
           };
 
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
@@ -2414,6 +2493,232 @@
                 # not merely that the process started.
                 machine.succeed("ip link show br-boatramp")
                 machine.succeed("ip -4 addr show dev br-boatramp | grep -qw 10.0.0.1")
+              '';
+            };
+
+            # VM tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)") — ci.yml
+            # `test-kv-sql-backend`'s REAL Postgres + MySQL steps (the no-DB battery at the top of
+            # that job needs no live service and is left for a future crane-check batch; it is not
+            # gated on /dev/kvm). Docker-in-VM, same shape as `export-import-live`: an offline
+            # registry mirror seeded from the already-pinned `exportImportImages` tarballs, two
+            # plain `docker run` servers with the SAME creds ci.yml's `services:` containers use,
+            # then the prebuilt `--lib` harness binaries run byte-faithfully against them — each
+            # live battery's exact test-name list + "N passed" count + every marker, followed by
+            # its anti-hollow mutation loop (each mutation MUST turn the gate RED, `machine.fail`).
+            test-kv-sql-backend = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-kv-sql-backend";
+              kind = "gate";
+              memoryMB = 4096;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 8000;
+                environment.systemPackages = [
+                  kvsqlStoragePgTestBin
+                  kvsqlServerPgTestBin
+                  kvsqlStorageMysqlTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.postgres} library/postgres:16
+                    copy ${exportImportImages.mysql}    library/mysql:8.0
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                # Same creds ci.yml's postgres:16-alpine/mysql:8 service containers use —
+                # the server image's TAG doesn't matter to these tests, only the engine.
+                machine.succeed(
+                    "docker run -d --name kvsql-pg -e POSTGRES_USER=boatramp "
+                    "-e POSTGRES_PASSWORD=boatramp -e POSTGRES_DB=boatramp postgres:16"
+                )
+                machine.succeed(
+                    "docker run -d --name kvsql-mysql -e MYSQL_USER=boatramp "
+                    "-e MYSQL_PASSWORD=boatramp -e MYSQL_DATABASE=boatramp "
+                    "-e MYSQL_ROOT_PASSWORD=boatramp mysql:8.0"
+                )
+                machine.wait_until_succeeds("docker exec kvsql-pg pg_isready -U boatramp", timeout=120)
+                machine.wait_until_succeeds(
+                    "docker exec kvsql-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
+                    timeout=180,
+                )
+
+                pg_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kvsql-pg"
+                ).strip()
+                my_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kvsql-mysql"
+                ).strip()
+                print(f"pg={pg_ip} mysql={my_ip}")
+
+                pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
+                my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
+
+                def check_red(mut, names, binname, env, envname):
+                    cmd = (
+                        f"{envname}={env} BOATRAMP_KVSQL_MUTATION={mut} "
+                        f"{binname} --test-threads=1 {names}"
+                    )
+                    machine.fail(cmd)
+                    print(f"mutation verified RED: {mut} ({binname})")
+
+                # --- Postgres live gate battery (ci.yml "kv-sql Postgres live gate battery") ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} kvsql-storage-pg --nocapture --test-threads=1 "
+                    "sqlkv_pg_cas_race_has_exactly_one_winner "
+                    "sqlkv_pg_conformance "
+                    "sqlkv_pg_declares_multi_writer "
+                    "sqlkv_pg_change_log_carries_no_secret_values "
+                    "crownjewel_concurrent_secret_rotation_no_lost_update "
+                    "crownjewel_rotate_vs_delete_no_resurrection "
+                    "crownjewel_tenant_name_cap_holds_under_concurrency "
+                    "crownjewel_concurrent_policy_edit_no_lost_write "
+                    "shared_election_single_leader_under_concurrency "
+                    "shared_control_plane_identity_detects_commingle_and_split_brain "
+                    "sqlkv_cross_backend_dump_roundtrip_sqlite_pg "
+                    "sqlkv_dump_scan_reads_real_versions 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 12 passed", out), (
+                    "kv-sql PG battery: not all 12 ran (silent skip?)"
+                )
+                for marker in [
+                    "SQLKV PG CONFORMANCE OK [postgres]",
+                    "SQLKV PG CAS RACE OK [postgres]",
+                    "SQLKV PG MF-6 CUSTODY OK [postgres]",
+                    "SQLKV PG CROWNJEWEL ROTATION OK [postgres]",
+                    "SQLKV PG CROWNJEWEL RESURRECTION OK [postgres]",
+                    "SQLKV PG CROWNJEWEL TENANT CAP OK [postgres]",
+                    "SQLKV PG CROWNJEWEL POLICY EDIT OK [postgres]",
+                    "SQLKV PG SHARED ELECTION OK [postgres]",
+                    "SQLKV PG CP IDENTITY OK [postgres]",
+                    "SQLKV CROSS-BACKEND DUMP OK [postgres]",
+                ]:
+                    assert marker in out, f"missing kv-sql PG marker: {marker}"
+
+                # --- Postgres anti-hollow mutation loops (each MUST go RED) ---
+                check_red(
+                    "drop_cas_predicate", "sqlkv_pg_cas_race_has_exactly_one_winner",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "drop_crownjewel_cas",
+                    "crownjewel_concurrent_secret_rotation_no_lost_update "
+                    "crownjewel_rotate_vs_delete_no_resurrection "
+                    "crownjewel_tenant_name_cap_holds_under_concurrency "
+                    "crownjewel_concurrent_policy_edit_no_lost_write",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "disable_leader_lock", "shared_election_single_leader_under_concurrency",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "skip_cp_id_stamp", "shared_control_plane_identity_detects_commingle_and_split_brain",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "leak_change_value", "sqlkv_pg_change_log_carries_no_secret_values",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+
+                # --- server stale-authz fence on live Postgres ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} kvsql-server-pg --nocapture --test-threads=1 "
+                    "pg_shared_stale_authz_fence_denies_on_missed_invalidation "
+                    "pg_shared_revoked_token_denied_across_nodes_without_notify "
+                    "pg_shared_stale_graphql_registry_hidden_field_not_served_without_notify 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 3 passed", out), (
+                    "kv-sql server PG fence: not all 3 ran (silent skip?)"
+                )
+                for marker in [
+                    "SERVER PG STALE-AUTHZ FENCE OK [postgres]",
+                    "SERVER PG REVOKED-ACROSS-NODES OK [postgres]",
+                    "SERVER PG GRAPHQL-REGISTRY FENCE OK [postgres]",
+                ]:
+                    assert marker in out, f"missing kv-sql server fence marker: {marker}"
+
+                check_red(
+                    "remove_authz_fence",
+                    "shared_stale_authz_fence_denies_on_missed_invalidation "
+                    "shared_stale_graphql_registry_hidden_field_not_served_without_notify",
+                    "kvsql-server-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "revert_authz_fail_open", "shared_fail_closed_on_db_unreachable",
+                    "kvsql-server-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+
+                # --- MySQL live gate battery ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_url} kvsql-storage-mysql --nocapture --test-threads=1 "
+                    "sqlkv_mysql_cas_race_has_exactly_one_winner "
+                    "sqlkv_mysql_conformance "
+                    "sqlkv_mysql_declares_multi_writer "
+                    "sqlkv_mysql_change_log_carries_no_secret_values "
+                    "mysql_shared_election_single_leader_under_concurrency "
+                    "mysql_shared_control_plane_identity_detects_commingle_and_split_brain 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 6 passed", out), (
+                    "kv-sql MySQL battery: not all 6 ran (silent skip?)"
+                )
+                for marker in [
+                    "SQLKV MYSQL CONFORMANCE OK [mysql]",
+                    "SQLKV MYSQL CAS RACE OK [mysql]",
+                    "SQLKV MYSQL MF-6 CUSTODY OK [mysql]",
+                    "SQLKV MYSQL SHARED ELECTION OK [mysql]",
+                    "SQLKV MYSQL CP IDENTITY OK [mysql]",
+                ]:
+                    assert marker in out, f"missing kv-sql MySQL marker: {marker}"
+
+                check_red(
+                    "drop_cas_predicate", "sqlkv_mysql_cas_race_has_exactly_one_winner",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+                check_red(
+                    "disable_leader_lock", "mysql_shared_election_single_leader_under_concurrency",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+                check_red(
+                    "leak_change_value", "sqlkv_mysql_change_log_carries_no_secret_values",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+
+                machine.succeed("docker rm -f kvsql-pg kvsql-mysql || true")
               '';
             };
           }
