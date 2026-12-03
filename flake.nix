@@ -661,6 +661,33 @@
             cargoSelect = "-p boatramp-storage --features sql-postgres";
             testFilter = "--lib tenant_provision::tests::escape_hatch_workload_differs_by_project -- --nocapture";
           };
+          # kv-sql-backend's no-DB battery (ci.yml ~3615-3653, "kv-sql no-DB gates (MemoryKv /
+          # SQLite / types)") — needs zero live service (MemoryKv/embedded-SQLite/deterministic),
+          # so it's crane, not the VM tranche (test-kv-sql-backend covers the real-PG/MySQL half).
+          # Split into 4 checks, one per ci.yml sub-command's exact (pkg, features) scope — same
+          # convention as the name-allowlist core/core-authz/container split above. Each asserts
+          # the SAME literal "test result: ok. N passed" ci.yml greps (anti-silent-drop by exact
+          # count, not just a marker).
+          boatrampMuslKvSqlNoDbCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core";
+            testFilter = "--lib -- crownjewel_concurrent_secret_rotation_no_lost_update crownjewel_rotate_vs_delete_no_resurrection crownjewel_tenant_name_cap_holds_under_concurrency crownjewel_concurrent_policy_edit_no_lost_write shared_election_single_leader_under_concurrency shared_control_plane_identity_detects_commingle_and_split_brain kv_dump_roundtrip_preserves_all_keys kv_export_contains_no_plaintext_secret_or_kek kv_import_refuses_nonempty_destination_without_force kv_import_dryrun_mutates_nothing --test-threads=1";
+            assertMarker = "test result: ok. 10 passed";
+          };
+          boatrampMuslKvSqlNoDbSqlite = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--lib -- sqlkv_ --test-threads=1";
+            assertMarker = "test result: ok. 11 passed";
+          };
+          boatrampMuslKvSqlNoDbServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "--lib -- shared_stale_authz_fence_denies_on_missed_invalidation shared_revoked_token_denied_across_nodes_without_notify shared_fail_closed_on_db_unreachable local_mode_authz_read_error_does_not_shed shared_stale_graphql_registry_hidden_field_not_served_without_notify shared_graphql_registry_fails_closed_on_db_unreachable --test-threads=1";
+            assertMarker = "test result: ok. 6 passed";
+          };
+          boatrampMuslKvSqlNoDbTypes = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types";
+            testFilter = "--lib -- kv_export_import_require_system_admin --test-threads=1";
+            assertMarker = "test result: ok. 1 passed";
+          };
           # The CLI offline-mint feeder refusal (end-to-end, in the batteries-included `boatramp` bin).
           boatrampMuslTokenOfflineMint = mkMuslScopedTest {
             cargoSelect = "-p boatramp";
@@ -2044,6 +2071,13 @@
             # G6 escape-hatch containment — a PURE function test (corrected: no live Postgres
             # needed, see the comment on boatrampMuslNameAllowlistG6 above), crane not VM.
             test-name-allowlist-g6 = boatrampMuslNameAllowlistG6;
+            # kv-sql-backend's no-DB battery (ci.yml's "kv-sql no-DB gates" step) — closes the
+            # VM-tranche gap: test-kv-sql-backend (VM) now has a clean crane sibling for its
+            # zero-live-service half, so the ci.yml job can flip as a clean crane+VM split.
+            test-kv-sql-nodb-core = boatrampMuslKvSqlNoDbCore;
+            test-kv-sql-nodb-sqlite = boatrampMuslKvSqlNoDbSqlite;
+            test-kv-sql-nodb-server = boatrampMuslKvSqlNoDbServer;
+            test-kv-sql-nodb-types = boatrampMuslKvSqlNoDbTypes;
             test-token-offline-mint = boatrampMuslTokenOfflineMint;
             # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
             test-mut-record-verify = boatrampMuslRecordVerifyGate;

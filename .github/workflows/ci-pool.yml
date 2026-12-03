@@ -66,6 +66,13 @@ jobs:
           - test-mut-blob-migrate
           - test-mut-blob-drain
           - test-mut-blob-fallback
+          # test-cluster glibc leftovers -- proven once via ci-pool-focus.yml, now added to the
+          # STANDING matrix for repeatable coverage (test-cluster itself stays hosted for now;
+          # these checks exist so there's something to point at once it migrates).
+          - test-s3-ingress-cloud
+          - test-blob-purge
+          - test-config-json-node
+          - test-config-json-boatramp
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
@@ -125,6 +132,12 @@ jobs:
           - test-managed-db-declare
           - test-managed-db-authz
           - test-async-shard-b10
+          # kv-sql-backend's no-DB battery (closes the VM-tranche gap -- test-kv-sql-backend's
+          # real-PG/MySQL half is a VM check; this zero-live-service half is crane).
+          - test-kv-sql-nodb-core
+          - test-kv-sql-nodb-sqlite
+          - test-kv-sql-nodb-server
+          - test-kv-sql-nodb-types
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)

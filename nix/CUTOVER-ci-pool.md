@@ -43,9 +43,9 @@ nothing in this draft touches it or proposes moving it.
 | `test-gdc-target` | `test (GDC target-tenant read isolation)` | → pool `test-gdc-target` (cpu2) |
 | `test-target-plain-wasm` | `test (plain-wasm target-tenant read isolation)` | → pool `test-target-plain-wasm` (cpu4) |
 | `test-orm-tenancy-sqlx` | `test (ORM tenant isolation on Postgres + MySQL)` | → VM check `test-orm-tenancy-sqlx` (`ci-pool-vm.yml`, `kvm` lane) — PROVEN this session |
-| `test-kv-sql-backend` | `test (kv-sql backend + shared-mode security gates)` | → VM check `test-kv-sql-backend` (`ci-pool-vm.yml`, `kvm` lane) — PROVEN this session, **except** its no-DB battery step (MemoryKv/SQLite/types, no live service) isn't a crane check yet — see open questions |
+| `test-kv-sql-backend` | `test (kv-sql backend + shared-mode security gates)` | → VM check `test-kv-sql-backend` (`ci-pool-vm.yml`, `kvm` lane, real PG+MySQL) **+** 4 crane checks `test-kv-sql-nodb-{core,sqlite,server,types}` (cpu2, the MemoryKv/SQLite/types battery that needs no live service) — a clean VM+crane split, no hybrid needed. Both halves PROVEN this session |
 | `guard-gate-mutation-not-shipped` | `guard (no *-gate-mutation in the shipped build)` | **STAYS HOSTED** — floated as a future crane candidate, never built; cheap `cargo metadata` resolve anyway, no pool benefit |
-| `test-cluster` | `test (cluster consensus)` | **PARTIAL — recommend staying HOSTED for this flip.** ~18 of its sub-gates ARE proven as crane checks (`test-conformance-markers`, the 6 s3/blob mutation gates, `test-managed-db-declare`/`-authz`, `test-async-shard-b10`, plus 4 more — `test-s3-ingress-cloud`/`test-blob-purge`/`test-config-json-node`/`test-config-json-boatramp` — proven via `ci-pool-focus.yml` but NOT yet added to the standing `ci-pool.yml` matrix). But the CORE in-process 3-node raft+http suite + the conformance DLQ-matrix (4 markers) + `gate_async_shard_multinode_node_loss…` is not migrated anywhere (needs the `cpu4-timing` lane, phaseb-style) — see open questions |
+| `test-cluster` | `test (cluster consensus)` | **PARTIAL — recommend staying HOSTED for this flip.** ~22 of its sub-gates are proven crane checks, ALL now in the standing `ci-pool.yml` matrix (`test-conformance-markers`, the 6 s3/blob mutation gates, `test-managed-db-declare`/`-authz`, `test-async-shard-b10`, plus the 4 that were only in `ci-pool-focus.yml` before this update — `test-s3-ingress-cloud`/`test-blob-purge`/`test-config-json-node`/`test-config-json-boatramp` — now added to `ci-pool.yml`'s cpu4 lane for repeatable coverage). But the CORE in-process 3-node raft+http suite + the conformance DLQ-matrix (4 markers) + `gate_async_shard_multinode_node_loss…` is still not migrated anywhere (needs the `cpu4-timing` lane, phaseb-style) — see open question #2 |
 | `deny` | `cargo-deny` | **STAYS HOSTED** — deliberate |
 | `coverage-gate` | `coverage ratchet (llvm-cov)` | **STAYS HOSTED** — never discussed for migration; coverage tooling, not evaluated as a pool candidate |
 
@@ -111,10 +111,9 @@ same transform — `runs-on` → `[self-hosted, boatramp-ci, cpu2]`, delete `set
 ```
 (Its `services:` block — the GitHub-managed postgres/mysql containers — is deleted entirely;
 the VM check stands up its own docker-in-guest postgres/mysql, so there's nothing left for
-`services:` to do. The no-DB battery gap means the job's FIRST step, "kv-sql no-DB gates",
-has no pool replacement yet — either it needs its own crane check added first, or it stays as
-a small residual hosted step alongside the VM-check call, which would make this one job a
-HYBRID shape, not pictured above.)
+`services:` to do. RESOLVED: the job's FIRST step, "kv-sql no-DB gates", now has 4 crane-check
+replacements — `test-kv-sql-nodb-{core,sqlite,server,types}` — so this job flips as TWO pool
+checks run side by side (the VM check + a `nix build` of the 4 no-DB checks), not a hybrid.)
 
 **Shape D — live-gate job** (direct-exec on the pool, no VM, e.g. `live-gate-tcp-listener`):
 ```yaml
@@ -149,7 +148,7 @@ currently run in PARALLEL on separate hosted ephemeral runners would need to ser
 that single lane post-flip. Worth flagging: this could lengthen wall-clock for that slice of
 the merge gate, even though each individual gate is faster warm — see open questions.)
 
-### Open questions for jwk (need a decision, not just a mechanical transform)
+### Open questions for jwk / control-8a (need a decision, not just a mechanical transform)
 
 1. **`gateway-buffering` has no pre-existing required-check name.** It covers 4 tests that
    were previously inside `test`'s and `test-server-features`'s bigger suites (never
@@ -157,21 +156,23 @@ the merge gate, even though each individual gate is faster warm — see open que
    its `name:` be? (A plausible pick: `live gate (gateway-buffering)`, matching the other
    `live gate (…)` names, but it's new — your call.)
 2. **`test-cluster` is not fully migrated.** Recommend it stays entirely hosted for this flip
-   (its raft-timing core isn't on the pool yet) rather than flipping the ~18 sub-gates that ARE
+   (its raft-timing core isn't on the pool yet) rather than flipping the ~22 sub-gates that ARE
    proven while leaving the rest hosted under the same job — splitting one required check into
    "half moved, half not" is messier than just deferring the whole job. Agree, or split it?
-3. **The 4 orphaned `test-cluster` glibc checks** (`test-s3-ingress-cloud`, `test-blob-purge`,
-   `test-config-json-node`, `test-config-json-boatramp`) exist in `flake.nix` and were proven
-   once via the temporary `ci-pool-focus.yml`, but were never added to the standing
-   `ci-pool.yml` matrix — so they have no repeatable pool coverage today. Should be added to
-   `ci-pool.yml` before/alongside the flip regardless of the `test-cluster` decision above
-   (small, mechanical — happy to do this on request).
-4. **`test-kv-sql-backend`'s no-DB battery** (MemoryKv/SQLite/types, ~4 sub-invocations, no
-   live service) has no crane check yet. Add one (small, mechanical) before flipping that job,
-   or accept the hybrid shape noted above?
-5. **The `cpu4-timing` serialization** on the 10 `live-gate-*` jobs (today parallel on hosted
+3. **The `cpu4-timing` serialization** on the 10 `live-gate-*` jobs (today parallel on hosted
    ephemeral runners, would serialize onto ONE pool lane) — acceptable wall-clock trade, or
    does this need its own lane-capacity conversation with control-8a first?
+
+**RESOLVED this round (were open questions #3/#4, now closed, not jwk/control-8a decisions):**
+- The 4 orphaned `test-cluster` glibc checks (`test-s3-ingress-cloud`, `test-blob-purge`,
+  `test-config-json-node`, `test-config-json-boatramp`) are now in the standing `ci-pool.yml`
+  matrix (cpu4 lane) — repeatable coverage, no longer only proven via the temporary
+  `ci-pool-focus.yml`. `test-cluster` itself still stays hosted per open question #2 above;
+  these just mean it has somewhere to point once it migrates.
+- `test-kv-sql-backend`'s no-DB battery now has 4 crane checks
+  (`test-kv-sql-nodb-core`/`-sqlite`/`-server`/`-types`, cpu2 lane, each asserting the exact
+  literal `test result: ok. N passed` ci.yml itself greps) — see the Shape C note above. The
+  job flips as a clean VM+crane split, not a hybrid.
 
 ### `ci-pool-focus.yml` and `ci.yml`'s own flip
 `ci-pool-focus.yml` stays — it's deleted only at the actual flip (not before, not as part of
@@ -192,16 +193,14 @@ PROVEN GREEN on the pool, read from the actual logs (not just `conclusion: succe
   `test-name-allowlist-g6` (RECLASSIFIED to a crane check — see SESSION-3/4 below; it's wired
   into `ci-pool.yml`, not `ci-pool-vm.yml`).
 
-**Deliberately deferred (not blocking, not forgotten):** `test-kv-sql-backend`'s no-DB battery
-(MemoryKv/SQLite/types unit tests — needs zero live service, so it doesn't belong on the VM
-tranche or gate on `/dev/kvm`) is left for a future crane-check batch.
+**No longer deferred:** `test-kv-sql-backend`'s no-DB battery now has its own crane checks
+(`test-kv-sql-nodb-{core,sqlite,server,types}`) — see "DRAFT ci.yml FLIP-DIFF" above.
 
-**What remains before `ci.yml` can actually flip** (none of these are code-blocked — this is
-the owner-facing punch list):
-1. **The `ci.yml` flip-diff itself** — the "READY ci.yml flip" table below only covers the
-   original Phase-A jobs; it needs a pass to ADD the now-proven VM-tranche + live-gate rows
-   (`test-kv-sql-backend`, `test-orm-tenancy-sqlx`, `docker-compute-net`→`test-boatramp-docker`,
-   the `live-gate-*` family, `test-name-allowlist`'s G6 step) before the apply procedure runs.
+**What remains before `ci.yml` can actually flip** — down to owner/control-8a decisions now,
+not code gaps:
+1. **The DRAFT flip-diff's 3 remaining open questions** (see that section above) — the
+   `gateway-buffering` required-check name, whether `test-cluster` stays hosted-whole for this
+   round, and the `live-gate-*` → `cpu4-timing` serialization trade.
 2. **The fork-PR-approval repo setting** — currently scoped to "first-time contributors" (the
    least-privilege net from the pool's original setup, see `nix-ci-pool-setup.md`). Once the
    self-hosted pool backs the REQUIRED merge gate for every PR (not just this test branch), that
