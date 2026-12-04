@@ -416,7 +416,7 @@ jobs:
           echo "::group::build (tcp-listener)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -425,17 +425,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::tcp-listener live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): fill in 0,1 / 0-3 below once
-          # control-8a hands over the guest's pinned core numbers (mechanism confirmed
-          # 2026-12-04: VM-side 1:1 vCPU->physical-core pinning + a workflow-side `taskset`
-          # wrap -- the structure is in place, the exact core numbers are the only thing
-          # missing). Every other `live-gate-*`/`cluster-raft-suite` step below carries the
-          # SAME two placeholders at its own build/measurement taskset wrap, not re-explained
-          # at this length each time.
           echo "::group::measurement (tcp-listener)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live -- --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features tcp-listener,session,tcp-egress --test tcp_listener_live -- --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -503,7 +496,7 @@ jobs:
           echo "::group::build (dns-publish)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --test dns_publish_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --test dns_publish_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -512,11 +505,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::dns-publish live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (dns-publish)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --test dns_publish_live -- --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --test dns_publish_live -- --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -576,7 +568,7 @@ jobs:
           echo "::group::build (dns-publish-tenant-creds)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --lib bindings::dns_publish::tests::tenant_creds_live_gate --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --lib bindings::dns_publish::tests::tenant_creds_live_gate --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -585,11 +577,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::dns-publish-tenant-creds live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (dns-publish-tenant-creds)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --lib bindings::dns_publish::tests::tenant_creds_live_gate -- --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers --features dns-publish --lib bindings::dns_publish::tests::tenant_creds_live_gate -- --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -649,7 +640,7 @@ jobs:
           echo "::group::build (dns-oauth-exchange)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-acme --features gcp-dns,azure-dns --lib oauth_gate --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-acme --features gcp-dns,azure-dns --lib oauth_gate --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -658,11 +649,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::dns-oauth-exchange live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (dns-oauth-exchange)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-acme --features gcp-dns,azure-dns --lib oauth_gate -- --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-acme --features gcp-dns,azure-dns --lib oauth_gate -- --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -720,7 +710,7 @@ jobs:
           echo "::group::build (dns-publish-serve-wiring)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -729,11 +719,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::dns-publish-serve-wiring live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (dns-publish-serve-wiring)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live -- --ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live -- --ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -761,7 +750,7 @@ jobs:
           echo "::group::build (dns-publish-serve-install-boot)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,dns-publish,acme-dns --test dns_publish_serve_install_boot --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,dns-publish,acme-dns --test dns_publish_serve_install_boot --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -770,11 +759,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::dns-publish-serve-install-boot live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (dns-publish-serve-install-boot)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,dns-publish,acme-dns --test dns_publish_serve_install_boot -- --ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,dns-publish,acme-dns --test dns_publish_serve_install_boot -- --ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -834,7 +822,7 @@ jobs:
           echo "::group::build (kv-stratum-sync)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test project_kv_stratum_sync_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test project_kv_stratum_sync_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -843,11 +831,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::kv-stratum-sync live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (kv-stratum-sync)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test project_kv_stratum_sync_live -- --ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test project_kv_stratum_sync_live -- --ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -907,7 +894,7 @@ jobs:
           echo "::group::build (compute-status-project-scope)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test compute_status_project_scope_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test compute_status_project_scope_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -916,11 +903,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::compute-status-project-scope live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (compute-status-project-scope)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test compute_status_project_scope_live -- --ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --test compute_status_project_scope_live -- --ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -980,7 +966,7 @@ jobs:
           echo "::group::build (connect-unary)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -989,11 +975,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::connect-unary live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (connect-unary)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live -- --include-ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1053,7 +1038,7 @@ jobs:
           echo "::group::build (connect-server-stream-fanout)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1062,11 +1047,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::connect-server-stream-fanout live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (connect-server-stream-fanout)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_live -- --include-ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1094,7 +1078,7 @@ jobs:
           echo "::group::build (connect-server-stream-guest)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1103,11 +1087,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::connect-server-stream-guest live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (connect-server-stream-guest)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live -- --include-ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1167,7 +1150,7 @@ jobs:
           echo "::group::build (connect-client-unary)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1176,11 +1159,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::connect-client-unary live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (connect-client-unary)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live -- --include-ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1208,7 +1190,7 @@ jobs:
           echo "::group::build (connect-client-server-stream)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1217,11 +1199,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::connect-client-server-stream live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (connect-client-server-stream)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live -- --include-ignored --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1287,7 +1268,7 @@ jobs:
           echo "::group::build (gateway-buffering)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1296,11 +1277,10 @@ jobs:
           if [ "$build_rc" -ne 0 ]; then
             echo "::error::gateway-buffering live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
           fi
-          # TODO(control-8a measurement-pinning): see live-gate-tcp-listener's longer note.
           echo "::group::measurement (gateway-buffering)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib -- native_client_buffers_length_unknown_body_to_fixed_length buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile buffer_body_to_length_in_completes_slow_but_steady_upload gateway_buffering_cap_503_when_saturated_then_reusable --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib -- native_client_buffers_length_unknown_body_to_fixed_length buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile buffer_body_to_length_in_completes_slow_but_steady_upload gateway_buffering_cap_503_when_saturated_then_reusable --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1642,7 +1622,7 @@ jobs:
           set -eo pipefail
           for check in test-conformance-markers test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
             echo "::group::nix build $check"
-            nix develop -c taskset -c 0-3 nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
             echo "::endgroup::"
           done
       - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
@@ -1671,12 +1651,6 @@ jobs:
       # (2026-12-04) that the bare, unfiltered run already executes all 5 of those named
       # tests; --nocapture is required to see their markers (cargo captures a passing
       # test's stdout by default).
-      # TODO(control-8a measurement-pinning): fill in 0,1 / 0-3 once
-      # control-8a hands over the guest's pinned core numbers (mechanism confirmed
-      # 2026-12-04: VM-side 1:1 vCPU->physical-core pinning + a workflow-side `taskset`
-      # wrap). Only the raft-suite's own measurement run is genuinely timing-sensitive;
-      # the crane-check loop below is pinned OFF the lane cores too, for consistency, even
-      # though it isn't itself a timing assertion.
       - name: "test-cluster: raft+http core suite (incl. cluster_purge, DLQ-matrix, B10-multinode)"
         env:
           CARGO_TARGET_DIR: /tmp/boatramp-cargo-cluster-raft/target
@@ -1689,7 +1663,7 @@ jobs:
           log=cluster-raft-suite.log
           echo "::group::build (cluster-raft-suite)"
           nix develop -c bash -c \
-            'taskset -c 0-3 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-cluster --features raft,http --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-cluster --features raft,http --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           echo "::endgroup::"
@@ -1698,7 +1672,7 @@ jobs:
           fi
           echo "::group::measurement (cluster-raft-suite)"
           nix develop -c bash -c \
-            'taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-cluster --features raft,http -- --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-cluster --features raft,http -- --nocapture' \
             2>&1 | tee "$log"
           measure_rc=$?
           echo "::endgroup::"
@@ -1728,22 +1702,16 @@ jobs:
       # session's generalized mutationsFull-style seam -- not built for THIS gate yet).
       # Kept as a direct step, re-pointed to the pool's isolated lane, so it isn't
       # silently dropped; body otherwise unchanged from the hosted job.
-      # TODO(control-8a measurement-pinning): fill in 0,1 / 0-3 once
-      # control-8a hands over the guest's pinned core numbers (mechanism confirmed
-      # 2026-12-04: VM-side 1:1 vCPU->physical-core pinning + a workflow-side `taskset`
-      # wrap). Only the raft-suite's own measurement run is genuinely timing-sensitive;
-      # the crane-check loop below is pinned OFF the lane cores too, for consistency, even
-      # though it isn't itself a timing assertion.
       - name: deploy-does-not-stall-healthz gate marker (#499)
         run: |
           set -eo pipefail
-          nix develop -c taskset -c 0,1 cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+          nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
             --features handlers --test conformance deploy_does_not_stall_healthz_on_a_single_worker -- --nocapture 2>&1 | tee deploy-502.log
           grep -qE 'test result: ok\. 1 passed' deploy-502.log \
             || { echo "::error::#499 deploy-stall gate did not run (silent skip or a failure)" >&2; exit 1; }
           grep -q 'DEPLOY DOES-NOT-STALL-HEALTHZ OK' deploy-502.log \
             || { echo "::error::#499 gate never reached its marker (the deploy-time compile is starving the single worker again)" >&2; exit 1; }
-          if nix develop -c taskset -c 0,1 env BOATRAMP_499_INLINE_COMPILE_MUTATION=1 cargo-zigbuild test --target x86_64-unknown-linux-musl \
+          if nix develop -c env BOATRAMP_499_INLINE_COMPILE_MUTATION=1 cargo-zigbuild test --target x86_64-unknown-linux-musl \
             -p boatramp-server --features handlers --test conformance \
             deploy_does_not_stall_healthz_on_a_single_worker -- --nocapture > deploy-502-mutation.log 2>&1; then
             echo "::error::#499 gate is HOLLOW -- it passed even with the inline-compile mutation" >&2; exit 1
