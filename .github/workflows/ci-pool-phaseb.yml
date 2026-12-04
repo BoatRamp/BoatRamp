@@ -112,22 +112,25 @@ jobs:
             buildargs: "-p boatramp-server --features handlers,compression --test connect_client_server_stream_live"
             flags: "-- --include-ignored --nocapture"
             markers: "CONNECT CLIENT SERVER-STREAM LIVE OK"
-          # test-cluster's CORE raft-timing suite (ci.yml ~3872-3873, "Test (raft + http)" --
-          # the bare, unfiltered `-p boatramp-cluster --features raft,http` run). The one part of
-          # test-cluster NOT already covered by a crane marker/mutation check (those re-run
-          # NAMED sub-gates; this is the WHOLE in-process 3-node raft suite, incl. the
-          # cluster_purge convergence-poll family -- 1s->10s->60s budget history, see
-          # nix/CUTOVER-ci-pool.md). jwk decision (2026-12-03): ALL-on-pool, including
-          # test-cluster -- this gate is the first real-contention proof for that call. No fixed
-          # passcount (ci.yml itself asserts only the bare exit code, not a count; the crate's
-          # #[test] count will drift) -- `minpassed` (below) is a loose anti-silent-drop floor
-          # (62 #[test]/#[tokio::test] attrs in the crate at last count; not all are raft,http-
-          # gated, so the floor is set well under that, not an exact count).
+          # test-cluster's CORE raft-timing suite (ci.yml ~3872-3914, "Test (raft + http)" PLUS
+          # its two "re-run narrower + assert the marker" steps folded in): the bare, unfiltered
+          # `-p boatramp-cluster --features raft,http` run ALREADY executes the same DLQ-matrix
+          # + B10-multinode tests those two steps re-run (confirmed live: all 5 appear in this
+          # gate's own log) -- so one gate covers ci.yml's steps 1-3 with the SAME marker rigor,
+          # not just a bare exit code. `--nocapture` is REQUIRED for that: cargo captures a
+          # passing test's stdout by default, so without it the markers a test prints are
+          # invisible to grep even though the test ran and passed (found live, 2026-12-04 --
+          # the first version of this gate had no markers set because of exactly this).
+          # `minpassed` (below) is a loose anti-silent-drop floor for the WHOLE suite (62
+          # #[test]/#[tokio::test] attrs in the crate at last count; not all are raft,http-gated,
+          # so the floor is well under that, not an exact count -- the crate's count will drift).
+          # jwk decision (2026-12-03): ALL-on-pool, including test-cluster -- this gate is the
+          # first real-contention proof for that call (cluster_purge-family timing included).
           - gate: cluster-raft-suite
             buildargs: "-p boatramp-cluster --features raft,http"
-            flags: ""
+            flags: "-- --nocapture"
             minpassed: "40"
-            markers: ""
+            markers: "MESSAGING WQ DLQ MATRIX OK [single-node];MESSAGING WQ DLQ MATRIX OK [cluster];MESSAGING GROUPED DLQ MATRIX OK [single-node];MESSAGING GROUPED DLQ MATRIX OK [cluster];ASYNC-SHARD MULTINODE NODE-LOSS OK"
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
         run: |
