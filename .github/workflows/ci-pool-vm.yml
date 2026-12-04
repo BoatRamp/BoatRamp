@@ -82,9 +82,15 @@ jobs:
 
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
+        continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            [ -n "$paths" ] && attic push boatramp $paths || true
+            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # just means the next build re-fetches/recompiles instead of substituting. It was
+            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
+            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
+            # above a normal incremental push, well below a hang, and fail it OPEN.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
           fi
