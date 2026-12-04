@@ -242,7 +242,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the musl-clippy crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.musl-clippy"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.musl-clippy"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.musl-clippy.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -300,7 +304,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-lean crane check (the main --workspace --lib fs+slatedb suite)
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-lean"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-lean"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-lean.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -355,6 +363,8 @@ jobs:
           for check in test-server-features test-handlers-sql test-ondemand-tls test-tcp-listener test-engine-gates test-session-egress test-tcp-egress test-egress-register test-mut-issuer-sysp-server test-mut-compute-shim test-mut-compute-messaging test-mut-consumer-scope test-mut-default-scope-server test-mut-blob-perproject test-mut-pass test-mut-blob-list test-mut-blob-dim0 test-mut-record-verify test-mut-gateway-extmethod test-mut-sysp-core test-mut-default-scope-core test-mut-default-scope-storage test-mut-blob-fault; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
             echo "::endgroup::"
           done
       - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
@@ -1307,7 +1317,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-handlers crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-handlers"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-handlers"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-handlers.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1333,7 +1347,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-slatedb-wal-recovery crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-slatedb-wal-recovery"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-slatedb-wal-recovery"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-slatedb-wal-recovery.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1359,7 +1377,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-orm-tenancy crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-orm-tenancy.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1385,7 +1407,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-rawsql-own-confinement crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-rawsql-own-confinement"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-rawsql-own-confinement"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-rawsql-own-confinement.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1416,6 +1442,8 @@ jobs:
           for check in test-name-allowlist-server test-name-allowlist-g6 test-name-allowlist-container test-token-offline-mint test-name-allowlist-core test-name-allowlist-core-authz; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
             echo "::endgroup::"
           done
       - name: Push build outputs to the in-VM attic (deps + result)
@@ -1449,6 +1477,8 @@ jobs:
           for check in test-wildcard-server test-wildcard-core; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
             echo "::endgroup::"
           done
       - name: Push build outputs to the in-VM attic (deps + result)
@@ -1477,7 +1507,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-gdc-target crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-gdc-target"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-gdc-target"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-gdc-target.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1503,7 +1537,11 @@ jobs:
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
       - name: Build the test-target-plain-wasm crane check
-        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-target-plain-wasm"
+        run: |
+          set -eo pipefail
+          nix build -L --print-build-logs ".#checks.x86_64-linux.test-target-plain-wasm"
+          mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+          nix build -L ".#checks.x86_64-linux.test-target-plain-wasm.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -1560,6 +1598,8 @@ jobs:
           for check in test-kv-sql-backend test-kv-sql-nodb-core test-kv-sql-nodb-sqlite test-kv-sql-nodb-server test-kv-sql-nodb-types; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
             echo "::endgroup::"
           done
       - name: Push build outputs to the in-VM attic (deps + result)
@@ -1623,6 +1663,8 @@ jobs:
           for check in test-conformance-markers test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
+            mkdir -p "/var/lib/github-work/${{ runner.name }}/gcroots"
+            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "/var/lib/github-work/${{ runner.name }}/gcroots/cargoArtifacts" || true
             echo "::endgroup::"
           done
       - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
