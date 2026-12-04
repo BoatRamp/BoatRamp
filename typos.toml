@@ -53,4 +53,8 @@ extend-exclude = [
   "flake.lock",
   "examples/handlers/*/wit/**",
   "crates/boatramp/templates/*/wit/**",
+  # `nix/CUTOVER-ci-pool.md` cites a bare git SHA (`ba377d21`) whose letter-run
+  # prefix ("ba") is a real dictionary word to the checker ("by"/"be") -- a
+  # false positive on an identifier, not a real typo. Scoped to this one file.
+  "nix/CUTOVER-ci-pool.md",
 ]
