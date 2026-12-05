@@ -644,6 +644,18 @@ impl RaftMessaging {
             .map_err(|e| MessagingError::Backend(e.to_string()))
     }
 
+    /// Make this node's applied view linearizable w.r.t. the leader before a LOCAL
+    /// enumeration (purge / retention sweep). Without it a follower computes its delete
+    /// set from a mid-replication view and proposes an INCOMPLETE (or empty) batch that
+    /// never converges — only the *propose* forwards to the leader, the *read* does not.
+    /// A no-op on single-node (the local view is already authoritative). See `purge_topic`.
+    async fn ensure_caught_up(&self) -> Result<(), MessagingError> {
+        self.forward
+            .ensure_linearizable()
+            .await
+            .map_err(|e| MessagingError::Backend(e.to_string()))
+    }
+
     /// Read a message payload from the shared store.
     async fn read_payload(&self, topic: &str, id: &str) -> Result<Vec<u8>, MessagingError> {
         self.read_storage(&messaging::payload_key(topic, id)).await
@@ -1337,6 +1349,10 @@ impl Messaging for RaftMessaging {
         if time_win.is_none() && size_cap.is_none() {
             return Ok(messaging::RetentionOutcome::default());
         }
+        // Same leader-authoritative-view requirement as `purge_topic`: the reclaim set is
+        // enumerated from local applied state, so catch up to the leader first (no-op on
+        // single-node). Otherwise a sweep on a lagging follower under-reclaims.
+        self.ensure_caught_up().await?;
         let now = now_unix_ms();
         struct Rec {
             dead: bool,
@@ -2037,6 +2053,11 @@ impl Messaging for RaftMessaging {
         // run — non-leaking, and self-heals on the next sweep; free-first remains the correct trade (a
         // permanent payload orphan on a propose-failure is worse than a transient read error on an
         // already-abandoned run).
+        // Compute the delete set against a leader-authoritative view: blocks out follower
+        // replication+apply lag so a purge issued on a lagging node can't enumerate an
+        // incomplete set (which would propose a no-op/partial batch that never converges to
+        // an empty topic). No-op on single-node. See `ensure_caught_up`.
+        self.ensure_caught_up().await?;
         const PURGE_MAX_BATCH: usize = 1024;
         let mut deletes: Vec<WriteOp> = Vec::new();
         // Work-queue meta records (`mq/{topic}/{id}`) + collect ids for their object-store payloads.

@@ -1546,6 +1546,11 @@ pub enum ForwardError {
     /// The Raft layer rejected the client write.
     #[error("raft client-write failed: {0}")]
     ClientWrite(#[from] ClientWriteRaftError),
+    /// The local applied view could not be made linearizable w.r.t. the leader —
+    /// leadership changed during the read-index, or the local apply did not catch
+    /// up within the barrier timeout. Transient; the caller may retry.
+    #[error("could not establish a linearizable view: {0}")]
+    NotLinearizable(String),
 }
 
 /// A failure changing cluster membership (`add_voter` / `remove_voter`).
@@ -1592,6 +1597,16 @@ pub async fn propose_to_leader(
 pub trait Forwarder: Send + Sync {
     /// Commit `op` on the leader and return its applied response.
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError>;
+
+    /// Block until THIS node's applied state reflects everything committed as of
+    /// the call, so a subsequent LOCAL enumeration (e.g. a purge / retention delete
+    /// set computed from `AppliedState`) is correct even on a follower that is
+    /// mid-replication. The default is a no-op — correct for single-node and for a
+    /// forwarder whose local view is already leader-authoritative; a multi-node
+    /// in-process forwarder overrides it with a leader-anchored read-index + local wait.
+    async fn ensure_linearizable(&self) -> Result<(), ForwardError> {
+        Ok(())
+    }
 }
 
 /// A [`Forwarder`] that forwards to the leader **in-process** via the shared
@@ -1611,6 +1626,35 @@ impl InProcessForwarder {
 impl Forwarder for InProcessForwarder {
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
         propose_to_leader(&self.raft, &self.registry, op).await
+    }
+
+    async fn ensure_linearizable(&self) -> Result<(), ForwardError> {
+        // Anchor to the leader's quorum-confirmed read log-id, then block until THIS
+        // node's state machine has applied up to it. On the leader this is a local
+        // read-index; on a follower it waits out replication+apply instead of racing it,
+        // so a read-then-propose op (purge / retention sweep) never enumerates an
+        // incomplete delete set. The *propose* always forwarded to the leader; the *read*
+        // did not — this closes that gap.
+        let leader_id = self
+            .raft
+            .metrics()
+            .borrow()
+            .current_leader
+            .ok_or(ForwardError::NoLeader)?;
+        let leader = self
+            .registry
+            .get(leader_id)
+            .ok_or(ForwardError::LeaderNotInDirectory(leader_id))?;
+        let read_log_id = leader
+            .ensure_linearizable()
+            .await
+            .map_err(|e| ForwardError::NotLinearizable(e.to_string()))?;
+        self.raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .applied_index_at_least(read_log_id.map(|l| l.index), "ensure_linearizable catch-up")
+            .await
+            .map_err(|e| ForwardError::NotLinearizable(e.to_string()))?;
+        Ok(())
     }
 }
 
