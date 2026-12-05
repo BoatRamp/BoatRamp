@@ -2835,16 +2835,28 @@ mod tests {
         // still flaked here on heavily-loaded CI runners (merge-CI + release preflight). The loop breaks
         // the instant it converges, so the big budget only costs wall-time on a genuinely slow/contended
         // runner, never the common case; a timeout here then means a real non-convergence, not a race.
+        let mut converged = false;
         for _ in 0..3000 {
             if mqs[&1].list_groups(t).await.unwrap().is_empty()
                 && mqs[&1].backlog(t).await.unwrap() == 0
                 && mqs[&2].list_groups(t).await.unwrap().is_empty()
                 && mqs[&2].backlog(t).await.unwrap() == 0
             {
+                converged = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // Attribute a budget exhaustion correctly: it is CPU starvation / non-convergence, NOT a
+        // reclaim-logic bug. Without this guard the granular asserts below fire on not-yet-converged
+        // state and misleadingly read as "the reclaim is wrong". The real fix is giving test-cluster a
+        // dedicated CPU lane (nix-daemon off ci-1's cores); if that is in place and this still trips,
+        // it is a genuine raft-apply regression worth investigating.
+        assert!(
+            converged,
+            "cluster purge did not converge within the ~60s poll budget — CPU starvation or genuine \
+             non-convergence, not a reclaim-logic bug"
+        );
         // On the leader (which applied the proposal): no groups, no backlog — a COMPLETE reclaim.
         assert!(
             mqs[&1].list_groups(t).await.unwrap().is_empty(),
@@ -2878,12 +2890,19 @@ mod tests {
         for _ in 0..4 {
             mqs[&2].publish(t, &[7u8; 64]).await.unwrap();
         }
+        let mut replicated = false;
         for _ in 0..3000 {
             if mqs[&1].backlog(t).await.unwrap() == 4 && mqs[&2].backlog(t).await.unwrap() == 4 {
+                replicated = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(
+            replicated,
+            "the four enqueued records did not replicate to nodes 1+2 within the ~60s poll budget — \
+             CPU starvation or non-convergence, not an enqueue bug"
+        );
         assert_eq!(
             mqs[&1].backlog(t).await.unwrap(),
             4,
@@ -2903,6 +2922,7 @@ mod tests {
         );
 
         // Replicates to EVERY node (leader + both followers) — poll each to convergence.
+        let mut all_converged = false;
         for _ in 0..3000 {
             let mut all_zero = true;
             for n in [1, 2, 3] {
@@ -2911,10 +2931,16 @@ mod tests {
                 }
             }
             if all_zero {
+                all_converged = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(
+            all_converged,
+            "the retention sweep did not replicate to all nodes within the ~60s poll budget — CPU \
+             starvation or non-convergence, not a sweep-logic bug"
+        );
         for n in [1, 2, 3] {
             assert_eq!(
                 mqs[&n].backlog(t).await.unwrap(),
