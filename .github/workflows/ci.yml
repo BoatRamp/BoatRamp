@@ -341,34 +341,55 @@ jobs:
             --test db_name_screening -- --nocapture 2>&1 | tee db-name-screen.log
           grep -q 'DB-NAME SCREENING CROSS-SURFACE OK' db-name-screen.log \
             || { echo "::error::db-name screening cross-surface guard did not run/pass"; exit 1; }
+  # Split from a single 23-check serial job (~102 min on one lane) into a matrix so the
+  # sub-checks parallelize across the `crane` lanes (ci-2/3/4; never the reserved ci-1
+  # cpu4-timing lane). Deps are cached via NIX_GCROOT_DIR, so each sub-check is a short
+  # build. MERGE NOTE: this replaces the single required check "test (server feature
+  # union)" with per-check jobs -- branch-protection's required-check list must be
+  # reconciled when this merges to main.
   test-server-features:
-    name: test (server feature union)
-    runs-on: [self-hosted, boatramp-ci, cpu4]
-    timeout-minutes: 120
+    name: test (server-features ${{ matrix.check }})
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - test-server-features
+          - test-handlers-sql
+          - test-ondemand-tls
+          - test-tcp-listener
+          - test-engine-gates
+          - test-session-egress
+          - test-tcp-egress
+          - test-egress-register
+          - test-mut-issuer-sysp-server
+          - test-mut-compute-shim
+          - test-mut-compute-messaging
+          - test-mut-consumer-scope
+          - test-mut-default-scope-server
+          - test-mut-blob-perproject
+          - test-mut-pass
+          - test-mut-blob-list
+          - test-mut-blob-dim0
+          - test-mut-record-verify
+          - test-mut-gateway-extmethod
+          - test-mut-sysp-core
+          - test-mut-default-scope-core
+          - test-mut-default-scope-storage
+          - test-mut-blob-fault
     steps:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
-      # control-8a store-exhaustion diagnostic (cold-run ENOSPC on 6 gates): /nix/store is
-      # the shared VM overlay, so this df captures the running total across concurrent
-      # agents too -- bracketing the heaviest build step here gives the peak observed
-      # during this job's own run, to size the overlay-headroom fix. Not a gate -- informational.
-      - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
-        run: df -h /nix/store
-      - name: Build the test-server-features crane checks
+      - name: "Build the ${{ matrix.check }} crane check"
         run: |
           set -eo pipefail
-          for check in test-server-features test-handlers-sql test-ondemand-tls test-tcp-listener test-engine-gates test-session-egress test-tcp-egress test-egress-register test-mut-issuer-sysp-server test-mut-compute-shim test-mut-compute-messaging test-mut-consumer-scope test-mut-default-scope-server test-mut-blob-perproject test-mut-pass test-mut-blob-list test-mut-blob-dim0 test-mut-record-verify test-mut-gateway-extmethod test-mut-sysp-core test-mut-default-scope-core test-mut-default-scope-storage test-mut-blob-fault; do
-            echo "::group::nix build $check"
-            nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
-            mkdir -p "$NIX_GCROOT_DIR" || true
-            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-            echo "::endgroup::"
-          done
-      - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
-        run: df -h /nix/store
+          nix build -L --print-build-logs -o "result-${{ matrix.check }}" ".#checks.x86_64-linux.${{ matrix.check }}"
+          mkdir -p "$NIX_GCROOT_DIR" || true
+          nix build -L ".#checks.x86_64-linux.${{ matrix.check }}.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true
@@ -377,11 +398,8 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
+            # The attic push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
+            # bounded above a normal incremental push and well below a hang.
             [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
           done
   live-gate-tcp-listener:
@@ -466,7 +484,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-dns-publish:
     name: live gate (dns-publish)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -538,7 +556,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-dns-publish-tenant-creds:
     name: live gate (dns-publish tenant-creds)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -610,7 +628,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-dns-oauth-exchange:
     name: live gate (dns oauth exchange)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -680,7 +698,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-dns-publish-serve-wiring:
     name: live gate (dns-publish serve wiring)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -792,7 +810,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-kv-stratum-sync:
     name: live gate (project-sync KV strata)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -864,7 +882,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-compute-status-project-scope:
     name: live gate (compute-status project-scope)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -936,7 +954,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-connect-unary:
     name: live gate (connect-unary)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -1008,7 +1026,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-connect-server-stream:
     name: live gate (connect-server-stream)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
@@ -1120,7 +1138,7 @@ jobs:
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-connect-client:
     name: live gate (connect-client)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    runs-on: [self-hosted, boatramp-ci, crane]
     timeout-minutes: 120
     steps:
       - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
