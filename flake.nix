@@ -342,7 +342,14 @@
             # cap-add, writable-root) — absent in the hermetic sandbox. Route that package
             # to the Phase-2 NixOS-VM path (which has Docker); the cert-needing aws/azure
             # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix.
-            excludePackages = "--exclude boatramp-docker";
+            # boatramp-cluster's raft convergence tests (node::tests / messaging cluster tests)
+            # poll for follower apply and are wall-clock-timing-sensitive; on this contended crane
+            # lane they starve and flake (e.g. node::tests::revoke, the v0.72/v0.73 timing flake)
+            # even though the apply does complete. They're authoritatively covered by the
+            # `test-cluster` check on the ISOLATED cpu4-timing lane — so exclude the crate here
+            # rather than re-run it under contention (same routing as the drain-backstop /
+            # gateway-buffering timing tests below).
+            excludePackages = "--exclude boatramp-docker --exclude boatramp-cluster";
             # The drain-backstop gate is a WALL-CLOCK-timing test — it flakes when the pool
             # runs parallel musl builds that starve its deadline (observed red under both
             # 4-way and 2-way matrix contention, green when uncontended). Route it to a
@@ -533,14 +540,33 @@
             # has-teeth: the three engine sub-gates each read a DIFFERENT mutation env; every
             # mutation re-runs the whole 3-test filter and MUST turn it RED (the targeted test fails).
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_BLOBCONFINE_MUTATION";
-                val = v;
-              }) [ "cross_tenant_open" "no_tenant_expands" "multitenant_open" "disabled_denied" "shared_denied" "traversal_allowed" ])
-              ++ (map (v: {
-                env = "BOATRAMP_TCPEGRESS_MUTATION";
-                val = v;
-              }) [ "admit_unallowlisted" "admit_bind_listen" "drop_posture" "drop_dynamic_posture" "admit_unallowlisted_dynamic" ]);
+              (map
+                (v: {
+                  env = "BOATRAMP_BLOBCONFINE_MUTATION";
+                  val = v;
+                })
+                [
+                  "cross_tenant_open"
+                  "no_tenant_expands"
+                  "multitenant_open"
+                  "disabled_denied"
+                  "shared_denied"
+                  "traversal_allowed"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_TCPEGRESS_MUTATION";
+                  val = v;
+                })
+                [
+                  "admit_unallowlisted"
+                  "admit_bind_listen"
+                  "drop_posture"
+                  "drop_dynamic_posture"
+                  "admit_unallowlisted_dynamic"
+                ]
+              );
           };
           # test-session-egress gate (sub-gate under handlers,tcp-egress,session).
           boatrampMuslSessionEgressGate = mkMuslScopedTest {
@@ -577,16 +603,29 @@
             # opportunistic-on-pull case is a POSITIVE mutation — it must still PASS but flip
             # connect-tls to ADMIT (printing `MUTATION ADMITTED`), proving the refusal is load-bearing.
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_TCPEGRESS_MUTATION";
-                val = v;
-                filter = "http_egress_dynamic_gate -- --nocapture";
-              }) [ "admit_unallowlisted_dynamic" "drop_dynamic_posture" ])
-              ++ (map (v: {
-                env = "BOATRAMP_HTTPEGRESS_MUTATION";
-                val = v;
-                filter = "http_egress_dynamic_gate -- --nocapture";
-              }) [ "skip_tls_wrap" "skip_response_cap" "skip_head_bound" ])
+              (map
+                (v: {
+                  env = "BOATRAMP_TCPEGRESS_MUTATION";
+                  val = v;
+                  filter = "http_egress_dynamic_gate -- --nocapture";
+                })
+                [
+                  "admit_unallowlisted_dynamic"
+                  "drop_dynamic_posture"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_HTTPEGRESS_MUTATION";
+                  val = v;
+                  filter = "http_egress_dynamic_gate -- --nocapture";
+                })
+                [
+                  "skip_tls_wrap"
+                  "skip_response_cap"
+                  "skip_head_bound"
+                ]
+              )
               ++ [
                 {
                   env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
@@ -738,16 +777,29 @@
               "EXT-METHOD ROUTING OK"
             ];
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_GATEWAY_MUTATION";
-                val = v;
-                filter = "gateway::tests::gateway_mutation_gate -- --nocapture";
-              }) [ "skip_reserved" "skip_egress" ])
-              ++ (map (v: {
-                env = "BOATRAMP_EXTMETHOD_MUTATION";
-                val = v;
-                filter = "ext_method_routing_gate -- --nocapture";
-              }) [ "drop_ext_match" "drop_wildcard" "admit_nontoken" ]);
+              (map
+                (v: {
+                  env = "BOATRAMP_GATEWAY_MUTATION";
+                  val = v;
+                  filter = "gateway::tests::gateway_mutation_gate -- --nocapture";
+                })
+                [
+                  "skip_reserved"
+                  "skip_egress"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_EXTMETHOD_MUTATION";
+                  val = v;
+                  filter = "ext_method_routing_gate -- --nocapture";
+                })
+                [
+                  "drop_ext_match"
+                  "drop_wildcard"
+                  "admit_nontoken"
+                ]
+              );
           };
 
           # compute blob-shim (scoped + LIST) + kv-shim, one boatramp-server `handlers` check. Each
@@ -761,16 +813,33 @@
               "COMPUTE KV-SHIM SCOPED OK"
             ];
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_COMPUTEBLOB_MUTATION";
-                val = v;
-                filter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate --nocapture";
-              }) [ "allow_cross_container" "allow_traversal" "admit_unmatched" "skip_marker" "list_no_strip" "escape_prefix" "show_marker" ])
-              ++ (map (v: {
-                env = "BOATRAMP_COMPUTEKV_MUTATION";
-                val = v;
-                filter = "compute_kv_shim_scoped_gate -- --nocapture";
-              }) [ "allow_cross_bucket" "admit_unmatched" ]);
+              (map
+                (v: {
+                  env = "BOATRAMP_COMPUTEBLOB_MUTATION";
+                  val = v;
+                  filter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate --nocapture";
+                })
+                [
+                  "allow_cross_container"
+                  "allow_traversal"
+                  "admit_unmatched"
+                  "skip_marker"
+                  "list_no_strip"
+                  "escape_prefix"
+                  "show_marker"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_COMPUTEKV_MUTATION";
+                  val = v;
+                  filter = "compute_kv_shim_scoped_gate -- --nocapture";
+                })
+                [
+                  "allow_cross_bucket"
+                  "admit_unmatched"
+                ]
+              );
           };
           # compute messaging-shim — the hosted job runs it under BARE boatramp-server (no handlers
           # feature), so keep it faithful as its own check rather than folding into the handlers group.
@@ -797,11 +866,19 @@
               "SYSTEM PRINCIPAL DEPLOY-CLASS OK"
             ];
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_ISSUERTRUST_MUTATION";
-                val = v;
-                filter = "--lib issuer_trust_policy_discovery_and_ssrf_gates";
-              }) [ "skip_iss_policy" "loosen_suffix_anchor" "skip_jwks_host_pin" "skip_ssrf_guard" ])
+              (map
+                (v: {
+                  env = "BOATRAMP_ISSUERTRUST_MUTATION";
+                  val = v;
+                  filter = "--lib issuer_trust_policy_discovery_and_ssrf_gates";
+                })
+                [
+                  "skip_iss_policy"
+                  "loosen_suffix_anchor"
+                  "skip_jwks_host_pin"
+                  "skip_ssrf_guard"
+                ]
+              )
               ++ [
                 {
                   env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
@@ -826,11 +903,17 @@
               "SYSTEM PRINCIPAL SEAL OK"
             ];
             mutationsFull =
-              (map (v: {
-                env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
-                val = v;
-                filter = "--lib activation_principal_is_per_site_and_fail_closed";
-              }) [ "content_keyed" "skip_clear" ])
+              (map
+                (v: {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = v;
+                  filter = "--lib activation_principal_is_per_site_and_fail_closed";
+                })
+                [
+                  "content_keyed"
+                  "skip_clear"
+                ]
+              )
               ++ [
                 {
                   env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
@@ -970,10 +1053,19 @@
             cargoSelect = "-p boatramp-server --features s3-ingress-gate-mutation --lib";
             testFilter = "s3_ingress::gate::battery::s3_ingress_scoped_and_sigv4_gate -- --nocapture";
             assertMarker = "S3 INGRESS SCOPED+SIGV4 OK";
-            mutationsFull = map (m: {
-              env = "BOATRAMP_S3INGRESS_MUTATE_${m}";
-              val = "1";
-            }) [ "SKIP_SCOPE" "SKIP_SIGV4" "SKIP_SHA256" "SKIP_CREATE_ONLY" "SKIP_STANDALONE_SITE" ];
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_S3INGRESS_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "SKIP_SCOPE"
+                  "SKIP_SIGV4"
+                  "SKIP_SHA256"
+                  "SKIP_CREATE_ONLY"
+                  "SKIP_STANDALONE_SITE"
+                ];
           };
           boatrampMuslBlobUploadGate = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features blob-upload";
@@ -991,40 +1083,75 @@
             cargoSelect = "-p boatramp-node --features s3-sealed-cred-gate-mutation --lib";
             testFilter = "s3_credential::gate::s3_sealed_cred_sourcing_gate -- --nocapture";
             assertMarker = "S3 SEALED-CRED SOURCING OK";
-            mutationsFull = map (m: {
-              env = "BOATRAMP_S3SEALED_MUTATE_${m}";
-              val = "1";
-            }) [ "READ_ENV" "ENV_FALLBACK" "PLAIN_DEBUG" ];
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_S3SEALED_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "READ_ENV"
+                  "ENV_FALLBACK"
+                  "PLAIN_DEBUG"
+                ];
           };
           boatrampGlibcBlobMigrateGate = mkMuslScopedTest {
             useGlibc = true;
             cargoSelect = "-p boatramp-storage --features blob-migrate-gate-mutation --lib";
             testFilter = "blob_migrate::gate::blob_migrate_complete_gate -- --nocapture";
             assertMarker = "BLOB MIGRATE COMPLETE OK";
-            mutationsFull = map (m: {
-              env = "BOATRAMP_BLOBMIG_MUTATE_${m}";
-              val = "1";
-            }) [ "DROP_LAST" "SKIP_ALWAYS" "REWRITE_KEY" "DELETE_SOURCE" ];
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBMIG_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "DROP_LAST"
+                  "SKIP_ALWAYS"
+                  "REWRITE_KEY"
+                  "DELETE_SOURCE"
+                ];
           };
           boatrampGlibcBlobDrainGate = mkMuslScopedTest {
             useGlibc = true;
             cargoSelect = "-p boatramp-server --features blob-drain-gate-mutation --lib";
             testFilter = "blob_drain::gate::blob_drain_daemon_mediated_gate -- --nocapture";
             assertMarker = "BLOB DRAIN DAEMON-MEDIATED OK";
-            mutationsFull = map (m: {
-              env = "BOATRAMP_BLOBDRAIN_MUTATE_${m}";
-              val = "1";
-            }) [ "REVERSE_DIRECTION" "DELETE_SOURCE" "IGNORE_NO_FALLBACK" "LOWER_AUTHZ" ];
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBDRAIN_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "REVERSE_DIRECTION"
+                  "DELETE_SOURCE"
+                  "IGNORE_NO_FALLBACK"
+                  "LOWER_AUTHZ"
+                ];
           };
           boatrampGlibcBlobFallbackGate = mkMuslScopedTest {
             useGlibc = true;
             cargoSelect = "-p boatramp-node --features blob-fallback-gate-mutation --lib";
             testFilter = "blob_fallback::gate::blob_fallback_zero_gap_gate -- --nocapture";
             assertMarker = "BLOB FALLBACK ZERO-GAP OK";
-            mutationsFull = map (m: {
-              env = "BOATRAMP_BLOBFB_MUTATE_${m}";
-              val = "1";
-            }) [ "NO_FALLBACK" "REVERSE_PRECEDENCE" "WRITE_SECONDARY" "FALLBACK_ON_ERROR" "ALLOW_CP_FALLBACK" "PRUNE_ANYWAY" "REWRITE_KEY" "MAPPED_FALLBACK" ];
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBFB_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "NO_FALLBACK"
+                  "REVERSE_PRECEDENCE"
+                  "WRITE_SECONDARY"
+                  "FALLBACK_ON_ERROR"
+                  "ALLOW_CP_FALLBACK"
+                  "PRUNE_ANYWAY"
+                  "REWRITE_KEY"
+                  "MAPPED_FALLBACK"
+                ];
           };
 
           # test-cluster grab-bag → the remaining sandbox-safe crane gates (Batch 3c, non-timing).
