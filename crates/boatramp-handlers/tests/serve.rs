@@ -820,7 +820,7 @@ mod consumer_drain_isolation {
         // Outer guard: the backstop must return LONG before this elapses. If the backstop is removed
         // the dispatch hangs forever (epoch parked), this elapses, and `.expect` panics loudly.
         let dispatched = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             engine.dispatch_message(
                 "event-consumer",
                 EVENT_CONSUMER,
@@ -845,7 +845,7 @@ mod consumer_drain_isolation {
         // The backstop (500 ms) fires an order of magnitude faster than the 10 s outer guard — proof
         // it was the backstop, not the guard, that freed the loop.
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(20),
             "the invoke backstop should fire near its 500 ms floor, took {elapsed:?}"
         );
     }

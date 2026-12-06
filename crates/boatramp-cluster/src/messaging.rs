@@ -2683,7 +2683,9 @@ mod tests {
     async fn poll_ready(mq: &RaftMessaging, want: &[&str]) -> bool {
         let mut want: Vec<String> = want.iter().map(ToString::to_string).collect();
         want.sort();
-        for _ in 0..100 {
+        // Convergence hang-guard widened 0..100 (2s) → 0..1500 (30s) for the shared lean lane:
+        // cross-node apply lag stretches under heavy contention (see node.rs revoke note).
+        for _ in 0..1500 {
             let mut got = mq.ready_topics().await.unwrap();
             got.sort();
             if got == want {
@@ -2697,7 +2699,8 @@ mod tests {
     /// Poll a (possibly-follower) node's LOCAL applied-state backlog until it equals `want` — so a
     /// cross-node replication assertion tolerates apply lag without flaking.
     async fn poll_backlog(mq: &RaftMessaging, topic: &str, want: usize) -> bool {
-        for _ in 0..100 {
+        // Convergence hang-guard widened 0..100 (2s) → 0..1500 (30s) for the shared lean lane.
+        for _ in 0..1500 {
             if mq.backlog(topic).await.unwrap() == want {
                 return true;
             }
@@ -3209,7 +3212,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cluster_shard_owned_batch_agrees_with_per_topic_and_partitions() {
         let (rafts, mqs) = cluster_mq(3).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Membership-apply settle widened 300ms → 5s (bounded ~10× margin) for the contended lane.
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let candidates: Vec<String> = (0..90).map(|i| format!("orders/{i}")).collect();
         let mut union: HashSet<String> = HashSet::new();
         for id in 1..=3u64 {
@@ -3243,8 +3247,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cluster_shard_owns_partitions_every_topic_to_one_node() {
         let (rafts, mqs) = cluster_mq(3).await;
-        // Let membership fully apply on every node.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Let membership fully apply on every node (widened 300ms → 5s for the contended lane).
+        tokio::time::sleep(Duration::from_secs(5)).await;
         for i in 0..60 {
             let topic = format!("orders/{i}");
             let mut owners = Vec::new();
@@ -3272,7 +3276,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gate6_sharding_node_loss_no_double_delivery_no_stranding() {
         let (mut rafts, mqs) = cluster_mq(3).await;
-        tokio::time::sleep(Duration::from_millis(300)).await; // let membership apply everywhere
+        tokio::time::sleep(Duration::from_secs(5)).await; // let membership apply everywhere (300ms → 5s)
 
         // Publish one message to each of many topics (spread across all three shard owners).
         const TOPICS: usize = 60;
@@ -3330,8 +3334,19 @@ mod tests {
         rafts.remove(&3).unwrap().shutdown().await.unwrap();
         let new_leader = rafts[&1].metrics().borrow().current_leader.unwrap_or(1);
         // Best-effort membership shrink to {1,2} (so `shard_owns` reassigns node 3's topics). If the
-        // leader was 3 the survivors re-elect first; give it a moment.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // leader was 3 the survivors must re-elect first — poll until a surviving node is a stable
+        // self-leader (contention-tolerant; ~30s hang-guard) rather than hoping a fixed sleep covers it.
+        for _ in 0..600 {
+            let settled = rafts.values().any(|r| {
+                let m = r.metrics();
+                let b = m.borrow();
+                b.current_leader == Some(b.id)
+            });
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let leader_id = rafts
             .values()
             .find_map(|r| {
@@ -3343,7 +3358,21 @@ mod tests {
         let _ = rafts[&leader_id]
             .change_membership(std::collections::BTreeSet::from([1u64, 2u64]), false)
             .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Poll until the shrink to {1,2} has APPLIED on every surviving node (so the sharded drain's
+        // `shard_owns` sees the reassigned ownership); ~30s hang-guard, not a fixed settle sleep.
+        for _ in 0..600 {
+            let applied = rafts.values().all(|r| {
+                let m = r.metrics();
+                let b = m.borrow();
+                let voters: std::collections::BTreeSet<NodeId> =
+                    b.membership_config.membership().voter_ids().collect();
+                voters == std::collections::BTreeSet::from([1u64, 2u64])
+            });
+            if applied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         // (3) The survivors drain: first the UNSHARDED backstop (covers node 3's orphaned share
         // during/after the transition — the no-owner window), then a sharded pass for good measure.
@@ -3483,7 +3512,7 @@ mod tests {
         use boatramp_core::time::now_unix;
 
         let (mut rafts, kvs, mqs) = cluster_kv_mq(3).await;
-        tokio::time::sleep(Duration::from_millis(300)).await; // let membership apply everywhere
+        tokio::time::sleep(Duration::from_secs(5)).await; // let membership apply everywhere (300ms → 5s)
 
         // The async-lane shard key is the function identity `{project}/{function}` (mirrors the
         // server's `async_shard_key_function`). ALL invocations of one function share ONE owner, so to
@@ -3672,9 +3701,20 @@ mod tests {
             .borrow()
             .current_leader
             .unwrap_or(survivors[0]);
-        // If the victim was the leader the survivors re-elect first; give it a moment, then find a live
-        // self-leader and best-effort shrink membership (mirror gate6).
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // If the victim was the leader the survivors must re-elect first — poll until a surviving node
+        // is a stable self-leader (contention-tolerant; ~30s hang-guard), then find it + best-effort
+        // shrink membership (mirror gate6).
+        for _ in 0..600 {
+            let settled = rafts.values().any(|r| {
+                let m = r.metrics();
+                let b = m.borrow();
+                b.current_leader == Some(b.id)
+            });
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let leader_id = rafts
             .values()
             .find_map(|r| {
@@ -3692,7 +3732,22 @@ mod tests {
                 false,
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Poll until the shrink to the survivor set has APPLIED on every surviving node (so the sharded
+        // drain's `shard_owns` sees the reassignment); ~30s hang-guard, not a fixed settle sleep.
+        let survivor_set: std::collections::BTreeSet<NodeId> = survivors.iter().copied().collect();
+        for _ in 0..600 {
+            let applied = rafts.values().all(|r| {
+                let m = r.metrics();
+                let b = m.borrow();
+                let voters: std::collections::BTreeSet<NodeId> =
+                    b.membership_config.membership().voter_ids().collect();
+                voters == survivor_set
+            });
+            if applied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         // (3) The survivors drain: first the UNSHARDED backstop (covers the killed node's orphaned share
         // during/after the transition — the no-owner window), then a sharded pass for good measure.
@@ -4107,14 +4162,17 @@ mod tests {
         mq.ack(&ready[0]).await.unwrap();
         // Delivery AFTER a short delay elapses (the not-before expiry path): publish with 100ms delay,
         // confirm it's deferred, wait past it, then it's delivered as the first attempt.
-        mq.publish_delayed_ctx(topic, b"soon", Duration::from_millis(100), None)
+        // Delay widened 100ms → 3s so the "still deferred right after publish" claim below has margin
+        // on a contended lane (the immediate claim must land within the not-before window); the
+        // post-delay sleep is widened to match (250ms → 4s, comfortably past the 3s delay).
+        mq.publish_delayed_ctx(topic, b"soon", Duration::from_secs(3), None)
             .await
             .unwrap();
         assert!(
             mq.claim(topic, LEASE, 10, 5).await.unwrap().is_empty(),
             "still deferred right after publish"
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
         let soon = mq.claim(topic, LEASE, 10, 5).await.unwrap();
         assert_eq!(soon.len(), 1, "delivered once the delay elapsed");
         assert_eq!(soon[0].payload, b"soon");
@@ -4972,14 +5030,14 @@ mod tests {
         let mut sub = mqs[&2].subscribe("events", None);
 
         mqs[&1].publish("events", b"from-node-1").await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
             .await
             .expect("event should arrive")
             .expect("stream is live");
         assert_eq!(ev.payload, b"from-node-1");
 
         mqs[&3].publish("events", b"from-node-3").await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
             .await
             .expect("event should arrive")
             .expect("stream is live");
@@ -4988,7 +5046,7 @@ mod tests {
         // A different topic isn't delivered to this subscriber.
         mqs[&1].publish("other", b"nope").await.unwrap();
         mqs[&2].publish("events", b"local").await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
             .await
             .expect("event should arrive")
             .expect("stream is live");

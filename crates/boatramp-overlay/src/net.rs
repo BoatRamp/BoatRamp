@@ -2845,14 +2845,17 @@ mod tests {
         // Round 1: the flow is up (over the relay, or already promoting).
         app.write_all(b"first").await.unwrap();
         let mut r1 = [0u8; 5];
-        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut r1))
+        tokio::time::timeout(std::time::Duration::from_secs(20), app.read_exact(&mut r1))
             .await
             .expect("round 1 echo in time")
             .unwrap();
         assert_eq!(&r1, b"first");
 
         // Give promotion time to gather, exchange candidates, hole-punch, and rebind both pumps.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Widened 2s→10s for the contended lane: the relay is SEVERED right after this, so promotion
+        // must have completed first — too short a window under load would sever before promotion and
+        // fail round 2. (If this still races under heavy load, await an explicit promotion signal.)
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 
         // SEVER the relay: close its endpoint and every connection through it.
         relay_handle.close(0u32.into(), b"severed");
@@ -2860,7 +2863,7 @@ mod tests {
         // Round 2: if the flow survives with the relay gone, it promoted onto the direct link.
         app.write_all(b"second").await.unwrap();
         let mut r2 = [0u8; 6];
-        tokio::time::timeout(std::time::Duration::from_secs(5), app.read_exact(&mut r2))
+        tokio::time::timeout(std::time::Duration::from_secs(20), app.read_exact(&mut r2))
             .await
             .expect("round 2 echo must still arrive over the DIRECT link after relay severance")
             .unwrap();
@@ -3534,7 +3537,9 @@ mod tests {
 
     /// Wait (bounded) until `service` is live in the registry.
     async fn await_registered(registry: &ExposerRegistry, service: &str) -> bool {
-        for _ in 0..100 {
+        // Convergence hang-guard widened for the shared/contended lane (was 0..100 ≈ 5 s): a QUIC
+        // dial+handshake+register round-trip can lag well past 5 s under contention — 0..600 ≈ 30 s.
+        for _ in 0..600 {
             if registry.is_registered(service, now_unix()).await {
                 return true;
             }
@@ -4220,7 +4225,9 @@ mod tests {
 
     /// Wait (bounded) until a rendezvous `code` is live in the relay's registry.
     async fn await_parked(rendezvous: &PairRendezvous, code: &[u8]) -> bool {
-        for _ in 0..100 {
+        // Convergence hang-guard widened for the shared/contended lane (was 0..100 ≈ 5 s): a QUIC
+        // park round-trip can lag well past 5 s under contention — 0..600 ≈ 30 s.
+        for _ in 0..600 {
             if rendezvous.is_parked(code, now_unix()).await {
                 return true;
             }
@@ -4910,7 +4917,7 @@ mod tests {
         let client_ep = quic::client_endpoint_server_auth(&Pin(relay_id)).unwrap();
         let (_app, app_far) = tokio::io::duplex(64 * 1024);
         let res = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(30),
             forward_flow(
                 app_far,
                 &client_ep,
@@ -5024,7 +5031,7 @@ mod tests {
         let client_ep = quic::client_endpoint_server_auth(&Pin(relay_id)).unwrap();
         let (_app, app_far) = tokio::io::duplex(64 * 1024);
         let res = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(30),
             forward_flow(
                 app_far,
                 &client_ep,
@@ -5156,7 +5163,7 @@ mod tests {
         app.write_all(b"x").await.unwrap();
         let mut echoed = [0u8; 1];
         tokio::time::timeout(
-            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(30),
             app.read_exact(&mut echoed),
         )
         .await
@@ -5904,7 +5911,7 @@ mod tests {
         let client_ep2 = quic::client_endpoint_server_auth(&Pin(relay_id)).unwrap();
         let (_app2, app_far2) = tokio::io::duplex(64 * 1024);
         let res = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(30),
             forward_flow(
                 app_far2,
                 &client_ep2,

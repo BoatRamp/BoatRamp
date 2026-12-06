@@ -7085,7 +7085,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            await_delivered(&kv, b"1", Duration::from_secs(5)).await,
+            await_delivered(&kv, b"1", Duration::from_secs(20)).await,
             "gate 2: with the wake dropped, the safety-net still delivers the message"
         );
         handle.abort();
@@ -7131,7 +7131,7 @@ mod tests {
         );
         let handle = rt.spawn_scheduler(deploy).unwrap();
         assert!(
-            await_delivered(&kv, b"1", Duration::from_secs(5)).await,
+            await_delivered(&kv, b"1", Duration::from_secs(20)).await,
             "gate 3: the rebuild re-derives the lost marker and the message is delivered"
         );
         handle.abort();
@@ -7168,7 +7168,7 @@ mod tests {
         }
         // Every message must be delivered (the counter reaches N) well before the 1h rebuild.
         assert!(
-            await_delivered(&kv, N.to_string().as_bytes(), Duration::from_secs(15)).await,
+            await_delivered(&kv, N.to_string().as_bytes(), Duration::from_secs(60)).await,
             "gate 4: no message stranded by a prune racing a publish (delivered without the rebuild)"
         );
         handle.abort();
@@ -7211,7 +7211,7 @@ mod tests {
         // startup (B6). Once the 500ms lease expires, the safety-net claim redelivers to the guest.
         let handle = rt.spawn_scheduler(deploy).unwrap();
         assert!(
-            await_delivered(&kv, b"1", Duration::from_secs(6)).await,
+            await_delivered(&kv, b"1", Duration::from_secs(20)).await,
             "gate 5: a fresh (empty) due-heap still redelivers the leased-then-expired message"
         );
         handle.abort();
@@ -7332,7 +7332,7 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            await_delivered(&guarded, b"5", Duration::from_secs(6)).await,
+            await_delivered(&guarded, b"5", Duration::from_secs(20)).await,
             "A2 setup: the drainer must be actively delivering (writing the store) before we quiesce"
         );
 
@@ -9234,7 +9234,9 @@ mod tests {
         id: &str,
     ) -> boatramp_core::function::Invocation {
         use boatramp_core::function::InvocationStatus;
-        for _ in 0..200 {
+        // Convergence hang-guard widened for the shared/contended lane (was 0..200 ≈ 10 s): a
+        // CPU-bound guest run can settle well past 10 s under heavy contention — 0..600 ≈ 30 s.
+        for _ in 0..600 {
             if let Some(inv) = deploy.get_invocation(project, function, id).await.unwrap()
                 && matches!(
                     inv.status,
@@ -10535,7 +10537,9 @@ mod b10_async_shard_tests {
     }
 
     async fn poll_hits(kv: &Arc<dyn KvStore>, key: &str, want: &[u8]) -> bool {
-        for _ in 0..200 {
+        // Convergence hang-guard widened for the shared/contended lane (was 0..200 ≈ 5 s): the guest
+        // run is CPU-bound, so under heavy contention apply can lag well past 5 s — 0..1200 ≈ 30 s.
+        for _ in 0..1200 {
             if kv.get(key).await.unwrap().as_deref() == Some(want) {
                 return true;
             }

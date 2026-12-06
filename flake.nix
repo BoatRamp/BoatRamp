@@ -341,34 +341,18 @@
             # boatramp-docker's tests drive a real Docker daemon (bind-mode volumes,
             # cap-add, writable-root) — absent in the hermetic sandbox. Route that package
             # to the Phase-2 NixOS-VM path (which has Docker); the cert-needing aws/azure
-            # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix.
-            # boatramp-cluster's raft convergence tests (node::tests / messaging cluster tests)
-            # poll for follower apply and are wall-clock-timing-sensitive; on this contended crane
-            # lane they starve and flake (e.g. node::tests::revoke, the v0.72/v0.73 timing flake)
-            # even though the apply does complete. They're authoritatively covered by the
-            # `test-cluster` check on the ISOLATED cpu4-timing lane — so exclude the crate here
-            # rather than re-run it under contention (same routing as the drain-backstop /
-            # gateway-buffering timing tests below).
-            excludePackages = "--exclude boatramp-docker --exclude boatramp-cluster";
-            # WALL-CLOCK-timing tests that flake when the pool runs parallel musl builds that
-            # starve their short deadlines (green uncontended / on the hosted runner) are routed
-            # OFF this contended lean lane. They stay covered UNCONTENDED by preflight-matrix.yml's
-            # `cargo test --workspace --all-features` (the pre-cut full run) — moved off the
-            # per-merge pool lane, not dropped. Same rationale as test-server-features' skips.
-            # Families:
-            #   - drain-backstop + the 4 gateway-buffering tests (boatramp-server proxy.rs):
-            #     CPU / timing / tempfile-sensitive.
-            #   - the boatramp-server scheduler/messaging DELIVERY gates (lib.rs gate2-5 +
-            #     a2_quiesce; bus_consumer.rs long-poll + max-ack-pending; bus_webhook.rs
-            #     max-ack-pending): each asserts "delivered / woke within 2-6s", which a
-            #     CPU-starved scheduler + wasmtime deliver blows (the known gate3 flake + the
-            #     family a 2026-12-06 scan flushed), plus single_deadline (boatramp-handlers
-            #     tcp_egress — a ~300ms hung-handshake-abort window too tight for a saturated lane).
-            # boatramp-cluster is excluded WHOLESALE (see excludePackages): its cluster_purge /
-            # node raft-convergence tests are authoritatively covered by the dedicated isolated
-            # test-cluster gate, so they no longer need per-test skips here. (Overlay QUIC-flow
-            # timing tests have 8s headroom and are NOT routed unless observed flaking.)
-            skipTests = "hung_host_call_is_backstopped_not_wedged buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile gateway_buffering_cap_503_when_saturated_then_reusable buffer_body_to_length_in_completes_slow_but_steady_upload native_client_buffers_length_unknown_body_to_fixed_length gate2_lost_wake_safetynet_still_delivers gate3_crash_between_commit_and_ready_set_recovers_via_rebuild gate4_prune_vs_publish_race_never_strands gate5_restart_discards_heap_but_lease_expiry_still_redelivers a2_quiesce_before_close_no_write_races_the_close two_long_polls_both_wake_on_one_publish durable_stream_wakes_on_publish_with_zero_busy_poll durable_stream_max_ack_pending_caps_outstanding gate_d_max_ack_pending_backpressure single_deadline_bounds_the_whole_pipeline_not_per_phase";
+            # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix. This is a
+            # sandbox-CAPABILITY exclusion (no Docker daemon), NOT a contention one.
+            excludePackages = "--exclude boatramp-docker";
+            # No per-test skips: the whole workspace lib suite runs on this shared, contended
+            # crane lane, and boatramp-cluster is back IN. The convergence/delivery tests that
+            # used to flake under contention — raft apply/membership polls, the scheduler &
+            # messaging delivery gates, the overlay QUIC flows, the gateway-buffering throughput
+            # guard — were FIXED to TOLERATE shared-resource stress (generous/event-driven
+            # hang-guards; a realistic throughput floor) instead of being routed to an uncontended
+            # lane. Reliability under shared load is a correctness bar: worse performance is fine,
+            # failure is a bug — a timing test that only passes isolated is a bug to fix, not hide.
+            skipTests = "";
             # Run workspace LIB tests only: the integration `*_live.rs` binaries are #[ignore]d LIVE
             # gates (Phase B) and one crashes on teardown in the hermetic sandbox (slatedb/libsql).
             libOnly = true;

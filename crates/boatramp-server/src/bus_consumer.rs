@@ -1233,21 +1233,22 @@ mod tests {
         let (k1, k2) = (key.clone(), key.clone());
         let (s1, s2) = (mk_sub("g1"), mk_sub("g2"));
         let a = tokio::spawn(async move {
-            long_poll_claim(m1.as_ref(), &k1, &s1, Duration::from_secs(5)).await
+            long_poll_claim(m1.as_ref(), &k1, &s1, Duration::from_secs(30)).await
         });
         let b = tokio::spawn(async move {
-            long_poll_claim(m2.as_ref(), &k2, &s2, Duration::from_secs(5)).await
+            long_poll_claim(m2.as_ref(), &k2, &s2, Duration::from_secs(30)).await
         });
         // Let both long-polls do their initial (empty) claim and PARK on the shared node wake.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // (Park window widened for the contended lane so both reliably reach the park before publish.)
+        tokio::time::sleep(Duration::from_millis(1000)).await;
         // ONE publish → ONE node wake pulse. Both parked long-polls must wake and claim.
         m.publish(&key, b"fanout").await.unwrap();
 
-        let got = tokio::time::timeout(Duration::from_secs(3), async {
+        let got = tokio::time::timeout(Duration::from_secs(20), async {
             (a.await.unwrap().unwrap(), b.await.unwrap().unwrap())
         })
         .await
-        .expect("both long-polls must wake on the single publish (not fall to the 5s deadline)");
+        .expect("both long-polls must wake on the single publish (not fall to the 30s deadline)");
         assert_eq!(got.0.len(), 1, "group g1 woke and claimed the message");
         assert_eq!(got.1.len(), 1, "group g2 woke and claimed the message");
         assert_eq!(got.0[0].payload, b"fanout");
@@ -1572,7 +1573,7 @@ mod tests {
         // Ack one → frees exactly one slot → the next claim delivers exactly one more.
         m.ack(&first[0]).await.unwrap();
         let more = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(15),
             pump_until_batch(m.as_ref(), key, &sub, &wake),
         )
         .await
@@ -1617,7 +1618,7 @@ mod tests {
             "returned before the message was produced: {elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(25),
             "did NOT wake on the publish — returned near the 30s park (poll tick?): {elapsed:?}"
         );
         let claims = counting.claims() - before;

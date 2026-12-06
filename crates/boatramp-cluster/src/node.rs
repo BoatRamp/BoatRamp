@@ -1015,7 +1015,7 @@ mod tests {
             .publish("events", b"hello")
             .await
             .unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
             .await
             .expect("stream event should arrive over the mesh")
             .expect("stream live");
@@ -1029,7 +1029,9 @@ mod tests {
             .await
             .unwrap();
         let mut delivered = None;
-        for _ in 0..20 {
+        // Widened 0..20 (1s) → 0..600 (30s): a durable publish/claim round-trip is a forwarded
+        // leader proposal and lags under contention on the shared lean lane.
+        for _ in 0..600 {
             let batch = nodes[&2]
                 .messaging
                 .claim("orders", Duration::from_secs(30), 10, 5)
@@ -1304,7 +1306,8 @@ mod tests {
         for id in 1..=3u64 {
             let trust = &trusts[&id];
             let mut ok = false;
-            for _ in 0..100 {
+            // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+            for _ in 0..600 {
                 if trust.contains(joiner_id, joiner.public_key()) {
                     ok = true;
                     break;
@@ -1411,7 +1414,8 @@ mod tests {
 
         // The joiner becomes a known member on the leader.
         let mut is_member = false;
-        for _ in 0..100 {
+        // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+        for _ in 0..600 {
             if node1.is_member(node2_id) {
                 is_member = true;
                 break;
@@ -1431,7 +1435,8 @@ mod tests {
             .await
             .unwrap();
         let mut saw = false;
-        for _ in 0..100 {
+        // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+        for _ in 0..600 {
             if node2.kv.get("dyn/join/key").await.unwrap().as_deref()
                 == Some(b"replicated".as_slice())
             {
@@ -1446,7 +1451,8 @@ mod tests {
         );
 
         // The joiner learned to trust its own key + the founder from the log.
-        for _ in 0..100 {
+        // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+        for _ in 0..600 {
             if node2.mesh.trust().contains(node2_id, id2.public_key()) {
                 break;
             }
@@ -1467,7 +1473,8 @@ mod tests {
         // durable, not a one-shot seed.
         node1.advertise_addr(&url1).await.unwrap();
         let mut learned = false;
-        for _ in 0..100 {
+        // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+        for _ in 0..600 {
             if node2.peer_addrs().get(&1).map(String::as_str) == Some(url1.as_str()) {
                 learned = true;
                 break;
@@ -1561,7 +1568,8 @@ mod tests {
         for id in 1..=2u64 {
             let trust = &trusts[&id];
             let mut ok = false;
-            for _ in 0..100 {
+            // Widened 0..100 (5s) → 0..600 (30s) for the shared lean lane.
+            for _ in 0..600 {
                 if trust.contains(1, &k_new) && !trust.contains(1, &k_old) {
                     ok = true;
                     break;
@@ -1666,7 +1674,9 @@ mod tests {
         for id in 1..=3u64 {
             let trust = &trusts[&id];
             let mut ok = false;
-            for _ in 0..200 {
+            // Widened 0..200 (10s) → 0..600 (30s): the shared lean lane is more contended than the
+            // lane where even 5s "occasionally fell short" and was doubled to 10s.
+            for _ in 0..600 {
                 if !trust.contains(target, &target_key) {
                     ok = true;
                     break;
@@ -1681,7 +1691,8 @@ mod tests {
         // membership only after APPLY — so poll to convergence rather than reading immediately (the
         // v0.76.0 raft-test lesson: never an immediate post-propose read).
         let mut dropped = false;
-        for _ in 0..200 {
+        // Widened 0..200 (10s) → 0..600 (30s) for the shared lean lane (see the trust-loop note).
+        for _ in 0..600 {
             let voters: BTreeSet<NodeId> = nodes[&leader]
                 .raft
                 .metrics()

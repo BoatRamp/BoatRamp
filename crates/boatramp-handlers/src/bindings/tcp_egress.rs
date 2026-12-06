@@ -2073,7 +2073,10 @@ mod tests {
         let _keep_alive = listener;
 
         let allow = vec![format!("127.0.0.1:{port}")];
-        let connect_timeout = Duration::from_millis(150);
+        // Scaled up from 150ms so the single-vs-stacked-deadline distinction (`elapsed <
+        // connect_timeout * 2`, so < 2s) keeps ~1s of absolute slack on a contended lane while still
+        // distinguishing one `connect_timeout` from two stacked per-phase budgets.
+        let connect_timeout = Duration::from_secs(1);
         let mut table = ResourceTable::new();
         let mut host = TcpEgressHost::new(
             &mut table,
