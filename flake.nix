@@ -350,26 +350,25 @@
             # rather than re-run it under contention (same routing as the drain-backstop /
             # gateway-buffering timing tests below).
             excludePackages = "--exclude boatramp-docker --exclude boatramp-cluster";
-            # The drain-backstop gate is a WALL-CLOCK-timing test — it flakes when the pool
-            # runs parallel musl builds that starve its deadline (observed red under both
-            # 4-way and 2-way matrix contention, green when uncontended). Route it to a
-            # non-contended tier (Phase-2 VM / nightly), as the repo already does for the
-            # sibling promote-splice gate; keep the rest of the lane in the fast crane check.
-            # The drain-backstop wall-clock gate + the 4 gateway-buffering tests (boatramp-server
-            # proxy.rs) are all sandbox-flaky (CPU/timing/tempfile-sensitive; green on the hosted
-            # runner) — route to a faithful tier (same reason as test-server-features' skip).
-            #
-            # The same reasoning applies to the 4 `cluster_purge_*` tests (boatramp-cluster
-            # messaging.rs): a REAL, reproducible-under-extreme-contention flake (2026-12-03 —
-            # `cluster_purge_topic_replicates_a_complete_reclaim` failed a content assertion,
-            # "the work-queue meta records are reclaimed too: left: 1 right: 0", when this lane
-            # ran concurrently with the full 57-check pool matrix on a cold cache; passed cleanly
-            # once contention eased). `--workspace --lib` incidentally compiles+runs this family
-            # as a byproduct — it was never meant to tolerate shared-lane contention; the
-            # DEDICATED, isolated `cluster-raft-suite` gate (ci-pool-phaseb.yml) is the
-            # authoritative coverage for it (proven: all 4 pass, ~15-18s total, both cold and
-            # warm). No coverage loss from skipping them here.
-            skipTests = "hung_host_call_is_backstopped_not_wedged buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile gateway_buffering_cap_503_when_saturated_then_reusable buffer_body_to_length_in_completes_slow_but_steady_upload native_client_buffers_length_unknown_body_to_fixed_length cluster_purge_topic_replicates_a_complete_reclaim cluster_purge_splits_into_bounded_batches cluster_purge_releases_inline_budget cluster_purge_work_queue_replicates";
+            # WALL-CLOCK-timing tests that flake when the pool runs parallel musl builds that
+            # starve their short deadlines (green uncontended / on the hosted runner) are routed
+            # OFF this contended lean lane. They stay covered UNCONTENDED by preflight-matrix.yml's
+            # `cargo test --workspace --all-features` (the pre-cut full run) — moved off the
+            # per-merge pool lane, not dropped. Same rationale as test-server-features' skips.
+            # Families:
+            #   - drain-backstop + the 4 gateway-buffering tests (boatramp-server proxy.rs):
+            #     CPU / timing / tempfile-sensitive.
+            #   - the boatramp-server scheduler/messaging DELIVERY gates (lib.rs gate2-5 +
+            #     a2_quiesce; bus_consumer.rs long-poll + max-ack-pending; bus_webhook.rs
+            #     max-ack-pending): each asserts "delivered / woke within 2-6s", which a
+            #     CPU-starved scheduler + wasmtime deliver blows (the known gate3 flake + the
+            #     family a 2026-12-06 scan flushed), plus single_deadline (boatramp-handlers
+            #     tcp_egress — a ~300ms hung-handshake-abort window too tight for a saturated lane).
+            # boatramp-cluster is excluded WHOLESALE (see excludePackages): its cluster_purge /
+            # node raft-convergence tests are authoritatively covered by the dedicated isolated
+            # test-cluster gate, so they no longer need per-test skips here. (Overlay QUIC-flow
+            # timing tests have 8s headroom and are NOT routed unless observed flaking.)
+            skipTests = "hung_host_call_is_backstopped_not_wedged buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile gateway_buffering_cap_503_when_saturated_then_reusable buffer_body_to_length_in_completes_slow_but_steady_upload native_client_buffers_length_unknown_body_to_fixed_length gate2_lost_wake_safetynet_still_delivers gate3_crash_between_commit_and_ready_set_recovers_via_rebuild gate4_prune_vs_publish_race_never_strands gate5_restart_discards_heap_but_lease_expiry_still_redelivers a2_quiesce_before_close_no_write_races_the_close two_long_polls_both_wake_on_one_publish durable_stream_wakes_on_publish_with_zero_busy_poll durable_stream_max_ack_pending_caps_outstanding gate_d_max_ack_pending_backpressure single_deadline_bounds_the_whole_pipeline_not_per_phase";
             # Run workspace LIB tests only: the integration `*_live.rs` binaries are #[ignore]d LIVE
             # gates (Phase B) and one crashes on teardown in the hermetic sandbox (slatedb/libsql).
             libOnly = true;
