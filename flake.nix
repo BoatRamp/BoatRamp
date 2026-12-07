@@ -327,6 +327,879 @@
             src = workspaceSrc;
           };
 
+          # The lean `fs,slatedb` test lane on the shipped musl target, as a crane flake
+          # check (PLAN-ci-nix-native Phase 1): the same `cargo-zigbuild test … --target
+          # …-musl --no-default-features --features boatramp/fs,boatramp/slatedb` the hosted
+          # `test` job runs, but dependency-split + pushed to the in-VM attic so the heavy
+          # dep closure is substituted (not recompiled) across runs. Shares the musl/crane
+          # machinery with the clippy check via the `operation` seam.
+          boatrampMuslLeanTest = pkgs.callPackage ./nix/check-musl.nix {
+            inherit craneLib;
+            src = workspaceSrc;
+            operation = "test";
+            cargoFeatures = "--no-default-features --features boatramp/fs,boatramp/slatedb";
+            # boatramp-docker's tests drive a real Docker daemon (bind-mode volumes,
+            # cap-add, writable-root) — absent in the hermetic sandbox. Route that package
+            # to the Phase-2 NixOS-VM path (which has Docker); the cert-needing aws/azure
+            # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix. This is a
+            # sandbox-CAPABILITY exclusion (no Docker daemon), NOT a contention one.
+            excludePackages = "--exclude boatramp-docker";
+            # No per-test skips: the whole workspace lib suite runs on this shared, contended
+            # crane lane, and boatramp-cluster is back IN. The convergence/delivery tests that
+            # used to flake under contention — raft apply/membership polls, the scheduler &
+            # messaging delivery gates, the overlay QUIC flows, the gateway-buffering throughput
+            # guard — were FIXED to TOLERATE shared-resource stress (generous/event-driven
+            # hang-guards; a realistic throughput floor) instead of being routed to an uncontended
+            # lane. Reliability under shared load is a correctness bar: worse performance is fine,
+            # failure is a bug — a timing test that only passes isolated is a bug to fix, not hide.
+            skipTests = "";
+            # Run workspace LIB tests only: the integration `*_live.rs` binaries are #[ignore]d LIVE
+            # gates (Phase B) and one crashes on teardown in the hermetic sandbox (slatedb/libsql).
+            libOnly = true;
+          };
+
+          # ---- PLAN-ci-nix-native Phase 1: scoped pure-job crane checks -------
+          # Each mirrors one hosted CI job's exact `cargo-zigbuild test -p <pkg> --features
+          # <X> --lib/--test …` on the shipped musl target, via the `cargoSelect`/`testFilter`
+          # seam, with the test's own success marker asserted (anti-silent-skip). All run a
+          # real embedded libsql engine — sandbox-safe (no daemon/network/real-DB).
+          mkMuslScopedTest =
+            {
+              cargoSelect,
+              testFilter ? "",
+              assertMarker ? "",
+              assertMarkers ? [ ],
+              testCountFloor ? null,
+              # Mutation "has-teeth" guard: env var + mutation list (each must FAIL the gate).
+              mutationEnv ? "",
+              mutations ? [ ],
+              # General mutation form (multi-env / NAME-encoded / narrower-filter / positive).
+              mutationsFull ? [ ],
+              # Native glibc toolchain instead of the musl cross — for host-toolchain gates.
+              # NB: NOT named `glibc` — that collides with `pkgs.glibc`, which callPackage would
+              # auto-fill (a derivation) into any direct check-musl.nix call that omits it.
+              useGlibc ? false,
+            }:
+            pkgs.callPackage ./nix/check-musl.nix {
+              inherit
+                craneLib
+                cargoSelect
+                testFilter
+                assertMarker
+                assertMarkers
+                testCountFloor
+                mutationEnv
+                mutations
+                mutationsFull
+                useGlibc
+                ;
+              src = workspaceSrc;
+              operation = "test";
+            };
+          # test-gdc-target: GDC @tenant(scope: target) read confines to B's public subset.
+          boatrampMuslGdcTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc";
+            testFilter = "--lib gdc_target_read_isolates_to_b_public_subset_on_a_real_engine -- --ignored --nocapture";
+            assertMarker = "GDC TARGET-TENANT ISOLATION OK";
+          };
+          # test-target-plain-wasm: the non-federated Tenancy::Target orm+raw-sql read/write
+          # isolation battery (6 tests) on a real libsql engine.
+          boatrampMuslPlainWasmTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc";
+            testFilter = "--lib plain_wasm_target -- --ignored --nocapture";
+            assertMarker = "PLAIN-WASM TARGET ISOLATION OK";
+          };
+          # test-rawsql-own-confinement: raw-SQL own/session AST confinement on real libsql.
+          boatrampMuslRawsqlTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--test rawsql_own_confinement -- --ignored --nocapture";
+            assertMarker = "RAWSQL OWN-CONFINEMENT AST OK [libsql]";
+            # has-teeth: reverting the confinement to the OLD escapable string marker, and to
+            # no-confinement, each MUST turn the AST own-confinement gate RED.
+            mutationEnv = "RAWSQL_CONFINE_MUTATION";
+            mutations = [
+              "string-marker"
+              "no-confinement"
+            ];
+          };
+          # test-server-features: the server feature-union merge-gate lane (the BULK of the
+          # hosted gate's time) — the whole boatramp-server suite under the shipped feature
+          # union, with the anti-silent-drop floor (SERVER_FEATURES_MIN=344 in
+          # .github/test-count-baseline). No testFilter ⇒ run everything in scope; the floor
+          # catches a `#[cfg]`/feature-gate mistake that silently drops a module. Heavy → cpu4.
+          # (The ~50 named sub-gates in the hosted job — admission/secret-floor/blob/egress/
+          # compute-shim — run WITHIN this suite; grouped per-feature sub-checks that assert
+          # their individual markers are the remaining Phase-A tranche, see CUTOVER-ci-pool.md.)
+          boatrampMuslServerFeaturesTest = mkMuslScopedTest {
+            # `--lib` scopes to the feature-union UNIT suite. The whole-suite run also executes the
+            # `*_live.rs` integration binaries (dns_publish/email/kv-stratum/session/tcp-listener/…),
+            # which are #[ignore]d LIVE gates (0 tests run) that belong in Phase B — and one of them
+            # crashes on teardown in the hermetic sandbox (the slatedb/libsql class). `--lib` excludes
+            # them (zero coverage lost) and makes the floor's `-- --list` enumerate only lib tests
+            # (so listing never executes the crashy integration binaries either).
+            cargoSelect = "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib";
+            # Skip 4 gateway-BUFFERING tests (proxy.rs) that are wall-clock/resource/tempfile
+            # sensitive — they pass on the hosted runner (v0.77.0 shipped green) but flake in the
+            # CPU-constrained hermetic sandbox (same class as the drain-backstop lean skips). They
+            # are NOT dropped: they run faithfully in the hosted gate / a Phase-B VM lane. --skip
+            # still LISTS them, so the floor count is unaffected.
+            testFilter = "-- --skip buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile --skip gateway_buffering_cap_503_when_saturated_then_reusable --skip buffer_body_to_length_in_completes_slow_but_steady_upload --skip native_client_buffers_length_unknown_body_to_fixed_length --nocapture";
+            # Lib-only `-- --list` count observed at 755 (731 passed + 4 skipped + 20 ignored);
+            # floor 745 keeps a ~10-test anti-silent-drop margin.
+            testCountFloor = 745;
+          };
+          # test-handlers: the whole boatramp-handlers suite (all features) on musl. Floor
+          # tightened to the observed pool `--list` count (361) minus a ~6-test drift margin;
+          # the loose historical baseline was HANDLERS_MIN=225. Raise it when adding tests.
+          boatrampMuslHandlersTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --all-features";
+            testCountFloor = 355;
+          };
+          # test-orm-tenancy: ORM in-site tenant isolation on a real libsql engine (scoped,
+          # `#[ignore]`d live battery, marker-asserted).
+          boatrampMuslOrmTenancyTest = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--test orm_tenant_isolation -- --ignored --nocapture";
+            assertMarker = "ORM IN-SITE TENANT ISOLATION OK";
+          };
+          # test-handlers-sql: the scoped/unscoped write cross-surface gate — one of the ~50
+          # server-features sub-gates, run under the `sql` feature the union doesn't carry.
+          boatrampMuslHandlersSqlGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features sql";
+            testFilter = "scoped_unscoped_write_cross_surface_gate -- --nocapture";
+            assertMarker = "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK";
+            # #503 has-teeth: each mutation widens/arms one way and MUST turn the gate RED.
+            mutationEnv = "BOATRAMP_503_MUTATION";
+            mutations = [
+              "m1_widen_allowlist"
+              "m2_arm_before_resolve"
+              "m3_widen_read"
+              "m6_target_allow"
+              "m7_raw_exemption_reintroduced"
+            ];
+          };
+          # test-ondemand-tls group (server-features sub-gates under acme-dns,cluster — a
+          # feature set the union doesn't carry): the on-demand abuse gate + the listener
+          # composite, one invocation, BOTH markers asserted (grouped multi-marker check).
+          boatrampMuslOnDemandTlsGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp --features acme-dns,cluster";
+            # Two distinct test paths in one invocation: both filters go AFTER `--` (libtest ORs
+            # multiple filter args). `cargo test name1 name2` before `--` is rejected — cargo takes
+            # only one TESTNAME positional.
+            testFilter = "-- on_demand_tls::tests::on_demand_abuse_gate acme_dns::tests::listener_composite --nocapture";
+            assertMarkers = [
+              "ON-DEMAND ABUSE GATE OK"
+              "LISTENER ON-DEMAND TLS COMPOSITE OK"
+            ];
+            # has-teeth: neutering the #02 verified-domain allowlist MUST turn the abuse gate RED
+            # (listener_composite re-runs too and still passes — the abuse-gate failure fails the run).
+            mutationEnv = "BOATRAMP_ONDEMAND_MUTATION";
+            mutations = [ "skip_allowlist" ];
+          };
+          # test-tcp-listener gate (server-features sub-gate under the tcp-listener feature).
+          boatrampMuslTcpListenerGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features tcp-listener";
+            testFilter = "tcp_listener_dispatch_gate -- --nocapture";
+            assertMarker = "TCP-LISTENER DISPATCH OK";
+            # has-teeth: each mutation drops one inbound-TCP dispatch/no-raw-sockets property → RED.
+            mutationEnv = "BOATRAMP_TCPLISTENER_MUTATION";
+            mutations = [
+              "drop_posture"
+              "admit_undeclared"
+              "add_socket_authority"
+            ];
+          };
+          # test-engine-gates group (server-features sub-gates under the engine feature): blob
+          # tenant-confinement + tcp-egress allowlist + dynamic connect-decision. (The union's
+          # blob_dimension0_gate marker is covered by test-server-features, not here.)
+          boatrampMuslEngineGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine";
+            testFilter = "-- blob_tenant_confinement_gate tcp_egress_allowlist_gate dynamic_connect_decision_gates_posture_ssrf_and_name --nocapture";
+            assertMarkers = [
+              "BLOB TENANT-CONFINEMENT OK"
+              "TCP-EGRESS ALLOWLIST OK"
+              "DYNAMIC EGRESS GATE OK"
+            ];
+            # has-teeth: the three engine sub-gates each read a DIFFERENT mutation env; every
+            # mutation re-runs the whole 3-test filter and MUST turn it RED (the targeted test fails).
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_BLOBCONFINE_MUTATION";
+                  val = v;
+                })
+                [
+                  "cross_tenant_open"
+                  "no_tenant_expands"
+                  "multitenant_open"
+                  "disabled_denied"
+                  "shared_denied"
+                  "traversal_allowed"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_TCPEGRESS_MUTATION";
+                  val = v;
+                })
+                [
+                  "admit_unallowlisted"
+                  "admit_bind_listen"
+                  "drop_posture"
+                  "drop_dynamic_posture"
+                  "admit_unallowlisted_dynamic"
+                ]
+              );
+          };
+          # test-session-egress gate (sub-gate under handlers,tcp-egress,session).
+          boatrampMuslSessionEgressGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,tcp-egress,session";
+            testFilter = "session_egress_parity_gate -- --nocapture";
+            assertMarker = "SESSION EGRESS PARITY OK";
+            # has-teeth: reverting the synthesis to deny-all MUST turn the parity gate RED.
+            mutationEnv = "BOATRAMP_TCPEGRESS_MUTATION";
+            mutations = [ "drop_session_egress" ];
+          };
+          # test-tcp-egress group (sub-gates under the tcp-egress feature): the dynamic HTTP-egress
+          # gate, the egress-register scope gate, and the whole `tcp_egress::` TLS-wrap/gate-reuse/
+          # STARTTLS module (8 markers). The hosted job's extra `tcpegress_tls_wrap_gate` /
+          # `starttls_round_trip` / `connect_tls_opportunistic` invocations are BOATRAMP_*_MUTATION
+          # anti-regression sub-loops of module tests already covered here (noted in CUTOVER).
+          boatrampMuslTcpEgressGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features tcp-egress";
+            # http_egress_dynamic_gate + the whole tcp_egress:: TLS/gate-reuse/STARTTLS module (7
+            # markers, all proven green). `runtime_egress_overlay` writes a different marker and
+            # `EGRESS-REGISTER SCOPE GATE OK` is a separate boatramp-server/egress-register test —
+            # split out below (test-egress-register), not conflated here.
+            testFilter = "-- http_egress_dynamic_gate tcp_egress:: --nocapture";
+            assertMarkers = [
+              "HTTP-EGRESS DYNAMIC GATE OK"
+              "TCP-EGRESS TLS WRAP OK"
+              "TCP-EGRESS GATE REUSE OK"
+              "TCP-EGRESS PROMOTE DIALER GATE REUSE OK"
+              "TCP-EGRESS GATE REUSE PLAINTEXT OK"
+              "TCP-EGRESS STARTTLS OK"
+              "TCP-EGRESS STARTTLS OPPORTUNISTIC OK"
+            ];
+            # has-teeth: the http-egress gate (shared BR-REQ-2 env + http-specific seam) and the
+            # TLS-wrap module gate (Build A/B), each re-run NARROWED to the affected test. The
+            # opportunistic-on-pull case is a POSITIVE mutation — it must still PASS but flip
+            # connect-tls to ADMIT (printing `MUTATION ADMITTED`), proving the refusal is load-bearing.
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_TCPEGRESS_MUTATION";
+                  val = v;
+                  filter = "http_egress_dynamic_gate -- --nocapture";
+                })
+                [
+                  "admit_unallowlisted_dynamic"
+                  "drop_dynamic_posture"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_HTTPEGRESS_MUTATION";
+                  val = v;
+                  filter = "http_egress_dynamic_gate -- --nocapture";
+                })
+                [
+                  "skip_tls_wrap"
+                  "skip_response_cap"
+                  "skip_head_bound"
+                ]
+              )
+              ++ [
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "skip_tls_wrap";
+                  filter = "tcpegress_tls_wrap_gate -- --nocapture";
+                }
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "skip_start_tls_wrap";
+                  filter = "starttls_round_trip_upgrades_to_real_tls -- --nocapture";
+                }
+                {
+                  env = "BOATRAMP_TCPEGRESS_TLS_MUTATION";
+                  val = "admit_opportunistic_on_pull";
+                  filter = "connect_tls_opportunistic_mutation_seam -- --nocapture";
+                  expect = "pass";
+                  marker = "MUTATION ADMITTED";
+                }
+              ];
+          };
+          # test-egress-register gate (sub-gate under the egress-register feature, boatramp-server):
+          # the per-workload scope-write gate.
+          boatrampMuslEgressRegisterGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features egress-register";
+            testFilter = "per_workload_scope_write_targets_only_the_baked_key -- --nocapture";
+            assertMarker = "EGRESS-REGISTER SCOPE GATE OK";
+            # has-teeth: neutering the baked key (a guest writes ANOTHER workload's egress) → RED.
+            mutationEnv = "BOATRAMP_EGRESSREG_MUTATION";
+            mutations = [ "cross_workload" ];
+          };
+          # test-wildcard-consumer: the fan-in queue-consumer gate — TWO package scopes (server
+          # + core), exit-code gated (no OK marker in the hosted job; the exact test filters
+          # passing IS the gate). Mirrored 1:1 as two scoped checks.
+          boatrampMuslWildcardServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers --lib";
+            testFilter = "-- tests::tenant_template_fans_in_over_concrete_topics_each_own_dlq tests::non_template_consumer_still_exact_matches tests::bind_verify_quarantines_a_tenant_seal_mismatch tests::orphaned_signal_fires_only_for_an_uncovered_topic --nocapture";
+          };
+          boatrampMuslWildcardCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --lib";
+            testFilter = "-- messaging::tests::tenant_tmpl_matches_exact_is_literal_and_binds_no_tenant messaging::tests::tenant_tmpl_matches_template_captures_the_tenant_segment messaging::tests::tenant_tmpl_matches_is_single_segment_never_crosses_slash messaging::tests::tenant_tmpl_matches_repeated_slots_must_agree messaging::tests::dead_letter_quarantines_a_claimed_message_terminally messaging::tests::indexed_topics_enumerates_concrete_topics --nocapture";
+          };
+          # test-slatedb-wal-recovery: the empty-tail WAL incident test. GLIBC (native toolchain) —
+          # the on-disk close→reopen SIGSEGVs on process exit under the static-musl harness, so the
+          # hosted job runs it on the host on purpose; the glibc=true path mirrors that faithfully.
+          # `#[ignore]`d (heavy on-disk battery), run unignored here + marker-asserted.
+          boatrampGlibcSlatedbWal = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-storage --features slatedb --lib";
+            testFilter = "empty_tail_wal_object_is_tolerated_and_data_survives -- --ignored --nocapture";
+            assertMarker = "EMPTY WAL TAIL RECOVERED OK";
+          };
+          # test-name-allowlist (resource-name allowlist gate) — a multi-package glibc job in ci.yml;
+          # run here on musl (these are toolchain-independent pure-logic gates, so musl reuses the
+          # cached dep closure). Small-crate slices (core/container) that build even while the big
+          # boatramp-server slices are infra-blocked; exit-code gated like the hosted job.
+          # The boatramp-server (name_allowlist_gate) + boatramp-default (token::offline_mint) slices
+          # and the sql-postgres (G6) step are tracked separately (server-build infra + Phase B).
+          boatrampMuslNameAllowlistCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core";
+            testFilter = "--lib -- project::tests::resource_name_rejects_unicode_homoglyphs project::tests::validator_matches_the_slug_oracle --nocapture";
+          };
+          boatrampMuslNameAllowlistCoreAuthz = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features authz";
+            testFilter = "--lib cedar::tests::cedar_matches_oracle_default_policy -- --nocapture";
+          };
+          boatrampMuslNameAllowlistContainer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-container";
+            testFilter = "--lib resolvconf::tests::newline_in_project_cannot_inject_a_second_nameserver_line -- --nocapture";
+          };
+          # The server-side name-allowlist gate binary (G1–G7 + the OIDC feeder G2c). Pure-logic /
+          # local-mock, so run on musl (reuses the musl machinery); exit-code gated like the hosted job.
+          boatrampMuslNameAllowlistServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features oidc";
+            testFilter = "--test name_allowlist_gate";
+          };
+          # G6 escape-hatch containment. CORRECTION (was tracked as needing a real Postgres / routed
+          # to Phase B — WRONG): `derived_managed_db_workload` is a pure (project,name)->workload
+          # string function with zero DB I/O; `--features sql-postgres` only compiles the module in
+          # (it lives behind that feature gate), it is NOT a live-Postgres dependency. Read the test
+          # body (crates/boatramp-storage/src/tenant_provision.rs) before routing a gate to the VM
+          # tranche on a stale assumption. Pure-logic, so musl like its siblings above.
+          boatrampMuslNameAllowlistG6 = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql-postgres";
+            testFilter = "--lib tenant_provision::tests::escape_hatch_workload_differs_by_project -- --nocapture";
+          };
+          # kv-sql-backend's no-DB battery (ci.yml ~3615-3653, "kv-sql no-DB gates (MemoryKv /
+          # SQLite / types)") — needs zero live service (MemoryKv/embedded-SQLite/deterministic),
+          # so it's crane, not the VM tranche (test-kv-sql-backend covers the real-PG/MySQL half).
+          # Split into 4 checks, one per ci.yml sub-command's exact (pkg, features) scope — same
+          # convention as the name-allowlist core/core-authz/container split above. Each asserts
+          # the SAME literal "test result: ok. N passed" ci.yml greps (anti-silent-drop by exact
+          # count, not just a marker).
+          boatrampMuslKvSqlNoDbCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core";
+            testFilter = "--lib -- crownjewel_concurrent_secret_rotation_no_lost_update crownjewel_rotate_vs_delete_no_resurrection crownjewel_tenant_name_cap_holds_under_concurrency crownjewel_concurrent_policy_edit_no_lost_write shared_election_single_leader_under_concurrency shared_control_plane_identity_detects_commingle_and_split_brain kv_dump_roundtrip_preserves_all_keys kv_export_contains_no_plaintext_secret_or_kek kv_import_refuses_nonempty_destination_without_force kv_import_dryrun_mutates_nothing --test-threads=1";
+            assertMarker = "test result: ok. 10 passed";
+          };
+          boatrampMuslKvSqlNoDbSqlite = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features sql";
+            testFilter = "--lib -- sqlkv_ --test-threads=1";
+            assertMarker = "test result: ok. 11 passed";
+          };
+          boatrampMuslKvSqlNoDbServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "--lib -- shared_stale_authz_fence_denies_on_missed_invalidation shared_revoked_token_denied_across_nodes_without_notify shared_fail_closed_on_db_unreachable local_mode_authz_read_error_does_not_shed shared_stale_graphql_registry_hidden_field_not_served_without_notify shared_graphql_registry_fails_closed_on_db_unreachable --test-threads=1";
+            assertMarker = "test result: ok. 6 passed";
+          };
+          boatrampMuslKvSqlNoDbTypes = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types";
+            testFilter = "--lib -- kv_export_import_require_system_admin --test-threads=1";
+            assertMarker = "test result: ok. 1 passed";
+          };
+          # The CLI offline-mint feeder refusal (end-to-end, in the batteries-included `boatramp` bin).
+          boatrampMuslTokenOfflineMint = mkMuslScopedTest {
+            cargoSelect = "-p boatramp";
+            testFilter = "--lib token::tests::offline_mint_refuses_nonconforming_role_target -- --nocapture";
+          };
+          # MUTATION "has-teeth" gate PATTERN (the #503 convention) — first of the ~20. The
+          # record-verify DNS-match gate (boatramp-types, small crate → provable even while the
+          # big-build infra issue persists): base run passes + marker, then each mutation
+          # (missing_is_ok / mismatch_is_ok / accept_illegal_mode) MUST fail the gate. Validates
+          # the inverted mutation seam that the remaining mutation gates reuse.
+          boatrampMuslRecordVerifyGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --features record-verify-gate-mutation";
+            testFilter = "record_verify_match_gate -- --nocapture";
+            assertMarker = "RECORD-VERIFY MATCH OK";
+            mutationEnv = "BOATRAMP_RECORDVERIFY_MUTATION";
+            mutations = [
+              "missing_is_ok"
+              "mismatch_is_ok"
+              "accept_illegal_mode"
+            ];
+          };
+
+          # ---- Remaining *-gate-mutation has-teeth gates (the long tail) -----
+          # Each mirrors one of the mutation-verified sub-gates embedded in the hosted
+          # `test-server-features` job (ci.yml ~442-1783), migrated as its own scoped crane check
+          # reusing the mutationEnv / mutationsFull seam. Grouped by `cargoSelect` so each distinct
+          # feature set is ONE dep layer. Markers + mutation-RED proofs are faithful to the hosted job.
+
+          # types gates (LIGHT, no wasmtime): the two-tier gateway gate + the ext-method routing gate
+          # in one boatramp-types check. gateway needs its `-gate-mutation` feature compiled in (env
+          # inert until armed); ext-method is feature-independent and rides along.
+          boatrampMuslGatewayExtMethodGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --features gateway-gate-mutation";
+            testFilter = "-- gateway::tests::gateway_mutation_gate ext_method_routing_gate --nocapture";
+            assertMarkers = [
+              "GATEWAY MUTATION GATE OK"
+              "EXT-METHOD ROUTING OK"
+            ];
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_GATEWAY_MUTATION";
+                  val = v;
+                  filter = "gateway::tests::gateway_mutation_gate -- --nocapture";
+                })
+                [
+                  "skip_reserved"
+                  "skip_egress"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_EXTMETHOD_MUTATION";
+                  val = v;
+                  filter = "ext_method_routing_gate -- --nocapture";
+                })
+                [
+                  "drop_ext_match"
+                  "drop_wildcard"
+                  "admit_nontoken"
+                ]
+              );
+          };
+
+          # compute blob-shim (scoped + LIST) + kv-shim, one boatramp-server `handlers` check. Each
+          # mutation re-runs the affected test(s) and MUST go RED (env-armed, no extra feature).
+          boatrampMuslComputeShimGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate compute_kv_shim_scoped_gate --nocapture";
+            assertMarkers = [
+              "COMPUTE BLOB-SHIM SCOPED OK"
+              "COMPUTE BLOB-SHIM LIST SCOPED OK"
+              "COMPUTE KV-SHIM SCOPED OK"
+            ];
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_COMPUTEBLOB_MUTATION";
+                  val = v;
+                  filter = "-- compute_blob_shim_scoped_gate compute_blob_shim_list_scoped_gate --nocapture";
+                })
+                [
+                  "allow_cross_container"
+                  "allow_traversal"
+                  "admit_unmatched"
+                  "skip_marker"
+                  "list_no_strip"
+                  "escape_prefix"
+                  "show_marker"
+                ]
+              )
+              ++ (map
+                (v: {
+                  env = "BOATRAMP_COMPUTEKV_MUTATION";
+                  val = v;
+                  filter = "compute_kv_shim_scoped_gate -- --nocapture";
+                })
+                [
+                  "allow_cross_bucket"
+                  "admit_unmatched"
+                ]
+              );
+          };
+          # compute messaging-shim — the hosted job runs it under BARE boatramp-server (no handlers
+          # feature), so keep it faithful as its own check rather than folding into the handlers group.
+          boatrampMuslComputeMessagingGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server";
+            testFilter = "compute_messaging_shim_scoped_gate -- --nocapture";
+            assertMarker = "COMPUTE MESSAGING-SHIM SCOPED OK";
+            mutationEnv = "BOATRAMP_COMPUTEMESSAGING_MUTATION";
+            mutations = [
+              "allow_cross_topic"
+              "allow_traversal"
+              "admit_unmatched"
+            ];
+          };
+
+          # multi-issuer trust + system-principal P1/deploy-class, one boatramp-server handlers,oidc
+          # check carrying BOTH `-gate-mutation` features (independent test-only seams, additive).
+          boatrampMuslIssuerSyspServerGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc,issuer-trust-gate-mutation,system-principal-gate-mutation";
+            testFilter = "--lib -- issuer_trust_policy_discovery_and_ssrf_gates p1_system_when_with_a_non_exact_issuer_fails_closed deploy_class_is_system_only_for_a_global_system_admin --nocapture";
+            assertMarkers = [
+              "MULTI-ISSUER TRUST OK"
+              "SYSTEM PRINCIPAL EXACT-ISSUER OK"
+              "SYSTEM PRINCIPAL DEPLOY-CLASS OK"
+            ];
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_ISSUERTRUST_MUTATION";
+                  val = v;
+                  filter = "--lib issuer_trust_policy_discovery_and_ssrf_gates";
+                })
+                [
+                  "skip_iss_policy"
+                  "loosen_suffix_anchor"
+                  "skip_jwks_host_pin"
+                  "skip_ssrf_guard"
+                ]
+              )
+              ++ [
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "skip_exact_issuer";
+                  filter = "--lib p1_system_when_with_a_non_exact_issuer_fails_closed";
+                }
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "deploy_class_any_is_system";
+                  filter = "--lib deploy_class_is_system_only_for_a_global_system_admin";
+                }
+              ];
+          };
+
+          # system-principal activation + seal, one boatramp-core check (authz carries the COSE signer
+          # the seal test needs; the activation test is unaffected by authz being on).
+          boatrampMuslSyspCoreGates = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features authz,system-principal-gate-mutation";
+            testFilter = "--lib -- activation_principal_is_per_site_and_fail_closed system_signed_context_is_positive_marker_only_and_tenant_free --nocapture";
+            assertMarkers = [
+              "SYSTEM PRINCIPAL ACTIVATION OK"
+              "SYSTEM PRINCIPAL SEAL OK"
+            ];
+            mutationsFull =
+              (map
+                (v: {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = v;
+                  filter = "--lib activation_principal_is_per_site_and_fail_closed";
+                })
+                [
+                  "content_keyed"
+                  "skip_clear"
+                ]
+              )
+              ++ [
+                {
+                  env = "BOATRAMP_SYSPRINCIPAL_MUTATION";
+                  val = "infer_system_from_missing_tenant";
+                  filter = "--lib system_signed_context_is_positive_marker_only_and_tenant_free";
+                }
+              ];
+          };
+
+          # consumer/cron blob-scope gate (boatramp-server handlers + its mutation feature).
+          boatrampMuslConsumerScopeGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,consumer-scope-gate-mutation";
+            testFilter = "--lib consumer_scope_is_project_qualified_and_isolated -- --nocapture";
+            assertMarker = "CONSUMER BLOB SCOPE OK";
+            mutationEnv = "BOATRAMP_CONSUMERSCOPE_MUTATION";
+            mutations = [ "bare_scope" ];
+          };
+
+          # default-scope Finding-8 gates — NAME-encoded `BOATRAMP_DEFAULTSCOPE_MUTATE_<x>=1` seams,
+          # one check per crate (core disjointness / server reservation / storage blob fallback+retire).
+          boatrampMuslDefaultScopeCore = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-core --features default-scope-gate-mutation";
+            testFilter = "default_scope_disjoint_gate -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE DISJOINT OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_BARE_QUALIFIED";
+                val = "1";
+              }
+            ];
+          };
+          boatrampMuslDefaultScopeServer = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features default-scope-gate-mutation";
+            testFilter = "create_project_reserves_default -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE RESERVE OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_ACCEPT_DEFAULT";
+                val = "1";
+              }
+            ];
+          };
+          boatrampMuslDefaultScopeStorage = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features default-scope-gate-mutation";
+            testFilter = "default_scope_fallback_gate -- --nocapture";
+            assertMarker = "DEFAULT-SCOPE FALLBACK OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_DISABLE_FALLBACK";
+                val = "1";
+              }
+              {
+                env = "BOATRAMP_DEFAULTSCOPE_MUTATE_RETIRE_BEFORE_VERIFY";
+                val = "1";
+              }
+            ];
+          };
+
+          # blob-read fault-class gate (boatramp-storage s3). The mutation feature is compiled in for
+          # both runs; the base (env unset) prints the marker, flatten_403 re-runs the classifier → RED.
+          boatrampMuslBlobFaultGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-storage --features s3,blob-fault-gate-mutation";
+            testFilter = "blob_fault -- --nocapture";
+            assertMarker = "BLOB READ FAULT CLASS OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOBFAULT_MUTATION";
+                val = "flatten_403";
+                filter = "blob_fault::tests::classifier_distinguishes_every_read_outcome";
+              }
+            ];
+          };
+
+          # blob-list prefix-confinement gate (boatramp-handlers engine + its mutation feature).
+          boatrampMuslBlobListGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine,blob-list-gate-mutation";
+            testFilter = "blob_list_prefix_confinement_gate -- --nocapture";
+            assertMarker = "BLOB LIST PREFIX-CONFINEMENT OK";
+            mutationEnv = "BOATRAMP_BLOBLIST_MUTATION";
+            mutations = [
+              "escape_prefix"
+              "no_strip"
+              "show_marker"
+            ];
+          };
+
+          # on_unresolved:pass confinement gate (boatramp-handlers engine,sql + its mutation feature);
+          # deny_pass must turn BOTH surfaces (blob + sql_marker) RED (the run fails ⇒ verified).
+          boatrampMuslPassGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-handlers --features engine,sql,pass-gate-mutation";
+            testFilter = "on_unresolved_pass_confinement_gate -- --nocapture";
+            assertMarkers = [
+              "ON-UNRESOLVED PASS OK (blob)"
+              "ON-UNRESOLVED PASS OK (sql_marker)"
+            ];
+            mutationEnv = "BOATRAMP_PASS_MUTATION";
+            mutations = [ "deny_pass" ];
+          };
+
+          # blob per-project isolation gate (boatramp-node handlers + its mutation feature).
+          boatrampMuslBlobPerProjectGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-node --features handlers,blob-perproject-gate-mutation";
+            testFilter = "--lib blob_per_project_isolation_gate -- --nocapture";
+            assertMarker = "BLOB PER-PROJECT ISOLATION OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOB_PERPROJECT_MUTATION";
+                val = "1";
+                filter = "--lib blob_per_project_isolation_gate";
+              }
+            ];
+          };
+
+          # test-cluster grab-bag → the 5 sandbox-safe boatramp-server `conformance` marker gates in ONE
+          # grouped check (shared `-p boatramp-server --features handlers` dep layer, attic-cached from
+          # the compute-shim check). Each is marker-asserted; `--test conformance` + the 5 filters run
+          # them in one invocation. (messaging-stats / tenant-secrets / secret-allowlist / edge-visibility
+          # / graphql-edge-scope — ci.yml 3921-3975.)
+          boatrampMuslConformanceMarkers = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site --nocapture";
+            assertMarkers = [
+              "MESSAGING-STATS TENANT-SCOPED OK"
+              "TENANT SECRETS SCOPED OK"
+              "SECRET ALLOWLIST SCOPED OK"
+              "EDGE VISIBILITY INTERNAL OK"
+              "GRAPHQL EDGE ROUTE-SCOPED OK"
+            ];
+          };
+
+          # test-cluster grab-bag → the s3/blob NAME-encoded `BOATRAMP_*_MUTATE_<x>=1` has-teeth gates
+          # (ci.yml 4068-4316). All `--lib`, sandbox-safe; each marker-asserted + every mutation must go
+          # RED (via the mutationsFull NAME-encoded form). Toolchain matches ci.yml: s3-ingress + blob-upload
+          # on musl; the s3/fs cloud-adjacent ones on glibc (the host-toolchain precedent — s3-sealed-cred's
+          # `s3` feature drags the cloud-SDK musl-crypto clash; the fs-only ones are colocated there).
+          boatrampMuslS3IngressGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features s3-ingress-gate-mutation --lib";
+            testFilter = "s3_ingress::gate::battery::s3_ingress_scoped_and_sigv4_gate -- --nocapture";
+            assertMarker = "S3 INGRESS SCOPED+SIGV4 OK";
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_S3INGRESS_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "SKIP_SCOPE"
+                  "SKIP_SIGV4"
+                  "SKIP_SHA256"
+                  "SKIP_CREATE_ONLY"
+                  "SKIP_STANDALONE_SITE"
+                ];
+          };
+          boatrampMuslBlobUploadGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features blob-upload";
+            testFilter = "--test conformance blob_upload_tenant_template_scoped -- --nocapture";
+            assertMarker = "BLOB-UPLOAD TENANT-TEMPLATE SCOPED OK";
+            mutationsFull = [
+              {
+                env = "BOATRAMP_BLOB_TENANT_TEMPLATE_MUTATE_SKIP_HOST_FORCE";
+                val = "1";
+              }
+            ];
+          };
+          boatrampGlibcS3SealedCredGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --features s3-sealed-cred-gate-mutation --lib";
+            testFilter = "s3_credential::gate::s3_sealed_cred_sourcing_gate -- --nocapture";
+            assertMarker = "S3 SEALED-CRED SOURCING OK";
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_S3SEALED_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "READ_ENV"
+                  "ENV_FALLBACK"
+                  "PLAIN_DEBUG"
+                ];
+          };
+          boatrampGlibcBlobMigrateGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-storage --features blob-migrate-gate-mutation --lib";
+            testFilter = "blob_migrate::gate::blob_migrate_complete_gate -- --nocapture";
+            assertMarker = "BLOB MIGRATE COMPLETE OK";
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBMIG_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "DROP_LAST"
+                  "SKIP_ALWAYS"
+                  "REWRITE_KEY"
+                  "DELETE_SOURCE"
+                ];
+          };
+          boatrampGlibcBlobDrainGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-server --features blob-drain-gate-mutation --lib";
+            testFilter = "blob_drain::gate::blob_drain_daemon_mediated_gate -- --nocapture";
+            assertMarker = "BLOB DRAIN DAEMON-MEDIATED OK";
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBDRAIN_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "REVERSE_DIRECTION"
+                  "DELETE_SOURCE"
+                  "IGNORE_NO_FALLBACK"
+                  "LOWER_AUTHZ"
+                ];
+          };
+          boatrampGlibcBlobFallbackGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --features blob-fallback-gate-mutation --lib";
+            testFilter = "blob_fallback::gate::blob_fallback_zero_gap_gate -- --nocapture";
+            assertMarker = "BLOB FALLBACK ZERO-GAP OK";
+            mutationsFull =
+              map
+                (m: {
+                  env = "BOATRAMP_BLOBFB_MUTATE_${m}";
+                  val = "1";
+                })
+                [
+                  "NO_FALLBACK"
+                  "REVERSE_PRECEDENCE"
+                  "WRITE_SECONDARY"
+                  "FALLBACK_ON_ERROR"
+                  "ALLOW_CP_FALLBACK"
+                  "PRUNE_ANYWAY"
+                  "REWRITE_KEY"
+                  "MAPPED_FALLBACK"
+                ];
+          };
+
+          # test-cluster grab-bag → the remaining sandbox-safe crane gates (Batch 3c, non-timing).
+          # managed-db declaration (#501): node, sql-postgres is compile-only (no real PG). + its authz
+          # axis (#501 Stage B): a boatramp-types pure gate (publisher refused / admin allowed).
+          boatrampMuslManagedDbDeclare = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-node --features sql-postgres,handlers --lib";
+            testFilter = "managed_db_declaration_scoped_gate -- --nocapture";
+            assertMarker = "MANAGED-DB DECLARATION SCOPED OK";
+          };
+          boatrampMuslManagedDbAuthz = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-types --lib";
+            testFilter = "databases_surface_is_project_admin_not_publisher -- --nocapture";
+          };
+          # B10 async-lane sharding battery (8 gates, marker ASYNC-SHARD NODE-LOSS OK) — reuses the
+          # attic-cached `-p boatramp-server --features handlers` dep layer.
+          boatrampMuslAsyncShardB10 = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers --lib";
+            testFilter = "b10_async_shard_tests -- --nocapture";
+            assertMarker = "ASYNC-SHARD NODE-LOSS OK";
+          };
+          # test-cluster grab-bag → the GLIBC crane leftovers (host-toolchain, like ci.yml):
+          # s3-ingress cloud invariant-9 (the AWS/GCS/Azure policy builders — cloud SDK, musl-crypto
+          # clash → glibc), and the robust-successor EXIT-CODE gates (no marker): blob-purge (two
+          # packages in one invocation) + config-json (node + batteries boatramp). (ci.yml 4109-4356.)
+          boatrampGlibcS3IngressCloudGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-server --features s3-ingress-gate-mutation,blob-upload-cloud --lib";
+            testFilter = "s3_ingress::gate::battery::s3_ingress_scoped_and_sigv4_gate -- --nocapture";
+            assertMarkers = [
+              "9 invariants"
+              "S3 INGRESS SCOPED+SIGV4 OK"
+            ];
+          };
+          boatrampGlibcBlobPurgeGate = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-storage --features blob-purge-gate -p boatramp-server";
+            testFilter = "blob_purge -- --nocapture";
+          };
+          boatrampGlibcConfigJsonNode = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp-node --lib";
+            testFilter = "config_json -- --nocapture";
+          };
+          boatrampGlibcConfigJsonBoatramp = mkMuslScopedTest {
+            useGlibc = true;
+            cargoSelect = "-p boatramp --lib";
+            testFilter = "config_json -- --nocapture";
+          };
+
+          # blob Dimension-0 tenancy-declaration gate — runs under the SAME server feature-union
+          # `--lib` scope as test-server-features, so it REUSES that attic-cached dep layer; only the
+          # gate + its 3 mutations are new work.
+          boatrampMuslBlobDim0Gate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib";
+            testFilter = "blob_dimension0_gate -- --nocapture";
+            assertMarker = "BLOB DIMENSION-0 GATE OK";
+            mutationEnv = "BOATRAMP_BLOBDIM0_MUTATION";
+            mutations = [
+              "undeclared_binds"
+              "disabled_refused"
+              "scoped_refused"
+            ];
+          };
+
           # ---- NixOS-VM real-path test framework ----------------------------
           # `mkBoatrampVmTest` (nix/vmtest.nix) institutionalizes VM-based
           # real-path verification — constrained-CPU benches, live-integration,
@@ -419,6 +1292,70 @@
               }
             );
 
+          # The `--lib` sibling of `mkWorkspaceTestBin` above: same crane shape (a dep-only layer
+          # built once per (package,features), then the real test binary compiled + installed
+          # under a stable name), but for a VM-tranche gate whose ci.yml step runs
+          # `cargo test -p <pkg> --features <feats> --lib -- <named tests...>` against a REAL
+          # Postgres/MySQL rather than a `--test <name>` integration file (kv-sql-backend,
+          # orm-tenancy-sqlx). Cargo names a `--lib` unit-test harness binary
+          # `<crate_name_with_underscores>-<hash>` — `libCrateName` is that underscored prefix
+          # (e.g. "boatramp_storage" for the `boatramp-storage` crate).
+          mkWorkspaceLibTestBin =
+            {
+              pname,
+              package,
+              features,
+              libCrateName,
+              binName, # the SHORT name installed under $out/bin — what the VM's testScript invokes
+            }:
+            let
+              featArgs = lib.optionalString (features != "") "--features ${features}";
+              commonCrane = {
+                inherit pname;
+                version = "0.1.0";
+                src = workspaceSrc;
+                strictDeps = true;
+                nativeBuildInputs = nativeBuildInputs ++ [
+                  pkgs.cmake
+                  pkgs.nasm
+                ];
+                inherit buildInputs;
+              };
+              depArgs = commonCrane // {
+                pname = "${pname}-deps";
+                cargoExtraArgs = "-p ${package} ${featArgs} --tests";
+              };
+            in
+            craneLib.mkCargoDerivation (
+              commonCrane
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly depArgs;
+                doInstallCargoArtifacts = false;
+                doCheck = false;
+                buildPhaseCargoCommand = ''
+                  cargo test -p ${package} ${featArgs} --lib --no-run --release --locked
+                '';
+                installPhaseCommand = ''
+                  mkdir -p $out/bin
+                  # NEWEST by mtime, not just the first `find` happens to list: the dep-only
+                  # layer's own dummy-sourced `--tests` build (buildDepsOnly) can leave a STALE
+                  # same-named lib-test harness (compiled from crane's placeholder source, so it
+                  # has ZERO real `#[test]`s) sitting in target/release/deps alongside the REAL
+                  # one this derivation just compiled from the actual source — a bare `head -n1`
+                  # on an unsorted listing can silently pick the stale stub (a binary that runs
+                  # fine and reports "running 0 tests", not a build failure).
+                  bin=$(find target/release/deps -maxdepth 1 -type f -perm -u+x \
+                    -name '${libCrateName}-*' ! -name '*.d' -printf '%T@ %p\n' \
+                    | sort -rn | head -n1 | cut -d' ' -f2-)
+                  if [ -z "$bin" ]; then
+                    echo "mkWorkspaceLibTestBin(${pname}): no ${libCrateName} lib-test binary under target/release/deps" >&2
+                    exit 1
+                  fi
+                  install -m755 "$bin" "$out/bin/${binName}"
+                '';
+              }
+            );
+
           # #3 (overlay tunneler R2) — the privileged TUN test binary (device + route +
           # embedded DNS + the systemd-resolved split-DNS path), shipped into the
           # `tunnel-tun` gate VM below.
@@ -450,16 +1387,18 @@
             testName = "project_sync_cross_node_source_independent_live";
           };
 
-          # The exact Docker-Hub images the live export/import round-trip drives — pulled
-          # reproducibly from the nix store as fixed-output derivations (digest + output hash both pinned) so the
-          # hermetic `export-import-live` VM can serve them from its own offline registry
-          # mirror with no internet. These are the SAME tags the nightly host-runner job
-          # uses and the SAME tags the driver's version->image map asks for:
+          # The exact Docker-Hub images the hermetic VM-tranche gates drive — pulled reproducibly
+          # from the nix store as fixed-output derivations (digest + output hash both pinned) so
+          # each VM can serve them from its own offline registry mirror with no internet. Shared
+          # across every VM check that needs one of these (export-import-live, kv-sql-backend,
+          # orm-tenancy-sqlx, boatramp-docker) — same pinned derivation, no re-fetch. SAME tags
+          # the nightly host-runner jobs use:
           #   • pgvector/pgvector:pg16 — the pg16 server AND its pg_dump/pg_restore/psql client
           #   • postgres:16            — the version-probe psql client image
           #   • mysql:8.0              — the mysql server AND its mysqldump/mysql client
           #   • mysql:8.0-debian       — the mysqlbinlog-bearing client for the binlog true-delta
           #                              capture/replay (the Oracle-Linux `mysql:8.0` omits it)
+          #   • alpine:3.20            — the boatramp-docker compute-net test-double image
           # Digests + hashes are produced with `nix run nixpkgs#nix-prefetch-docker`.
           exportImportImages = {
             pgvector = pkgs.dockerTools.pullImage {
@@ -492,6 +1431,150 @@
               finalImageName = "mysql";
               finalImageTag = "8.0-debian";
             };
+            alpine = pkgs.dockerTools.pullImage {
+              imageName = "alpine";
+              imageDigest = "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc";
+              hash = "sha256-Un7bFCKUUsBqoEyT1v28F+HE6gqximz/eTMY4sSiWME=";
+              finalImageName = "alpine";
+              finalImageTag = "3.20";
+            };
+          };
+
+          # kv-sql-backend VM tranche (ci.yml `test-kv-sql-backend`, ~3577-3830) — the REAL
+          # Postgres + MySQL live gate batteries + their anti-hollow mutation loops. Each ci.yml
+          # step's package+feature-set combo gets ONE `--lib` harness binary (reused across that
+          # combo's "live battery" AND its "mutation loop" step — same binary, re-invoked with
+          # `BOATRAMP_KVSQL_MUTATION=<x>` + a narrower name filter, exactly like the hosted job).
+          kvsqlStoragePgTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-storage-pg-test";
+            package = "boatramp-storage";
+            features = "sql,sql-postgres,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
+            libCrateName = "boatramp_storage";
+            binName = "kvsql-storage-pg";
+          };
+          kvsqlServerPgTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-server-pg-test";
+            package = "boatramp-server";
+            features = "handlers,sql-postgres,shared-mode-gate-mutation";
+            libCrateName = "boatramp_server";
+            binName = "kvsql-server-pg";
+          };
+          kvsqlStorageMysqlTestBin = mkWorkspaceLibTestBin {
+            pname = "boatramp-kvsql-storage-mysql-test";
+            package = "boatramp-storage";
+            features = "sql,sql-mysql,shared-mode-gate-mutation,crownjewel-cas-gate-mutation";
+            libCrateName = "boatramp_storage";
+            binName = "kvsql-storage-mysql";
+          };
+
+          # orm-tenancy-sqlx VM tranche (ci.yml `test-orm-tenancy-sqlx`, ~3113-3562) — every step
+          # is a `--test <name>` integration binary (mkWorkspaceTestBin, no new helper needed),
+          # byte-faithfully ported except the one no-live-DB step ("MySQL refusal + guard UNIT
+          # tests") which needs no service and is left for a future crane-check batch.
+          ormSqlxTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-sqlx-test";
+            package = "boatramp-storage";
+            features = "sql-postgres,sql-mysql";
+            testName = "orm_tenant_isolation_sqlx_live";
+          };
+          ormRawsqlConfinementTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rawsql-confinement-test";
+            package = "boatramp-storage";
+            features = "sql-postgres,sql-mysql";
+            testName = "rawsql_own_confinement";
+          };
+          ormRlsGucTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-guc-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "rls_guc_sqlx_live";
+          };
+          ormRlsNonownerTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-nonowner-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "managed_rls_nonowner_runtime_sqlx_live";
+          };
+          ormRlsSingleModeTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-single-mode-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "managed_rls_single_mode_sqlx_live";
+          };
+          ormRlsAdoptTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-adopt-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "rls_adopt_existing_db_live";
+          };
+          ormRlsEngageTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-rls-engage-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "rls_engage_live";
+          };
+          ormMigrateOwnerRoleTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-owner-role-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "migrate_owner_role_sqlx_live";
+          };
+          ormDynCredPgTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-dyncred-pg-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "dynamic_creds_ownership_sqlx_live";
+          };
+          ormDynCredMysqlTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-dyncred-mysql-test";
+            package = "boatramp-storage";
+            features = "sql-mysql";
+            testName = "dynamic_creds_mysql_live";
+          };
+          ormMigrateRunnerPgTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-runner-pg-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "migrate_runner_sqlx_live";
+          };
+          ormRepairReconcileTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-repair-reconcile-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "repair_reconcile_pg_live";
+          };
+          ormMigrateFunctionTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-function-test";
+            package = "boatramp-node";
+            features = "sql-postgres,migrate";
+            testName = "migrate_function_live";
+          };
+          ormMigrateRunnerMysqlTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-migrate-runner-mysql-test";
+            package = "boatramp-node";
+            features = "sql-mysql,migrate";
+            testName = "migrate_runner_mysql_live";
+          };
+          ormDdlBuilderPgvectorTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-orm-ddl-builder-test";
+            package = "boatramp-storage";
+            features = "sql-postgres";
+            testName = "ddl_builder_sqlx_live";
+          };
+
+          # boatramp-docker VM tranche (capability.yml `docker-compute-net`, ~1341-1470) — the
+          # real-Docker-daemon compute-net + guest-log + managed-DB-volume-reclaim gates.
+          dockerComputeNetTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-compute-net-test";
+            package = "boatramp-docker";
+            features = "";
+            testName = "docker_live";
+          };
+          dockerSingleReconcileTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-single-reconcile-test";
+            package = "boatramp-node";
+            features = "sql-postgres";
+            testName = "single_reconcile_docker_live";
           };
 
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
@@ -1105,6 +2188,77 @@
             # backstop against a musl-only build break reaching a release tag.
             musl-clippy = boatrampMuslClippy;
 
+            # PLAN-ci-nix-native Phase 1 (proof-of-concept): the lean fs+slatedb test lane
+            # run on the shipped musl target as a crane check (see boatrampMuslLeanTest).
+            test-lean = boatrampMuslLeanTest;
+            # Phase-1 scoped pure-job checks (libsql, sandbox-safe) — see mkMuslScopedTest.
+            test-gdc-target = boatrampMuslGdcTest;
+            test-target-plain-wasm = boatrampMuslPlainWasmTest;
+            test-rawsql-own-confinement = boatrampMuslRawsqlTest;
+            # The server feature-union lane + anti-silent-drop floor (the bulk of the gate).
+            test-server-features = boatrampMuslServerFeaturesTest;
+            test-handlers = boatrampMuslHandlersTest;
+            test-orm-tenancy = boatrampMuslOrmTenancyTest;
+            test-handlers-sql = boatrampMuslHandlersSqlGate;
+            test-ondemand-tls = boatrampMuslOnDemandTlsGate;
+            test-tcp-listener = boatrampMuslTcpListenerGate;
+            test-engine-gates = boatrampMuslEngineGates;
+            test-session-egress = boatrampMuslSessionEgressGate;
+            test-tcp-egress = boatrampMuslTcpEgressGates;
+            test-egress-register = boatrampMuslEgressRegisterGate;
+            test-wildcard-server = boatrampMuslWildcardServer;
+            test-wildcard-core = boatrampMuslWildcardCore;
+            # GLIBC-native host-toolchain gate (musl teardown SIGSEGVs; run on the host).
+            test-slatedb-wal-recovery = boatrampGlibcSlatedbWal;
+            # test-name-allowlist small-crate slices (core/container/G6).
+            test-name-allowlist-core = boatrampMuslNameAllowlistCore;
+            test-name-allowlist-core-authz = boatrampMuslNameAllowlistCoreAuthz;
+            test-name-allowlist-container = boatrampMuslNameAllowlistContainer;
+            test-name-allowlist-server = boatrampMuslNameAllowlistServer;
+            # G6 escape-hatch containment — a PURE function test (corrected: no live Postgres
+            # needed, see the comment on boatrampMuslNameAllowlistG6 above), crane not VM.
+            test-name-allowlist-g6 = boatrampMuslNameAllowlistG6;
+            # kv-sql-backend's no-DB battery (ci.yml's "kv-sql no-DB gates" step) — closes the
+            # VM-tranche gap: test-kv-sql-backend (VM) now has a clean crane sibling for its
+            # zero-live-service half, so the ci.yml job can flip as a clean crane+VM split.
+            test-kv-sql-nodb-core = boatrampMuslKvSqlNoDbCore;
+            test-kv-sql-nodb-sqlite = boatrampMuslKvSqlNoDbSqlite;
+            test-kv-sql-nodb-server = boatrampMuslKvSqlNoDbServer;
+            test-kv-sql-nodb-types = boatrampMuslKvSqlNoDbTypes;
+            test-token-offline-mint = boatrampMuslTokenOfflineMint;
+            # Mutation "has-teeth" gate pattern (first of ~20) — the inverted assert-fail seam.
+            test-mut-record-verify = boatrampMuslRecordVerifyGate;
+            # The remaining *-gate-mutation has-teeth gates (ci.yml ~442-1783), grouped per feature set.
+            test-mut-gateway-extmethod = boatrampMuslGatewayExtMethodGates;
+            test-mut-compute-shim = boatrampMuslComputeShimGates;
+            test-mut-compute-messaging = boatrampMuslComputeMessagingGate;
+            test-mut-issuer-sysp-server = boatrampMuslIssuerSyspServerGates;
+            test-mut-sysp-core = boatrampMuslSyspCoreGates;
+            test-mut-consumer-scope = boatrampMuslConsumerScopeGate;
+            test-mut-default-scope-core = boatrampMuslDefaultScopeCore;
+            test-mut-default-scope-server = boatrampMuslDefaultScopeServer;
+            test-mut-default-scope-storage = boatrampMuslDefaultScopeStorage;
+            test-mut-blob-fault = boatrampMuslBlobFaultGate;
+            test-mut-blob-list = boatrampMuslBlobListGate;
+            test-mut-pass = boatrampMuslPassGate;
+            test-mut-blob-perproject = boatrampMuslBlobPerProjectGate;
+            test-mut-blob-dim0 = boatrampMuslBlobDim0Gate;
+            test-conformance-markers = boatrampMuslConformanceMarkers;
+            # test-cluster grab-bag → the s3/blob NAME-encoded has-teeth gates (Batch 3b).
+            test-mut-s3-ingress = boatrampMuslS3IngressGate;
+            test-mut-blob-upload = boatrampMuslBlobUploadGate;
+            test-mut-s3-sealed-cred = boatrampGlibcS3SealedCredGate;
+            test-mut-blob-migrate = boatrampGlibcBlobMigrateGate;
+            test-mut-blob-drain = boatrampGlibcBlobDrainGate;
+            test-mut-blob-fallback = boatrampGlibcBlobFallbackGate;
+            test-managed-db-declare = boatrampMuslManagedDbDeclare;
+            test-managed-db-authz = boatrampMuslManagedDbAuthz;
+            test-async-shard-b10 = boatrampMuslAsyncShardB10;
+            test-s3-ingress-cloud = boatrampGlibcS3IngressCloudGate;
+            test-blob-purge = boatrampGlibcBlobPurgeGate;
+            test-config-json-node = boatrampGlibcConfigJsonNode;
+            test-config-json-boatramp = boatrampGlibcConfigJsonBoatramp;
+
             # M1: REALIZE the compute firewall's nft ruleset and validate it with
             # `nft --check` (not just a string assertion) — closing the gap that let an
             # invalid bare-`tcp` match pass the string-only eval. Linux-only (needs the
@@ -1663,6 +2817,645 @@
                 # not merely that the process started.
                 machine.succeed("ip link show br-boatramp")
                 machine.succeed("ip -4 addr show dev br-boatramp | grep -qw 10.0.0.1")
+              '';
+            };
+
+            # VM tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)") — ci.yml
+            # `test-kv-sql-backend`'s REAL Postgres + MySQL steps (the no-DB battery at the top of
+            # that job needs no live service and is left for a future crane-check batch; it is not
+            # gated on /dev/kvm). Docker-in-VM, same shape as `export-import-live`: an offline
+            # registry mirror seeded from the already-pinned `exportImportImages` tarballs, two
+            # plain `docker run` servers with the SAME creds ci.yml's `services:` containers use,
+            # then the prebuilt `--lib` harness binaries run byte-faithfully against them — each
+            # live battery's exact test-name list + "N passed" count + every marker, followed by
+            # its anti-hollow mutation loop (each mutation MUST turn the gate RED, `machine.fail`).
+            test-kv-sql-backend = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-kv-sql-backend";
+              kind = "gate";
+              memoryMB = 4096;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 8000;
+                environment.systemPackages = [
+                  kvsqlStoragePgTestBin
+                  kvsqlServerPgTestBin
+                  kvsqlStorageMysqlTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.postgres} library/postgres:16
+                    copy ${exportImportImages.mysql}    library/mysql:8.0
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                # Same creds ci.yml's postgres:16-alpine/mysql:8 service containers use —
+                # the server image's TAG doesn't matter to these tests, only the engine.
+                machine.succeed(
+                    "docker run -d --name kvsql-pg -e POSTGRES_USER=boatramp "
+                    "-e POSTGRES_PASSWORD=boatramp -e POSTGRES_DB=boatramp postgres:16"
+                )
+                machine.succeed(
+                    "docker run -d --name kvsql-mysql -e MYSQL_USER=boatramp "
+                    "-e MYSQL_PASSWORD=boatramp -e MYSQL_DATABASE=boatramp "
+                    "-e MYSQL_ROOT_PASSWORD=boatramp mysql:8.0"
+                )
+                machine.wait_until_succeeds("docker exec kvsql-pg pg_isready -U boatramp", timeout=120)
+                machine.wait_until_succeeds(
+                    "docker exec kvsql-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
+                    timeout=180,
+                )
+
+                pg_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kvsql-pg"
+                ).strip()
+                my_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' kvsql-mysql"
+                ).strip()
+                print(f"pg={pg_ip} mysql={my_ip}")
+
+                pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
+                my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
+
+                def check_red(mut, names, binname, env, envname):
+                    cmd = (
+                        f"{envname}={env} BOATRAMP_KVSQL_MUTATION={mut} "
+                        f"{binname} --test-threads=1 {names}"
+                    )
+                    machine.fail(cmd)
+                    print(f"mutation verified RED: {mut} ({binname})")
+
+                # --- Postgres live gate battery (ci.yml "kv-sql Postgres live gate battery") ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} kvsql-storage-pg --nocapture --test-threads=1 "
+                    "sqlkv_pg_cas_race_has_exactly_one_winner "
+                    "sqlkv_pg_conformance "
+                    "sqlkv_pg_declares_multi_writer "
+                    "sqlkv_pg_change_log_carries_no_secret_values "
+                    "crownjewel_concurrent_secret_rotation_no_lost_update "
+                    "crownjewel_rotate_vs_delete_no_resurrection "
+                    "crownjewel_tenant_name_cap_holds_under_concurrency "
+                    "crownjewel_concurrent_policy_edit_no_lost_write "
+                    "shared_election_single_leader_under_concurrency "
+                    "shared_control_plane_identity_detects_commingle_and_split_brain "
+                    "sqlkv_cross_backend_dump_roundtrip_sqlite_pg "
+                    "sqlkv_dump_scan_reads_real_versions 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 12 passed", out), (
+                    "kv-sql PG battery: not all 12 ran (silent skip?)"
+                )
+                for marker in [
+                    "SQLKV PG CONFORMANCE OK [postgres]",
+                    "SQLKV PG CAS RACE OK [postgres]",
+                    "SQLKV PG MF-6 CUSTODY OK [postgres]",
+                    "SQLKV PG CROWNJEWEL ROTATION OK [postgres]",
+                    "SQLKV PG CROWNJEWEL RESURRECTION OK [postgres]",
+                    "SQLKV PG CROWNJEWEL TENANT CAP OK [postgres]",
+                    "SQLKV PG CROWNJEWEL POLICY EDIT OK [postgres]",
+                    "SQLKV PG SHARED ELECTION OK [postgres]",
+                    "SQLKV PG CP IDENTITY OK [postgres]",
+                    "SQLKV CROSS-BACKEND DUMP OK [postgres]",
+                ]:
+                    assert marker in out, f"missing kv-sql PG marker: {marker}"
+
+                # --- Postgres anti-hollow mutation loops (each MUST go RED) ---
+                check_red(
+                    "drop_cas_predicate", "sqlkv_pg_cas_race_has_exactly_one_winner",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "drop_crownjewel_cas",
+                    "crownjewel_concurrent_secret_rotation_no_lost_update "
+                    "crownjewel_rotate_vs_delete_no_resurrection "
+                    "crownjewel_tenant_name_cap_holds_under_concurrency "
+                    "crownjewel_concurrent_policy_edit_no_lost_write",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "disable_leader_lock", "shared_election_single_leader_under_concurrency",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "skip_cp_id_stamp", "shared_control_plane_identity_detects_commingle_and_split_brain",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "leak_change_value", "sqlkv_pg_change_log_carries_no_secret_values",
+                    "kvsql-storage-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+
+                # --- server stale-authz fence on live Postgres ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} kvsql-server-pg --nocapture --test-threads=1 "
+                    "pg_shared_stale_authz_fence_denies_on_missed_invalidation "
+                    "pg_shared_revoked_token_denied_across_nodes_without_notify "
+                    "pg_shared_stale_graphql_registry_hidden_field_not_served_without_notify 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 3 passed", out), (
+                    "kv-sql server PG fence: not all 3 ran (silent skip?)"
+                )
+                for marker in [
+                    "SERVER PG STALE-AUTHZ FENCE OK [postgres]",
+                    "SERVER PG REVOKED-ACROSS-NODES OK [postgres]",
+                    "SERVER PG GRAPHQL-REGISTRY FENCE OK [postgres]",
+                ]:
+                    assert marker in out, f"missing kv-sql server fence marker: {marker}"
+
+                check_red(
+                    "remove_authz_fence",
+                    "shared_stale_authz_fence_denies_on_missed_invalidation "
+                    "shared_stale_graphql_registry_hidden_field_not_served_without_notify",
+                    "kvsql-server-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+                check_red(
+                    "revert_authz_fail_open", "shared_fail_closed_on_db_unreachable",
+                    "kvsql-server-pg", pg_url, "BOATRAMP_TEST_PG_URL",
+                )
+
+                # --- MySQL live gate battery ---
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_url} kvsql-storage-mysql --nocapture --test-threads=1 "
+                    "sqlkv_mysql_cas_race_has_exactly_one_winner "
+                    "sqlkv_mysql_conformance "
+                    "sqlkv_mysql_declares_multi_writer "
+                    "sqlkv_mysql_change_log_carries_no_secret_values "
+                    "mysql_shared_election_single_leader_under_concurrency "
+                    "mysql_shared_control_plane_identity_detects_commingle_and_split_brain 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 6 passed", out), (
+                    "kv-sql MySQL battery: not all 6 ran (silent skip?)"
+                )
+                for marker in [
+                    "SQLKV MYSQL CONFORMANCE OK [mysql]",
+                    "SQLKV MYSQL CAS RACE OK [mysql]",
+                    "SQLKV MYSQL MF-6 CUSTODY OK [mysql]",
+                    "SQLKV MYSQL SHARED ELECTION OK [mysql]",
+                    "SQLKV MYSQL CP IDENTITY OK [mysql]",
+                ]:
+                    assert marker in out, f"missing kv-sql MySQL marker: {marker}"
+
+                check_red(
+                    "drop_cas_predicate", "sqlkv_mysql_cas_race_has_exactly_one_winner",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+                check_red(
+                    "disable_leader_lock", "mysql_shared_election_single_leader_under_concurrency",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+                check_red(
+                    "leak_change_value", "sqlkv_mysql_change_log_carries_no_secret_values",
+                    "kvsql-storage-mysql", my_url, "BOATRAMP_TEST_MYSQL_URL",
+                )
+
+                machine.succeed("docker rm -f kvsql-pg kvsql-mysql || true")
+              '';
+            };
+
+            # VM tranche (nix/CUTOVER-ci-pool.md "PHASE B (VM tranche)") — ci.yml
+            # `test-orm-tenancy-sqlx`'s full live-DB surface (~3113-3562), byte-faithfully: every
+            # step's exact test-name/feature-set, "N passed" count, and every marker, in the SAME
+            # order ci.yml runs them. The one step that step needs no live service ("Schema-
+            # migration MySQL refusal + guard UNIT tests") is left for a future crane-check batch —
+            # it isn't gated on /dev/kvm either. The DDL-builder pgvector gate gets its OWN third
+            # docker container (a distinct superuser Postgres with the vector extension), exactly
+            # mirroring the hosted job's separate `docker run … pgvector/pgvector:pg16` on port 5456.
+            test-orm-tenancy-sqlx = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-orm-tenancy-sqlx";
+              kind = "gate";
+              memoryMB = 6144;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 10000;
+                environment.systemPackages = [
+                  ormSqlxTestBin
+                  ormRawsqlConfinementTestBin
+                  ormRlsGucTestBin
+                  ormRlsNonownerTestBin
+                  ormRlsSingleModeTestBin
+                  ormRlsAdoptTestBin
+                  ormRlsEngageTestBin
+                  ormMigrateOwnerRoleTestBin
+                  ormDynCredPgTestBin
+                  ormDynCredMysqlTestBin
+                  ormMigrateRunnerPgTestBin
+                  ormRepairReconcileTestBin
+                  ormMigrateFunctionTestBin
+                  ormMigrateRunnerMysqlTestBin
+                  ormDdlBuilderPgvectorTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.postgres} library/postgres:16
+                    copy ${exportImportImages.mysql}    library/mysql:8.0
+                    copy ${exportImportImages.pgvector}  pgvector/pgvector:pg16
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                machine.succeed(
+                    "docker run -d --name orm-pg -e POSTGRES_USER=boatramp "
+                    "-e POSTGRES_PASSWORD=boatramp -e POSTGRES_DB=boatramp postgres:16"
+                )
+                machine.succeed(
+                    "docker run -d --name orm-mysql -e MYSQL_USER=boatramp "
+                    "-e MYSQL_PASSWORD=boatramp -e MYSQL_DATABASE=boatramp "
+                    "-e MYSQL_ROOT_PASSWORD=boatramp mysql:8.0"
+                )
+                # The DDL-builder gate's OWN distinct Postgres (pgvector-enabled, the postgres:16
+                # service has no pgvector) — mirrors the hosted job's separate container on :5456.
+                machine.succeed(
+                    "docker run -d --name orm-pgvector -e POSTGRES_PASSWORD=postgres "
+                    "pgvector/pgvector:pg16"
+                )
+                machine.wait_until_succeeds("docker exec orm-pg pg_isready -U boatramp", timeout=120)
+                machine.wait_until_succeeds(
+                    "docker exec orm-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
+                    timeout=180,
+                )
+                machine.wait_until_succeeds(
+                    "docker exec orm-pgvector pg_isready -U postgres", timeout=120
+                )
+
+                pg_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-pg"
+                ).strip()
+                my_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-mysql"
+                ).strip()
+                pgvec_ip = machine.succeed(
+                    "docker inspect -f "
+                    "'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' orm-pgvector"
+                ).strip()
+                print(f"pg={pg_ip} mysql={my_ip} pgvector={pgvec_ip}")
+
+                pg_url = f"postgres://boatramp:boatramp@{pg_ip}:5432/boatramp"
+                my_url = f"mysql://boatramp:boatramp@{my_ip}:3306/boatramp"
+                my_root_url = f"mysql://root:boatramp@{my_ip}:3306/mysql"
+                pgvec_url = f"postgres://postgres:postgres@{pgvec_ip}:5432/postgres"
+
+                def run(binname, env):
+                    out = machine.succeed(f"{env} {binname} --nocapture --test-threads=1 2>&1")
+                    print(out)
+                    return out
+
+                def assert_passed(out, n, label):
+                    assert re.search(rf"test result: ok\. {n} passed", out), (
+                        f"{label}: not all {n} test(s) ran (silent skip?)"
+                    )
+
+                def assert_markers(out, markers, label):
+                    for m in markers:
+                        assert m in out, f"{label}: missing marker: {m}"
+
+                # 1) ORM tenant isolation on real Postgres + MySQL.
+                out = run("orm_tenant_isolation_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url}")
+                assert_passed(out, 2, "orm-tenancy")
+                assert_markers(out, [
+                    "ORM IN-SITE TENANT ISOLATION OK [postgres]",
+                    "ORM IN-SITE TENANT ISOLATION OK [mysql]",
+                    "ORM PER-TABLE-KEY TENANCY OK [postgres]",
+                    "ORM PER-TABLE-KEY TENANCY OK [mysql]",
+                    "ORM TENANT-OR-SESSION DISJUNCT OK [postgres]",
+                    "ORM TENANT-OR-SESSION DISJUNCT OK [mysql]",
+                    "ORM JSONB LITERAL OK [postgres]",
+                    "ORM UPSERT GUARD OK [postgres]",
+                    "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [postgres]",
+                    "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [mysql]",
+                ], "orm-tenancy")
+
+                # 2) Raw-SQL own/session AST confinement on real Postgres + MySQL.
+                rawsql_env = f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url}"
+                out = run("rawsql_own_confinement", rawsql_env)
+                assert_passed(out, 2, "rawsql-confinement")
+                assert_markers(out, [
+                    "RAWSQL OWN-CONFINEMENT AST OK [postgres]",
+                    "RAWSQL OWN-CONFINEMENT AST OK [mysql]",
+                ], "rawsql-confinement")
+
+                # 3) Mutation-verify the raw-SQL confinement gate (each MUST go RED).
+                for mut in ["string-marker", "no-confinement"]:
+                    machine.fail(
+                        f"RAWSQL_CONFINE_MUTATION={mut} {rawsql_env} "
+                        f"rawsql_own_confinement --test-threads=1"
+                    )
+                    print(f"mutation verified RED: {mut}")
+
+                # 4) RLS tenant session GUC backstop on a real non-superuser Postgres role.
+                out = run("rls_guc_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "rls-guc")
+                assert_markers(out, [
+                    "RLS TENANT GUC OK [postgres]",
+                    "RLS ALL-READ MARKER OK [postgres]",
+                ], "rls-guc")
+
+                # 5) rls_session NON-OWNER runtime tenancy invariant.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} managed_rls_nonowner_runtime_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 2, "rls-nonowner")
+                assert_markers(out, [
+                    "MANAGED RLS NON-OWNER RUNTIME OK [postgres]",
+                    "MANAGED RLS SERVE-AS POSTURE OK [postgres]",
+                ], "rls-nonowner")
+
+                # 6) rls_session non-superuser app-role tenancy invariant (single-mode + Shared+default).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} managed_rls_single_mode_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 3, "rls-single-mode")
+                assert_markers(out, [
+                    "MANAGED RLS SINGLE-MODE OK [postgres]",
+                    "MANAGED RLS SHARED-DEFAULT OK [postgres]",
+                    "MANAGED RLS SHARED-DEFAULT CONNECT-LOCKDOWN OK [postgres]",
+                ], "rls-single-mode")
+
+                # 7) rls_session ADOPTION on an already-provisioned managed Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} rls_adopt_existing_db_live --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "rls-adopt")
+                assert_markers(out, ["RLS ADOPT EXISTING DB OK [postgres]"], "rls-adopt")
+
+                # 8) rls_session ENGAGE on the SERVE path.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} rls_engage_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 2, "rls-engage")
+                assert_markers(out, [
+                    "RLS ENGAGE LIVE OK [provision-then-serve]",
+                    "RLS ENGAGE LIVE OK [live-apply]",
+                ], "rls-engage")
+
+                # 9) Owner-gated schema-migration owner-role confinement.
+                out = run("migrate_owner_role_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-owner-role")
+                assert_markers(out, ["MIGRATE OWNER-ROLE CONFINEMENT OK [postgres]"], "migrate-owner-role")
+
+                # 10) Ownership-safe per-replica DYNAMIC credentials on a real Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pg_url} dynamic_creds_ownership_sqlx_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "dyncred-pg")
+                assert_markers(out, ["DYNAMIC CRED OWNERSHIP OK [postgres]"], "dyncred-pg")
+
+                # 11) Ownership-safe per-replica DYNAMIC credentials on a real MySQL (root creds,
+                # the `mysql` system db -- exactly as ci.yml's step connects).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_root_url} dynamic_creds_mysql_live "
+                    "--ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "dyncred-mysql")
+                assert_markers(out, ["DYNAMIC CRED OWNERSHIP OK [mysql]"], "dyncred-mysql")
+
+                # 12) Owner-gated schema-migration SUBSTRATE ledger.
+                out = run("migrate_runner_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-runner-ledger")
+                assert_markers(out, ["MIGRATE RUNNER LEDGER OK [postgres]"], "migrate-runner-ledger")
+
+                # 13) Provisioning drift-repair reconcile.
+                out = run("repair_reconcile_pg_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "repair-reconcile")
+                assert_markers(out, ["PROVISION REPAIR RECONCILE OK"], "repair-reconcile")
+
+                # 14) Owner-gated schema-migration FUNCTION-STEP path.
+                out = run("migrate_function_live", f"BOATRAMP_TEST_PG_URL={pg_url}")
+                assert_passed(out, 1, "migrate-function-step")
+                assert_markers(out, ["MIGRATE FUNCTION-STEP OK [postgres]"], "migrate-function-step")
+
+                # 15) Schema-migration MySQL parity SUBSTRATE (a DDL identity DISTINCT from the
+                # runtime user -- the root creds are passed as separate env vars, never folded into
+                # the runtime URL, exactly as ci.yml does).
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_MYSQL_URL={my_url} BOATRAMP_TEST_MYSQL_ROOT_USER=root "
+                    f"BOATRAMP_TEST_MYSQL_ROOT_PASSWORD=boatramp migrate_runner_mysql_live "
+                    "--nocapture 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "migrate-mysql-parity")
+                assert_markers(out, ["MIGRATE MYSQL PARITY OK"], "migrate-mysql-parity")
+
+                # 16) Typed DDL builder tenant-scoped vector, on the dedicated pgvector Postgres.
+                out = machine.succeed(
+                    f"BOATRAMP_TEST_PG_URL={pgvec_url} ddl_builder_sqlx_live "
+                    "--nocapture --test-threads=1 2>&1"
+                )
+                print(out)
+                assert_passed(out, 1, "ddl-builder")
+                assert_markers(out, [
+                    "DDL BUILDER TENANT-SCOPED KNN OK [postgres]",
+                    "DDL BUILDER HNSW INDEX SCAN OK [postgres]",
+                ], "ddl-builder")
+
+                machine.succeed("docker rm -f orm-pg orm-mysql orm-pgvector || true")
+              '';
+            };
+
+            # VM tranche — the boatramp-docker gates (capability.yml `docker-compute-net`,
+            # ~1341-1470): per-project-net DNS + cross-project isolation + recreate-on-redeploy +
+            # ephemeral default-bridge + long-name SD + alias-upgrade heal + stale-bridge upgrade,
+            # guest-log forwarding + secret redaction, and the managed-DB drop/re-provision FLAT
+            # named-volume reclaim — all against a REAL docker-in-guest daemon (well-supported in
+            # a NixOS VM test; same `virtualisation.docker.enable` shape as export-import-live).
+            # alpine:3.20 is a pure test-double (no managed-DB image needed for it); pgvector is
+            # only needed for the later managed-DB reconcile step, exactly mirroring the hosted
+            # job's own two separate "pre-pull" steps.
+            test-boatramp-docker = vmtest.mkBoatrampVmTest {
+              name = "boatramp-test-docker";
+              kind = "gate";
+              memoryMB = 4096;
+              services = {
+                services.boatramp.enable = false;
+                virtualisation.docker.enable = true;
+                services.dockerRegistry = {
+                  enable = true;
+                  listenAddress = "127.0.0.1";
+                  port = 5000;
+                };
+                virtualisation.docker.daemon.settings = {
+                  registry-mirrors = [ "http://127.0.0.1:5000" ];
+                };
+                virtualisation.diskSize = 8000;
+                environment.systemPackages = [
+                  dockerComputeNetTestBin
+                  dockerSingleReconcileTestBin
+                  pkgs.skopeo
+                ];
+                systemd.services.seed-registry = {
+                  wantedBy = [ "multi-user.target" ];
+                  after = [ "docker-registry.service" ];
+                  requires = [ "docker-registry.service" ];
+                  path = [ pkgs.skopeo ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    set -euo pipefail
+                    copy() {
+                      skopeo --insecure-policy copy --dest-tls-verify=false --retry-times 3 \
+                        "docker-archive:$1" "docker://127.0.0.1:5000/$2"
+                    }
+                    copy ${exportImportImages.alpine}   library/alpine:3.20
+                    copy ${exportImportImages.pgvector}  pgvector/pgvector:pg16
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("docker.service")
+                machine.wait_for_unit("docker-registry.service")
+                machine.wait_for_unit("seed-registry.service")
+
+                # 1) Pre-pull the alpine test-double image (mirrors the hosted job's own step).
+                machine.succeed("docker pull alpine:3.20")
+
+                # 2) Per-project-net DNS + cross-project isolation + recreate/resolution +
+                # ephemeral default-bridge + long managed-DB SD + alias-upgrade heal + stale-
+                # bridge upgrade — the whole docker_live binary, --ignored, no name filter
+                # (exactly as the hosted job runs it: a plain "test result: ok" + every marker).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live --ignored --nocapture 2>&1",
+                    timeout=600,
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker compute-net gates did not pass (a failure or silent skip)"
+                )
+                for marker in [
+                    "DOCKER PROJECT-NET DNS + CROSS-PROJECT ISOLATION OK",
+                    "DOCKER RECREATE-ON-REDEPLOY + RESOLUTION OK",
+                    "DOCKER EPHEMERAL DEFAULT-BRIDGE OK",
+                    "DOCKER LONG MANAGED-DB SD OK",
+                    "DOCKER MANAGED-DB ALIAS UPGRADE HEAL OK",
+                    "DOCKER STALE-BRIDGE UPGRADE OK",
+                ]:
+                    assert marker in out, f"docker compute-net: missing marker: {marker}"
+
+                # 3) Guest-log forwarding to the shared sink (isolated by test name — it owns the
+                # process-global tracing subscriber the assertion captures).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_forwarding --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker guest-log forwarding gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER GUEST-LOG FORWARDING OK" in out, (
+                    "docker guest-log forwarding never reached its success marker"
+                )
+
+                # 4) Guest-log secret redaction (same isolation reasoning).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_redaction --ignored --nocapture 2>&1"
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker guest-log redaction gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER GUEST-LOG REDACTION OK" in out, (
+                    "docker guest-log redaction never reached its success marker"
+                )
+
+                # 5) Pre-pull the managed-Postgres (pgvector) image.
+                machine.succeed("docker pull pgvector/pgvector:pg16")
+
+                # 6) Managed-DB drop/re-provision volume reclaim on the docker backend (the FLAT
+                # named-volume layout, Finding 1 sibling) — --test-threads=1 so the one launch
+                # does not contend; generous timeout (ci.yml wraps this in `timeout -k 30 600`).
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 single_reconcile_docker_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=650,
+                )
+                print(out)
+                assert re.search(r"test result: ok", out), (
+                    "docker managed-DB re-provision gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER SINGLE RECONCILE OK:" in out, (
+                    "docker managed-DB reachable/authenticate never reached its success marker"
+                )
+                assert "DOCKER SINGLE REPROVISION OK:" in out, (
+                    "docker managed-DB drop/re-provision never reached its marker"
+                )
               '';
             };
           }

@@ -1,0 +1,86 @@
+# Release-critical DNS-01 live gate for the cert-acquisition feature. Runs the `#[ignore]`d
+# control_plane_dual_challenge_against_pebble e2e against a REAL local Pebble CA on the
+# self-hosted pool (Linux + nix dev shell provides pebble + pebble-challtestsrv). Per
+# ignore-gated-tests-not-evidence, the dns01 cert_source can only ship if this runs GREEN —
+# asserted on the success marker, not eyeballed.
+#
+# A NIGHTLY standing gate (owner decision 2026-12-07: ~120 min, too heavy for the per-push
+# merge gate). Tests the CURRENT tip (not a pinned commit), so it catches regressions in the
+# cert path between releases, and is a pre-cut precondition like the other nightly gates.
+name: cert-pebble-gate
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 4 * * *" # 04:00 UTC daily, alongside Nightly
+
+concurrency:
+  group: cert-pebble-gate
+  cancel-in-progress: true
+
+jobs:
+  pebble:
+    name: "cert dns01 + BYOCert + isolation live gate (pebble)"
+    runs-on: [self-hosted, boatramp-ci, cpu4]
+    timeout-minutes: 120
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          # The shared /run tmpfs (9.8G) fills with orphaned native target/ + cargo caches from
+          # prior runner-local builds, blocking /run writes. Reclaim what this user owns. (The
+          # durable fix — runner work dir on a big disk — is control-8b's; this is the stopgap.)
+          du -sh /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null | cat || true
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - name: Check out the current tip under test
+        uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Disk layout (diagnostic) + pick a disk-backed cargo base
+        id: disk
+        run: |
+          df -h | cat
+          # The runner work dir + default CARGO_HOME are on the shared /run tmpfs (9.8G, fills up);
+          # the native build's target/ AND cargo's registry cache must go to a BIG writable disk.
+          # Prefer the runner's own 108G state disk, then the 118G nix-build disk, then $HOME, /tmp.
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              echo "chose cargo base: $base/${GITHUB_RUN_ID} (on $(df -h "$base" | awk 'NR==2{print $1" "$4" free"}'))"
+              break
+            fi
+          done
+
+      - name: dns01 cert_source + BYOCert + per-source isolation e2e against Pebble
+        env:
+          # Both the build output AND the registry cache go to the big disk, off the full /run
+          # tmpfs. Strip debuginfo + incremental so the tree stays small (the musl lane's ENOSPC fix).
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR  CARGO_HOME=$CARGO_HOME"
+          # The nix dev shell puts pebble + pebble-challtestsrv (>=2.10) on PATH; the test
+          # self-spawns them and binds local ports. --ignored runs the gated test.
+          nix develop -c bash -c 'cargo test -p boatramp --features acme-dns control_plane_dual_challenge_against_pebble -- --ignored --nocapture' 2>&1 | tee pebble.log
+          # Hard success-marker gate: a silent skip (pebble absent) prints a "skipping" line and
+          # NOT this marker, so the grep fails the job rather than passing quietly.
+          grep -q 'CONTROL-PLANE DUAL-CHALLENGE + ISOLATION LIVE GATE OK' pebble.log || {
+            echo "::error::pebble dual-challenge live gate marker absent — the dns01 cert_source / BYOCert / isolation e2e did not pass (or was skipped)" >&2
+            exit 1
+          }
+          echo "pebble dns01 + BYOCert + isolation live gate: GREEN"
+
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true

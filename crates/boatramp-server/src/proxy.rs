@@ -3361,10 +3361,17 @@ Connection: close\r\n\r\n";
             &mut data,
             1 << 30, // generous cap — not the point
             BufferGuards {
-                read_idle: Duration::from_secs(2), // never fires (each read ~50ms)
-                min_rate_bytes_per_sec: 2000,      // 2 KiB/s floor — the body clears it
-                rate_window: Duration::from_millis(100), // multiple windows elapse over the upload
-                abs_ceiling: None,                 // no flat cap (that was the bug)
+                // Contention-tolerant (shared lane): the producer is this test's own sleep-driven
+                // stream, so under CPU contention its chunk cadence stretches. read_idle widened
+                // 2s→30s so a stretched inter-chunk gap never trips the per-read guard; the floor
+                // dropped 2000→50 B/s so the (still-ON, still-evaluated-every-window) floor keeps
+                // enormous margin over the ~40 KiB/s nominal producer and cannot false-408 a
+                // contention-slowed-but-steady upload. The dedicated sub-floor-drip test still
+                // proves the floor TRIPS, so coverage is unchanged.
+                read_idle: Duration::from_secs(30),
+                min_rate_bytes_per_sec: 50,
+                rate_window: Duration::from_millis(1000), // multiple windows elapse over the upload
+                abs_ceiling: None,                        // no flat cap (that was the bug)
             },
             tmp.path(),
         )

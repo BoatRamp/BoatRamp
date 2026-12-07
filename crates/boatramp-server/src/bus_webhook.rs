@@ -1197,7 +1197,7 @@ mod tests {
             m.ack(msg).await.unwrap();
         }
         let batch = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(15),
             crate::bus_consumer::pump_until_batch(m.as_ref(), &key, &sub, &wake),
         )
         .await
