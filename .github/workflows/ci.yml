@@ -74,16 +74,17 @@ name: CI
 # combinatorial matrix, operator e2e. Fork PRs never reach a secret-bearing step — the
 # cachix PUSH + release run only on push-to-main / tags; Tier 1 only PULLS (anonymous).
 on:
-  # Fire on EVERY branch push — merges land both as PRs and as client-side pushes
-  # straight to a branch / to main, so the gate can't assume the PR flow. A maintainer
-  # sees Tier 1 before a client-side merge, and again when it lands on main. Release
-  # tags don't match `branches`, so they stay owned by release.yml. `stable` is excluded:
-  # release.yml moves it to an already-tagged, already-tested commit, so re-running the
-  # full gate on it is pure waste.
+  # Fire on EVERY branch push — the team's direct-merge / client-side-push workflow lands
+  # both on branches and on main, so the gate runs before each client-side merge and again
+  # when it lands on main. Release tags don't match `branches`, so they stay owned by
+  # release.yml. `stable` is excluded: release.yml moves it to an already-tagged,
+  # already-tested commit, so re-running the full gate on it is pure waste.
+  #
+  # NO `pull_request:` trigger (owner decision 2026-12-07): this gate runs on the self-hosted
+  # pool, which must never execute untrusted fork-PR code. The team gates via push (a push
+  # already covers the branch a PR would open); external fork PRs are not auto-run on the pool.
   push:
     branches: ['**', '!stable']
-  # Fork / contributor code (which can't push to the repo) is gated here instead.
-  pull_request:
 
 concurrency:
   group: ci-${{ github.ref }}

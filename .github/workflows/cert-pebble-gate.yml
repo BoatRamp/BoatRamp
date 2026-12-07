@@ -1,17 +1,18 @@
-# Release-critical DNS-01 live gate for v0.77.0's cert-acquisition feature, pulled forward as
-# the first Phase-B live gate. Runs the `#[ignore]`d control_plane_dual_challenge_against_pebble
-# e2e against a REAL local Pebble CA on the self-hosted pool (Linux + nix dev shell provides
-# pebble + pebble-challtestsrv). Per ignore-gated-tests-not-evidence, the dns01 cert_source can
-# only ship if this runs GREEN — asserted on the success marker, not eyeballed.
+# Release-critical DNS-01 live gate for the cert-acquisition feature. Runs the `#[ignore]`d
+# control_plane_dual_challenge_against_pebble e2e against a REAL local Pebble CA on the
+# self-hosted pool (Linux + nix dev shell provides pebble + pebble-challtestsrv). Per
+# ignore-gated-tests-not-evidence, the dns01 cert_source can only ship if this runs GREEN —
+# asserted on the success marker, not eyeballed.
 #
-# Pinned to the exact cert tip (not the branch ref) so the gate tests precisely what ships.
+# A NIGHTLY standing gate (owner decision 2026-12-07: ~120 min, too heavy for the per-push
+# merge gate). Tests the CURRENT tip (not a pinned commit), so it catches regressions in the
+# cert path between releases, and is a pre-cut precondition like the other nightly gates.
 name: cert-pebble-gate
 
 on:
   workflow_dispatch: {}
-  push:
-    branches: [feat/ci-cutover]
-    paths: [.github/workflows/cert-pebble-gate.yml]
+  schedule:
+    - cron: "0 4 * * *" # 04:00 UTC daily, alongside Nightly
 
 concurrency:
   group: cert-pebble-gate
@@ -34,16 +35,8 @@ jobs:
           rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
           df -h /run | cat
 
-      - name: Check out the cert-acquisition tip under test
+      - name: Check out the current tip under test
         uses: actions/checkout@v5
-        with:
-          ref: 0d7f3880a375694d8c1aa02fd280706b7a083240
-
-      - name: Guard — assert the exact commit under test
-        run: |
-          got=$(git rev-parse HEAD)
-          want=0d7f3880a375694d8c1aa02fd280706b7a083240
-          [ "$got" = "$want" ] || { echo "::error::expected $want, got $got" >&2; exit 1; }
 
       - name: Wire the in-VM attic cache
         run: |
