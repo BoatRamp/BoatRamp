@@ -851,22 +851,22 @@ pub async fn build_handler_runtime(
     Ok(runtime)
 }
 
-/// Resolve the `[handlers.bindings.sql]` config to the libsql SQL backend.
-/// Single-node by default (an embedded file per site under `<data-dir>`); set
-/// `url` to bind a shared sqld cluster (a namespace per site). Either way sites
-/// get a real database boundary — see `boatramp_core::sql`.
+/// Build the node's **DEFAULT** SQL backends from `[handlers.bindings.sql]` — the single-node libsql
+/// embedded store (per-site files under `<data-dir>/handlers-sql`, or `cfg.dir`), or a remote sqld
+/// cluster (`cfg.url`), with the configured preview policy applied. This is the libsql default BEFORE
+/// the bring-your-own / managed / project-declared composite overlay [`build_sql_backends`] layers on
+/// top; it opens no credentialed external pool and needs no `DeployStore`/KV/envelope.
+///
+/// Factored out of [`build_sql_backends`] so the privsep **`backend.sql` self-host** data plane
+/// (`boatramp::privsep`) opens the SAME default connection the monolith serve path does — a single
+/// source of truth for the DSN-serve of the node's already-configured default SQL, so the self-host
+/// path inherits the EXACT same per-tenant/per-site [`boatramp_core::sql::SqlBackends`] (and therefore
+/// the SAME RLS/tenant-fencing behavior), never a parallel re-implementation.
 #[cfg(feature = "handlers")]
-async fn build_sql_backends(
+pub async fn build_default_sql_backends(
     cfg: Option<&crate::config::SqlBindingConfig>,
     data_dir: &Path,
-    deploy: &DeployStore,
-    kv: &Arc<dyn KvStore>,
-    secrets_envelope: Option<&Arc<dyn KeyEnvelope>>,
     env_source: &dyn boatramp_core::env::EnvSource,
-    // Whether this node runs a compute backend (`config.compute.is_some()`; cap-req #28
-    // review, F2). The project-DECLARED (apply-managed) SQL fallback is attached ONLY when
-    // true — see the gate below.
-    has_managed_compute_backend: bool,
 ) -> Result<Arc<dyn boatramp_core::sql::SqlBackends>> {
     let resolve_env = |var: &Option<String>| -> Result<Option<String>> {
         match var {
@@ -925,8 +925,30 @@ async fn build_sql_backends(
         }
         None => None,
     };
-    let default: Arc<dyn boatramp_core::sql::SqlBackends> =
-        Arc::new(backend.with_preview_policy(preview_mode, preview_init));
+    Ok(Arc::new(
+        backend.with_preview_policy(preview_mode, preview_init),
+    ))
+}
+
+/// Resolve the `[handlers.bindings.sql]` config to the libsql SQL backend.
+/// Single-node by default (an embedded file per site under `<data-dir>`); set
+/// `url` to bind a shared sqld cluster (a namespace per site). Either way sites
+/// get a real database boundary — see `boatramp_core::sql`.
+#[cfg(feature = "handlers")]
+async fn build_sql_backends(
+    cfg: Option<&crate::config::SqlBindingConfig>,
+    data_dir: &Path,
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    secrets_envelope: Option<&Arc<dyn KeyEnvelope>>,
+    env_source: &dyn boatramp_core::env::EnvSource,
+    // Whether this node runs a compute backend (`config.compute.is_some()`; cap-req #28
+    // review, F2). The project-DECLARED (apply-managed) SQL fallback is attached ONLY when
+    // true — see the gate below.
+    has_managed_compute_backend: bool,
+) -> Result<Arc<dyn boatramp_core::sql::SqlBackends>> {
+    // The libsql default (single source of truth, shared with the privsep self-host data plane).
+    let default = build_default_sql_backends(cfg, data_dir, env_source).await?;
 
     // Overlay any external (bring-your-own) OR project-declared (apply-managed) databases
     // on the managed libsql default. With NOTHING to overlay — no static `[databases]`

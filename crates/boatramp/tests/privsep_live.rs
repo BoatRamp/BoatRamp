@@ -2294,6 +2294,179 @@ fn privsep_node_self_host_write_plane_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST WRITE-PLANE OK");
 }
 
+/// (C-SQL) Live gate for the **Phase-5 `backend.sql` SELF-HOST — the SQL DATA PLANE on the lightweight
+/// `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core` holds
+/// `backend.sql` AND has a handler SQL data plane configured (`[handlers.bindings.sql]`, libsql local)
+/// STANDS UP AND SERVES — which it can do only after `core`'s boot SQL data-plane self-validation
+/// (`run_node_sql_plane_self_validation` → `validate_node_sql_plane`) OPENED the node's already-CONFIGURED
+/// SQL data plane (DSN-serve) and ran an **RLS-preserving** connect + `SELECT 1` + rollback UNDER `core`'s
+/// per-capability Landlock+seccomp profile. This is the SQL counterpart of the `backend.kv` write-plane
+/// gate (C) and the `exec.wasmtime` engine gate: it proves the libsql open under the `backend.sql`
+/// Landlock grant (`<data_dir>/handlers-sql`) + the SQLite syscalls (mmap/fsync/fcntl-lock) survive the
+/// derived seccomp profile — a read/write/stub serve never exercises them. If the sandbox denied the SQL
+/// open/query, `run_node_sql_plane_self_validation` returns `Err` → `core` exits → `FailNodeClosed` tears
+/// `__root` down → the "exited early" panic below fires (exactly what this gate surfaces).
+///
+/// **DSN-serve ONLY.** The self-host `backend.sql` holder opens the node's already-configured DEFAULT SQL
+/// connection; it does NOT provision, mint a role, or hold a superuser (managed-DB phase 3), and the
+/// SERVED guest→backend.sql SQL relay is the surfaced remaining work. **RLS/tenant-fencing preserved:**
+/// the probe reaches SQL only through the tenant-scoping `SqlBackends::database(project, site, …)` seam +
+/// `SqlBackend::begin_with_gucs` (the `app.tenant_id` GUC injector for a Postgres backend), authenticated
+/// by construction (a reserved probe project/site/tenant, never a client's data).
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST SQL-PLANE OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition with a backend.sql data-holder \
+            (handler SQL configured) on os-process; the node stands up only after the boot SQL data-plane \
+            self-validation opens the configured libsql store under the backend.sql Landlock grant and \
+            runs an RLS-preserving connect + SELECT 1 + rollback; run via --include-ignored in the \
+            `live gate (privsep)` job"]
+fn privsep_node_self_host_sql_plane_serves_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-sql-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // The SAME known-valid 4-instance composition the read/write-plane gates use (edge/aux/ops/core:
+    // union == ALL, no forbidden co-residency), with `node_serve: node-self-host` AND a handler SQL data
+    // plane configured (`handlers.bindings.sql`, libsql single-node at `<data_dir>/handlers-sql` — which
+    // is exactly the `backend.sql` Landlock grant). So `core` (holding backend.sql on os-process) runs the
+    // boot SQL data-plane self-validation at stand-up: open the configured SQL under the sandbox + an
+    // RLS-preserving `SELECT 1`. (`config.handlers.is_some()` is what arms the self-validation — the
+    // read/write-plane gates omit the handlers section, so they are unaffected.)
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host SQL privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Poll a GET until the node serves. The node serves ONLY after `core` ran its boot SQL data-plane
+    // self-validation (gated on `config.handlers.is_some()`), which OPENED the configured libsql store
+    // under `core`'s Landlock grant and ran a connect + RLS-preserving `SELECT 1` + rollback — so a
+    // served response PROVES the SQL data plane stood up under `core`'s Landlock+seccomp profile.
+    let read_resp = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host SQL-plane node did not serve within 25s");
+        }
+        // Fail-closed: if the root exited, the composition failed to stand up — the load-bearing case
+        // here being that the SQL data-plane self-validation hit a fail-closed EACCES / killed syscall
+        // opening the libsql store under `core`'s derived Landlock+seccomp profile (a `backend.sql`
+        // rw-grant/path mismatch, or a SQLite syscall the profile kills), so
+        // `run_node_sql_plane_self_validation` returned `Err` → `core` exited → FailNodeClosed.
+        if let Ok(Some(status)) = root.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host SQL-plane composition \
+                 failed to stand up (the backend.sql data plane would not open / answer SELECT 1 under \
+                 the derived Landlock profile? a `handlers-sql` grant/path mismatch EACCES? a killed \
+                 SQLite syscall? sandbox not Enforced?)"
+            );
+        }
+        match try_http_get(&addr) {
+            Ok(resp) if !resp.is_empty() => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // The node is up — which it could only be AFTER `core`'s SQL data-plane self-validation passed under
+    // Landlock — and its read plane answers a real read (an empty KV ⇒ 404 from the read plane, NOT the
+    // Phase-1 stub). The read-plane body is `core`'s backend.kv surface; the SQL plane proof is the
+    // stand-up itself (fail-closed before serving a byte).
+    assert!(
+        read_resp.contains("node-self-host read plane"),
+        "expected the node read-plane body (the node stood up after the boot SQL-plane self-validation), \
+         got:\n{read_resp}"
+    );
+    assert!(
+        !read_resp.contains("Phase 1 minimal serve"),
+        "the node-self-host backend must NOT serve the guest-workloads stub (the router must run live), \
+         got:\n{read_resp}"
+    );
+
+    // Belt-and-braces: the self-validation created its reserved probe database under the `backend.sql`
+    // grant (`<data_dir>/handlers-sql`), proving the libsql open landed inside the granted subtree (not a
+    // sibling path a Landlock mismatch would have forced).
+    assert!(
+        handlers_sql_dir.exists(),
+        "expected the libsql store directory (the backend.sql grant `{}`) to exist after the SQL \
+         self-validation opened the configured store under the sandbox",
+        handlers_sql_dir.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // The marker the CI gate greps — reached only after the node stood up (its boot SQL data-plane
+    // self-validation opened the configured SQL under Landlock and ran an RLS-preserving SELECT 1) AND
+    // served a real read-plane response over the full composed, sandboxed path.
+    println!("PRIVSEP NODE SELF-HOST SQL-PLANE OK");
+}
+
 /// (D) Live gate for **P5-3-serve — the SERVED, AUTHORIZED client control-plane mutation** (the
 /// highest-stakes privsep delta: client→control-plane-write authz). This is the DECISIVE proof that the
 /// authz chain is correct AND that the authorized write lands UNDER the real `backend.kv` Landlock

@@ -3733,6 +3733,29 @@ mod instance_serve {
             run_node_exec_engine_self_validation(label, config)?;
         }
 
+        // NODE-SELF-HOST SQL DATA PLANE SELF-VALIDATION (Phase-5 — `backend.sql` self-host): a
+        // node-self-host instance that HOLDS `backend.sql` opens the node's already-CONFIGURED SQL data
+        // plane (DSN-serve) and self-validates it — connect + an RLS-preserving trivial query through the
+        // SAME `boatramp_core::sql::SqlBackends`/`SqlBackend` the monolith serves through — at stand-up and
+        // UNDER its per-capability seccomp/Landlock profile, BEFORE serving. It is the SQL counterpart of
+        // the `backend.kv` boot write-plane self-validation (which proves the store MUTATION path under the
+        // sandbox) and the `exec.wasmtime` engine self-validation (which proves the JIT compile path):
+        // fail-closed, a connect/query failure (an EACCES on the `<data_dir>/handlers-sql` SQL state
+        // subtree, a killed `connect` syscall, a dead DSN) returns `Err` → the instance exits → the root's
+        // `FailNodeClosed` tears the node down LOUDLY at boot rather than standing up a SQL data holder that
+        // silently refuses every query. Gated on the node actually having a handlers SQL data plane
+        // (`config.handlers.is_some()`) — a composition that holds `backend.sql` but serves no handler SQL
+        // (e.g. the backend.kv read/write-plane gates) has no SQL plane to prove, so it is a no-op there.
+        // `guest-workloads` never reaches here (the whole branch is gated on `node_self_host`). The instance
+        // then CONTINUES to its normal dispatch below (the SERVED guest→backend.sql SQL relay is the
+        // surfaced remaining work — managed-DB phase 3 — so DSN-serve is proven, serve deferred).
+        if node_self_host
+            && gate.may_materialize(HostAuthority::BackendSql)
+            && config.handlers.is_some()
+        {
+            run_node_sql_plane_self_validation(label, gate, config)?;
+        }
+
         // NODE-SELF-HOST CONTROL-PLANE AUTHORIZER (Phase-5 P5-4): a SPLIT `control.admin-api` instance
         // (holds `control.admin-api`, NOT `backend.kv`) the composition designated a
         // control-authorize-serve link for SERVES the cross-instance authorize grammar (the `rights_for`
@@ -4504,6 +4527,227 @@ mod instance_serve {
              NO wasm execution engine (the `handlers` feature is off). Refusing fail-closed rather than \
              standing up a node that claims to own an engine it cannot build; rebuild with `handlers` \
              (the batteries-included default) or drop `exec.wasmtime` from the composition."
+        ))
+    }
+
+    /// The probe project/site/tenant the node-self-host **`backend.sql`** boot self-validation opens its
+    /// probe database under (Phase-5 `backend.sql` self-host). It is authenticated BY CONSTRUCTION — the
+    /// node runs the probe at stand-up, NEVER on a client's behalf — and pinned to the `default` project,
+    /// so against any NAMED-project tenant the keyspace is prefix-disjoint and cross-tenant reach is
+    /// structurally impossible. HONEST CAVEAT (unlike the `backend.kv` write-plane probe, whose `_`-leading
+    /// key is STRUCTURALLY un-collidable): this site name is a valid resource slug and is NOT reserved at
+    /// site-create, so in a single-tenant / `default`-project deployment a customer COULD create a site of
+    /// this exact name — in which case the probe opens THAT db. That is benign — the probe only runs a
+    /// read-only `SELECT 1` in a rolled-back txn: it reads no table (RLS filters nothing → zero rows
+    /// disclosed) and mutates nothing. A reserved-site denylist at the site-create boundary is the P5-6
+    /// hardening (tracked). The tenant value is what WOULD be stamped into the RLS `app.tenant_id` GUC on a
+    /// Postgres backend (see the self-validation fn's RLS note — not issued for the default libsql store).
+    const SQL_SELF_HOST_PROBE_SITE: &str = "privsep-selfhost-sqlprobe";
+    const SQL_SELF_HOST_PROBE_TENANT: &str = "privsep-selfhost-sqlprobe";
+
+    /// Node-self-host **SQL DATA PLANE** boot self-validation (Phase-5 `backend.sql` self-host — the SQL
+    /// analog of the `backend.kv` boot write-plane self-validation and the `exec.wasmtime` engine
+    /// self-validation). Opens the node's already-CONFIGURED SQL data plane (DSN-serve) UNDER this
+    /// instance's installed per-capability seccomp/Landlock profile and self-validates it — connect + an
+    /// RLS-preserving trivial query — BEFORE the instance serves a byte. Fail-closed: any failure returns
+    /// `Err` → the caller exits the instance → the root's `FailNodeClosed` tears the node down LOUDLY at
+    /// boot. The build+connect+query is async, so (exactly like the engine self-validation) it runs on a
+    /// dedicated thread with its own throwaway current-thread runtime, bounded by a fail-loud 30s join so
+    /// a sandbox that makes a syscall BLOCK (not merely EACCES-fail) surfaces fail-closed rather than
+    /// hanging the instance alive-but-stuck.
+    ///
+    /// **DSN-serve ONLY (holds the Phase-5 line).** It serves the node's already-CONFIGURED DEFAULT SQL
+    /// connection (the single-node libsql store under `<data_dir>/handlers-sql`, or a remote sqld),
+    /// reusing [`boatramp_node::handlers::build_default_sql_backends`] so it opens the EXACT same
+    /// `SqlBackends` the monolith serve path does (no parallel re-implementation). It does NOT provision,
+    /// mint a role, or hold a superuser — the per-project managed-DB / BYO composite overlay AND the
+    /// SERVED guest→backend.sql SQL relay are the surfaced remaining work (managed-DB phase 3; each needs
+    /// its own owner/Security trust decision — see `DESIGN-privsep-phase5-selfhost.md` §2 and the
+    /// [`ControlOp`] note).
+    // TODO(managed-db-ph3): extend the self-host SQL plane to the per-project managed-DB + BYO
+    // `ExternalDatabaseConfig` composite (`boatramp_node::handlers::build_sql_backends`'s
+    // `CompositeSqlBackends` overlay) and the SERVED guest→backend.sql SQL relay. Both entangle a new
+    // sealed credential / egress / the end-principal re-validation, so they are the owner-gated follow-on,
+    // not this DSN-serve cut.
+    ///
+    /// **RLS / tenant-fencing PRESERVED.** The probe reaches SQL ONLY through
+    /// [`SqlBackends::database`](boatramp_core::sql::SqlBackends::database) (the per-tenant+per-site
+    /// isolation seam — `ProjectRef::qualified`) and [`SqlBackend::begin_with_gucs`](boatramp_core::sql::SqlBackend::begin_with_gucs).
+    /// The self-host path adds NO alternate, unfenced SQL executor — it opens and validates the SAME
+    /// backend the ORM/raw-SQL tenant-predicate injector (`boatramp_core::orm` / `boatramp_core::target_sql`)
+    /// runs over — so a self-host serve can never bypass RLS.
+    ///
+    /// SCOPE of what this boot probe actually exercises (precise, so the marker isn't read as more than it
+    /// is): in the shippable DEFAULT config the data plane is libsql, whose `rls_guc()` is `None` — so
+    /// `begin_with_gucs` issues no `set_config` and the probe validates CONNECT + `SELECT 1` + rollback +
+    /// routing-through-the-tenant-seam UNDER the sandbox, NOT `app.tenant_id` GUC injection. The Postgres
+    /// `set_config` RLS path is exercised only when a Postgres backend is configured (it is not dead code,
+    /// just not hit by this default-libsql boot probe).
+    #[cfg(feature = "handlers")]
+    fn run_node_sql_plane_self_validation(
+        label: &str,
+        gate: &MaterializationGate,
+        config: &ServerConfig,
+    ) -> Result<(), String> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Defensive: the caller already gates on `may_materialize(BackendSql)`; a non-holder has no SQL
+        // data plane to prove (the gate would also refuse constructing one).
+        if !gate.may_materialize(HostAuthority::BackendSql) {
+            return Ok(());
+        }
+
+        let data_dir = {
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            super::normalized_data_dir(config, &cwd)
+        };
+        // The node's `[handlers.bindings.sql]` binding (cloned so nothing borrows `config` into the
+        // probe thread). `None` ⇒ the libsql single-node default under `<data_dir>/handlers-sql`.
+        let sql_cfg: Option<crate::config::SqlBindingConfig> = config
+            .handlers
+            .as_ref()
+            .and_then(|h| h.bindings.sql.clone());
+        tracing::info!(
+            instance = %label,
+            data_dir = %data_dir.display(),
+            remote = sql_cfg.as_ref().and_then(|c| c.url.as_ref()).is_some(),
+            "[privsep] node-self-host SQL data plane (backend.sql): self-validating the configured SQL \
+             data plane stands up + answers an RLS-preserving query under the backend.sql Landlock/seccomp \
+             profile (fail-closed at boot on any EACCES / killed connect / dead DSN)"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(format!("privsep-sql-selfval-{label}"))
+            .spawn(move || {
+                // A dedicated current-thread runtime, dropped when this thread returns (the probe
+                // backend + its connection are throwaway — opened only to self-validate, then dropped).
+                let r = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(validate_node_sql_plane(sql_cfg.as_ref(), &data_dir)),
+                    Err(e) => Err(format!(
+                        "building a runtime for the SQL self-validation: {e}"
+                    )),
+                };
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("spawning the SQL self-validation thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+                tracing::info!(
+                    instance = %label,
+                    "[privsep] node-self-host SQL data plane (backend.sql): self-validated under the \
+                     backend.sql Landlock/seccomp profile (connect + RLS-preserving SELECT 1 through the \
+                     tenant-scoping SqlBackends, no fail-closed EACCES / killed syscall)"
+                );
+                Ok(())
+            }
+            Ok(Err(why)) => Err(format!(
+                "node-self-host SQL data plane ({label}): the configured SQL data plane failed to stand \
+                 up / answer a trivial query under the backend.sql Landlock/seccomp profile ({why}). The \
+                 most likely cause is that the `backend.sql` rw grant does not cover the libsql store path \
+                 under `<data_dir>/handlers-sql` (see `sandbox::backend_state_subdir(BackendSql)`), a \
+                 killed `connect` syscall to a remote DSN, or a dead/unreachable DSN. Failing closed so \
+                 the instance exits → FailNodeClosed fires."
+            )),
+            Err(_) => Err(format!(
+                "node-self-host SQL data plane ({label}): the SQL self-validation did not complete within \
+                 30s under the backend.sql Landlock/seccomp profile — a syscall is BLOCKING (not merely \
+                 EACCES-failing), e.g. a `backend.sql` grant/path-mismatch EACCES the retrying driver \
+                 spins on, or a stalled remote DSN. Failing closed so the instance exits → FailNodeClosed \
+                 fires."
+            )),
+        }
+    }
+
+    /// The async body of [`run_node_sql_plane_self_validation`]: open the node's configured DEFAULT SQL
+    /// backends (DSN-serve), reach the RESERVED probe database through the per-tenant+per-site isolation
+    /// seam, open a READ-ONLY transaction with the RLS GUCs applied (when the backend carries them), run
+    /// a trivial `SELECT 1`, and roll back. Every step routes through the SAME
+    /// [`boatramp_core::sql::SqlBackends`]/[`boatramp_core::sql::SqlBackend`] the monolith serves through,
+    /// so RLS/tenant-fencing is preserved by construction (no alternate executor). Any error ⇒ `Err`
+    /// (fail-closed).
+    #[cfg(feature = "handlers")]
+    pub(super) async fn validate_node_sql_plane(
+        sql_cfg: Option<&crate::config::SqlBindingConfig>,
+        data_dir: &Path,
+    ) -> Result<(), String> {
+        use boatramp_core::sql::SqlValue;
+
+        // DSN-serve: open the node's already-CONFIGURED DEFAULT SQL backends — the EXACT `SqlBackends`
+        // the monolith serve path builds (single source of truth), under the `backend.sql` Landlock grant
+        // (`<data_dir>/handlers-sql`, pre-created before the ruleset install).
+        let backends = boatramp_node::handlers::build_default_sql_backends(
+            sql_cfg,
+            data_dir,
+            &boatramp_core::env::SystemEnv,
+        )
+        .await
+        .map_err(|e| {
+            format!("opening the configured SQL data plane under the backend.sql grant: {e}")
+        })?;
+
+        // RLS/TENANT-FENCING PRESERVED (1/2): reach SQL ONLY through the per-tenant+per-site isolation
+        // seam `SqlBackends::database(project, site, name)` (`ProjectRef::qualified`) — the self-host path
+        // never opens a database outside the tenant-scoping resolver.
+        let backend = backends
+            .database(ProjectRef::DEFAULT.as_str(), SQL_SELF_HOST_PROBE_SITE, "")
+            .await
+            .map_err(|e| {
+                format!(
+                    "opening the reserved probe database through the tenant-scoping resolver: {e}"
+                )
+            })?;
+
+        // RLS/TENANT-FENCING PRESERVED (2/2): when the configured backend carries an operator RLS GUC
+        // (Postgres), stamp the probe tenant into `app.tenant_id` via the SAME `begin_with_gucs` /
+        // `render_set_local_gucs` path a served request uses — proving the RLS session-GUC injection
+        // survives the sandbox. A libsql backend has no session GUC (`rls_guc() == None`) and fences by
+        // the ORM/raw-SQL predicate injector instead, so the list is empty there.
+        let gucs: Vec<(String, SqlValue)> = match backend.rls_guc() {
+            Some(rls) => vec![(
+                rls.tenant.clone(),
+                SqlValue::Text(SQL_SELF_HOST_PROBE_TENANT.to_string()),
+            )],
+            None => Vec::new(),
+        };
+
+        // Open a READ-ONLY transaction with the RLS GUCs applied (the connect + optional `set_config`
+        // round-trip under the sandbox), run a trivial query, and roll back (no residue, never a client's
+        // data).
+        let mut txn = backend.begin_with_gucs(true, &gucs).await.map_err(|e| {
+            format!("opening a read-only SQL transaction (connect) under the sandbox: {e}")
+        })?;
+        txn.query("SELECT 1", &[]).await.map_err(|e| {
+            format!("running the SELECT 1 self-validation query under the sandbox: {e}")
+        })?;
+        txn.rollback()
+            .await
+            .map_err(|e| format!("rolling back the SQL self-validation transaction: {e}"))?;
+        Ok(())
+    }
+
+    /// Fail-closed stub for a build with NO handler SQL engine (the `handlers` feature off): a
+    /// node-self-host composition that holds `backend.sql` on a build that cannot open a SQL data plane
+    /// is a misconfiguration — refuse rather than stand up a node that claims to serve SQL it has no code
+    /// for. (The batteries-included default + the privsep live gate both enable `handlers`.) Mirrors the
+    /// `exec.wasmtime` no-engine stub.
+    #[cfg(not(feature = "handlers"))]
+    fn run_node_sql_plane_self_validation(
+        label: &str,
+        _gate: &MaterializationGate,
+        _config: &ServerConfig,
+    ) -> Result<(), String> {
+        Err(format!(
+            "node-self-host composition holds `backend.sql` on instance {label:?}, but this build has NO \
+             handler SQL engine (the `handlers` feature is off). Refusing fail-closed rather than standing \
+             up a node that claims to serve a SQL data plane it cannot open; rebuild with `handlers` (the \
+             batteries-included default) or drop `backend.sql` from the composition."
         ))
     }
 
@@ -9277,6 +9521,45 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             ),
             "a Refusing plane (no backend.kv) self-validates as a no-op"
         );
+    }
+
+    /// `backend.sql` SELF-HOST apply-path (host): the node-self-host SQL DATA-PLANE boot self-validation
+    /// opens the node's DEFAULT libsql store (`cfg = None` ⇒ `<data_dir>/handlers-sql`) through the SAME
+    /// tenant-scoping [`boatramp_core::sql::SqlBackends::database`] seam + [`begin_with_gucs`] the monolith
+    /// serves through, runs an RLS-preserving `SELECT 1`, and reports `Ok`. This proves the DSN-serve
+    /// LOGIC end-to-end over a REAL libsql tempdir (the self-host path reaches SQL only through the
+    /// tenant-scoping resolver — no alternate, unfenced executor). Whether it survives the per-capability
+    /// seccomp/Landlock profile (the libsql open + SQLite syscalls under the `backend.sql` grant) is the
+    /// LIGHTHOUSE live gate's job — a host test over a tempdir is a FALSE GREEN for the sandbox question
+    /// (design §5 / memory `ship-the-fix-not-the-incident`).
+    #[cfg(all(unix, feature = "handlers"))]
+    #[tokio::test]
+    async fn node_self_host_sql_plane_self_validates_over_a_local_libsql_store() {
+        let tmp = std::env::temp_dir().join(format!(
+            "boatramp-selfhost-sqlplane-hosttest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create the host-test data dir");
+
+        // DSN-serve the DEFAULT libsql store (cfg = None ⇒ `<data_dir>/handlers-sql`), open the reserved
+        // probe DB through the tenant-scoping resolver, SELECT 1 under an (empty, libsql) RLS GUC set,
+        // roll back. Fail-closed ⇒ `Err`, which this asserts does NOT happen for a healthy libsql store.
+        super::instance_serve::validate_node_sql_plane(None, &tmp)
+            .await
+            .expect(
+                "the configured SQL data plane must stand up + answer SELECT 1 (DSN-serve logic)",
+            );
+
+        // The libsql store landed under the `backend.sql` grant subtree (`<data_dir>/handlers-sql`) — the
+        // SAME path `sandbox::backend_state_subdir(BackendSql)` grants, so a live sandbox run opens it
+        // inside the Landlock wall (not a sibling path a grant/path mismatch would force).
+        assert!(
+            tmp.join("handlers-sql").exists(),
+            "the libsql default store must open under <data_dir>/handlers-sql (the backend.sql grant)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// P5-3-serve AUTHZ-CHAIN apply-path (host): the SERVED authorized control-plane mutation + its

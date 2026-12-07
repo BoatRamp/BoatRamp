@@ -2199,15 +2199,27 @@ pub fn derive_profile(
 /// a mismatch Landlock-EACCES-denies the store open, and SlateDB's retrying object store then
 /// spins on the permission error forever — a SILENT HANG, not a loud failure. The WS-C per-tenant
 /// router (the first privsep instance to actually OPEN `backend.kv` under the Derived sandbox) was
-/// bitten by exactly this when this mapped to the sibling `<data_dir>/kv`. `sql`/`blob`/`messaging`
-/// are the canonical privsep names whose
-/// reconciliation with each monolith backend's exact open path is part of the authority-serve
-/// follow-on (the SECURITY property — a non-inert, disjoint cross-authority map — holds regardless
-/// of the exact leaf names, because every backend authority maps to a distinct subtree).
+/// bitten by exactly this when this mapped to the sibling `<data_dir>/kv`.
+///
+/// `backend.sql` maps to `<data_dir>/handlers-sql` — the REAL default on-disk location of the node's
+/// single-node libsql data-plane store (`LibsqlSqlBackends::local(data_dir.join("handlers-sql"))` in
+/// `boatramp_node::handlers::build_default_sql_backends`; same default as
+/// `boatramp_node::default_scope::libsql_dir_for`). This reconciles the SQL leaf to its monolith open
+/// path (Phase-5 `backend.sql` self-host), exactly as `kv-slate` matches the SlateDB path and for the
+/// same fail-closed reason: a mismatch Landlock-EACCES-denies the libsql file open under the derived
+/// profile. **Reconciliation follow-on:** an operator who overrides `[handlers.bindings.sql] dir` to a
+/// path OUTSIDE `<data_dir>/handlers-sql` is not yet covered by this static subtree (the grant is
+/// derived from `data_dir` alone); a config-aware grant for a custom libsql dir is the follow-on. A
+/// remote sqld binding (`[handlers.bindings.sql] url`) has no local SQL directory — its reach is the
+/// outbound `connect` grant ([`needs_outbound`], already granted to every `backend.*`), not this
+/// subtree. `blob`/`messaging` remain canonical privsep names whose reconciliation with each monolith
+/// backend's exact open path is part of the authority-serve follow-on (the SECURITY property — a
+/// non-inert, disjoint cross-authority map — holds regardless of the exact leaf names, because every
+/// backend authority maps to a distinct subtree).
 pub const fn backend_state_subdir(authority: HostAuthority) -> Option<&'static str> {
     match authority {
         HostAuthority::BackendKv => Some("kv-slate"),
-        HostAuthority::BackendSql => Some("sql"),
+        HostAuthority::BackendSql => Some("handlers-sql"),
         HostAuthority::BackendBlob => Some("blob"),
         HostAuthority::BackendMessaging => Some("messaging"),
         _ => None,
