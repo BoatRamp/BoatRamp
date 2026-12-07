@@ -11,6 +11,11 @@
 //! Every byte path streams: uploads flow request→backend, downloads flow
 //! backend→response, and only small manifests are ever held in memory.
 
+// Bumped from the default 128: the v0.76.0 run-streaming async/stream type-graph pushes the auto-trait
+// (`Send`) solver past 128 when proving the spawned-future bound in `splice.rs` under the full feature
+// set (E0275 "overflow evaluating" — a depth limit, not a cycle). 256 gives headroom.
+#![recursion_limit = "256"]
+
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -95,21 +100,25 @@ pub(crate) use admin_api::{
     compute_exec, compute_ipam, compute_netdiag, compute_reap, compute_reconcile, compute_restart,
     compute_set_health, compute_status, create_deployment, current_deployment, database_status,
     declare_database, delete_compute, delete_compute_volume, delete_operator_registry_auth,
-    delete_project_tenancy, delete_site, drop_user, ensure_database, ensure_user, get_compute,
-    get_daemon_config, get_database, get_deployment, get_project_tenancy, get_site_config,
-    invalidate_cache, list_aliases, list_compute, list_compute_volumes, list_databases,
-    list_deployments, list_operator_registry_auth, list_sites, migrate_apply, migrate_baseline,
-    migrate_dry_run, migrate_status, project_export, project_import, project_prune_apply,
-    project_prune_report, prune_delete, prune_report, put_blob, put_compute, put_daemon_config,
-    put_project_tenancy, put_site_config, remove_alias, repair_apply, repair_dry_run,
-    restart_database, rollback_daemon_config, scrub_blobs, set_alias, set_operator_registry_auth,
-    sql_exec, sql_move, sql_ping, sql_query, sql_status,
+    delete_project_backend_policy, delete_project_log_redaction, delete_project_tenancy,
+    delete_site, drop_database, drop_user, ensure_database, ensure_user, get_compute,
+    get_daemon_config, get_database, get_deployment, get_project_backend_policy,
+    get_project_log_redaction, get_project_tenancy, get_site_config, invalidate_cache,
+    kv_stratum_read, kv_stratum_write, list_aliases, list_compute, list_compute_volumes,
+    list_databases, list_deployments, list_operator_registry_auth, list_sites, migrate_apply,
+    migrate_baseline, migrate_dry_run, migrate_status, project_export, project_import,
+    project_prune_apply, project_prune_report, prune_delete, prune_report, put_blob, put_compute,
+    put_daemon_config, put_project_tenancy, put_site_config, remove_alias, repair_apply,
+    repair_dry_run, restart_database, rollback_daemon_config, scrub_blobs, set_alias,
+    set_operator_registry_auth, set_project_backend_policy, set_project_log_redaction, sql_exec,
+    sql_move, sql_ping, sql_query, sql_status,
 };
 #[cfg(feature = "handlers")]
 pub(crate) use admin_api::{
     delete_graphql_safelist, delete_graphql_subgraph, get_graphql_supergraph,
-    list_graphql_safelist, post_graphql_compose, put_graphql_function_subgraph,
-    put_graphql_sql_subgraph, put_graphql_subgraph, register_graphql_safelist,
+    list_graphql_safelist, list_graphql_subgraphs, post_graphql_compose,
+    put_graphql_function_subgraph, put_graphql_sql_subgraph, put_graphql_subgraph,
+    register_graphql_safelist,
 };
 /// The server-side controller backing the guest `admin` capability (project self-config).
 #[cfg(feature = "admin")]
@@ -271,12 +280,46 @@ pub(crate) use operator::prometheus_metrics;
 pub(crate) use operator::{
     node_health, node_instance_stats, operator_bus_dlq, operator_bus_dlq_list,
     operator_bus_queue_group, operator_bus_queue_groups, operator_bus_queue_pause,
-    operator_bus_queue_peek, operator_bus_queue_policy, operator_bus_queue_replay, operator_dlq,
-    operator_dlq_list, operator_function_logs, operator_function_logs_stream,
-    operator_handler_stats, operator_logs, operator_logs_stream, operator_queue_group,
-    operator_queue_groups, operator_queue_pause, operator_queue_peek, operator_queue_policy,
-    operator_queue_replay,
+    operator_bus_queue_peek, operator_bus_queue_policy, operator_bus_queue_purge,
+    operator_bus_queue_replay, operator_dlq, operator_dlq_list, operator_function_logs,
+    operator_function_logs_stream, operator_handler_stats, operator_logs, operator_logs_stream,
+    operator_queue_group, operator_queue_groups, operator_queue_pause, operator_queue_peek,
+    operator_queue_policy, operator_queue_purge, operator_queue_replay,
 };
+// The external, authenticated project-bus CONSUMER surface (PLAN-messaging-consumer-delivery):
+// long-poll claim (increment a) + the shared ack/nack side-channel, mounted on the control-plane
+// API router behind `require_auth`. Entirely handler-runtime-driven, so `handlers`-gated like the
+// `_boatramp/bus` operator surface.
+#[cfg(feature = "handlers")]
+mod bus_consumer;
+#[cfg(feature = "handlers")]
+pub(crate) use bus_consumer::{bus_ack, bus_claim, bus_nack, bus_subscribe};
+// The durable RUN engine (PLAN-run-streaming P1): the correlation-scoped, resumable run event stream
+// built on the v0.74 consumer-delivery core + the `RunStore` seam adapter for the guest binding.
+// Gated on `run-streaming` (which implies `handlers`), so the module can reuse the bus-consumer pump.
+#[cfg(feature = "run-streaming")]
+mod run_stream;
+#[cfg(feature = "run-streaming")]
+pub(crate) use run_stream::{RunEngine, RunStoreImpl};
+// The EXTERNAL run front door (PLAN-run-streaming P2): the authenticated control-plane HTTP routes
+// (start / attach-SSE-WS-longpoll / cancel) onto the transport-agnostic `RunEngine`, for non-guest
+// clients, with the run-scoped capability token for attach/cancel auth. OFF-by-default posture-gated.
+#[cfg(feature = "run-streaming")]
+mod run_door;
+#[cfg(feature = "run-streaming")]
+pub(crate) use run_door::{run_cancel, run_events, run_start};
+// The project-bus WEBHOOK SINK (PLAN-messaging-consumer-delivery, increment d): a host-run
+// pseudo-consumer that drains a sink's topic and delivers each message as an outbound signed POST to a
+// sealed, SSRF-confined destination. Two registration surfaces (runtime `PUT/DELETE .../bus/sinks/{name}`
+// + the config-declared `routing.webhook_sinks` block) converge on ONE `WebhookSink` record; the
+// drainer loop drives both, reusing the shared durable `pump_until_batch` core from increment (b).
+// `handlers`-gated like the rest of the consumer surface.
+#[cfg(feature = "handlers")]
+mod bus_webhook;
+#[cfg(feature = "handlers")]
+pub use bus_webhook::{WEBHOOK_DRAIN_TICK, spawn_bus_webhook_drainer};
+#[cfg(feature = "handlers")]
+pub(crate) use bus_webhook::{bus_sink_delete, bus_sink_put};
 mod proxy;
 pub use proxy::spawn_compute_reconcile;
 pub(crate) use proxy::{
@@ -345,6 +388,12 @@ pub mod dns_resolve;
 /// (mailroom cap-req #21 residual). ALWAYS compiled (the config rides in `[handlers]`, parsed in every
 /// build); the `tcp-egress` resolver consults it. OFF by default — absent ⇒ the system resolver.
 pub mod dns_resolve_override;
+/// The server-side wiring seam for the guest `egress-register` self-register capability
+/// (PLAN-egress-runtime-authz #12, Surface 2): the concrete deploy-store-backed writer (validate +
+/// lock-atomic overlay RMW) + `maybe_attach`, which bakes this invocation's OWN per-workload key.
+/// Fail-closed by default (ungranted / no deploy store ⇒ no binding ⇒ `access-denied`).
+#[cfg(feature = "egress-register")]
+pub mod egress_register;
 #[cfg(feature = "handlers")]
 mod function_runtime;
 /// The server-side owner-gated schema-migration orchestrator (function/sql/extension steps over the
@@ -397,7 +446,8 @@ mod workflow;
 pub use auth::{Auth, require_auth};
 #[cfg(feature = "http3")]
 pub use http3::{
-    Http3Endpoint, Http3Error, advertise_http3, http3_endpoint, quinn_server_config, serve_http3,
+    ANYCAST_CID_LEN, ANYCAST_NODE_ID_OFFSET, Http3Endpoint, Http3Error, NodeCidGenerator,
+    advertise_http3, http3_endpoint, node_id_from_cid, quinn_server_config, serve_http3,
     serve_http3_endpoint,
 };
 pub use limits::{ServerLimits, UploadGuard};
@@ -690,6 +740,19 @@ struct HandlerRuntimeInner {
     /// due-heap are the authority regardless of cadence) — only latency vs idle-wakeup tradeoff.
     #[cfg(feature = "handlers")]
     delivery_config: std::sync::OnceLock<DeliveryConfig>,
+    /// The run-sweep TTLs (PLAN-run-streaming enable-precondition): the operator override for the
+    /// terminal-retention + idle-run reclaim windows; **unset ⇒ the built-in defaults**
+    /// ([`boatramp_core::run::RunSweepTtls::default`]). Set once at startup via
+    /// [`HandlerRuntime::set_run_sweep_ttls`]. A pure reclaim-latency knob (the capability is
+    /// posture-OFF by default; this only tunes how promptly a terminal/abandoned run is reclaimed).
+    #[cfg(feature = "run-streaming")]
+    run_sweep_ttls: std::sync::OnceLock<boatramp_core::run::RunSweepTtls>,
+    /// The node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the default-on
+    /// time + size windows the leader's maintenance retention sweep applies to a TRUE-ORPHAN topic,
+    /// overridable per-topic via [`boatramp_core::messaging::TopicPolicy`]. **Unset ⇒ the built-in
+    /// default-on defaults** ([`boatramp_core::messaging::MessagingRetention::default`]). Set once at
+    /// startup via [`HandlerRuntime::set_messaging_retention`].
+    messaging_retention: std::sync::OnceLock<boatramp_core::messaging::MessagingRetention>,
     /// Count of async invocations claimed by the **unsharded safety-net** pass rather than the sharded
     /// fast path (B10/B14 observability). A rising counter is the "wake/ownership gap" early warning —
     /// work IS getting drained, but only by the coarse backstop, not the owning node's fast path — so
@@ -922,6 +985,23 @@ impl HandlerRuntimeInner {
         self.delivery_config.get().copied().unwrap_or_default()
     }
 
+    /// The resolved run-sweep TTLs (PLAN-run-streaming enable-precondition): the operator override if
+    /// set, else [`boatramp_core::run::RunSweepTtls::default`] (terminal-retention 24h, idle 1h). Read
+    /// by the scheduler's once-a-minute run sweep. A pure reclaim-latency knob (never affects delivery
+    /// or tenancy).
+    #[cfg(feature = "run-streaming")]
+    fn run_sweep_ttls(&self) -> boatramp_core::run::RunSweepTtls {
+        self.run_sweep_ttls.get().copied().unwrap_or_default()
+    }
+
+    /// The resolved node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b): the
+    /// operator override if set, else [`boatramp_core::messaging::MessagingRetention::default`]
+    /// (default-on: 7-day time window + 256 MiB/topic size cap). Read by the scheduler's leader-gated
+    /// orphan-detection pass to bound a true-orphan topic's no-consumer backlog.
+    fn messaging_retention(&self) -> boatramp_core::messaging::MessagingRetention {
+        self.messaging_retention.get().copied().unwrap_or_default()
+    }
+
     /// **Does THIS node own the async-lane work for `key`?** (B10 — the async-lane shard gate.) The
     /// key is a function/cron identity (see [`async_shard_key_function`]/[`async_shard_key_site_cron`]).
     ///
@@ -1097,6 +1177,9 @@ impl HandlerRuntime {
                 tenancy_posture_overrides: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 delivery_config: std::sync::OnceLock::new(),
+                #[cfg(feature = "run-streaming")]
+                run_sweep_ttls: std::sync::OnceLock::new(),
+                messaging_retention: std::sync::OnceLock::new(),
                 safetynet_only_drains: std::sync::atomic::AtomicU64::new(0),
             })),
         }
@@ -1756,6 +1839,17 @@ impl HandlerRuntime {
             .and_then(|inner| inner.messaging.clone())
     }
 
+    /// The node secret store (the SAME `Arc` set via [`Self::set_secret_store`]), if wired. Backs the
+    /// project-bus **webhook sink** ([`crate::bus_webhook`]): a sink's sealed `boatramp:<name>`
+    /// url/sign secrets are resolved against it under the sink's PROJECT at register + delivery time.
+    /// `None` ⇒ no `[secrets]` envelope wired, so a sink's destination cannot be unsealed (fail-closed).
+    #[cfg(feature = "handlers")]
+    pub(crate) fn secret_store(&self) -> Option<Arc<boatramp_core::secret_store::SecretStore>> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.secret_store.get().cloned())
+    }
+
     /// The RAW (undecorated) DEFAULT-project blob backend, for the store-migration data-aware
     /// collision scan (Security LOW-A2). `None` ⇒ no separate raw handle was wired (the global
     /// `new()` path / tests); the caller then falls back to `blob_backends().backend(DEFAULT)`.
@@ -2072,6 +2166,19 @@ impl HandlerRuntime {
         }
     }
 
+    /// Wire the per-**tenant** sealed DNS-zone CREDENTIAL store (cap-req #31) that backs the RUNTIME
+    /// guest `dns-publish` register/route/unregister path — installing the process-wide runtime source
+    /// (store + an acme-backed provider factory) into the serve binding seam. Set once at startup, gated
+    /// on the `[secrets]` envelope; if never set the runtime path stays fail-closed (`access-denied`). A
+    /// no-op unless the `dns-publish` feature is compiled (the node has one unconditional call site).
+    #[cfg(feature = "handlers")]
+    pub fn set_dns_cred_store(&self, store: Arc<boatramp_core::secret_store::TenantDnsCredStore>) {
+        #[cfg(feature = "dns-publish")]
+        crate::dns_publish::install_dns_cred_source((*store).clone());
+        #[cfg(not(feature = "dns-publish"))]
+        let _ = store;
+    }
+
     /// Wire an injectable environment source for config-named host-env secret
     /// lookups. Production leaves this unset (⇒ the real process env,
     /// [`boatramp_core::env::SystemEnv`]); a test wires a `MapEnv` so host-env
@@ -2134,6 +2241,34 @@ impl HandlerRuntime {
             .as_ref()
             .and_then(|inner| inner.allow_env_secret_refs.get().copied())
             .unwrap_or(false)
+    }
+
+    /// Validate a site config's `[handlers].secrets` refs against the live posture — the SAME
+    /// admission [`precheck_activation`](Self::precheck_activation) applies (via
+    /// [`admit_secret_refs`](crate::handler_dispatch::admit_secret_refs)), hoisted so a rejectable
+    /// `secrets` map fails at the config-write (the `put_site_config` PUT) BEFORE it is stored and
+    /// served — never stored, then refused at `activate` with the config already live and the site's
+    /// verified domain stranded in the window between the two. Well-formedness only: a `boatramp:`
+    /// ref (and, under the single-tenant posture, a bare/`env:` ref) is admitted without requiring
+    /// the referenced secret to exist; a bare/`env:` ref under the multi-tenant posture and any
+    /// unsupported scheme are refused — matching exactly what `activate` rejects on. `Ok` when the
+    /// config has no ENABLED handlers block (the pool is inert then, so its refs are not a live
+    /// surface — mirroring `precheck_activation`, which only reaches the admission for an enabled
+    /// site).
+    #[cfg(feature = "handlers")]
+    pub(crate) fn validate_site_secret_refs(&self, config: &SiteConfig) -> Result<(), String> {
+        let Some(handlers) = config.handlers.as_ref().filter(|h| h.enabled) else {
+            return Ok(());
+        };
+        crate::handler_dispatch::admit_secret_refs(&handlers.secrets, self.allow_env_secret_refs())
+            .map_err(|err| format!("handler secrets: {err}"))
+    }
+
+    /// Without the `handlers` feature there is no secret resolver and no activation admission, so
+    /// there is nothing to hoist — accept every config (parity with the no-op `precheck_activation`).
+    #[cfg(not(feature = "handlers"))]
+    pub(crate) fn validate_site_secret_refs(&self, _config: &SiteConfig) -> Result<(), String> {
+        Ok(())
     }
 
     /// Gate cron firing on a predicate (cluster mode: the node is the Raft
@@ -2238,6 +2373,29 @@ impl HandlerRuntime {
         }
     }
 
+    /// Set the run-sweep TTLs (PLAN-run-streaming enable-precondition) from the node config. Set once
+    /// at startup; a no-op runtime ignores it, and an unset runtime uses
+    /// [`boatramp_core::run::RunSweepTtls::default`] (terminal-retention 24h, idle 1h). A pure
+    /// reclaim-latency knob — it never affects at-least-once delivery or the per-run tenancy fence.
+    #[cfg(feature = "run-streaming")]
+    pub fn set_run_sweep_ttls(&self, ttls: boatramp_core::run::RunSweepTtls) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.run_sweep_ttls.set(ttls);
+        }
+    }
+
+    /// Set the node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b) from the node
+    /// config. Set once at startup; a no-op runtime ignores it, and an unset runtime uses
+    /// [`boatramp_core::messaging::MessagingRetention::default`] (default-on: 7-day window + 256
+    /// MiB/topic cap). Bounds a true-orphan topic's no-consumer backlog; never touches a live-consumer
+    /// topic or the per-topic tenancy fence.
+    #[cfg(feature = "handlers")]
+    pub fn set_messaging_retention(&self, retention: boatramp_core::messaging::MessagingRetention) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.messaging_retention.set(retention);
+        }
+    }
+
     /// Pre-activation gate: refuse to flip a deployment
     /// whose handlers can't be satisfied — the site must enable handlers and
     /// allow each requested import (the resolution rule), and every component
@@ -2255,6 +2413,54 @@ impl HandlerRuntime {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());
         };
+        // Stream guest-mediated authz deploy-order gate (stream-authz hardening, FIX-B): a
+        // `guest_mediated` stream names a TOP-LEVEL function as its per-subscribe authorizer, which
+        // the serve path resolves through the INVOKE runtime
+        // (`deploy.get_function(project, handler)` → the function's active component). It is NOT a
+        // site route — a `routing.handlers` handler has no invocable function record. If the named
+        // function is not deployed (or has no resolvable active version), EVERY subscribe silently
+        // 503s per-request; catch it LOUDLY at activation instead, fail-closed. The check mirrors the
+        // exact runtime resolution the serve path performs (`FunctionInvoker::invoke`'s two
+        // `InvokeError::NotFound` arms: a missing record, OR an unresolvable `active`). Run BEFORE the
+        // handlers/consumers early-return so a stream-only deploy is covered too — a stream's
+        // authorizer is a top-level function, never one of this manifest's `handlers`.
+        {
+            use boatramp_core::config::StreamAuthz;
+            let project_ref = boatramp_core::project::ProjectRef::new(project);
+            for stream in &manifest.config.streams {
+                let Some(StreamAuthz::GuestMediated { handler, .. }) = &stream.authz else {
+                    continue;
+                };
+                // Resolve the RAW handler — serve uses the EXACT KV key
+                // (`get_function(project, handler)`), never a trimmed one. A leading/trailing-
+                // whitespace value is rejected at validate (`DeployConfig::compile_check`), but
+                // precheck stays the fail-closed backstop here if a crafted manifest bypasses that,
+                // so it must match serve byte-for-byte — never trim (a trimmed check here that
+                // serve does not do would re-open the precheck-passes-but-serve-503 gap).
+                let resolvable = match deploy.get_function(project_ref, handler).await {
+                    Ok(Some(f)) => f.resolve(&f.active).is_some(),
+                    Ok(None) => false,
+                    Err(err) => {
+                        return Err(format!(
+                            "stream {:?} is `guest_mediated` but its authorizer function {handler:?} \
+                             could not be resolved: {err}",
+                            stream.route
+                        ));
+                    }
+                };
+                if !resolvable {
+                    return Err(format!(
+                        "stream {:?} is `guest_mediated` but its authorizer function {handler:?} is \
+                         not deployed (or has no active version). `handler` is the BARE NAME of a \
+                         TOP-LEVEL function — the invoke target the host calls per subscribe — not a \
+                         route path and not `<site>/<name>`. Deploy the authorizer FIRST (`boatramp \
+                         function deploy {handler} <component.wasm>`, or a top-level `functions:` \
+                         block), then activate this deployment.",
+                        stream.route
+                    ));
+                }
+            }
+        }
         // Consumer-only deploys must be prechecked too: skip only
         // when neither handlers nor consumers ship.
         if manifest.config.handlers.is_empty() && manifest.config.consumers.is_empty() {
@@ -3043,6 +3249,13 @@ pub struct ServerOptions {
     /// fail-closed (no desired workload + container gone) before any destroy. Wired by the
     /// node with the compute backends + store.
     pub compute_reaper: Option<Arc<dyn boatramp_core::compute::ComputeReaper>>,
+    /// U14 cross-node scale-to-zero snapshot store. Used by the project force-delete cascade to
+    /// sweep a purged tenant's parked snapshots (`csnap/<project>/`) — guest-RAM images that may
+    /// hold secrets/PII — so they never orphan in Storage after the tenant is gone (`purge_project`
+    /// nukes the replica-state records directly, so the reconcile's own per-replica cleanup never
+    /// Stops them). `None` ⇒ cross-node s2z off / no blob backend ⇒ nothing to orphan. Wired by
+    /// the node alongside the reconcile's snapshot store.
+    pub snapshot_store: Option<Arc<dyn boatramp_core::compute::SnapshotStore>>,
     /// The project-scoped internal secret store (sealed with the `[secrets]`
     /// envelope). Backs the admin secrets API (`/api/projects/{proj}/secrets{,/{name}}`,
     /// rewritten onto `/api/secrets{,/{name}}`) — set/list/delete of names + metadata,
@@ -3078,6 +3291,19 @@ pub struct ServerOptions {
     /// the handler serves the pre-WS4 SlateDB-flavored shape (the cluster path and embedders that
     /// don't set it), so existing behavior is unchanged.
     pub kv_coordination: Option<KvStatusInfo>,
+    /// Process readiness/drain flag (PLAN-anycast AC-1). `/readyz` returns `503`
+    /// once [`Readiness::begin_drain`] fires (on `SIGTERM`/Ctrl-C via
+    /// [`drain_aware_shutdown`]), so an Anycast/ECMP LB withdraws this node from
+    /// rotation before its listeners close. Default = ready; `boatramp serve`
+    /// shares one handle between the router (so `/readyz` reads it) and the serve
+    /// loop's shutdown future (which flips it).
+    pub readiness: Readiness,
+    /// How long the graceful-shutdown path holds listeners open AFTER flipping
+    /// [`readiness`](Self::readiness) to draining (AC-1), so a load balancer's
+    /// `/readyz` poll fails and withdraws this node first. `0` (the default for an
+    /// embedder) ⇒ no hold (prior timing). `boatramp serve` sets it from
+    /// `[serve] drain_delay_secs` / `--drain-delay` (default 5s).
+    pub drain_delay: Duration,
 }
 
 /// Backend + derived-coordination description for `GET /api/kv-status` (kv-sql WS4, Architect C7).
@@ -3454,12 +3680,113 @@ const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "authorization, content-type";
 /// How long a browser may cache a preflight result (seconds).
 const CORS_MAX_AGE: &str = "600";
+/// Methods a native (host-served) stream route exposes; advertised in its
+/// preflight response. A stream serves a `GET` (SSE, or a WebSocket upgrade) and
+/// a Connect/gRPC-web server-stream `POST`; `OPTIONS` is the preflight itself.
+/// Only the `handlers`-gated stream serving path consumes it.
+#[cfg(feature = "handlers")]
+pub(crate) const CORS_STREAM_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 
 /// Whether `origin` is permitted by the configured allowlist. `*` allows any
 /// origin (the specific origin is still echoed back, with `Vary: Origin`);
 /// otherwise the match is an exact `scheme://host[:port]` comparison.
 fn cors_origin_allowed(allowed: &[String], origin: &str) -> bool {
     allowed.iter().any(|a| a == "*" || a == origin)
+}
+
+/// The request's `Origin` iff the allowlist permits it — the single matching
+/// seam shared by the control-plane middleware and the native-stream serving
+/// path. Returns `None` for an absent or non-allowlisted origin (so neither
+/// path ever reflects an unmatched origin, and `*` echoes the specific origin,
+/// never literal `*`).
+pub(crate) fn cors_matched_origin(allowed: &[String], req_headers: &HeaderMap) -> Option<String> {
+    req_headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| cors_origin_allowed(allowed, o))
+        .map(str::to_string)
+}
+
+/// Echo `Access-Control-Allow-Origin` (+ append `Vary: Origin`) onto an actual
+/// (non-preflight) response for a `cors_matched_origin`. `None` ⇒ nothing is set,
+/// so a disallowed/absent origin gets no `Access-Control-*` header and the
+/// browser blocks the cross-origin read. `allow_credentials` (opt-in; the
+/// control-plane API always passes `false`) additionally emits
+/// `Access-Control-Allow-Credentials: true` — but ONLY when the echoed `origin`
+/// is a genuine specific value, never literal `*`. `origin` is ordinarily always
+/// specific (`cors_matched_origin` echoes the caller's own `Origin` header, never
+/// the allowlist's `*` sentinel) — the `!= "*"` check is a defense-in-depth
+/// backstop against a crafted literal `Origin: *` request header (no real browser
+/// ever sends one) hitting a `["*"]` allowlist, which would otherwise pair
+/// `ACAO: *` with `ACAC: true`: the one combination the Fetch spec disallows for a
+/// credentialed request (browsers already refuse to honor it, but it's
+/// scanner-flaggable audit noise worth never emitting in the first place).
+pub(crate) fn cors_apply_actual(
+    response: &mut Response,
+    origin: Option<&str>,
+    allow_credentials: bool,
+) {
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        set_header(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        // `Vary: Origin` so a shared cache can't serve one origin's CORS
+        // response to another; appended so any existing `Vary` is preserved.
+        if let Ok(value) = HeaderValue::from_str("Origin") {
+            headers.append(header::VARY, value);
+        }
+        if allow_credentials && origin != "*" {
+            set_header(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+        }
+    }
+}
+
+/// Build a CORS preflight (`OPTIONS`) response for `allowed` + the request headers,
+/// advertising `allow_methods`. For an allowlisted `Origin` it echoes
+/// `Access-Control-Allow-Origin` + `Vary: Origin` + the allow-methods/-headers +
+/// max-age; a disallowed/absent origin gets a bare `204` with **no**
+/// `Access-Control-*` headers. `allow_credentials` (opt-in; the control-plane API
+/// always passes `false`) additionally echoes `Access-Control-Allow-Credentials:
+/// true` for a matched origin ONLY — never alongside an unmatched/absent origin.
+/// `origin` is ordinarily always a genuine specific value (`cors_matched_origin`
+/// echoes the caller's own `Origin` header, never the allowlist's `*` sentinel);
+/// the extra `!= "*"` check is a defense-in-depth backstop against a crafted
+/// literal `Origin: *` request header (no real browser ever sends one) hitting a
+/// `["*"]` allowlist, which would otherwise pair `ACAO: *` with `ACAC: true` — the
+/// one combination the Fetch spec disallows for a credentialed request (browsers
+/// already refuse to honor it, but it's scanner-flaggable audit noise worth never
+/// emitting in the first place). Shared by the control-plane middleware and the
+/// native-stream serving path so there is one audited preflight builder.
+pub(crate) fn cors_preflight_response(
+    allowed: &[String],
+    req_headers: &HeaderMap,
+    allow_methods: &str,
+    allow_credentials: bool,
+) -> Response {
+    let origin = cors_matched_origin(allowed, req_headers);
+    // Echo the browser's requested headers when present, else our known set.
+    let allow_headers = req_headers
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| CORS_ALLOW_HEADERS.to_string());
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        set_header(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
+        set_header(headers, header::VARY, "Origin");
+        set_header(headers, header::ACCESS_CONTROL_ALLOW_METHODS, allow_methods);
+        set_header(
+            headers,
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            &allow_headers,
+        );
+        set_header(headers, header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE);
+        if allow_credentials && origin != "*" {
+            set_header(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+        }
+    }
+    response
 }
 
 /// Opt-in CORS for the control-plane `/api/*` routes (see
@@ -3473,55 +3800,19 @@ async fn cors(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .filter(|o| cors_origin_allowed(&allowed.0, o))
-        .map(str::to_string);
     // A CORS preflight is an OPTIONS carrying `Access-Control-Request-Method`.
     let is_preflight = request.method() == Method::OPTIONS
         && request
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     if is_preflight {
-        // Echo the browser's requested headers when present, else our known set.
-        let allow_headers = request
-            .headers()
-            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .unwrap_or_else(|| CORS_ALLOW_HEADERS.to_string());
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NO_CONTENT;
-        if let Some(origin) = origin {
-            let headers = response.headers_mut();
-            set_header(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
-            set_header(headers, header::VARY, "Origin");
-            set_header(
-                headers,
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                CORS_ALLOW_METHODS,
-            );
-            set_header(
-                headers,
-                header::ACCESS_CONTROL_ALLOW_HEADERS,
-                &allow_headers,
-            );
-            set_header(headers, header::ACCESS_CONTROL_MAX_AGE, CORS_MAX_AGE);
-        }
-        return response;
+        return cors_preflight_response(&allowed.0, request.headers(), CORS_ALLOW_METHODS, false);
     }
+    let origin = cors_matched_origin(&allowed.0, request.headers());
     let mut response = next.run(request).await;
-    if let Some(origin) = origin {
-        let headers = response.headers_mut();
-        set_header(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
-        // `Vary: Origin` so a shared cache can't serve one origin's CORS
-        // response to another; appended so any existing `Vary` is preserved.
-        if let Ok(value) = HeaderValue::from_str("Origin") {
-            headers.append(header::VARY, value);
-        }
-    }
+    // The control-plane API authenticates with a Bearer token (not cookies), so credentials are
+    // never enabled here — see `ServerOptions::cors_allowed_origins`.
+    cors_apply_actual(&mut response, origin.as_deref(), false);
     response
 }
 
@@ -3612,6 +3903,9 @@ pub async fn serve_with(
         deploy: deploy.clone(),
         posture: options.posture,
         daemon: options.daemon_runtime.clone(),
+        // Bound the fast-path's own keep-alive client/upstream reads like the normal
+        // `boatramp_http::serve_connection` path it bypasses (slow-loris / stalled-peer DoS).
+        read_timeout: boatramp_http::h1::DEFAULT_READ_TIMEOUT,
     };
     // Background scheduler: drives consumers/crons for active deployments
     // (no-op without the handlers feature/runtime). Aborted after the drain.
@@ -3621,19 +3915,25 @@ pub async fn serve_with(
     // backends of upstreams with `active_health` so a dead one leaves rotation
     // before client traffic. Idle until a request arms an upstream.
     let gateway_prober = gateway::spawn_active_health_prober();
+    // Drain state (PLAN-anycast AC-1): the router's `/readyz` reads this handle, and
+    // the serve loop's shutdown future (below) flips it on `SIGTERM`/Ctrl-C and holds
+    // listeners open for `drain_delay`, so a load balancer withdraws this node before
+    // the listener closes. Captured before `options` moves into the router.
+    let readiness = options.readiness.clone();
+    let drain_delay = options.drain_delay;
     // Connect-info make-service so handlers can see the peer address (for IP
     // rules / rate limiting / access logs).
     let (router, fast) = router_with_fast(deploy, auth, handlers, options);
 
-    // The graceful drain begins when the OS signal fires; `signalled` flips at
-    // that instant so the drain deadline is measured from the signal, not from
-    // server start.
+    // The graceful drain begins when the OS signal fires; `signalled` flips when the
+    // drain-aware shutdown future resolves (i.e. after the AC-1 drain delay), so the
+    // in-flight drain deadline covers the actual connection drain that follows.
     let (signalled_tx, signalled_rx) = tokio::sync::watch::channel(false);
     // The splice serve loop intercepts eligible plaintext reverse-proxy connections
     // (Linux) and serves everything else through `boatramp-http` — an eligible plain
     // site GET/HEAD via the `fast` hot-path bypass, the rest through the full `router`.
     let server = splice::serve(tcp, splice_ctx, (router, fast), async move {
-        shutdown_signal().await;
+        drain_aware_shutdown(readiness, drain_delay).await;
         let _ = signalled_tx.send(true);
     });
     let signalled = {
@@ -3766,6 +4066,59 @@ where
     }
 }
 
+/// A shared process **readiness / drain** flag (PLAN-anycast AC-1). `/readyz`
+/// returns `503 Service Unavailable` once [`begin_drain`](Self::begin_drain) is
+/// called — which the graceful-shutdown path does on `SIGTERM`/Ctrl-C — while
+/// `/healthz` stays `200`. A BGP/ECMP speaker or load balancer health-gated on
+/// `/readyz` then withdraws this node from the Anycast rotation *before* its
+/// listeners close, removing the rolling-restart connection blip.
+///
+/// Cloneable; every clone shares one flag. Default = **ready** (not draining), so
+/// an embedder or test that never flips it sees the pre-AC-1 behaviour.
+#[derive(Clone, Default)]
+pub struct Readiness(Arc<std::sync::atomic::AtomicBool>);
+
+impl Readiness {
+    /// A fresh, ready (not-draining) handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Flip the node into **draining**: `/readyz` now answers `503`. Idempotent.
+    pub fn begin_drain(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the node is draining (a shutdown is in progress).
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Await the OS shutdown signal (Ctrl-C / SIGTERM), then flip `readiness` to
+/// **draining** and hold for `drain_delay` before resolving (PLAN-anycast AC-1).
+/// Used in place of [`shutdown_signal`] as a serve loop's graceful-shutdown
+/// future: the listener keeps accepting during the hold, so a load balancer's
+/// next `/readyz` poll fails and withdraws this node from the Anycast/ECMP set
+/// *before* the loop stops accepting — no new connection lands on a node that is
+/// about to vanish. A zero `drain_delay` flips the flag and resolves at once (the
+/// default for an embedder, so `serve`/`serve_with` keep their prior timing).
+pub async fn drain_aware_shutdown(readiness: Readiness, drain_delay: Duration) {
+    shutdown_signal().await;
+    readiness.begin_drain();
+    if !drain_delay.is_zero() {
+        tracing::info!(
+            drain_delay_s = drain_delay.as_secs(),
+            "draining: /readyz now reports 503 (not ready); holding listeners open for the drain \
+             delay so an Anycast/LB health check withdraws this node before it stops accepting \
+             connections"
+        );
+        tokio::time::sleep(drain_delay).await;
+    }
+}
+
 /// Resolve when the process receives Ctrl-C or SIGTERM, so in-flight requests
 /// can drain before exit.
 pub async fn shutdown_signal() {
@@ -3801,7 +4154,19 @@ async fn healthz(Extension(daemon): Extension<Arc<DaemonRuntime>>) -> String {
 }
 
 /// Readiness probe: `200 ready` when the metadata backend answers, else `503`.
-async fn readyz(State(deploy): State<DeployStore>) -> Response {
+///
+/// AC-1 (PLAN-anycast): a node that has begun draining (`SIGTERM`/Ctrl-C)
+/// returns `503` **before** the KV probe, so an Anycast/ECMP front-end or load
+/// balancer health-gated on `/readyz` withdraws it from rotation while its
+/// listeners are still open (the configurable drain delay). `/healthz` stays
+/// `200` throughout, so a k8s/liveness probe does not restart the draining node.
+async fn readyz(
+    State(deploy): State<DeployStore>,
+    Extension(readiness): Extension<Readiness>,
+) -> Response {
+    if readiness.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining\n").into_response();
+    }
     match deploy.ready().await {
         Ok(()) => (StatusCode::OK, "ready\n").into_response(),
         Err(err) => {
@@ -4811,9 +5176,9 @@ mod tests {
 
         let deploy_env = std::collections::BTreeMap::new();
         // One shared 2-entry pool for BOTH guests on the site.
-        let site_handlers = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([
+        let site_handlers = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([
                 (
                     "SECRET_A".to_string(),
                     "env:BOATRAMP_TEST_ALLOWLIST_A".to_string(),
@@ -4822,9 +5187,8 @@ mod tests {
                     "SECRET_B".to_string(),
                     "env:BOATRAMP_TEST_ALLOWLIST_B".to_string(),
                 ),
-            ]),
-            ..Default::default()
-        };
+            ]))
+            .build();
 
         // Guest A: allowlist grants ONLY SECRET_A → SECRET_B must be filtered out.
         let a = resolve_env(
@@ -4880,9 +5244,9 @@ mod tests {
             ("GREETING".to_string(), "hi".to_string()),
             ("OVERRIDE_ME".to_string(), "static".to_string()),
         ]);
-        let site_handlers = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([
+        let site_handlers = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([
                 // guest var <- host env var holding the value
                 (
                     "SECRET_TOKEN".to_string(),
@@ -4896,9 +5260,8 @@ mod tests {
                     "MISSING".to_string(),
                     "BOATRAMP_TEST_NOT_SET_VAR".to_string(),
                 ),
-            ]),
-            ..Default::default()
-        };
+            ]))
+            .build();
         // Single-tenant / dev: host-env secret refs are permitted (the operator
         // authors the site config), so this resolves exactly as before.
         let env = resolve_env(
@@ -4937,14 +5300,13 @@ mod tests {
         let env_source =
             boatramp_core::env::MapEnv::new().with("BOATRAMP_TEST_OTHER_TENANT_SECRET", "leak-me");
         let deploy_env = std::collections::BTreeMap::new();
-        let bare = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([(
+        let bare = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([(
                 "STOLEN".to_string(),
                 "BOATRAMP_TEST_OTHER_TENANT_SECRET".to_string(),
-            )]),
-            ..Default::default()
-        };
+            )]))
+            .build();
         let err = resolve_env(
             "evil",
             boatramp_core::project::ProjectRef::DEFAULT,
@@ -4971,14 +5333,13 @@ mod tests {
         );
 
         // The explicit `env:` scheme is refused identically.
-        let explicit = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([(
+        let explicit = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([(
                 "STOLEN".to_string(),
                 "env:BOATRAMP_TEST_OTHER_TENANT_SECRET".to_string(),
-            )]),
-            ..Default::default()
-        };
+            )]))
+            .build();
         assert!(
             resolve_env(
                 "evil",
@@ -4995,14 +5356,13 @@ mod tests {
         );
 
         // A reserved-but-unimplemented scheme is also refused (no silent fall-through).
-        let reserved = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([(
+        let reserved = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([(
                 "TOKEN".to_string(),
                 "vault:kv/data/app#token".to_string(),
-            )]),
-            ..Default::default()
-        };
+            )]))
+            .build();
         let err = resolve_env(
             "evil",
             boatramp_core::project::ProjectRef::DEFAULT,
@@ -5020,14 +5380,13 @@ mod tests {
         // The rule is provider-neutral: ANY value with a colon is a scheme, so an
         // un-enumerated one (a cloud secret manager) is refused too — never misread
         // as a bare host var literally named "aws:sm/prod/apikey".
-        let arbitrary = HandlersSiteConfig {
-            enabled: true,
-            secrets: std::collections::BTreeMap::from([(
+        let arbitrary = HandlersSiteConfig::builder()
+            .enabled(true)
+            .secrets(std::collections::BTreeMap::from([(
                 "KEY".to_string(),
                 "aws:sm/prod/apikey".to_string(),
-            )]),
-            ..Default::default()
-        };
+            )]))
+            .build();
         let err = resolve_env(
             "evil",
             boatramp_core::project::ProjectRef::DEFAULT,
@@ -5489,19 +5848,10 @@ mod tests {
     ) -> boatramp_core::compute::ObservedInstance {
         use boatramp_core::compute::{Endpoint, InstanceHandle, ReplicaPhase, Scheme, Snapshot};
         boatramp_core::compute::ObservedInstance {
-            handle: InstanceHandle {
-                project: project.into(),
-                workload: workload.into(),
-                replica: 0,
-                backend_ref: "ref-0".into(),
-            },
+            handle: InstanceHandle::new(project.into(), workload.into(), 0, "ref-0".into()),
             node: 1,
             backend: "vmm".into(),
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: host.into(),
-                port: 80,
-            },
+            endpoint: Endpoint::new(Scheme::Http, host.into(), 80),
             region: None,
             healthy,
             started_at: None,
@@ -5512,12 +5862,8 @@ mod tests {
                 boatramp_core::compute::Readiness::Starting
             },
             data_dir: None,
-            snapshot: matches!(phase, ReplicaPhase::Zero).then(|| Snapshot {
-                project: project.into(),
-                workload: workload.into(),
-                replica: 0,
-                data_ref: "snap-0".into(),
-            }),
+            snapshot: matches!(phase, ReplicaPhase::Zero)
+                .then(|| Snapshot::new(project.into(), workload.into(), 0, "snap-0".into())),
             active_spec: None,
         }
     }
@@ -5906,7 +6252,9 @@ mod tests {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                     topic: "orders/created".into(),
                     component: "consumer.wasm".into(),
@@ -5932,11 +6280,12 @@ mod tests {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".into()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".into()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -6082,7 +6431,9 @@ mod tests {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -6099,11 +6450,12 @@ mod tests {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".into()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".into()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -6464,6 +6816,167 @@ mod tests {
         );
     }
 
+    /// **Gate — retention sweep data-loss guard (v0.77.0, ROADMAP #15/#17b).** The leader's
+    /// maintenance retention sweep reclaims an UNCOVERED (true-orphan) topic's no-consumer backlog but
+    /// NEVER a COVERED (live-consumer) topic's — the sweep runs over exactly the orphan set. With an
+    /// aggressive node retention (1-byte size cap) the orphan drains in one tick; the covered topic is
+    /// never even classified as an orphan, so the sweep is never called for it.
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retention_sweep_reclaims_orphan_but_spares_the_covered_topic() {
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let (rt, deploy) = setup_consumer_topic(
+            storage,
+            kv.clone(),
+            messaging.clone(),
+            "bus:sync/{tenant}/import",
+            "loader",
+            signer.clone(),
+        )
+        .await;
+        let inner = rt.inner.clone().unwrap();
+        // Aggressive node retention (1-byte size cap) so the orphan's fresh record is reclaimed in a
+        // single tick — the default 7d/256 MiB would (correctly) leave a fresh small record alone.
+        rt.set_messaging_retention(boatramp_core::messaging::MessagingRetention {
+            retention_ms: None,
+            retention_bytes: Some(1),
+        });
+        // A COVERED topic with work (the `{tenant}` consumer drains it).
+        let acme = seal_ctx(&signer, "acme").await;
+        messaging
+            .publish_ctx("default/bus/sync/acme/import", b"ok", Some(&acme))
+            .await
+            .unwrap();
+        // An UNCOVERED (true-orphan) topic with work.
+        messaging
+            .publish("default/bus/nobody/listening", b"stuck")
+            .await
+            .unwrap();
+
+        run_ticks(&inner, &deploy, 1).await;
+
+        // The orphan WAS swept: its no-consumer backlog is reclaimed (size cap 1 hard-drops it).
+        assert_eq!(
+            messaging
+                .backlog("default/bus/nobody/listening")
+                .await
+                .unwrap(),
+            0,
+            "the orphan topic's no-consumer backlog is reclaimed by the retention sweep"
+        );
+        // The covered topic was NEVER classified as an orphan → the sweep was never called for it.
+        // (A live-consumer topic is never reclaimed — the data-loss guard.)
+        assert!(
+            !inner
+                .metrics
+                .orphaned_topics()
+                .contains_key("default/bus/sync/acme/import"),
+            "a covered (live-consumer) topic is never an orphan, so the retention sweep never \
+             touches it"
+        );
+    }
+
+    /// **Gate — subscriber-aware orphaned signal.** The orphaned-ready detector must NOT false-flag a
+    /// bus work-queue topic that IS consumed, just not by a MANIFEST consumer: a durable registered
+    /// consumer GROUP (an external SSE/WS subscriber) or a WEBHOOK SINK (a host-run pseudo-consumer).
+    /// It must STILL flag a genuinely-uncovered topic. Purely diagnostic — the signal changes, never
+    /// delivery.
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphaned_signal_is_subscriber_aware() {
+        use boatramp_core::config::WebhookSink;
+        use boatramp_core::messaging::StartPosition;
+        use boatramp_core::webhook_sink::WebhookSinkStore;
+
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        // A manifest consumer that covers ONLY `bus:sync/{tenant}/import` — none of the topics below.
+        let (rt, deploy) = setup_consumer_topic(
+            storage,
+            kv.clone(),
+            messaging.clone(),
+            "bus:sync/{tenant}/import",
+            "loader",
+            signer.clone(),
+        )
+        .await;
+        let inner = rt.inner.clone().unwrap();
+
+        // (1) Drained by a durable registered GROUP (an external SSE/WS subscriber): publish work,
+        // then register the group — backlog > 0, no manifest consumer, but a live group covers it.
+        messaging
+            .publish("default/bus/grouped-only", b"x")
+            .await
+            .unwrap();
+        assert!(
+            messaging
+                .claim_grouped(
+                    "default/bus/grouped-only",
+                    "ext-sub",
+                    StartPosition::Earliest,
+                    std::time::Duration::from_secs(30),
+                    10,
+                    5,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // (2) Drained by a WEBHOOK SINK (a host-run pseudo-consumer, never in `manifest.consumers`).
+        WebhookSinkStore::new(kv.clone())
+            .set(
+                "default",
+                &WebhookSink {
+                    name: "fulfillment".into(),
+                    topic: "webhook-drained".into(),
+                    group: String::new(),
+                    url_secret: "boatramp:url".into(),
+                    egress_allow: vec!["example.com:443".into()],
+                    sign_secret: "boatramp:sign".into(),
+                    lease_ms: None,
+                    max_attempts: None,
+                    backoff_ms: None,
+                    max_ack_pending: None,
+                },
+            )
+            .await
+            .unwrap();
+        messaging
+            .publish("default/bus/webhook-drained", b"y")
+            .await
+            .unwrap();
+
+        // (3) A truly-orphaned topic: claimable work, NO consumer of any kind.
+        messaging
+            .publish("default/bus/truly-orphaned", b"z")
+            .await
+            .unwrap();
+
+        run_ticks(&inner, &deploy, 1).await;
+        let orphaned = inner.metrics.orphaned_topics();
+
+        assert!(
+            orphaned.contains_key("default/bus/truly-orphaned"),
+            "a topic with NO consumer of any kind is still flagged: {orphaned:?}"
+        );
+        assert!(
+            !orphaned.contains_key("default/bus/grouped-only"),
+            "a topic with a live registered consumer group is NOT flagged: {orphaned:?}"
+        );
+        assert!(
+            !orphaned.contains_key("default/bus/webhook-drained"),
+            "a topic drained by a webhook sink is NOT flagged: {orphaned:?}"
+        );
+    }
+
     // ---- event-driven delivery CI-hard gates (Phase A) ---------------------
     //
     // These spin up the REAL spawned scheduler (`spawn_scheduler` → the ready-set drainer) over a
@@ -6527,7 +7040,9 @@ mod tests {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -6544,11 +7059,12 @@ mod tests {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".into()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".into()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -7136,12 +7652,9 @@ mod tests {
         ));
         let inner = rt.inner.as_ref().unwrap();
 
-        let stream = StreamConfig {
-            route: "/events/shared/:mailbox".into(),
-            topics: vec!["shared/{mailbox}/events".into()],
-            websocket: false,
-            publish_topic: None,
-            authz: Some(StreamAuthz::Scoped {
+        let stream = StreamConfig::builder("/events/shared/:mailbox")
+            .topics(vec!["shared/{mailbox}/events".into()])
+            .authz(Some(StreamAuthz::Scoped {
                 token_claims: HandlerGraphqlTokenClaims {
                     issuer: "https://idp.example".into(),
                     jwks_env: Some("IDP_JWKS".into()),
@@ -7151,8 +7664,8 @@ mod tests {
                     param: "mailbox".into(),
                     claim: "mailboxes".into(),
                 }],
-            }),
-        };
+            }))
+            .build();
         let authorize = |path: &'static str, bearer: Option<String>| {
             let stream = stream.clone();
             async move {
@@ -7286,12 +7799,9 @@ mod tests {
         ));
         let inner = rt.inner.as_ref().unwrap();
 
-        let stream = StreamConfig {
-            route: "/events/shared/:mailbox".into(),
-            topics: vec!["shared/{mailbox}/events".into()],
-            websocket: false,
-            publish_topic: None,
-            authz: Some(StreamAuthz::Scoped {
+        let stream = StreamConfig::builder("/events/shared/:mailbox")
+            .topics(vec!["shared/{mailbox}/events".into()])
+            .authz(Some(StreamAuthz::Scoped {
                 token_claims: HandlerGraphqlTokenClaims {
                     issuer: "https://idp.example".into(),
                     jwks_env: Some("IDP_JWKS".into()),
@@ -7303,8 +7813,8 @@ mod tests {
                         "SELECT 1 FROM mailbox_members WHERE mailbox = $mailbox AND subject = $sub"
                             .into(),
                 }],
-            }),
-        };
+            }))
+            .build();
         let authorize = |path: &'static str, bearer: Option<String>| {
             let stream = stream.clone();
             async move {
@@ -7351,6 +7861,280 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&sql_dir);
         println!("STREAM SQL-MEMBERSHIP OK");
+    }
+
+    /// stream-authz hardening — the GUEST-MEDIATED stream authorizer end-to-end, over the REAL invoke
+    /// runtime + a REAL compiled guest (`stream-authz.wasm`), plus the deploy-order activation gate.
+    /// Three properties, all mutation-sensitive:
+    ///
+    /// 1. **Real resolution + confinement.** `authorize_stream_topics` resolves the stream's
+    ///    `handler` (the bare top-level function name) through the invoke runtime, runs the guest,
+    ///    and CONFINES the returned topic set to the declared `topics` template. The guest returns
+    ///    three topics (`shared/abc/events`, `shared/abc/secret`, `evil/abc/events`); only the first
+    ///    matches `shared/{mailbox}/events`, so the grant is EXACTLY `["shared/abc/events"]` — the
+    ///    over-broad `secret` tail and `evil` namespace are clamped, never widened. Dropping the
+    ///    confinement filter ⇒ three topics ⇒ this assertion goes RED.
+    /// 2. **No oracle.** The guest refuses the `deny` scope with a non-2xx ⇒ the host returns the
+    ///    SAME `403` + generic body a non-member gets (no existence/authorization oracle). And a
+    ///    `token_claims`-bearing stream with NO bearer is `401` before the guest is ever invoked.
+    /// 3. **Deploy-order gate (FIX-B).** `precheck_activation` refuses to activate a stream whose
+    ///    `handler` names no resolvable top-level function (a typo, or a routed-handler name with no
+    ///    function record), with a LOUD, speaking error — not a silent per-subscribe 503. A deployed
+    ///    authorizer activates cleanly. Reverting FIX-B ⇒ the missing-authorizer manifest activates
+    ///    ⇒ this assertion goes RED.
+    ///
+    /// Not `#[ignore]`d: no libsql/socket — a wasm-engine `--lib` test runs on the normal merge gate
+    /// (and the CI `guest-mediated stream-authz` step greps `GUEST-MEDIATED STREAM-AUTHZ OK`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_mediated_stream_authz_resolves_confines_and_gates() {
+        use boatramp_core::config::{
+            DeployConfig, HandlerGraphqlTokenClaims, StreamAuthz, StreamConfig,
+        };
+        use boatramp_core::deploy::{DeployStore, Manifest, sha256_hex};
+        use boatramp_core::function::{Function, FunctionVersion, Lifecycle, Owner};
+        use boatramp_handlers::{HandlerEngine, Limits};
+        use futures::StreamExt;
+
+        // A REAL compiled guest authorizer: returns a topics JSON array keyed off the last path
+        // segment (the `{mailbox}` capture), or a 403 for the `deny` scope. Built from
+        // `examples/handlers/stream-authz` (`cargo build --release --target wasm32-wasip2`), prebuilt
+        // + committed so this runs with no wasm toolchain.
+        const STREAM_AUTHZ: &[u8] = include_bytes!("../tests/fixtures/stream-authz.wasm");
+
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(storage.clone(), kv.clone());
+
+        // Deploy the authorizer as a TOP-LEVEL function (the invoke name space — NOT a site route).
+        let hash = sha256_hex(STREAM_AUTHZ);
+        let blob: ByteStream =
+            futures::stream::once(async move { Ok(bytes::Bytes::from_static(STREAM_AUTHZ)) })
+                .boxed();
+        deploy.put_blob(&hash, blob).await.unwrap();
+        let function = Function {
+            name: "stream-authz".into(),
+            owner: Owner::Project("default".into()),
+            versions: vec![FunctionVersion {
+                id: "v1".into(),
+                component: hash.clone(),
+                created: 0,
+                lifecycle: Lifecycle::Independent,
+            }],
+            active: "v1".into(),
+            aliases: Default::default(),
+            config: Default::default(),
+        };
+        deploy
+            .put_function(ProjectRef::DEFAULT, &function)
+            .await
+            .unwrap();
+
+        let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+        let rt = HandlerRuntime::new(engine, kv, storage, None, None);
+        rt.set_invoker(deploy.clone());
+        let inner = rt.inner.as_ref().unwrap();
+
+        let stream = StreamConfig::builder("/events/shared/:mailbox")
+            .topics(vec!["shared/{mailbox}/events".into()])
+            .authz(Some(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: "stream-authz".into(),
+                max_topics_per_connection: None,
+            }))
+            .build();
+
+        // (1) Real resolution + confinement: the guest grants three topics; only the one matching the
+        // declared template survives. If the confinement filter were dropped, this would be 3 topics.
+        let (topics, _params) = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream,
+            "/events/shared/abc",
+            None,
+        )
+        .await
+        .expect("guest-mediated authz resolves + grants the in-template topic");
+        assert_eq!(
+            topics,
+            vec!["shared/abc/events".to_string()],
+            "the host CONFINES the guest's returned topics to the declared template — the \
+             out-of-template `shared/abc/secret` and `evil/abc/events` are clamped, never widened"
+        );
+
+        // (2) No oracle: the guest refuses the `deny` scope (non-2xx) ⇒ the SAME 403 + generic body a
+        // non-member gets.
+        let err = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream,
+            "/events/shared/deny",
+            None,
+        )
+        .await
+        .expect_err("a guest refusal (non-2xx) denies");
+        assert_eq!(
+            err.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "a guest refusal maps to 403"
+        );
+        let body = axum::body::to_bytes(err.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            &body[..],
+            b"not authorized for this stream scope\n",
+            "the 403 body is the generic non-member message — no existence/authorization oracle"
+        );
+
+        // (2b) A `token_claims`-bearing guest-mediated stream with NO bearer is 401 BEFORE the guest
+        // is ever invoked (the host verifies the principal first).
+        let stream_tok = {
+            let mut s = stream.clone();
+            s.authz = Some(StreamAuthz::GuestMediated {
+                token_claims: Some(HandlerGraphqlTokenClaims {
+                    issuer: "https://idp.example".into(),
+                    jwks_env: Some("IDP_JWKS".into()),
+                    ..Default::default()
+                }),
+                handler: "stream-authz".into(),
+                max_topics_per_connection: None,
+            });
+            s
+        };
+        let err = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream_tok,
+            "/events/shared/abc",
+            None,
+        )
+        .await
+        .expect_err("no bearer on a token_claims stream is refused");
+        assert_eq!(
+            err.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "no bearer ⇒ 401 before the guest runs"
+        );
+
+        // (3) Deploy-order gate (FIX-B): activating a guest-mediated stream whose `handler` names no
+        // resolvable function is refused LOUDLY — not a silent per-subscribe 503.
+        let manifest = |handler: &str| {
+            let mut s = stream.clone();
+            s.authz = Some(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: handler.into(),
+                max_topics_per_connection: None,
+            });
+            Manifest {
+                config: DeployConfig {
+                    streams: vec![s],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+        // A missing authorizer (a typo, or a routed-handler name with no function record) ⇒ refusal.
+        let refusal = rt
+            .precheck_activation(&deploy, &manifest("ghost-authz"), None, "default")
+            .await
+            .expect_err("activation refuses a stream whose authorizer is not deployed");
+        assert!(
+            refusal.contains("ghost-authz") && refusal.contains("guest_mediated"),
+            "the refusal names the missing function + the cause: {refusal}"
+        );
+        assert!(
+            refusal.contains("function deploy") || refusal.contains("deploy the authorizer"),
+            "the refusal carries deploy-order guidance: {refusal}"
+        );
+        // The deployed authorizer activates cleanly (the check is not a blanket refusal).
+        rt.precheck_activation(&deploy, &manifest("stream-authz"), None, "default")
+            .await
+            .expect("a deployed authorizer passes the activation gate");
+
+        // (3b) Whitespace consistency (review LOW): serve resolves the EXACT stored key, so a
+        // leading/trailing-whitespace handler must NOT be precheck-clean-then-serve-503. It is
+        // rejected at validate AND refused at precheck (the function is deployed as `stream-authz`,
+        // never ` stream-authz `) — the two agree with serve's exact-key lookup.
+        let padded = manifest(" stream-authz ");
+        assert!(
+            padded.config.compile_check().is_err(),
+            "a whitespace-padded guest handler is rejected at validate (not stored to 503 at serve)"
+        );
+        assert!(
+            rt.precheck_activation(&deploy, &padded, None, "default")
+                .await
+                .is_err(),
+            "precheck refuses a whitespace-padded handler too (exact-key resolve mirrors serve) — \
+             never precheck-clean-then-serve-503"
+        );
+
+        // (4) Opt-in per-connection topic cap (review N1): a cap of N enforced AFTER confinement.
+        // The guest's `count<N>` mode returns N DISTINCT in-template topics, so the confined set size
+        // is exactly N — exercising the cap boundary directly.
+        let stream_capped = {
+            let mut s = stream.clone();
+            s.authz = Some(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: "stream-authz".into(),
+                max_topics_per_connection: Some(3),
+            });
+            s
+        };
+        // (4a) cap = 3, guest returns 3 confined topics → the stream opens.
+        let (capped_ok, _p) = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream_capped,
+            "/events/shared/count3",
+            None,
+        )
+        .await
+        .expect("a confined set at the cap (3 of 3) opens");
+        assert_eq!(
+            capped_ok.len(),
+            3,
+            "the full in-template set under the cap is granted: {capped_ok:?}"
+        );
+        // (4b) cap = 3, guest returns 4 confined topics → the connection is REFUSED (loud 502, not a
+        // silent truncate). Neutering the cap check would let this OPEN with 4 topics → RED.
+        let capped_err = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream_capped,
+            "/events/shared/count4",
+            None,
+        )
+        .await
+        .expect_err("an over-cap return (4 > 3) refuses the connection");
+        assert_eq!(
+            capped_err.status(),
+            axum::http::StatusCode::BAD_GATEWAY,
+            "over-cap is a loud 502 (authorizer returned too many), not a 403 deny or a truncation"
+        );
+        // (4c) cap unset (None, the original `stream`) → a many-topic return still opens (back-compat,
+        // unlimited — existing deploys unchanged).
+        let (uncapped, _p) = crate::stream::authorize_stream_topics(
+            inner,
+            "default",
+            "streamsite",
+            &stream,
+            "/events/shared/count5",
+            None,
+        )
+        .await
+        .expect("cap None = unlimited (back-compat)");
+        assert_eq!(
+            uncapped.len(),
+            5,
+            "an unset cap grants the whole confined set: {uncapped:?}"
+        );
+
+        println!("GUEST-MEDIATED STREAM-AUTHZ OK");
     }
 
     /// libsql-backed subgraph function (`graphql-scope-probe`, whose `items` field is host-scoped via
@@ -8776,6 +9560,7 @@ mod tests {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     tenancy: None,
                     token_claims: None,
@@ -8793,7 +9578,9 @@ mod tests {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 crons: vec![CronConfig {
@@ -8816,11 +9603,12 @@ mod tests {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".into()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".into()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -8965,6 +9753,7 @@ mod tests {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     tenancy: None,
                     token_claims: None,
@@ -8982,7 +9771,9 @@ mod tests {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 crons: vec![CronConfig {
@@ -9005,11 +9796,12 @@ mod tests {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".into()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".into()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -9117,12 +9909,15 @@ mod tests {
         // The site exposes the default + two named databases — the ceiling. It declares tenancy
         // Disabled (this test is about named-sql dispatch, not tenancy) so the fail-closed
         // default posture (require a declaration) admits it.
-        let site = HandlersSiteConfig {
-            enabled: true,
-            allow_imports: vec!["sql".into(), "sql:product".into(), "sql:privileged".into()],
-            tenancy: Some(boatramp_core::tenancy::Tenancy::Disabled),
-            ..Default::default()
-        };
+        let site = HandlersSiteConfig::builder()
+            .enabled(true)
+            .allow_imports(vec![
+                "sql".into(),
+                "sql:product".into(),
+                "sql:privileged".into(),
+            ])
+            .tenancy(Some(boatramp_core::tenancy::Tenancy::Disabled))
+            .build();
         let env = std::collections::BTreeMap::new();
         let build = |imports: &[&str]| {
             let imports: Vec<String> = imports.iter().copied().map(String::from).collect();
@@ -9148,7 +9943,11 @@ mod tests {
                     &[],
                     // Outbound-TCP `egress_allowlist` (gated `wasi:sockets`): empty ⇒ deny-all.
                     &[],
+                    // DYNAMIC egress host allowlist (BR-REQ-2): empty ⇒ runtime-host path deny-all.
+                    &[],
                     // `dns-publish` writable-zone allowlist (cap-req #24 WS3): empty ⇒ deny-all.
+                    &[],
+                    // runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
                     &[],
                     // `dns-publish` NS-target allowlist (MEDIUM-3): empty ⇒ deny-all under `allowlist`.
                     &[],
@@ -9274,12 +10073,11 @@ mod tests {
             let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
             let rt = HandlerRuntime::new(engine, kv, storage, Some(sql), None);
             let inner = rt.inner.as_ref().unwrap();
-            let site = HandlersSiteConfig {
-                enabled: true,
-                allow_imports: vec!["sql".into()],
-                tenancy: Some(boatramp_core::tenancy::Tenancy::Disabled),
-                ..Default::default()
-            };
+            let site = HandlersSiteConfig::builder()
+                .enabled(true)
+                .allow_imports(vec!["sql".into()])
+                .tenancy(Some(boatramp_core::tenancy::Tenancy::Disabled))
+                .build();
             let imports = vec!["sql".to_string()];
             let env = std::collections::BTreeMap::new();
             let r = build_bindings(
@@ -9301,7 +10099,11 @@ mod tests {
                 &[],
                 // Outbound-TCP `egress_allowlist` (gated `wasi:sockets`): empty ⇒ deny-all.
                 &[],
+                // DYNAMIC egress host allowlist (BR-REQ-2): empty ⇒ runtime-host path deny-all.
+                &[],
                 // `dns-publish` writable-zone allowlist (cap-req #24 WS3): empty ⇒ deny-all.
+                &[],
+                // runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
                 &[],
                 // `dns-publish` NS-target allowlist (MEDIUM-3): empty ⇒ deny-all under `allowlist`.
                 &[],
@@ -9461,12 +10263,10 @@ mod tests {
             unscoped_writes: Vec::new(),
             on_unresolved: boatramp_core::tenancy::OnUnresolved::Deny,
         };
-        let site = HandlersSiteConfig {
-            enabled: true,
-            allow_imports: vec!["sql".into()],
-            // No site-level tenancy ceiling; the per-consumer decision is the whole story here.
-            ..Default::default()
-        };
+        let site = HandlersSiteConfig::builder()
+            .enabled(true)
+            .allow_imports(vec!["sql".into()])
+            .build();
         let imports = vec!["sql".to_string()];
         let rebuild = ConsumerRebuild {
             inner,
@@ -9483,6 +10283,7 @@ mod tests {
             blobstore_containers: &[],
             egress_allowlist: &[],
             dns_publish_zones: &[],
+            dynamic_dns_zones: &[],
             dns_publish_ns_targets: &[],
             secret_allowlist: &[],
         };

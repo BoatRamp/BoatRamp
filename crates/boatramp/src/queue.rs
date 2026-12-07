@@ -154,6 +154,28 @@ enum QueueCommand {
         /// Per-topic relaxed-durability budget override (single-node only). Omit = node default.
         #[arg(long)]
         max_unflushed: Option<usize>,
+        /// Per-topic work-queue RETENTION window, time axis (v0.77.0): a never-claimed record on a
+        /// no-consumer (orphan) topic older than this many ms is dead-lettered (recoverable). Omit =
+        /// node default (7d); `0` disables the time axis for this topic.
+        #[arg(long)]
+        retention_ms: Option<u64>,
+        /// Per-topic work-queue RETENTION cap, size axis (v0.77.0): once an orphan topic's footprint
+        /// exceeds this many bytes, its OLDEST records are hard-dropped. Omit = node default (256
+        /// MiB); `0` disables the size axis for this topic.
+        #[arg(long)]
+        retention_bytes: Option<u64>,
+        /// Background-alias scope (`{site}/{alias}`); omit for the live site.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// DESTRUCTIVELY purge an ungrouped work-queue topic — drop every live record + its payloads +
+    /// the ready marker. The recovery primitive for a work-queue topic with NO consumer (records
+    /// accumulate forever otherwise — there is no age-GC). Does NOT touch the dead-letter store (use
+    /// `dlq`) nor any consumer group's retained state. Needs `Site·Write` (site) / `Project·Admin`
+    /// (`--bus`).
+    Purge {
+        /// Consumer topic.
+        topic: String,
         /// Background-alias scope (`{site}/{alias}`); omit for the live site.
         #[arg(long)]
         alias: Option<String>,
@@ -242,7 +264,11 @@ pub enum QueueOutput {
         max_depth: Option<usize>,
         max_rate: Option<u32>,
         max_unflushed: Option<usize>,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
     },
+    /// `queue purge` — an ungrouped work-queue topic was purged (`purged` records dropped).
+    Purged { topic: String, purged: usize },
 }
 
 impl crate::output::Rendered for QueueOutput {
@@ -275,14 +301,26 @@ impl crate::output::Rendered for QueueOutput {
                 max_depth,
                 max_rate,
                 max_unflushed,
+                retention_ms,
+                retention_bytes,
             } => {
                 let fmt = |v: Option<usize>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
+                let fmt64 = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
                 writeln!(
                     w,
-                    "set policy on topic {topic:?}: max_depth={} max_rate={} max_unflushed={}",
+                    "set policy on topic {topic:?}: max_depth={} max_rate={} max_unflushed={} \
+                     retention_ms={} retention_bytes={}",
                     fmt(*max_depth),
                     max_rate.map_or_else(|| "-".to_string(), |n| n.to_string()),
                     fmt(*max_unflushed),
+                    fmt64(*retention_ms),
+                    fmt64(*retention_bytes),
+                )
+            }
+            Self::Purged { topic, purged } => {
+                writeln!(
+                    w,
+                    "purged {purged} record(s) from work-queue topic {topic:?}"
                 )
             }
         }
@@ -383,16 +421,36 @@ pub async fn run(args: QueueArgs, config: &ProjectConfig) -> Result<QueueOutput>
             max_depth,
             max_rate,
             max_unflushed,
+            retention_ms,
+            retention_bytes,
             alias,
         } => {
             let scope = queue_scope(args.bus, &site, alias.as_deref())?;
-            cp.set_topic_policy(scope, topic, *max_depth, *max_rate, *max_unflushed)
-                .await?;
+            cp.set_topic_policy(
+                scope,
+                topic,
+                *max_depth,
+                *max_rate,
+                *max_unflushed,
+                *retention_ms,
+                *retention_bytes,
+            )
+            .await?;
             QueueOutput::Policy {
                 topic: topic.clone(),
                 max_depth: *max_depth,
                 max_rate: *max_rate,
                 max_unflushed: *max_unflushed,
+                retention_ms: *retention_ms,
+                retention_bytes: *retention_bytes,
+            }
+        }
+        QueueCommand::Purge { topic, alias } => {
+            let scope = queue_scope(args.bus, &site, alias.as_deref())?;
+            let purged = cp.purge_work_queue(scope, topic).await?;
+            QueueOutput::Purged {
+                topic: topic.clone(),
+                purged,
             }
         }
     };

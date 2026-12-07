@@ -36,6 +36,9 @@ Read by `boatramp serve`. Each maps to a `serve.*` field in
 | `BOATRAMP_HTTP_REDIRECT_ADDR` | In a TLS mode, a second plain-HTTP listener that 308-redirects to HTTPS (e.g. `0.0.0.0:80`). |
 | `BOATRAMP_PROTECT_PREVIEWS` | Require a valid token to view deployment previews. |
 | `BOATRAMP_LOG_FORMAT` | `json` for structured logs (anything else = human-readable). |
+| `BOATRAMP_DRAIN_DELAY` | Graceful-drain hold (seconds) on `SIGTERM`/Ctrl-C before listeners close: `/readyz` flips to `503` (not `/healthz`), then the node keeps accepting for this long so an Anycast/ECMP load balancer health-gated on `/readyz` withdraws it first. Overrides `serve.drain_delay_secs`; default `5`, `0` disables the hold. Flag: `--drain-delay`. See [Anycast VIP](../how-to/anycast-vip.md). |
+| `BOATRAMP_ANYCAST_NODE_ID` | Per-node QUIC Connection-ID node id (`0`–`255`), encoded in byte 0 of every CID so an Anycast-aware L4 load balancer can steer each HTTP/3 connection back to its owning node. Overrides `serve.anycast_node_id`; unset ⇒ quinn's default random CIDs. Flag: `--anycast-node-id`. `http3` feature. See [Anycast VIP](../how-to/anycast-vip.md#http3-over-anycast-quic). |
+| `BOATRAMP_HTTP3_ADVERTISE` | Advertise HTTP/3 to clients via `Alt-Svc`. Overrides `serve.http3_advertise`; default `true`. Set `false` behind a plain Anycast VIP with no QUIC-aware CID steering so clients stay on HTTP/2 over TCP. Flag: `--http3-advertise`. `http3` feature. |
 
 ### Upload limits
 
@@ -124,7 +127,8 @@ over its file value; an unset one defers to the file/default). See
 | `BOATRAMP_COMPUTE_BRIDGE` | `compute.bridge` | Bridge the container veths / VM taps attach to (default `br-boatramp`). |
 | `BOATRAMP_COMPUTE_SUBNET` | `compute.subnet` | Guest IP subnet (default `10.0.0.0/24`). |
 | `BOATRAMP_COMPUTE_VCPUS` | `compute.vcpus` | vCPUs advertised as schedulable (`0` = detect from the host). |
-| `BOATRAMP_COMPUTE_MEM_MIB` | `compute.mem_mib` | Memory (MiB) advertised as schedulable (`0` = a 1 GiB default). |
+| `BOATRAMP_COMPUTE_MEM_MIB` | `compute.mem_mib` | Memory (MiB) advertised as schedulable (`0` = auto-detect the host/cgroup total minus `mem_reserve_mib`). |
+| `BOATRAMP_COMPUTE_MEM_RESERVE_MIB` | `compute.mem_reserve_mib` | OS + boatramp memory headroom (MiB) held back when `mem_mib` auto-detects (`0` = larger of 1 GiB or 6.25%). |
 | `BOATRAMP_COMPUTE_REGION` | `compute.region` | This node's region tag for nearest-replica routing. |
 | `BOATRAMP_COMPUTE_SQL_SHIM_URL` | `compute.sql_shim_url` | Guest-reachable base URL of the compute SQL shim (enables a workload's `--bind sql`). |
 | `BOATRAMP_COMPUTE_BLOB_SHIM_URL` | `compute.blob_shim_url` | Guest-reachable base URL of the compute blob shim (enables a workload's `--bind blob`). |
@@ -138,6 +142,8 @@ over its file value; an unset one defers to the file/default). See
 | `BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS` | `compute.kernel_signing_pubkeys` | Comma-separated `<alg>:<hex>` kernel-signing trust anchors (replaces, not appends to, the defaults). |
 | `BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES` | `compute.kernel_allowed_hashes` | Comma-separated sha256-hex allow-list of kernel content hashes (replaces the defaults). |
 | `BOATRAMP_COMPUTE_INTERNAL_DNS` | `compute.internal_dns` | Run the per-project internal DNS resolver on the bridge gateway so a guest resolves a sibling workload by name (default `true`; Linux + container backend). See [internal name resolution](../how-to/compute.md#reach-a-sibling-workload-by-name-internal-dns). |
+| `BOATRAMP_COMPUTE_REDACT_GUEST_LOG_SECRETS` | `compute.redact_guest_log_secrets` | Redact a workload's secret-sourced env values from the forwarded guest-log stream (file sink + `boatramp::guest` tracing), by provenance (default `true`). Node-global System·Admin opt-out — never tenant-reachable. See [Guest-log secret redaction](../how-to/compute.md#guest-log-secret-redaction). |
+| `BOATRAMP_COMPUTE_ALLOW_PER_PROJECT_REDACTION_OVERRIDE` | `compute.allow_per_project_redaction_override` | Admit a per-project guest-log redaction opt-out (default `false`). When off, a project's stored opt-out (`PUT /api/compute/log-redaction/<project>`) is ignored and redaction follows the node default; when on, a project that opted out forwards its guest logs unredacted (that project only). A per-project opt-out can only disable redaction, never re-enable it past a node-global off. Node-global System·Admin — never tenant-reachable. See [Guest-log secret redaction](../how-to/compute.md#guest-log-secret-redaction). |
 | `BOATRAMP_COMPUTE_DNS_UPSTREAM` | `compute.dns_upstream` | Upstream resolver (`host:port`) the internal DNS forwards external names to (default `1.1.1.1:53`). |
 | `BOATRAMP_COMPUTE_DNS_DOMAIN` | `compute.dns_domain` | Internal DNS suffix names live under, `<workload>.<project>.<domain>` (default `boatramp.internal`). |
 | `BOATRAMP_COMPUTE_BACKEND` | `compute.backend` | Compute-backend selection (mailroom #26). `kubernetes` pins the [Kubernetes backend](../how-to/compute.md#the-kubernetes-backend-boatramp-on-k8s) (managed compute as native k8s `StatefulSet`/`Service`/`PVC` via the in-cluster API) and suppresses the capability-detected docker / native-container / VMM backends — for boatramp running AS a pod. Unset (default) keeps capability detection but still **auto-detects** an in-cluster environment and defaults to the Kubernetes backend there. Only effective with the `k8s-backend` feature. |
@@ -176,8 +182,10 @@ See [boatramp.cfg](./boatramp-cfg.md) and
 | `BOATRAMP_SECURITY_ALLOW_GUEST_SELF_EGRESS` | `overrides.allow_guest_self_egress` | Permit a guest's outbound `wasi:http` to reach this instance's own serve socket. |
 | `BOATRAMP_SECURITY_ALLOW_GUEST_EGRESS_EXTRA_CA` | `overrides.allow_guest_egress_extra_ca` | Permit the guest egress TLS client to trust an operator-supplied extra CA (`BOATRAMP_GUEST_EGRESS_EXTRA_CA_FILE`) on top of the webpki roots. Widens trust, never bypasses verification. Off under `multi-tenant`. |
 | `BOATRAMP_SECURITY_ALLOW_GUEST_TCP_EGRESS` | `overrides.allow_guest_tcp_egress` | Permit a guest's gated `wasi:sockets` to open a host-mediated outbound TCP `connect`, and a guest's `dns-resolve` to resolve MX/addresses. Off under `multi-tenant`. |
+| `BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_EGRESS` | `overrides.allow_guest_dynamic_egress` | Permit a guest's host-mediated `tcp-egress` `connect-tls` to a **runtime-resolved host** validated by NAME against a per-component `dynamic_egress_hosts` glob allowlist (e.g. a per-tenant OIDC issuer). HTTPS-only, SSRF-floored, DNS-rebind-choked, deny-by-default. Off under `multi-tenant`; independent of `allow_guest_tcp_egress`. |
 | `BOATRAMP_SECURITY_ALLOW_GUEST_TCP_LISTENER` | `overrides.allow_guest_tcp_listener` | Permit a host-owned inbound-TCP listener (`[serve.listeners.<name>]`) to dispatch an accepted connection to a guest. Off under `multi-tenant`. |
 | `BOATRAMP_SECURITY_ALLOW_GUEST_DNS_PUBLISH` | `overrides.allow_guest_dns_publish` | Permit a guest's `dns-publish` capability to WRITE DNS records through a host-held provider credential (cap-req #24). **Off in every built-in profile.** |
+| `BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_DNS_PUBLISH` | `overrides.allow_guest_dynamic_dns_publish` | Permit a guest to register a RUNTIME, host-sealed, per-tenant DNS-write credential and route `dns-publish` writes through it (cap-req #31). **Off under `multi-tenant`**, on under `single-tenant`/`dev`. Still fenced by the per-component `dynamic_dns_zones` allowlist + the resolved tenant + a `[secrets]` envelope. Independent of `allow_guest_dns_publish`. |
 | `BOATRAMP_SECURITY_GUEST_DNS_PUBLISH_NS` | `overrides.guest_dns_publish_ns` | Posture for a guest's sub-zone `NS` delegation via `dns-publish`: `none` (refuse all, `multi-tenant` default), `allowlist` (only a `dns_publish_ns_targets`-listed target, `single-tenant` default), or `any` (`dev` default). |
 | `BOATRAMP_SECURITY_MAX_HANDLER_BLOB_BYTES` | `overrides.max_handler_blob_bytes` | Cap on handler blobstore host reads/ranges/copies (`0` = unlimited). |
 | `BOATRAMP_SECURITY_MAX_COMPONENT_BYTES` | `overrides.max_component_bytes` | Cap on a Wasm component blob (`0` = unlimited). |
@@ -191,6 +199,7 @@ See [boatramp.cfg](./boatramp-cfg.md) and
 | `BOATRAMP_SECURITY_RATELIMIT_FAIL_OPEN` | `overrides.ratelimit_fail_open` | Fail **open** instead of closed when the rate-limit KV is unreadable. |
 | `BOATRAMP_SECURITY_ALLOW_IMPLICIT_ROUTING` | `overrides.allow_implicit_routing` | Resolve an unmatched `Host` to a site without an explicit domain registration. |
 | `BOATRAMP_SECURITY_REQUIRE_POP` | `overrides.require_pop` | Require every token to be `cnf`-bound and PoP-proven fleet-wide. |
+| `BOATRAMP_SECURITY_REQUIRE_CHANNEL_BOUND_TOKENS` | `overrides.require_channel_bound_tokens` | Require every token to be channel-bound to its holder (`cnf`) key over mutual-RPK TLS (`--tls rpk`); a plain or unbound-channel token is refused. See [bootstrap TLS](../how-to/bootstrap-tls.md). |
 | `BOATRAMP_SECURITY_REQUIRE_DOMAIN_VERIFICATION` | `overrides.require_domain_verification` | Refuse to serve a non-local `Host` that isn't a verified, attached virtualhost. |
 | `BOATRAMP_SECURITY_ALLOW_ENV_SECRET_REFS` | `overrides.allow_env_secret_refs` | Permit a handler's / function's `secrets` map to name a bare / `env:`-scheme reference into the serve process's own environment. Off under `multi-tenant`. |
 | `BOATRAMP_SECURITY_REQUIRE_TENANCY_DECLARATION` | `overrides.require_tenancy_declaration` | Require every `sql`/`orm`-opening component to make an explicit in-site tenancy decision (`disabled` or `scoped`). On under `multi-tenant`. |
@@ -325,7 +334,7 @@ only — are env-settable too, so wildcard DNS-01 can be configured with no conf
 | --- | --- | --- |
 | `BOATRAMP_TLS` | `--tls` | Listener TLS mode: `off` (default), `custom`, `acme`, `acme-dns`, `rpk`. Use `acme-dns` for wildcard certs. |
 | `BOATRAMP_ACME_DOMAINS` | `--acme-domain` | Comma-separated domains to certify. An explicit wildcard (`*.example.com`) is issued via DNS-01. |
-| `BOATRAMP_ACME_DNS_PROVIDER` | `--acme-dns-provider` | DNS-01 provider: `manual`, `cloudflare`, `route53`, `oci`, `digitalocean`, `hetzner`, `ns1`, `dnsimple`, `gcp`, `azure`, `akamai`. |
+| `BOATRAMP_ACME_DNS_PROVIDER` | `--acme-dns-provider` | DNS-01 provider: `manual`, `cloudflare`, `route53`, `oci`, `digitalocean`, `hetzner`, `ns1`, `dnsimple`, `gcp`, `azure`, `akamai`, `gandi`, `rfc2136`. |
 | `BOATRAMP_ACME_CONTACT` | `--acme-contact` | Contact email for the ACME account. |
 | `BOATRAMP_ACME_DIRECTORY` | `--acme-directory` | ACME directory URL (default Let's Encrypt production). |
 | `BOATRAMP_ACME_CACHE` | `--acme-cache` | Certificate cache directory (default `./data/acme`). |
@@ -343,6 +352,30 @@ only — are env-settable too, so wildcard DNS-01 can be configured with no conf
 An **exact** host (an apex/`www`/`console` site or cert) always wins over a wildcard,
 in both host→site routing and SNI cert selection — so `*.example.com` never shadows a
 declared exact host.
+
+### On-demand TLS (`[serve.on_demand_tls]`)
+
+Env parity for the on-demand per-SNI issuer (**Concept 2** — issuing **other** tenant
+domains' certs, distinct from the node's own `--acme-domain` cert). The `serve` segment
+is dropped (like `[serve.alerts]`). Previously file-only; now every scalar is
+env-settable. See [`serve.on_demand_tls`](./boatramp-cfg.md#serveon_demand_tls).
+
+| Variable | Description |
+| --- | --- |
+| `BOATRAMP_ON_DEMAND_TLS_ENABLED` | Master toggle for the on-demand engine (default off). |
+| `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` | Challenge: `tls-alpn-01` (default) or `dns-01`. |
+| `BOATRAMP_ON_DEMAND_TLS_DIRECTORY_URL` | ACME directory URL (default Let's Encrypt production). |
+| `BOATRAMP_ON_DEMAND_TLS_CONTACT_EMAIL` | ACME account contact email. |
+| `BOATRAMP_ON_DEMAND_TLS_MAX_INFLIGHT` | Max concurrent in-flight issuances (default 4). |
+| `BOATRAMP_ON_DEMAND_TLS_NEGATIVE_TTL_SECS` | How long a refused/failed SNI is negatively cached (default 300). |
+| `BOATRAMP_ON_DEMAND_TLS_RATE_LIMIT_PER_HOUR` | Max CA orders per rolling hour (default 50; `0` ⇒ unlimited). |
+| `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS` | DNS-01 only: max seconds to wait for the `_acme-challenge` TXT to become visible (default 45). |
+| `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS` | DNS-01 only: how often (seconds) to re-check DNS while waiting (default 2). |
+
+The per-control-plane-domain challenge override
+([`serve.control_plane_tls`](./boatramp-cfg.md#servecontrol_plane_tls), **Concept 1**) is
+**file-only** — like [`serve.dns_providers`](./boatramp-cfg.md#servedns_providers), it is
+not env-settable.
 
 ## DNS provider credentials
 

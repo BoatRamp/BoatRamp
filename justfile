@@ -214,6 +214,11 @@ clean:
 # Publish the docs to the live boatramp instance + purge the Cloudflare cache.
 # Content-only (no image rebuild). Needs `boatramp` on PATH and BOATRAMP_TOKEN in
 # the env; CF_ZONE_ID + CF_PURGE_TOKEN enable the purge (skipped if unset).
+#
+# NOTE: as of the `deploy-docs` job in `.github/workflows/release.yml`, the live
+# docs are published AUTOMATICALLY at the end of every `vX.Y.Z` release (and can be
+# re-run on demand via that workflow's `deploy_docs` dispatch). This recipe is now
+# just the LOCAL/manual escape hatch — the release pipeline is the source of truth.
 deploy-docs server="https://docs.boatramp.dev" site="docs":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -287,7 +292,7 @@ bump-version version:
 
 # The workspace crates in dependency (publish) order — leaf crates first, so each
 # crate's internal deps are already on crates.io by the time it publishes.
-crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-server boatramp-node boatramp"
+crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
 
 # Dry-run the release packaging of every workspace crate (no upload). `cargo` can't
 # validate a dependent crate until its internal deps are actually on crates.io, so

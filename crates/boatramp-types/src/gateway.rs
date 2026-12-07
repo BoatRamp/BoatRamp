@@ -205,27 +205,38 @@ pub enum GatewayResolution<'a> {
     Matched(GatewayMatch<'a>),
 }
 
-/// Resolve `path` against the merged project+site gateway with **operator precedence** (RESTRICTION
-/// 2), the **reserved-path hijack guard** (RESTRICTION 2), and **reference opacity** (RESTRICTION 3).
+/// Resolve a request against the merged project+site gateway with **operator precedence**
+/// (RESTRICTION 2), the **reserved-path hijack guard** (RESTRICTION 2), and **reference opacity**
+/// (RESTRICTION 3).
+///
+/// Two path frames are threaded in so a tenant-controlled `base_path` sub-path mount can never shift
+/// the frame the operator tier is judged in (the cross-tier routing-integrity fix): `operator_path`
+/// is the **full external** request path the operator's routes/reserved-paths own (the root URL
+/// space), and `project_path` is the **base-stripped** app-relative path the project/app-author tier
+/// and the rest of the pipeline serve. Without a mount the caller passes the same value for both, so
+/// behavior is byte-for-byte unchanged.
 ///
 /// Order:
-/// 1. **Operator routes first.** A matching `site` route wins (operator may serve any path, incl. a
-///    reserved one — the operator owns it). Its upstream resolves against `site.upstreams`.
-/// 2. **Reserved paths bar the project tier.** If no operator route matched and `path` falls under any
-///    `site.reserved_paths` glob, the project tier may not serve it → `NoMatch` (falls through to
-///    normal serving; a tenant route can never capture a reserved path).
-/// 3. **Project routes.** The first matching `project` route resolves its upstream name in the merged
-///    namespace: a `project`-declared upstream (→ [`GatewayTier::Project`]) first, else a `shared`
-///    `site` upstream (→ a reference: [`GatewayTier::Operator`], `via_reference = true`, the site
-///    struct returned opaquely). A name that is neither ⇒ `UnknownUpstream` (deny-by-default).
+/// 1. **Operator routes first.** A matching `site` route (against `operator_path`) wins — the
+///    operator may serve any path, incl. a reserved one, because the operator owns the root space and
+///    a tenant mount cannot shadow it. Its upstream resolves against `site.upstreams`.
+/// 2. **Reserved paths bar the project tier.** If no operator route matched and `operator_path` falls
+///    under any `site.reserved_paths` glob, the project tier may not serve it → `NoMatch` (falls
+///    through to normal serving; a tenant route can never capture a reserved path, mount or not).
+/// 3. **Project routes.** The first matching `project` route (against `project_path`) resolves its
+///    upstream name in the merged namespace: a `project`-declared upstream (→ [`GatewayTier::Project`])
+///    first, else a `shared` `site` upstream (→ a reference: [`GatewayTier::Operator`],
+///    `via_reference = true`, the site struct returned opaquely). A name that is neither ⇒
+///    `UnknownUpstream` (deny-by-default).
 pub fn resolve_gateway<'a>(
     project: Option<&'a GatewayConfig>,
     site: Option<&'a GatewayConfig>,
-    path: &str,
+    operator_path: &str,
+    project_path: &str,
 ) -> GatewayResolution<'a> {
-    // 1. Operator routes take precedence.
+    // 1. Operator routes take precedence — matched in the FULL external frame the operator owns.
     if let Some(site) = site
-        && let Some(route) = site.match_route(path)
+        && let Some(route) = site.match_route(operator_path)
     {
         return match site.upstreams.get(&route.upstream) {
             Some(up) => GatewayResolution::Matched(GatewayMatch {
@@ -245,10 +256,11 @@ pub fn resolve_gateway<'a>(
         return GatewayResolution::NoMatch;
     };
 
-    // 2. A reserved path is never served by a project route (operator territory) — structural, so a
-    //    bypassed declare-time check still cannot let a tenant capture it. MUTATION SEAM
-    //    (`skip_reserved`): neuter this guard ⇒ a project route captures a reserved path ⇒ the CI
-    //    gate's "reserved path not captured" assertion goes RED.
+    // 2. A reserved path is never served by a project route (operator territory) — checked in the
+    //    FULL external frame, so a tenant `base_path` mount can't strip a reserved path out from
+    //    under the guard. Structural, so a bypassed declare-time check still cannot let a tenant
+    //    capture it. MUTATION SEAM (`skip_reserved`): neuter this guard ⇒ a project route captures a
+    //    reserved path ⇒ the CI gate's "reserved path not captured" assertion goes RED.
     if gateway_mutation().as_deref() != Some("skip_reserved")
         && let Some(site) = site
         && site.reserved_paths.iter().any(|r| {
@@ -258,15 +270,15 @@ pub fn resolve_gateway<'a>(
             // by NOT routing — the safe direction there.) `validate_site_gateway` rejects a bad glob
             // at the config write; this is the serve-time backstop.
             Pattern::compile(r)
-                .map(|p| p.is_match(path))
+                .map(|p| p.is_match(operator_path))
                 .unwrap_or(true)
         })
     {
         return GatewayResolution::NoMatch;
     }
 
-    // 3. Project routes, resolved in the merged namespace.
-    if let Some(route) = project.match_route(path) {
+    // 3. Project routes, resolved in the merged namespace — matched in the base-stripped app frame.
+    if let Some(route) = project.match_route(project_path) {
         if let Some(up) = project.upstreams.get(&route.upstream) {
             return GatewayResolution::Matched(GatewayMatch {
                 tier: GatewayTier::Project,
@@ -297,10 +309,127 @@ pub fn resolve_gateway<'a>(
     GatewayResolution::NoMatch
 }
 
+/// Reject an upstream that sets BOTH a fixed `host_header` and `preserve_host` — the two are
+/// mutually exclusive `Host`-forwarding choices and setting both is ambiguous. Both tiers enforce
+/// this so neither an imperative mutation, a declarative `apply`, nor a deploy bundle can persist the
+/// contradiction.
+fn check_host_forward(name: &str, up: &Upstream) -> Result<(), crate::ConfigError> {
+    if up.host_header.is_some() && up.preserve_host {
+        return Err(crate::ConfigError::parse(format!(
+            "gateway upstream `{name}` sets both `host_header` (a fixed Host override) and \
+             `preserve_host` (forward the client's Host) — they are mutually exclusive; set one"
+        )));
+    }
+    Ok(())
+}
+
+/// The minimum **effective** buffering throughput floor, in bytes per second. A configured
+/// [`Upstream::buffer_min_rate_bytes_per_sec`] below this is treated as *near-disabling* the floor:
+/// at such a trickle the floor can no longer meaningfully cut a slow-loris (a 1 B/s "floor" lets a
+/// ~1 B/s drip pass for years), so disabling OR near-disabling it requires an explicit positive
+/// absolute ceiling — see [`check_upstream_buffering`]. The server default floor (1 KiB/s) is far
+/// above this, so an unset floor never trips the rule.
+const MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC: u64 = 64;
+
+/// Reject a nonsensical request-buffering config so a declarative `apply` / deploy bundle cannot
+/// persist one (the CLI's `requires` already screens its own path). A `max_buffer_bytes` without
+/// `buffer_requests` is a dangling knob (the body is never buffered, so the cap means nothing), and a
+/// zero cap would `413` every length-unknown body — both are operator mistakes, caught at declare.
+fn check_upstream_buffering(name: &str, up: &Upstream) -> Result<(), crate::ConfigError> {
+    if up.max_buffer_bytes.is_some() && !up.buffer_requests {
+        return Err(crate::ConfigError::parse(format!(
+            "gateway upstream `{name}` sets `max_buffer_bytes` without `buffer_requests` — the cap \
+             only applies when request buffering is enabled; set `buffer_requests: true` or drop it"
+        )));
+    }
+    if up.max_buffer_bytes == Some(0) {
+        return Err(crate::ConfigError::parse(format!(
+            "gateway upstream `{name}` sets `max_buffer_bytes: 0` — a zero cap rejects every \
+             buffered body with 413; set a positive cap or leave it unset for the default"
+        )));
+    }
+    // The buffering timeouts/rate knobs only apply when buffering is on — a value set without
+    // `buffer_requests` is a dangling knob, caught at declare. (`buffer_min_rate_bytes_per_sec: 0`
+    // is a meaningful value — it DISABLES the throughput floor — so only its presence is screened
+    // here, not a zero; the zero-is-nonsensical screen below is for the knobs where zero is a
+    // mistake.)
+    for (field, present) in [
+        (
+            "buffer_read_timeout_ms",
+            up.buffer_read_timeout_ms.is_some(),
+        ),
+        (
+            "buffer_min_rate_bytes_per_sec",
+            up.buffer_min_rate_bytes_per_sec.is_some(),
+        ),
+        (
+            "buffer_min_rate_window_ms",
+            up.buffer_min_rate_window_ms.is_some(),
+        ),
+        (
+            "buffer_total_timeout_ms",
+            up.buffer_total_timeout_ms.is_some(),
+        ),
+    ] {
+        if present && !up.buffer_requests {
+            return Err(crate::ConfigError::parse(format!(
+                "gateway upstream `{name}` sets `{field}` without `buffer_requests` — the buffering \
+                 knob only applies when request buffering is enabled; set `buffer_requests: true` \
+                 or drop it"
+            )));
+        }
+    }
+    // Zero is a mistake for the read-idle timeout or the rate window (a zero read-idle 408s
+    // instantly; a zero rate-window divides nothing) — but NOT for the rate floor, where zero is the
+    // documented "disable the throughput check" value, NOR for the absolute ceiling, where zero is
+    // the documented "disable the ceiling" value (the server default ceiling is now ON at 1 h, so
+    // `0` is the opt-out).
+    for (field, value) in [
+        ("buffer_read_timeout_ms", up.buffer_read_timeout_ms),
+        ("buffer_min_rate_window_ms", up.buffer_min_rate_window_ms),
+    ] {
+        if value == Some(0) {
+            return Err(crate::ConfigError::parse(format!(
+                "gateway upstream `{name}` sets `{field}: 0` — a zero value aborts every buffered \
+                 body with 408; set a positive value or leave it unset for the default"
+            )));
+        }
+    }
+    // The throughput floor is the primary progress-based backstop. DISABLING it
+    // (`buffer_min_rate_bytes_per_sec: 0`) — or setting it so low it can no longer meaningfully cut a
+    // drip (below `MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC`, e.g. a 1 B/s "floor") — is permitted ONLY
+    // when a hard absolute ceiling is ALSO set EXPLICITLY (`buffer_total_timeout_ms` > 0). Otherwise
+    // buffering is bounded solely by the per-read idle timeout, so a client dripping one byte just
+    // inside each idle window (e.g. 1 byte / 29 s) holds a connection slot + its temp spill for years
+    // (now bounded only by the node-wide buffering-concurrency semaphore). Refuse the combination at
+    // declare: to disable OR near-disable the floor you must pin an explicit positive ceiling. This
+    // holds even when the ceiling is left unset to fall back on the default — the dangerous choice must
+    // be made explicitly, not inherited from a default that could change. (An UNSET floor — `None` —
+    // takes the server default, far above the threshold, so it never trips this rule.)
+    if matches!(up.buffer_min_rate_bytes_per_sec, Some(floor) if floor < MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC)
+        && !matches!(up.buffer_total_timeout_ms, Some(ms) if ms > 0)
+    {
+        return Err(crate::ConfigError::parse(format!(
+            "gateway upstream `{name}` disables or near-disables the buffering throughput floor \
+             (`buffer_min_rate_bytes_per_sec` below the {MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC} B/s \
+             minimum-effective floor) without a hard absolute ceiling — set a positive \
+             `buffer_total_timeout_ms` alongside it, or raise the floor to at least \
+             {MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC} B/s. A near-zero floor with the ceiling off \
+             leaves a slow drip bounded only by the per-read idle timeout, so it can hold a connection \
+             slot + its temp spill for years."
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a **site/operator** gateway: every route references a declared upstream, and every route
 /// pattern + reserved-path glob compiles. (The private-upstream trust decision is the operator's to
 /// make, bounded by the node posture at serve — not refused here.)
 pub fn validate_site_gateway(site: &GatewayConfig) -> Result<(), crate::ConfigError> {
+    for (name, up) in &site.upstreams {
+        check_host_forward(name, up)?;
+        check_upstream_buffering(name, up)?;
+    }
     for route in &site.routes {
         Pattern::compile(&route.matches)?;
         if !site.upstreams.contains_key(&route.upstream) {
@@ -355,6 +484,8 @@ pub fn validate_project_gateway(
         }
     }
     for (name, up) in &project.upstreams {
+        check_host_forward(name, up)?;
+        check_upstream_buffering(name, up)?;
         if up.shared {
             return Err(crate::ConfigError::parse(format!(
                 "project gateway upstream `{name}` sets `shared` — only a site/operator upstream may \
@@ -584,6 +715,18 @@ pub struct Upstream {
     /// Override the `Host` header sent upstream (many internal apps vhost).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_header: Option<String>,
+    /// Forward the client's **original inbound `Host`** to the upstream unchanged, for a backend
+    /// that virtual-host-routes by the real request domain (e.g. one loopback origin fronting many
+    /// published domains). Opt-in; the DEFAULT (false) is unchanged — the `Host` is rewritten to the
+    /// upstream's own authority. Mutually exclusive with a fixed `host_header` (both set is a config
+    /// error, rejected by [`validate_site_gateway`] + refused at the CLI). SECURITY: this only
+    /// chooses the `Host` *header value* forwarded to the already-resolved, operator-declared target
+    /// — it never influences which upstream is dialed (the dial address is pinned from the configured
+    /// `target`, not from any request header), so it cannot be turned into SSRF or cross-upstream
+    /// confusion. It does forward a client-controllable value to the backend, which is the operator's
+    /// explicit per-upstream choice.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preserve_host: bool,
     /// Strip this path prefix before forwarding (publish `/app/*` → upstream `/`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<String>,
@@ -604,6 +747,85 @@ pub struct Upstream {
     /// memory-tight node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_buffer_bytes: Option<u64>,
+    /// **Buffer a length-unknown request body before forwarding** (Caddy's `request_buffers`
+    /// parity). OFF by default — a request body that arrives with no declared `Content-Length`
+    /// (an HTTP/2 `END_STREAM`-delimited body, or an inbound `Transfer-Encoding: chunked` body)
+    /// is forwarded to the upstream `chunked`, which is correct for every well-behaved backend.
+    /// A few backends REJECT a chunked upload: a Docker/OCI **container registry** (Gitea,
+    /// Harbor, Distribution) answers `400 missing content-length header` on a blob `PUT`, so the
+    /// edge cannot front a registry over HTTP/2. Set this to `true` on *only* such an upstream and
+    /// the forward leg instead reads the whole body to a bounded temp file, establishes its length,
+    /// and forwards it with a `Content-Length`. A body that arrives WITH a declared length is never
+    /// buffered (it already forwards fixed-length), so this changes nothing for it.
+    ///
+    /// SECURITY / DoS: the body is spilled to a **per-request, unnamed temp file** (no reachable
+    /// path), bounded by [`Upstream::max_buffer_bytes`] — a body exceeding the bound is rejected
+    /// `413 Payload Too Large`, so buffering can never grow memory unbounded or fill the disk. The
+    /// temp file is reclaimed on every exit path (success, 413, error, panic). Leave it OFF
+    /// (default) unless a specific upstream's backend needs it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub buffer_requests: bool,
+    /// Hard cap (bytes) on a buffered request body when [`Upstream::buffer_requests`] is set: a
+    /// body exceeding it is rejected `413 Payload Too Large` rather than spilled further. `None` →
+    /// the server default (1 GiB). Size it to the operator's largest expected length-unknown
+    /// upload (a registry layer) AND the spill store's free space × the expected concurrency —
+    /// each in-flight buffered upload holds up to this much temp space. Ignored unless
+    /// `buffer_requests` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_buffer_bytes: Option<u64>,
+    /// With [`Upstream::buffer_requests`]: the **read-idle timeout** (ms) while buffering a
+    /// length-unknown body — the longest a single inbound body read may stall before buffering is
+    /// aborted with `408 Request Timeout`. `None` → the server default (30 s). This bounds the
+    /// inbound body read, which `request_timeout_ms` does NOT (that wraps only the upstream write +
+    /// response head, after buffering); without it a stalled upload pins a connection slot + its
+    /// temp file. A legitimate upload streams body bytes continuously and never idles this long.
+    /// Ignored unless `buffer_requests` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_read_timeout_ms: Option<u64>,
+    /// With [`Upstream::buffer_requests`]: the **minimum sustained inbound throughput** (bytes per
+    /// second) a length-unknown body must maintain while buffering — if the body's average rate over
+    /// a trailing [`Upstream::buffer_min_rate_window_ms`] window falls below this floor, buffering is
+    /// aborted with `408 Request Timeout`. `None` → the server default (1 KiB/s); `Some(0)` →
+    /// **disabled**, and a positive value below the 64 B/s minimum-effective floor is treated as
+    /// *near-disabling* (too low to cut a drip) — both are permitted ONLY alongside an explicit
+    /// positive [`Upstream::buffer_total_timeout_ms`] ceiling (declare-time validation refuses
+    /// disabling or near-disabling the floor without a hard ceiling, which would otherwise leave
+    /// buffering bounded only by the per-read idle timeout). This is the throughput-aware backstop
+    /// that
+    /// [`Upstream::buffer_read_timeout_ms`] cannot provide: a slow-loris that trickles just often
+    /// enough to keep resetting the read-idle timer never idles, but it also cannot sustain the floor,
+    /// so the rate check cuts it — while a steadily-progressing upload of ANY total size, however
+    /// large, completes as long as it clears the floor (unlike a flat wall-clock cap, which falsely
+    /// 408s a slow-but-progressing large upload). Set the floor well below any legitimate client's
+    /// rate and well above a drip (the 1 KiB/s default is ~7× below dial-up yet far above a
+    /// byte-trickle). Ignored unless `buffer_requests` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_min_rate_bytes_per_sec: Option<u64>,
+    /// With [`Upstream::buffer_requests`]: the trailing **window** (ms) over which
+    /// [`Upstream::buffer_min_rate_bytes_per_sec`] is averaged. `None` → the server default (30 s).
+    /// A longer window tolerates burstier uploads (a pause followed by a catch-up burst averages
+    /// out); a shorter one reacts to a rate drop sooner. Ignored unless `buffer_requests` is set, or
+    /// when the throughput floor is disabled (`buffer_min_rate_bytes_per_sec: 0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_min_rate_window_ms: Option<u64>,
+    /// With [`Upstream::buffer_requests`]: the **absolute whole-phase wall-clock ceiling** (ms) — a
+    /// hard upper bound on how long buffering one body may run end-to-end, regardless of throughput,
+    /// as defense-in-depth. `None` → the server default (**1 hour, ON**); `Some(0)` → **disabled**
+    /// (no ceiling — the opt-out); `Some(ms)` → a ceiling of that many ms. The default is ON because
+    /// the throughput floor alone leaves a residual gap: a client dripping just over the floor clears
+    /// the rate check and never idles, so with no ceiling it could hold a slot + up to
+    /// `max_buffer_bytes` of spill for ~`max_buffer_bytes / buffer_min_rate_bytes_per_sec` (≈ 12 days
+    /// at the 1 GiB + 1 KiB/s defaults). The 1 h default is anchored to a realistic minimum rate
+    /// (~291 KiB/s to fill 1 GiB in an hour), well below any real upload, so it does not false-`408`
+    /// a legitimate push. This is NOT the primary slow-client guard (the throughput floor is); it is
+    /// a blunt per-connection time bound. Set it HIGH enough never to cut a legitimate upload — at
+    /// the floor rate a body up to `max_buffer_bytes` can legitimately take a long time, so a ceiling
+    /// below `max_buffer_bytes / buffer_min_rate_bytes_per_sec` risks a false `408`. **Disabling it
+    /// (`0`)** re-exposes the drip-holds-a-slot window, so it is permitted only when the throughput
+    /// floor stays ON (declare-time validation refuses "floor disabled + ceiling off"). Ignored
+    /// unless `buffer_requests` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_total_timeout_ms: Option<u64>,
     /// Header rewrites applied to the request before forwarding.
     #[serde(skip_serializing_if = "HeaderOps::is_empty")]
     pub header_up: HeaderOps,
@@ -729,7 +951,36 @@ impl Default for Discovery {
     }
 }
 
+/// How the forwarded request's `Host` header is chosen for an upstream — the single source of truth
+/// for the precedence, so every forward path (userspace TCP / unix / upgrade + the splice fast-path)
+/// agrees by construction and the rule can never drift between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostForward<'a> {
+    /// No operator choice: rewrite `Host` to the upstream's own authority (the default, unchanged).
+    UpstreamAuthority,
+    /// Forward this fixed, operator-configured value (`host_header`).
+    Fixed(&'a str),
+    /// Forward the client's original inbound `Host` unchanged (`preserve_host`).
+    PreserveClient,
+}
+
 impl Upstream {
+    /// Decide how this upstream's forwarded `Host` is chosen (see [`HostForward`]). Precedence: a
+    /// fixed `host_header` wins (a config with both it and `preserve_host` is rejected at
+    /// validate/CLI time, so this precedence is only a defensive tiebreak), else `preserve_host`
+    /// forwards the client's own `Host`, else the upstream authority (default).
+    ///
+    /// This is deliberately NOT a routing input: it is read only on the *forward* leg, after the
+    /// site/route match has already been decided on the client's verified `Host` → domain. So no
+    /// `Host`/`host_header` value can ever change which site or upstream a request resolves to.
+    pub fn host_forward(&self) -> HostForward<'_> {
+        match (self.host_header.as_deref(), self.preserve_host) {
+            (Some(v), _) => HostForward::Fixed(v),
+            (None, true) => HostForward::PreserveClient,
+            (None, false) => HostForward::UpstreamAuthority,
+        }
+    }
+
     /// The static backend list: the `targets` pool if non-empty, else the single
     /// `target` if set, else empty. (DNS-discovered backends are resolved
     /// separately by the serving layer; see `discover`.)
@@ -915,6 +1166,258 @@ mod tests {
     }
 
     #[test]
+    fn buffer_requests_round_trips_and_default_off_is_byte_identical() {
+        // A buffering upstream round-trips with its bound + its read-idle timeout, throughput
+        // floor + window, and the optional absolute ceiling.
+        let up = Upstream {
+            target: "http://registry.internal:3000".into(),
+            buffer_requests: true,
+            max_buffer_bytes: Some(2 * 1024 * 1024 * 1024),
+            buffer_read_timeout_ms: Some(15_000),
+            buffer_min_rate_bytes_per_sec: Some(4096),
+            buffer_min_rate_window_ms: Some(20_000),
+            buffer_total_timeout_ms: Some(300_000),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&up).unwrap();
+        assert_eq!(serde_json::from_str::<Upstream>(&json).unwrap(), up);
+        assert!(json.contains("\"buffer_requests\":true"));
+        assert!(json.contains("\"max_buffer_bytes\":2147483648"));
+        assert!(json.contains("\"buffer_read_timeout_ms\":15000"));
+        assert!(json.contains("\"buffer_min_rate_bytes_per_sec\":4096"));
+        assert!(json.contains("\"buffer_min_rate_window_ms\":20000"));
+        assert!(json.contains("\"buffer_total_timeout_ms\":300000"));
+
+        // A disabled throughput floor (`0`) round-trips as the explicit value (it is NOT skipped —
+        // `0` means "rely on read-idle only", distinct from "unset" = the server default).
+        let floor_off = Upstream {
+            target: "http://x".into(),
+            buffer_requests: true,
+            buffer_min_rate_bytes_per_sec: Some(0),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&floor_off).unwrap();
+        assert_eq!(serde_json::from_str::<Upstream>(&json).unwrap(), floor_off);
+        assert!(json.contains("\"buffer_min_rate_bytes_per_sec\":0"));
+
+        // DEFAULT-OFF is byte-identical: an upstream that leaves buffering unset serializes
+        // with no `buffer_requests` / `max_buffer_bytes` key at all (the skip_serializing_if
+        // guards), so an existing stored gateway is unchanged by these fields' addition.
+        let plain = serde_json::to_string(&Upstream {
+            target: "http://x".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!plain.contains("buffer_requests"));
+        assert!(!plain.contains("max_buffer_bytes"));
+        assert!(!plain.contains("buffer_read_timeout_ms"));
+        assert!(!plain.contains("buffer_min_rate_bytes_per_sec"));
+        assert!(!plain.contains("buffer_min_rate_window_ms"));
+        assert!(!plain.contains("buffer_total_timeout_ms"));
+    }
+
+    #[test]
+    fn validate_rejects_dangling_or_zero_buffer_cap() {
+        // `max_buffer_bytes` without `buffer_requests` is a dangling knob — refused.
+        let dangling = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    max_buffer_bytes: Some(1024),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&dangling).is_err());
+
+        // A zero cap would 413 everything — refused.
+        let zero = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    buffer_requests: true,
+                    max_buffer_bytes: Some(0),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&zero).is_err());
+
+        // A buffering timeout / rate knob without `buffer_requests` is a dangling knob — refused
+        // (every field).
+        for dangling_timeout in [
+            Upstream {
+                target: "http://x".into(),
+                buffer_read_timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+            Upstream {
+                target: "http://x".into(),
+                buffer_min_rate_bytes_per_sec: Some(2048),
+                ..Default::default()
+            },
+            Upstream {
+                target: "http://x".into(),
+                buffer_min_rate_window_ms: Some(30_000),
+                ..Default::default()
+            },
+            Upstream {
+                target: "http://x".into(),
+                buffer_total_timeout_ms: Some(60_000),
+                ..Default::default()
+            },
+        ] {
+            let cfg = GatewayConfig {
+                upstreams: BTreeMap::from([("u".to_string(), dangling_timeout)]),
+                ..Default::default()
+            };
+            assert!(validate_site_gateway(&cfg).is_err());
+        }
+
+        // A zero read-idle timeout / rate window would 408 everything — refused. (NOTE:
+        // `buffer_total_timeout_ms: 0` is NOT here — zero now means "disable the ceiling", a valid
+        // opt-out; see `validate_ceiling_off_and_floor_ceiling_interaction` below.)
+        for zero_timeout in [
+            Upstream {
+                target: "http://x".into(),
+                buffer_requests: true,
+                buffer_read_timeout_ms: Some(0),
+                ..Default::default()
+            },
+            Upstream {
+                target: "http://x".into(),
+                buffer_requests: true,
+                buffer_min_rate_window_ms: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let cfg = GatewayConfig {
+                upstreams: BTreeMap::from([("u".to_string(), zero_timeout)]),
+                ..Default::default()
+            };
+            assert!(validate_site_gateway(&cfg).is_err());
+        }
+
+        // A zero throughput FLOOR disables the rate check (rely on read-idle only). It is valid ONLY
+        // alongside an explicit positive absolute ceiling (see MEDIUM-1 /
+        // `validate_ceiling_off_and_floor_ceiling_interaction`); with a ceiling it validates.
+        let floor_disabled_with_ceiling = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    buffer_requests: true,
+                    buffer_min_rate_bytes_per_sec: Some(0),
+                    buffer_total_timeout_ms: Some(600_000),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&floor_disabled_with_ceiling).is_ok());
+
+        // The intended shape (buffering on, positive or default cap) validates.
+        let ok = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    buffer_requests: true,
+                    max_buffer_bytes: Some(1024),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&ok).is_ok());
+        let ok_default = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    buffer_requests: true,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&ok_default).is_ok());
+        // Buffering on with positive timeouts validates.
+        let ok_timeouts = GatewayConfig {
+            upstreams: BTreeMap::from([(
+                "u".to_string(),
+                Upstream {
+                    target: "http://x".into(),
+                    buffer_requests: true,
+                    buffer_read_timeout_ms: Some(15_000),
+                    buffer_total_timeout_ms: Some(300_000),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(validate_site_gateway(&ok_timeouts).is_ok());
+    }
+
+    /// MEDIUM-1 (Security review): the throughput floor may be disabled only alongside an explicit
+    /// positive absolute ceiling; disabling both (or disabling the floor and relying on the default
+    /// ceiling) leaves buffering bounded only by the per-read idle timeout and is refused. Also
+    /// covers HIGH-1's new `buffer_total_timeout_ms: 0` = "ceiling off" opt-out (valid while the
+    /// floor stays on).
+    #[test]
+    fn validate_ceiling_off_and_floor_ceiling_interaction() {
+        let site = |up: Upstream| GatewayConfig {
+            upstreams: BTreeMap::from([("u".to_string(), up)]),
+            ..Default::default()
+        };
+        let buffering = |floor: Option<u64>, ceiling: Option<u64>| Upstream {
+            target: "http://x".into(),
+            buffer_requests: true,
+            buffer_min_rate_bytes_per_sec: floor,
+            buffer_total_timeout_ms: ceiling,
+            ..Default::default()
+        };
+
+        // Floor disabled + ceiling UNSET (relies on the default) → REFUSED: the dangerous choice must
+        // be explicit, not inherited from a default that could change.
+        assert!(validate_site_gateway(&site(buffering(Some(0), None))).is_err());
+        // Floor disabled + ceiling explicitly OFF (`0`) → REFUSED: only the read-idle timeout would
+        // remain, so a 1-byte-per-idle-window drip is effectively unbounded.
+        assert!(validate_site_gateway(&site(buffering(Some(0), Some(0)))).is_err());
+        // Floor disabled + an explicit POSITIVE ceiling → OK: a hard wall-clock cap replaces the
+        // floor's progress-based bound.
+        assert!(validate_site_gateway(&site(buffering(Some(0), Some(300_000)))).is_ok());
+
+        // LOW-1 (Security re-review): a NEAR-zero floor is closed the same way as a disabled one — the
+        // old `== Some(0)` sentinel let a `1` B/s floor + ceiling-off escape (a ~1 B/s drip could then
+        // hold a slot for years). A floor BELOW the minimum-effective threshold is now treated as
+        // disabling it, so it too requires an explicit positive ceiling.
+        let thresh = MIN_EFFECTIVE_BUFFER_FLOOR_BYTES_PER_SEC;
+        // floor = 1 (near-zero) + ceiling OFF → REFUSED.
+        assert!(validate_site_gateway(&site(buffering(Some(1), Some(0)))).is_err());
+        // floor = 1 (near-zero) + ceiling UNSET (default) → REFUSED.
+        assert!(validate_site_gateway(&site(buffering(Some(1), None))).is_err());
+        // floor just BELOW the threshold + ceiling OFF → REFUSED.
+        assert!(validate_site_gateway(&site(buffering(Some(thresh - 1), Some(0)))).is_err());
+        // floor just below the threshold + an explicit POSITIVE ceiling → OK.
+        assert!(validate_site_gateway(&site(buffering(Some(thresh - 1), Some(300_000)))).is_ok());
+        // floor AT the threshold + ceiling OFF → OK (an effective floor is retained as the backstop).
+        assert!(validate_site_gateway(&site(buffering(Some(thresh), Some(0)))).is_ok());
+        // floor at the threshold + ceiling UNSET (default) → OK.
+        assert!(validate_site_gateway(&site(buffering(Some(thresh), None))).is_ok());
+
+        // Ceiling OFF (`0`) while the floor stays ON (default via unset, or an explicit positive
+        // value at/above the threshold) → OK: the HIGH-1 opt-out for a rare genuinely-huge/slow-link
+        // upstream. The floor is still the backstop.
+        assert!(validate_site_gateway(&site(buffering(None, Some(0)))).is_ok());
+        assert!(validate_site_gateway(&site(buffering(Some(2048), Some(0)))).is_ok());
+    }
+
+    #[test]
     fn pool_round_trips_and_resolves_backends() {
         let cfg = GatewayConfig {
             upstreams: BTreeMap::from([(
@@ -995,6 +1498,10 @@ mod tests {
             "passive_health",
             "active_health",
             "discover",
+            "buffer_requests",
+            "max_buffer_bytes",
+            "buffer_read_timeout_ms",
+            "buffer_total_timeout_ms",
         ] {
             assert!(
                 !json.contains(absent),
@@ -1035,7 +1542,7 @@ mod tests {
         });
 
         // Operator route wins where it matches.
-        match resolve_gateway(Some(&project), Some(&site), "/admin/x") {
+        match resolve_gateway(Some(&project), Some(&site), "/admin/x", "/admin/x") {
             GatewayResolution::Matched(m) => {
                 assert_eq!(m.tier, GatewayTier::Operator);
                 assert_eq!(m.upstream_name, "ops");
@@ -1045,16 +1552,106 @@ mod tests {
         // Reserved path: the project route is structurally barred ⇒ falls through (NoMatch), NEVER
         // the project upstream — the anti-hijack guard.
         assert!(matches!(
-            resolve_gateway(Some(&project), Some(&site), "/.well-known/acme"),
+            resolve_gateway(
+                Some(&project),
+                Some(&site),
+                "/.well-known/acme",
+                "/.well-known/acme"
+            ),
             GatewayResolution::NoMatch
         ));
         // A normal path resolves to the project tier.
-        match resolve_gateway(Some(&project), Some(&site), "/hello") {
+        match resolve_gateway(Some(&project), Some(&site), "/hello", "/hello") {
             GatewayResolution::Matched(m) => {
                 assert_eq!(m.tier, GatewayTier::Project);
                 assert!(!m.via_reference);
             }
             _ => panic!("project route must serve a normal path"),
+        }
+    }
+
+    // Cross-tier routing-integrity (the base_path sub-path mount): the operator tier (routes +
+    // reserved_paths) is judged in the FULL external frame, the project tier in the base-stripped app
+    // frame. A tenant-controlled `base_path` must not be able to shift the frame the operator tier is
+    // evaluated in — e.g. `base_path: "/ops"` stripping an operator-reserved `/ops/**` down to `/x`.
+    #[test]
+    fn resolve_gateway_operator_tier_resists_a_base_path_frame_shift() {
+        // Operator routes AND reserves `/ops/**`; the tenant project route `/**` would grab anything
+        // in the STRIPPED frame.
+        let mut site = GatewayConfig::default();
+        site.upstreams
+            .insert("ops".into(), upstream("http://10.0.0.9:80", None));
+        site.routes.push(GatewayRoute {
+            matches: "/ops/**".into(),
+            upstream: "ops".into(),
+        });
+        site.reserved_paths.push("/ops/**".into());
+
+        let mut project = GatewayConfig::default();
+        project.upstreams.insert(
+            "app".into(),
+            Upstream {
+                compute: Some("app".into()),
+                ..Default::default()
+            },
+        );
+        project.routes.push(GatewayRoute {
+            matches: "/**".into(),
+            upstream: "app".into(),
+        });
+
+        // base_path "/ops": external `/ops/x` strips to `/x`. The operator ROUTE is judged in the full
+        // frame (`/ops/x`) and WINS — the tenant's `/**` can't shadow it, defeating the frame shift.
+        match resolve_gateway(Some(&project), Some(&site), "/ops/x", "/x") {
+            GatewayResolution::Matched(m) => {
+                assert_eq!(
+                    m.tier,
+                    GatewayTier::Operator,
+                    "operator route must win in the full frame"
+                );
+                assert_eq!(m.upstream_name, "ops");
+                assert!(!m.via_reference);
+            }
+            _ => panic!("operator route must win in the full external frame"),
+        }
+
+        // Reserved-only (no operator route): the reserved guard is ALSO judged in the full frame, so
+        // the project tier is barred from `/ops/x` even though the stripped `/x` doesn't look reserved.
+        let mut reserved_only = GatewayConfig::default();
+        reserved_only.reserved_paths.push("/ops/**".into());
+        assert!(
+            matches!(
+                resolve_gateway(Some(&project), Some(&reserved_only), "/ops/x", "/x"),
+                GatewayResolution::NoMatch
+            ),
+            "the reserved-path guard must bar the project tier in the FULL frame (no base_path shadow)"
+        );
+
+        // A genuinely app-internal path (not in the operator's space) still resolves to the PROJECT
+        // tier in the stripped frame: external `/myapp/foo` strips to `/foo`, no operator route.
+        let mut site_reserved = GatewayConfig::default();
+        site_reserved.reserved_paths.push("/ops/**".into());
+        match resolve_gateway(Some(&project), Some(&site_reserved), "/myapp/foo", "/foo") {
+            GatewayResolution::Matched(m) => {
+                assert_eq!(
+                    m.tier,
+                    GatewayTier::Project,
+                    "the app's own path serves in the stripped frame"
+                );
+                assert!(!m.via_reference);
+            }
+            _ => panic!("the app's own stripped path must resolve to the project tier"),
+        }
+
+        // Control: with NO base_path (both frames equal), behavior is byte-for-byte the original — the
+        // operator route still wins on `/ops/x` and the project tier still serves `/other`.
+        match resolve_gateway(Some(&project), Some(&site), "/ops/x", "/ops/x") {
+            GatewayResolution::Matched(m) => assert_eq!(m.tier, GatewayTier::Operator),
+            _ => panic!("operator route must win with no mount"),
+        }
+        match resolve_gateway(Some(&project), Some(&site), "/other", "/other") {
+            GatewayResolution::Matched(m) => assert_eq!(m.tier, GatewayTier::Project),
+            _ => panic!("project tier serves a non-operator path with no mount"),
         }
     }
 
@@ -1077,7 +1674,7 @@ mod tests {
         // A project route referencing a SHARED site upstream resolves as the operator tier (the
         // operator authorized the reach), via_reference, returning the SITE struct (opaque — the
         // project never copied it).
-        match resolve_gateway(Some(&project), Some(&site), "/db/x") {
+        match resolve_gateway(Some(&project), Some(&site), "/db/x", "/db/x") {
             GatewayResolution::Matched(m) => {
                 assert_eq!(m.tier, GatewayTier::Operator);
                 assert!(m.via_reference);
@@ -1091,7 +1688,7 @@ mod tests {
             .upstreams
             .insert("db".into(), upstream("http://10.0.0.5:5432", None));
         assert!(matches!(
-            resolve_gateway(Some(&project), Some(&site_unshared), "/db/x"),
+            resolve_gateway(Some(&project), Some(&site_unshared), "/db/x", "/db/x"),
             GatewayResolution::UnknownUpstream {
                 tier: GatewayTier::Project,
                 ..
@@ -1361,7 +1958,12 @@ mod tests {
         });
         assert!(
             matches!(
-                resolve_gateway(Some(&project), Some(&site), "/.well-known/acme-challenge/x"),
+                resolve_gateway(
+                    Some(&project),
+                    Some(&site),
+                    "/.well-known/acme-challenge/x",
+                    "/.well-known/acme-challenge/x"
+                ),
                 GatewayResolution::NoMatch
             ),
             "a project route must NOT capture a site reserved path (skip_reserved mutation flips this)"
@@ -1375,5 +1977,124 @@ mod tests {
         );
 
         println!("GATEWAY MUTATION GATE OK: reserved-path precedence + egress allowlist both hold");
+    }
+
+    #[test]
+    fn host_forward_precedence() {
+        // Default (neither set): rewrite to the upstream authority — unchanged behavior.
+        let plain = Upstream {
+            target: "http://127.0.0.1:9099".into(),
+            ..Default::default()
+        };
+        assert_eq!(plain.host_forward(), HostForward::UpstreamAuthority);
+
+        // A fixed `host_header` forwards that value.
+        let fixed = Upstream {
+            target: "http://127.0.0.1:9099".into(),
+            host_header: Some("api-dev.internal".into()),
+            ..Default::default()
+        };
+        assert_eq!(fixed.host_forward(), HostForward::Fixed("api-dev.internal"));
+
+        // `preserve_host` forwards the client's own Host.
+        let preserve = Upstream {
+            target: "http://127.0.0.1:9099".into(),
+            preserve_host: true,
+            ..Default::default()
+        };
+        assert_eq!(preserve.host_forward(), HostForward::PreserveClient);
+
+        // A fixed value wins the (invalid) both-set case defensively — but such a config is
+        // rejected by the validators (see below), so this is only a tiebreak.
+        let both = Upstream {
+            target: "http://127.0.0.1:9099".into(),
+            host_header: Some("api-dev.internal".into()),
+            preserve_host: true,
+            ..Default::default()
+        };
+        assert_eq!(both.host_forward(), HostForward::Fixed("api-dev.internal"));
+    }
+
+    #[test]
+    fn validate_rejects_both_host_header_and_preserve_host() {
+        // Both set on a SITE upstream → rejected (ambiguous).
+        let mut site = GatewayConfig::default();
+        site.upstreams.insert(
+            "rev".into(),
+            Upstream {
+                target: "http://127.0.0.1:9099".into(),
+                host_header: Some("api-dev.internal".into()),
+                preserve_host: true,
+                ..Default::default()
+            },
+        );
+        site.routes.push(GatewayRoute {
+            matches: "/**".into(),
+            upstream: "rev".into(),
+        });
+        assert!(validate_site_gateway(&site).is_err());
+
+        // Either one alone → accepted.
+        let mut ok_fixed = GatewayConfig::default();
+        ok_fixed.upstreams.insert(
+            "rev".into(),
+            Upstream {
+                target: "http://127.0.0.1:9099".into(),
+                host_header: Some("api-dev.internal".into()),
+                ..Default::default()
+            },
+        );
+        ok_fixed.routes.push(GatewayRoute {
+            matches: "/**".into(),
+            upstream: "rev".into(),
+        });
+        assert!(validate_site_gateway(&ok_fixed).is_ok());
+
+        let mut ok_preserve = GatewayConfig::default();
+        ok_preserve.upstreams.insert(
+            "rev".into(),
+            Upstream {
+                target: "http://127.0.0.1:9099".into(),
+                preserve_host: true,
+                ..Default::default()
+            },
+        );
+        ok_preserve.routes.push(GatewayRoute {
+            matches: "/**".into(),
+            upstream: "rev".into(),
+        });
+        assert!(validate_site_gateway(&ok_preserve).is_ok());
+
+        // The project-tier validator rejects it too (a public target so the bright line is clear).
+        let mut proj = GatewayConfig::default();
+        proj.upstreams.insert(
+            "x".into(),
+            Upstream {
+                target: "https://api.example.com".into(),
+                host_header: Some("v".into()),
+                preserve_host: true,
+                ..Default::default()
+            },
+        );
+        assert!(validate_project_gateway(&proj, None, None).is_err());
+    }
+
+    #[test]
+    fn preserve_host_round_trips_and_omits_by_default() {
+        let up = Upstream {
+            target: "http://127.0.0.1:9099".into(),
+            preserve_host: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&up).unwrap();
+        assert!(json.contains("\"preserve_host\":true"));
+        assert_eq!(serde_json::from_str::<Upstream>(&json).unwrap(), up);
+        // A default upstream omits the field on the wire (back-compat: old configs still parse).
+        let plain = serde_json::to_string(&Upstream {
+            target: "http://x".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!plain.contains("preserve_host"));
     }
 }

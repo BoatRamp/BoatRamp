@@ -44,31 +44,23 @@ pub enum Error {
     NoAcmeDnsSupport,
 
     // ---- configuration / argument validation -------------------------------
-    /// A token root **private** key (hex) failed to parse (cluster write-capability
-    /// minting). The single-node auth path's key errors now live in
-    /// [`boatramp_node::Error`].
-    #[cfg(feature = "cluster")]
-    #[error("invalid auth root private key: {0}")]
-    AuthPrivKey(String),
-    /// A raw-public-key TLS error — building the peer-mesh identity/config
-    /// (`cluster`) or the `--tls rpk` bootstrap identity/config (`tls`). Both use
-    /// the same RPK stack (`boatramp_rpktls`), so `mesh::MeshError` is an alias of
-    /// `RpkError` and they share one `From` here (a second would collide).
+    // The cluster write-capability key error (`AuthPrivKey`) and the peer-mesh
+    // non-loopback-empty-trust refusal (`MeshUnconfigured`) were lifted with the cluster
+    // run-entry into [`boatramp_node::Error`] (PLAN-node-library N4-B). After that lift the ONLY
+    // binary producer of `ClusterStartup` is the `[overlay]` setup path, so its `cfg` now tracks
+    // `overlay` (not `cluster`) — the variant is present exactly where a producer is.
+    /// A raw-public-key TLS error — building the `--tls rpk` bootstrap identity/config (`tls`).
+    /// (The peer-mesh identity/config now lives behind `boatramp_node::cluster`; both paths use
+    /// the same RPK stack, `boatramp_rpktls`, so this still carries the one `From`.)
     #[cfg(any(feature = "cluster", feature = "tls"))]
     #[error(transparent)]
     RpkTls(#[from] boatramp_rpktls::RpkError),
-    /// Refusing to serve the peer mesh on a non-loopback address with no trust set
-    /// configured — that would expose an unauthenticated control plane.
-    /// The peer mesh has no trust anchor on a non-loopback bind.
-    #[cfg(feature = "cluster")]
-    #[error(
-        "refusing to serve the peer mesh on {0} (non-loopback) with an empty trust \
-         set: found with --cluster-init or join with --cluster-join <ticket>"
-    )]
-    MeshUnconfigured(std::net::SocketAddr),
-    /// The cluster startup decision failed closed (F5) or a join could not be
-    /// completed (no join token, seeds unreachable, root mismatch, …).
-    #[cfg(feature = "cluster")]
+    /// An `[overlay]` forward-flow setup error (identity / trust-root / listener / route config).
+    /// The `run_cluster` substrate producers of this variant moved to
+    /// [`boatramp_node::Error::ClusterStartup`] (identical Display `"cluster startup: {0}"`,
+    /// surfaced here transparently via [`Error::Assembly`]); the `[overlay]` path is the sole
+    /// remaining in-binary producer, hence the `overlay` gate.
+    #[cfg(feature = "overlay")]
     #[error("cluster startup: {0}")]
     ClusterStartup(String),
     /// Configuring the secrets-at-rest envelope failed. Ungated: the #505 node-level sealed S3
@@ -102,14 +94,15 @@ pub enum Error {
     #[cfg(feature = "tls")]
     #[error("--tls-key is required for --tls custom")]
     TlsKeyRequired,
-    /// The `--tls-cert` PEM held no certificates (custom-cert / HTTP/3 loading).
-    #[cfg(feature = "tls")]
+    /// The listener static cert PEM held no certificates (`use_node_cert` fail-closed +
+    /// the no-static-cert-configured guard in the inbound-TLS `spawn_listeners` path — the only
+    /// remaining producer in the binary, hence the `tcp-listener` co-gate). The custom-cert /
+    /// HTTP/3 / listener PEM-loading variant now lives in [`boatramp_node::Error::NoCert`] (lifted
+    /// with `boatramp_node::tls::load_cert_chain_and_key`), surfaced here transparently through
+    /// [`Error::Assembly`] (byte-identical Display).
+    #[cfg(all(feature = "tls", feature = "tcp-listener"))]
     #[error("no certificates in {0}")]
     NoCert(String),
-    /// The `--tls-key` PEM held no private key (custom-cert / HTTP/3 loading).
-    #[cfg(feature = "tls")]
-    #[error("no private key in {0}")]
-    NoPrivateKey(String),
     /// `--tls acme` with no `--acme-domain`.
     #[cfg(feature = "tls")]
     #[error("at least one --acme-domain is required for --tls acme")]
@@ -181,14 +174,9 @@ pub enum Error {
     #[cfg(all(feature = "cluster", feature = "acme-dns"))]
     #[error(transparent)]
     ClusterTls(#[from] crate::cluster_tls::Error),
-    /// Building / bootstrapping the embedded-Raft cluster node failed. Boxed: the
-    /// openraft error types it wraps are ~230 bytes, and this variant is cold
-    /// (constructed once, on a fatal bootstrap failure). Boxing it keeps `Error`
-    /// — and `CliError` above it — under clippy's `result_large_err` threshold
-    /// without a blanket `#[allow]`. `#[from]` can't box, so see the `From` below.
-    #[cfg(feature = "cluster")]
-    #[error(transparent)]
-    Bootstrap(Box<boatramp_cluster::node::BootstrapError>),
+    // The embedded-Raft node build/bootstrap error (`Bootstrap`) moved with the cluster run-entry
+    // into [`boatramp_node::Error::Bootstrap`] (PLAN-node-library N4-B, still boxed there); it
+    // surfaces here transparently through [`Error::Assembly`].
     /// Opening the control-plane KV metadata store failed. Unconditional: the
     /// serve/assemble path `?`-converts a `KvError` regardless of which KV backend
     /// feature is compiled in, and `KvError` is always available in core — gating this
@@ -225,6 +213,32 @@ pub enum Error {
          unsandboxed — upgrade the kernel/build, or set posture=auto"
     )]
     SandboxStrictNotEnforced(String),
+    /// `--tls acme` (TLS-ALPN-01) selected in a clustered / Anycast posture, refused at startup
+    /// (PLAN-anycast AC-2): the challenge connection can land on any node, but only the
+    /// order-initiating node holds the challenge cert, so validation fails. Steer to DNS-01 or the
+    /// cluster-managed cert store.
+    #[cfg(feature = "cluster")]
+    #[error(
+        "`--tls acme` (TLS-ALPN-01) cannot work behind an Anycast VIP / cluster: the ACME \
+         validation connection may reach a different node than the one holding the challenge cert. \
+         Use `--tls acme-dns` (DNS-01) or the cluster-managed cert store instead."
+    )]
+    AcmeTlsAlpnUnderCluster,
+    /// A TLS-ALPN-01 ACME entry point OTHER than `--tls acme` is enabled in a clustered / Anycast
+    /// posture (security-review F1 extending AC-2): `[serve.on_demand_tls]` with a TLS-ALPN-01
+    /// challenge (INCLUDING the silent default) and/or a `[serve.control_plane_tls]` override with
+    /// `challenge = "tls-alpn-01"`. The ephemeral `acme-tls/1` challenge cert is node-local (the
+    /// in-memory `CertCache.challenge` slot — never replicated), so a validation the VIP lands on
+    /// another node finds no cert and fails. `{0}` names the offending config key(s).
+    #[cfg(feature = "cluster")]
+    #[error(
+        "{0} use(s) the ACME TLS-ALPN-01 challenge, which cannot work behind an Anycast VIP / \
+         cluster: the `acme-tls/1` validation connection may reach a different node than the one \
+         holding the ephemeral challenge cert (it is node-local, never replicated). Use the DNS-01 \
+         challenge instead — set `challenge = \"dns-01\"` and configure an ACME DNS provider \
+         (`[serve.dns_providers]`), or disable the feature."
+    )]
+    TlsAlpn01EntrypointUnderCluster(String),
 }
 
 impl From<boatramp_core::migrate::MigrateError> for Error {
@@ -362,19 +376,14 @@ async fn log_pending_migration_decisions(
 /// `serve` module result; `Err` is [`Error`].
 type Result<T> = std::result::Result<T, Error>;
 
-// Box the (large, openraft-backed) bootstrap error into [`Error`]: the variant is
-// `Box<BootstrapError>` so `?` on a bare `BootstrapError` keeps working (thiserror's
-// `#[from]` would generate `From<BootstrapError>`, not the boxing conversion).
-#[cfg(feature = "cluster")]
-impl From<boatramp_cluster::node::BootstrapError> for Error {
-    fn from(e: boatramp_cluster::node::BootstrapError) -> Self {
-        Self::Bootstrap(Box::new(e))
-    }
-}
+// The `From<BootstrapError>` boxing conversion moved with the cluster run-entry into
+// `boatramp_node::Error` (PLAN-node-library N4-B); a bootstrap error now reaches `serve::Error`
+// transparently through `Assembly(#[from] boatramp_node::Error)`.
 
-// Guard the boxing decision: `Bootstrap` is boxed so this enum stays under clippy's
-// `result_large_err` threshold (128 B) without a module-wide `#[allow]`. If a future
-// variant grows past it, box that one too rather than re-adding the allow.
+// Guard the size: the largest cluster-only reach is now `Assembly(boatramp_node::Error)`, whose
+// own openraft-backed bootstrap variant stays boxed, so this enum — and `CliError` above it —
+// stays under clippy's `result_large_err` threshold (128 B) without a module-wide `#[allow]`. If
+// a future variant grows past it, box that one too rather than re-adding the allow.
 #[cfg(feature = "cluster")]
 const _: () = assert!(std::mem::size_of::<Error>() <= 128);
 
@@ -665,6 +674,15 @@ pub struct ServeArgs {
     #[arg(long, env = "BOATRAMP_MAX_CONCURRENT_UPLOADS")]
     max_concurrent_uploads: Option<usize>,
 
+    /// Node-wide cap on simultaneous gateway request-BUFFERING operations (the `buffer_requests`
+    /// spill path, distinct from `--max-concurrent-uploads`); further buffering gets 503 until a
+    /// slot frees (default 128). Each in-flight buffered body holds up to its upstream's
+    /// `--max-buffer-bytes` of temp spill, so this bounds worst-case node spill at
+    /// `limit × max-buffer-bytes`. Must be > 0 (the cap is a DoS bound and cannot be disabled; `0`
+    /// is rejected — omit it for the default). Flag/env > `serve.max_concurrent_buffering`.
+    #[arg(long, env = "BOATRAMP_MAX_CONCURRENT_BUFFERING")]
+    max_concurrent_buffering: Option<usize>,
+
     /// In a TLS mode, also bind this plain-HTTP address (e.g. `0.0.0.0:80`) on a
     /// second listener that 308-redirects every request to HTTPS. Flag/env >
     /// `serve.http_redirect_addr`. Ignored when `--tls off`.
@@ -726,11 +744,40 @@ pub struct ServeArgs {
     #[arg(long, env = "BOATRAMP_PROTECT_PREVIEWS")]
     protect_previews: bool,
 
+    /// Graceful-drain hold (seconds) on SIGTERM/Ctrl-C before listeners close: the
+    /// node flips `/readyz` to 503 (not `/healthz`), then keeps accepting for this
+    /// long so an Anycast/ECMP load balancer health-gated on `/readyz` withdraws
+    /// this node BEFORE it stops accepting connections — removing the rolling-restart
+    /// connection blip. Flag/env > `[serve] drain_delay_secs` > default 5s. `0`
+    /// disables the hold (close immediately on signal).
+    #[arg(long = "drain-delay", env = "BOATRAMP_DRAIN_DELAY")]
+    drain_delay_secs: Option<u64>,
+
     /// Also serve HTTP/3 (QUIC) on the same UDP port (with `--tls custom`).
     /// Requires the `http3` build feature.
     #[cfg(feature = "http3")]
     #[arg(long)]
     http3: bool,
+
+    /// (HTTP/3 behind Anycast) Encode this node id (0-255) in the first byte of
+    /// every QUIC Connection ID, so an Anycast-aware L4 load balancer can steer each
+    /// H3 connection's packets back to the node that owns it (QUIC otherwise rehashes
+    /// mid-connection onto another node under ECMP). The operator MUST configure the
+    /// LB to route QUIC short-header packets by the first CID byte — see the Anycast
+    /// how-to. Unset ⇒ quinn's default random CIDs (correct for a single / non-Anycast
+    /// node). Flag/env > `[serve] anycast_node_id`. Requires the `http3` feature.
+    #[cfg(feature = "http3")]
+    #[arg(long, env = "BOATRAMP_ANYCAST_NODE_ID")]
+    anycast_node_id: Option<u8>,
+
+    /// (HTTP/3) Advertise HTTP/3 to clients via the `Alt-Svc` header (default true).
+    /// Set `false` behind a plain Anycast VIP that has NO QUIC-aware CID steering, so
+    /// clients stay on HTTP/2 over TCP (ECMP-pinned, unaffected by rehash) instead of
+    /// discovering an h3 endpoint that could break mid-connection. Flag/env >
+    /// `[serve] http3_advertise`. Requires the `http3` feature.
+    #[cfg(feature = "http3")]
+    #[arg(long, env = "BOATRAMP_HTTP3_ADVERTISE")]
+    http3_advertise: Option<bool>,
 
     /// OIDC issuer URL for control-plane bearer-JWT auth (its JWKS is fetched at
     /// startup; tokens' scope claim must carry boatramp scopes). Requires the
@@ -766,6 +813,7 @@ fn server_limits(
             .upload_idle_timeout_secs
             .map(std::time::Duration::from_secs),
         max_concurrent_uploads: serve_cfg.max_concurrent_uploads,
+        max_concurrent_buffering: serve_cfg.max_concurrent_buffering,
     }
 }
 
@@ -1562,6 +1610,208 @@ pub fn install_presandbox(
     }
 }
 
+/// Default graceful-drain hold (seconds) before listeners close on shutdown
+/// (PLAN-anycast AC-1) — long enough for a BGP/LB `/readyz` health poll to fail and
+/// withdraw the Anycast route, and for in-flight requests to finish. Overridable via
+/// `--drain-delay` / `[serve] drain_delay_secs`.
+const DEFAULT_DRAIN_DELAY_SECS: u64 = 5;
+
+/// Resolve the graceful-drain hold (AC-1): `--drain-delay` / `BOATRAMP_DRAIN_DELAY`
+/// wins over `[serve] drain_delay_secs`, else [`DEFAULT_DRAIN_DELAY_SECS`].
+fn resolve_drain_delay(
+    args: &ServeArgs,
+    serve_cfg: &crate::config::ServeConfig,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        args.drain_delay_secs
+            .or(serve_cfg.drain_delay_secs)
+            .unwrap_or(DEFAULT_DRAIN_DELAY_SECS),
+    )
+}
+
+/// Resolve the per-node Anycast QUIC Connection-ID node id (AC-3): `--anycast-node-id`
+/// wins over `[serve] anycast_node_id`. `None` ⇒ default random CIDs (non-Anycast).
+#[cfg(feature = "http3")]
+fn resolve_anycast_node_id(args: &ServeArgs, serve_cfg: &crate::config::ServeConfig) -> Option<u8> {
+    args.anycast_node_id.or(serve_cfg.anycast_node_id)
+}
+
+/// Resolve whether to advertise HTTP/3 via `Alt-Svc` (AC-3): `--http3-advertise` wins
+/// over `[serve] http3_advertise`, default `true` (advertise).
+#[cfg(feature = "http3")]
+fn resolve_http3_advertise(args: &ServeArgs, serve_cfg: &crate::config::ServeConfig) -> bool {
+    args.http3_advertise
+        .or(serve_cfg.http3_advertise)
+        .unwrap_or(true)
+}
+
+/// PLAN-anycast AC-2 decision (pure): is `--tls acme` (TLS-ALPN-01) refused in this
+/// posture? `true` iff clustered — TLS-ALPN-01 validation can land on any node, but
+/// only the order node holds the challenge cert, so it fails behind Anycast.
+// Called only on the `cluster`-gated serve path; the pure core is still compiled (and
+// unit-tested) in every tier, so a lean build without `cluster` would see it unused.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+fn acme_tls_refused_under_cluster(clustered: bool, tls: TlsMode) -> bool {
+    clustered && matches!(tls, TlsMode::Acme)
+}
+
+/// PLAN-anycast AC-2 (security-review F1): TLS-ALPN-01 has two MORE entry points than the node-wide
+/// `--tls acme` above, both live on `--tls acme-dns` and neither caught by [`acme_tls_refused_under_cluster`]:
+/// does an enabled `[serve.on_demand_tls]` use the TLS-ALPN-01 challenge, INCLUDING the silent default?
+/// [`OnDemandChallenge`](crate::config::OnDemandChallenge) defaults to `TlsAlpn01`, so `enabled = true`
+/// with no explicit `challenge` issues tenant certs via TLS-ALPN-01 on the `:443` edge. The ephemeral
+/// `acme-tls/1` challenge cert lives in a NODE-LOCAL in-memory slot (the `CertCache.challenge` map —
+/// only ISSUED certs replicate), so it is unreachable when the Anycast VIP lands the CA's validation
+/// handshake on another node.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+fn on_demand_tls_uses_alpn01(on_demand: Option<&crate::config::OnDemandTlsConfig>) -> bool {
+    on_demand.is_some_and(|c| {
+        c.enabled && matches!(c.challenge, crate::config::OnDemandChallenge::TlsAlpn01)
+    })
+}
+
+/// PLAN-anycast AC-2 (security-review F1): does any `[serve.control_plane_tls]` override obtain its
+/// control-plane cert via TLS-ALPN-01? Same node-local challenge-cert constraint as
+/// [`on_demand_tls_uses_alpn01`]. `ControlPlaneChallenge` defaults to `Dns01`, so this is opt-in per
+/// entry (an empty / all-DNS-01 list is Anycast-safe).
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+fn control_plane_tls_uses_alpn01(
+    control_plane_tls: &[crate::config::ControlPlaneDomainTls],
+) -> bool {
+    control_plane_tls
+        .iter()
+        .any(|e| matches!(e.challenge, crate::config::ControlPlaneChallenge::TlsAlpn01))
+}
+
+/// PLAN-anycast AC-2 (security-review F1): the TLS-ALPN-01 **config entry points** (beyond `--tls acme`)
+/// refused in a clustered posture — `[serve.on_demand_tls]` and/or `[serve.control_plane_tls]`. Returns
+/// the offending config keys (named in the refusal message / asserted in tests); empty ⇒ nothing to
+/// refuse. The challenge cert is node-local, so neither can satisfy an `acme-tls/1` validation the VIP
+/// may land on a different node — refuse at startup, same as `--tls acme`, steering to DNS-01.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+fn tls_alpn01_entrypoints_refused_under_cluster(
+    clustered: bool,
+    on_demand_alpn01: bool,
+    control_plane_alpn01: bool,
+) -> Vec<&'static str> {
+    if !clustered {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    if on_demand_alpn01 {
+        v.push("[serve.on_demand_tls]");
+    }
+    if control_plane_alpn01 {
+        v.push("[serve.control_plane_tls]");
+    }
+    v
+}
+
+/// PLAN-anycast AC-6 decision (pure): the set of Anycast-unsafe config codes implied
+/// by the three signals, so the decision is unit-testable without building a full
+/// `ServeArgs`. Empty ⇒ nothing to warn about.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+fn anycast_unsafe_warning_codes(
+    node_local_fs_blobs: bool,
+    per_node_rate_limit: bool,
+    h3_advertised_without_node_id: bool,
+    tls_alpn01_entrypoint: bool,
+) -> Vec<&'static str> {
+    let mut codes = Vec::new();
+    if node_local_fs_blobs {
+        codes.push("node-local-fs-blobs");
+    }
+    if per_node_rate_limit {
+        codes.push("per-node-rate-limit");
+    }
+    if h3_advertised_without_node_id {
+        codes.push("h3-advertised-without-node-id");
+    }
+    // security-review F1: a TLS-ALPN-01 issuance entry point (`[serve.on_demand_tls]` with the
+    // TLS-ALPN-01 challenge incl. the default, or a `[serve.control_plane_tls]` tls-alpn-01 override)
+    // under cluster. The startup refusal ([`tls_alpn01_entrypoints_refused_under_cluster`]) normally
+    // preempts this (it is fatal), so this is defense-in-depth / self-check completeness: the AC-6 set
+    // must name every Anycast-unsafe signal so the decision stays observable and unit-tested.
+    if tls_alpn01_entrypoint {
+        codes.push("tls-alpn-01-entrypoint-under-cluster");
+    }
+    codes
+}
+
+/// PLAN-anycast AC-6 startup self-check: on a clustered node bound to a non-loopback
+/// address (the Anycast posture — any node may front the VIP), warn LOUD on config
+/// combinations that are NOT Anycast-safe. Defense in depth — none of these is fatal
+/// here (AC-2 already refuses `--tls acme`); they are the silent-misconfig traps the
+/// Anycast deployment contract (AC-5) documents. Returns the warning codes it emitted
+/// ([`anycast_unsafe_warning_codes`]) so the decision is observable in tests.
+#[cfg(feature = "cluster")]
+fn warn_anycast_unsafe_config(
+    args: &ServeArgs,
+    serve_cfg: &crate::config::ServeConfig,
+    blob_args: &BlobArgs,
+    cluster_rate_limit: bool,
+) -> Vec<&'static str> {
+    // HTTP/3 behind Anycast rehashes mid-connection unless the LB steers QUIC by the CID node id.
+    #[cfg(feature = "http3")]
+    let h3_unsteered = args.http3
+        && resolve_http3_advertise(args, serve_cfg)
+        && resolve_anycast_node_id(args, serve_cfg).is_none();
+    #[cfg(not(feature = "http3"))]
+    let h3_unsteered = {
+        let _ = (args, serve_cfg);
+        false
+    };
+    // security-review F1: a TLS-ALPN-01 issuance entry point behind the VIP (node-local challenge
+    // cert). The startup refusal preempts this on the live path, but the self-check names it for
+    // completeness (and in case the refusal is ever relaxed per the "revisit" note).
+    let tls_alpn01_entrypoint = on_demand_tls_uses_alpn01(serve_cfg.on_demand_tls.as_ref())
+        || control_plane_tls_uses_alpn01(&serve_cfg.control_plane_tls);
+    let codes = anycast_unsafe_warning_codes(
+        blob_args.blobs == BlobBackend::Fs,
+        !cluster_rate_limit,
+        h3_unsteered,
+        tls_alpn01_entrypoint,
+    );
+    for code in &codes {
+        match *code {
+            // Node-local `fs` blobs are not shared across PoPs — a request landing on another node
+            // can't read a blob only this node wrote. Anycast needs a SHARED object store.
+            "node-local-fs-blobs" => tracing::warn!(
+                "anycast: blob backend is node-local `fs`, which is NOT shared across PoPs — a \
+                 request served by another node behind the VIP cannot read blobs only this node \
+                 holds. Use a shared object store (`--blobs s3|gcs|azure`). See the Anycast how-to."
+            ),
+            // Per-node rate-limit buckets under-count behind Anycast (each node counts only the
+            // share ECMP steers to it); the KV-backed cluster-wide limiter counts fleet-wide.
+            "per-node-rate-limit" => tracing::warn!(
+                "anycast: rate limiting uses PER-NODE in-process buckets, which under-count behind \
+                 a VIP (each node sees only its ECMP share). Enable cluster-wide KV-backed limiting \
+                 (`--cluster-rate-limit` / `[serve] cluster_rate_limit`)."
+            ),
+            "h3-advertised-without-node-id" => tracing::warn!(
+                "anycast: HTTP/3 is served AND advertised (Alt-Svc) but no `--anycast-node-id` is \
+                 set, so QUIC uses random Connection IDs. An ECMP rehash can then deliver a \
+                 connection's packets to a different node and break it. Set `--anycast-node-id` + \
+                 configure the LB to steer QUIC by the first CID byte, OR disable advertisement \
+                 (`--http3-advertise false`) so clients stay on HTTP/2 over TCP."
+            ),
+            // security-review F1: a TLS-ALPN-01 issuance path whose ephemeral challenge cert is
+            // node-local (never replicated), so the CA's `acme-tls/1` validation landing on another
+            // node behind the VIP fails. The startup refusal normally preempts this.
+            "tls-alpn-01-entrypoint-under-cluster" => tracing::warn!(
+                "anycast: a TLS-ALPN-01 ACME issuance entry point is enabled \
+                 (`[serve.on_demand_tls]` with the TLS-ALPN-01 challenge — the DEFAULT when \
+                 `challenge` is unset — and/or a `[serve.control_plane_tls]` `tls-alpn-01` override). \
+                 Its ephemeral challenge cert is node-local, so an `acme-tls/1` validation the VIP \
+                 steers to another node cannot complete. Use the DNS-01 challenge instead \
+                 (`challenge = \"dns-01\"` + an ACME DNS provider)."
+            ),
+            _ => {}
+        }
+    }
+    codes
+}
+
 pub async fn run(args: ServeArgs, config: &ServerConfig) -> Result<()> {
     let serve_cfg = config.serve.clone().unwrap_or_default();
     // cap-req #27: a `[serve.dns_providers]` list needs the ACME/provider adapters, pulled only by the
@@ -1741,6 +1991,40 @@ pub async fn run(args: ServeArgs, config: &ServerConfig) -> Result<()> {
         args.cluster_join.is_some(),
     ) {
         return Err(Error::ContradictoryCoordination(msg));
+    }
+
+    // PLAN-anycast AC-2 + AC-6: a clustered node is the Anycast posture (any node may front the VIP).
+    #[cfg(feature = "cluster")]
+    {
+        let clustered =
+            config.cluster.is_some() || args.cluster_init || args.cluster_join.is_some();
+        // AC-2: `--tls acme` is TLS-ALPN-01 — the CA's validation connection can land on any node,
+        // but only the order-initiating node holds the challenge cert, so it fails behind Anycast.
+        // Refuse LOUD (DNS-01 / cluster certs are the Anycast-safe modes).
+        if acme_tls_refused_under_cluster(clustered, args.tls) {
+            return Err(Error::AcmeTlsAlpnUnderCluster);
+        }
+        // AC-2 (security-review F1): TLS-ALPN-01 has two MORE entry points, both on `--tls acme-dns`
+        // and neither caught above — an enabled `[serve.on_demand_tls]` whose challenge is TLS-ALPN-01
+        // (the DEFAULT when `challenge` is unset) and a `[serve.control_plane_tls]` `tls-alpn-01`
+        // override. Both rely on the node-local challenge cert, so both break behind Anycast. Refuse
+        // the same way, naming the offending key(s) and steering to DNS-01.
+        let refused_alpn01 = tls_alpn01_entrypoints_refused_under_cluster(
+            clustered,
+            on_demand_tls_uses_alpn01(serve_cfg.on_demand_tls.as_ref()),
+            control_plane_tls_uses_alpn01(&serve_cfg.control_plane_tls),
+        );
+        if !refused_alpn01.is_empty() {
+            return Err(Error::TlsAlpn01EntrypointUnderCluster(
+                refused_alpn01.join(" + "),
+            ));
+        }
+        // AC-6: a non-loopback bind in a clustered posture is almost certainly behind a shared/VIP
+        // front end; warn (loud, not fatal) on the Anycast-UNSAFE config combinations so a silent
+        // misconfiguration surfaces at startup.
+        if clustered && !addr.ip().is_loopback() {
+            warn_anycast_unsafe_config(&args, &serve_cfg, &blob_args, cluster_rate_limit);
+        }
     }
 
     // Cluster mode: triggered by a `[cluster]` config section OR the founding/
@@ -2461,6 +2745,12 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     let serve_cfg = config.serve.clone().unwrap_or_default();
     let storage = built_blobs.storage.clone();
 
+    // PLAN-anycast AC-1: the graceful-drain hold the serve loops honor (flip `/readyz` to 503, then
+    // keep accepting this long so an Anycast/LB withdraws this node before listeners close). Carried
+    // in `options` so both the plaintext (`serve_with`) and TLS (`serve_router_over_tls`) paths read
+    // it; the `Readiness` handle in `options` is already shared with the router's `/readyz`.
+    options.drain_delay = resolve_drain_delay(&args, &serve_cfg);
+
     // Cluster-wide rate limiting (already resolved per path to the right store).
     if let Some(rl_kv) = cluster_rate_limit_kv {
         options.cluster_rate_limit_kv = Some(rl_kv);
@@ -2548,6 +2838,9 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
             &handlers,
             &deploy,
             None,
+            // No `--acme-domain` control-plane cert source in non-acme-dns modes; a `use_node_cert`
+            // listener fails closed here regardless (no on-demand engine).
+            None,
         );
     }
     // In a TLS mode, optionally bind a second plain-HTTP listener that redirects to HTTPS.
@@ -2623,6 +2916,19 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
         }
     }
 
+    // Stage-5 fail-closed footgun guard: `require_channel_bound_tokens` can only be
+    // satisfied on the mutual-RPK listener (`--tls rpk`), which requests a client
+    // raw-public-key cert to bind the token's `cnf` to the channel. On any other TLS
+    // mode there is no channel key, so EVERY control-plane token is refused (correct
+    // fail-closed, but a silent lockout if unintended). Warn loudly at startup.
+    if options.posture.require_channel_bound_tokens && !matches!(args.tls, TlsMode::Rpk) {
+        tracing::warn!(
+            tls = ?args.tls,
+            "require_channel_bound_tokens is on but this listener is not `--tls rpk`: no TLS \
+             client key is presented to bind, so every control-plane token will be refused \
+             (fail-closed). Serve with `--tls rpk`, or disable require_channel_bound_tokens."
+        );
+    }
     // TLS dispatch. Off/Custom/Acme/Rpk are identical on both paths; the AcmeDns arm is the ONE
     // unified `serve_acme_dns` driven by `cert_refresh` (filesystem vs replicated static set) +
     // `on_demand` (the per-SNI engine ingredients) — the Pair-1 consolidation, single by construction.
@@ -2630,8 +2936,36 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
         TlsMode::Off => boatramp_server::serve_with(addr, deploy, auth, handlers, options)
             .await
             .map_err(Error::Serve),
-        TlsMode::Custom => serve_custom(&args, addr, deploy, auth, handlers, options).await,
-        TlsMode::Acme => serve_acme(&args, addr, deploy, auth, handlers, options).await,
+        TlsMode::Custom => {
+            serve_custom(
+                &args,
+                addr,
+                deploy,
+                auth,
+                handlers,
+                options,
+                #[cfg(feature = "http3")]
+                resolve_anycast_node_id(&args, &serve_cfg),
+                #[cfg(feature = "http3")]
+                resolve_http3_advertise(&args, &serve_cfg),
+            )
+            .await
+        }
+        TlsMode::Acme => {
+            serve_acme(
+                &args,
+                addr,
+                deploy,
+                auth,
+                handlers,
+                options,
+                #[cfg(feature = "acme-dns")]
+                dns_registry,
+                #[cfg(feature = "acme-dns")]
+                &serve_cfg.cert_sources,
+            )
+            .await
+        }
         TlsMode::Rpk => serve_rpk(&args, addr, deploy, auth, handlers, options, &data_dir).await,
         #[cfg(feature = "acme-dns")]
         TlsMode::AcmeDns => {
@@ -2647,6 +2981,12 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
                 dns_registry,
                 #[cfg(feature = "tcp-listener")]
                 &serve_cfg.listeners,
+                &serve_cfg.control_plane_tls,
+                &serve_cfg.cert_sources,
+                #[cfg(feature = "http3")]
+                resolve_anycast_node_id(&args, &serve_cfg),
+                #[cfg(feature = "http3")]
+                resolve_http3_advertise(&args, &serve_cfg),
             )
             .await
         }
@@ -3923,6 +4263,16 @@ type ListenerOnDemand = Option<std::sync::Arc<crate::on_demand_tls::OnDemandTls>
 #[cfg(all(feature = "tcp-listener", not(feature = "acme-dns")))]
 type ListenerOnDemand = Option<std::convert::Infallible>;
 
+/// The node control-plane cert source argument to [`spawn_listeners`] (Concept 1): the SAME live,
+/// hot-swappable handle the `:443` edge serves from, so a `use_node_cert` listener serves the node's
+/// own `--acme-domain` cert — never through the on-demand engine. `Some` only in the `--tls acme-dns`
+/// serve arm (where the `--acme-domain` set exists); `None` for every other mode, where a
+/// `use_node_cert` listener fails closed anyway. Uninhabited without `acme-dns` (always `None`).
+#[cfg(all(feature = "tcp-listener", feature = "acme-dns"))]
+type ListenerNodeCerts = Option<crate::acme_dns::NodeCertSource>;
+#[cfg(all(feature = "tcp-listener", not(feature = "acme-dns")))]
+type ListenerNodeCerts = Option<std::convert::Infallible>;
+
 #[cfg(feature = "tcp-listener")]
 fn spawn_listeners(
     // Borrow only the `listeners` map (not the whole `ServeConfig`, whose other fields are moved out
@@ -3931,14 +4281,16 @@ fn spawn_listeners(
     posture: &boatramp_core::security::SecurityPosture,
     handlers: &boatramp_server::HandlerRuntime,
     deploy: &DeployStore,
-    // The shared on-demand engine's resolver (cap-req 03 #4), or `None` to serve only static certs.
-    // Only ever `Some` in an `all(acme-dns, cluster)` build (see [`ListenerOnDemand`]).
+    // The shared on-demand engine (cap-req 03 #4, Concept 2), or `None` to serve only static certs.
     on_demand: ListenerOnDemand,
+    // The shared node control-plane cert source (cap-req #29, Concept 1), or `None`. A `use_node_cert`
+    // listener serves THIS, not the on-demand engine.
+    node_certs: ListenerNodeCerts,
 ) {
-    // In a build without the on-demand engine the arg is an always-`None` uninhabited `Option`; keep
-    // it "used" so `-D warnings` stays green (the on-demand branch below is compiled out there).
+    // In a build without the on-demand engine the args are always-`None` uninhabited `Option`s; keep
+    // them "used" so `-D warnings` stays green (the on-demand branch below is compiled out there).
     #[cfg(not(feature = "acme-dns"))]
-    let _ = &on_demand;
+    let _ = (&on_demand, &node_certs);
     if listeners.is_empty() {
         return;
     }
@@ -3964,39 +4316,110 @@ fn spawn_listeners(
         #[cfg(feature = "tls")]
         let tls_config = if let Some(t) = &l.tls {
             let build = || -> Result<std::sync::Arc<rustls::ServerConfig>> {
-                let cert = t
-                    .cert_file
-                    .as_ref()
-                    .ok_or_else(|| Error::NoCert("<listener tls: cert_file unset>".into()))?;
-                let key = t
-                    .key_file
-                    .as_ref()
-                    .ok_or_else(|| Error::NoPrivateKey("<listener tls: key_file unset>".into()))?;
-                install_crypto_provider();
-                // On-demand per-SNI issuance for this listener (cap-req 03 #4): when it opts in AND
-                // the node on-demand engine runs, serve through the composite resolver (own static cert
-                // for its `server_names` + SNI-less handshakes; the shared engine issues for a verified
-                // custom-domain SNI). Protocol-agnostic: the composite advertises no ALPN and knows
-                // nothing of what speaks over the connection.
+                boatramp_node::tls::install_crypto_provider();
+                // The listener's own static cert is now OPTIONAL (cap-req #29): a `(cert, key)` PEM pair
+                // when configured (served for `server_names` + SNI-less, and the fallback under
+                // `use_node_cert`), `None` for a pure node-managed listener. A half pair is refused at
+                // config load, so `(Some, None)` / `(None, Some)` never reaches here.
+                let static_pem: Option<(String, String)> = match (&t.cert_file, &t.key_file) {
+                    (Some(cert), Some(key)) => Some((
+                        std::fs::read_to_string(cert)?,
+                        std::fs::read_to_string(key)?,
+                    )),
+                    _ => None,
+                };
+                // Does this listener consume the node on-demand engine? `use_node_cert` serves the
+                // NODE-MANAGED cert for its `server_names` (cap-req #29); `on_demand` issues per-SNI for
+                // this project's OTHER verified domains (cap-req 03 #4, the catch-all). Either needs the
+                // engine. Protocol-agnostic: the composite advertises no ALPN and knows nothing of what
+                // speaks over the connection.
                 #[cfg(feature = "acme-dns")]
-                if t.on_demand
-                    && let Some(engine) = on_demand.clone()
-                {
-                    let cert_pem = std::fs::read_to_string(cert)?;
-                    let key_pem = std::fs::read_to_string(key)?;
-                    // Mint a PROJECT-SCOPED resolver from the shared engine (Finding B): this listener
-                    // serves on-demand certs only for its own project's verified domains, never another
-                    // project's — even though all certs share one engine + cache.
-                    let scoped = engine.scoped_resolver(l.project.clone(), deploy.clone());
-                    let cfg = crate::acme_dns::build_listener_server_config_composite(
-                        &cert_pem,
-                        &key_pem,
-                        t.server_names.as_deref(),
-                        scoped,
-                    )?;
-                    return Ok(std::sync::Arc::new(cfg));
+                if t.use_node_cert || t.on_demand {
+                    match on_demand.clone() {
+                        Some(engine) => {
+                            // Mint a PROJECT-SCOPED resolver from the shared engine (Finding B) for the
+                            // Concept-2 CATCH-ALL tier: this listener issues on-demand certs only for its
+                            // own project's verified domains, never another project's. The Concept-1
+                            // managed tier (`use_node_cert`) does NOT go through the engine — it serves
+                            // the node's control-plane cert directly from `node_certs` (the SAME source
+                            // the `:443` edge serves), bounded by the `server_names` allowlist; the
+                            // catch-all issuer runs for OTHER SNIs ONLY when `on_demand` is also set.
+                            let scoped = engine.scoped_resolver(l.project.clone(), deploy.clone());
+                            let server_names = t.server_names.clone().unwrap_or_default();
+                            let managed_names: Vec<String> = if t.use_node_cert {
+                                server_names.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            let static_ref =
+                                static_pem.as_ref().map(|(c, k)| (c.as_str(), k.as_str()));
+                            let cfg = crate::acme_dns::build_listener_server_config_composite(
+                                static_ref,
+                                &server_names,
+                                &managed_names,
+                                t.on_demand, // catch_all_on_demand (Concept 2)
+                                scoped,
+                                // Concept 1: the node control-plane source a `use_node_cert` managed name
+                                // is served from (shared with `:443`). Passed UNCONDITIONALLY, but INERT
+                                // for an `on_demand`-only listener — its `managed_names` is empty, so this
+                                // tier is never consulted (the SNI falls straight to the Concept-2
+                                // catch-all / static tiers).
+                                node_certs.clone(),
+                            )?;
+                            return Ok(std::sync::Arc::new(cfg));
+                        }
+                        // CHANGE 1: `use_node_cert` needs only a node CONTROL-PLANE cert source
+                        // (`--tls acme-dns`), NOT the on-demand engine — the managed tier is served
+                        // directly from `node_certs`, never through the Concept-2 engine. So when there is
+                        // no on-demand engine but the node DOES have a control-plane source, build the
+                        // listener composite serving from that source with NO on-demand tier (a DEAD
+                        // on-demand resolver + `catch_all_on_demand = false` — the Security-cleared
+                        // relaxation keeps the catch-all OFF, so a non-managed SNI fails closed). Fail
+                        // closed only when there is no control-plane source at all (this node is not
+                        // `--tls acme-dns`), never by silently serving a static cert as primary.
+                        None if t.use_node_cert => match node_certs.clone() {
+                            Some(src) => {
+                                let server_names = t.server_names.clone().unwrap_or_default();
+                                let static_ref =
+                                    static_pem.as_ref().map(|(c, k)| (c.as_str(), k.as_str()));
+                                let cfg = crate::acme_dns::build_listener_server_config_composite(
+                                    static_ref,
+                                    &server_names,
+                                    &server_names, // managed_names (use_node_cert, Concept 1)
+                                    false,         // no Concept-2 catch-all (no engine)
+                                    crate::on_demand_tls::OnDemandResolver::dead(),
+                                    Some(src),
+                                )?;
+                                return Ok(std::sync::Arc::new(cfg));
+                            }
+                            None => {
+                                return Err(Error::NoCert(
+                                    "<listener use_node_cert: this node is not serving `--tls \
+                                     acme-dns`, so it has no node control-plane cert source to serve>"
+                                        .into(),
+                                ));
+                            }
+                        },
+                        None => { /* on_demand-only: fall through to the static cert below */ }
+                    }
                 }
-                let (certs, private_key) = load_cert_chain_and_key(cert, key)?;
+                // No engine wanted/available: plaintext-terminating static-cert listener (unchanged).
+                // A `use_node_cert` listener on a build WITHOUT the acme-dns engine must fail closed
+                // rather than silently serve a static cert.
+                #[cfg(not(feature = "acme-dns"))]
+                if t.use_node_cert {
+                    return Err(Error::NoCert(
+                        "<listener use_node_cert: this build lacks the acme-dns on-demand TLS engine>"
+                            .into(),
+                    ));
+                }
+                let (cert_pem, key_pem) = static_pem.ok_or_else(|| {
+                    Error::NoCert("<listener tls: no static cert_file/key_file>".into())
+                })?;
+                let (certs, private_key) = boatramp_node::tls::load_cert_chain_and_key_from_pem(
+                    cert_pem.as_bytes(),
+                    key_pem.as_bytes(),
+                )?;
                 // Transport-level: one listener = one fixed cert, served regardless of SNI; no ALPN,
                 // no client auth. Protocol-agnostic — nothing here depends on what runs over the TLS.
                 let cfg = rustls::ServerConfig::builder()
@@ -4128,251 +4551,18 @@ fn spawn_listeners(
     }
 }
 
-/// Run in **self-hosted cluster mode**: the control-plane
-/// `KvStore` and the `wasi:messaging` coordinator come from an embedded-Raft
-/// cluster node instead of the local backends. This node serves its peer mesh
-/// (`/raft/*` + `/stream/*`) on `[cluster].listen`, runs `DeployStore` over
-/// `RaftKv` (writes→leader, reads→local durable state) and the dispatcher over
-/// `RaftMessaging`, and fires crons only while it is the leader. Live multi-host
-/// behavior needs live-platform validation; every component is gate-tested in-process.
-/// How long a rotation waits for `K_new` to propagate before presenting it.
-/// Only minimises the transient-rejection window — the live
-/// verifier + dialer retry make a shorter/absent wait safe, not incorrect.
-#[cfg(feature = "cluster")]
-const MESH_ROTATION_PROPAGATION: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Default Raft peer-mesh port when a node joins/founds with only flags (no
 /// `[cluster]` section). Distinct from the public `serve.addr` port.
 #[cfg(feature = "cluster")]
 const DEFAULT_MESH_PORT: u16 = 7000;
 
-/// Parse a mesh key-rotation cadence like `"30d"`, `"12h"`, `"90m"`, `"3600s"`
-/// into a `Duration`. `None` for an empty/invalid value (⇒ no scheduled
-/// rotation). Only the `s`/`m`/`h`/`d` suffixes are accepted.
-#[cfg(feature = "cluster")]
-fn parse_rotation_interval(spec: &str) -> Option<std::time::Duration> {
-    let spec = spec.trim();
-    let split = spec.find(|c: char| !c.is_ascii_digit())?;
-    let (num, unit) = spec.split_at(split);
-    let n: u64 = num.parse().ok()?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n.checked_mul(60)?,
-        "h" => n.checked_mul(3600)?,
-        "d" => n.checked_mul(86_400)?,
-        _ => return None,
-    };
-    (secs > 0).then(|| std::time::Duration::from_secs(secs))
-}
-
-/// Clock skew tolerated on a join possession proof: `proof_iat` must be within
-/// this window of the admitting node's clock, so a captured proof cannot be
-/// replayed indefinitely (the single-use `jti` is the primary anti-replay; this
-/// bounds the pre-spend window). Symmetric to cover both directions of skew.
-#[cfg(feature = "cluster")]
-const JOIN_PROOF_MAX_SKEW_SECS: u64 = 300;
-
-/// TTL on the root-signed member assertions handed back in a join response: long
-/// enough for the joiner to verify + adopt each key within the round-trip, short
-/// enough that a captured response can't seed a node much later. The joiner
-/// verifies each against the root anchor before trusting it (PLAN-cluster-join F3).
-#[cfg(feature = "cluster")]
-const MEMBER_ASSERTION_TTL_SECS: u64 = 300;
-
-/// Bridges the server's `/api/cluster/*` control routes to the cluster runtime
-/// (join admission + key rotation) over [`ClusterNode`]. `issuer` is the
-/// control-plane **root signer**: a join admits only if this node can mint
-/// root-signed member assertions for the joiner to adopt.
-#[cfg(feature = "cluster")]
-struct ClusterMeshControl {
-    node: Arc<boatramp_cluster::node::ClusterNode>,
-    issuer: Option<Arc<dyn boatramp_core::cose::Signer>>,
-}
-
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl boatramp_server::MeshControl for ClusterMeshControl {
-    async fn admit(
-        &self,
-        mesh_pubkey_hex: &str,
-        jti: &str,
-        possession_proof: &[u8],
-        proof_iat: u64,
-        now: u64,
-        advertise_addr: Option<&str>,
-    ) -> std::result::Result<boatramp_server::JoinOutcome, String> {
-        use boatramp_server::JoinOutcome;
-
-        // (1) Freshness: the proof must be stamped within the skew window. This
-        // bounds how long a captured (pre-spend) proof stays presentable.
-        let fresh = proof_iat <= now.saturating_add(JOIN_PROOF_MAX_SKEW_SECS)
-            && now <= proof_iat.saturating_add(JOIN_PROOF_MAX_SKEW_SECS);
-        if !fresh {
-            return Ok(JoinOutcome::ProofInvalid);
-        }
-
-        // (2) The joiner is identified by the key it claims; parse it to SPKI.
-        let Ok(spki) = boatramp_cluster::mesh::parse_public_key(mesh_pubkey_hex) else {
-            return Ok(JoinOutcome::ProofInvalid);
-        };
-
-        // (3) Possession: the proof must be a signature by that very key over the
-        // domain-separated join challenge — so a bearer token alone (without the
-        // private key) cannot join in another key's name.
-        let challenge = boatramp_core::cose::join_challenge(jti, mesh_pubkey_hex, proof_iat);
-        if !boatramp_rpktls::verify_signature(&spki, &challenge, possession_proof) {
-            return Ok(JoinOutcome::ProofInvalid);
-        }
-
-        // (4) Single-use + re-admit-proof: the state machine spends the `jti`
-        // (idempotent replay ⇒ already-spent) and refuses a revoked key (F6). A
-        // stale/spent token or a revoked key that survived (3) stops here.
-        use boatramp_cluster::raft::AdmitOutcome;
-        match self
-            .node
-            .admit(mesh_pubkey_hex, jti, advertise_addr)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            AdmitOutcome::Admitted => {}
-            AdmitOutcome::Spent => return Ok(JoinOutcome::TokenSpent),
-            AdmitOutcome::Revoked => return Ok(JoinOutcome::Revoked),
-        }
-
-        // (5) Vouch for the current members with root-signed assertions so the
-        // joiner adopts each only after verifying it against the root anchor.
-        let Some(issuer) = self.issuer.as_ref() else {
-            return Err("cluster node has no root signing key to vouch for members".to_string());
-        };
-        let mut members = Vec::new();
-        for (node_id, pubkey) in self.node.trusted_member_keys().await {
-            let assertion = boatramp_core::cose::mint_member_assertion(
-                node_id,
-                &pubkey,
-                MEMBER_ASSERTION_TTL_SECS,
-                now,
-                issuer.as_ref(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            members.push(assertion);
-        }
-        // Advisory routing so the joiner can dial every member (each dial is still
-        // key-authenticated). Only entries for members it also verified above are
-        // usable to it.
-        let addrs = self.node.peer_addrs();
-        Ok(JoinOutcome::Admitted { members, addrs })
-    }
-
-    async fn rotate_key(&self) -> std::result::Result<String, String> {
-        let new_pub = self
-            .node
-            .rotate_key(MESH_ROTATION_PROPAGATION)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(new_pub.iter().map(|b| format!("{b:02x}")).collect())
-    }
-
-    async fn revoke(&self, node: u64) -> std::result::Result<(), String> {
-        self.node.revoke(node).await.map_err(|e| e.to_string())
-    }
-
-    async fn members(&self) -> std::result::Result<Vec<boatramp_server::MeshMember>, String> {
-        let addrs = self.node.peer_addrs();
-        Ok(self
-            .node
-            .members()
-            .into_iter()
-            .map(|m| boatramp_server::MeshMember {
-                node: m.node,
-                voter: m.voter,
-                caught_up: m.caught_up,
-                leader: m.leader,
-                addr: addrs.get(&m.node).cloned(),
-            })
-            .collect())
-    }
-
-    async fn promote(&self, node: u64) -> std::result::Result<(), String> {
-        self.node.promote(node).await.map_err(|e| e.to_string())
-    }
-}
-
-/// Verifies a mesh client-write **cluster-write capability**: the
-/// presented bearer must be a token signed by the control-plane root that grants
-/// the `cluster-write` role. This trust root is separate from the mesh transport
-/// key, so a mesh-key holder without a control-plane capability can't inject
-/// writes.
-#[cfg(feature = "cluster")]
-struct MeshWriteAuthz {
-    public: boatramp_core::cose::TokenPublicKey,
-}
-
-#[cfg(feature = "cluster")]
-impl boatramp_cluster::http::ClientWriteAuthz for MeshWriteAuthz {
-    fn authorize(&self, capability: Option<&str>) -> bool {
-        let Some(token) = capability else {
-            return false;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let Ok(verified) = boatramp_core::cose::verify(token, &self.public, now) else {
-            return false;
-        };
-        verified.roles.iter().any(|r| r.name == "cluster-write")
-    }
-}
-
-/// Build the mesh write gate from config: when `mesh.gate_client_writes` is
-/// set and the token signer (root **private** key) is available, mint this node's
-/// cluster-write capability and an authorizer for incoming forwards. Returns
-/// `(None, None)` when disabled or the root key is absent (gating then off —
-/// defense-in-depth is opt-in and must not break a keyless cluster).
-#[cfg(feature = "cluster")]
-#[allow(clippy::type_complexity)]
-async fn build_mesh_write_gate(
-    config: &ServerConfig,
-    mesh_cfg: &crate::config::MeshConfig,
-) -> Result<(
-    Option<String>,
-    Option<Arc<dyn boatramp_cluster::http::ClientWriteAuthz>>,
-)> {
-    use boatramp_core::authz::GrantedRole;
-    use boatramp_core::cose::{self, Claims, LocalSigner, Signer};
-
-    if !mesh_cfg.gate_client_writes.unwrap_or(false) {
-        return Ok((None, None));
-    }
-    let priv_hex = config
-        .serve
-        .as_ref()
-        .and_then(|s| s.auth_root_private_key.clone());
-    let Some(priv_hex) = priv_hex else {
-        tracing::warn!(
-            "cluster.mesh.gate_client_writes is set but no token root private key is \
-             configured — mesh client-write gating is disabled"
-        );
-        return Ok((None, None));
-    };
-    let signer =
-        LocalSigner::from_private_hex(&priv_hex).map_err(|e| Error::AuthPrivKey(e.to_string()))?;
-    // No TTL: the capability lives for this node's process (now_unix unused).
-    let claims = Claims {
-        roles: vec![GrantedRole::global("cluster-write")],
-        kind: cose::KIND_CLUSTER_WRITE.to_string(),
-        ttl_secs: None,
-        now_unix: 0,
-    };
-    let capability = cose::mint(&claims, &signer)
-        .await
-        .map_err(|e| Error::AuthPrivKey(format!("minting cluster-write capability: {e}")))?;
-    let authz: Arc<dyn boatramp_cluster::http::ClientWriteAuthz> = Arc::new(MeshWriteAuthz {
-        public: signer.public_key(),
-    });
-    Ok((Some(capability), Some(authz)))
-}
+// The mesh-rotation propagation delay, the join proof-skew / member-assertion TTLs, the mesh
+// key-rotation cadence parser (`parse_rotation_interval`), the `/api/cluster/*` control bridge
+// (`ClusterMeshControl`), the mesh client-write authorizer (`MeshWriteAuthz`) + its builder
+// (`build_mesh_write_gate`), and the daemon-config apply observer were lifted into
+// `boatramp_node::cluster` with the cluster substrate run-entry (PLAN-node-library N4-B).
+// `ClusterMeshControl` is re-exported (`pub`) so this module's `mesh_control_builder` closure
+// still constructs it once the post-`configure_auth` root signer exists.
 
 /// Build the configured secrets-at-rest envelope from `[secrets]`,
 /// resolving a Vault token from the environment. `None` ⇒ store cleartext.
@@ -4419,37 +4609,12 @@ fn build_cert_envelope(
     build_envelope(spec).map_err(|e| Error::Envelope(e.to_string()))
 }
 
-/// Reloads this node's dynamic daemon-config runtime whenever a replicated
-/// `daemon/*` write is applied to the Raft state machine — push convergence for
-/// cluster followers and the leader through ordinary log replication, no polling.
-#[cfg(feature = "cluster")]
-struct DaemonConfigObserver(Arc<boatramp_server::DaemonRuntime>);
-
-#[cfg(feature = "cluster")]
-impl boatramp_cluster::raft::ApplyObserver for DaemonConfigObserver {
-    fn on_apply(&self, muts: &[boatramp_core::kv::WriteOp]) {
-        use boatramp_core::kv::WriteOp;
-        let touched = muts.iter().any(|m| match m {
-            WriteOp::Put(k, _) | WriteOp::Delete(k) => k.starts_with("daemon/"),
-        });
-        if touched {
-            self.0.notify_reload();
-        }
-    }
-
-    fn on_reset(&self, data: &std::collections::BTreeMap<String, Vec<u8>>) {
-        if data.keys().any(|k| k.starts_with("daemon/")) {
-            self.0.notify_reload();
-        }
-    }
-}
-
 #[cfg(feature = "cluster")]
 #[allow(clippy::too_many_arguments)]
 async fn run_cluster(
     args: ServeArgs,
     config: &ServerConfig,
-    mut cluster_cfg: crate::config::ClusterConfig,
+    cluster_cfg: crate::config::ClusterConfig,
     addr: SocketAddr,
     data_dir: PathBuf,
     built_blobs: boatramp_node::blobs::BuiltBlobs,
@@ -4459,28 +4624,18 @@ async fn run_cluster(
     base_blob_args: BlobArgs,
     mut options: boatramp_server::ServerOptions,
 ) -> Result<()> {
-    use boatramp_cluster::node::{ClusterParams, build_node};
-
-    // Cross-node messaging payload-spill store (PLAN-serve-single-cluster-parity, seal-messaging
-    // residual). `build_node` wires this into `RaftMessaging` BEFORE the replicated control-plane KV
-    // (`node.kv`) exists — and the node-level sealed `boatramp:` base S3 credential can only resolve
-    // AFTER that KV is up (the boot chicken-and-egg). So we hand `build_node` a LATE-BOUND handle,
-    // UNBOUND here (no credential wired early — NEVER the uncredentialed/ambient early backend), and
-    // BIND it to the SAME sealed serving backend in the post-KV pass below, strictly before
-    // `serve_assembled` serves and before any messaging traffic can flow. Fail-closed until then: a
-    // spill against the unbound handle errors rather than touching an ambient backend (defensive —
-    // in practice no spill runs before the post-KV bind, since messaging does not serve until then).
-    let messaging_spill = Arc::new(boatramp_cluster::messaging::LateStorage::unbound());
-
-    // Node-local durable Raft log/state store (distinct from the *replicated*
-    // control plane the cluster serves).
+    // ── Cluster-store open (the INJECTED store-lifecycle seam kept in the binary) ─────────────────────
+    // Node-local durable Raft log/state store (distinct from the *replicated* control plane the
+    // cluster serves). The caller owns this store's backend, repair policy, and checkpoint/GC/close
+    // lifecycle; `boatramp_node::cluster::bootstrap` takes the OPENED handle (+ the pre-open
+    // `store_dir_existed` signal) and owns the substrate bringup from there (PLAN-node-library N4-B).
     let store_dir = cluster_cfg
         .store_dir
         .clone()
         .unwrap_or_else(|| data_dir.join("raft"));
-    // Whether this node's durable store dir already exists, captured BEFORE opening
-    // (which creates it). A weak "has booted before" signal — NOT the resume gate:
-    // the dir is created just by opening the KV, before a first join completes.
+    // Whether this node's durable store dir already exists, captured BEFORE opening (which creates
+    // it). A weak "has booted before" signal — NOT the resume gate: the dir is created just by
+    // opening the KV, before a first join completes.
     let store_dir_existed = store_dir.exists();
     // Security M1: a cluster node NEVER self-quarantines its Raft-log tail. Auto-quarantining a
     // torn trailing Raft WAL object can regress the store below the committed index → a double-vote
@@ -4506,17 +4661,9 @@ async fn run_cluster(
         )
         .await?,
     );
-    // The real resume-vs-found/join signal (F5): whether the store holds COMMITTED
-    // cluster state (persisted mesh trust). A store dir that exists but has no
-    // committed trust means an earlier boot opened the KV but never finished its
-    // join — such a node must re-derive its action (rejoin), not resume into an
-    // empty-trust, fail-closed mesh. Checked once, over the raw store.
-    let has_committed_state = boatramp_cluster::persist::has_committed_trust(&durable_kv)
-        .await
-        .map_err(|e| Error::ClusterStartup(e.to_string()))?;
-    // Keep a handle to force a final flush on graceful shutdown (SHUT-1): the
-    // store is moved into the Raft stores below, so this clone is how we reach
-    // its `flush` after serving stops.
+    // Keep a handle to force a final flush on graceful shutdown (SHUT-1): the store is moved into
+    // the Raft stores inside `bootstrap`, so this clone is how we reach its `flush` after serving
+    // stops (the close-lifecycle seam stays with the caller).
     let durable_kv_handle = durable_kv.clone();
     // Periodic checkpoint + graceful-close budget (v0.9.0 KV-recovery, C1/C12) for the node-local
     // durable Raft store: the cadence bounds its WAL replay tail (openraft's own flushing keeps
@@ -4542,316 +4689,39 @@ async fn run_cluster(
         (cluster_kv_cfg.gc_interval(), cluster_kv_cfg.gc_min_age());
     spawn_kv_maintenance_gc(durable_kv_handle.clone(), kv_gc_interval, kv_gc_min_age);
 
-    use boatramp_cluster::mesh::{self, MeshIdentity, MeshTls, TrustSet};
-
-    // No static peer map: the peer directory + mesh trust set start empty and are
-    // populated by founding (self), joining (adopted members), or replication.
-    let mut peers = std::collections::BTreeMap::new();
-    let mut genesis_trust = std::collections::BTreeMap::new();
-
-    // Load (or generate + persist `0600`) this node's Ed25519 mesh identity.
-    let mesh_cfg = cluster_cfg.mesh.clone().unwrap_or_default();
-    let key_file = mesh_cfg
-        .key_file
-        .clone()
-        .unwrap_or_else(|| data_dir.join("mesh/identity.key"));
-    let identity = MeshIdentity::load_or_generate(&key_file)?;
-
-    // This node's Raft id is DERIVED from its mesh key (dynamic-join self-identity
-    // — no config id).
-    let node_id = boatramp_cluster::raft::derive_node_id(identity.public_key());
-    tracing::info!(
-        node_id,
-        pubkey = %identity.public_key_hex(),
-        "cluster: mesh identity"
-    );
-
-    // A one-paste `--cluster-join <ticket>` overrides the `[cluster]` seeds/root/
-    // token: decode it and fold it into the config so the rest of the flow is
-    // ticket-vs-config agnostic.
-    if let Some(blob) = args.cluster_join.as_deref() {
-        let ticket = crate::join::JoinTicket::decode(blob)
-            .map_err(|e| Error::ClusterStartup(e.to_string()))?;
-        cluster_cfg.seeds = ticket.seeds;
-        cluster_cfg.root_pubkeys = ticket.root_pubkeys;
-        cluster_cfg.join_token = Some(ticket.token);
-    }
-
-    // Decide founding vs joining vs resuming (F5): the single source of truth.
-    let seeds_present = !cluster_cfg.seeds.is_empty();
-    // The Kubernetes operator designates its **ordinal-0** StatefulSet pod as the
-    // founder (via the downward-API pod name) — every other ordinal joins. This
-    // designates the founder only; the node *identity* is still derived from the
-    // mesh key, so it is not the reverted per-pod-identity coupling.
+    // The Kubernetes operator designates its **ordinal-0** StatefulSet pod as the founder (via the
+    // downward-API pod name) — every other ordinal joins. This designates the founder only; the
+    // node *identity* is still derived from the mesh key, so it is not the reverted per-pod-identity
+    // coupling. A boatramp deployment detail kept in the binary; the library run-entry takes the
+    // resolved `init_requested` bool.
     let is_operator_founder =
         std::env::var("BOATRAMP_POD_NAME").is_ok_and(|name| name.rsplit('-').next() == Some("0"));
     let init_requested = args.cluster_init || is_operator_founder;
-    let action = crate::join::decide_startup(&crate::join::StartupInputs {
-        // Resume ONLY on committed state (persisted trust) — not on a store dir that
-        // merely exists, which would wedge a joiner whose first join never finished.
-        has_committed_state,
-        // The dir already existing means this node booted before, but possibly never
-        // committed any state; kept as the weaker "ever booted" signal for messaging.
-        ever_member: store_dir_existed,
-        seeds_present,
-        init_requested,
-    });
-    // A resuming node seeds no genesis trust here — it rehydrates its trust set
-    // from durable state inside `build_node`, so its empty-trust fail-closed check
-    // is deferred until after that (below). Captured now: the `match action` moves.
-    let is_resume = matches!(action, crate::join::StartupAction::Resume);
 
-    // This node's own reachable mesh URL (advertised at join so the leader can
-    // dial it), defaulting to the bind address.
-    let self_advertise = args
-        .cluster_advertise_addr
-        .clone()
-        .unwrap_or_else(|| format!("https://{}", cluster_cfg.listen));
-
-    // A dynamic joiner starts with NO static membership; the seed admits it and
-    // membership + trust arrive via replication. Bootstrap only when founding.
-    let mut do_bootstrap = false;
-    match action {
-        crate::join::StartupAction::FailClosed(reason) => {
-            return Err(Error::ClusterStartup(reason));
-        }
-        crate::join::StartupAction::Found => {
-            // Genesis: this node is the sole founding member. List itself so
-            // `build_node` takes the genesis path and `bootstrap` initializes it.
-            peers.insert(node_id, self_advertise.clone());
-            genesis_trust.insert(node_id, identity.public_key().to_vec());
-            do_bootstrap = true;
-            tracing::info!(node_id, "cluster: founding a new cluster (init)");
-        }
-        crate::join::StartupAction::Join => {
-            // Redeem the join ticket against the seeds and adopt the returned,
-            // root-verified members — seeding the trust set + peer directory with
-            // NO static peer map. This node is a joiner: it does NOT list itself,
-            // so `build_node` starts it with empty membership (the seed admits it).
-            let roots = if cluster_cfg.root_pubkeys.is_empty() {
-                config
-                    .serve
-                    .as_ref()
-                    .and_then(|s| s.auth_root_public_key.clone())
-                    .into_iter()
-                    .collect()
-            } else {
-                cluster_cfg.root_pubkeys.clone()
-            };
-            let token = cluster_cfg
-                .join_token
-                .as_deref()
-                .and_then(|s| {
-                    crate::join::resolve_join_token(s, &boatramp_core::env::SystemEnv).transpose()
-                })
-                .transpose()
-                .map_err(|e| Error::ClusterStartup(e.to_string()))?
-                .ok_or_else(|| {
-                    Error::ClusterStartup(
-                        "joining requires [cluster].join_token (env:/path:/inline)".into(),
-                    )
-                })?;
-            let ticket = crate::join::JoinTicket {
-                seeds: cluster_cfg.seeds.clone(),
-                root_pubkeys: roots,
-                token,
-            };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let adopted = crate::join::join_cluster(&ticket, &identity, Some(&self_advertise), now)
-                .await
-                .map_err(|e| Error::ClusterStartup(e.to_string()))?;
-            tracing::info!(
-                node_id,
-                members = adopted.len(),
-                "cluster: joined via seeds"
-            );
-            for m in adopted {
-                if let Ok(spki) = mesh::parse_public_key(&m.mesh_pubkey_hex) {
-                    genesis_trust.insert(m.node_id, spki);
-                }
-                if let Some(addr) = m.mesh_addr {
-                    peers.insert(m.node_id, addr);
-                }
-            }
-        }
-        crate::join::StartupAction::Resume => {
-            // Durable state is authoritative; `build_node` hydrates trust + the
-            // peer directory from it. Never re-bootstraps.
-            tracing::info!(node_id, "cluster: resuming from durable state");
-        }
-    }
-
-    // Fail closed: never bring up a non-loopback mesh with no trusted peers.
-    // Found/Join seed `genesis_trust` right here, so they are checked now; a Resume
-    // leaves it empty on purpose and is checked after `build_node` rehydrates its
-    // trust from durable state.
-    if !cluster_cfg.listen.ip().is_loopback() && genesis_trust.is_empty() && !is_resume {
-        return Err(Error::MeshUnconfigured(cluster_cfg.listen));
-    }
-
-    let mesh_tls = Arc::new(MeshTls::new(
-        Arc::new(identity),
-        TrustSet::from_map(genesis_trust),
-    ));
-
-    // Optionally gate mesh client-writes behind a control-plane cluster-write
-    // capability (this node's capability + the authorizer for incoming forwards).
-    let (write_capability, write_authz) = build_mesh_write_gate(config, &mesh_cfg).await?;
-    if write_authz.is_some() {
-        tracing::info!("cluster: mesh client-write gating enabled");
-    }
-
-    // Dynamic daemon-config runtime: a cluster ApplyObserver wakes an immediate
-    // reload on every replicated `daemon/*` apply, so leader and followers converge
-    // by push (through ordinary log replication) with no polling.
-    let daemon_runtime = Arc::new(boatramp_server::DaemonRuntime::new(
-        boatramp_server::config_baseline(&options),
-    ));
-    options.daemon_runtime = Some(daemon_runtime.clone());
-    let daemon_observer: Arc<dyn boatramp_cluster::raft::ApplyObserver> =
-        Arc::new(DaemonConfigObserver(daemon_runtime));
-
-    // Peer-mesh transport (IU-9): `transport = "overlay"` rides boatramp's own overlay-QUIC fabric
-    // (reusing the mesh identity + live trust set verbatim); anything else (incl. unset) uses the
-    // HTTP mesh. Both bind the same `cluster.listen` (HTTP over TCP, overlay over UDP/QUIC). The
-    // overlay server gates client-writes with the same authorizer, passed in (the overlay has no
-    // HTTP header layer); the HTTP server layers it on the router below.
-    let use_overlay_mesh = match mesh_cfg
-        .transport
-        .as_deref()
-        .unwrap_or("http")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "overlay" => true,
-        "http" => false,
-        other => {
-            return Err(Error::ClusterStartup(format!(
-                "unknown [cluster.mesh] transport {other:?} (want \"http\" or \"overlay\")"
-            )));
-        }
-    };
-    let transport = if use_overlay_mesh {
-        tracing::info!(
-            listen = %cluster_cfg.listen,
-            "cluster: peer mesh on the overlay-QUIC transport (IU-9)"
-        );
-        boatramp_cluster::node::MeshTransport::Overlay {
-            bind: cluster_cfg.listen,
-            write_authz: write_authz.clone(),
-        }
-    } else {
-        boatramp_cluster::node::MeshTransport::Http
-    };
-
-    let node = Arc::new(
-        build_node(ClusterParams {
-            node_id,
-            peers,
-            // Empty ⇒ every peer votes; otherwise the listed ids are the voting
-            // quorum and the rest join as read-only learners (multi-region).
-            // Founding uses the self-only peer map ⇒ this node is the sole voter;
-            // a joiner's membership arrives from the seed. No static voter list.
-            voters: std::collections::BTreeSet::new(),
+    // ── Cluster substrate bootstrap (lifted to boatramp_node::cluster, PLAN-node-library N4-B) ────────
+    // Identity → startup decision (found / join / resume) → `build_node` (openraft bootstrap +
+    // RaftKv) → serving peer mesh (mutual TLS / overlay) → founding bootstrap → scheduled key
+    // rotation. The cluster-join authentication, the RaftKv / peer-mesh mutual-TLS posture + the
+    // non-loopback empty-trust fail-closed invariant (both phases), and the key-rotation cadence are
+    // byte-for-byte the former inline bootstrap — a relocation, not a trust-decision change. The
+    // caller resolves the post-KV serve tail below from the returned node.
+    let boatramp_node::cluster::ClusterSubstrate {
+        node,
+        messaging_spill,
+    } = boatramp_node::cluster::bootstrap(
+        boatramp_node::cluster::ClusterBootstrap {
+            config,
+            cluster_cfg,
+            data_dir: &data_dir,
             durable_kv,
-            // The late-bound messaging payload-spill handle, UNBOUND here; bound to the sealed
-            // serving backend in the post-KV pass below (seal-messaging residual).
-            storage: messaging_spill.clone(),
-            mesh: mesh_tls.clone(),
-            cluster_write_capability: write_capability,
-            extra_observers: vec![daemon_observer],
-            transport,
-        })
-        .await?,
-    );
-
-    // A resuming node rehydrated its trust set from durable state inside
-    // `build_node`. Only now can it fail closed on a genuinely empty trust (a wiped
-    // or corrupt volume) — otherwise the mesh would come up trusting no peer.
-    if is_resume && !cluster_cfg.listen.ip().is_loopback() && mesh_tls.trust().snapshot().is_empty()
-    {
-        return Err(Error::MeshUnconfigured(cluster_cfg.listen));
-    }
-
-    // Serve this node's peer mesh. The overlay transport already stood up its own QUIC listener
-    // inside `build_node` (so `node.router` is empty); only the HTTP transport mounts a router on
-    // an axum mutual-TLS listener here, where every `/raft/*` + `/stream/*` request must present a
-    // trusted peer key and the application `client-write` is additionally gated by the authorizer.
-    if use_overlay_mesh {
-        tracing::info!(
-            node_id, listen = %cluster_cfg.listen,
-            "cluster: serving peer mesh (overlay QUIC, mutual RPK auth)"
-        );
-    } else {
-        let mesh_router = match write_authz {
-            Some(authz) => node.router.clone().layer(axum::Extension::<
-                boatramp_cluster::http::WriteAuthz,
-            >(Some(authz))),
-            None => node.router.clone(),
-        };
-        let mut mesh_config = mesh_tls.server()?;
-        mesh_config.alpn_protocols = boatramp_server::alpn_h1_h2();
-        let listen = cluster_cfg.listen;
-        tracing::info!(
-            node_id, %listen,
-            "cluster: serving peer mesh (HTTP, mutual TLS)"
-        );
-        tokio::spawn(async move {
-            if let Err(err) = boatramp_server::serve_tls(
-                listen,
-                mesh_config.into(),
-                mesh_router,
-                boatramp_server::shutdown_signal(),
-            )
-            .await
-            {
-                tracing::error!(%err, "cluster: peer mesh server exited");
-            }
-        });
-    }
-
-    // Initialize a brand-new cluster from this node (once) when founding.
-    if do_bootstrap {
-        node.bootstrap().await?;
-        // A founder is never admitted, so nothing else records its address —
-        // publish it into the replicated directory so joiners (and restarts) can
-        // dial it with no peer map.
-        node.advertise_addr(&self_advertise).await?;
-        tracing::info!("cluster: bootstrapped membership");
-    }
-
-    // Scheduled mesh key rotation. Node-local, NOT leader-gated:
-    // each node rotates its OWN key (only it holds/mints its private key), and
-    // make-before-break is per-node + fail-safe, so nodes rotating independently
-    // (even concurrently) is harmless. Absent cadence ⇒ manual rotation only.
-    if let Some(interval) = mesh_cfg
-        .key_rotation
-        .as_deref()
-        .and_then(parse_rotation_interval)
-    {
-        let rotate_node = node.clone();
-        // Stagger the first rotation by node id (seconds) so a fleet booted
-        // together doesn't rotate in lockstep; then every `interval`.
-        let stagger = std::time::Duration::from_secs(node_id % 60);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval + stagger).await;
-                match rotate_node.rotate_key(MESH_ROTATION_PROPAGATION).await {
-                    Ok(pubkey) => tracing::info!(
-                        pubkey = %pubkey.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                        "cluster: rotated mesh key on schedule"
-                    ),
-                    Err(err) => {
-                        tracing::error!(%err, "cluster: scheduled mesh key rotation failed");
-                    }
-                }
-            }
-        });
-    }
-
+            store_dir_existed,
+            cluster_join: args.cluster_join.clone(),
+            init_requested,
+            cluster_advertise_addr: args.cluster_advertise_addr.clone(),
+        },
+        &mut options,
+    )
+    .await?;
     // The control-plane KvStore + messaging are the cluster facades.
     let kv: Arc<dyn KvStore> = node.kv.clone();
 
@@ -5037,7 +4907,7 @@ async fn run_cluster(
     let mesh_node = node.clone();
     let mesh_control_builder: Option<MeshControlBuilder> = Some(Box::new(
         move |opts: &boatramp_server::ServerOptions| -> Arc<dyn boatramp_server::MeshControl> {
-            Arc::new(ClusterMeshControl {
+            Arc::new(boatramp_node::cluster::ClusterMeshControl {
                 node: mesh_node.clone(),
                 issuer: opts.issuer.clone(),
             })
@@ -5189,15 +5059,48 @@ impl CertRefresh {
         base: &boatramp_acme::acme::CertRequest,
         provider: &Arc<dyn boatramp_acme::dns::DnsProvider>,
         cache: &Path,
+        // Concept-1 per-domain challenge routing (CHANGE 2): picks DNS-01 or TLS-ALPN-01 per domain.
+        control_plane: &crate::acme_dns::ControlPlaneTls,
+        // P1 rate-limit awareness: the shared per-domain obtain cooldown (same instance across the init
+        // pass + the renewal loop), threaded into the per-domain obtain.
+        cooldown: &crate::acme_dns::CertCooldown,
     ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
+        // A fresh obtain budget per pass (MEDIUM-2 flood backstop): the init pass, the deferred
+        // TLS-ALPN-01 pass, and each renewal pass each get their own cap. The cooldown, by contrast,
+        // is the shared cross-pass instance. Bundle both into the obtain context.
+        let budget = crate::acme_dns::ObtainBudget::new(crate::acme_dns::MAX_OBTAINS_PER_PASS);
+        let limits = crate::acme_dns::ObtainLimits {
+            cooldown: Some(cooldown),
+            budget: Some(&budget),
+        };
         match self {
-            Self::Local => obtain_all(domains, base, provider.as_ref(), cache).await,
+            Self::Local => {
+                obtain_all(
+                    domains,
+                    base,
+                    provider.as_ref(),
+                    cache,
+                    control_plane,
+                    limits,
+                )
+                .await
+            }
             #[cfg(feature = "cluster")]
             Self::Replicated {
                 cert_store,
                 is_leader,
             } => {
-                cluster_refresh_certs(cert_store, domains, is_leader(), provider, base, cache).await
+                cluster_refresh_certs(
+                    cert_store,
+                    domains,
+                    is_leader(),
+                    provider,
+                    base,
+                    cache,
+                    control_plane,
+                    limits,
+                )
+                .await
             }
         }
     }
@@ -5265,6 +5168,11 @@ struct CloudBlobUpload {
 /// One leader-gated refresh pass: per domain, the leader issues (live CA, via
 /// `obtain_or_load`) + stores; every node loads the stored cert. Returns the
 /// `(domain, cert)` entries to serve.
+// The cooldown + budget are already bundled into `limits`; the remaining args (cert store, domain
+// set, leader flag, and the 4-part obtain context: provider/base/cache/control_plane) are each owned
+// by a different binding at the one call site (`CertRefresh::run`), so a further wrapper struct would
+// ripple into the single-node path without aiding readability. Mirrors `serve_acme_dns`'s allow.
+#[allow(clippy::too_many_arguments)]
 #[cfg(all(feature = "cluster", feature = "acme-dns"))]
 async fn cluster_refresh_certs(
     cert_store: &Arc<dyn boatramp_core::cert::CertStore>,
@@ -5273,6 +5181,8 @@ async fn cluster_refresh_certs(
     provider: &Arc<dyn boatramp_acme::dns::DnsProvider>,
     base: &boatramp_acme::acme::CertRequest,
     cache: &Path,
+    control_plane: &crate::acme_dns::ControlPlaneTls,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5288,12 +5198,63 @@ async fn cluster_refresh_certs(
         is_leader,
         now,
         |domain| {
+            // Pick this domain's Concept-1 solver (DNS-01 or TLS-ALPN-01) BEFORE the `async move` — it
+            // owns an `Arc` (the challenge cache), so it crosses the boundary (CHANGE 2).
+            let solver = control_plane.solver_for(&domain);
             let (provider, base, cache) = (provider.clone(), base.clone(), cache.to_path_buf());
+            // Own the rate-limit context for this per-domain future (the leader may issue several
+            // concurrently): clone the shared cooldown + the per-pass budget (both cheap Arc clones).
+            let cooldown = limits.cooldown.cloned();
+            let budget = limits.budget.cloned();
             async move {
-                let issued =
-                    crate::acme_dns::obtain_or_load(&domain, &base, provider.as_ref(), &cache)
-                        .await?;
-                Ok::<_, crate::acme_dns::Error>(crate::cluster_tls::issued_to_stored(&issued, now))
+                let limits = crate::acme_dns::ObtainLimits {
+                    cooldown: cooldown.as_ref(),
+                    budget: budget.as_ref(),
+                };
+                match crate::acme_dns::obtain_or_load_with(
+                    &domain,
+                    &base,
+                    provider.as_ref(),
+                    &cache,
+                    solver,
+                    limits,
+                )
+                .await
+                {
+                    Ok(issued) => Ok::<_, crate::acme_dns::Error>(
+                        crate::cluster_tls::issued_to_stored(&issued, now),
+                    ),
+                    // Log the obtain outcome at the right level while the TYPED error is still
+                    // visible (`ensure_cert` stringifies it into `CertError::Issue`). An expected
+                    // cooldown/budget defer is info (LOW-5 — mirrors `collect_obtained`); a genuine
+                    // obtain failure is a warn. `ensure_cert` then keeps serving any still-valid
+                    // *stored* cert; only a domain with no valid cert anywhere reaches
+                    // `refresh_entries`' skip.
+                    Err(e) => {
+                        match &e {
+                            crate::acme_dns::Error::Quarantined {
+                                retry_after_secs, ..
+                            } => tracing::info!(
+                                %domain,
+                                retry_after_secs,
+                                "cluster-tls: obtain cooling down after a recent failure; deferring \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                            crate::acme_dns::Error::ObtainDeferred { .. } => tracing::info!(
+                                %domain,
+                                "cluster-tls: per-pass obtain cap reached; deferring (any still-valid \
+                                 stored cert keeps serving)"
+                            ),
+                            other => tracing::warn!(
+                                %domain,
+                                error = %other,
+                                "cluster-tls: control-plane cert obtain FAILED; will retry next pass \
+                                 (any still-valid stored cert keeps serving)"
+                            ),
+                        }
+                        Err(e)
+                    }
+                }
             }
         },
     )
@@ -5311,6 +5272,60 @@ pub(crate) fn parse_dns_provider(value: &str) -> Result<crate::acme_dns::DnsProv
     use clap::ValueEnum;
     crate::acme_dns::DnsProviderKind::from_str(value, true)
         .map_err(|_| Error::UnknownDnsProvider(value.to_string()))
+}
+
+/// Populate the explicit per-name cert SOURCES (`[serve.cert_sources]`, cert-acquisition P2) once
+/// (awaited, so a BYOCert / reachable source is ready before serving), then keep them fresh on a
+/// background loop — BYOCert hot-reload + DNS-01 renewal — INDEPENDENT of the `--acme-domain` batch
+/// (the P1 isolation guarantee; one source's failure never touches another). Returns the shared
+/// hot-swappable handle both `--tls` serve paths layer in front of their node-default resolver.
+/// Shared by `serve_acme` and `serve_acme_dns` (one loop, not mirrored per path).
+#[cfg(feature = "acme-dns")]
+async fn init_and_spawn_explicit(
+    explicit: crate::acme_dns::ExplicitCertSources,
+    provider: Arc<dyn boatramp_acme::dns::DnsProvider>,
+    base: boatramp_acme::acme::CertRequest,
+    cache: std::path::PathBuf,
+    interval: std::time::Duration,
+) -> crate::acme_dns::NodeCertSource {
+    use crate::acme_dns::{CertCooldown, MAX_OBTAINS_PER_PASS, ObtainBudget, ObtainLimits};
+    tracing::info!(
+        sources = ?explicit.names(),
+        "cert-sources: initial obtain/load of the explicit, independent per-name sources"
+    );
+    // One shared cooldown spanning the init pass + the loop (P1 rate-limit awareness).
+    let cooldown = CertCooldown::new();
+    let init_budget = ObtainBudget::new(MAX_OBTAINS_PER_PASS);
+    explicit
+        .refresh(
+            provider.as_ref(),
+            &base,
+            &cache,
+            ObtainLimits {
+                cooldown: Some(&cooldown),
+                budget: Some(&init_budget),
+            },
+        )
+        .await;
+    let node = explicit.node_source();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let budget = ObtainBudget::new(MAX_OBTAINS_PER_PASS);
+            explicit
+                .refresh(
+                    provider.as_ref(),
+                    &base,
+                    &cache,
+                    ObtainLimits {
+                        cooldown: Some(&cooldown),
+                        budget: Some(&budget),
+                    },
+                )
+                .await;
+        }
+    });
+    node
 }
 
 /// Serve HTTPS with ACME **DNS-01** certificates (wildcards included) — the ONE handler for single-
@@ -5342,6 +5357,16 @@ async fn serve_acme_dns(
         String,
         boatramp_node::config::ListenerConfig,
     >,
+    // Concept-1 per-control-plane-domain challenge overrides (`[serve.control_plane_tls]`, CHANGE 2):
+    // lets each `--acme-domain` be obtained via DNS-01 or TLS-ALPN-01. Empty ⇒ every domain uses the
+    // `--tls acme-dns` default (DNS-01); the common path is unchanged.
+    control_plane_tls: &[boatramp_node::config::ControlPlaneDomainTls],
+    // cert-acquisition P2: the per-name independent cert SOURCES (`[serve.cert_sources]` — BYOCert +
+    // isolated DNS-01), layered in front of the edge resolver. Empty ⇒ no P2 wiring (unchanged edge).
+    cert_sources: &std::collections::BTreeMap<String, boatramp_node::config::CertSourceConfig>,
+    // AC-3: the per-node Anycast QUIC Connection-ID node id (routable CIDs) + whether to advertise h3.
+    #[cfg(feature = "http3")] anycast_node_id: Option<u8>,
+    #[cfg(feature = "http3")] advertise_h3: bool,
 ) -> Result<()> {
     use boatramp_acme::acme::CertRequest;
     use std::time::Duration;
@@ -5349,7 +5374,7 @@ async fn serve_acme_dns(
     if args.acme_domain.is_empty() {
         return Err(Error::NoAcmeDomainDns);
     }
-    install_crypto_provider();
+    boatramp_node::tls::install_crypto_provider();
 
     // cap-req #27: when `[serve.dns_providers]` is configured the registry IS the provider (per-zone
     // routing for every challenge write); otherwise the single env-seeded provider path is unchanged.
@@ -5388,6 +5413,15 @@ async fn serve_acme_dns(
     // The public EDGE resolver (unscoped — fronts every verified domain). Listeners mint their own
     // PROJECT-SCOPED resolvers from the shared engine inside `spawn_listeners` (Finding B).
     let on_demand_resolver = on_demand_engine.as_ref().map(|e| e.resolver());
+    // Concept-1 per-control-plane-domain challenge routing (CHANGE 2): the node-wide `--tls acme-dns`
+    // default (DNS-01) + the `[serve.control_plane_tls]` overrides + the shared TLS-ALPN-01 challenge
+    // cache the `:443` edge serves. `node_challenge` is `Some` (the edge serves the `acme-tls/1`
+    // challenge) ONLY when some control-plane domain uses TLS-ALPN-01 — otherwise the common DNS-01 edge
+    // is byte-for-byte unchanged. SEPARATE from `on_demand_resolver` (Concept 2).
+    let control_plane = crate::acme_dns::ControlPlaneTls::from_overrides(control_plane_tls);
+    let node_challenge: Option<Arc<crate::on_demand_tls::CertCache>> = control_plane
+        .any_tls_alpn()
+        .then(|| control_plane.challenge_cache().clone());
     let base = CertRequest {
         directory_url: args.acme_directory.clone(),
         contact_email: args.acme_contact.clone(),
@@ -5400,20 +5434,75 @@ async fn serve_acme_dns(
     };
     let domains = crate::acme_dns::server_domains(&args.acme_domain, args.acme_wildcard_preview);
     let cache = args.acme_cache.clone();
+    // ONE shared per-domain obtain cooldown (cert-acquisition P1 — rate-limit awareness), used by the
+    // init pass, the deferred TLS-ALPN-01 pass, and the renewal loop alike, so a failing name's
+    // backoff window spans all of them. Cheap `Arc` clone.
+    let cert_cooldown = crate::acme_dns::CertCooldown::new();
+
+    // cert-acquisition P2: parse `[serve.cert_sources]` into the explicit, independent per-name sources
+    // (BYOCert + isolated DNS-01), populate them once (awaited) + on their OWN background loop —
+    // INDEPENDENT of the `--acme-domain` batch (isolation). The shared handle is layered in FRONT of
+    // the edge resolver below via the builders' `explicit` param. `None` ⇒ no sources ⇒ the edge is
+    // byte-for-byte unchanged. The sources route DNS-01 through the SAME `provider` (zone-routed).
+    let explicit_node: Option<crate::acme_dns::NodeCertSource> =
+        match crate::acme_dns::ExplicitCertSources::from_config(cert_sources) {
+            Some(explicit) => Some(
+                init_and_spawn_explicit(
+                    explicit,
+                    provider.clone(),
+                    base.clone(),
+                    cache.clone(),
+                    Duration::from_secs(6 * 3600),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
     // Initial pass: obtain/load the static set (cluster: the leader issues + stores; every node loads).
-    let entries = cert_refresh.run(&domains, &base, &provider, &cache).await?;
+    // CHANGE 2: a TLS-ALPN-01 control-plane domain CANNOT be obtained before the `:443` edge is up (the
+    // CA validates by connecting to it), so the initial pass obtains only the DNS-01 domains here; the
+    // TLS-ALPN-01 ones are obtained by a deferred pass once the edge is accepting (below). With no
+    // TLS-ALPN-01 override, `init_domains == domains` and this is the unchanged single-pass init.
+    let init_domains: Vec<String> = domains
+        .iter()
+        .filter(|d| !control_plane.uses_tls_alpn(d))
+        .cloned()
+        .collect();
+    let entries = cert_refresh
+        .run(
+            &init_domains,
+            &base,
+            &provider,
+            &cache,
+            &control_plane,
+            &cert_cooldown,
+        )
+        .await?;
     // An empty static set with NO on-demand engine means there is nothing to serve yet — the cluster
     // follower "awaiting the leader to issue" semantics (preserved). With an on-demand engine, serve
-    // purely on-demand (per-SNI issuance fronts the empty static set).
-    if no_static_certs_is_fatal(entries.is_empty(), on_demand_engine.is_some()) {
+    // purely on-demand (per-SNI issuance fronts the empty static set). A pending TLS-ALPN-01 control-
+    // plane domain is likewise not-yet-fatal: the deferred pass fills it in once the edge is up.
+    if no_static_certs_is_fatal(
+        entries.is_empty() && !control_plane.any_tls_alpn(),
+        on_demand_engine.is_some(),
+    ) {
         return Err(Error::NoCertsYet);
     }
-    // Deferred listener spawn (cap-req 03 #4): now that the on-demand resolver exists and the edge cert
-    // is ready, bind the host-owned inbound-TCP listeners sharing that engine — a listener that opts in
-    // issues per-SNI through this SAME engine (one budget, one certreq single-flight). `on_demand_engine`
-    // is `None` when on-demand TLS is disabled, so listeners then serve only their own static cert,
-    // exactly as the non-AcmeDns path would.
+    // Build the node's CONTROL-PLANE cert source (Concept 1) ONCE: parse the obtained `--acme-domain`
+    // set into one `Arc<SniCertResolver>` and wrap it in a live, hot-swappable `NodeCertSource`. The
+    // `:443` edge config below is built from the SAME resolver, and the renewal loop swaps a fresh set
+    // into this handle (AND reloads the edge) — so a `use_node_cert` listener always serves the exact
+    // cert the edge serves, never a stale snapshot. This is deliberately SEPARATE from the Concept-2
+    // on-demand engine (`on_demand_resolver`), which ISSUES certs for OTHER (tenant) domains.
+    let static_resolver = crate::acme_dns::sni_resolver(entries)?;
+    let node_certs = crate::acme_dns::NodeCertSource::new(static_resolver.clone());
+    // Deferred listener spawn (cap-req 03 #4): now that the on-demand engine + the node control-plane
+    // cert source exist, bind the host-owned inbound-TCP listeners. A `use_node_cert` listener serves
+    // the node control-plane cert (Concept 1) from `node_certs`; an `on_demand` listener issues per-SNI
+    // through the SAME shared engine (Concept 2, one budget, one certreq single-flight).
+    // `on_demand_engine` is `None` when on-demand TLS is disabled, so listeners then serve only their
+    // own static cert, exactly as the non-AcmeDns path would.
     #[cfg(feature = "tcp-listener")]
     spawn_listeners(
         listeners,
@@ -5421,30 +5510,64 @@ async fn serve_acme_dns(
         &handlers,
         &deploy,
         on_demand_engine.clone(),
+        Some(node_certs.clone()),
     );
     // HTTP/3: when enabled, stand up a QUIC endpoint sharing the same certs (hot-swapped on renewal
     // below). When on-demand TLS is enabled, the config composes the static certs with the per-SNI
     // on-demand resolver (cap-req 03); otherwise it is the static resolver alone (`_maybe(_, None)`).
+    // Built from the SHARED `static_resolver` so the edge and `node_certs` are the one source of truth.
     #[cfg(feature = "http3")]
     let (config, h3_endpoint) = if args.http3 {
-        let (tcp, h3) =
-            crate::acme_dns::build_server_configs_maybe(entries, on_demand_resolver.clone())?;
-        let endpoint =
-            boatramp_server::http3_endpoint(addr, boatramp_server::quinn_server_config(h3)?)?;
+        let (tcp, h3) = crate::acme_dns::build_server_configs_maybe_from_resolver(
+            static_resolver.clone(),
+            on_demand_resolver.clone(),
+            node_challenge.clone(),
+            explicit_node.as_ref(),
+        );
+        let endpoint = boatramp_server::http3_endpoint(
+            addr,
+            boatramp_server::quinn_server_config(h3)?,
+            anycast_node_id,
+        )?;
         (tcp, Some(endpoint))
     } else {
         (
-            crate::acme_dns::build_server_config_maybe(entries, on_demand_resolver.clone())?,
+            crate::acme_dns::build_server_config_maybe_from_resolver(
+                static_resolver.clone(),
+                on_demand_resolver.clone(),
+                node_challenge.clone(),
+                explicit_node.as_ref(),
+            ),
             None,
         )
     };
     #[cfg(not(feature = "http3"))]
-    let config = crate::acme_dns::build_server_config_maybe(entries, on_demand_resolver.clone())?;
+    let config = crate::acme_dns::build_server_config_maybe_from_resolver(
+        static_resolver.clone(),
+        on_demand_resolver.clone(),
+        node_challenge.clone(),
+        explicit_node.as_ref(),
+    );
     let tls = boatramp_server::ReloadableTls::new(config);
 
-    // Background renewal: re-run the refresh pass and hot-swap the served config (TCP + h3).
+    // Background cert task: (1) a DEFERRED initial pass that obtains the TLS-ALPN-01 control-plane
+    // domains once the `:443` edge is accepting (CHANGE 2 — they can't validate before the edge is up),
+    // then (2) the 6h renewal loop. Both re-run the refresh, hot-swap the shared node control-plane cert
+    // source (reaching `use_node_cert` listeners live), AND reload the served edge config (TCP + h3) via
+    // the ONE `refresh_and_reload_edge` helper, so the edge and the listeners never diverge.
     {
-        let (tls, provider, base, cache, domains, on_demand_resolver, renew_refresh) = (
+        let (
+            tls,
+            provider,
+            base,
+            cache,
+            domains,
+            on_demand_resolver,
+            renew_refresh,
+            node_certs,
+            control_plane,
+            node_challenge,
+        ) = (
             tls.clone(),
             provider.clone(),
             base.clone(),
@@ -5452,58 +5575,63 @@ async fn serve_acme_dns(
             domains.clone(),
             on_demand_resolver.clone(),
             cert_refresh.clone(),
+            node_certs.clone(),
+            control_plane.clone(),
+            node_challenge.clone(),
         );
+        // Share the per-domain obtain cooldown into the renewal task (same backoff window as init).
+        let cooldown_renew = cert_cooldown.clone();
+        // cert-acquisition P2: the explicit per-name source handle (its own loop refreshes it; the
+        // edge rebuild here just re-wraps it in front so a `cert_sources` name keeps being served).
+        let explicit_renew = explicit_node.clone();
         #[cfg(feature = "http3")]
         let h3_renew = h3_endpoint.clone();
         tokio::spawn(async move {
+            // (1) Deferred initial TLS-ALPN-01 pass. The CA validates TLS-ALPN-01 by connecting to the
+            // node's own `:443` edge, which binds in `serve_router_over_tls` (spawned ~now) — so wait
+            // for it to accept, then run the FULL refresh once (DNS-01 domains load from cache; the
+            // TLS-ALPN-01 ones obtain against the now-live edge) and reload. Skipped entirely when no
+            // control-plane domain uses TLS-ALPN-01 (the common path is unchanged).
+            if control_plane.any_tls_alpn() {
+                wait_until_listening(addr).await;
+                refresh_and_reload_edge(
+                    &renew_refresh,
+                    &domains,
+                    &base,
+                    &provider,
+                    &cache,
+                    &control_plane,
+                    &cooldown_renew,
+                    &node_certs,
+                    &tls,
+                    &on_demand_resolver,
+                    &node_challenge,
+                    explicit_renew.as_ref(),
+                    #[cfg(feature = "http3")]
+                    &h3_renew,
+                )
+                .await;
+            }
+            // (2) Periodic renewal (both DNS-01 and TLS-ALPN-01; the edge is up for the latter now).
             loop {
                 tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-                match renew_refresh.run(&domains, &base, &provider, &cache).await {
-                    Ok(entries) if !entries.is_empty() => {
-                        #[cfg(feature = "http3")]
-                        if let Some(endpoint) = &h3_renew {
-                            match crate::acme_dns::build_server_configs_maybe(
-                                entries,
-                                on_demand_resolver.clone(),
-                            ) {
-                                Ok((tcp, h3)) => {
-                                    tls.reload(tcp);
-                                    match boatramp_server::quinn_server_config(h3) {
-                                        Ok(qc) => endpoint.set_server_config(Some(qc)),
-                                        Err(err) => {
-                                            tracing::error!(%err, "acme-dns: rebuilding h3 config failed");
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::error!(%err, "acme-dns: rebuilding TLS config failed");
-                                }
-                            }
-                        } else {
-                            match crate::acme_dns::build_server_config_maybe(
-                                entries,
-                                on_demand_resolver.clone(),
-                            ) {
-                                Ok(config) => tls.reload(config),
-                                Err(err) => {
-                                    tracing::error!(%err, "acme-dns: rebuilding TLS config failed");
-                                }
-                            }
-                        }
-                        #[cfg(not(feature = "http3"))]
-                        match crate::acme_dns::build_server_config_maybe(
-                            entries,
-                            on_demand_resolver.clone(),
-                        ) {
-                            Ok(config) => tls.reload(config),
-                            Err(err) => {
-                                tracing::error!(%err, "acme-dns: rebuilding TLS config failed");
-                            }
-                        }
-                    }
-                    Ok(_) => {} // nothing stored yet (cluster follower awaiting the leader)
-                    Err(err) => tracing::error!(%err, "acme-dns: renewal failed"),
-                }
+                refresh_and_reload_edge(
+                    &renew_refresh,
+                    &domains,
+                    &base,
+                    &provider,
+                    &cache,
+                    &control_plane,
+                    &cooldown_renew,
+                    &node_certs,
+                    &tls,
+                    &on_demand_resolver,
+                    &node_challenge,
+                    explicit_renew.as_ref(),
+                    #[cfg(feature = "http3")]
+                    &h3_renew,
+                )
+                .await;
             }
         });
     }
@@ -5535,24 +5663,193 @@ async fn serve_acme_dns(
         (deploy, auth, handlers, options),
         #[cfg(feature = "http3")]
         h3_endpoint,
+        #[cfg(feature = "http3")]
+        advertise_h3,
     )
     .await
 }
 
-/// Obtain (or load) every domain's cert, returning `(SNI-pattern, cert)` pairs.
+/// Obtain (or load) every domain's cert via its Concept-1 solver (DNS-01 or TLS-ALPN-01, CHANGE 2),
+/// returning `(SNI-pattern, cert)` pairs.
+/// Run `obtain` for every domain, collecting the successes. **ISOLATION (cert-acquisition P1):** a
+/// per-domain failure is logged and SKIPPED — it never aborts the set, so every succeeding domain's
+/// cert is still returned and served. (The old `?` in the obtain loop aborted the whole set the moment
+/// one domain failed — the batch-poisoning outage: one un-validatable mesh-only name dropped all 9
+/// public vhosts.) A `Quarantined` outcome is an expected cooldown skip (info); any other error is a
+/// warn. Generic over the obtain fn so the isolation is unit-testable without a live CA.
+#[cfg(feature = "acme-dns")]
+async fn collect_obtained<F, Fut>(
+    domains: &[String],
+    mut obtain: F,
+) -> Vec<(String, boatramp_acme::acme::IssuedCert)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<boatramp_acme::acme::IssuedCert, crate::acme_dns::Error>,
+        >,
+{
+    let mut entries = Vec::with_capacity(domains.len());
+    for domain in domains {
+        match obtain(domain.clone()).await {
+            Ok(cert) => entries.push((domain.clone(), cert)),
+            Err(crate::acme_dns::Error::Quarantined {
+                retry_after_secs, ..
+            }) => {
+                tracing::info!(
+                    domain,
+                    retry_after_secs,
+                    "control-plane cert obtain cooling down after a recent failure; skipping this \
+                     pass and serving the other domains"
+                );
+            }
+            Err(crate::acme_dns::Error::ObtainDeferred { .. }) => {
+                tracing::info!(
+                    domain,
+                    "control-plane cert obtain deferred — this pass hit its global obtain cap; \
+                     skipping this pass and serving the other domains (retries next pass)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    domain,
+                    error = %err,
+                    "control-plane cert obtain FAILED; skipping this domain and serving the others \
+                     (will retry after the cooldown window)"
+                );
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(feature = "acme-dns")]
 async fn obtain_all(
     domains: &[String],
     base: &boatramp_acme::acme::CertRequest,
     provider: &dyn boatramp_acme::dns::DnsProvider,
     cache: &Path,
+    control_plane: &crate::acme_dns::ControlPlaneTls,
+    limits: crate::acme_dns::ObtainLimits<'_>,
 ) -> Result<Vec<(String, boatramp_acme::acme::IssuedCert)>> {
-    let mut entries = Vec::with_capacity(domains.len());
-    for domain in domains {
-        let cert = crate::acme_dns::obtain_or_load(domain, base, provider, cache).await?;
-        entries.push((domain.clone(), cert));
+    // Each domain obtained independently (continue-on-failure) + cooldown/budget-gated. `async move`
+    // gives the per-domain future ownership of `domain`; the other args are `Copy` `&`-refs (and
+    // `limits` is itself `Copy`) whose referents outlive the sequential awaits in `collect_obtained`.
+    Ok(collect_obtained(domains, |domain| async move {
+        crate::acme_dns::obtain_or_load_with(
+            &domain,
+            base,
+            provider,
+            cache,
+            control_plane.solver_for(&domain),
+            limits,
+        )
+        .await
+    })
+    .await)
+}
+
+/// One cert refresh-and-serve pass shared by the deferred initial TLS-ALPN-01 pass AND the 6h renewal
+/// loop (CHANGE 2 — consolidated so the edge-reload logic lives in ONE place): run the refresh over the
+/// FULL `domains` set (DNS-01 ones load from cache, TLS-ALPN-01 ones obtain against the live `:443`
+/// edge), then — on a non-empty result — hot-swap the shared `node_certs` handle FIRST (so every
+/// `use_node_cert` listener serves the fresh control-plane cert on its next handshake) and rebuild +
+/// reload the `:443` edge config (TCP + h3) from the SAME resolver. An empty result (a cluster follower
+/// awaiting the leader) or an error is logged and left for the next tick.
+#[cfg(feature = "acme-dns")]
+#[allow(clippy::too_many_arguments)]
+async fn refresh_and_reload_edge(
+    refresh: &CertRefresh,
+    domains: &[String],
+    base: &boatramp_acme::acme::CertRequest,
+    provider: &Arc<dyn boatramp_acme::dns::DnsProvider>,
+    cache: &Path,
+    control_plane: &crate::acme_dns::ControlPlaneTls,
+    cooldown: &crate::acme_dns::CertCooldown,
+    node_certs: &crate::acme_dns::NodeCertSource,
+    tls: &boatramp_server::ReloadableTls,
+    on_demand_resolver: &Option<Arc<crate::on_demand_tls::OnDemandResolver>>,
+    node_challenge: &Option<Arc<crate::on_demand_tls::CertCache>>,
+    // cert-acquisition P2: the explicit per-name source handle (a separate loop refreshes it); the
+    // rebuilt edge config must re-wrap it in front so a `cert_sources` name keeps being served.
+    explicit: Option<&crate::acme_dns::NodeCertSource>,
+    #[cfg(feature = "http3")] h3_endpoint: &Option<boatramp_server::Http3Endpoint>,
+) {
+    match refresh
+        .run(domains, base, provider, cache, control_plane, cooldown)
+        .await
+    {
+        Ok(entries) if !entries.is_empty() => {
+            let resolver = match crate::acme_dns::sni_resolver(entries) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::error!(%err, "acme-dns: rebuilding TLS resolver failed");
+                    return;
+                }
+            };
+            node_certs.store(resolver.clone());
+            #[cfg(feature = "http3")]
+            if let Some(endpoint) = h3_endpoint {
+                let (tcp, h3) = crate::acme_dns::build_server_configs_maybe_from_resolver(
+                    resolver.clone(),
+                    on_demand_resolver.clone(),
+                    node_challenge.clone(),
+                    explicit,
+                );
+                tls.reload(tcp);
+                match boatramp_server::quinn_server_config(h3) {
+                    Ok(qc) => endpoint.set_server_config(Some(qc)),
+                    Err(err) => tracing::error!(%err, "acme-dns: rebuilding h3 config failed"),
+                }
+            } else {
+                tls.reload(crate::acme_dns::build_server_config_maybe_from_resolver(
+                    resolver.clone(),
+                    on_demand_resolver.clone(),
+                    node_challenge.clone(),
+                    explicit,
+                ));
+            }
+            #[cfg(not(feature = "http3"))]
+            tls.reload(crate::acme_dns::build_server_config_maybe_from_resolver(
+                resolver,
+                on_demand_resolver.clone(),
+                node_challenge.clone(),
+                explicit,
+            ));
+        }
+        Ok(_) => {} // nothing stored yet (cluster follower awaiting the leader)
+        Err(err) => tracing::error!(%err, "acme-dns: cert refresh failed"),
     }
-    Ok(entries)
+}
+
+/// Wait (bounded) for the node's own `:443` edge to start accepting, so a deferred TLS-ALPN-01
+/// control-plane obtention (CHANGE 2) does not tell the CA to validate before the edge can answer the
+/// `acme-tls/1` handshake. The edge binds in `serve_router_over_tls`, spawned concurrently with the
+/// deferred task; a bounded poll-connect to the bind address (loopback for a wildcard bind) returns as
+/// soon as the listener answers. If it never comes up within the budget, proceed anyway — the CA retries
+/// validation, and the 6h renewal loop retries the obtention.
+#[cfg(feature = "acme-dns")]
+async fn wait_until_listening(addr: SocketAddr) {
+    let target = if addr.ip().is_unspecified() {
+        let ip = match addr.ip() {
+            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        SocketAddr::new(ip, addr.port())
+    } else {
+        addr
+    };
+    // ~30s budget (120 × 250ms): the edge binds within a few ms of the task spawning.
+    for _ in 0..120 {
+        if tokio::net::TcpStream::connect(target).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    tracing::warn!(
+        %addr,
+        "acme-dns: the `:443` edge was not accepting within the readiness budget; obtaining \
+         control-plane TLS-ALPN-01 cert(s) anyway (the CA validation / renewal loop will retry)"
+    );
 }
 
 #[cfg(not(feature = "acme-dns"))]
@@ -5639,36 +5936,60 @@ async fn serve_router_over_tls(
         boatramp_server::ServerOptions,
     ),
     #[cfg(feature = "http3")] http3_endpoint: Option<boatramp_server::Http3Endpoint>,
+    // AC-3: whether to advertise HTTP/3 via `Alt-Svc`. `false` behind a plain Anycast VIP without
+    // QUIC-CID steering keeps clients on HTTP/2 over TCP (only consulted when an endpoint is served).
+    #[cfg(feature = "http3")] advertise_h3: bool,
 ) -> Result<()> {
     let (deploy, auth, handlers, options) = serve;
+    // AC-1: the drain flag (shared with the router's `/readyz`) + the drain hold, captured before
+    // `options` moves into the router. The serve loops below use a drain-aware shutdown future so a
+    // SIGTERM flips `/readyz` to 503 and holds the listener(s) open until the LB withdraws this node.
+    let readiness = options.readiness.clone();
+    let drain_delay = options.drain_delay;
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).
     #[cfg(feature = "handlers")]
     let scheduler = handlers.spawn_scheduler(deploy.clone());
     let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
-    // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and advertise it
-    // (`Alt-Svc`) on the HTTPS responses so clients upgrade to h3 — without the header the h3 listener
-    // is never discovered. The bypass gets the same Alt-Svc so a hot-path response advertises h3
-    // identically to the router.
+    // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and — unless
+    // advertisement is disabled (AC-3) — advertise it (`Alt-Svc`) on the HTTPS responses so clients
+    // upgrade to h3; without the header the h3 listener is never discovered and clients stay on
+    // HTTP/2 over TCP. The bypass gets the same Alt-Svc so a hot-path response advertises h3
+    // identically to the router. The h3 listener uses the SAME drain-aware shutdown as TCP (AC-1).
     #[cfg(feature = "http3")]
     let (app, fast) = if let Some(endpoint) = http3_endpoint {
         let app_h3 = app.clone();
+        let h3_shutdown = boatramp_server::drain_aware_shutdown(readiness.clone(), drain_delay);
         tokio::spawn(async move {
-            if let Err(err) = boatramp_server::serve_http3_endpoint(endpoint, app_h3).await {
+            if let Err(err) =
+                boatramp_server::serve_http3_endpoint(endpoint, app_h3, h3_shutdown).await
+            {
                 tracing::error!(%err, "HTTP/3 listener failed");
             }
         });
-        (
-            boatramp_server::advertise_http3(app, addr.port()),
-            fast.advertise_http3(addr.port()),
-        )
+        if advertise_h3 {
+            (
+                boatramp_server::advertise_http3(app, addr.port()),
+                fast.advertise_http3(addr.port()),
+            )
+        } else {
+            tracing::info!(
+                "anycast: HTTP/3 is served but Alt-Svc advertisement is disabled; clients stay on \
+                 HTTP/2 over TCP"
+            );
+            (app, fast)
+        }
     } else {
         (app, fast)
     };
-    let serve_result =
-        boatramp_server::serve_tls(addr, tls, (app, fast), boatramp_server::shutdown_signal())
-            .await;
+    let serve_result = boatramp_server::serve_tls(
+        addr,
+        tls,
+        (app, fast),
+        boatramp_server::drain_aware_shutdown(readiness, drain_delay),
+    )
+    .await;
     // Fully quiesce the background scheduler (delivery drainer + blob watchers + in-flight crons)
     // once the serve future returns, BEFORE the caller's `quiesce_and_close` closes the store — so
     // no scheduler task can land a KV write into a fresh WAL segment after `close()` (Part A). This
@@ -5682,6 +6003,7 @@ async fn serve_router_over_tls(
 }
 
 #[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)] // the two trailing args are `http3`-only Anycast knobs (AC-3)
 async fn serve_custom(
     args: &ServeArgs,
     addr: SocketAddr,
@@ -5689,34 +6011,32 @@ async fn serve_custom(
     auth: boatramp_server::Auth,
     handlers: boatramp_server::HandlerRuntime,
     options: boatramp_server::ServerOptions,
+    #[cfg(feature = "http3")] anycast_node_id: Option<u8>,
+    #[cfg(feature = "http3")] advertise_h3: bool,
 ) -> Result<()> {
-    install_crypto_provider();
+    boatramp_node::tls::install_crypto_provider();
     let cert = args.tls_cert.clone().ok_or(Error::TlsCertRequired)?;
     let key = args.tls_key.clone().ok_or(Error::TlsKeyRequired)?;
 
-    let (certs, private_key) = load_cert_chain_and_key(&cert, &key)?;
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, private_key)?;
-    config.alpn_protocols = boatramp_server::alpn_h1_h2();
+    let (certs, private_key) = boatramp_node::tls::load_cert_chain_and_key(&cert, &key)?;
+    let config = boatramp_node::tls::custom_server_config(certs, private_key)?;
     tracing::info!(%addr, "serving HTTPS (custom certificate)");
     // Optionally serve HTTP/3 on the same UDP port, feeding the same router. The `--tls custom` path
     // uses a STATIC cert (no renewal), so the QUIC endpoint is prepared here from the SAME cert/key and
     // handed to the shared tail, which advertises + serves it exactly as the ACME paths do. A failed
     // h3 setup is logged and serving continues over TCP (never a hard serve failure), matching the
-    // prior in-task `serve_http3` error handling.
+    // prior in-task `serve_http3` error handling. `anycast_node_id` (AC-3) installs the routable-CID
+    // generator when set.
     #[cfg(feature = "http3")]
     let h3_endpoint = if args.http3 {
         let build = || -> Result<boatramp_server::Http3Endpoint> {
-            let (h3_certs, h3_key) = load_cert_chain_and_key(&cert, &key)?;
-            let mut h3_tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(h3_certs, h3_key)?;
-            // QUIC mandates exactly the `h3` ALPN on this listener.
-            h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let (h3_certs, h3_key) = boatramp_node::tls::load_cert_chain_and_key(&cert, &key)?;
+            // QUIC mandates exactly the `h3` ALPN on this listener (set by the node-library builder).
+            let h3_tls = boatramp_node::tls::custom_h3_server_config(h3_certs, h3_key)?;
             Ok(boatramp_server::http3_endpoint(
                 addr,
                 boatramp_server::quinn_server_config(h3_tls)?,
+                anycast_node_id,
             )?)
         };
         match build() {
@@ -5735,6 +6055,8 @@ async fn serve_custom(
         (deploy, auth, handlers, options),
         #[cfg(feature = "http3")]
         h3_endpoint,
+        #[cfg(feature = "http3")]
+        advertise_h3,
     )
     .await
 }
@@ -5760,10 +6082,10 @@ async fn serve_rpk(
     mut options: boatramp_server::ServerOptions,
     data_dir: &Path,
 ) -> Result<()> {
-    install_crypto_provider();
+    boatramp_node::tls::install_crypto_provider();
 
     let key_file = data_dir.join("controlplane-tls.key");
-    let identity = boatramp_rpktls::RpkIdentity::load_or_generate(&key_file)?;
+    let identity = Arc::new(boatramp_rpktls::RpkIdentity::load_or_generate(&key_file)?);
     let fingerprint = identity.public_key_hex();
 
     // If this node holds the root signing key, mint a root-signed attestation of
@@ -5794,14 +6116,27 @@ async fn serve_rpk(
         }
     }
 
-    // No client-auth trust set: the client authenticates with a bearer token, not
-    // a client cert (that is the mutual-`cnf` binding of a later stage).
-    let rpk =
-        boatramp_rpktls::RpkTls::new(Arc::new(identity), boatramp_rpktls::TrustSet::default());
-    let mut config = rpk.server_auth()?;
-    config.alpn_protocols = boatramp_server::alpn_h1_h2();
+    // Stage 5 — mutual RPK / channel-bound tokens. When the resolved posture requires
+    // channel binding, the listener *requests* a client raw-public-key cert so a
+    // client can present its token's holder (`cnf`) key as the TLS client identity;
+    // the auth middleware then binds the bearer to that channel (presented client key
+    // == the token's `cnf`). Off (the default), the listener is server-authenticated
+    // only — the client authenticates with a bearer token and no client cert, exactly
+    // as stages 1–4 shipped (byte-for-byte unchanged). There is no client-auth trust
+    // set either way: the acceptable `cnf` keys are unknown until the bearer is read,
+    // so the handshake accepts any possession-proven client key and the real check is
+    // the app-layer binding.
+    let require_channel_bound = options.posture.require_channel_bound_tokens;
+    let config = boatramp_node::tls::rpk_server_config(identity, require_channel_bound)?;
 
-    tracing::info!(%addr, pubkey = %fingerprint, "serving HTTPS (RPK bootstrap TLS)");
+    if require_channel_bound {
+        tracing::info!(
+            %addr, pubkey = %fingerprint,
+            "serving HTTPS (RPK bootstrap TLS, mutual — channel-bound tokens required)"
+        );
+    } else {
+        tracing::info!(%addr, pubkey = %fingerprint, "serving HTTPS (RPK bootstrap TLS)");
+    }
     // The identity is public (not a secret); print it so the operator can copy it
     // to the client's `--server-pubkey`.
     println!(
@@ -5812,34 +6147,19 @@ async fn serve_rpk(
         addr,
         config.into(),
         (deploy, auth, handlers, options),
+        // RPK bootstrap TLS has no HTTP/3 listener; advertise flag is moot.
         #[cfg(feature = "http3")]
         None,
+        #[cfg(feature = "http3")]
+        true,
     )
     .await
 }
 
-/// Load a PEM cert chain + private key as DER — for the rustls `ServerConfig`
-/// built by the custom-cert listener and (when enabled) the HTTP/3 (quinn) one.
-#[cfg(feature = "tls")]
-fn load_cert_chain_and_key(
-    cert: &Path,
-    key: &Path,
-) -> Result<(
-    Vec<rustls::pki_types::CertificateDer<'static>>,
-    rustls::pki_types::PrivateKeyDer<'static>,
-)> {
-    let cert_pem = std::fs::read(cert)?;
-    let certs =
-        rustls_pemfile::certs(&mut &cert_pem[..]).collect::<std::result::Result<Vec<_>, _>>()?;
-    if certs.is_empty() {
-        return Err(Error::NoCert(cert.display().to_string()));
-    }
-    let key_pem = std::fs::read(key)?;
-    let key = rustls_pemfile::private_key(&mut &key_pem[..])?
-        .ok_or_else(|| Error::NoPrivateKey(key.display().to_string()))?;
-    Ok((certs, key))
-}
-
+// The two trailing args (the DNS registry + the per-name `cert_sources`) are `acme-dns`-only P2
+// wiring; under the feature union they bring the count to 8. A wrapper struct for two optional,
+// feature-gated params would obscure more than it helps.
+#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "tls")]
 async fn serve_acme(
     args: &ServeArgs,
@@ -5848,6 +6168,17 @@ async fn serve_acme(
     auth: boatramp_server::Auth,
     handlers: boatramp_server::HandlerRuntime,
     options: boatramp_server::ServerOptions,
+    // cert-acquisition P2: the multi-zone DNS registry (for an isolated DNS-01 `cert_source`) + the
+    // per-name sources. `serve_acme` (TLS-ALPN-01) otherwise has no DNS provider; a `dns01` source
+    // needs one, so it is passed in (zone-routed). Only compiled with `acme-dns` (DNS-01 needs it);
+    // under `--tls acme` without `acme-dns`, `cert_sources` is unsupported and the edge is unchanged.
+    #[cfg(feature = "acme-dns")] dns_registry: Option<
+        Arc<boatramp_acme::routing::RoutingDnsProvider>,
+    >,
+    #[cfg(feature = "acme-dns")] cert_sources: &std::collections::BTreeMap<
+        String,
+        boatramp_node::config::CertSourceConfig,
+    >,
 ) -> Result<()> {
     use futures::StreamExt;
     use rustls_acme::{AcmeConfig, caches::DirCache};
@@ -5855,7 +6186,7 @@ async fn serve_acme(
     if args.acme_domain.is_empty() {
         return Err(Error::NoAcmeDomain);
     }
-    install_crypto_provider();
+    boatramp_node::tls::install_crypto_provider();
 
     let mut config = AcmeConfig::new(args.acme_domain.clone())
         .cache(DirCache::new(args.acme_cache.clone()))
@@ -5864,21 +6195,70 @@ async fn serve_acme(
         config = config.contact_push(format!("mailto:{contact}"));
     }
     if let Some(ca) = &args.acme_ca_cert {
-        config = config.client_tls_config(acme_client_config(ca)?);
+        config = config.client_tls_config(boatramp_node::tls::acme_client_config(ca)?);
     }
 
     let mut state = config.state();
-    // Build one rustls config off the ACME state's cert resolver, advertising both
-    // the serving ALPN (`h2`/`http/1.1`) and `acme-tls/1`. The resolver internally
-    // detects a TLS-ALPN-01 challenge ClientHello and serves the challenge cert;
-    // `serve_tls` recognizes the negotiated `acme-tls/1` and completes-then-drops
-    // that handshake, serving everything else as HTTP. One config, no separate
-    // acceptor — and no hyper.
-    let mut rustls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(state.resolver());
-    rustls_config.alpn_protocols = boatramp_server::alpn_h1_h2();
-    rustls_config.alpn_protocols.push(b"acme-tls/1".to_vec());
+    // Build one rustls config off the ACME state's cert resolver, advertising both the serving
+    // ALPN (`h2`/`http/1.1`) and `acme-tls/1` (the node-library builder). The resolver internally
+    // detects a TLS-ALPN-01 challenge ClientHello and serves the challenge cert; `serve_tls`
+    // recognizes the negotiated `acme-tls/1` and completes-then-drops that handshake, serving
+    // everything else as HTTP. One config, no separate acceptor — and no hyper. The ACME runtime
+    // (the state stream + renewal poller) stays here, in the binary.
+    //
+    // cert-acquisition P2: layer the explicit, independent per-name sources (`[serve.cert_sources]` —
+    // BYOCert + isolated DNS-01) IN FRONT of the rustls-acme TLS-ALPN-01 resolver. A `cert_sources`
+    // name is served its OWN cert, independent of the node-wide `--tls acme` default (the mechanism
+    // the mesh-only rigil cert needs — `control_plane_tls` could not provide it under `--tls acme`);
+    // every `--acme-domain` name falls through to rustls-acme unchanged, including its `acme-tls/1`
+    // validation handshake. Absent/empty `cert_sources` ⇒ byte-for-byte the pre-P2 resolver.
+    #[cfg(feature = "acme-dns")]
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+        match crate::acme_dns::ExplicitCertSources::from_config(cert_sources) {
+            Some(explicit) => {
+                // The DNS provider for an isolated DNS-01 source: the multi-zone registry when
+                // configured, else the single env-seeded provider (`--acme-dns-provider`, default
+                // `manual`). A missing/incapable provider surfaces as an ISOLATED per-name obtain
+                // failure — it never blocks the other sources or the `--acme-domain` set.
+                let provider: Arc<dyn boatramp_acme::dns::DnsProvider> = match dns_registry {
+                    Some(registry) => registry,
+                    None => {
+                        let kind = parse_dns_provider(&args.acme_dns_provider)?;
+                        crate::acme_dns::build_provider(kind).await?.into()
+                    }
+                };
+                let base = boatramp_acme::acme::CertRequest {
+                    directory_url: args.acme_directory.clone(),
+                    contact_email: args.acme_contact.clone(),
+                    domains: Vec::new(),
+                    dns_ttl: 60,
+                    propagation_wait: std::time::Duration::from_secs(
+                        args.acme_propagation_wait_secs,
+                    ),
+                    propagation_poll_interval: std::time::Duration::from_secs(
+                        args.acme_propagation_poll_interval_secs,
+                    ),
+                    timeout: std::time::Duration::from_secs(120),
+                    extra_root_ca: args.acme_ca_cert.clone(),
+                };
+                let node = init_and_spawn_explicit(
+                    explicit,
+                    provider,
+                    base,
+                    args.acme_cache.clone(),
+                    std::time::Duration::from_secs(6 * 3600),
+                )
+                .await;
+                Arc::new(crate::acme_dns::ExplicitThenFallback::new(
+                    node,
+                    state.resolver(),
+                ))
+            }
+            None => state.resolver(),
+        };
+    #[cfg(not(feature = "acme-dns"))]
+    let resolver = state.resolver();
+    let rustls_config = boatramp_node::tls::acme_alpn_server_config(resolver);
     tokio::spawn(async move {
         loop {
             match state.next().await {
@@ -5894,32 +6274,13 @@ async fn serve_acme(
         addr,
         rustls_config.into(),
         (deploy, auth, handlers, options),
+        // `--tls acme` (TLS-ALPN-01) serves no HTTP/3 listener; advertise flag is moot.
         #[cfg(feature = "http3")]
         None,
+        #[cfg(feature = "http3")]
+        true,
     )
     .await
-}
-
-/// Install a process-wide default rustls crypto provider (rustls 0.23 requires
-/// one before building any TLS config). Idempotent.
-#[cfg(feature = "tls")]
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
-/// Build a rustls client config that trusts an extra root CA (for a test ACME
-/// server like Pebble whose directory uses a self-signed certificate).
-#[cfg(feature = "tls")]
-fn acme_client_config(ca_path: &std::path::Path) -> Result<Arc<rustls::ClientConfig>> {
-    let pem = std::fs::read(ca_path)?;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut &pem[..]) {
-        roots.add(cert?)?;
-    }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
 }
 
 #[cfg(not(feature = "tls"))]
@@ -5961,6 +6322,53 @@ async fn serve_rpk(
 
 #[cfg(test)]
 mod tests {
+    // cert-acquisition P1 — ISOLATION: `collect_obtained` must obtain each domain independently; one
+    // domain failing (a real error OR a cooldown `Quarantined` skip) must NEVER drop the others. This
+    // locks in the continue-on-failure behavior that replaced the batch-poisoning `?`-abort (which
+    // dropped all 9 vhosts when one un-validatable name was added).
+    #[cfg(feature = "acme-dns")]
+    #[tokio::test]
+    async fn collect_obtained_isolates_a_failing_domain() {
+        use boatramp_acme::acme::IssuedCert;
+        fn cert(tag: &str) -> IssuedCert {
+            IssuedCert {
+                certificate_pem: format!("CERT-{tag}"),
+                private_key_pem: format!("KEY-{tag}"),
+            }
+        }
+        let domains = vec![
+            "ok1".to_string(),
+            "bad".to_string(), // a genuine obtain failure
+            "ok2".to_string(),
+            "cooling".to_string(), // a cooldown skip (Quarantined)
+        ];
+        let got = super::collect_obtained(&domains, |d| async move {
+            match d.as_str() {
+                "bad" => Err(crate::acme_dns::Error::NoCertificates),
+                "cooling" => Err(crate::acme_dns::Error::Quarantined {
+                    domain: d,
+                    retry_after_secs: 300,
+                }),
+                other => Ok(cert(other)),
+            }
+        })
+        .await;
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["ok1", "ok2"],
+            "a failing/cooling domain must not drop the healthy ones"
+        );
+        assert_eq!(
+            got.iter()
+                .find(|(n, _)| n == "ok1")
+                .unwrap()
+                .1
+                .certificate_pem,
+            "CERT-ok1"
+        );
+    }
+
     // Every OTHER test remaining in this module is `cluster`-gated; the import is unused
     // in a lean build (the single-node auth tests moved to `boatramp_node::auth`).
     #[cfg(feature = "cluster")]
@@ -5973,9 +6381,143 @@ mod tests {
     };
     // Per-project blob-backend fail-closed gates (PLAN-per-project-blob-backend) — NOT cluster-gated.
     use super::{Error, build_per_project_blob_backends};
+    // PLAN-anycast AC-2/AC-6 pure decision cores — NOT cluster-gated (run in every tier). Explicit
+    // imports alongside the cluster-only `use super::*` glob (the explicit name wins, no conflict).
+    use super::{
+        TlsMode, acme_tls_refused_under_cluster, anycast_unsafe_warning_codes,
+        control_plane_tls_uses_alpn01, on_demand_tls_uses_alpn01,
+        tls_alpn01_entrypoints_refused_under_cluster,
+    };
     use boatramp_core::kv::WriterModel;
     use boatramp_node::backends::KvBackend;
     use boatramp_node::config::SqlKvConfig;
+
+    /// AC-2: `--tls acme` (TLS-ALPN-01) is refused ONLY in a clustered/Anycast posture;
+    /// every Anycast-safe mode (and single-node `--tls acme`) is unaffected.
+    #[test]
+    fn acme_tls_alpn_refused_under_cluster_only() {
+        // Clustered + `--tls acme` ⇒ refused (the AC-2 defect this closes).
+        assert!(acme_tls_refused_under_cluster(true, TlsMode::Acme));
+        // Single-node `--tls acme` is fine (TLS-ALPN-01 validates on the one node).
+        assert!(!acme_tls_refused_under_cluster(false, TlsMode::Acme));
+        // Anycast-safe modes are never refused, clustered or not.
+        for tls in [
+            TlsMode::Off,
+            TlsMode::Custom,
+            TlsMode::AcmeDns,
+            TlsMode::Rpk,
+        ] {
+            assert!(
+                !acme_tls_refused_under_cluster(true, tls),
+                "{tls:?} is Anycast-safe"
+            );
+            assert!(!acme_tls_refused_under_cluster(false, tls));
+        }
+    }
+
+    /// AC-6: the startup self-check flags exactly the Anycast-unsafe signals that are set.
+    #[test]
+    fn anycast_unsafe_warnings_fire_on_the_misconfig_and_stay_quiet_when_safe() {
+        // A fully Anycast-safe config warns about nothing.
+        assert!(anycast_unsafe_warning_codes(false, false, false, false).is_empty());
+
+        // The classic misconfig: node-local fs blobs + per-node rate limiting + h3 advertised
+        // with no CID steering + a TLS-ALPN-01 issuance entry point — all four fire, in order.
+        let codes = anycast_unsafe_warning_codes(true, true, true, true);
+        assert_eq!(
+            codes,
+            vec![
+                "node-local-fs-blobs",
+                "per-node-rate-limit",
+                "h3-advertised-without-node-id",
+                "tls-alpn-01-entrypoint-under-cluster",
+            ]
+        );
+
+        // Each signal is independent.
+        assert_eq!(
+            anycast_unsafe_warning_codes(true, false, false, false),
+            vec!["node-local-fs-blobs"]
+        );
+        assert_eq!(
+            anycast_unsafe_warning_codes(false, false, true, false),
+            vec!["h3-advertised-without-node-id"]
+        );
+        // security-review F1: the TLS-ALPN-01 entry-point signal is in the AC-6 set.
+        assert_eq!(
+            anycast_unsafe_warning_codes(false, false, false, true),
+            vec!["tls-alpn-01-entrypoint-under-cluster"]
+        );
+    }
+
+    /// AC-2 (security-review F1): TLS-ALPN-01 via `[serve.on_demand_tls]` (INCLUDING the silent
+    /// default challenge) and via a `[serve.control_plane_tls]` `tls-alpn-01` override is refused
+    /// under cluster; a non-cluster or DNS-01 config is unaffected.
+    #[test]
+    fn tls_alpn01_config_entrypoints_refused_under_cluster_only() {
+        use boatramp_node::config::{
+            ControlPlaneChallenge, ControlPlaneDomainTls, OnDemandChallenge, OnDemandTlsConfig,
+        };
+
+        // On-demand: enabled with the DEFAULT challenge is TLS-ALPN-01 (the silent-default trap).
+        let od_default = OnDemandTlsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            on_demand_tls_uses_alpn01(Some(&od_default)),
+            "enabled on-demand defaults to TLS-ALPN-01"
+        );
+        // Explicit DNS-01 is Anycast-safe; disabled is not an entry point; absent is not either.
+        let od_dns = OnDemandTlsConfig {
+            enabled: true,
+            challenge: OnDemandChallenge::Dns01,
+            ..Default::default()
+        };
+        assert!(!on_demand_tls_uses_alpn01(Some(&od_dns)));
+        let od_off = OnDemandTlsConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(!on_demand_tls_uses_alpn01(Some(&od_off)));
+        assert!(!on_demand_tls_uses_alpn01(None));
+
+        // Control-plane: a `tls-alpn-01` override fires; an all-DNS-01 / empty list does not.
+        let cp_alpn = [ControlPlaneDomainTls {
+            domain: "cp.example".into(),
+            challenge: ControlPlaneChallenge::TlsAlpn01,
+        }];
+        assert!(control_plane_tls_uses_alpn01(&cp_alpn));
+        let cp_dns = [ControlPlaneDomainTls {
+            domain: "cp.example".into(),
+            challenge: ControlPlaneChallenge::Dns01,
+        }];
+        assert!(!control_plane_tls_uses_alpn01(&cp_dns));
+        assert!(!control_plane_tls_uses_alpn01(&[]));
+
+        // The refusal fires under cluster for either entry point (and names it), and never
+        // off-cluster.
+        assert_eq!(
+            tls_alpn01_entrypoints_refused_under_cluster(true, true, false),
+            vec!["[serve.on_demand_tls]"]
+        );
+        assert_eq!(
+            tls_alpn01_entrypoints_refused_under_cluster(true, false, true),
+            vec!["[serve.control_plane_tls]"]
+        );
+        assert_eq!(
+            tls_alpn01_entrypoints_refused_under_cluster(true, true, true),
+            vec!["[serve.on_demand_tls]", "[serve.control_plane_tls]"]
+        );
+        assert!(
+            tls_alpn01_entrypoints_refused_under_cluster(false, true, true).is_empty(),
+            "single-node / non-cluster is unaffected"
+        );
+        assert!(
+            tls_alpn01_entrypoints_refused_under_cluster(true, false, false).is_empty(),
+            "all-DNS-01 cluster config is Anycast-safe"
+        );
+    }
 
     fn sql_cfg(kind: &str) -> SqlKvConfig {
         SqlKvConfig {
@@ -6509,76 +7051,9 @@ mod tests {
         );
     }
 
-    /// The mesh write authorizer accepts only a token from the control-plane
-    /// root granting `cluster-write` — no token, a wrong-role token, garbage, or a
-    /// foreign-root capability are all refused.
-    #[cfg(feature = "cluster")]
-    #[tokio::test]
-    async fn mesh_write_authz_accepts_only_a_cluster_write_capability() {
-        use boatramp_cluster::http::ClientWriteAuthz;
-        use boatramp_core::authz::GrantedRole;
-        use boatramp_core::cose::{self, Claims, LocalSigner, Signer, TokenAlg};
-
-        async fn cap(signer: &dyn Signer, role: &str) -> String {
-            let claims = Claims {
-                roles: vec![GrantedRole::global(role)],
-                kind: cose::KIND_CLUSTER_WRITE.to_string(),
-                ttl_secs: None,
-                now_unix: 0,
-            };
-            cose::mint(&claims, signer).await.unwrap()
-        }
-
-        let signer = LocalSigner::generate(TokenAlg::Es256);
-        let authz = MeshWriteAuthz {
-            public: signer.public_key(),
-        };
-
-        assert!(
-            authz.authorize(Some(&cap(&signer, "cluster-write").await)),
-            "a real cluster-write capability"
-        );
-
-        assert!(!authz.authorize(None), "no capability");
-        assert!(
-            !authz.authorize(Some(&cap(&signer, "admin").await)),
-            "wrong role"
-        );
-        assert!(!authz.authorize(Some("not-a-token")), "garbage");
-
-        let other = LocalSigner::generate(TokenAlg::Es256);
-        assert!(
-            !authz.authorize(Some(&cap(&other, "cluster-write").await)),
-            "foreign root key"
-        );
-    }
-
-    #[cfg(feature = "cluster")]
-    #[test]
-    fn rotation_interval_parses_units_and_rejects_junk() {
-        use std::time::Duration;
-        assert_eq!(
-            parse_rotation_interval("30d"),
-            Some(Duration::from_secs(30 * 86_400))
-        );
-        assert_eq!(
-            parse_rotation_interval("12h"),
-            Some(Duration::from_secs(12 * 3600))
-        );
-        assert_eq!(
-            parse_rotation_interval("90m"),
-            Some(Duration::from_secs(90 * 60))
-        );
-        assert_eq!(
-            parse_rotation_interval(" 45s "),
-            Some(Duration::from_secs(45))
-        );
-        // No unit, unknown unit, zero, and empty are all rejected (⇒ no schedule).
-        assert_eq!(parse_rotation_interval("30"), None);
-        assert_eq!(parse_rotation_interval("5w"), None);
-        assert_eq!(parse_rotation_interval("0d"), None);
-        assert_eq!(parse_rotation_interval(""), None);
-    }
+    // NOTE (PLAN-node-library N4-B): `mesh_write_authz_accepts_only_a_cluster_write_capability`
+    // and `rotation_interval_parses_units_and_rejects_junk` moved to `boatramp_node::cluster`'s
+    // own tests alongside the `MeshWriteAuthz` / `parse_rotation_interval` items they lifted.
 
     /// PLAN-serve-single-cluster-parity Stage C (reverse lift #6): on the cluster serve path a
     /// `boatramp:<name>` base S3 cred is no longer REFUSED — it is DEFERRED by the up-front scheme check

@@ -86,11 +86,38 @@ pub enum Resource {
     /// bound PUBLISH capability (self-serve `boatramp expose --server`) — strictly higher, because
     /// publishing CLAIMS a service name that cluster-side forward clients trust and pin.
     Overlay,
+    /// The **project-bus consumer surface** (PLAN-messaging-consumer-delivery): the external,
+    /// authenticated long-poll / durable-stream / webhook delivery of a project's `{project}/bus/`
+    /// topics. Two tiers: `Messaging·Read` on `"<project>/<topic>"` (or the project-wildcard
+    /// `"<project>/*"`) gates claim / subscribe / ack / nack — a DATA-plane consumer, deliberately
+    /// NOT a project admin; `Messaging·Admin` on `"<project>"` gates webhook-sink registration (a
+    /// sink is an egress grant, strictly higher). Target-scoped on the project-qualified topic key
+    /// (`"<project>/<topic>"`), parsed from the `{proj}` request-path segment — so a token scoped to
+    /// project P reaches ONLY P's bus (fail-closed; `Right::satisfies` does wildcard-or-equal target
+    /// matching). Separate from [`Resource::Project`] (the `_boatramp/bus` OPERATOR surface uses
+    /// `Project·Admin`): a routine consumer must never hold project-admin.
+    Messaging,
+    /// **Runtime-editable handler-policy facets** (PLAN-egress-runtime-authz, #12): the
+    /// control-plane edit of a site's runtime handler policy that opens a capability-grade surface
+    /// but is NOT the full deploy manifest. The target is **facet-qualified and MANDATORY**:
+    /// `"<project>/<site>/<facet>"`, facet ∈ {`egress`} today (`secrets` / `imports` reserved for
+    /// later — NO new `Resource` variant needed). `HandlerPolicy·Write` on `"<project>/<site>/egress"`
+    /// gates editing the per-workload runtime egress overlay (`HandlersSiteConfig.egress_allow`),
+    /// which widens WHICH outbound `host:port`s a handler/consumer may dial — deploy-grade authority
+    /// (it is what the deploy manifest's `egress_allowlist` grants), so a pure `Site·Write` holder
+    /// (e.g. a console editor) must NOT be able to open a network path. **MANDATORY-FACET / no
+    /// catch-all:** a grant must name a specific facet to authorize that facet's edit (exact target
+    /// match); a facet-LESS `HandlerPolicy` grant (`"<project>/<site>"` / `"<project>"`) matches no
+    /// facet requirement, so it authorizes NOTHING; and a FUTURE facet never retroactively widens an
+    /// existing facet-specific grant (a different exact target). The ONLY grant that may span facets
+    /// is a deliberate project (`"<project>/*"`) or global (`None`) wildcard — i.e. `admin`. The
+    /// dial-time `is_global_ip` SSRF floor is unchanged and remains authoritative regardless.
+    HandlerPolicy,
 }
 
 impl Resource {
     /// Every resource variant — used to expand the `admin` role to "all rights".
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Site,
         Self::Project,
         Self::Secrets,
@@ -101,6 +128,8 @@ impl Resource {
         Self::Cache,
         Self::System,
         Self::Overlay,
+        Self::Messaging,
+        Self::HandlerPolicy,
     ];
 
     /// The serde term for this resource (matches `rename_all`).
@@ -116,6 +145,8 @@ impl Resource {
             Self::Cache => "cache",
             Self::System => "system",
             Self::Overlay => "overlay",
+            Self::Messaging => "messaging",
+            Self::HandlerPolicy => "handler_policy",
         }
     }
 }
@@ -148,7 +179,11 @@ impl std::fmt::Display for Action {
 /// to a `target` (a site name for [`Resource::Site`]). A `target` of `None` on a
 /// *granted* right is a wildcard ("all targets"); a required right for a site
 /// always carries `Some(site)`.
+///
+/// `#[non_exhaustive]`: construct via [`Right::new`] so a future right field stays a
+/// non-breaking change for downstream crates (uchron / luigi build against these types).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Right {
     /// The resource class this right governs.
     pub resource: Resource,
@@ -202,11 +237,11 @@ impl Right {
     }
 
     /// Like [`required`](Self::required) but also given the request's `query` string, so an
-    /// endpoint whose TARGET lives in a query param (the native `/api/project-export` /
-    /// `/api/project-import`, scoped by `?project=`) resolves to a per-project
-    /// `Project·Admin` on that exact target — binding the authorization to the specific
-    /// project a Project·Admin may export/import (a Project·Admin for X must never reach Y).
-    /// `query` is consulted ONLY for those two endpoints; every other mapping is path-only.
+    /// endpoint whose TARGET lives in a query param (scoped by `?project=`) resolves to a
+    /// per-project `Project·Admin` on that exact target — binding the authorization to the specific
+    /// project a Project·Admin may act on (a Project·Admin for X must never reach Y). `query` is
+    /// consulted ONLY for the query-scoped family — `/api/project-export`, `/api/project-import`,
+    /// `/api/project-prune`, and `/api/project-kv-stratum`; every other mapping is path-only.
     pub fn required_for(method: &str, path: &str, query: Option<&str>) -> Option<Self> {
         let m = method.to_ascii_uppercase();
         let get = m == "GET";
@@ -358,19 +393,37 @@ impl Right {
             return Some(Self::new(Resource::System, None, Action::Admin));
         }
 
-        // Compute **maintenance/diagnostic** tools (`compute status|ipam|dns|reconcile|
-        // restart|set-health|netdiag`) are NODE-GLOBAL operator instruments: they
-        // observe *and* override the reconcile plane across *every* tenant on the node
-        // (all replicas' health/state/IP, the shared IP pool, the internal-DNS fleet,
-        // and forcing/kicking replicas). Like `compute volumes`, they must be gated at
-        // `system·admin` — the general `/api/compute/*` branch and the project-scoped
-        // catch-all below would otherwise map them to a per-project `Project·Read/Deploy`
-        // right that any tenant's token satisfies, leaking cross-tenant state or letting
-        // one tenant flip another's health. Gate explicitly, above both branches,
-        // matching both the direct (`/api/compute/status…`) and project-scoped
-        // (`/api/projects/<p>/compute/status…`) forms.
+        // Compute **maintenance/diagnostic** tools (`compute ipam|dns|reconcile|restart|
+        // set-health|netdiag|reap` + the dev-bind/registry-auth affordances) are
+        // NODE-GLOBAL operator instruments: they observe *and* override the reconcile
+        // plane across *every* tenant on the node (all replicas' health/state/IP, the
+        // shared IP pool, the internal-DNS fleet, and forcing/kicking replicas). Like
+        // `compute volumes`, they must be gated at `system·admin` — the general
+        // `/api/compute/*` branch and the project-scoped catch-all below would otherwise
+        // map them to a per-project `Project·Read/Deploy` right that any tenant's token
+        // satisfies, leaking cross-tenant state or letting one tenant flip another's
+        // health. Gate explicitly, above both branches, matching both the direct and the
+        // project-scoped forms. The ONE exception is `status`: only its DIRECT form
+        // (`/api/compute/status`, the node-global X-ray) is matched here; the
+        // project-scoped `/api/projects/<p>/compute/status` is a tenant's read of its OWN
+        // workloads' serving health, so it falls through to the per-project `Project·Read`
+        // catch-all below (handler-scoped to that one tenant) — never `system·admin`.
         if is_compute_maintenance_path(path) {
             return Some(Self::new(Resource::System, None, Action::Admin));
+        }
+
+        // The EXTERNAL run door's token-authenticated ATTACH + CANCEL (PLAN-run-streaming P2):
+        // `GET /api/projects/<p>/runs/<id>/events` and `POST /api/projects/<p>/runs/<id>/cancel` are
+        // authenticated by a RUN-SCOPED capability token the handler verifies fail-closed (fleet-signed,
+        // bound to EXACTLY this run + tenant + the needed right) — NOT a project RBAC right — exactly
+        // like the single-use `/api/cluster/join` / `/api/overlay/enroll` tokens above. So they are
+        // UNGATED at the RBAC layer (`None`): `require_auth` only confirms a bearer is present, and the
+        // handler is the sole authority on the run token. START (`POST /api/projects/<p>/runs`) is NOT
+        // matched here — creating a run INVOKES the target, so it falls through to the project-scoped
+        // `runs` arm below (`Project·Deploy` — the invoke right). The exact-shape match can never widen
+        // another `runs` subpath.
+        if is_run_token_path(&m, path) {
+            return None;
         }
 
         // Project-scoped endpoints: `/api/projects/<proj>/<rest...>` (0.2.0). Parsed
@@ -543,6 +596,45 @@ impl Right {
                 Some((&"clone", _)) => {
                     Self::new(Resource::Project, Some(proj.to_string()), Action::Admin)
                 }
+                // The EXTERNAL project-bus CONSUMER surface (`/api/projects/<proj>/bus/…`,
+                // PLAN-messaging-consumer-delivery): the authenticated long-poll / durable-stream /
+                // webhook delivery of the shared project bus (`{project}/bus/{topic}`), DISTINCT from
+                // the `_boatramp/bus` operator surface above. Gated with the DEDICATED
+                // `Resource::Messaging` — NEVER the deploy-grade publisher right the general
+                // project-owned catch-all below would grant (a routine data-plane consumer must not be
+                // able to ship code, and must not be a project admin). Verb-prefixed, mirroring the
+                // messaging-shim's `{*topic}` tail so a topic containing `/` (e.g. `orders/created`)
+                // rides the path without colliding with the `ack`/`nack`/`sinks` verbs:
+                //   - `claim`/`subscribe` carry the topic in the PATH tail → `Messaging·Read` on the
+                //     exact `"<project>/<topic>"` key (fail-closed: no `Messaging·Read` on that key ⇒
+                //     refused; a project-wide `"<project>/*"` grant or global `admin` satisfies it).
+                //   - `ack`/`nack` carry the topic in the OPAQUE handle (body), NOT the path, so the
+                //     route cannot bind an exact topic — they require `Messaging·Read` on the
+                //     project-wildcard `"<project>/*"` (a project-wide consumer grant, or `admin`).
+                //     The handler recomposes the full key from THIS path's project (never the handle),
+                //     so a tampered/stale handle can never reach another project; the full token
+                //     verify + revocation + right check runs on EVERY ack/nack via `require_auth`.
+                //   - `sinks` (webhook registration, increment d) is an EGRESS grant → `Messaging·Admin`
+                //     on `"<project>"`, strictly higher. (Reserved here; the sink route is increment d.)
+                // The `proj` segment is the tenant boundary (parsed via the shared `project_api_path`),
+                // so a token scoped to project P reaches ONLY P's bus. An UNMAPPED bus subpath (or a
+                // verb with no topic) falls through to the deny-safe `System·Admin` default — never a
+                // silent allow. Gated explicitly, ABOVE the general project-owned catch-all.
+                Some((&"bus", tail)) => messaging_consumer_right(proj, get, tail),
+                // The EXTERNAL run door's START (`POST /api/projects/<proj>/runs`, PLAN-run-streaming
+                // P2): creating a run INVOKES the target agent — a deploy-grade act — so it gates with
+                // `Project·Deploy` on THIS project (the invoke right, the SAME as
+                // `/api/functions/<name>/invoke`), never a project admin. The token-authenticated
+                // ATTACH/CANCEL subpaths (`runs/<id>/events`, `runs/<id>/cancel`) returned `None` at the
+                // top of `required_for` (handler-verified run token), so they never reach here — this
+                // arm sees only START (a `GET …/runs` read, if ever added, is deny-safe `Project·Read`).
+                // Placed ABOVE the `Some(_)` catch-all (which resolves the SAME `Project·Deploy` for a
+                // POST) as a visibility/intent pin — not a behavior change for START.
+                Some((&"runs", _)) => Self::new(
+                    Resource::Project,
+                    Some(proj.to_string()),
+                    if get { Action::Read } else { Action::Deploy },
+                ),
                 // Project-owned resources (functions/compute/workflows/config/…):
                 // read with `Project·Read`, mutate with `Project·Deploy`.
                 Some(_) => Self::new(
@@ -661,6 +753,41 @@ impl Right {
                 Resource::Project,
                 Some(default_project.clone()),
                 if get { Action::Read } else { Action::Admin },
+            ),
+            // The project's internal SEALED secret store — the LEGACY default-project form of
+            // `/api/projects/<proj>/secrets{,/{name}}` (`secrets set/ls/rm` with no `--project`,
+            // the CLI `secrets` command's path). `project_scope` does NOT rewrite this bare path,
+            // so the `set_secret`/`list_secrets`/`delete_secret` handlers read the DEFAULT project
+            // from the injected `ProjectContext` and operate ONLY on the default project's sealed
+            // store — never node-globally or across projects (verified). So — exactly like the
+            // project-scoped `secrets` arm above — it gets the dedicated `Resource::Secrets` scoped
+            // to the DEFAULT project: list with `Read`, mutate (set/delete) with `Write` (both
+            // satisfied by a `Secrets·Admin` grant). This is a LOOSENING off the deny-safe
+            // `_`→`System·Admin` default below (mailroom #33: that default demanded a node-global
+            // admin, refusing a least-privilege `project_admin:default` holding `Secrets·Admin` on
+            // the default project). No cross-project widening: the target is host-forced to
+            // `default`, so a `project_admin` on ANOTHER project — and a `publisher`/`deployer` —
+            // still cannot reach it (secrets stays admin-gated).
+            p if p == "/api/secrets" || p.starts_with("/api/secrets/") => Self::new(
+                Resource::Secrets,
+                Some(default_project.clone()),
+                if get { Action::Read } else { Action::Write },
+            ),
+            // The project's SMTP email profiles — the LEGACY default-project form of
+            // `/api/projects/<proj>/email/profiles{,/{name}}` (`email set/ls/rm` with no
+            // `--project`). Credential config (a sealed password + relay config), default-project
+            // -scoped exactly like the bare secrets store above: `project_scope` does NOT rewrite
+            // this bare path, so the `set_email_profile`/`list_email_profiles`/`show_email_profile`/
+            // `delete_email_profile` handlers read the DEFAULT project from `ProjectContext` and
+            // operate ONLY on the default project's store (verified). Same `Resource::Secrets`
+            // mapping as the project-scoped `email` arm above: list/show with `Read`, set/delete
+            // with `Write` (both satisfied by a `Secrets·Admin` grant). The same LOOSENING off the
+            // deny-safe `_`→`System·Admin` default, with no cross-project widening (target
+            // host-forced to `default`).
+            p if p == "/api/email" || p.starts_with("/api/email/") => Self::new(
+                Resource::Secrets,
+                Some(default_project.clone()),
+                if get { Action::Read } else { Action::Write },
             ),
             // Operator S3 upload-credential minting (`POST /api/blob-mint-upload`, PLAN-blob-s3-ingress
             // §6 / M3): mint a short-lived, scoped S3 upload credential for a project+site's blob
@@ -819,6 +946,25 @@ impl Right {
                 project_from_query(query).map(str::to_string),
                 Action::Admin,
             ),
+            // `project sync` selective control-plane KV transport (`GET`/`POST
+            // /api/project-kv-stratum`): carries ONE project's NON-SECRET control-plane KV strata
+            // (settings / graphql / history) in/out, one piece at a time. Moves the SAME grade of
+            // state the project's own `apply`/CLI writes — gated **`Project·Admin` on the TARGET
+            // project** (scoped THROUGH `query`, uniform with the export/import/prune/clone family:
+            // a Project·Admin for X may sync ONLY X, never node-global `System·Admin` and never
+            // another tenant). The GET read scans only the project-owned, piece-scoped keyspace it
+            // returns; the POST write lands only the target's own piece prefixes (both enforced
+            // structurally in-handler). A target-less fallback (query absent) is satisfied by no
+            // scoped grant → fail-closed, and the handler 400s an empty project. Re-checked
+            // defense-in-depth at the handler, bound to the same target. NB sealed-secret families
+            // (`secret/`/`tenant-secret/`/`email/`/`managed-sql-cred/`) can never cross — the
+            // handler refuses the `secrets` piece — so this per-project admin grant never widens to
+            // KEK-sealed material.
+            "/api/project-kv-stratum" => Self::new(
+                Resource::Project,
+                project_from_query(query).map(str::to_string),
+                Action::Admin,
+            ),
             // The structured blob transition-mode state (`GET /api/blob-status`, v0.6.4): whether a
             // read-fallback secondary is attached (the node is mid-migration). A READ-only node
             // status — the same grade as `/api/sites` / `/api/metrics` — so `system·read` (never a
@@ -911,6 +1057,52 @@ fn site_subpath_action(method: &str, get: bool, sub: &[&str]) -> Option<Action> 
     }
 }
 
+/// The required [`Right`] for a `/api/projects/<proj>/bus/<verb>[/<topic…>]` EXTERNAL consumer
+/// request (PLAN-messaging-consumer-delivery). `tail` is the path after the `bus` segment (the verb
+/// and, for `claim`/`subscribe`, the topic). The ENFORCED mapping, fail-closed:
+/// - `claim` / `subscribe` → `Messaging·Read` on the exact `"<project>/<topic>"` key (the topic is
+///   the path tail after the verb — it may contain `/`, e.g. `orders/created`). A verb with NO topic
+///   is malformed → the deny-safe `System·Admin` default.
+/// - `ack` / `nack` → `Messaging·Read` on the project-wildcard `"<project>/*"` (the topic rides the
+///   opaque handle, not the path, so the route cannot bind an exact topic; a project-wide consumer
+///   grant — or global `admin` — satisfies it, and the handler recomposes the key from THIS project).
+/// - `sinks` → `Messaging·Admin` on `"<project>"` (webhook registration is an egress grant, strictly
+///   higher; the sink route is increment d — the mapping is reserved here).
+/// - any OTHER (unmapped) verb → the deny-safe node-global `System·Admin`, never a silent allow.
+///
+/// `get` is unused for now (every consumer verb is a POST — `claim`/`ack`/`nack` lease or mutate; a
+/// future read-only introspection verb would branch on it) but kept in the signature for symmetry
+/// with [`site_subpath_action`].
+fn messaging_consumer_right(proj: &str, _get: bool, tail: &[&str]) -> Right {
+    let deny_safe = || Right::new(Resource::System, None, Action::Admin);
+    match tail.split_first() {
+        Some((&"claim", topic_segs)) | Some((&"subscribe", topic_segs)) => {
+            let topic = topic_segs.join("/");
+            if topic.is_empty() {
+                // A `claim`/`subscribe` with no topic in the path is malformed → deny-safe.
+                deny_safe()
+            } else {
+                Right::new(
+                    Resource::Messaging,
+                    Some(format!("{proj}/{topic}")),
+                    Action::Read,
+                )
+            }
+        }
+        // ack/nack: the topic is in the opaque handle (body), not the path — require a project-wide
+        // `Messaging·Read` (`"<project>/*"`); the handler re-binds the exact topic under THIS project.
+        Some((&"ack", _)) | Some((&"nack", _)) => {
+            Right::new(Resource::Messaging, Some(format!("{proj}/*")), Action::Read)
+        }
+        // Webhook-sink registration (increment d): an egress grant → `Messaging·Admin` on the project.
+        Some((&"sinks", _)) => {
+            Right::new(Resource::Messaging, Some(proj.to_string()), Action::Admin)
+        }
+        // No verb, or an unmapped one → deny-safe (never a silent allow).
+        _ => deny_safe(),
+    }
+}
+
 /// The project segment of a `"<project>/<site>"` target (the part before the first
 /// `/`), or the whole string when it carries no `/` (a bare project target).
 pub fn project_of(target: &str) -> &str {
@@ -946,6 +1138,29 @@ pub fn project_api_path(path: &str) -> Option<(&str, &str)> {
     Some(rest.split_once('/').unwrap_or((rest, "")))
 }
 
+/// Whether `method`+`path` is the external run door's token-authenticated ATTACH
+/// (`GET /api/projects/<p>/runs/<id>/events`) or CANCEL (`POST /api/projects/<p>/runs/<id>/cancel`)
+/// (PLAN-run-streaming P2). These two routes are authenticated by a RUN-SCOPED capability token the
+/// handler verifies fail-closed — bound to EXACTLY this run + tenant + the needed right — NOT a
+/// project RBAC right, so [`Right::required_for`] returns `None` for them (like `/api/cluster/join`).
+/// START (`POST /api/projects/<p>/runs`) is deliberately NOT matched here: it keeps the project-scoped
+/// invoke right. The exact-shape match (`runs/<id>/events` GET / `runs/<id>/cancel` POST) can never
+/// widen another `runs` subpath to ungated.
+fn is_run_token_path(method: &str, path: &str) -> bool {
+    let Some((proj, sub)) = project_api_path(path) else {
+        return false;
+    };
+    if proj.is_empty() {
+        return false;
+    }
+    let segs: Vec<&str> = sub.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["runs", _id, "events"] => method == "GET",
+        ["runs", _id, "cancel"] => method == "POST",
+        _ => false,
+    }
+}
+
 /// Whether `path` targets the node-global persistent-**volume** management surface
 /// (`compute volume ls/rm`) — `GET`/`DELETE` on `.../compute/volumes[/<name>]`, in
 /// either the direct (`/api/compute/volumes…`) or the project-scoped
@@ -962,23 +1177,42 @@ fn is_compute_volumes_path(path: &str) -> bool {
 }
 
 /// Whether `path` targets the node-global compute **maintenance/diagnostic** surface
-/// (`compute status|ipam|dns|reconcile` and the `compute/maintenance/*` mutators —
-/// `restart`, `set-health`, `netdiag`), in either the direct (`/api/compute/status…`)
-/// or the project-scoped (`/api/projects/<proj>/compute/status…`) form. These
-/// instruments read and override the reconcile plane across every tenant on the node,
-/// so [`Right::required`] gates them at `system·admin` rather than the per-project
-/// right the surrounding `/api/compute/*` mappings give. The reserved first segments
-/// (`status`, `ipam`, `dns`, `reconcile`, `maintenance`) therefore shadow any workload
-/// of the same name on these routes — the same trade-off `volumes` already makes.
+/// (`compute ipam|dns|reconcile` and the `compute/maintenance/*` mutators — `restart`,
+/// `set-health`, `netdiag`, `reap` — plus the `dev-bind-*`/`registry-auth` operator
+/// affordances), in either the direct (`/api/compute/…`) or the project-scoped
+/// (`/api/projects/<proj>/compute/…`) form. These instruments read and override the
+/// reconcile plane across every tenant on the node, so [`Right::required`] gates them
+/// at `system·admin` rather than the per-project right the surrounding `/api/compute/*`
+/// mappings give.
+///
+/// **`status` is the deliberate exception.** The DIRECT `/api/compute/status` is the
+/// node-global X-ray (every tenant), so it stays `system·admin`. The PROJECT-SCOPED
+/// `/api/projects/<p>/compute/status` is NOT a node-global instrument — it is a
+/// tenant's read of its OWN workloads' serving health, so it is *not* matched here and
+/// instead falls through to the per-project catch-all (`Project·Read`), the whole point
+/// of letting a `project_admin` poll readiness without a node-global token. The handler
+/// scopes that read to the one project's keyspace, so it surfaces no other tenant. Every
+/// OTHER maintenance segment is node-global in BOTH forms. The reserved first segments
+/// therefore shadow any workload of the same name on these routes — the same trade-off
+/// `volumes` already makes.
 fn is_compute_maintenance_path(path: &str) -> bool {
-    let after_compute = path.strip_prefix("/api/compute/").or_else(|| {
-        project_api_path(path)
-            .and_then(|(proj, sub)| (!proj.is_empty()).then_some(sub)?.strip_prefix("compute/"))
-    });
-    matches!(
-        after_compute,
-        Some(rest) if rest == "status"
-            || rest == "ipam"
+    // Resolve the `compute/<rest>` segment and WHICH form carried it: the direct global
+    // path, or the project-scoped `/api/projects/<proj>/compute/<rest>` path.
+    let (rest, project_scoped) = if let Some(rest) = path.strip_prefix("/api/compute/") {
+        (rest, false)
+    } else if let Some(rest) = project_api_path(path)
+        .and_then(|(proj, sub)| (!proj.is_empty()).then_some(sub)?.strip_prefix("compute/"))
+    {
+        (rest, true)
+    } else {
+        return false;
+    };
+    // `status` is node-global ONLY in its direct form; its project-scoped form falls
+    // through to the per-project `Project·Read` (a tenant reading its own workloads).
+    if rest == "status" {
+        return !project_scoped;
+    }
+    rest == "ipam"
             || rest == "dns"
             || rest.starts_with("dns/")
             || rest == "reconcile"
@@ -1005,7 +1239,20 @@ fn is_compute_maintenance_path(path: &str) -> bool {
             // `/api/projects/<p>/secrets` surface (Project·Admin), NOT this path.
             || rest == "registry-auth"
             || rest.starts_with("registry-auth/")
-    )
+            // Per-project operator BACKEND POLICY (`compute policy set/get/clear <project>`,
+            // v0.67.0): the operator-set allow/forbid/prefer record composed with the node
+            // `[compute.policy]` at placement. NODE-GLOBAL operator authority — `system·admin`,
+            // never a per-project grant the general `/api/compute/*` catch-all would give (a
+            // tenant must not set its OWN backend policy; operator policy is the outer bound).
+            || rest == "policy"
+            || rest.starts_with("policy/")
+            // Per-project guest-log REDACTION opt-out (`/api/compute/log-redaction/<project>`,
+            // v0.70.0 two-tier opt-out): the System·Admin per-project opt-out tier, honored by a
+            // backend only under the node-global admission gate. NODE-GLOBAL operator authority
+            // — `system·admin`, never a per-project grant the general `/api/compute/*` catch-all
+            // would give (a tenant must not disable redaction of its OWN — or any — logs).
+            || rest == "log-redaction"
+            || rest.starts_with("log-redaction/")
 }
 
 /// Whether a granted target covers a required target:
@@ -1101,7 +1348,11 @@ pub enum TargetKind {
 /// A role granted to a principal: a role `name` from the [`AuthzPolicy`], plus an
 /// optional `target` for target-scoped roles — a `"<project>/<site>"` for a site
 /// role, or a bare `"<project>"` for a project role.
+///
+/// `#[non_exhaustive]`: construct via [`GrantedRole::global`] / [`GrantedRole::scoped`] /
+/// [`GrantedRole::parse`] so a future field stays a non-breaking change downstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GrantedRole {
     /// The role name (a key in [`AuthzPolicy::roles`]).
     pub name: String,
@@ -1164,7 +1415,11 @@ impl TargetScope {
 }
 
 /// One right a role grants, before binding to a concrete target.
+///
+/// `#[non_exhaustive]`: construct via [`RightTemplate::any`] / [`RightTemplate::scoped`] /
+/// [`RightTemplate::project_wildcard`] so a future field stays a non-breaking change downstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RightTemplate {
     /// The resource the right governs.
     pub resource: Resource,
@@ -1223,8 +1478,10 @@ impl Default for AuthzPolicy {
 }
 
 impl AuthzPolicy {
-    /// The built-in default policy: `admin`, `publisher`,
-    /// `deployer`, `viewer`, `operator`.
+    /// The built-in default policy: the site/global roles `admin`, `publisher`,
+    /// `deployer`, `viewer`, `operator`; the project tiers `project_admin`,
+    /// `project_publisher`, `project_viewer`; and the resource-scoped
+    /// `messaging_consumer` (least-privilege project-bus consume).
     pub fn default_policy() -> Self {
         let mut roles: BTreeMap<String, Vec<RightTemplate>> = BTreeMap::new();
 
@@ -1314,6 +1571,25 @@ impl AuthzPolicy {
                 RightTemplate::scoped(Resource::Project, Action::Read),
                 RightTemplate::project_wildcard(Resource::Site, Action::Read),
             ],
+        );
+
+        // messaging-consumer (project, resource-scoped) — the least-privilege way to grant
+        // external **project-bus consume** access: EXACTLY `Messaging·Read` over the project
+        // wildcard (`"<project>/*"`), and NOTHING else. Unlike the broad `project_*` tiers (which
+        // span Project/Site/Secrets/Blobs), this role is scoped to a SINGLE resource, so a holder can
+        // claim / subscribe / ack / nack EVERY topic on its own project's `{project}/bus/` — the
+        // `"<project>/*"` grain (not a per-exact-topic grant) is required because ack/nack reference
+        // the opaque lease handle, not a per-topic path — WITHOUT holding project-admin or the
+        // webhook-sink registration right (`Messaging·Admin`, an egress grant strictly higher). It
+        // reaches no non-messaging right and no other project's bus (the `{proj}` path segment is the
+        // tenant boundary). This is the first non-Site use of the project-wildcard scope; the Cedar
+        // mapping already keys `Messaging` with a `project` attribute, so it authorizes unchanged.
+        roles.insert(
+            "messaging_consumer".to_string(),
+            vec![RightTemplate::project_wildcard(
+                Resource::Messaging,
+                Action::Read,
+            )],
         );
 
         Self {
@@ -1508,7 +1784,16 @@ mod tests {
     /// a required `Some("${PROJECT}")` (self-match) and authorize.
     #[test]
     fn nonconforming_grant_target_matches_nothing() {
-        for bad in ["${PROJECT}", "acme/../evil", "*", "a b", "acme/a/b", "café"] {
+        // NOTE: `acme/a/b` is NO LONGER non-conforming — a 3-segment `<project>/<site>/<facet>` is a
+        // valid facet-qualified target (PLAN-egress-runtime-authz #12). A 4-segment target still is.
+        for bad in [
+            "${PROJECT}",
+            "acme/../evil",
+            "*",
+            "a b",
+            "acme/a/b/c",
+            "café",
+        ] {
             let granted = Right::new(Resource::Site, Some(bad.to_string()), Action::Write);
             // Even a required right naming the exact same string does not match.
             let required_same = Right::new(Resource::Site, Some(bad.to_string()), Action::Write);
@@ -1544,7 +1829,16 @@ mod tests {
     #[test]
     fn conforming_role_target_grammar() {
         use crate::project::is_conforming_role_target;
-        for ok in ["acme", "acme/blog", "acme/*", "a", "a1_b-2/c-3_d"] {
+        // `acme/blog/egress` and the generic `a/b/c` triple are the facet-qualified form (#12).
+        for ok in [
+            "acme",
+            "acme/blog",
+            "acme/*",
+            "a",
+            "a1_b-2/c-3_d",
+            "acme/blog/egress",
+            "acme/a/b",
+        ] {
             assert!(is_conforming_role_target(ok), "{ok:?} should conform");
         }
         for bad in [
@@ -1553,7 +1847,8 @@ mod tests {
             "/blog",
             "acme/",
             "acme//blog",
-            "acme/a/b",
+            "acme/a/b/c",  // four segments ⇒ non-conforming (facet is the deepest level)
+            "acme/blog/*", // a site-wide-all-facets wildcard is NOT allowed (only project/global)
             "acme/../evil",
             "${PROJECT}",
             "{tenant}/blog",
@@ -1720,6 +2015,17 @@ mod tests {
             (
                 "DELETE",
                 "/api/sites/blog/domains/x.example.com/verification",
+                Some(Right::new(
+                    Resource::Site,
+                    Some("default/blog".into()),
+                    Action::Write,
+                )),
+            ),
+            // Atomic domain DETACH (`boatramp domain rm`): site-scoped `Write`, the SAME gate as the
+            // verification DELETE — never node-global, never unauthorized.
+            (
+                "DELETE",
+                "/api/sites/blog/domains/x.example.com",
                 Some(Right::new(
                     Resource::Site,
                     Some("default/blog".into()),
@@ -2089,8 +2395,25 @@ mod tests {
             ("GET", "/api/compute/registry-auth"),
             ("POST", "/api/compute/registry-auth"),
             ("DELETE", "/api/compute/registry-auth/ghcr"),
-            // Project-scoped form (the `project_scope` rewrite's original path).
-            ("GET", "/api/projects/acme/compute/status"),
+            // Per-project operator BACKEND POLICY (v0.67.0): operator-set allow/forbid/prefer,
+            // node-global authority — so system·admin, NEVER the per-project right the general
+            // `/api/compute/*` mapping would give. A tenant must not set its OWN backend
+            // policy (operator policy is the outer bound of the authority split), so a
+            // project token — even the target project's own admin — must be refused here.
+            ("GET", "/api/compute/policy/acme"),
+            ("PUT", "/api/compute/policy/acme"),
+            ("DELETE", "/api/compute/policy/acme"),
+            // Per-project guest-log REDACTION opt-out (v0.70.0): the System·Admin per-project
+            // opt-out tier. A security control's DISABLE — node-global authority, so
+            // system·admin, NEVER a per-project grant; a tenant (even the target project's own
+            // admin) must not be able to disable redaction of its own logs.
+            ("GET", "/api/compute/log-redaction/acme"),
+            ("PUT", "/api/compute/log-redaction/acme"),
+            ("DELETE", "/api/compute/log-redaction/acme"),
+            // Project-scoped form (the `project_scope` rewrite's original path). NOTE:
+            // `status` is DELIBERATELY ABSENT from this node-admin-only list — its
+            // project-scoped form is per-project `Project·Read` (asserted separately
+            // below). Every OTHER maintenance tool stays node-global in both forms.
             ("POST", "/api/projects/acme/compute/maintenance/set-health"),
             ("POST", "/api/projects/acme/compute/dev-bind-blob"),
             ("POST", "/api/projects/acme/compute/dev-bind-messaging"),
@@ -2108,6 +2431,46 @@ mod tests {
             }
             assert!(admin.satisfies(&required));
         }
+        // The DIRECT `/api/compute/status` is the node-global X-ray — still system·admin.
+        assert_eq!(
+            Right::required("GET", "/api/compute/status"),
+            Some(admin.clone()),
+            "the node-global /api/compute/status must stay system·admin"
+        );
+        // But the PROJECT-SCOPED `/api/projects/<p>/compute/status` is a tenant's read of
+        // its OWN workloads' serving health: per-project `Project·Read`, NOT system·admin
+        // (the token-tightening fix — a project_admin can poll readiness without a
+        // node-global token).
+        let project_status = Right::required("GET", "/api/projects/acme/compute/status")
+            .expect("project-scoped status is gated");
+        assert_eq!(
+            project_status,
+            Right::new(Resource::Project, Some("acme".to_string()), Action::Read),
+            "/api/projects/acme/compute/status must be Project(acme)·Read"
+        );
+        // Its OWN project's admin (or any read-granting role) satisfies it.
+        for role in ["project_admin", "project_publisher", "project_viewer"] {
+            let granted =
+                AuthzPolicy::default_policy().rights_for(&[GrantedRole::scoped(role, "acme")]);
+            assert!(
+                granted.allows(&project_status),
+                "{role}:acme must be allowed to poll its own /api/projects/acme/compute/status"
+            );
+        }
+        // A DIFFERENT tenant's token — even its admin — must be refused (cross-tenant),
+        // and so must the node-global path.
+        let beta_admin = AuthzPolicy::default_policy()
+            .rights_for(&[GrantedRole::scoped("project_admin", "beta")]);
+        assert!(
+            !beta_admin.allows(&project_status),
+            "project_admin:beta must be refused on acme's project-scoped compute status"
+        );
+        assert!(
+            !AuthzPolicy::default_policy()
+                .rights_for(&[GrantedRole::scoped("project_admin", "acme")])
+                .allows(&admin),
+            "project_admin:acme must be refused on the node-global /api/compute/status"
+        );
         // A workload whose name merely STARTS WITH a reserved word (e.g. `statuspage`)
         // is not the maintenance surface — it keeps its per-project right.
         assert_eq!(
@@ -2161,6 +2524,8 @@ mod tests {
             ("POST", "/api/projects/acme/_boatramp/bus/queue/pause"),
             // v0.4.24 per-topic operator policy on the shared project bus.
             ("POST", "/api/projects/acme/_boatramp/bus/queue/policy"),
+            // The DESTRUCTIVE work-queue RECOVERY purge on the shared project bus.
+            ("POST", "/api/projects/acme/_boatramp/bus/queue/purge"),
         ];
         for (method, path) in writes {
             assert_eq!(
@@ -2169,13 +2534,17 @@ mod tests {
                 "{method} {path} must be Project·Admin"
             );
         }
-        // The per-SITE policy POST grades at Site·Write (the same `_boatramp/queue/*` write arm as
-        // pause/group), not Project·Admin — verified via the site-scoped path.
-        assert_eq!(
-            Right::required("POST", "/api/sites/blog/_boatramp/queue/policy"),
-            Right::required("POST", "/api/sites/blog/_boatramp/queue/pause"),
-            "site queue/policy grades identically to queue/pause (Site·Write)"
-        );
+        // The per-SITE policy/purge POSTs grade at Site·Write (the same `_boatramp/queue/*` write arm
+        // as pause/group), not Project·Admin — verified via the site-scoped paths. A destructive
+        // work-queue purge on a site is `Site·Write`, never a silent `None` nor the deny-safe default.
+        let site_write = Right::new(Resource::Site, Some("default/blog".into()), Action::Write);
+        for op in ["policy", "pause", "purge"] {
+            assert_eq!(
+                Right::required("POST", &format!("/api/sites/blog/_boatramp/queue/{op}")),
+                Some(site_write.clone()),
+                "site queue/{op} must grade Site·Write"
+            );
+        }
 
         // The destructive project-bus POST needs `Project·Admin`: a `project_admin`
         // token on the SAME project satisfies it; a `project_publisher` (deploy-grade)
@@ -2219,6 +2588,112 @@ mod tests {
         // A node admin (global) satisfies both, as for every project resource.
         let node_admin = policy.rights_for(&[GrantedRole::global("admin")]);
         assert!(node_admin.allows(&purge) && node_admin.allows(&peek));
+
+        // Fail-closed, specifically on the DESTRUCTIVE work-queue purge endpoints (both scopes): a
+        // project_publisher/viewer and a cross-project admin are refused; only the project's own admin
+        // (or node admin) may purge. The bus purge is a Project·Admin right (proven in `writes`
+        // above); confirm the role semantics directly on its path too.
+        let bus_purge = Right::required("POST", "/api/projects/acme/_boatramp/bus/queue/purge")
+            .expect("bus queue/purge is gated");
+        assert!(
+            policy
+                .rights_for(&[GrantedRole::scoped("project_admin", "acme")])
+                .allows(&bus_purge),
+            "project_admin:acme may purge its own bus work-queue"
+        );
+        for role in ["project_publisher", "project_viewer"] {
+            assert!(
+                !policy
+                    .rights_for(&[GrantedRole::scoped(role, "acme")])
+                    .allows(&bus_purge),
+                "{role}:acme must NOT purge the shared bus work-queue"
+            );
+            assert!(
+                !policy
+                    .rights_for(&[GrantedRole::scoped(role, "globex")])
+                    .allows(&bus_purge),
+                "{role}:globex must be refused on acme's bus purge (cross-project)"
+            );
+        }
+    }
+
+    /// The external RUN door's authz mapping (PLAN-run-streaming P2): START gates with the project
+    /// INVOKE right (`Project·Deploy`), while token-authenticated ATTACH/CANCEL are UNGATED at the RBAC
+    /// layer (`None`) — the handler verifies the run-scoped capability token instead.
+    #[test]
+    fn run_door_authz_mapping() {
+        let deploy = |p: &str| Right::new(Resource::Project, Some(p.to_string()), Action::Deploy);
+
+        // START (`POST …/runs`) = invoke rights on the target → `Project·Deploy` on the project — the
+        // SAME grade as `/api/functions/<name>/invoke`, never a project admin.
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/runs"),
+            Some(deploy("acme")),
+            "START must gate with Project·Deploy (the invoke right)"
+        );
+        assert_eq!(
+            Right::required("POST", "/api/functions/handler/invoke"),
+            Some(Right::new(
+                Resource::Project,
+                Some(crate::project::DEFAULT_PROJECT.to_string()),
+                Action::Deploy
+            )),
+            "START's grade matches the function invoke right"
+        );
+
+        // ATTACH + CANCEL carry the RUN-SCOPED token (verified in-handler) → UNGATED (`None`), exactly
+        // like `/api/cluster/join`. If this regressed to a project right, an external MCP client holding
+        // only the run token would be rejected by the RBAC middleware before the handler ran.
+        assert_eq!(
+            Right::required("GET", "/api/projects/acme/runs/1700-abc/events"),
+            None,
+            "ATTACH is ungated at the RBAC layer (handler verifies the run token)"
+        );
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/runs/1700-abc/cancel"),
+            None,
+            "CANCEL is ungated at the RBAC layer (handler verifies the run token)"
+        );
+
+        // A topic/run id containing `-`/digits is matched exactly; a DIFFERENT run subpath is NOT
+        // ungated (it falls to the `runs` arm / catch-all), so the `None` can never widen.
+        assert_eq!(
+            Right::required("GET", "/api/projects/acme/runs/rid/status"),
+            Some(Right::new(
+                Resource::Project,
+                Some("acme".into()),
+                Action::Read
+            )),
+            "an unknown runs subpath keeps a project right, never ungated"
+        );
+        // The WRONG method on an attach/cancel shape is not silently ungated either.
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/runs/rid/events"),
+            Some(deploy("acme")),
+            "a non-GET on the events shape keeps the project right (not ungated)"
+        );
+
+        // Cross-tenant isolation of START: a token scoped to another project can never START on acme.
+        let policy = AuthzPolicy::default_policy();
+        let start = Right::required("POST", "/api/projects/acme/runs").unwrap();
+        assert!(
+            policy
+                .rights_for(&[GrantedRole::scoped("project_publisher", "acme")])
+                .allows(&start),
+            "a deploy-grade publisher on acme can START (it holds the invoke right)"
+        );
+        assert!(
+            !policy
+                .rights_for(&[GrantedRole::scoped("project_viewer", "acme")])
+                .allows(&start),
+            "a read-only viewer cannot START (no invoke right)"
+        );
+        assert!(
+            !policy
+                .rights_for(&[GrantedRole::scoped("project_admin", "other")])
+                .allows(&start),
+            "a DIFFERENT project's admin cannot START on acme"
+        );
     }
 
     #[test]
@@ -2413,6 +2888,65 @@ mod tests {
         );
         let admin = AuthzPolicy::default_policy().rights_for(&[GrantedRole::global("admin")]);
         assert!(admin.allows(&required), "a node admin may read node health");
+    }
+
+    #[test]
+    fn bare_default_project_secrets_and_email_are_secrets_scoped_not_system_admin() {
+        // mailroom #33: the LEGACY default-project forms `/api/secrets{,/<name>}` and
+        // `/api/email/profiles{,/<name>}` (the CLI `secrets`/`email` commands with no `--project`)
+        // are handler-scoped to the DEFAULT project (`ProjectContext` defaults to `default`; the
+        // bare path is never rewritten by `project_scope`), so they resolve to the dedicated
+        // `Resource::Secrets` on the DEFAULT project — list/show with `Read`, set/delete with
+        // `Write` — NOT the deny-safe `_`→`System·Admin` default that demanded a node-global admin.
+        let policy = AuthzPolicy::default_policy();
+
+        // Every bare verb resolves to Secrets(default): Read for GET, Write for the mutating verbs.
+        let cases: &[(&str, &str, Action)] = &[
+            ("GET", "/api/secrets", Action::Read),
+            ("POST", "/api/secrets", Action::Write),
+            ("DELETE", "/api/secrets/db-password", Action::Write),
+            ("GET", "/api/email/profiles", Action::Read),
+            ("PUT", "/api/email/profiles/default", Action::Write),
+            ("DELETE", "/api/email/profiles/default", Action::Write),
+        ];
+        let proj_admin_default =
+            policy.rights_for(&[GrantedRole::scoped("project_admin", "default")]);
+        let proj_admin_acme = policy.rights_for(&[GrantedRole::scoped("project_admin", "acme")]);
+        let admin = policy.rights_for(&[GrantedRole::global("admin")]);
+        for (method, path, action) in cases {
+            let required = Right::required(method, path).expect("route is gated");
+            assert_eq!(
+                required,
+                Right::new(Resource::Secrets, Some("default".into()), *action),
+                "required({method}, {path}) must be Secrets(default)·{action:?}, not System·Admin"
+            );
+            // (a) a least-privilege `project_admin:default` (holds `Secrets·Admin` on `default`) is
+            // authorized for BOTH the Read and the Write verbs.
+            assert!(
+                proj_admin_default.allows(&required),
+                "project_admin:default must be allowed on {method} {path}"
+            );
+            // (b) a `project_admin` on a DIFFERENT project must NOT — the tenant boundary, so the
+            // loosening is not a cross-project widening.
+            assert!(
+                !proj_admin_acme.allows(&required),
+                "project_admin:acme must be refused on the default project's {method} {path}"
+            );
+            // (c) a global `admin` still covers it (`Secrets` ∈ `Resource::ALL`).
+            assert!(
+                admin.allows(&required),
+                "global admin must be allowed on {method} {path}"
+            );
+            // (d) a site `publisher`/`deployer` holds no `Secrets` right, so secrets stay
+            // admin-gated even on the default project.
+            for role in ["publisher", "deployer"] {
+                let site_role = policy.rights_for(&[GrantedRole::scoped(role, "default/blog")]);
+                assert!(
+                    !site_role.allows(&required),
+                    "{role}:default/blog must be refused on {method} {path} (secrets stay admin-gated)"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3624,6 +4158,268 @@ mod tests {
             Right::required("POST", "/api/overlay/pair-code"),
             Some(Right::new(Resource::Overlay, None, Action::Admin)),
             "the sibling pair-code MINT path must stay Overlay·Admin",
+        );
+    }
+
+    // ---- PLAN-messaging-consumer-delivery: the `Resource::Messaging` right -----------------------
+
+    #[test]
+    fn messaging_is_in_resource_all_for_admin() {
+        // The global `admin` role must reach every `Messaging·*` via `Resource::ALL` (10→11).
+        assert!(
+            Resource::ALL.contains(&Resource::Messaging),
+            "Messaging must be in Resource::ALL so `admin` expands to it",
+        );
+        let admin = AuthzPolicy::default_policy().rights_for(&[GrantedRole::global("admin")]);
+        for action in [Action::Read, Action::Write, Action::Deploy, Action::Admin] {
+            assert!(
+                admin.allows(&Right::new(
+                    Resource::Messaging,
+                    Some("acme/orders/created".to_string()),
+                    action,
+                )),
+                "admin must reach Messaging·{action:?} on any topic",
+            );
+        }
+    }
+
+    #[test]
+    fn messaging_consumer_right_mapping() {
+        // claim → Messaging·Read on the EXACT `<project>/<topic>` (a slashed topic rides the path).
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/bus/claim/orders/created"),
+            Some(Right::new(
+                Resource::Messaging,
+                Some("acme/orders/created".to_string()),
+                Action::Read,
+            )),
+        );
+        // A single-segment topic is a conforming `<project>/<topic>` target.
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/bus/claim/deliver"),
+            Some(Right::new(
+                Resource::Messaging,
+                Some("acme/deliver".to_string()),
+                Action::Read,
+            )),
+        );
+        // subscribe (increment b) → the SAME Read mapping (topic in the path).
+        assert_eq!(
+            Right::required("GET", "/api/projects/acme/bus/subscribe/orders/created"),
+            Some(Right::new(
+                Resource::Messaging,
+                Some("acme/orders/created".to_string()),
+                Action::Read,
+            )),
+        );
+        // ack / nack → Messaging·Read on the project-WILDCARD (the topic is in the opaque handle,
+        // not the path, so the route can't bind an exact topic; the handler re-binds under the path's
+        // project).
+        for path in ["/api/projects/acme/bus/ack", "/api/projects/acme/bus/nack"] {
+            assert_eq!(
+                Right::required("POST", path),
+                Some(Right::new(
+                    Resource::Messaging,
+                    Some("acme/*".to_string()),
+                    Action::Read,
+                )),
+                "{path} must require Messaging·Read on the project wildcard",
+            );
+        }
+        // sinks (increment d) → Messaging·Admin on the project (egress grant, strictly higher).
+        assert_eq!(
+            Right::required("PUT", "/api/projects/acme/bus/sinks/orders-fulfillment"),
+            Some(Right::new(
+                Resource::Messaging,
+                Some("acme".to_string()),
+                Action::Admin,
+            )),
+        );
+    }
+
+    #[test]
+    fn messaging_consumer_unmapped_subpath_is_deny_safe() {
+        // An UNMAPPED bus verb falls through to the deny-safe node-global System·Admin — never a
+        // silent allow (the fail-closed default the whole `/api/*` table shares).
+        let deny_safe = Some(Right::new(Resource::System, None, Action::Admin));
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/bus/frobnicate"),
+            deny_safe,
+            "an unmapped bus verb must be deny-safe",
+        );
+        // A claim/subscribe with NO topic in the path is malformed → deny-safe.
+        assert_eq!(
+            Right::required("POST", "/api/projects/acme/bus/claim"),
+            deny_safe,
+            "a claim with no topic must be deny-safe",
+        );
+        assert_eq!(
+            Right::required("GET", "/api/projects/acme/bus/subscribe"),
+            deny_safe,
+        );
+        // Bare `/api/projects/acme/bus` (no verb) is likewise deny-safe.
+        assert_eq!(Right::required("POST", "/api/projects/acme/bus"), deny_safe);
+    }
+
+    #[test]
+    fn messaging_consumer_grant_is_project_and_topic_scoped_fail_closed() {
+        let read = |t: &str| Right::new(Resource::Messaging, Some(t.to_string()), Action::Read);
+        let claim_acme_orders =
+            Right::required("POST", "/api/projects/acme/bus/claim/orders/created")
+                .expect("claim maps to a right");
+
+        // A PROJECT-WIDE consumer grant (`acme/*`) reaches every topic in acme …
+        let project_wide: RightSet = [read("acme/*")].into_iter().collect();
+        assert!(project_wide.allows(&claim_acme_orders));
+        assert!(project_wide.allows(&read("acme/anything/else")));
+        assert!(
+            project_wide.allows(&Right::required("POST", "/api/projects/acme/bus/ack").unwrap()),
+            "a project-wide grant must satisfy the ack side-channel (project wildcard)",
+        );
+        // … but NEVER another project's bus (the `{proj}` path segment is the tenant boundary).
+        let other_project = Right::required("POST", "/api/projects/other/bus/claim/orders/created")
+            .expect("other project's claim maps to a right");
+        assert!(
+            !project_wide.allows(&other_project),
+            "a token scoped to project `acme` must not reach project `other`'s bus",
+        );
+        // A reader can consume but NOT register a sink (sinks need Messaging·Admin — strictly higher).
+        let sinks = Right::required("PUT", "/api/projects/acme/bus/sinks/x").unwrap();
+        assert!(
+            !project_wide.allows(&sinks),
+            "a Messaging·Read consumer must not reach the Admin-gated sink registration",
+        );
+
+        // A SINGLE-SEGMENT per-topic grant is expressible (`acme/deliver`) and confined to that topic.
+        let one_topic: RightSet = [read("acme/deliver")].into_iter().collect();
+        assert!(
+            one_topic
+                .allows(&Right::required("POST", "/api/projects/acme/bus/claim/deliver").unwrap())
+        );
+        assert!(
+            !one_topic.allows(&read("acme/other")),
+            "a single-topic grant must not reach a sibling topic",
+        );
+        // A global `admin` (Messaging·Admin, target None) reaches everything.
+        let admin: RightSet = [Right::new(Resource::Messaging, None, Action::Admin)]
+            .into_iter()
+            .collect();
+        assert!(admin.allows(&claim_acme_orders));
+        assert!(admin.allows(&sinks));
+        assert!(admin.allows(&other_project));
+    }
+
+    #[test]
+    fn messaging_consumer_role_grants_exactly_project_bus_read() {
+        let policy = AuthzPolicy::default_policy();
+
+        // The role expands to EXACTLY one right: `Messaging·Read` on the project wildcard
+        // (`"<project>/*"`), and nothing else — the least-privilege consume grant.
+        let rights = policy.rights_for(&[GrantedRole::scoped("messaging_consumer", "acme")]);
+        let expected: RightSet = [Right::new(
+            Resource::Messaging,
+            Some("acme/*".to_string()),
+            Action::Read,
+        )]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            rights, expected,
+            "messaging_consumer:acme must grant EXACTLY Messaging·Read on acme/*",
+        );
+
+        // It authorizes the whole consume surface on its OWN project: claim/subscribe on the exact
+        // `"<project>/<topic>"` key …
+        for path in [
+            "/api/projects/acme/bus/claim/orders/created",
+            "/api/projects/acme/bus/claim/deliver",
+        ] {
+            assert!(
+                rights.allows(&Right::required("POST", path).unwrap()),
+                "messaging_consumer must authorize claim ({path})",
+            );
+        }
+        assert!(
+            rights.allows(
+                &Right::required("GET", "/api/projects/acme/bus/subscribe/orders/created").unwrap()
+            ),
+            "messaging_consumer must authorize subscribe",
+        );
+        // … and the ack/nack side-channel on the project wildcard (the topic rides the opaque handle).
+        for path in ["/api/projects/acme/bus/ack", "/api/projects/acme/bus/nack"] {
+            assert!(
+                rights.allows(&Right::required("POST", path).unwrap()),
+                "messaging_consumer must authorize the ack/nack side-channel ({path})",
+            );
+        }
+
+        // It must NOT reach the Admin-gated webhook-sink registration (an egress grant, strictly
+        // higher — needs `Messaging·Admin`).
+        assert!(
+            !rights.allows(&Right::required("PUT", "/api/projects/acme/bus/sinks/x").unwrap()),
+            "messaging_consumer must NOT reach sink registration (needs Messaging·Admin)",
+        );
+
+        // It must NOT reach ANOTHER project's bus (the `{proj}` path segment is the tenant boundary).
+        assert!(
+            !rights.allows(
+                &Right::required("POST", "/api/projects/other/bus/claim/orders/created").unwrap()
+            ),
+            "messaging_consumer:acme must not reach another project's bus",
+        );
+
+        // And NOTHING outside the messaging family — no Project/Site/Secrets/System/… right, at any
+        // action or target (least-privilege: a bus consumer can do ONLY that).
+        for resource in Resource::ALL {
+            if resource == Resource::Messaging {
+                continue;
+            }
+            for action in [Action::Read, Action::Write, Action::Deploy, Action::Admin] {
+                for target in [
+                    None,
+                    Some("acme".to_string()),
+                    Some("acme/blog".to_string()),
+                ] {
+                    assert!(
+                        !rights.allows(&Right::new(resource, target.clone(), action)),
+                        "messaging_consumer must not grant {resource:?}·{action:?} on {target:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messaging_consumer_does_not_widen_existing_roles() {
+        // Adding `messaging_consumer` must leave every OTHER default role's Messaging reach exactly
+        // where it was: only the global `admin` touches Messaging by default.
+        let policy = AuthzPolicy::default_policy();
+        let probe = Right::new(
+            Resource::Messaging,
+            Some("acme/orders".to_string()),
+            Action::Read,
+        );
+        for role in [
+            "publisher",
+            "deployer",
+            "viewer",
+            "operator",
+            "project_admin",
+            "project_publisher",
+            "project_viewer",
+        ] {
+            assert!(
+                !policy
+                    .rights_for(&[GrantedRole::scoped(role, "acme")])
+                    .allows(&probe),
+                "{role} must not grant Messaging·Read (only messaging_consumer + admin do)",
+            );
+        }
+        assert!(
+            policy
+                .rights_for(&[GrantedRole::global("admin")])
+                .allows(&probe),
+            "admin must still reach Messaging·Read",
         );
     }
 }

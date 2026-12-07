@@ -154,10 +154,24 @@ jobs:
           #   • export-import-live — the project export/import round-trip against real Postgres
           #                        (pgvector) + MySQL in an in-VM docker daemon fed from an offline
           #                        registry mirror (institutionalizes the host-runner live-export job).
+          #   • compute-net-turnkey-vm-{iptables,nftables,nocompute} — the compute-network turnkey +
+          #                        firewall-coherence gate (Gap A/B): a VM deploys the module
+          #                        (compute = true + computeShimUrls, firewall port auto-derived) and
+          #                        asserts container→shim ADMITTED on the boatramp bridges yet DROPPED
+          #                        off-node, on each firewall backend (the nftables leg covers M1). The
+          #                        nocompute leg is the v0.69.1 docker-only regression-lock: compute =
+          #                        false STILL gets the shim env + firewall, while the native-backend
+          #                        privileges (CAP_SYS_ADMIN/NET_ADMIN, kvm/tun DeviceAllow) stay ABSENT.
           - label: tunnel-tun gate vm
             build: .#checks.x86_64-linux.tunnel-tun
           - label: export-import-live gate vm
             build: .#checks.x86_64-linux.export-import-live
+          - label: compute-net-turnkey vm (iptables)
+            build: .#checks.x86_64-linux.compute-net-turnkey-vm-iptables
+          - label: compute-net-turnkey vm (nftables)
+            build: .#checks.x86_64-linux.compute-net-turnkey-vm-nftables
+          - label: compute-net-turnkey vm (nocompute)
+            build: .#checks.x86_64-linux.compute-net-turnkey-vm-nocompute
           - label: release artifacts + OCI images
             build: .#boatramp-static .#container .#container-cloudflare
     steps:
@@ -372,14 +386,17 @@ jobs:
           # gone in 8.4. The ephemeral mysqldump/mysql client containers the test launches reach
           # it by its bridge IP.
           # `--log-bin --binlog-format=ROW --gtid-mode=ON …` enables the row binlog + GTID so the
-          # mysql binlog TRUE-DELTA gate can snapshot-pin a base + stream the delta (a bring-your-own
-          # test mysql must launch with it, the way `managed_db_spec` bakes it into a managed DB's
-          # launch argv under `delta_capture`).
+          # mysql binlog TRUE-DELTA gate can snapshot-pin a base + stream the delta; and
+          # `--log-bin-trust-function-creators=ON` lets the non-SUPER shadow-apply user CREATE
+          # TRIGGER/FUNCTION on a binlog-on server (the routines/triggers/views gate) — else ERROR 1419.
+          # A bring-your-own test mysql must launch with both, the way `managed_db_spec` bakes them
+          # into a managed DB's launch argv (native_password unconditionally; the binlog set under
+          # `delta_capture`).
           docker rm -f brexport-mysql >/dev/null 2>&1 || true
           docker run -d --name brexport-mysql -e MYSQL_ROOT_PASSWORD=mysql \
             mysql:8.0 --default-authentication-plugin=mysql_native_password \
             --log-bin --binlog-format=ROW --gtid-mode=ON --enforce-gtid-consistency=ON \
-            --server-id=1 >/dev/null
+            --log-bin-trust-function-creators=ON --server-id=1 >/dev/null
           for _ in $(seq 1 90); do
             docker exec brexport-mysql mysqladmin ping -h 127.0.0.1 -uroot -pmysql >/dev/null 2>&1 && break
             sleep 2
@@ -390,19 +407,39 @@ jobs:
           BOATRAMP_TEST_MYSQL_URL="mysql://root:mysql@${MYIP}:3306/mysql" \
             cargo test -p boatramp-node --features project-export \
             --test project_export_roundtrip \
+            --test construens_selfheal_empty_mirror_live \
+            --test construens_atomic_swap_live \
             -- --nocapture --test-threads=1 2>&1 | tee project-export-live.log
+          # Cross-node SOURCE-VERSION-INDEPENDENCE gate (v0.59.2): the REAL clone/stream +
+          # project-import handlers on a SOURCE + TARGET node, with the managed-restore signal on the
+          # wire only. Same pg+mysql servers; self-skips → gate on its markers below.
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
+          BOATRAMP_TEST_MYSQL_URL="mysql://root:mysql@${MYIP}:3306/mysql" \
+            cargo test -p boatramp-node --features project-export \
+            --test project_sync_cross_node_source_independent_live \
+            -- --nocapture --test-threads=1 2>&1 | tee project-sync-xnode-live.log
           docker rm -f brexport-pg >/dev/null 2>&1 || true
           docker rm -f brexport-mysql >/dev/null 2>&1 || true
 
-          # HARD gate: the file's 17 live/always-on tests + the 1 pure-unit URL-parser + the 1
-          # pure-unit WAL-render-inertness test must ALL actually run (both live DBs reachable,
-          # docker usable for the ephemeral client containers) — a self-skip (unset env /
-          # unreachable docker) still prints `test result: ok`, so require the exact passed-count
-          # AND every one of the file's success markers below. (The libsql true-delta + its CHAIN
-          # gate are `#[cfg(feature = "sql-delta-libsql")]`, NOT compiled in this `--features
-          # project-export` build, so they are NOT in this count — they gate in capability.yml.)
-          grep -qE 'test result: ok\. 20 passed' project-export-live.log \
-            || { echo "::error::project export/import live suite did not pass all 20 tests (silent skip or failure?)" >&2; exit 1; }
+          # HARD gate: the file's 39 live/always-on tests (incl. the v0.59.1 managed-pg
+          # `project_sync_managed_pg_shadow_land_live` gate + the v0.59.2 Shared rls_session
+          # force-RLS REPLICATE gate + the idempotency/orphan-recovery gate + the undeclared-orphan
+          # reconcile gate + the orphan-drop owning-roles/role-sharing-guard gate + the v0.59.6
+          # colliding-orphan role-untangle gate + the v0.59.7 self-heal-tangle gate + the v0.59.7
+          # self-heal restore-FAILURE recoverability gate + the 3 v0.59.7 Security-finding gates
+          # (absent-primary recoverable · drop-soft-deleted keeps-orphan · startup-sweep preserve ·
+          # tombstone reaped+recovered · configured-grace · recover-occupied-clear · boot-preserved-
+          # tracked-next-sync) + the cross-node tenancy-mismatch fail-closed gate +
+          # the DELTA-path tenancy-mismatch fail-closed gate + the mysql binlog-delta mismatch-refused
+          # gate) + the 2 pure-unit tests (URL-parser, WAL-render-inertness) = 41 must ALL
+          # actually run (both live DBs reachable, docker usable
+          # for the ephemeral client containers) — a self-skip (unset env / unreachable docker) still
+          # prints `test result: ok`, so require the exact passed-count AND every one of the file's
+          # success markers below. (The libsql true-delta + its CHAIN gate are
+          # `#[cfg(feature = "sql-delta-libsql")]`, NOT compiled in this `--features project-export`
+          # build, so they are NOT in this count — they gate in capability.yml.)
+          grep -qE 'test result: ok\. 41 passed' project-export-live.log \
+            || { echo "::error::project export/import live suite did not pass all 41 tests (silent skip or failure?)" >&2; exit 1; }
 
           # --- live pg (needs BOATRAMP_TEST_PG_URL + docker) ---
           grep -q 'PROJECT EXPORT ROUNDTRIP OK' project-export-live.log \
@@ -435,6 +472,122 @@ jobs:
             || { echo "::error::live mysql binlog TRUE-DELTA round-trip never reached its marker (silent skip, a binlog-capture/replay regression, or the test mysql lacks gtid_mode=ON)" >&2; exit 1; }
           grep -q 'PROJECT EXPORT MYSQL TRUE-DELTA CHAIN OK' project-export-live.log \
             || { echo "::error::live mysql true-delta MULTI-DELTA CHAIN round-trip never reached its marker (silent skip, a chain-restore regression, or the test mysql lacks gtid_mode=ON)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK' project-export-live.log \
+            || { echo "::error::live Shared managed-mysql sync sidecar shadow+swap gate never reached its marker (silent skip, a regression, or a cross-tenant leak)" >&2; exit 1; }
+          # Shared rls_session force-RLS REPLICATE (v0.59.2): a non-super shadow restore of a Shared
+          # rls_session dump EXCLUDES boatramp's superuser-only force-RLS trigger+fn (so no
+          # "permission denied to create event trigger"), REPLICATES the source's per-table
+          # ENABLE/FORCE state exactly (NO sweep — construens runs deliberate ENABLE-not-FORCE),
+          # re-installs the trigger via re-provision, and proves cross-tenant isolation under a
+          # NON-OWNER runtime + a MUTATION (plain restore → the wall). Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC SHARED RLS FORCE REPLICATE OK' project-export-live.log \
+            || { echo "::error::Shared rls_session force-RLS replicate gate never reached its marker (silent skip, the exclude regressed into the event-trigger wall, or force was wrongly imposed)" >&2; exit 1; }
+          # Idempotency + orphan-recovery (construens re-run shape): a RE-RUN of the restore into a
+          # same-named dest whose managed DB ALREADY EXISTS RECOVERS (idempotent replace); the
+          # soft-deprovision of a 63-byte-name tenant SUCCEEDS (bounded `__deleted_` aside never
+          # collapses to the live name → no `database … already exists`); `project rm`'s deprovisioner
+          # tears down a PROJECT-DECLARED db even with an empty node-static map; and `db drop database`
+          # clears an orphan — all with ≥2 tenants + zero foreign bytes. Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC IDEMPOTENCY ORPHAN OK' project-export-live.log \
+            || { echo "::error::sync idempotency/orphan-recovery gate never reached its marker (silent skip, the aside overflow regressed into 'database already exists', a declared db was orphaned on rm, or the orphan-drop verb broke)" >&2; exit 1; }
+          # UNDECLARED-ORPHAN reconcile + absent-dest FULL-bundle shadow-swap LAND (construens's 5th
+          # layer): a fresh absent-dest FULL-bundle restore into a POPULATED UNDECLARED orphan at the
+          # target name LANDS the source rows AND preserves the orphan's real data in a recoverable
+          # `__deleted_` tombstone (fail-safe — never silently clobbered), under RLS with ≥2 tenants +
+          # zero foreign bytes; and `db drop database --orphan` clears an orphan whose binding is gone
+          # (the "no CLI path" case) + its `_owner` role, refusing the reserved default project.
+          # Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC UNDECLARED ORPHAN RECONCILE OK' project-export-live.log \
+            || { echo "::error::undeclared-orphan reconcile gate never reached its marker (silent skip, a populated orphan was silently clobbered instead of preserved, the full shadow-swap restore failed to land, or the orphan-drop verb broke)" >&2; exit 1; }
+          # ORPHAN-DROP clears OBJECT-OWNING derived roles + the role-sharing HARD GUARD (construens's
+          # 6th layer): `db drop database --orphan` FORCE-clears an orphan's exclusively-owned
+          # object-owning `_owner`/login roles (+ its own `__deleted_` aside db a prior failed sync
+          # left behind) so a fresh re-sync LANDS; and a role SHARED with a still-live sibling binding
+          # is LEFT intact + surfaced (its DROP OWNED would clobber the live binding — mutation-proven
+          # both ways, zero foreign bytes). Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC ORPHAN DROP OWNING-ROLES OK' project-export-live.log \
+            || { echo "::error::orphan-drop owning-roles gate never reached its marker (silent skip, an object-owning derived role leaked un-cleared, or a role shared with a live binding was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # COLLIDING-ORPHAN role-untangle on the EXISTING-dest re-sync (v0.59.6): a `project sync`
+          # into a Shared tenant whose derived roles a prior failed swap left tangled with a stray
+          # `__old_` aside LANDS the restore AND clears the stray aside (untangles the reused roles,
+          # data-loss-safe) — and the shared-with-live fail-safe LEAVES a role shared with a live
+          # sibling (its data survives, zero foreign bytes). Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC COLLIDING ORPHAN RECONCILE ROLES OK' project-export-live.log \
+            || { echo "::error::colliding-orphan role-untangle gate never reached its marker (silent skip, the stray swap-aside leaked un-cleared on the existing-dest re-sync, or a role shared with a live sibling was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # SELF-HEAL of a prior-failed managed-DB sync TANGLE (v0.59.7): `project sync --apply` into the
+          # construens tangle (orphan at the 63-byte cap + a truncated-name `__deleted_` tombstone +
+          # derived roles owning multiple DBs + login-owned non-DB objects) FULLY self-heals with ZERO
+          # operator steps — the restore LANDS, BOTH derived roles are dropped + reprovisioned FRESH, the
+          # `__deleted_` tombstone SURVIVES reassigned to the superuser (DROPPED under --drop-soft-deleted),
+          # a clean re-sync stays a cheap no-op (roles reused, no churn), and the shared-with-live
+          # fail-safe LEAVES a role shared with a live sibling intact. Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC SELF-HEAL TANGLE OK' project-export-live.log \
+            || { echo "::error::sync self-heal-tangle gate never reached its marker (silent skip, the tangle was not self-healed — roles left reused/un-dropped, the tombstone clobbered or left owner-owned, a clean re-sync churned roles, or a live sibling was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # SELF-HEAL restore-FAILURE recoverability (v0.59.7, Security review E1): the heal clears the
+          # live orphan BEFORE the restore lands, so a POPULATED orphan is SOFT-DEPROVISIONED to a
+          # recoverable `__deleted_` grace tombstone (never hard-dropped-then-empty) — a mid-restore
+          # failure after the heal leaves the orphan's data recoverable + the live name reprovisioned.
+          # Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC SELF-HEAL RESTORE-FAILURE RECOVERABLE OK' project-export-live.log \
+            || { echo "::error::sync self-heal restore-failure recoverability gate never reached its marker (silent skip, or a populated orphan was HARD-DROPPED before the restore landed — unrecoverable DATA-LOSS on a restore failure, Security review E1)" >&2; exit 1; }
+          # SELF-HEAL ABSENT-PRIMARY recoverable (v0.59.7, Security FINDING 2+1): a crash-left state —
+          # the derived live name ABSENT + a POPULATED `__old_` swap-aside — self-heals with ZERO
+          # operator steps (no fail-connect abort) AND the populated `__old_`'s rows survive recoverably.
+          grep -q 'PROJECT SYNC SELF-HEAL ABSENT-PRIMARY RECOVERABLE OK' project-export-live.log \
+            || { echo "::error::sync self-heal absent-primary gate never reached its marker (silent skip, the heal ABORTED on an absent primary — FINDING 2 regression, or a populated __old_ was hard-dropped — FINDING 1 DATA-LOSS)" >&2; exit 1; }
+          # SELF-HEAL `--drop-soft-deleted` keeps the live orphan (v0.59.7, Security FINDING 3): the flag
+          # disposes of PRE-EXISTING `__deleted_` tombstones ONLY — a POPULATED live orphan is still
+          # soft-deprovisioned to a recoverable tombstone, never clobbered.
+          grep -q 'PROJECT SYNC SELF-HEAL DROP-SOFT-DELETED KEEPS ORPHAN OK' project-export-live.log \
+            || { echo "::error::sync self-heal drop-soft-deleted keeps-orphan gate never reached its marker (silent skip, or --drop-soft-deleted HARD-DROPPED the populated live orphan — FINDING 3 DATA-LOSS)" >&2; exit 1; }
+          # STARTUP SWEEP preserves a POPULATED `__old_` (v0.59.7, Security FINDING 1 boot locus): the
+          # node-boot stale-shadow sweep preserves a populated `__old_` (may be the only data copy) while
+          # sweeping an empty `__old_` + a `__shadow_` scratch.
+          grep -q 'PROJECT SYNC STARTUP SWEEP PRESERVES POPULATED OLD OK' project-export-live.log \
+            || { echo "::error::startup-sweep preserve gate never reached its marker (silent skip, or the boot sweep HARD-DROPPED a populated __old_ — FINDING 1 DATA-LOSS via the sweep)" >&2; exit 1; }
+          # SELF-HEAL tombstone grace-REAPED + RECOVERABLE (v0.59.7 lifecycle unification): a
+          # self-heal-minted `__deleted_` tombstone joins the EXISTING KV grace reaper — `reap_due`
+          # reclaims it once due (db dropped + record deleted, live tenant untouched) and
+          # `recover_tenant` restores it within the window.
+          grep -q 'PROJECT SYNC SELF-HEAL TOMBSTONE REAPED+RECOVERED OK' project-export-live.log \
+            || { echo "::error::self-heal tombstone reaped+recovered gate never reached its marker (silent skip, or a self-heal-minted __deleted_ was NOT registered with the grace reaper — unbounded disk growth / non-uniform recovery)" >&2; exit 1; }
+          # SELF-HEAL tombstone CONFIGURED grace (v0.59.7 OBS 1): a self-heal tombstone's reaper window
+          # = the operator-configured deprovision_grace_secs, not the hardcoded 7-day default.
+          grep -q 'PROJECT SYNC SELF-HEAL TOMBSTONE CONFIGURED GRACE OK' project-export-live.log \
+            || { echo "::error::self-heal configured-grace gate never reached its marker (silent skip, or a self-heal tombstone used the hardcoded default grace instead of the configured one — OBS 1)" >&2; exit 1; }
+          # SELF-HEAL recover on an OCCUPIED name fails CLEARLY + fail-closed (v0.59.7 OBS 2).
+          grep -q 'PROJECT SYNC SELF-HEAL RECOVER OCCUPIED CLEAR OK' project-export-live.log \
+            || { echo "::error::self-heal recover-occupied gate never reached its marker (silent skip, or the occupied-name recover returned an opaque error / clobbered the live db — OBS 2)" >&2; exit 1; }
+          # BOOT-preserved populated __old_ TRACKED on the next sync + grace-reaped (v0.59.7 OBS 3b).
+          grep -q 'PROJECT SYNC BOOT-PRESERVED OLD TRACKED NEXT SYNC OK' project-export-live.log \
+            || { echo "::error::boot-preserved-tracked gate never reached its marker (silent skip, or a boot-preserved populated __old_ was NOT converted to a tracked+reaped tombstone by the next sync — OBS 3)" >&2; exit 1; }
+          # ATOMIC-SWAP self-heal (v0.59.8 — construens EMPTY-MIRROR fix): the self-heal no longer empties
+          # live up front; the atomic swap is the single destructive moment. Three mutation-proven gates.
+          grep -q 'CONSTRUENS SELFHEAL PRESERVES LIVE OK' project-export-live.log \
+            || { echo "::error::construens self-heal preserve-live gate never reached its marker (silent skip, or the self-heal EMPTIED the live db before a verified restore — the v0.59.7 empty-mirror DATA-LOSS defect reopened)" >&2; exit 1; }
+          grep -q 'CONSTRUENS EXISTING-DEST HEAL LANDS OK' project-export-live.log \
+            || { echo "::error::construens existing-dest heal gate never reached its marker (silent skip, or the one-shot recovery restore failed to land / did not preserve the prior data recoverably)" >&2; exit 1; }
+          grep -q 'CONSTRUENS RESTORE-FAIL LIVE INTACT OK' project-export-live.log \
+            || { echo "::error::construens restore-failure gate never reached its marker (silent skip, or a FAILED restore left the tenant on an emptied mirror instead of the original live db serving — the atomicity invariant broke)" >&2; exit 1; }
+          # CROSS-NODE TENANCY-MISMATCH fail-closed (v0.59.6, I2 DATA-LOSS corner): a Single/dedicated-
+          # framed (chunked) managed member applied into a SHARED tenant cell is REFUSED fail-closed,
+          # so a populated Shared occupant is NEVER clobbered (zero foreign bytes). Self-skip → marker.
+          grep -q 'PROJECT SYNC TENANCY MISMATCH FAIL-CLOSED OK' project-export-live.log \
+            || { echo "::error::tenancy-mismatch fail-closed gate never reached its marker (silent skip, or a chunked member clobbered a Shared occupant instead of being refused — cross-tenancy DATA-LOSS)" >&2; exit 1; }
+          # DELTA-path cross-node tenancy-mismatch fail-closed (v0.59.6, I2 on the pg WAL true-delta
+          # shadow+swap seam): a Single/dedicated-framed delta-chain member applied into a SHARED cell
+          # is REFUSED fail-closed, so a populated Shared occupant is NEVER clobbered. Self-skip → marker.
+          grep -q 'PROJECT SYNC DELTA TENANCY MISMATCH FAIL-CLOSED OK' project-export-live.log \
+            || { echo "::error::delta-path tenancy-mismatch fail-closed gate never reached its marker (silent skip, or a WAL-delta member clobbered a Shared occupant instead of being refused — cross-tenancy DATA-LOSS on the delta path)" >&2; exit 1; }
+          # mysql binlog-delta tenancy-mismatch already-refused PROOF (v0.59.6): the mysql delta path's
+          # EXISTING `allow_shared=false` refuses a Single-framed binlog-delta into a SHARED cell, occupant
+          # survives — mysql needs no new guard (pg's new delta guard brings pg to parity). Self-skip → marker.
+          grep -q 'PROJECT SYNC MYSQL DELTA TENANCY MISMATCH REFUSED OK' project-export-live.log \
+            || { echo "::error::mysql binlog-delta tenancy-mismatch proof gate never reached its marker (silent skip, or a mysql binlog-delta clobbered a Shared occupant — the allow_shared=false protection regressed)" >&2; exit 1; }
+          grep -q 'PROJECT EXPORT MYSQL ROUTINES+TRIGGERS OK' project-export-live.log \
+            || { echo "::error::live mysql triggers/routines/events carry + DEFINER re-point gate never reached its marker (silent skip, or a carried object was not re-pointed to the tenant role)" >&2; exit 1; }
+          grep -q 'PROJECT EXPORT MYSQL VIEW-NAME INJECTION REFUSED OK' project-export-live.log \
+            || { echo "::error::live mysql view-name argument-injection refusal gate never reached its marker (silent skip, or an attacker-named view was NOT rejected fail-closed)" >&2; exit 1; }
 
           # --- no-docker members of the SAME test binary (always run) — gating on their markers
           #     too proves the whole file executed, not just the live-pg/mysql subset above (e.g.
@@ -445,3 +598,11 @@ jobs:
             || { echo "::error::libsql chunked ATOMIC shadow round-trip never reached its marker (silent skip or a regression?)" >&2; exit 1; }
           grep -q 'PROJECT EXPORT CROSS-TENANT LEAK GATE OK' project-export-live.log \
             || { echo "::error::cross-tenant leak gate never reached its marker (silent skip, or a cross-tenant byte leak)" >&2; exit 1; }
+
+          # --- cross-node SOURCE-VERSION-INDEPENDENCE (v0.59.2) — the REAL wire (clone/stream +
+          #     project-import handlers), proving a managed-DB sync into an ABSENT dest lands against
+          #     ANY source version + the old-source Overlay is refused with the version-skew error. ---
+          grep -q 'PROJECT SYNC CROSS-NODE PG SOURCE-INDEPENDENT OK' project-sync-xnode-live.log \
+            || { echo "::error::cross-node managed-pg source-independent sync gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC CROSS-NODE MYSQL SOURCE-INDEPENDENT OK' project-sync-xnode-live.log \
+            || { echo "::error::cross-node managed-mysql source-independent sync gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }

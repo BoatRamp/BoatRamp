@@ -180,17 +180,16 @@ impl ComputeBackend for FakeComputeBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            // A shared-kernel namespace container, volume- and snapshot-capable so a
-            // managed DB (volume) + a scale-to-zero workload can place.
-            isolation: IsolationClass::Namespace,
-            scale_to_zero: true,
-            persistent_volumes: true,
-            max_vcpus: None,
-            max_mem_mib: None,
-            // Mock backend — it does not actually re-exec the host binary to launch workers.
-            requires_host_privileged_spawn: false,
-        }
+        // A shared-kernel namespace container, volume- and snapshot-capable so a
+        // managed DB (volume) + a scale-to-zero workload can place. Mock backend — it does not
+        // actually re-exec the host binary to launch workers, so `requires_host_privileged_spawn`
+        // stays at its `false` default.
+        Capabilities::new(IsolationClass::Namespace)
+            .with_scale_to_zero(true)
+            .with_persistent_volumes(true)
+            .with_max_vcpus(None)
+            .with_max_mem_mib(None)
+            .with_preemptible(true)
     }
 
     async fn materialize(
@@ -268,19 +267,15 @@ impl ComputeBackend for FakeComputeBackend {
                 port,
             },
         );
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: req.project.clone(),
-                workload: req.workload.clone(),
-                replica: req.replica,
-                backend_ref: format!("{ip}:{port}"),
-            },
-            endpoint: Endpoint {
-                scheme: self.scheme,
-                host: ip.to_string(),
-                port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                req.project.clone(),
+                req.workload.clone(),
+                req.replica,
+                format!("{ip}:{port}"),
+            ),
+            Endpoint::new(self.scheme, ip.to_string(), port),
+        ))
     }
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
@@ -326,12 +321,15 @@ impl ComputeBackend for FakeComputeBackend {
         let Some(inst) = instances.get(&key) else {
             return Ok(None);
         };
-        Ok(Some(Snapshot {
-            project: handle.project.clone(),
-            workload: handle.workload.clone(),
-            replica: handle.replica,
-            data_ref: format!("snap|{}|{}", inst.ip, inst.port),
-        }))
+        Ok(Some(
+            Snapshot::new(
+                handle.project.clone(),
+                handle.workload.clone(),
+                handle.replica,
+                format!("snap|{}|{}", inst.ip, inst.port),
+            )
+            .with_exported(false),
+        ))
     }
 
     async fn restore(&self, snapshot: &Snapshot) -> Result<Instance, BackendError> {
@@ -360,19 +358,15 @@ impl ComputeBackend for FakeComputeBackend {
                 port,
             },
         );
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: snapshot.project.clone(),
-                workload: snapshot.workload.clone(),
-                replica: snapshot.replica,
-                backend_ref: format!("{ip}:{port}"),
-            },
-            endpoint: Endpoint {
-                scheme: self.scheme,
-                host: ip.to_string(),
-                port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                snapshot.project.clone(),
+                snapshot.workload.clone(),
+                snapshot.replica,
+                format!("{ip}:{port}"),
+            ),
+            Endpoint::new(self.scheme, ip.to_string(), port),
+        ))
     }
 }
 
@@ -456,12 +450,23 @@ fn nodes() -> Vec<Node> {
         labels: BTreeMap::new(),
         free_vcpus: 32,
         free_mem_mib: 65536,
-        backends: vec![boatramp_core::compute::BackendKind {
-            id: "container".into(),
-            isolation: IsolationClass::Namespace,
-            persistent_volumes: true,
-            scale_to_zero: true,
-        }],
+        backends: vec![
+            // Mirror the REAL native container backend's capability (the fake stands in for
+            // id "container" on a daemonless/kvmless node): accepts a PUBLIC image + a tar,
+            // is NOT private-registry-credential-capable, and is Tar-primary. The managed
+            // DBs here are public `RootSource::Image` (pull_secret: None), so they place on
+            // this sole container backend via the tie-break's sorted-order fallback — the
+            // exact container-only placement path the Security review flagged.
+            boatramp_core::compute::BackendKind::new("container", IsolationClass::Namespace)
+                .with_persistent_volumes(true)
+                .with_scale_to_zero(true)
+                .with_accepted_sources(vec![
+                    boatramp_core::compute::RootSourceKind::Image,
+                    boatramp_core::compute::RootSourceKind::Tar,
+                ])
+                .with_private_registry_credential(false)
+                .with_primary_source(Some(boatramp_core::compute::RootSourceKind::Tar)),
+        ],
     }]
 }
 
@@ -526,6 +531,9 @@ async fn reconcile(
         &AlwaysActive,
         None,
         None,
+        None,
+        None,
+        boatramp_core::compute::BinPackTuning::default(),
         None,
     )
     .await
@@ -754,6 +762,7 @@ async fn two_projects_same_workload_name_get_distinct_ids_and_ips() {
                     active: spec_id.clone(),
                     replicas: 1,
                     placement: Default::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -800,29 +809,13 @@ async fn two_projects_same_workload_name_get_distinct_ids_and_ips() {
 
 /// A minimal always-on compute spec for a plain `web` workload (not a managed DB).
 fn plain_web_spec() -> ComputeSpec {
-    ComputeSpec {
-        version: 1,
-        root: boatramp_core::compute::RootSource::Image("web:latest".into()),
-        kernel: String::new(),
-        kernel_cmdline: None,
-        vcpus: 1,
-        mem_mib: 128,
-        entrypoint: vec![],
-        env: BTreeMap::new(),
-        port: 8080,
-        restart: boatramp_core::compute::RestartPolicy::Always,
-        startup_grace_secs: 30,
-        scale_to_zero: false,
-        volumes: vec![],
-        writable_root: false,
-        cap_add: Vec::new(),
-        user: None,
-        isolation: boatramp_core::compute::IsolationRequirement::Trusted,
-        prefer_backend: None,
-        pull_secret: None,
-        bindings: vec![],
-        post_launch: vec![],
-    }
+    ComputeSpec::builder(
+        boatramp_core::compute::RootSource::Image("web:latest".into()),
+        1,
+        128,
+        8080,
+    )
+    .build()
 }
 
 // ===========================================================================
@@ -949,6 +942,7 @@ async fn compute_upstream_resolves_per_project() {
                     active: spec_id.clone(),
                     replicas: 1,
                     placement: Default::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -1024,6 +1018,7 @@ async fn internal_dns_refuses_cross_project() {
                     active: spec_id.clone(),
                     replicas: 1,
                     placement: Default::default(),
+                    priority: Default::default(),
                 },
             )
             .await

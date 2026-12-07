@@ -439,6 +439,17 @@
             testName = "project_export_roundtrip";
           };
 
+          # v0.59.2 cross-node SOURCE-VERSION-INDEPENDENCE gate — the REAL boatramp-server
+          # clone/stream + project-import handlers on a SOURCE + TARGET node, proving a managed-DB
+          # `project sync` into an ABSENT dest lands cross-node against ANY source version. Shipped
+          # into the SAME `export-import-live` VM (same DBs + docker daemon).
+          projectSyncXnodeTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-node-project-sync-xnode-test";
+            package = "boatramp-node";
+            features = "project-export";
+            testName = "project_sync_cross_node_source_independent_live";
+          };
+
           # The exact Docker-Hub images the live export/import round-trip drives — pulled
           # reproducibly from the nix store as fixed-output derivations (digest + output hash both pinned) so the
           # hermetic `export-import-live` VM can serve them from its own offline registry
@@ -933,11 +944,251 @@
           # can't run it).
           checks = {
             clippy = workspaceClippy;
+
+            # NixOS module eval gate (Gap B + S1). Pure eval — no VM — so it runs on the
+            # macOS builder too: evaluate `services.boatramp` in several compute shapes
+            # and assert the firewall admits the shim traffic on the boatramp compute
+            # bridges (static `br-boatramp` + per-project docker `boatramp-` prefix),
+            # scoped to those bridges and NOT the broad `br-+`; that the DEFAULT is
+            # port-scoped to the ports AUTO-DERIVED from `computeShimUrls` (least
+            # privilege — no hand-listing); that those URLs are ALSO fed to the server as
+            # env; that `computeTrustBridges` opts out to a bare-protocol accept using a
+            # VALID `meta l4proto tcp` match (NOT a bare `tcp`, the M1 regression); that a
+            # DOCKER-ONLY node (`compute = false` + `computeShimUrls`) STILL gets both the
+            # admit rule and the exported shim env (the v0.69.1 ungating — the docker backend
+            # needs no cap/sandbox relaxation); and that it opens/exports nothing with neither
+            # compute nor shim config. The dedicated
+            # `compute-firewall-nft-ruleset` check (Linux-only, below) then REALIZES the
+            # nft ruleset through `nft --check`. Forced at `nix flake check` eval time via
+            # the `assert`, so `--no-build` still catches a regression.
+            compute-firewall-eval =
+              let
+                cfgOf =
+                  {
+                    compute,
+                    shimUrls ? { },
+                    shimPorts ? [ ],
+                    trustBridges ? false,
+                    nftables ? false,
+                  }:
+                  (inputs.nixpkgs.lib.nixosSystem {
+                    system = "x86_64-linux";
+                    modules = [
+                      inputs.self.nixosModules.default
+                      {
+                        nixpkgs.hostPlatform = "x86_64-linux";
+                        networking.nftables.enable = nftables;
+                        services.boatramp = {
+                          enable = true;
+                          inherit compute;
+                          computeShimUrls = shimUrls;
+                          computeShimPorts = shimPorts;
+                          computeTrustBridges = trustBridges;
+                          # Stub package so reading the generated unit (serviceConfig.Environment)
+                          # evaluates without the boatramp overlay — this is a pure eval, never built.
+                          package = pkgs.writeShellScriptBin "boatramp" "";
+                          configFile = pkgs.writeText "boatramp.cfg" ''(serve: (addr: "127.0.0.1:8080"))'';
+                        };
+                      }
+                    ];
+                  }).config;
+                fwOf = args: (cfgOf args).networking.firewall;
+                envOf = args: (cfgOf args).systemd.services.boatramp.serviceConfig.Environment or [ ];
+
+                shims = {
+                  sql = "http://172.17.0.1:8083";
+                  kv = "http://0.0.0.0:8084";
+                };
+                # DEFAULT: shim URLs set, no explicit ports/trust → port-scoped from the URLs.
+                defIpt = fwOf {
+                  compute = true;
+                  shimUrls = shims;
+                };
+                defNft = fwOf {
+                  compute = true;
+                  shimUrls = shims;
+                  nftables = true;
+                };
+                defEnv = envOf {
+                  compute = true;
+                  shimUrls = shims;
+                };
+                # TRUST opt-out (both backends) — the bare-protocol path (M1).
+                trustNft = fwOf {
+                  compute = true;
+                  trustBridges = true;
+                  nftables = true;
+                };
+                trustIpt = fwOf {
+                  compute = true;
+                  trustBridges = true;
+                };
+                # EMPTY: compute on, no shim config, no trust → open nothing.
+                emptyIpt = fwOf { compute = true; };
+                emptyNft = fwOf {
+                  compute = true;
+                  nftables = true;
+                };
+                # DOCKER-ONLY (v0.69.1 gap fix): compute OFF but shim URLs set → the shims
+                # must still be configured (env) AND the firewall must still admit them on the
+                # boatramp bridges. The docker backend needs no cap/sandbox relaxation, so
+                # `compute = false` must NOT make this turnkey feature inert.
+                dockerIpt = fwOf {
+                  compute = false;
+                  shimUrls = shims;
+                };
+                dockerNft = fwOf {
+                  compute = false;
+                  shimUrls = shims;
+                  nftables = true;
+                };
+                dockerEnv = envOf {
+                  compute = false;
+                  shimUrls = shims;
+                };
+                # Compute OFF, nothing set.
+                offIpt = fwOf { compute = false; };
+                offEnv = envOf { compute = false; };
+
+                has = hay: needle: lib.hasInfix needle hay;
+                a = lib.asserts.assertMsg;
+                assertions = [
+                  # --- Default (auto-derived, port-scoped) iptables ---
+                  (a (has defIpt.extraCommands "-i br-boatramp ") "default: iptables rule must match br-boatramp")
+                  (a (has defIpt.extraCommands "-i boatramp-+ ") "default: iptables rule must match the docker boatramp- prefix")
+                  (a (!has defIpt.extraCommands "-i br-+ ") "default: must NOT trust all br-+")
+                  (a (!has defIpt.extraCommands "-i br+ ") "default: must NOT trust all br+")
+                  # Ports AUTO-DERIVED from the shim URLs (8083 from sql, 8084 from kv) WITHOUT
+                  # the operator hand-listing computeShimPorts.
+                  (a (has defIpt.extraCommands "--dports 8083,8084") "default: must auto-derive the shim ports from computeShimUrls")
+                  # --- The SAME URLs feed the server as env (single source) ---
+                  (a (lib.elem "BOATRAMP_COMPUTE_SQL_SHIM_URL=http://172.17.0.1:8083" defEnv) "default: must export the sql shim URL to the server env")
+                  (a (lib.elem "BOATRAMP_COMPUTE_KV_SHIM_URL=http://0.0.0.0:8084" defEnv) "default: must export the kv shim URL to the server env")
+                  # --- Default nftables: valid port-scoped match, boatramp-scoped ---
+                  (a (has defNft.extraInputRules ''iifname "br-boatramp" tcp dport { 8083, 8084 } accept'') "default(nft): must be a valid port-scoped match on br-boatramp")
+                  (a (has defNft.extraInputRules ''iifname "boatramp-*" tcp dport'') "default(nft): must match the docker boatramp-* glob")
+                  (a (!has defNft.extraInputRules ''iifname "br-*"'') "default(nft): must NOT trust all br-*")
+                  # --- Trust opt-out: VALID bare-protocol match (M1 regression guard) ---
+                  (a (has trustNft.extraInputRules ''iifname "boatramp-*" meta l4proto tcp accept'') "trust(nft): must use the valid `meta l4proto tcp` match")
+                  # The old bug — a bare `tcp` match — must NOT appear (this would have failed on the pre-fix code).
+                  (a (
+                    !has trustNft.extraInputRules ''boatramp-*" tcp accept''
+                  ) "trust(nft): must NOT emit a bare `tcp` match (invalid nft)")
+                  (a (
+                    !has trustNft.extraInputRules ''br-boatramp" tcp accept''
+                  ) "trust(nft): must NOT emit a bare `tcp` match (invalid nft)")
+                  (a (has trustIpt.extraCommands "-i boatramp-+ -p tcp -j nixos-fw-accept") "trust(ipt): must accept all TCP on the boatramp bridges")
+                  # --- Docker-only (compute OFF + shim URLs): the v0.69.1 ungating ---
+                  # The firewall admit rule must fire WITHOUT `compute` (the docker backend
+                  # needs no cap/sandbox relaxation), on both backends, port-scoped as usual.
+                  (a (has dockerIpt.extraCommands "-i boatramp-+ ") "docker-only: iptables admit rule must fire without compute")
+                  (a (has dockerIpt.extraCommands "-i br-boatramp ") "docker-only: iptables rule still lists br-boatramp (harmless when absent)")
+                  (a (has dockerIpt.extraCommands "--dports 8083,8084") "docker-only: must auto-derive the shim ports without compute")
+                  (a (has dockerNft.extraInputRules ''iifname "boatramp-*" tcp dport { 8083, 8084 } accept'') "docker-only(nft): port-scoped admit rule must fire without compute")
+                  # The SAME URLs must also feed the server env without compute.
+                  (a (lib.elem "BOATRAMP_COMPUTE_SQL_SHIM_URL=http://172.17.0.1:8083" dockerEnv) "docker-only: must export the sql shim URL to the server env without compute")
+                  (a (lib.elem "BOATRAMP_COMPUTE_KV_SHIM_URL=http://0.0.0.0:8084" dockerEnv) "docker-only: must export the kv shim URL to the server env without compute")
+                  # --- Empty / off: open nothing, export nothing (unchanged) ---
+                  (a (!has emptyIpt.extraCommands "boatramp") "empty: no shim config ⇒ no iptables compute rule")
+                  (a (!has emptyNft.extraInputRules "boatramp") "empty: no shim config ⇒ no nft compute rule")
+                  (a (!has offIpt.extraCommands "boatramp") "no-compute: firewall must not touch the compute bridges")
+                  (a (offEnv == [ ]) "no-compute, nothing set: no shim env ⇒ no serviceConfig.Environment")
+                ];
+              in
+              assert lib.all (x: x) assertions;
+              pkgs.runCommand "boatramp-compute-firewall-eval" { } ''
+                echo "services.boatramp compute-firewall module assertions passed" > $out
+              '';
           }
           // lib.optionalAttrs pkgs.stdenv.isLinux {
             # Compile-lint the whole feature matrix for the shipped musl target — the
             # backstop against a musl-only build break reaching a release tag.
             musl-clippy = boatrampMuslClippy;
+
+            # M1: REALIZE the compute firewall's nft ruleset and validate it with
+            # `nft --check` (not just a string assertion) — closing the gap that let an
+            # invalid bare-`tcp` match pass the string-only eval. Linux-only (needs the
+            # `nft` netfilter userspace + a throwaway netns, like NixOS's own
+            # `checkRuleset`). Validates BOTH the port-scoped default and the
+            # `computeTrustBridges` bare-protocol path, AND proves the check has teeth by
+            # requiring that a bare-`tcp` ruleset is REJECTED.
+            compute-firewall-nft-ruleset =
+              let
+                rulesOf =
+                  args:
+                  (inputs.nixpkgs.lib.nixosSystem {
+                    system = "x86_64-linux";
+                    modules = [
+                      inputs.self.nixosModules.default
+                      {
+                        nixpkgs.hostPlatform = "x86_64-linux";
+                        networking.nftables.enable = true;
+                        services.boatramp = {
+                          enable = true;
+                          compute = true;
+                          configFile = pkgs.writeText "boatramp.cfg" ''(serve: (addr: "127.0.0.1:8080"))'';
+                        }
+                        // args;
+                      }
+                    ];
+                  }).config.networking.firewall.extraInputRules;
+                # The module's real output for the two live paths.
+                scopedRules = rulesOf {
+                  computeShimUrls = {
+                    sql = "http://172.17.0.1:8083";
+                    kv = "http://0.0.0.0:8084";
+                  };
+                };
+                trustRules = rulesOf { computeTrustBridges = true; };
+                wrap = rules: ''
+                  table inet boatramp_test {
+                    chain input {
+                      type filter hook input priority 0; policy drop;
+                      ${rules}
+                    }
+                  }
+                '';
+                # The pre-fix bug: a bare `tcp` match (no header field) — must be REJECTED.
+                badRuleset = ''
+                  table inet boatramp_test {
+                    chain input {
+                      type filter hook input priority 0; policy drop;
+                      iifname "boatramp-*" tcp accept
+                    }
+                  }
+                '';
+              in
+              pkgs.runCommand "boatramp-compute-firewall-nft-ruleset"
+                {
+                  nativeBuildInputs = [
+                    pkgs.nftables
+                    pkgs.util-linux
+                  ];
+                  scoped = wrap scopedRules;
+                  trust = wrap trustRules;
+                  bad = badRuleset;
+                }
+                ''
+                  set -eu
+                  # Check in a throwaway user+net namespace, exactly as NixOS's checkRuleset does,
+                  # so `nft --check` can validate against a real (empty) kernel ruleset in the sandbox.
+                  check() { unshare --user --map-root-user --net ${pkgs.nftables}/bin/nft --check --file "$1"; }
+                  printf '%s' "$scoped" > scoped.nft
+                  printf '%s' "$trust" > trust.nft
+                  printf '%s' "$bad" > bad.nft
+                  echo "== realize + check the port-scoped default ruleset =="
+                  cat scoped.nft
+                  check scoped.nft
+                  echo "== realize + check the computeTrustBridges ruleset =="
+                  cat trust.nft
+                  check trust.nft
+                  echo "== a bare-\`tcp\` ruleset MUST be rejected (the check has teeth) =="
+                  if check bad.nft 2>/dev/null; then
+                    echo "FAIL: nft --check accepted a bare \`tcp\` match — the check cannot catch the M1 regression" >&2
+                    exit 1
+                  fi
+                  echo "compute firewall nft ruleset realized + validated" > $out
+                '';
 
             nixos-service = pkgs.testers.runNixOSTest {
               name = "boatramp-service";
@@ -1192,6 +1443,7 @@
                 virtualisation.diskSize = 12000;
                 environment.systemPackages = [
                   projectExportTestBin
+                  projectSyncXnodeTestBin
                   pkgs.skopeo
                 ];
                 # Seed the mirror from the nix-store image tarballs BEFORE the test runs. Each
@@ -1242,12 +1494,15 @@
                     "-c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10"
                 )
                 # `--log-bin --binlog-format=ROW --gtid-mode=ON …` enables the row binlog + GTID so
-                # the mysql binlog TRUE-DELTA gate can snapshot-pin a base + stream the delta.
+                # the mysql binlog TRUE-DELTA gate can snapshot-pin a base + stream the delta;
+                # `--log-bin-trust-function-creators=ON` lets the non-SUPER shadow-apply user CREATE
+                # TRIGGER/FUNCTION on a binlog-on server (the routines/triggers/views gate) — else
+                # ERROR 1419. Mirrors `managed_db_spec` (the way a managed DB's launch argv bakes them).
                 machine.succeed(
                     "docker run -d --name brexport-mysql -e MYSQL_ROOT_PASSWORD=mysql "
                     "mysql:8.0 --default-authentication-plugin=mysql_native_password "
                     "--log-bin --binlog-format=ROW --gtid-mode=ON "
-                    "--enforce-gtid-consistency=ON --server-id=1"
+                    "--enforce-gtid-consistency=ON --log-bin-trust-function-creators=ON --server-id=1"
                 )
 
                 # Wait for both to accept connections (readiness, not a fixed sleep).
@@ -1274,8 +1529,13 @@
                     f"BOATRAMP_TEST_MYSQL_URL=mysql://root:mysql@{my_ip}:3306/mysql"
                 )
                 out = machine.succeed(
+                    # The serial (`--test-threads=1`, shared pg+mysql) live suite has grown to ~32
+                    # heavy provision/dump/restore gates — ~1267s on bare-metal lighthouse, and slower
+                    # nested in this QEMU VM (virtiofs + docker-in-VM pg/mysql). The old 1200s cap
+                    # timed out mid-suite; 3000s gives generous headroom plus room for future gates.
+                    # (Follow-up: split this suite across VM-gate legs if it keeps growing.)
                     f"{env} project_export_roundtrip --nocapture --test-threads=1 2>&1",
-                    timeout=1200,
+                    timeout=3000,
                 )
                 print(out)
 
@@ -1283,7 +1543,7 @@
                 # docker usable for the ephemeral client containers) — a self-skip still prints
                 # `ok`, so require the exact passed count AND every success marker, exactly like
                 # the host-runner job's grep gate.
-                assert re.search(r"test result: ok\. 20 passed", out), "not all 20 tests ran (silent skip?)"
+                assert re.search(r"test result: ok\. 41 passed", out), "not all 41 tests ran (silent skip?)"
                 for marker in [
                     "PROJECT EXPORT ROUNDTRIP OK",
                     "PROJECT EXPORT PG CHUNKED SHADOW OK",
@@ -1302,13 +1562,273 @@
                     "PROJECT EXPORT LIBSQL ROUNDTRIP OK",
                     "PROJECT EXPORT LIBSQL CHUNKED ATOMIC OK",
                     "PROJECT EXPORT CROSS-TENANT LEAK GATE OK",
+                    "PROJECT SYNC MANAGED PG SHADOW LAND OK",
+                    "PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK",
+                    "PROJECT SYNC SHARED RLS FORCE REPLICATE OK",
+                    "PROJECT SYNC IDEMPOTENCY ORPHAN OK",
+                    "PROJECT SYNC UNDECLARED ORPHAN RECONCILE OK",
+                    "PROJECT SYNC ORPHAN DROP OWNING-ROLES OK",
+                    "PROJECT SYNC COLLIDING ORPHAN RECONCILE ROLES OK",
+                    "PROJECT SYNC SELF-HEAL TANGLE OK",
+                    "PROJECT SYNC SELF-HEAL RESTORE-FAILURE RECOVERABLE OK",
+                    "PROJECT SYNC SELF-HEAL ABSENT-PRIMARY RECOVERABLE OK",
+                    "PROJECT SYNC SELF-HEAL DROP-SOFT-DELETED KEEPS ORPHAN OK",
+                    "PROJECT SYNC STARTUP SWEEP PRESERVES POPULATED OLD OK",
+                    "PROJECT SYNC SELF-HEAL TOMBSTONE REAPED+RECOVERED OK",
+                    "PROJECT SYNC SELF-HEAL TOMBSTONE CONFIGURED GRACE OK",
+                    "PROJECT SYNC SELF-HEAL RECOVER OCCUPIED CLEAR OK",
+                    "PROJECT SYNC BOOT-PRESERVED OLD TRACKED NEXT SYNC OK",
+                    "PROJECT SYNC TENANCY MISMATCH FAIL-CLOSED OK",
+                    "PROJECT SYNC DELTA TENANCY MISMATCH FAIL-CLOSED OK",
+                    "PROJECT SYNC MYSQL DELTA TENANCY MISMATCH REFUSED OK",
+                    "PROJECT EXPORT MYSQL ROUTINES+TRIGGERS OK",
+                    "PROJECT EXPORT MYSQL VIEW-NAME INJECTION REFUSED OK",
                 ]:
                     assert marker in out, f"missing success marker: {marker}"
+
+                # v0.59.2 cross-node SOURCE-VERSION-INDEPENDENCE gate — the REAL clone/stream +
+                # project-import handlers on a SOURCE + TARGET node (self-skips → gate on markers).
+                xnode = machine.succeed(
+                    f"{env} project_sync_cross_node_source_independent_live "
+                    f"--nocapture --test-threads=1 2>&1",
+                    timeout=1200,
+                )
+                print(xnode)
+                assert re.search(r"test result: ok\. 2 passed", xnode), (
+                    "both cross-node source-independent tests must run (silent skip?)"
+                )
+                for marker in [
+                    "PROJECT SYNC CROSS-NODE PG SOURCE-INDEPENDENT OK",
+                    "PROJECT SYNC CROSS-NODE MYSQL SOURCE-INDEPENDENT OK",
+                ]:
+                    assert marker in xnode, f"missing success marker: {marker}"
 
                 machine.succeed("docker rm -f brexport-pg brexport-mysql || true")
               '';
             };
-          };
+
+            # Compute-bridge sandbox-relaxation GATE. The `services.boatramp.compute =
+            # true` module option must relax the systemd sandbox enough for the Linux
+            # compute backends to run. The regression it guards: with a non-root `User=`
+            # under `NoNewPrivileges=true`, a capability in the bounding set alone is
+            # INERT (only an AMBIENT cap is effective), and `AF_NETLINK` was never
+            # allowed — so the node's `ensure_bridge` rtnetlink socket failed
+            # EAFNOSUPPORT ("os error 97") and EVERY container/VMM backend was disabled
+            # at node init. This boots a real VM with `compute = true` + a `[compute]`
+            # config section (which switches the node into compute mode so it actually
+            # runs `ensure_bridge` on start — no `/dev/kvm` or docker needed to exercise
+            # the bridge path) and asserts the `br-boatramp` bridge is created + addressed
+            # under the relaxed sandbox, with the failure line absent from the journal.
+            # kind = "gate": a regression (e.g. dropping the ambient caps or AF_NETLINK)
+            # fails the check.
+            compute-bridge = vmtest.mkBoatrampVmTest {
+              name = "boatramp-compute-bridge";
+              kind = "gate";
+              services = {
+                # The relaxation under test: ambient net_admin/sys_admin/setuid/setgid +
+                # AF_NETLINK, gated strictly behind this option.
+                services.boatramp.compute = true;
+                # A `[compute]` section switches the node into compute mode, so `serve`
+                # assembles the backends — and thus runs `ensure_bridge` — on start. Every
+                # other compute field defaults (bridge `br-boatramp`, subnet
+                # `10.0.0.0/24`, gateway `.1`), so no backend capability is required to
+                # reach the bridge-creation path this gate covers.
+                services.boatramp.configFile = pkgs.writeText "boatramp-compute.cfg" ''
+                  (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"), compute: ())
+                '';
+                # `ip` for the host-side bridge assertions. The service runs without
+                # PrivateNetwork, so the bridge it creates is visible in the host netns.
+                environment.systemPackages = [ pkgs.iproute2 ];
+              };
+              testScript = ''
+                machine.wait_for_unit("boatramp.service")
+                # The node assembles its compute backends — running `ensure_bridge` over
+                # rtnetlink — BEFORE it binds the HTTP listener, so an open :8080 proves
+                # the bridge-creation attempt has already completed (whether it succeeded
+                # or, on a regression, failed and disabled the backends).
+                machine.wait_for_open_port(8080)
+
+                # Regression assertion #1: the exact EAFNOSUPPORT ("os error 97") failure
+                # this fix closes must be ABSENT — i.e. the backends were not disabled at
+                # init for want of AF_NETLINK / an effective CAP_NET_ADMIN. `grep -q`
+                # returns non-zero when the line is absent, which is the pass condition.
+                machine.fail(
+                    "journalctl -b -u boatramp.service --no-pager | "
+                    "grep -q 'could not create the compute bridge'"
+                )
+
+                # Regression assertion #2: the bridge actually exists on the host AND
+                # carries its `.1` gateway address — proving the full rtnetlink path
+                # (SIOCBRADDBR create + link-up + addr-add) ran under the relaxed sandbox,
+                # not merely that the process started.
+                machine.succeed("ip link show br-boatramp")
+                machine.succeed("ip -4 addr show dev br-boatramp | grep -qw 10.0.0.1")
+              '';
+            };
+          }
+          # Durable Gap-B gate (compute-net-turnkey). Boot a NixOS VM that DEPLOYS the
+          # boatramp module (compute = true + computeShimUrls, so the firewall port is
+          # AUTO-DERIVED from the shim URL — the single-source path S1), then assert on a
+          # REAL booted kernel that the module's realized compute-firewall ADMITS the
+          # container->shim data plane on the boatramp compute bridges (the per-project
+          # `boatramp-*`/`boatramp-+` bridge AND the static `br-boatramp`) while DROPPING
+          # the same shim port OFF-NODE (a peer on a non-boatramp interface), even though
+          # the shim binds 0.0.0.0 — so the firewall, not the bind scope, is what gates
+          # off-node. Parameterized over the firewall backend so BOTH the iptables and the
+          # nftables (M1) paths are exercised live, plus a `compute = false` variant that
+          # proves the v0.69.1 ungating live — a DOCKER-ONLY node (no cap/sandbox relaxation)
+          # still gets the admit rule + the exported shim env. A stub `package` keeps the
+          # Rust binary out of the closure: this gate verifies the firewall seam, which the
+          # module realizes independently of the server process. The "container" is a child netns
+          # on a boatramp-named kernel bridge — faithful to what the firewall MATCHES (the
+          # interface name); the docker-specific host.docker.internal rewrite is covered by
+          # the boatramp-docker unit tests + the live lighthouse gate (scripts/compute-net-turnkey-gate.sh).
+          // lib.optionalAttrs pkgs.stdenv.isLinux (
+            let
+              cntPort = 18090;
+              mkComputeNetTurnkeyVm =
+                {
+                  nftables,
+                  # v0.69.1: with `compute = false` (a DOCKER-ONLY node) the firewall admit
+                  # rule + shim env must STILL fire — the docker backend needs no cap/sandbox
+                  # relaxation. The test script is identical; only the gate shape changes.
+                  compute ? true,
+                }:
+                let
+                  rulesetCmd = if nftables then "${pkgs.nftables}/bin/nft list ruleset" else "iptables -S";
+                  suffix = (if nftables then "nftables" else "iptables") + (if compute then "" else "-nocompute");
+                in
+                pkgs.testers.runNixOSTest {
+                  name = "boatramp-compute-net-turnkey-${suffix}";
+                  nodes = {
+                    machine =
+                      { pkgs, ... }:
+                      {
+                        imports = [ inputs.self.nixosModules.default ];
+                        networking.nftables.enable = nftables;
+                        services.boatramp = {
+                          enable = true;
+                          inherit compute;
+                          # Single source: the shim URL both configures the server (env) and
+                          # auto-derives the firewall port opened on the boatramp bridges —
+                          # and (v0.69.1) does so independently of `compute`.
+                          computeShimUrls.kv = "http://10.77.0.1:${toString cntPort}";
+                          # Stub binary — this gate is about the firewall, not the process.
+                          package = pkgs.writeShellScriptBin "boatramp" "exec ${pkgs.coreutils}/bin/sleep infinity";
+                          configFile = pkgs.writeText "boatramp.cfg" ''
+                            (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"))
+                          '';
+                        };
+                        environment.systemPackages = [
+                          pkgs.iproute2
+                          pkgs.curl
+                        ];
+                      };
+                    peer =
+                      { pkgs, ... }:
+                      {
+                        environment.systemPackages = [
+                          pkgs.curl
+                          pkgs.iputils
+                        ];
+                      };
+                  };
+                  testScript = ''
+                    start_all()
+                    # Wait until the firewall (whichever backend) has applied the module's
+                    # boatramp admit rule — robust across the iptables/nftables unit split.
+                    machine.wait_until_succeeds("${rulesetCmd} | grep -q 'boatramp-'")
+                    peer.wait_until_succeeds("ping -c1 -W2 machine")
+
+                    # Record the realized rule for the log.
+                    print(machine.succeed("${rulesetCmd} | grep -i boatramp || true"))
+
+                    # Single source: the shim URL is ALSO exported to the server unit, on a
+                    # real booted systemd — independent of `compute` (v0.69.1).
+                    machine.succeed(
+                        "systemctl show boatramp.service -p Environment | "
+                        "grep -q 'BOATRAMP_COMPUTE_KV_SHIM_URL=http://10.77.0.1:${toString cntPort}'"
+                    )${
+                      lib.optionalString (!compute) ''
+
+
+                        # Regression-lock (Security belt-and-suspenders): a `compute = false`
+                        # (docker-only) node gets the shim env + firewall ABOVE, but NONE of the
+                        # native-backend privilege relaxation — "turnkey networking with a tight
+                        # sandbox". Assert the native-only caps + device access are ABSENT, not just
+                        # that the shim seam is present.
+                        # NOTE: `systemctl show -p AmbientCapabilities` prints caps LOWERCASE
+                        # (`cap_net_bind_service`), so compare lowercased on both sides — an
+                        # uppercase `"CAP_SYS_ADMIN" not in amb` would be VACUOUSLY true (false-green).
+                        amb = machine.succeed("systemctl show boatramp.service -p AmbientCapabilities").lower()
+                        assert "cap_net_bind_service" in amb, f"compute=false must keep the bind-service cap: {amb!r}"
+                        assert "cap_sys_admin" not in amb, f"compute=false must NOT grant CAP_SYS_ADMIN: {amb!r}"
+                        assert "cap_net_admin" not in amb, f"compute=false must NOT grant CAP_NET_ADMIN: {amb!r}"
+                        # `ProtectClock = true` always adds a benign `char-rtc r` to DeviceAllow
+                        # (RTC read, regardless of compute); the genuinely compute-gated devices are
+                        # `/dev/kvm` + `/dev/net/tun`, so assert only those are absent (char-rtc is fine).
+                        dev = machine.succeed("systemctl show boatramp.service -p DeviceAllow")
+                        assert "kvm" not in dev and "tun" not in dev, f"compute=false must have no kvm/tun DeviceAllow: {dev!r}"
+                      ''
+                    }
+
+                    # Per-project docker bridge (matches boatramp-* / boatramp-+) + a
+                    # "container" child netns reaching the host over that bridge.
+                    machine.succeed("ip netns add cnet")
+                    machine.succeed("ip -n cnet link set lo up")
+                    machine.succeed("ip link add name boatramp-vmt01 type bridge")
+                    machine.succeed("ip addr add 10.77.0.1/24 dev boatramp-vmt01")
+                    machine.succeed("ip link set boatramp-vmt01 up")
+                    machine.succeed("ip link add vh type veth peer name vc")
+                    machine.succeed("ip link set vh master boatramp-vmt01")
+                    machine.succeed("ip link set vh up")
+                    machine.succeed("ip link set vc netns cnet")
+                    machine.succeed("ip -n cnet addr add 10.77.0.2/24 dev vc")
+                    machine.succeed("ip -n cnet link set vc up")
+                    machine.succeed("ip -n cnet route add default via 10.77.0.1")
+
+                    # Static native-container/firecracker bridge br-boatramp + a 2nd veth.
+                    machine.succeed("ip link add name br-boatramp type bridge")
+                    machine.succeed("ip addr add 10.78.0.1/24 dev br-boatramp")
+                    machine.succeed("ip link set br-boatramp up")
+                    machine.succeed("ip link add vh2 type veth peer name vc2")
+                    machine.succeed("ip link set vh2 master br-boatramp")
+                    machine.succeed("ip link set vh2 up")
+                    machine.succeed("ip link set vc2 netns cnet")
+                    machine.succeed("ip -n cnet addr add 10.78.0.2/24 dev vc2")
+                    machine.succeed("ip -n cnet link set vc2 up")
+
+                    # Shim on 0.0.0.0 so ONLY the firewall gates off-node.
+                    machine.succeed(
+                        "systemd-run --unit=shim --collect "
+                        "${pkgs.python3}/bin/python3 -m http.server ${toString cntPort} --bind 0.0.0.0"
+                    )
+                    machine.wait_until_succeeds("curl -fsS -m 2 -o /dev/null http://10.77.0.1:${toString cntPort}/")
+
+                    # ADMIT: the container reaches the shim over BOTH boatramp bridges.
+                    machine.succeed("ip netns exec cnet curl -fsS -m 5 -o /dev/null http://10.77.0.1:${toString cntPort}/")
+                    machine.succeed("ip netns exec cnet curl -fsS -m 5 -o /dev/null http://10.78.0.1:${toString cntPort}/")
+
+                    # OFF-NODE: a peer on a non-boatramp interface (eth1) must be DROPPED,
+                    # though the shim listens on 0.0.0.0 — the admit rule is scoped to the
+                    # boatramp bridges only.
+                    peer.fail("curl -fsS -m 5 -o /dev/null http://machine:${toString cntPort}/")
+                  '';
+                };
+            in
+            {
+              compute-net-turnkey-vm-iptables = mkComputeNetTurnkeyVm { nftables = false; };
+              compute-net-turnkey-vm-nftables = mkComputeNetTurnkeyVm { nftables = true; };
+              # v0.69.1: a DOCKER-ONLY node (`compute = false`) must STILL get the admit
+              # rule + shim env live on a real kernel. The firewall ungating is backend-
+              # agnostic, so one live backend (nftables, the M1 path) proves it end-to-end;
+              # both backends' compute=false eval is covered by `compute-firewall-eval`.
+              compute-net-turnkey-vm-nocompute = mkComputeNetTurnkeyVm {
+                nftables = true;
+                compute = false;
+              };
+            }
+          );
 
           # ---- Git hooks -----------------------------------------------------
           # `nix develop` (or `direnv allow`, via ./.envrc) installs these into

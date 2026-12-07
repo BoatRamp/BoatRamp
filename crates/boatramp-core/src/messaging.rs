@@ -182,6 +182,7 @@ impl MessagingError {
 /// all) is exactly the pre-v0.4.24 behavior. Set via [`Messaging::set_topic_policy`], read (cached)
 /// on the publish hot path via [`Messaging::topic_policy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TopicPolicy {
     /// **Backlog cap (fail-closed).** When set, a publish is rejected with
     /// [`MessagingError::DepthExceeded`] if the topic's current [`backlog`](Messaging::backlog) is
@@ -202,7 +203,138 @@ pub struct TopicPolicy {
     /// default. Inert on the cluster (its durability is replication, a different axis).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unflushed: Option<usize>,
+    /// **Per-topic work-queue retention window, time axis (v0.77.0).** Overrides the node default
+    /// [`messaging.retention_ms`](crate) FOR THIS TOPIC: a never-claimed work-queue record on an
+    /// ORPHANED topic (no consumer covers it) older than this is **dead-lettered** (`retention-expired`)
+    /// by the leader's maintenance retention sweep — recoverable/redrivable via the DLQ, never a silent
+    /// drop. Bounds the unbounded no-consumer backlog leak without touching a live-consumer topic (the
+    /// sweep only ever runs over the true-orphan set). `None` ⇒ inherit the node default; `Some(0)` ⇒
+    /// disable the time axis for this topic (opt a produce-now/consume-later topic out). A per-message
+    /// TTL ([`publish_with_ttl_ctx`](Messaging::publish_with_ttl_ctx)) takes precedence when shorter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    /// **Per-topic work-queue retention cap, size axis (v0.77.0).** Overrides the node default
+    /// [`messaging.retention_bytes`](crate) FOR THIS TOPIC: when an ORPHANED topic's reclaimable
+    /// footprint exceeds this, the retention sweep **hard-drops oldest-first** until back under the cap
+    /// (the size axis bounds storage even when the time window has not elapsed — it reclaims real bytes,
+    /// so unlike the time axis it drops rather than dead-letters; logged, never silent). `None` ⇒
+    /// inherit the node default; `Some(0)` ⇒ disable the size axis for this topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_bytes: Option<u64>,
 }
+
+impl TopicPolicy {
+    /// Start from an empty (all-`None`, inherit-everything) policy — the builder entry point.
+    /// `TopicPolicy` is `#[non_exhaustive]` (it grows as new per-topic axes are added — this was its
+    /// last unsealed break, v0.77.0), so external crates construct it through this builder + the
+    /// `with_*` setters rather than a struct literal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Set the backlog cap (fail-closed publish reject at/above this depth). `None` ⇒ unbounded.
+    pub fn with_max_depth(mut self, v: Option<usize>) -> Self {
+        self.max_depth = v;
+        self
+    }
+    /// Set the per-node publish rate cap (tokens/sec). `None` ⇒ unlimited.
+    pub fn with_max_rate_per_sec(mut self, v: Option<u32>) -> Self {
+        self.max_rate_per_sec = v;
+        self
+    }
+    /// Set the per-topic relaxed-durability budget (single-node). `None` ⇒ inherit the node default.
+    pub fn with_max_unflushed(mut self, v: Option<usize>) -> Self {
+        self.max_unflushed = v;
+        self
+    }
+    /// Set the work-queue retention window, time axis (ms). `None` ⇒ inherit; `Some(0)` ⇒ disable.
+    pub fn with_retention_ms(mut self, v: Option<u64>) -> Self {
+        self.retention_ms = v;
+        self
+    }
+    /// Set the work-queue retention cap, size axis (bytes). `None` ⇒ inherit; `Some(0)` ⇒ disable.
+    pub fn with_retention_bytes(mut self, v: Option<u64>) -> Self {
+        self.retention_bytes = v;
+        self
+    }
+}
+
+/// What a [`Messaging::work_queue_retention_sweep`] pass reclaimed on one topic (v0.77.0): how many
+/// records it **dead-lettered** (the time axis — recoverable via the DLQ) versus **hard-dropped** (the
+/// size axis — real bytes reclaimed). Kept distinct so the scheduler can log/meter the two
+/// dispositions separately (a non-zero `dropped` is the visible "size cap engaged, data reclaimed"
+/// signal; `dead_lettered` is the gentler recoverable path). `is_empty()` ⇒ the topic was within both
+/// windows (the common idle/covered case) and nothing was touched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    /// Records moved to the DLQ (`retention-expired` / `ttl-expired`) — recoverable/redrivable.
+    pub dead_lettered: usize,
+    /// Records hard-dropped (payload + index) under size-cap pressure — storage reclaimed, lossy.
+    pub dropped: usize,
+}
+
+impl RetentionOutcome {
+    /// Nothing was reclaimed (the topic was within both the time and size windows).
+    pub fn is_empty(&self) -> bool {
+        self.dead_lettered == 0 && self.dropped == 0
+    }
+    /// Total records reclaimed on either axis.
+    pub fn total(&self) -> usize {
+        self.dead_lettered + self.dropped
+    }
+}
+
+/// Node-default work-queue retention policy (v0.77.0 — ROADMAP #15/#17b, owner decision 2026-12-01:
+/// **default-on, configurable by time and size**). The leader's maintenance retention sweep applies
+/// these to a TRUE-ORPHAN topic (no consumer covers it), overridable per-topic via [`TopicPolicy`]
+/// (`retention_ms`/`retention_bytes`). Default-on with **generous** windows so a produce-now /
+/// consume-later topic consumed within the window is never touched; an operator tightens or disables
+/// (`Some(0)` an axis, or `None`) per node or per topic. Never applies to a live-consumer topic — the
+/// sweep only ever runs over the orphan set the scheduler already computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessagingRetention {
+    /// **Time axis.** Dead-letter (`retention-expired`, recoverable) a never-claimed orphan record
+    /// older than this. `None`/`Some(0)` ⇒ time axis off.
+    pub retention_ms: Option<u64>,
+    /// **Size axis.** Hard-drop oldest orphan records once a topic's reclaimable footprint exceeds
+    /// this (bounds the leak even before the time window elapses — reclaims real bytes). `None`/
+    /// `Some(0)` ⇒ size axis off.
+    pub retention_bytes: Option<u64>,
+}
+
+impl Default for MessagingRetention {
+    fn default() -> Self {
+        Self {
+            // 7 days: only LONG-orphaned work ages out; a topic consumed within a week is untouched.
+            // Dead-lettered (recoverable via the DLQ), never silently dropped. (Generous default —
+            // flagged for owner/Security sign-off on the exact figure.)
+            retention_ms: Some(7 * 24 * 60 * 60 * 1000),
+            // 256 MiB/topic: a hard storage backstop for a runaway no-consumer backlog, bounding the
+            // leak even when the time window has not elapsed. Hard-drops oldest-first. (Generous
+            // default — flagged for owner/Security sign-off.)
+            retention_bytes: Some(256 * 1024 * 1024),
+        }
+    }
+}
+
+impl MessagingRetention {
+    /// Resolve the EFFECTIVE policy for a topic: a per-topic [`TopicPolicy`] override wins field-wise,
+    /// else the node default. `Some(0)` in the policy disables that axis for the topic (distinct from
+    /// `None` = inherit). Returns the `(retention_ms, retention_bytes)` the sweep should apply.
+    pub fn effective_for(&self, policy: Option<&TopicPolicy>) -> (Option<u64>, Option<u64>) {
+        let ms = policy.and_then(|p| p.retention_ms).or(self.retention_ms);
+        let bytes = policy
+            .and_then(|p| p.retention_bytes)
+            .or(self.retention_bytes);
+        (ms, bytes)
+    }
+}
+
+/// Max records ONE [`Messaging::work_queue_retention_sweep`] pass reclaims for a topic (v0.77.0):
+/// bounds a single maintenance tick's work AND — critically — the size of the one replicated Raft
+/// batch on the cluster, so a huge pre-existing backlog (e.g. the tf-dev `plm` leak) drains over
+/// several ticks rather than one enormous proposal. The remainder reclaims on later ticks (the sweep
+/// runs ~once a minute). Oldest-first, so progress is monotonic.
+pub const WORK_QUEUE_RETENTION_MAX_PER_SWEEP: usize = 5_000;
 
 /// A durable pub/sub topic substrate with at-least-once consumer delivery. The
 /// concrete coordinator (single-node mutex, cluster Raft leader, Cloudflare
@@ -397,6 +529,27 @@ pub trait Messaging: Send + Sync {
         Ok(0)
     }
 
+    /// **Purge** the ungrouped WORK-QUEUE on `topic` — delete every live index record
+    /// (`mq/{topic}/{id}`), its payload (the object-store object, or release the SA1 inline budget for
+    /// an inlined one), AND the topic's ready-set marker. Returns the number of records purged. This
+    /// is the operator RECOVERY primitive for the one otherwise-unbounded backlog: an ungrouped
+    /// work-queue topic (competing-consumer, delete-on-ack) with NO consumer accumulates claimable
+    /// records forever (nothing ever claims⇒acks them, and there is no age-GC) — this is the only way
+    /// to reclaim that space. DESTRUCTIVE: a purged message is dropped, not delivered; the endpoints
+    /// gate it fail-closed (`Site·Write` / `Project·Admin`).
+    ///
+    /// Scoped to EXACTLY `topic`'s own work-queue (`mq/{topic}/` *direct* children — a subtopic
+    /// `mq/{topic}/{sub}/{id}` is a different topic and is left untouched, like every other per-topic
+    /// op). It deliberately does NOT touch the DEAD-LETTER store (`mqdead/…` — use
+    /// [`purge_dead_letters`](Self::purge_dead_letters) / [`discard_dead_letters`](Self::discard_dead_letters))
+    /// nor any GROUPED (fan-out) state (`mqgstate/…` / `mqglog/…` / `mqgp/…` — a grouped topic's
+    /// retained log is reclaimed by [`retention_sweep`](Self::retention_sweep) once every group has
+    /// passed it, never dropped out from under a live group). Default no-op (`0`) for a backend with
+    /// no work-queue index.
+    async fn purge_work_queue(&self, _topic: &str) -> Result<usize, MessagingError> {
+        Ok(0)
+    }
+
     /// **Redrive** every dead-lettered message on `topic` back onto the live
     /// queue with a fresh attempt count, so consumers retry them (the payload was
     /// preserved at dead-letter time, so nothing is lost). For replaying messages
@@ -568,6 +721,70 @@ pub trait Messaging: Send + Sync {
         Ok(0)
     }
 
+    /// **Work-queue retention sweep (v0.77.0 — ROADMAP #15/#17b).** Bound the unbounded no-consumer
+    /// backlog leak: an ungrouped `mq/{topic}/{id}` record on an ORPHANED topic (no consumer covers it,
+    /// delete-on-ack) is immortal, because deletion happens only on ack-after-claim and a never-claimed
+    /// record is never acked (its `publish_with_ttl` is evaluated in `plan_claim`, which never runs
+    /// with no consumer). This sweep reclaims that record off the hot path, on two axes:
+    ///
+    /// * **Time** (`retention_ms`): a record older than the window is **dead-lettered**
+    ///   (`retention-expired`) — recoverable/redrivable via the operator DLQ, never a silent drop. A
+    ///   per-message TTL (`expires_at_ms`) takes precedence when shorter (dead-lettered `ttl-expired`).
+    /// * **Size** (`retention_bytes`): when the topic's reclaimable footprint exceeds the cap, the
+    ///   OLDEST records are **hard-dropped** (payload + index) until back under — the size axis exists
+    ///   to bound storage, so it reclaims real bytes rather than moving them to the DLQ.
+    ///
+    /// **Size accounting is INLINE-accurate (Security caveat).** The footprint counts a record's
+    /// *inlined* payload exactly, but approximates a NON-inline (object-store) payload by its index
+    /// record's size — a conservative under-count. So the cap bounds inline-payload topics tightly
+    /// (the no-consumer event-leak case it targets, e.g. small `plm` events) but UNDER-reclaims a
+    /// topic of large object-store payloads: it never over-drops (safe), it just frees fewer bytes
+    /// than the cap implies. Follow-up: a true per-topic byte tally + deleting the dead-letter's
+    /// payload object (today a dead-letter keeps its payload object for redrive, so the time axis
+    /// never frees it — only a size-axis hard-drop deletes a non-inline payload).
+    ///
+    /// **Data-loss guards.** The CALLER restricts this to the true-orphan set (the scheduler's
+    /// orphan-detection pass: no covering consumer, no registered group) — a live/slow-consumer topic
+    /// is NEVER passed here. Defensively, a record with a live lease (`lease_until_ms > now`, i.e.
+    /// claimed/in-flight) is skipped on BOTH axes. `retention_ms == Some(0)` / `retention_bytes ==
+    /// Some(0)` disable that axis; both `None`/`0` ⇒ no-op. On the CLUSTER the index IS the Raft state
+    /// machine, so the durable backend overrides this to reclaim via an **explicit replicated delete
+    /// proposal routed through the leader** (never a raw local delete, never a re-evaluated-param sweep
+    /// that would diverge a mixed-version cluster). Default no-op (`RetentionOutcome::default`) for a
+    /// backend without a work-queue index.
+    async fn work_queue_retention_sweep(
+        &self,
+        _topic: &str,
+        _retention_ms: Option<u64>,
+        _retention_bytes: Option<u64>,
+    ) -> Result<RetentionOutcome, MessagingError> {
+        Ok(RetentionOutcome::default())
+    }
+
+    /// **Completely purge** every durable trace of `topic` — the work-queue index + payloads, the
+    /// retained grouped log + payloads, ALL registered group states (incl. the never-advanced run
+    /// `ret` retention group that otherwise pins the log for life) + their dead-letters, and the
+    /// per-topic ready/logmax/policy/pause markers. UNCONDITIONAL (unlike [`retention_sweep`], which
+    /// keeps anything a group still needs): the caller has decided the topic is reclaimable in full.
+    ///
+    /// The run sweep (PLAN-run-streaming) uses this to reclaim a terminal/abandoned run's topic:
+    /// `delete_group` + `retention_sweep` alone would leave the run's **work-queue meta records**
+    /// (a grouped publish writes both a `mq/` record AND a `mqglog/` entry, and the run has no
+    /// work-queue claimer to ack the former) and the ready/logmax markers — an unbounded per-run leak.
+    /// A complete purge closes that. Idempotent (a repeated purge is a no-op).
+    ///
+    /// Default: a BEST-EFFORT compose over the public ops (`delete_group` every group, then
+    /// `retention_sweep(topic, 0)`) for backends without a native purge — it reclaims the grouped log
+    /// but not the work-queue records. The durable backends (`LogMessaging`, cluster `RaftMessaging`)
+    /// override it for a COMPLETE, and on the cluster a REPLICATED, purge.
+    async fn purge_topic(&self, topic: &str) -> Result<(), MessagingError> {
+        for g in self.list_groups(topic).await.unwrap_or_default() {
+            let _ = self.delete_group(topic, &g.group).await;
+        }
+        let _ = self.retention_sweep(topic, 0).await;
+        Ok(())
+    }
+
     // --- event-driven delivery (Phase A) ------------------------------------------------------
     //
     // The drainer reacts to the durable **ready-set** (topics with claimable work) instead of
@@ -734,71 +951,174 @@ pub trait Messaging: Send + Sync {
 /// topic, payload, or context (isolation), and a lost/coalesced pulse never loses a message (the
 /// durable ready-set + safety-net are the authority, B12).
 ///
-/// Runtime-agnostic (core uses `futures`, not `tokio`): a single-slot coalescing flag
-/// ([`AtomicBool`](std::sync::atomic::AtomicBool)) plus a [`futures::task::AtomicWaker`]. Many
-/// `notify` calls between two `notified().await`s set the one flag and resolve the await ONCE — the
-/// wake says "go look at the ready-set", not "here is one message", so coalescing is exactly right
-/// and there is no unbounded buffering. A `notify` that fires while no one is awaiting is not lost:
-/// the flag stays set and the next `notified()` returns immediately.
+/// Runtime-agnostic (core uses `futures`, not `tokio`) and **multi-waiter**: a monotonic notify
+/// `generation` ([`AtomicU64`](std::sync::atomic::AtomicU64)) plus a parked-waker registry. A single
+/// `Wake` is shared (cloned) by the node's scheduler/drainer AND every external bus-consumer
+/// (long-poll (a), durable stream (b), webhook sink (d)) — so `notify` must wake ALL of them, not just
+/// the last to register. (The previous single [`futures::task::AtomicWaker`] held ONE waker slot, so a
+/// second parker silently overwrote the first's registration and only the last-registered woke on a
+/// publish — L-2. The scheduler and a concurrent long-poll fell to their timers instead.)
+///
+/// `notify` sets a coalescing single-consumer latch, increments `generation`, and wakes (and clears)
+/// every registered waiter. A `notified()` future completes on EITHER the latch (consumed on its
+/// first poll — so a `notify` that fired before the caller re-armed `notified()`, e.g. a publish
+/// during the drainer's own drain, is NOT lost for that caller) OR the generation advancing past the
+/// value it recorded at its first poll (so EVERY parked waiter wakes on one `notify`). This is
+/// coalescing (many `notify`s between two `notified().await`s complete a parked waiter once — the
+/// wake says "go look at the ready-set", not "here is one message", so there is no buffering) and has
+/// no lost wake from the await onward: a `notify` racing a waiter's registration is caught by the
+/// post-register re-check. The latch is deliberately single-consumer (one caller consumes a pre-arm
+/// pulse); it never weakens the multi-waiter guarantee, since every PARKED waiter wakes via the
+/// generation regardless. Each `notified()` future removes its registry entry on drop, so a timed-out
+/// / cancelled waiter (e.g. a long-poll that hit its `wait_ms`, or an SSE park that hit `EMPTY_PARK`)
+/// never leaks a stale waker — the registry is bounded by the live waiter count, not by churn.
 #[derive(Clone)]
 pub struct Wake {
     inner: Arc<WakeInner>,
 }
 
 struct WakeInner {
-    /// A pending pulse the next `notified()` will consume. Set by `notify`, cleared by `notified`.
+    /// Monotonic notify counter: bumped once per [`Wake::notify`]. A PARKED [`Wake::notified`] future
+    /// completes as soon as this differs from the value it observed at its first poll — this is the
+    /// multi-waiter mechanism (every parked waiter observes every notify).
+    generation: std::sync::atomic::AtomicU64,
+    /// Coalescing **single-consumer latch**: set by every `notify`, consumed (swapped to `false`) by
+    /// the first `notified()` to check it. It restores the old "a notify that fires while no one is
+    /// awaiting is not lost — the next `notified()` returns immediately" property for the drainer's
+    /// re-arm loop (a publish during its drain is not missed). It is deliberately a SINGLE latch (one
+    /// caller consumes a pre-arm pulse); every PARKED waiter still wakes via `generation`, so the
+    /// latch never weakens the multi-waiter guarantee.
     pending: std::sync::atomic::AtomicBool,
-    /// The parked drainer's waker, roused on `notify`.
-    waker: futures::task::AtomicWaker,
+    /// Every currently-parked waiter, keyed by a registry id so a dropped waiter removes exactly its
+    /// own entry (no leak) and a surviving one can refresh its waker in place.
+    waiters: std::sync::Mutex<Waiters>,
+}
+
+/// The parked-waker registry behind [`WakeInner`]. A small `Vec` (linear scan) — bounded by the live
+/// concurrent-waiter count (drainer + a handful of streams/long-polls), never by churn.
+#[derive(Default)]
+struct Waiters {
+    next_id: u64,
+    parked: Vec<(u64, std::task::Waker)>,
+}
+
+/// RAII registry entry for one parked [`Wake::notified`] future: removes exactly its own waker on
+/// drop, so a cancelled / timed-out waiter leaves nothing behind.
+struct WaiterGuard {
+    inner: Arc<WakeInner>,
+    id: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut w) = self.inner.waiters.lock() {
+            w.parked.retain(|(sid, _)| *sid != self.id);
+        }
+    }
+}
+
+impl WakeInner {
+    /// Register `waker` as a fresh parked waiter, returning its RAII guard.
+    fn park(self: &Arc<Self>, waker: std::task::Waker) -> WaiterGuard {
+        let id = {
+            let mut w = self.waiters.lock().unwrap();
+            let id = w.next_id;
+            w.next_id = w.next_id.wrapping_add(1);
+            w.parked.push((id, waker));
+            id
+        };
+        WaiterGuard {
+            inner: self.clone(),
+            id,
+        }
+    }
+
+    /// Refresh an already-registered waiter's waker (idempotent when it is the same task). The entry
+    /// is guaranteed present here: the only remover is [`Wake::notify`], which bumps `generation`
+    /// first, so a taken entry is observed as an advanced generation (→ `Ready`) before this runs.
+    /// The defensive re-register arm cannot drop a wake (a genuinely taken entry means the generation
+    /// already advanced).
+    fn refresh(&self, guard: &mut WaiterGuard, waker: &std::task::Waker) {
+        let mut w = self.waiters.lock().unwrap();
+        if let Some(slot) = w.parked.iter_mut().find(|(sid, _)| *sid == guard.id) {
+            if !slot.1.will_wake(waker) {
+                slot.1 = waker.clone();
+            }
+        } else {
+            let id = w.next_id;
+            w.next_id = w.next_id.wrapping_add(1);
+            w.parked.push((id, waker.clone()));
+            guard.id = id;
+        }
+    }
 }
 
 impl Wake {
-    /// A fresh wake with no pending pulse.
+    /// A fresh wake with no pending pulse and no parked waiters.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(WakeInner {
+                generation: std::sync::atomic::AtomicU64::new(0),
                 pending: std::sync::atomic::AtomicBool::new(false),
-                waker: futures::task::AtomicWaker::new(),
+                waiters: std::sync::Mutex::new(Waiters::default()),
             }),
         }
     }
 
-    /// Fire the wake: set the pending flag and rouse the parked drainer (if any). If none is parked,
-    /// the flag stays set so the next `notified().await` returns immediately (no lost wake). Fired
-    /// strictly AFTER the durable commit returns (B12), so a woken drainer always sees the committed
-    /// ready-set marker.
+    /// Fire the wake: set the single-consumer latch, advance the generation, and rouse EVERY parked
+    /// waiter (the scheduler/drainer and every external consumer parked on this node's wake), clearing
+    /// the registry. Fired strictly AFTER the durable commit returns (B12), so a woken waiter always
+    /// sees the committed ready-set marker. A `notify` with no one parked leaves the latch set, so the
+    /// next `notified()` returns immediately (no lost wake for the drainer's re-arm loop).
     pub fn notify(&self) {
-        self.inner
-            .pending
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.inner.waker.wake();
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        // The latch must be visible to a `notified()` that observes the generation bump (or the
+        // wake), so set it FIRST (Release), then advance the generation, then wake.
+        self.inner.pending.store(true, Release);
+        self.inner.generation.fetch_add(1, AcqRel);
+        // Collect under the lock, wake outside it (a woken task may re-enter `notified` → the registry
+        // lock).
+        let woken: Vec<std::task::Waker> = {
+            let mut w = self.inner.waiters.lock().unwrap();
+            w.parked.drain(..).map(|(_, wk)| wk).collect()
+        };
+        for wk in woken {
+            wk.wake();
+        }
     }
 
-    /// Await the next wake pulse (consuming the pending flag). Coalescing: many `notify` calls
-    /// between two awaits wake the drainer once (it then drains the whole ready-set).
+    /// Await the next wake pulse. Completes on EITHER (a) the single-consumer latch — a `notify` that
+    /// fired before this call is consumed on the first poll, so a pre-arm pulse is never lost for the
+    /// caller that consumes it; OR (b) the generation advancing past the value seen at the first poll
+    /// — so every PARKED waiter wakes on one `notify` (multi-waiter), including a `notify` that races
+    /// the waiter's own registration. Coalescing: a burst of `notify`s completes a parked waiter once.
     pub async fn notified(&self) {
-        futures::future::poll_fn(|cx| {
-            // Fast path: a pulse is already pending — consume it and return ready.
-            if self
-                .inner
-                .pending
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                return std::task::Poll::Ready(());
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::task::Poll;
+        let inner = &self.inner;
+        let start = inner.generation.load(Acquire);
+        let mut guard: Option<WaiterGuard> = None;
+        futures::future::poll_fn(move |cx| {
+            // Fast path: consume the latch (a notify fired before/while we checked), or observe the
+            // generation advancing since we started.
+            if inner.pending.swap(false, AcqRel) || inner.generation.load(Acquire) != start {
+                return Poll::Ready(());
             }
-            // Register our waker, then re-check (a `notify` racing the register must not be lost).
-            self.inner.waker.register(cx.waker());
-            if self
-                .inner
-                .pending
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
+            // Register (or refresh) our waker, THEN re-check so a `notify` racing the registration is
+            // never lost (it set the latch we re-read, bumped the generation we re-read, or will wake
+            // the waker we just parked).
+            match &mut guard {
+                Some(g) => inner.refresh(g, cx.waker()),
+                None => guard = Some(inner.park(cx.waker().clone())),
             }
+            if inner.pending.swap(false, AcqRel) || inner.generation.load(Acquire) != start {
+                return Poll::Ready(());
+            }
+            Poll::Pending
         })
         .await;
+        // The `guard` moved into the poll_fn closure deregisters our waker when that future is
+        // dropped — on normal completion AND on cancellation (the whole point of the RAII guard).
     }
 }
 
@@ -1272,6 +1592,22 @@ pub fn gpayload_key(topic: &str, id: &str) -> String {
 /// existence also registers the group on the topic (⇒ publish retains the log).
 pub fn gstate_key(topic: &str, group: &str) -> String {
     format!("mqgstate/{topic}/{group}")
+}
+
+/// Fail-closed validation of a NON-empty consumer `group` as a single clean key segment (M-A) — the
+/// AUTHORITATIVE backstop under every consumer surface (long-poll claim, durable stream, webhook
+/// sink, and the wasm PUSH consumer). A `/`-bearing group would key `mqgstate/{topic}/{group}` (and
+/// the group DLQ) so as to collide a victim group's per-topic keyspace and cross the per-topic authz
+/// grain, so it is refused and the op errors. The empty group (the default work-queue) is handled by
+/// each caller BEFORE this and never reaches it. Reuses the one shared
+/// [`validate_consumer_group`](crate::project::validate_consumer_group) rule (a `/`-group is also
+/// refused loudly-early at the registration surfaces). `pub` so the cluster backend `RaftMessaging`
+/// (in `boatramp-cluster`) reuses the IDENTICAL backstop — the M-A invariant must hold on single-node
+/// and cluster alike (single/cluster parity).
+pub fn check_group(group: &str) -> Result<(), MessagingError> {
+    crate::project::validate_consumer_group(group).map_err(|reason| {
+        MessagingError::Backend(format!("invalid consumer group {group:?}: {reason}"))
+    })
 }
 /// KV prefix over a topic's group states (⇒ the set of registered groups).
 pub fn gstate_prefix(topic: &str) -> String {
@@ -2293,6 +2629,71 @@ impl LogMessaging {
         Ok(out)
     }
 
+    /// Move a never-claimed work-queue record to the DLQ, preserving its payload + signed-context
+    /// (redrivable) and stamping `reason` — the retention-sweep (v0.77.0) analog of the claim-path
+    /// dead-letter move, for a record that no consumer will ever claim. Idempotent (a raced/absent
+    /// record is a no-op). A non-inlined payload stays at its shared `payload_key` (same id) and is
+    /// reachable from the DLQ record, exactly as the claim-path move leaves it.
+    async fn dead_letter_work_record(
+        &self,
+        topic: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), MessagingError> {
+        let mkey = meta_key(topic, id);
+        let Some(raw) = self.kv.get(&mkey).await.map_err(MessagingError::backend)? else {
+            return Ok(());
+        };
+        let mut record: Record = serde_json::from_slice(&raw).map_err(MessagingError::backend)?;
+        record.last_error = Some(sanitize_reason(reason));
+        record.lease_until_ms = 0;
+        let json = serde_json::to_vec(&record).map_err(MessagingError::backend)?;
+        self.kv
+            .put(&dead_key(topic, id), json)
+            .await
+            .map_err(MessagingError::backend)?;
+        self.kv
+            .delete(&mkey)
+            .await
+            .map_err(MessagingError::backend)?;
+        Ok(())
+    }
+
+    /// Hard-drop one work-queue record (payload + index) from the live `mq/` lane (`dead = false`) or
+    /// the `mqdead/` DLQ (`dead = true`) — the size-axis reclaim (v0.77.0). Mirrors the per-record
+    /// disposal in `purge_work_queue` / `purge_dead_letters`: release the SA1 inline budget for an
+    /// inlined payload (saturating), else delete the object-store payload, then drop the index key.
+    async fn drop_work_record(
+        &self,
+        topic: &str,
+        id: &str,
+        dead: bool,
+        inline_len: Option<usize>,
+    ) -> Result<(), MessagingError> {
+        match inline_len {
+            Some(len) => {
+                let _ = self.inline_inflight_bytes.try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(len)),
+                );
+            }
+            None => {
+                let _ = self.storage.delete(&payload_key(topic, id)).await;
+            }
+        }
+        let key = if dead {
+            dead_key(topic, id)
+        } else {
+            meta_key(topic, id)
+        };
+        self.kv
+            .delete(&key)
+            .await
+            .map_err(MessagingError::backend)?;
+        Ok(())
+    }
+
     /// **Retention sweep** for a grouped topic — a *separate* periodic action,
     /// deliberately **not** on the hot claim path. Reclaims every retained log
     /// entry + payload that **no** registered group still needs, with the id's
@@ -2692,6 +3093,10 @@ impl Messaging for LogMessaging {
         if group.is_empty() {
             return self.claim(topic, lease, max_batch, max_attempts).await;
         }
+        // M-A: a non-empty group MUST be a single clean key segment — fail-closed before it is ever
+        // composed into `gstate_key`, so a `/`-bearing group can neither collide another group's
+        // per-topic keyspace nor cross the per-topic authz grain.
+        check_group(group)?;
         // Flow control (P2): a paused topic delivers nothing to any group.
         if self.is_paused(topic).await? {
             return Ok(Vec::new());
@@ -2795,6 +3200,8 @@ impl Messaging for LogMessaging {
         // every group has passed it). Serialized with `claim` — both mutate the
         // single compact group-state value.
         if !msg.group.is_empty() {
+            // M-A: fail-closed on a `/`-bearing group before it keys the group state.
+            check_group(&msg.group)?;
             let _guard = self.claim_lock.lock().await;
             let Some(mut state) = self.get_group_state(&msg.topic, &msg.group).await? else {
                 return Ok(()); // group gone
@@ -2806,26 +3213,44 @@ impl Messaging for LogMessaging {
             }
             return Ok(());
         }
+        // M-1: the inline accounting must come from the AUTHORITATIVE stored record, NEVER from the
+        // `AckHandle`-reconstructed `msg` (the handle is client-forgeable base64url(JSON), not
+        // integrity-protected). A forged ack claiming `inline: true` + a large payload would otherwise
+        // decrement the node-global `inline_inflight_bytes` by an attacker-chosen amount and pin the
+        // cross-tenant inline soft-guard at 0. So READ the stored record first, decide inline-ness and
+        // the real inline size from it (exactly as `nack_after` / `purge_dead_letters` do), THEN delete.
+        let key = meta_key(&msg.topic, &msg.id);
+        let stored_inline_len = self
+            .kv
+            .get(&key)
+            .await
+            .map_err(MessagingError::backend)?
+            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
+            .and_then(|r| r.inline.map(|p| p.len()));
         self.kv
-            .delete(&meta_key(&msg.topic, &msg.id))
+            .delete(&key)
             .await
             .map_err(MessagingError::backend)?;
-        // A3: an inlined payload lived IN the record just deleted — no object-store object exists, so
-        // skip the delete (avoids a wasted object-store round-trip, the whole point of inlining), and
-        // release its bytes from the SA1 aggregate-inline budget.
-        if msg.inline {
-            // Saturating (never wrap on underflow — a post-restart ack of a pre-restart inline
-            // message would otherwise underflow the counter and wedge the budget at "full").
-            let _ = self.inline_inflight_bytes.try_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |v| Some(v.saturating_sub(msg.payload.len())),
-            );
-        } else {
-            self.storage
-                .delete(&payload_key(&msg.topic, &msg.id))
-                .await
-                .map_err(MessagingError::backend)?;
+        match stored_inline_len {
+            // A3: an inlined payload lived IN the record just deleted — no object-store object exists,
+            // so skip the delete (the whole point of inlining) and release its REAL bytes from the SA1
+            // aggregate-inline budget. Saturating (never wrap on underflow — a post-restart ack of a
+            // pre-restart inline message would otherwise underflow and wedge the budget at "full").
+            Some(len) => {
+                let _ = self.inline_inflight_bytes.try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(len)),
+                );
+            }
+            // A non-inline record (or one already acked/gone): free the object-store payload. A
+            // double-ack / forged ack of an already-gone record frees nothing (no budget skew).
+            None => {
+                self.storage
+                    .delete(&payload_key(&msg.topic, &msg.id))
+                    .await
+                    .map_err(MessagingError::backend)?;
+            }
         }
         Ok(())
     }
@@ -2899,6 +3324,9 @@ impl Messaging for LogMessaging {
     }
 
     async fn group_lag(&self, topic: &str, group: &str) -> Result<usize, MessagingError> {
+        // M-A invariant: every grouped-op path that builds `mqgstate/{topic}/{group}` validates the
+        // group (consistency with `claim`/`ack`/`nack`; the operator surface is already authz'd).
+        check_group(group)?;
         let Some(state) = self.get_group_state(topic, group).await? else {
             return Ok(0);
         };
@@ -2953,6 +3381,8 @@ impl Messaging for LogMessaging {
         // A grouped nack resets the in-flight entry's lease in the compact group-state value;
         // serialized with `claim`.
         if !msg.group.is_empty() {
+            // M-A: fail-closed on a `/`-bearing group before it keys the group state.
+            check_group(&msg.group)?;
             let _guard = self.claim_lock.lock().await;
             let Some(mut state) = self.get_group_state(&msg.topic, &msg.group).await? else {
                 return Ok(()); // group gone
@@ -3133,6 +3563,193 @@ impl Messaging for LogMessaging {
             purged += 1;
         }
         Ok(purged)
+    }
+
+    async fn purge_work_queue(&self, topic: &str) -> Result<usize, MessagingError> {
+        let mut purged = 0;
+        // Work-queue index records (direct children only — a subtopic's queue is a different topic).
+        // Drop the payload then the record (payload-then-index, mirroring `ack`/`purge_dead_letters`):
+        // an inlined payload lived IN the record (no object to free) and its bytes are still charged
+        // to the SA1 aggregate-inline budget (release them, saturating so a post-restart purge of a
+        // pre-restart record can't underflow); a non-inlined one has an object-store payload to delete.
+        let prefix = meta_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            if !is_direct_child(&key, &prefix) {
+                continue;
+            }
+            let id = &key[prefix.len()..];
+            let inline_len = self
+                .kv
+                .get(&key)
+                .await
+                .map_err(MessagingError::backend)?
+                .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
+                .and_then(|r| r.inline.map(|p| p.len()));
+            match inline_len {
+                Some(len) => {
+                    let _ = self.inline_inflight_bytes.try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |v| Some(v.saturating_sub(len)),
+                    );
+                }
+                None => {
+                    self.storage
+                        .delete(&payload_key(topic, id))
+                        .await
+                        .map_err(MessagingError::backend)?;
+                }
+            }
+            self.kv
+                .delete(&key)
+                .await
+                .map_err(MessagingError::backend)?;
+            purged += 1;
+        }
+        // Drop the topic's ready-set marker: with every work-queue record gone there is no claimable
+        // work, so the marker is stale (a drainer probe would do one empty claim and prune it anyway —
+        // B5). The DLQ/grouped lanes keep their own keyspaces (never a ready marker). Best-effort: a
+        // left-behind marker only costs that one empty claim, never correctness.
+        self.kv
+            .delete(&ready_key(topic))
+            .await
+            .map_err(MessagingError::backend)?;
+        Ok(purged)
+    }
+
+    async fn work_queue_retention_sweep(
+        &self,
+        topic: &str,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
+    ) -> Result<RetentionOutcome, MessagingError> {
+        let time_win = retention_ms.filter(|&m| m > 0);
+        let size_cap = retention_bytes.filter(|&b| b > 0);
+        if time_win.is_none() && size_cap.is_none() {
+            return Ok(RetentionOutcome::default()); // retention disabled for this topic
+        }
+        let now = now_unix_ms();
+        // One pass over the live work-queue lane AND the DLQ lane: both are reclaimable footprint for
+        // the size axis, and a DLQ record past the window has had its recovery window. Gather each
+        // direct-child record's lane, id, publish-millis, footprint-bytes, inline-len, per-message TTL,
+        // and whether it is leased (in-flight — never reclaim).
+        struct Rec {
+            dead: bool,
+            id: String,
+            millis: u64,
+            bytes: u64,
+            inline_len: Option<usize>,
+            expires_at_ms: u64,
+            leased: bool,
+        }
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut footprint: u64 = 0;
+        for (dead, prefix) in [(false, meta_prefix(topic)), (true, dead_prefix(topic))] {
+            for key in self
+                .kv
+                .list_prefix(&prefix)
+                .await
+                .map_err(MessagingError::backend)?
+            {
+                if !is_direct_child(&key, &prefix) {
+                    continue;
+                }
+                let id = key[prefix.len()..].to_string();
+                let raw = self.kv.get(&key).await.map_err(MessagingError::backend)?;
+                let rec = raw
+                    .as_ref()
+                    .and_then(|r| serde_json::from_slice::<Record>(r).ok());
+                let inline_len = rec.as_ref().and_then(|r| r.inline.as_ref().map(Vec::len));
+                // Reclaimable footprint: the inlined payload bytes if inline, else the index record's
+                // own serialized size (the non-inline payload object's size is not cheaply known here;
+                // the record size is a conservative lower bound — see the size-accounting flag).
+                let bytes = inline_len
+                    .map(|l| l as u64)
+                    .unwrap_or_else(|| raw.as_ref().map(|r| r.len() as u64).unwrap_or(0));
+                let expires_at_ms = rec.as_ref().map(|r| r.expires_at_ms).unwrap_or(0);
+                // A live lease ⇒ a consumer holds this record in-flight — never reclaim it (defensive;
+                // an orphan topic has no consumer, so normally never true). DLQ records are terminal.
+                let leased = !dead
+                    && rec
+                        .as_ref()
+                        .map(|r| r.lease_until_ms > now)
+                        .unwrap_or(false);
+                footprint = footprint.saturating_add(bytes);
+                recs.push(Rec {
+                    dead,
+                    millis: id_millis(&id),
+                    id,
+                    bytes,
+                    inline_len,
+                    expires_at_ms,
+                    leased,
+                });
+            }
+        }
+        let mut outcome = RetentionOutcome::default();
+        let mut reclaimed: std::collections::HashSet<(bool, String)> =
+            std::collections::HashSet::new();
+
+        // --- Time axis: a LIVE record past its effective expiry (the retention window, OR a shorter
+        //     per-message TTL) is DEAD-LETTERED (recoverable via the DLQ). DLQ records are NOT touched
+        //     here — the size axis is their sole bound, so a dead-letter keeps a real recovery window
+        //     (until size pressure evicts it oldest-first) rather than being re-dropped one tick later.
+        //     With no time window, a per-message TTL still fires here (nothing else evaluates it on a
+        //     no-consumer topic). Capped at WORK_QUEUE_RETENTION_MAX_PER_SWEEP (bounds one tick's work).
+        for r in &recs {
+            if outcome.total() >= WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                break;
+            }
+            if r.leased || r.dead {
+                continue;
+            }
+            // Live record: effective expiry = min(retention-window expiry, per-message TTL if shorter).
+            let ttl = (r.expires_at_ms > 0).then_some(r.expires_at_ms);
+            let (expiry, reason) = match (time_win.map(|w| r.millis.saturating_add(w)), ttl) {
+                (Some(ret), Some(t)) if t < ret => (Some(t), "ttl-expired"),
+                (Some(ret), _) => (Some(ret), "retention-expired"),
+                (None, Some(t)) => (Some(t), "ttl-expired"),
+                (None, None) => (None, ""),
+            };
+            if let Some(exp) = expiry
+                && exp < now
+            {
+                self.dead_letter_work_record(topic, &r.id, reason).await?;
+                // bytes move from mq/ to mqdead/ — footprint unchanged (still charged to the topic).
+                reclaimed.insert((false, r.id.clone()));
+                outcome.dead_lettered += 1;
+            }
+        }
+
+        // --- Size axis: if the combined (live + DLQ) footprint exceeds the cap, HARD-DROP oldest-first
+        //     until under — DLQ records before live ones at equal age (terminal before the live leak).
+        //     Never a leased record, never one already dead-lettered above. This is what actually bounds
+        //     storage (the time axis only relocates bytes to the DLQ); capped per sweep as above.
+        if let Some(cap) = size_cap
+            && footprint > cap
+        {
+            let mut order: Vec<&Rec> = recs
+                .iter()
+                .filter(|r| !r.leased && !reclaimed.contains(&(r.dead, r.id.clone())))
+                .collect();
+            order.sort_by(|a, b| a.millis.cmp(&b.millis).then(b.dead.cmp(&a.dead)));
+            for r in order {
+                if footprint <= cap || outcome.total() >= WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                    break;
+                }
+                self.drop_work_record(topic, &r.id, r.dead, r.inline_len)
+                    .await?;
+                footprint = footprint.saturating_sub(r.bytes);
+                outcome.dropped += 1;
+            }
+        }
+
+        Ok(outcome)
     }
 
     async fn redrive_dead_letters(&self, topic: &str) -> Result<usize, MessagingError> {
@@ -3583,6 +4200,8 @@ impl Messaging for LogMessaging {
         group: &str,
         start: StartPosition,
     ) -> Result<(), MessagingError> {
+        // M-A invariant: validate the group before it keys `mqgstate/{topic}/{group}` (consistency).
+        check_group(group)?;
         // Serialize with claim/ack — it replaces the group's compact state.
         let _guard = self.claim_lock.lock().await;
         if self.get_group_state(topic, group).await?.is_none() {
@@ -3602,6 +4221,8 @@ impl Messaging for LogMessaging {
     }
 
     async fn delete_group(&self, topic: &str, group: &str) -> Result<(), MessagingError> {
+        // M-A invariant: validate the group before it keys `mqgstate/{topic}/{group}` (consistency).
+        check_group(group)?;
         let _guard = self.claim_lock.lock().await;
         // Delete this group's dead-letters, then its state. The shared retained log/payloads it pinned
         // are reclaimed by the retention sweep once no remaining group needs them.
@@ -3679,6 +4300,161 @@ impl Messaging for LogMessaging {
         retention_ms: u64,
     ) -> Result<usize, MessagingError> {
         self.gc_grouped(topic, retention_ms).await
+    }
+
+    async fn purge_topic(&self, topic: &str) -> Result<(), MessagingError> {
+        // Complete, unconditional reclaim of every durable key/payload of `topic` (see the trait doc).
+        //
+        // LOCK DISCIPLINE (Security MEDIUM-1): the `claim_lock` is instance-GLOBAL — one mutex
+        // serializing EVERY topic's claim delivery. A maxed run has up to ~4×RUN_MAX_EVENTS keys, so
+        // holding the lock across the whole purge would stall consumer delivery on every OTHER topic
+        // for the duration (seconds-to-minutes). Instead we ENUMERATE lock-free (a read; staleness is
+        // harmless — see idempotency below) and DELETE in bounded chunks, each chunk under a freshly
+        // acquired `claim_lock` that we RELEASE before the next, with a between-chunk YIELD. The
+        // anti-starvation does NOT rest on `futures::lock::Mutex` being FIFO-fair: an uncontended
+        // `lock().await` returns `Ready` SYNCHRONOUSLY (the fast path), so WITHOUT the yield THIS task
+        // would re-win the lock every chunk and a parked claim would never be polled. The yield (at the
+        // chunk loop below) hands the executor a scheduling point so it polls the woken, already-waiting
+        // claim, which then takes the now-free lock at the boundary ahead of our re-acquire — so other
+        // topics' delivery interleaves and is never starved. No single lock-hold does more than
+        // `PURGE_CHUNK` deletes.
+        //
+        // COMPLETE + IDEMPOTENT across a chunk boundary: every delete is a no-op if the key is already
+        // gone, and a crash/error mid-purge leaves the control-plane run-state record in place (the
+        // caller, `reclaim_run`, deletes it only AFTER this returns Ok), so the next sweep re-enumerates
+        // whatever remains and finishes the purge. Enumerating lock-free is safe because a
+        // terminal/abandoned run has no concurrent producer; a racing write would merely be left for
+        // the next sweep.
+        const PURGE_CHUNK: usize = 1024;
+
+        // Enumerate every durable key to delete as `(kv_key, optional object-store payload key)`.
+        let mut work: Vec<(String, Option<String>)> = Vec::new();
+
+        // (1) Work-queue index records (`mq/{topic}/{id}`) + their object-store payloads. A grouped
+        // publish writes one of these per message too, and a run has no work-queue claimer to ack it,
+        // so these would otherwise leak. (A small payload is inlined IN the record, so a delete of the
+        // record frees it; `mqp/{topic}/{id}` only exists for a non-inlined one — delete is a no-op if
+        // absent.)
+        let meta_prefix = meta_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&meta_prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            if !is_direct_child(&key, &meta_prefix) {
+                continue; // a subtopic's record — never touched by this topic's purge
+            }
+            let payload = payload_key(topic, &key[meta_prefix.len()..]);
+            work.push((key, Some(payload)));
+        }
+
+        // (2) Retained grouped log entries (`mqglog/{topic}/{id}`) + their retained payloads
+        // (`mqgp/{topic}/{id}`) — unconditional (no "still needed by a group" check; the whole run is
+        // being reclaimed).
+        let log_prefix = glog_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&log_prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            if !is_direct_child(&key, &log_prefix) {
+                continue;
+            }
+            let payload = gpayload_key(topic, &key[log_prefix.len()..]);
+            work.push((key, Some(payload)));
+        }
+
+        // (3) Every group's compact state (incl. the run `ret` retention group that pins the log) and
+        // every group's dead-letters.
+        let state_prefix = gstate_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&state_prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            if is_direct_child(&key, &state_prefix) {
+                work.push((key, None));
+            }
+        }
+        let gdead_prefix = gdead_topic_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&gdead_prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            // `{group}/{id}` (two segments) — a subtopic bleed (≥3) is rejected by `split_group_id`.
+            if split_group_id(&key[gdead_prefix.len()..]).is_some() {
+                work.push((key, None));
+            }
+        }
+
+        // (4) Work-queue dead-letters (`mqdead/{topic}/{id}`) + their payloads — a run has none in
+        // practice (no work-queue claim path), but a complete purge leaves nothing behind.
+        let dead_prefix = dead_prefix(topic);
+        for key in self
+            .kv
+            .list_prefix(&dead_prefix)
+            .await
+            .map_err(MessagingError::backend)?
+        {
+            if !is_direct_child(&key, &dead_prefix) {
+                continue;
+            }
+            let payload = payload_key(topic, &key[dead_prefix.len()..]);
+            work.push((key, Some(payload)));
+        }
+
+        // (5) The per-topic single markers: ready-set, logmax gate, operator policy, pause flag.
+        for key in [
+            ready_key(topic),
+            logmax_key(topic),
+            mqpolicy_key(topic),
+            pause_key(topic),
+        ] {
+            work.push((key, None));
+        }
+
+        // Delete in bounded chunks, releasing + re-acquiring the global `claim_lock` between chunks so
+        // claims on other topics interleave (MEDIUM-1). Each delete frees its object-store payload
+        // first (best-effort — absent for an inlined/empty payload) then removes the KV record.
+        //
+        // Between chunks we YIELD once (runtime-agnostic: a single-poll `poll_fn`) AFTER the previous
+        // guard has dropped and BEFORE re-acquiring. Without it, dropping and immediately re-requesting
+        // the lock in a tight loop lets THIS task win the re-acquire race every time (an uncontended
+        // `lock().await` returns `Ready` synchronously and never re-enters the executor), so a claim
+        // waiting on the lock would never be polled — the release would be a no-op and delivery would
+        // still be starved. The yield hands the executor a scheduling point so a pending claim acquires
+        // the now-free lock at the boundary before the purge takes it back.
+        for (i, chunk) in work.chunks(PURGE_CHUNK).enumerate() {
+            if i > 0 {
+                let mut yielded = false;
+                futures::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
+            let _guard = self.claim_lock.lock().await;
+            for (key, payload) in chunk {
+                if let Some(p) = payload {
+                    let _ = self.storage.delete(p).await;
+                }
+                self.kv.delete(key).await.map_err(MessagingError::backend)?;
+            }
+        }
+        // Drop the cached in-memory policy so a later same-named topic re-reads fresh (defensive — a
+        // run topic's id is unguessable, so reuse is effectively impossible).
+        self.policy_cache.lock().unwrap().remove(topic);
+        Ok(())
     }
 
     fn subscribe(
@@ -4537,6 +5313,296 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_topic_removes_every_durable_trace_incl_work_queue_and_ret_group() {
+        // A run topic shape: a never-advanced `ret` retention group (pins the log for life) + emits.
+        // A grouped publish writes BOTH a work-queue meta record AND a retained glog entry, so
+        // `delete_group` + `retention_sweep` alone would leak the meta records + ready/logmax markers.
+        // `purge_topic` must leave NOTHING behind.
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        let t = "acme/.boatramp-run/t_firm-a/run1";
+        // Register the retention group (never advanced), then publish two retained events.
+        assert!(
+            mq.claim_grouped(t, "ret", StartPosition::Earliest, LEASE, 1, 1000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        mq.publish(t, b"progress").await.unwrap();
+        mq.publish(t, b"result").await.unwrap();
+        // Precondition: the work-queue meta records, the retained log, the `ret` group, and the
+        // ready/logmax markers all exist (so the purge has something real to reclaim).
+        assert_eq!(
+            kv.list_prefix(&meta_prefix(t)).await.unwrap().len(),
+            2,
+            "two work-queue meta records (a grouped publish writes one each)"
+        );
+        assert_eq!(kv.list_prefix(&glog_prefix(t)).await.unwrap().len(), 2);
+        assert_eq!(kv.list_prefix(&gstate_prefix(t)).await.unwrap().len(), 1);
+        assert!(kv.get(&ready_key(t)).await.unwrap().is_some());
+        assert!(kv.get(&logmax_key(t)).await.unwrap().is_some());
+
+        mq.purge_topic(t).await.unwrap();
+
+        // Every durable KV trace is gone — work-queue, grouped log, group state, markers.
+        for prefix in [
+            meta_prefix(t),
+            glog_prefix(t),
+            gstate_prefix(t),
+            gdead_topic_prefix(t),
+            dead_prefix(t),
+        ] {
+            assert!(
+                kv.list_prefix(&prefix).await.unwrap().is_empty(),
+                "purge left KV entries under {prefix}"
+            );
+        }
+        for key in [ready_key(t), logmax_key(t), mqpolicy_key(t), pause_key(t)] {
+            assert!(
+                kv.get(&key).await.unwrap().is_none(),
+                "purge left the marker {key}"
+            );
+        }
+        // And the retained payloads are freed from object storage.
+        assert!(
+            storage
+                .list(&format!("mqgp/{t}/"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "purge left retained payloads in storage"
+        );
+        // Idempotent: a repeated purge is a clean no-op.
+        mq.purge_topic(t).await.unwrap();
+    }
+
+    /// A `KvStore` over `MemoryKv` that counts `delete`s and fires `entered` on the very first one —
+    /// so a test can observe `purge_topic` is mid-flight (has acquired the global `claim_lock` and
+    /// begun deleting) and then prove a claim on ANOTHER topic interleaves (MEDIUM-1: the purge
+    /// releases + re-acquires the lock between bounded chunks instead of holding it for the whole run).
+    struct ChunkProbeKv {
+        inner: MemoryKv,
+        deletes: std::sync::atomic::AtomicUsize,
+        /// Fired on the FIRST delete — "the purge is now inside chunk 1 holding the claim_lock".
+        entered: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        /// Awaited on the FIRST delete (after `entered`) — holds the purge INSIDE chunk 1 (lock held)
+        /// until the test releases it, so the test can deterministically park a competing claim as a
+        /// waiter BEFORE the purge reaches the chunk-1 boundary.
+        gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+    #[async_trait]
+    impl KvStore for ChunkProbeKv {
+        async fn get(&self, k: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.inner.get(k).await
+        }
+        async fn put(&self, k: &str, v: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.inner.put(k, v).await
+        }
+        async fn delete(&self, k: &str) -> Result<(), crate::kv::KvError> {
+            let n = self
+                .deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                // Drop the std guard BEFORE awaiting (never hold it across an await).
+                let gate = self.gate.lock().unwrap().take();
+                if let Some(rx) = gate {
+                    let _ = rx.await;
+                }
+            }
+            self.inner.delete(k).await
+        }
+        async fn list_prefix(&self, p: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.inner.list_prefix(p).await
+        }
+        fn atomic_write_batch(&self) -> bool {
+            self.inner.atomic_write_batch()
+        }
+        async fn write_batch(
+            &self,
+            ops: Vec<crate::kv::WriteOp>,
+        ) -> Result<(), crate::kv::KvError> {
+            self.inner.write_batch(ops).await
+        }
+    }
+
+    /// MEDIUM-1: a big run's `purge_topic` RELEASES the instance-global `claim_lock` between bounded
+    /// chunks (and YIELDS so a waiter is actually polled), so consumer delivery (a claim) on an
+    /// UNRELATED topic is handed the lock at a chunk boundary instead of being starved for the whole
+    /// ~Nk-key purge. Made deterministic on a single-threaded runtime: we hold the purge INSIDE chunk 1
+    /// (lock held) until a competing claim has parked as a waiter, then release it. At the chunk-1
+    /// boundary the purge drops the lock and yields; the parked claim (woken first) acquires the
+    /// now-free lock BEFORE the purge re-takes it for chunk 2. We snapshot how many of the big topic's
+    /// keys were deleted when the claim acquired: with the per-chunk release it is exactly ONE chunk's
+    /// worth; an unchunked purge holding the lock throughout would force the claim to the very end
+    /// (== the total). (Without the between-chunk yield the purge would steal the lock back via the
+    /// `futures::lock::Mutex` fast path and the claim would never interleave — so this also guards the
+    /// yield.)
+    #[tokio::test]
+    async fn purge_releases_claim_lock_between_chunks_so_other_topics_deliver() {
+        let (entered_tx, entered_rx) = futures::channel::oneshot::channel();
+        let (gate_tx, gate_rx) = futures::channel::oneshot::channel();
+        let kv = Arc::new(ChunkProbeKv {
+            inner: MemoryKv::new(),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+            entered: Mutex::new(Some(entered_tx)),
+            gate: Mutex::new(Some(gate_rx)),
+        });
+        let mq = Arc::new(LogMessaging::new(
+            Arc::new(MemStorage::default()),
+            kv.clone(),
+        ));
+        let big = "acme/.boatramp-run/t_firm-a/runbig";
+        let other = "orders/created";
+        // Seed the big run topic with 2×PURGE_CHUNK direct work-queue records so the purge spans ≥2
+        // bounded chunks (⇒ a chunk boundary). Seeded directly (fast) — the purge enumerates + deletes
+        // them exactly as it would a real maxed run.
+        const N: usize = 2 * 1024;
+        for i in 0..N {
+            kv.inner
+                .put(&format!("{}{i:08}", meta_prefix(big)), b"x".to_vec())
+                .await
+                .unwrap();
+        }
+        // The unrelated topic has one claimable message.
+        mq.publish(other, b"msg").await.unwrap();
+
+        // Start the purge; it takes the claim_lock for chunk 1 and blocks at its FIRST delete (holding
+        // the lock) until we release the gate.
+        let mqp = mq.clone();
+        let purge = tokio::spawn(async move { mqp.purge_topic(big).await.unwrap() });
+        entered_rx.await.unwrap();
+
+        // Spawn a claim on the UNRELATED topic; it parks as a waiter on the held claim_lock and returns
+        // the delete-count it observes right after it acquires + completes.
+        let mqc = mq.clone();
+        let kvc = kv.clone();
+        let claim = tokio::spawn(async move {
+            let got = mqc.claim(other, LEASE, 10, 5).await.unwrap();
+            (
+                got.len(),
+                kvc.deletes.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        });
+        // Let the claim task run up to the point where it parks on the (held) lock.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Release the purge: chunk 1 completes, drops the lock at the boundary + yields, and the parked
+        // claim is handed the now-free lock before the purge re-acquires for chunk 2.
+        let _ = gate_tx.send(());
+
+        let (claimed, snapshot) = claim.await.unwrap();
+        assert_eq!(claimed, 1, "the claim delivered during the big purge");
+        assert!(
+            snapshot < N,
+            "the claim interleaved at the chunk boundary (deleted {snapshot}/{N} — an unchunked purge \
+             holding the lock throughout would force the claim to {N})"
+        );
+
+        purge.await.unwrap();
+        // COMPLETE across the chunk boundary: the big topic is fully reclaimed.
+        assert!(
+            kv.inner
+                .list_prefix(&meta_prefix(big))
+                .await
+                .unwrap()
+                .is_empty(),
+            "chunked purge still reclaims every key"
+        );
+    }
+
+    /// A `KvStore` over `MemoryKv` that fails the delete at a chosen index once, then (disarmed) lets
+    /// every delete through — simulates a crash/error partway through a chunked purge.
+    struct FlakyDeleteKv {
+        inner: MemoryKv,
+        deletes: std::sync::atomic::AtomicUsize,
+        fail_at: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl KvStore for FlakyDeleteKv {
+        async fn get(&self, k: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.inner.get(k).await
+        }
+        async fn put(&self, k: &str, v: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.inner.put(k, v).await
+        }
+        async fn delete(&self, k: &str) -> Result<(), crate::kv::KvError> {
+            let n = self
+                .deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == self.fail_at.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::kv::KvError::backend(
+                    "simulated mid-purge interruption",
+                ));
+            }
+            self.inner.delete(k).await
+        }
+        async fn list_prefix(&self, p: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.inner.list_prefix(p).await
+        }
+        fn atomic_write_batch(&self) -> bool {
+            self.inner.atomic_write_batch()
+        }
+        async fn write_batch(
+            &self,
+            ops: Vec<crate::kv::WriteOp>,
+        ) -> Result<(), crate::kv::KvError> {
+            self.inner.write_batch(ops).await
+        }
+    }
+
+    /// MEDIUM-1 idempotency: because the chunked purge can be interrupted mid-way (and because the
+    /// caller — `reclaim_run` — deletes the run-state record only AFTER the purge returns Ok, so the
+    /// next sweep re-runs it), the purge must FINISH a partially-purged topic on a re-run. We fail a
+    /// delete in the middle of the second chunk, confirm the purge errored with the topic only
+    /// partly drained, then re-run it (disarmed) and confirm it reclaims everything.
+    #[tokio::test]
+    async fn purge_is_idempotent_across_a_chunk_boundary_interruption() {
+        let kv = Arc::new(FlakyDeleteKv {
+            inner: MemoryKv::new(),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+            fail_at: std::sync::atomic::AtomicUsize::new(1500), // mid second chunk (PURGE_CHUNK=1024)
+        });
+        let mq = LogMessaging::new(Arc::new(MemStorage::default()), kv.clone());
+        let t = "acme/.boatramp-run/t_firm-a/runflaky";
+        const N: usize = 2 * 1024 + 500;
+        for i in 0..N {
+            kv.inner
+                .put(&format!("{}{i:08}", meta_prefix(t)), b"x".to_vec())
+                .await
+                .unwrap();
+        }
+        // First pass: the armed KV errors mid second chunk ⇒ the purge fails with the topic only
+        // partly drained (chunking means a crash leaves a partial).
+        assert!(
+            mq.purge_topic(t).await.is_err(),
+            "the interruption surfaced"
+        );
+        let remaining = kv.inner.list_prefix(&meta_prefix(t)).await.unwrap().len();
+        assert!(
+            (1..N).contains(&remaining),
+            "partly purged: {remaining} of {N} remain (neither untouched nor already complete)"
+        );
+        // Disarm and re-run: the purge finishes the partially-purged topic (COMPLETE + IDEMPOTENT).
+        kv.fail_at
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        mq.purge_topic(t).await.unwrap();
+        assert!(
+            kv.inner
+                .list_prefix(&meta_prefix(t))
+                .await
+                .unwrap()
+                .is_empty(),
+            "the re-run reclaimed every remaining key"
+        );
+    }
+
+    #[tokio::test]
     async fn publish_claim_ack_roundtrip_and_fifo() {
         let mq = mq();
         mq.publish("orders/created", b"a").await.unwrap();
@@ -4947,6 +6013,229 @@ mod tests {
         );
     }
 
+    // M-A: a non-empty consumer `group` must be a single clean key segment. A `/`-bearing group is
+    // refused fail-closed by claim_grouped / ack / nack(_after) BEFORE it keys `mqgstate/{topic}/…`,
+    // so it can neither collide another group's per-topic keyspace nor cross the per-topic authz
+    // grain. (`validate_object_key` is insufficient — it permits `/`.)
+    #[tokio::test]
+    async fn grouped_ops_reject_a_slash_bearing_group() {
+        let mq = mq();
+        mq.publish("orders", b"x").await.unwrap();
+        // claim_grouped refuses a `/`-group…
+        let claim = mq
+            .claim_grouped(
+                "orders",
+                "created/evil",
+                StartPosition::Latest,
+                LEASE,
+                10,
+                5,
+            )
+            .await;
+        assert!(
+            claim.is_err(),
+            "claim_grouped must refuse a '/'-bearing group"
+        );
+        // …as do ack / nack / nack_after when a forged handle reconstructs such a group.
+        let forged = ClaimedMessage {
+            id: "1-ab".into(),
+            topic: "orders".into(),
+            payload: Vec::new(),
+            attempts: 1,
+            group: "created/evil".into(),
+            signed_context: None,
+            inline: false,
+        };
+        assert!(
+            mq.ack(&forged).await.is_err(),
+            "ack must refuse a '/'-group"
+        );
+        assert!(
+            mq.nack(&forged).await.is_err(),
+            "nack must refuse a '/'-group"
+        );
+        assert!(
+            mq.nack_after(&forged, 1000).await.is_err(),
+            "nack_after must refuse a '/'-group"
+        );
+        // The empty group (default work-queue) and a clean group are still accepted.
+        assert!(
+            mq.claim_grouped("orders", "", StartPosition::Latest, LEASE, 10, 5)
+                .await
+                .is_ok(),
+            "the default work-queue (empty group) is unaffected"
+        );
+        assert!(
+            mq.claim_grouped("orders", "created", StartPosition::Latest, LEASE, 10, 5)
+                .await
+                .is_ok(),
+            "a clean single-segment group is accepted"
+        );
+    }
+
+    // M-A (collision scenario): a victim consumes topic `orders` under group `created`; its durable
+    // state keys `mqgstate/orders/created`. An attacker scoped to topic `orders` cannot forge a
+    // group `created/evil` on topic `orders` to reshape that SAME key — the op is refused before any
+    // key is composed, so the victim's group state is never touched.
+    #[tokio::test]
+    async fn slash_group_cannot_collide_a_victim_group_keyspace() {
+        let mq = mq();
+        // Register the victim group FIRST (grouped publish-time retention turns on at registration),
+        // then publish, then claim — so the fan-out message is retained for the group.
+        let _ = mq
+            .claim_grouped("orders", "created", StartPosition::Earliest, LEASE, 10, 5)
+            .await
+            .unwrap();
+        mq.publish("orders", b"legit").await.unwrap();
+        let v = mq
+            .claim_grouped("orders", "created", StartPosition::Earliest, LEASE, 10, 5)
+            .await
+            .unwrap();
+        assert_eq!(v.len(), 1, "victim claims its one message");
+        let victim_state_key = gstate_key("orders", "created");
+        let before = mq.kv.get(&victim_state_key).await.unwrap();
+        assert!(before.is_some(), "victim group state exists");
+        // Attacker attempts a `/`-group that would key into the victim's per-topic keyspace.
+        assert!(
+            mq.claim_grouped(
+                "orders",
+                "created/evil",
+                StartPosition::Earliest,
+                LEASE,
+                10,
+                5
+            )
+            .await
+            .is_err(),
+            "a '/'-group claim is refused"
+        );
+        // The victim's group state is byte-identical — never corrupted.
+        let after = mq.kv.get(&victim_state_key).await.unwrap();
+        assert_eq!(before, after, "the victim group state is untouched");
+    }
+
+    // M-1: `ack`'s node-global inline-budget decrement must come from the AUTHORITATIVE stored record,
+    // never from the client-forgeable `AckHandle` fields. A forged ack claiming `inline:true` + a huge
+    // payload for a NONEXISTENT id must not free any budget (which would otherwise pin the cross-tenant
+    // inline soft-guard at 0); a LEGIT ack of a real inline message still frees exactly its real bytes.
+    #[tokio::test]
+    async fn ack_inline_budget_uses_stored_record_not_forged_handle() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv).with_inline_budget(10);
+        mq.publish("t", b"aaaaa").await.unwrap(); // inline, used = 5
+        mq.publish("t", b"bbbbb").await.unwrap(); // inline, used = 10 (full)
+        let got = mq.claim("t", Duration::from_secs(60), 10, 5).await.unwrap();
+        assert_eq!(got.iter().filter(|m| m.inline).count(), 2, "both inlined");
+
+        // Forged ack: a nonexistent id, inline:true, 1000-byte payload. The OLD code would decrement
+        // the counter by 1000 (saturating to 0 used) and wrongly free the whole budget.
+        let forged = ClaimedMessage {
+            id: "forged-nonexistent".into(),
+            topic: "t".into(),
+            payload: vec![7u8; 1000],
+            attempts: 1,
+            group: String::new(),
+            signed_context: None,
+            inline: true,
+        };
+        mq.ack(&forged).await.unwrap();
+
+        // Budget must still be full (10/10): a new 5-byte publish falls back to the object store.
+        mq.publish("t", b"ccccc").await.unwrap();
+        let after = mq.claim("t", Duration::from_secs(60), 10, 5).await.unwrap();
+        let ccc = after.iter().find(|m| m.payload == b"ccccc").unwrap();
+        assert!(
+            !ccc.inline,
+            "the forged ack must NOT free budget — the next publish still falls back to object store"
+        );
+
+        // A LEGIT ack of a real inline message frees exactly its 5 bytes, so the next small publish
+        // inlines again (proving the authoritative path still decrements correctly).
+        let real_inline = got.iter().find(|m| m.inline).unwrap().clone();
+        mq.ack(&real_inline).await.unwrap();
+        mq.publish("t", b"ddddd").await.unwrap();
+        let more = mq.claim("t", Duration::from_secs(60), 10, 5).await.unwrap();
+        assert!(
+            more.iter().any(|m| m.payload == b"ddddd" && m.inline),
+            "a legit ack frees the real inline bytes → the next small publish inlines again"
+        );
+    }
+
+    // L-2: the node `Wake` is MULTI-WAITER — a single `notify` wakes EVERY concurrently-parked
+    // `notified()` (the scheduler + every long-poll + every stream), not just the last to register as
+    // the old single `AtomicWaker` did. Both waiters here must resolve from ONE notify.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wake_wakes_all_concurrent_waiters() {
+        let wake = Wake::new();
+        let (w1, w2) = (wake.clone(), wake.clone());
+        let a = tokio::spawn(async move { w1.notified().await });
+        let b = tokio::spawn(async move { w2.notified().await });
+        // Give both tasks a moment to park, then fire ONE notify.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wake.notify();
+        // BOTH must complete (not just one) within a bounded time.
+        let both = tokio::time::timeout(Duration::from_secs(2), async {
+            a.await.unwrap();
+            b.await.unwrap();
+        })
+        .await;
+        assert!(both.is_ok(), "one notify must wake BOTH parked waiters");
+    }
+
+    // L-2: coalescing / no-lost-wake from the await onward — a `notify` that fires while no one is
+    // parked still completes the NEXT `notified()` immediately (the generation advanced), and a burst
+    // of notifies wakes a single waiter once.
+    #[tokio::test]
+    async fn wake_is_coalescing_and_not_lost() {
+        let wake = Wake::new();
+        // A `notify` with no waiter parked: the next `notified()` still returns promptly.
+        wake.notify();
+        let got = tokio::time::timeout(Duration::from_secs(1), wake.notified()).await;
+        assert!(
+            got.is_ok(),
+            "a notify advances the generation; the next notified completes"
+        );
+        // A burst coalesces: several notifies then one notified completes once.
+        wake.notify();
+        wake.notify();
+        wake.notify();
+        let got = tokio::time::timeout(Duration::from_secs(1), wake.notified()).await;
+        assert!(
+            got.is_ok(),
+            "a burst of notifies coalesces into one completion"
+        );
+    }
+
+    // L-2: a timed-out / cancelled `notified()` future deregisters its waker (no leak) — after many
+    // cancelled waiters with NO intervening notify, the registry does not grow, and a later waiter
+    // still wakes correctly on a notify.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wake_cancelled_waiters_do_not_leak() {
+        let wake = Wake::new();
+        for _ in 0..1000 {
+            // Each `notified()` is created, parked (first poll), then dropped by the timeout — its
+            // guard must remove its registry entry.
+            let _ = tokio::time::timeout(Duration::from_millis(1), wake.notified()).await;
+        }
+        // The registry is back to empty (no leaked wakers), and a fresh waiter still wakes on notify.
+        assert_eq!(
+            wake.inner.waiters.lock().unwrap().parked.len(),
+            0,
+            "cancelled waiters left no registry entries"
+        );
+        let w = wake.clone();
+        let h = tokio::spawn(async move { w.notified().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wake.notify();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), h)
+                .await
+                .is_ok(),
+            "a waiter after churn still wakes on notify"
+        );
+    }
+
     // A2: many concurrent publishes coalesce through the group-commit gate; each returns Ok ONLY
     // after its group is durably committed (at-least-once), and every message is claimable.
     #[tokio::test]
@@ -5331,6 +6620,7 @@ mod tests {
                 max_depth: Some(5),
                 max_rate_per_sec: None,
                 max_unflushed: Some(3),
+                ..Default::default()
             },
         )
         .await
@@ -5624,6 +6914,279 @@ mod tests {
         assert!(
             storage.head(&payload_key("t", &id)).await.is_err(),
             "purge frees the dead-lettered payload"
+        );
+    }
+
+    // The operator work-queue RECOVERY primitive: `purge_work_queue` drops every live work-queue
+    // record, its payload (inline-budget release OR object-store delete), and the ready marker — the
+    // only way to reclaim an ungrouped work-queue topic that has no consumer.
+    #[tokio::test]
+    async fn purge_work_queue_deletes_records_payloads_and_marker() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+
+        // One small (inlined into the record) + one large (object-store payload) work-queue message,
+        // never claimed — the immortal-backlog shape (a producer with no consumer).
+        mq.publish("t", b"small").await.unwrap();
+        let big = vec![7u8; INLINE_MAX + 1];
+        mq.publish("t", &big).await.unwrap();
+        assert_eq!(mq.backlog("t").await.unwrap(), 2);
+        assert!(
+            kv.get(&ready_key("t")).await.unwrap().is_some(),
+            "publish armed the ready marker"
+        );
+        assert_eq!(
+            storage.list("mqp/t/").await.unwrap().len(),
+            1,
+            "only the large (non-inline) payload lives in object storage"
+        );
+
+        let purged = mq.purge_work_queue("t").await.unwrap();
+        assert_eq!(purged, 2);
+        assert_eq!(mq.backlog("t").await.unwrap(), 0, "records purged");
+        assert!(
+            kv.get(&ready_key("t")).await.unwrap().is_none(),
+            "the ready marker was dropped"
+        );
+        assert!(
+            storage.list("mqp/t/").await.unwrap().is_empty(),
+            "the object-store payload was reclaimed"
+        );
+        // The inline budget was released, so a fresh small publish inlines again.
+        mq.publish("t", b"again").await.unwrap();
+        let got = mq.claim("t", LEASE, 10, 5).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].inline, "inline budget released by the purge");
+    }
+
+    // `purge_work_queue` is scoped to EXACTLY the work-queue lane: it leaves the DEAD-LETTER store and
+    // every GROUPED (fan-out) state — group registration, retained log, retained payloads — intact.
+    #[tokio::test]
+    async fn purge_work_queue_leaves_dlq_and_grouped_state_intact() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+
+        // Register a consumer group FIRST, so subsequent publishes retain the fan-out log/payload
+        // ALONGSIDE the work-queue record (a grouped topic carries BOTH lanes).
+        assert!(
+            mq.claim_grouped("t", "g", StartPosition::Earliest, LEASE, 10, 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for _ in 0..3 {
+            mq.publish("t", b"x").await.unwrap();
+        }
+        // Land one message in the work-queue DLQ (terminal quarantine of a claimed message).
+        let claimed = mq.claim("t", LEASE, 1, 5).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let dead_id = claimed[0].id.clone();
+        mq.dead_letter(&claimed[0], "boom").await.unwrap();
+        assert_eq!(mq.dead_letter_count("t").await.unwrap(), 1);
+        // Two live work-queue records remain (the un-claimed ones); 3 grouped log entries + payloads.
+        assert_eq!(mq.backlog("t").await.unwrap(), 2);
+        assert_eq!(storage.list("mqgp/t/").await.unwrap().len(), 3);
+
+        let purged = mq.purge_work_queue("t").await.unwrap();
+        assert_eq!(purged, 2, "only the two LIVE work-queue records are purged");
+
+        // Work-queue lane cleared…
+        assert_eq!(mq.backlog("t").await.unwrap(), 0);
+        assert!(kv.get(&ready_key("t")).await.unwrap().is_none());
+        // …but the DLQ survives (record + its preserved payload, still redrivable)…
+        assert_eq!(
+            mq.dead_letter_count("t").await.unwrap(),
+            1,
+            "the dead-letter store is untouched by a work-queue purge"
+        );
+        assert!(
+            storage.head(&payload_key("t", &dead_id)).await.is_ok(),
+            "the dead-lettered message's payload is preserved"
+        );
+        // …and so does every grouped (fan-out) lane.
+        assert_eq!(
+            mq.list_groups("t").await.unwrap().len(),
+            1,
+            "the registered consumer group is untouched"
+        );
+        assert_eq!(
+            kv.list_prefix(&glog_prefix("t")).await.unwrap().len(),
+            3,
+            "the grouped retained log is untouched"
+        );
+        assert_eq!(
+            storage.list("mqgp/t/").await.unwrap().len(),
+            3,
+            "the grouped retained payloads are untouched"
+        );
+    }
+
+    /// Build a work-queue index record directly in the KV with an explicit id (so its embedded
+    /// publish-millis — hence age — is deterministic) and inline payload. The retention-sweep tests
+    /// craft records this way because `publish` always stamps `now`, which can't be aged in a test.
+    #[cfg(test)]
+    async fn craft_wq_record(
+        kv: &Arc<dyn KvStore>,
+        topic: &str,
+        id: &str,
+        body: &[u8],
+        expires_at_ms: u64,
+        lease_until_ms: u64,
+    ) {
+        let mut rec = Record::fresh(None);
+        rec.inline = Some(body.to_vec());
+        rec.expires_at_ms = expires_at_ms;
+        rec.lease_until_ms = lease_until_ms;
+        kv.put(&meta_key(topic, id), serde_json::to_vec(&rec).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// v0.77.0 (ROADMAP #15/#17b) — TIME axis: a never-claimed orphan record older than the window is
+    /// DEAD-LETTERED (recoverable, reason `retention-expired`); a fresh one is kept live.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_dead_letters_aged_live_records_and_keeps_fresh() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        let fresh_id = format!("{}-bbbb", now_unix_ms());
+        craft_wq_record(&kv, "t", "1000-aaaa", b"old", 0, 0).await;
+        craft_wq_record(&kv, "t", &fresh_id, b"fresh", 0, 0).await;
+
+        let out = mq
+            .work_queue_retention_sweep("t", Some(60 * 60 * 1000), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.dead_lettered, 1,
+            "only the aged record is dead-lettered"
+        );
+        assert_eq!(out.dropped, 0, "nothing hard-dropped (no size cap)");
+        assert!(
+            kv.get(&meta_key("t", "1000-aaaa")).await.unwrap().is_none(),
+            "the aged live record left the mq/ lane"
+        );
+        let dead = kv.get(&dead_key("t", "1000-aaaa")).await.unwrap();
+        assert!(
+            dead.is_some(),
+            "the aged record is now in the DLQ (recoverable/redrivable)"
+        );
+        let dead: Record = serde_json::from_slice(&dead.unwrap()).unwrap();
+        assert_eq!(dead.last_error.as_deref(), Some("retention-expired"));
+        assert!(
+            kv.get(&meta_key("t", &fresh_id)).await.unwrap().is_some(),
+            "the fresh record is kept live"
+        );
+    }
+
+    /// The per-message TTL takes precedence when shorter: a record whose `expires_at_ms` has passed is
+    /// dead-lettered `ttl-expired` even well inside the (longer) retention window.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_honors_a_shorter_per_message_ttl() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        let id = format!("{}-cccc", now_unix_ms()); // fresh publish-millis (inside any window)
+        craft_wq_record(&kv, "t", &id, b"ttl", 1, 0).await; // ...but a long-passed TTL
+        let out = mq
+            .work_queue_retention_sweep("t", Some(7 * 24 * 60 * 60 * 1000), None)
+            .await
+            .unwrap();
+        assert_eq!(out.dead_lettered, 1);
+        let dead: Record =
+            serde_json::from_slice(&kv.get(&dead_key("t", &id)).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            dead.last_error.as_deref(),
+            Some("ttl-expired"),
+            "the shorter per-message TTL reason wins over the window"
+        );
+    }
+
+    /// SIZE axis: hard-drop OLDEST-first until under the cap, freeing real bytes (NOT relocating to the
+    /// DLQ), leaving the newest.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_size_cap_hard_drops_oldest_first() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        for id in ["1000-a", "2000-b", "3000-c", "4000-d"] {
+            craft_wq_record(&kv, "t", id, &[0u8; 100], 0, 0).await; // footprint 100 bytes each
+        }
+        // 4×100 = 400 over a 250 cap → drop the two oldest (→ 200 ≤ 250), keep the two newest.
+        let out = mq
+            .work_queue_retention_sweep("t", None, Some(250))
+            .await
+            .unwrap();
+        assert_eq!(out.dropped, 2, "oldest-first until under the cap");
+        assert_eq!(
+            out.dead_lettered, 0,
+            "the size axis drops, it does not dead-letter"
+        );
+        assert!(kv.get(&meta_key("t", "1000-a")).await.unwrap().is_none());
+        assert!(kv.get(&meta_key("t", "2000-b")).await.unwrap().is_none());
+        assert!(
+            kv.get(&meta_key("t", "3000-c")).await.unwrap().is_some(),
+            "newer survives"
+        );
+        assert!(
+            kv.get(&meta_key("t", "4000-d")).await.unwrap().is_some(),
+            "newest survives"
+        );
+        assert!(
+            kv.get(&dead_key("t", "1000-a")).await.unwrap().is_none(),
+            "a size-dropped record is NOT relocated to the DLQ — its bytes are reclaimed"
+        );
+    }
+
+    /// Data-loss guard (defensive): a record with a LIVE lease (in-flight) is never reclaimed on either
+    /// axis, even when aged and over the cap — belt-and-braces beneath the caller's live-topic exclusion.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_skips_a_leased_record() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        craft_wq_record(&kv, "t", "1000-leased", b"busy", 0, now_unix_ms() + 60_000).await;
+        let out = mq
+            .work_queue_retention_sweep("t", Some(1000), Some(1))
+            .await
+            .unwrap();
+        assert!(
+            out.is_empty(),
+            "a leased in-flight record is reclaimed on neither axis"
+        );
+        assert!(
+            kv.get(&meta_key("t", "1000-leased"))
+                .await
+                .unwrap()
+                .is_some(),
+            "the leased record is untouched"
+        );
+    }
+
+    /// Both axes disabled (`None` or `Some(0)`) ⇒ a pure no-op, even over an aged backlog.
+    #[tokio::test]
+    async fn work_queue_retention_sweep_noop_when_both_axes_disabled() {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+        craft_wq_record(&kv, "t", "1000-x", b"keep", 0, 0).await;
+        assert!(
+            mq.work_queue_retention_sweep("t", None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mq.work_queue_retention_sweep("t", Some(0), Some(0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.get(&meta_key("t", "1000-x")).await.unwrap().is_some(),
+            "nothing touched when retention is disabled"
         );
     }
 

@@ -75,6 +75,172 @@ pub struct MismatchFlags {
     pub only_blobs: Vec<String>,
 }
 
+/// Give up resuming an interrupted clone only after this many CONSECUTIVE interruptions that made
+/// **no forward progress** (the per-SHA diff showed the same number of blobs still to transfer). A
+/// transfer that keeps progressing through periodic connection drops is resumed indefinitely; only a
+/// genuinely stuck connection is abandoned, with the advice to re-run (which resumes).
+const CLONE_RESUME_MAX_STALLED_ATTEMPTS: u32 = 6;
+
+/// Backoff before re-issuing an interrupted clone: `1,2,4,8,16,30s` by consecutive-stall count
+/// (capped at 30s), long enough to outlast a transient edge/proxy blip without hammering.
+fn clone_resume_backoff(stalled: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << stalled.min(5)).min(30))
+}
+
+/// The outcome of ONE `/clone/from` apply/verify attempt (one long-held streaming request).
+///
+/// The apply/verify transfer rides a SINGLE tens-of-minutes-long, near-idle HTTP response (only a
+/// ~5s progress heartbeat flows on this connection — the bulk bytes move on the target's SEPARATE
+/// pull from the source). An edge/proxy idle-cut or a transient reset severs the response body
+/// mid-wait, which `reqwest` surfaces as `error decoding response body`. The clone is IDEMPOTENT and
+/// RESUMABLE — the target restores each blob into its LIVE content-addressed store as it streams, and
+/// the per-SHA presence diff skips already-restored blobs on a re-issue — so a transport interruption
+/// is a [`Interrupted`](Self::Interrupted) that the caller RECOVERS by re-issuing, not a fatal error.
+#[derive(Debug)]
+enum CloneAttemptOutcome {
+    /// The stream delivered a plan and a terminal report — the clone converged. Boxed so this
+    /// (much larger) variant does not bloat every `Interrupted`/`Fatal` on the resume loop's hot path.
+    Applied {
+        plan: Box<boatramp_core::project_export::ClonePlan>,
+        report: Box<boatramp_core::project_export::ImportReport>,
+    },
+    /// The response was severed before the terminal report (a transport reset/truncation, or a
+    /// transient `502/503/504`): RESUMABLE. `remaining` is the blobs-still-to-transfer the attempt
+    /// observed in its plan (`None` if cut before the plan arrived), used to detect forward progress
+    /// across attempts.
+    Interrupted {
+        reason: String,
+        remaining: Option<usize>,
+    },
+    /// A REAL failure — a terminal `Error` event from the target, a malformed progress line, or a
+    /// non-transient refusal status — that re-issuing cannot fix. Surface it, do not retry.
+    Fatal(String),
+}
+
+/// Advance the resume stall/progress accounting after one [`CloneAttemptOutcome::Interrupted`]. Pure
+/// (no I/O) so the give-up policy is unit-tested without a live transfer. `remaining` is the
+/// blobs-still-to-transfer the interrupted attempt observed. Returns the updated
+/// `(stall, best_remaining)` and whether to GIVE UP (too many consecutive no-progress attempts).
+fn clone_resume_step(
+    stall: u32,
+    best_remaining: Option<usize>,
+    remaining: Option<usize>,
+) -> (u32, Option<usize>, bool) {
+    // Forward progress = fewer blobs still to transfer than the best we have ever seen. The first
+    // measurement (no prior best) counts as progress so a transfer that is moving is never abandoned.
+    let progressed = match (remaining, best_remaining) {
+        (Some(r), Some(b)) => r < b,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let best_remaining = match remaining {
+        Some(r) => Some(best_remaining.map_or(r, |b| b.min(r))),
+        None => best_remaining,
+    };
+    let stall = if progressed { 0 } else { stall + 1 };
+    let give_up = stall >= CLONE_RESUME_MAX_STALLED_ATTEMPTS;
+    (stall, best_remaining, give_up)
+}
+
+/// Drive ONE clone attempt's NDJSON progress stream to a [`CloneAttemptOutcome`]: parse each line,
+/// surface the plan + transfer heartbeats on `tracing` (stderr) so the operator is never left in
+/// silence, and collect the terminal report. A transport error from the body stream (the
+/// `error decoding response body` the bug reported), or a clean end BEFORE the terminal report, is a
+/// resumable [`Interrupted`](CloneAttemptOutcome::Interrupted); a terminal `Error` event or a
+/// malformed line is [`Fatal`](CloneAttemptOutcome::Fatal). Generic over the chunk/error types so it
+/// is driven by `reqwest`'s `bytes_stream()` in production and an in-memory stream in tests.
+async fn drive_clone_ndjson<S, B, E>(stream: S, target: &str) -> CloneAttemptOutcome
+where
+    S: futures::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use boatramp_core::project_export::CloneEvent;
+    use futures::StreamExt as _;
+    futures::pin_mut!(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut plan: Option<boatramp_core::project_export::ClonePlan> = None;
+    let mut report: Option<boatramp_core::project_export::ImportReport> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            // A transport-level body error mid-stream: the long-held response was severed (this is
+            // the `error decoding response body` the bug surfaced). RESUMABLE — the target skips the
+            // blobs already restored to its live store on a re-issue.
+            Err(e) => {
+                return CloneAttemptOutcome::Interrupted {
+                    reason: e.to_string(),
+                    remaining: plan.as_ref().map(|p| p.blobs_to_transfer),
+                };
+            }
+        };
+        buf.extend_from_slice(chunk.as_ref());
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=nl).collect();
+            let line = &line[..line.len() - 1];
+            if line.is_empty() {
+                continue;
+            }
+            let ev: CloneEvent = match serde_json::from_slice(line) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    return CloneAttemptOutcome::Fatal(format!(
+                        "clone progress line was not valid JSON: {e}"
+                    ));
+                }
+            };
+            match ev {
+                CloneEvent::Plan(p) => {
+                    tracing::info!(
+                        target = %target,
+                        source = %p.source_project,
+                        blobs_total = p.blobs_total,
+                        blobs_present = p.blobs_present,
+                        blobs_to_transfer = p.blobs_to_transfer,
+                        bytes_to_transfer = p.bytes_to_transfer,
+                        bytes_exact = p.bytes_exact,
+                        "clone plan: transferring {} of {} blobs (~{} bytes){}",
+                        p.blobs_to_transfer,
+                        p.blobs_total,
+                        p.bytes_to_transfer,
+                        if p.bytes_exact { "" } else { "+" },
+                    );
+                    plan = Some(p);
+                }
+                CloneEvent::Progress {
+                    bytes_transferred,
+                    elapsed_secs,
+                } => tracing::info!(
+                    bytes_transferred,
+                    elapsed_secs,
+                    "clone progress: {bytes_transferred} bytes transferred in {elapsed_secs}s"
+                ),
+                CloneEvent::Report(r) => report = Some(r),
+                CloneEvent::Error { message } => {
+                    // A restore failure the target reported AFTER the stream opened — a REAL failure,
+                    // not a transport drop. Re-issuing will not fix it; surface it.
+                    return CloneAttemptOutcome::Fatal(format!(
+                        "clone failed after the stream opened: {message}"
+                    ));
+                }
+            }
+        }
+    }
+    match (plan, report) {
+        (Some(plan), Some(report)) => CloneAttemptOutcome::Applied {
+            plan: Box::new(plan),
+            report: Box::new(report),
+        },
+        // The stream ended cleanly WITHOUT both a plan and a terminal report — the connection was
+        // closed before the terminal event arrived (a proxy closing the near-idle long-held
+        // connection), or a malformed plan-less stream. RESUMABLE either way.
+        (plan, _) => CloneAttemptOutcome::Interrupted {
+            reason: "stream ended without a terminal report (truncated response)".into(),
+            remaining: plan.as_ref().map(|p| p.blobs_to_transfer),
+        },
+    }
+}
+
 /// Resolve the API token from `BOATRAMP_TOKEN` or `publish.token`.
 pub fn token(config: &ProjectConfig) -> Option<String> {
     std::env::var("BOATRAMP_TOKEN")
@@ -143,7 +309,24 @@ pub fn build_client(
             let trust = boatramp_rpktls::TrustSet::from_map(std::collections::BTreeMap::from([(
                 0u64, spki,
             )]));
-            if let Ok(config) = boatramp_rpktls::client_config_server_auth(trust, 0) {
+            // Stage 5 — channel-bound tokens. If the configured holder (`cnf`) key is
+            // an Ed25519 key, present it as the TLS *client* identity (RFC 7250) so the
+            // server can bind the bearer to this channel (presented client key == the
+            // token's `cnf`) — a token captured off this channel is then inert. The
+            // server only *requests* a client cert when its posture requires channel
+            // binding; against a server-auth-only listener the client cert is simply
+            // never sent, so this is transparent and falls back to server-auth pinning.
+            // An ES256 holder cannot be an RPK client identity (the identity is
+            // Ed25519-only), so the server is pinned without a client cert — DPoP still
+            // binds the token per-request. Either way the server's key is pinned.
+            let channel_identity = holder_key
+                .and_then(ed25519_seed_from_holder_hex)
+                .and_then(|seed| boatramp_rpktls::RpkIdentity::from_ed25519_seed(&seed).ok());
+            let config = match &channel_identity {
+                Some(identity) => boatramp_rpktls::client_config_presenting(identity, trust, 0),
+                None => boatramp_rpktls::client_config_server_auth(trust, 0),
+            };
+            if let Ok(config) = config {
                 builder = builder.use_preconfigured_tls(config);
             }
         }
@@ -163,6 +346,20 @@ pub fn build_client(
         _ => None,
     };
     ApiClient { inner, pop }
+}
+
+/// Extract the 32-byte Ed25519 seed from a holder key spec `"ed25519:<hex>"` — the
+/// private half of a token's `cnf`, as carried in `BOATRAMP_TOKEN_HOLDER_KEY` — so
+/// it can be presented as the RFC 7250 TLS client identity for Stage-5 channel
+/// binding. For an Ed25519 `LocalSigner` the stored hex **is** the 32-byte seed, so
+/// the TLS identity built from it (`RpkIdentity::from_ed25519_seed`) is provably the
+/// same principal as the token's `cnf`. Returns `None` for an ES256 holder (not an
+/// RPK-presentable key) or any malformed value; the caller then pins the server
+/// without presenting a client cert.
+fn ed25519_seed_from_holder_hex(holder: &str) -> Option<[u8; 32]> {
+    let raw = holder.trim().strip_prefix("ed25519:")?;
+    let bytes = hex::decode(raw).ok()?;
+    bytes.as_slice().try_into().ok()
 }
 
 /// A control-plane HTTP client that transparently attaches a per-request
@@ -657,6 +854,57 @@ impl<'a> OpScope<'a> {
     }
 }
 
+/// One control-plane KV record on the selective-sync wire (`/api/project-kv-stratum`): the key
+/// verbatim + its value base64-encoded. The CLI RELAYS these opaquely (source → dest) and never
+/// inspects a value — so it needs no base64 dependency, and the value never lands in a log/argv.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct KvStratumEntry {
+    /// The control-plane KV key, exactly as the source stored it.
+    pub key: String,
+    /// The value bytes, base64 (standard alphabet) — relayed opaquely.
+    pub value_b64: String,
+}
+
+/// The `GET /api/project-kv-stratum` response shape (the source slice).
+#[derive(Debug, serde::Deserialize)]
+struct KvStratumReadBody {
+    #[serde(default)]
+    entries: Vec<KvStratumEntry>,
+}
+
+/// The `POST /api/project-kv-stratum` request body (land a slice on the target).
+#[derive(Debug, serde::Serialize)]
+struct KvStratumWriteBody<'a> {
+    source_project: &'a str,
+    exclude_prefixes: &'a [String],
+    entries: &'a [KvStratumEntry],
+}
+
+/// One entry the DEST write skipped (incoherent / excluded), relayed back for the operator report.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KvStratumSkip {
+    /// The target key that was not written.
+    pub key: String,
+    /// Why it was skipped.
+    pub reason: String,
+}
+
+/// The `POST /api/project-kv-stratum` outcome: records landed, entries skipped-and-reported, and
+/// system-principal markers the dest neutralized.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct KvStratumWriteOutcome {
+    /// Records actually written to the destination.
+    pub written: usize,
+    /// Entries skipped (incoherent / excluded) — never half-applied; drives `--strict`.
+    #[serde(default)]
+    pub skipped: Vec<KvStratumSkip>,
+    /// System-principal markers (`current-principal/<site>`) the dest refused to write (always,
+    /// fail-closed) — a `Project·Admin` carry can never grant a site the System principal.
+    /// Informational only; NEVER triggers a `--strict` refuse.
+    #[serde(default)]
+    pub neutralized: Vec<String>,
+}
+
 impl ControlPlane {
     /// Wrap an already-built client and resolved server base.
     pub fn new(base: String, http: ApiClient, project: String) -> Self {
@@ -793,6 +1041,75 @@ impl ControlPlane {
             .await?
             .error_for_status()?;
         Ok(())
+    }
+
+    /// Validate a site's config server-side WITHOUT storing it (`?dry_run=true`) — the
+    /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
+    /// `put_site_config` does and returns the SAME 4xx (surfaced here as an error) while mutating
+    /// NOTHING, so a dry-run catches a rejectable config (e.g. a `handlers.secrets` literal) before
+    /// any live change.
+    pub async fn validate_site_config(&self, site: &str, config: &SiteConfig) -> Result<()> {
+        let seg = self.sites_seg();
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        client
+            .put(format!("{server}/api/{seg}/{site}/config?dry_run=true"))
+            .json(config)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// List the NAMES of the project's sealed secrets (`GET /api/secrets` — names + metadata, never
+    /// values). Used by `project sync` to detect a site config whose `[handlers].secrets` references
+    /// a `boatramp:<name>` secret not yet sealed on the destination, so it can DEFER that config to a
+    /// later `deploy:apply` rather than fail the run. A node with no `[secrets]` envelope answers
+    /// `501`, surfaced as an error the caller treats as "can't determine — don't defer".
+    pub async fn list_secret_names(&self) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct NameOnly {
+            name: String,
+        }
+        let seg = project_seg(&self.project, "secrets");
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        let metas: Vec<NameOnly> = client
+            .get(format!("{server}/api/{seg}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(metas.into_iter().map(|m| m.name).collect())
+    }
+
+    /// List the NAMES of the project's registered GraphQL federation subgraphs
+    /// (`GET /api/graphql/subgraphs` — empty-safe `[]`, never an error on an empty registry, unlike
+    /// the composed `supergraph` read). Used by `project sync` to detect a carried site config whose
+    /// `handlers.graphql.subgraphs` include list names a subgraph not yet registered on the
+    /// destination, so it can DEFER that config to a later `deploy:apply` (which owns subgraph
+    /// registration) rather than failing the run.
+    pub async fn list_subgraph_names(&self) -> Result<Vec<String>> {
+        let seg = project_seg(&self.project, "graphql/subgraphs");
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        Ok(client
+            .get(format!("{server}/api/{seg}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// Fetch the project's tenancy schema (the per-table tenant-key map). A project
@@ -1066,9 +1383,17 @@ impl ControlPlane {
         overwrite: bool,
         force: bool,
         data_only: bool,
+        managed_restore: Option<boatramp_core::project_export::ManagedRestore>,
+        // DATA-PLANE-ONLY CLAMP: apply the managed-DB members of a FULL bundle but SKIP its
+        // control-plane KV slice (so the source's domain layer never lands). Set on an absent-dest sync.
+        skip_control_plane_kv: bool,
+        // Managed-DB self-heal (`--drop-soft-deleted`): on a self-heal of a prior-failed sync tangle,
+        // additionally DESTROY the `__deleted_` grace tombstone(s) rather than preserving them.
+        // DATA-LOSS opt-in; default false. Forwarded to the node's sidecar restore reconcile.
+        drop_soft_deleted: bool,
         mismatch: MismatchFlags,
     ) -> Result<CloneOutcome> {
-        use boatramp_core::project_export::{CloneEvent, ClonePlan};
+        use boatramp_core::project_export::ClonePlan;
         let Self {
             http: client,
             base: server,
@@ -1090,30 +1415,39 @@ impl ControlPlane {
             "skip_member_mismatch": mismatch.skip,
             "skip_any_blob_mismatch": mismatch.skip_any_blob,
             "only_blobs": mismatch.only_blobs,
+            "skip_control_plane_kv": skip_control_plane_kv,
+            "drop_soft_deleted": drop_soft_deleted,
         });
         if let Some(sp) = source_project {
             body["source_project"] = serde_json::Value::String(sp.to_string());
         }
+        // The managed-restore MODE (orthogonal to `data_only`) — only sent when explicitly chosen;
+        // absent lets the source apply the legacy coupling. `project sync` sets `ShadowSwap`.
+        if let Some(mr) = managed_restore {
+            body["managed_restore"] = serde_json::Value::String(mr.as_str().to_string());
+        }
         if let Some(c) = &mismatch.continue_on_error {
             body["continue_on_error"] = serde_json::Value::String(c.clone());
         }
-        let resp = client
-            .post(format!("{server}/api/projects/{target}/clone/from"))
-            .header("x-boatramp-source-token", token)
-            .json(&body)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ClientError::Refused(format!(
-                "project clone refused ({status}): {}",
-                text.trim_end()
-            )));
-        }
+        let url = format!("{server}/api/projects/{target}/clone/from");
 
-        // The DEFAULT dry-run answers with a single cheap ClonePlan JSON (no stream).
+        // The DEFAULT dry-run answers with a single cheap ClonePlan JSON — one short request, no
+        // long-held connection, so it is NOT part of the resumable transfer loop below.
         if !apply && !verify {
+            let resp = client
+                .post(url.as_str())
+                .header("x-boatramp-source-token", token)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(ClientError::Refused(format!(
+                    "project clone refused ({status}): {}",
+                    text.trim_end()
+                )));
+            }
             let bytes = resp.bytes().await?;
             let plan: ClonePlan = serde_json::from_slice(&bytes).map_err(|e| {
                 ClientError::Refused(format!("clone plan response was not valid JSON: {e}"))
@@ -1121,66 +1455,104 @@ impl ControlPlane {
             return Ok(CloneOutcome::Planned(plan));
         }
 
-        // apply / verify: read the NDJSON progress stream line-by-line as it arrives, surfacing the
-        // plan + transfer heartbeats on `tracing` (stderr) so the operator is never left in silence,
-        // and collecting the terminal report. A line-buffer stitches chunk boundaries.
-        use futures::StreamExt;
-        let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut plan: Option<ClonePlan> = None;
-        let mut report: Option<boatramp_core::project_export::ImportReport> = None;
-        while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk?);
-            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=nl).collect();
-                let line = &line[..line.len() - 1];
-                if line.is_empty() {
-                    continue;
+        // apply / verify: the transfer rides a SINGLE tens-of-minutes-long, near-idle streaming
+        // response (only the ~5s progress heartbeat flows on this connection; the bulk bytes move on
+        // the target's SEPARATE pull from the source). An edge/proxy idle-cut or a transient reset
+        // severs the response body mid-wait — `reqwest`'s `error decoding response body`, the reported
+        // failure. The clone is IDEMPOTENT + RESUMABLE (the target restores each blob into its LIVE
+        // store as it streams, and its per-SHA diff skips already-restored blobs on a re-issue), so we
+        // RECOVER a transport interruption by re-issuing and converging rather than failing the whole
+        // transfer. We only give up after `CLONE_RESUME_MAX_STALLED_ATTEMPTS` consecutive interruptions
+        // that made NO forward progress. (`verify` persists nothing, so a resume re-validates — bounded
+        // by the same stall budget.)
+        let mut stall: u32 = 0;
+        let mut best_remaining: Option<usize> = None;
+        loop {
+            match self.clone_apply_attempt(&url, token, &body, target).await {
+                CloneAttemptOutcome::Applied { plan, report } => {
+                    return Ok(CloneOutcome::Applied {
+                        plan: *plan,
+                        report: *report,
+                    });
                 }
-                let ev: CloneEvent = serde_json::from_slice(line).map_err(|e| {
-                    ClientError::Refused(format!("clone progress line was not valid JSON: {e}"))
-                })?;
-                match ev {
-                    CloneEvent::Plan(p) => {
-                        tracing::info!(
-                            target = %target,
-                            source = %p.source_project,
-                            blobs_total = p.blobs_total,
-                            blobs_present = p.blobs_present,
-                            blobs_to_transfer = p.blobs_to_transfer,
-                            bytes_to_transfer = p.bytes_to_transfer,
-                            bytes_exact = p.bytes_exact,
-                            "clone plan: transferring {} of {} blobs (~{} bytes){}",
-                            p.blobs_to_transfer,
-                            p.blobs_total,
-                            p.bytes_to_transfer,
-                            if p.bytes_exact { "" } else { "+" },
-                        );
-                        plan = Some(p);
-                    }
-                    CloneEvent::Progress {
-                        bytes_transferred,
-                        elapsed_secs,
-                    } => tracing::info!(
-                        bytes_transferred,
-                        elapsed_secs,
-                        "clone progress: {bytes_transferred} bytes transferred in {elapsed_secs}s"
-                    ),
-                    CloneEvent::Report(r) => report = Some(r),
-                    CloneEvent::Error { message } => {
+                CloneAttemptOutcome::Fatal(msg) => return Err(ClientError::Refused(msg)),
+                CloneAttemptOutcome::Interrupted { reason, remaining } => {
+                    let (new_stall, new_best, give_up) =
+                        clone_resume_step(stall, best_remaining, remaining);
+                    stall = new_stall;
+                    best_remaining = new_best;
+                    if give_up {
                         return Err(ClientError::Refused(format!(
-                            "clone failed after the stream opened: {message}"
+                            "clone data transfer to {target} keeps dropping mid-transfer without \
+                             making progress (last: {reason}); the connection is too unstable to \
+                             complete in one run — re-run the command to resume (already-transferred \
+                             blobs are skipped)"
                         )));
                     }
+                    let backoff = clone_resume_backoff(stall.saturating_sub(1));
+                    tracing::warn!(
+                        target = %target,
+                        reason = %reason,
+                        stall,
+                        backoff_secs = backoff.as_secs(),
+                        "clone transfer interrupted mid-stream; resuming (the target skips \
+                         already-transferred blobs)"
+                    );
+                    tokio::time::sleep(backoff).await;
                 }
             }
         }
-        match (plan, report) {
-            (Some(plan), Some(report)) => Ok(CloneOutcome::Applied { plan, report }),
-            _ => Err(ClientError::Refused(
-                "clone stream ended without a terminal report (truncated response)".into(),
-            )),
+    }
+
+    /// Issue ONE `/clone/from` apply/verify request and drive its NDJSON stream to a
+    /// [`CloneAttemptOutcome`]. A send failure (the response never reached its headers) and a
+    /// transient `502/503/504` are both resumable [`Interrupted`](CloneAttemptOutcome::Interrupted);
+    /// a non-transient refusal status is [`Fatal`](CloneAttemptOutcome::Fatal). The streaming body is
+    /// classified by [`drive_clone_ndjson`]. Factored out so [`project_clone_from`]'s resume loop re-
+    /// issues an identical request (the request body is idempotent — the target's per-SHA diff makes a
+    /// re-issue transfer only what is still missing).
+    async fn clone_apply_attempt(
+        &self,
+        url: &str,
+        token: &str,
+        body: &serde_json::Value,
+        target: &str,
+    ) -> CloneAttemptOutcome {
+        let resp = match self
+            .http
+            .post(url)
+            .header("x-boatramp-source-token", token)
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            // The request did not reach its response headers (connect error / reset before `200`):
+            // transport-level, and nothing could have been applied yet. RESUMABLE.
+            Err(e) => {
+                return CloneAttemptOutcome::Interrupted {
+                    reason: format!("request did not reach the target: {e}"),
+                    remaining: None,
+                };
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            // A gateway/proxy transient (the edge briefly could not reach the backend) is RESUMABLE;
+            // any other non-success is a real refusal that re-issuing cannot fix.
+            if matches!(status.as_u16(), 502..=504) {
+                return CloneAttemptOutcome::Interrupted {
+                    reason: format!("target returned a transient {status}"),
+                    remaining: None,
+                };
+            }
+            let text = resp.text().await.unwrap_or_default();
+            return CloneAttemptOutcome::Fatal(format!(
+                "project clone refused ({status}): {}",
+                text.trim_end()
+            ));
         }
+        drive_clone_ndjson(resp.bytes_stream(), target).await
     }
 
     /// RESUMABLE export (`POST /api/project-export?resumable=<dir_name>`, `Project·Admin` on the target):
@@ -1303,12 +1675,18 @@ impl ControlPlane {
     /// [`MigrationReport`](boatramp_core::sql::MigrationReport) with `failed` set — returned
     /// as `Ok` so the caller can show which step failed and exit non-zero. A bundle/ledger
     /// error (`400`/`409`/`501`/`503`) is surfaced verbatim as [`ClientError::Refused`].
+    ///
+    /// A still-provisioning managed backend answers a retryable `503` + `Retry-After`; `wait`
+    /// bounds how long to wait on it (via the shared [`crate::managed_wait`] helper) before
+    /// surfacing it, so a cold-start migration blocks until the DB is ready rather than failing
+    /// immediately.
     pub async fn migrate_trigger(
         &self,
         db: &str,
         verb: &str,
         bundle: &str,
         up_to: Option<&str>,
+        wait: crate::managed_wait::WaitPolicy,
     ) -> Result<boatramp_core::sql::MigrationReport> {
         let seg = project_seg(&self.project, "migrate");
         let Self {
@@ -1316,11 +1694,12 @@ impl ControlPlane {
             base: server,
             ..
         } = self;
-        let resp = client
-            .post(format!("{server}/api/{seg}/{db}/{verb}"))
-            .json(&serde_json::json!({ "bundle": bundle, "up_to": up_to }))
-            .send()
-            .await?;
+        let url = format!("{server}/api/{seg}/{db}/{verb}");
+        let body = serde_json::json!({ "bundle": bundle, "up_to": up_to });
+        let resp = crate::managed_wait::send_with_ready_wait(wait, || {
+            client.post(url.as_str()).json(&body).send()
+        })
+        .await?;
         let status = resp.status();
         // 200 = clean; 422 = a step failed but the body is still a full report (halted at
         // the failing step, prefix applied). Both carry a `MigrationReport` to render.
@@ -1328,8 +1707,15 @@ impl ControlPlane {
             Ok(resp.json().await?)
         } else {
             let body = resp.text().await.unwrap_or_default();
+            // A `503` after the wait budget was spent is the still-provisioning case — hint the
+            // cure (raise the wait) rather than reading like a terminal refusal.
+            let hint = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                " — the managed database is still provisioning; retry or raise `--wait-ready-secs`"
+            } else {
+                ""
+            };
             Err(ClientError::Refused(format!(
-                "schema migrate {verb} refused ({status}): {}",
+                "schema migrate {verb} refused ({status}){hint}: {}",
                 body.trim()
             )))
         }
@@ -1526,6 +1912,83 @@ impl ControlPlane {
             .await?)
     }
 
+    // ---- selective-sync control-plane KV strata (PLAN-project-sync) --------
+    //
+    // The per-stratum, project-scoped admin KV transport `project sync` uses to carry the
+    // NON-SECRET control-plane strata (settings / graphql / history) it could not before. Both
+    // verbs are `Project·Admin` on this ControlPlane's project (the dest token on `self`, or the
+    // SOURCE node's forwarded Project-Admin token when `self` is a cross-node source client).
+
+    /// SOURCE read: fetch this project's `piece` KV slice
+    /// (`GET /api/project-kv-stratum?project=<p>&piece=<piece>`). Returns the opaque wire entries
+    /// (key + base64 value); the CLI relays them to the dest WITHOUT decoding. A server refusal
+    /// (a non-carryable piece, a scope guard, a degraded read) surfaces as a [`ClientError`]
+    /// carrying the server's reason.
+    pub async fn get_kv_stratum(&self, piece: &str) -> Result<Vec<KvStratumEntry>> {
+        let Self {
+            http: client,
+            base: server,
+            project,
+            ..
+        } = self;
+        let resp = client
+            .get(format!("{server}/api/project-kv-stratum"))
+            .query(&[("project", project.as_str()), ("piece", piece)])
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Refused(format!(
+                "kv-stratum read of `{piece}` for project `{project}` refused ({status}): {}",
+                text.trim_end()
+            )));
+        }
+        let body: KvStratumReadBody = resp.json().await?;
+        Ok(body.entries)
+    }
+
+    /// DEST write: land a `piece` KV slice on this project
+    /// (`POST /api/project-kv-stratum?project=<p>&piece=<piece>`). `source_project` re-keys the
+    /// leading segment (a no-op for a same-name sync); `exclude_prefixes` are the engine's
+    /// coherence excludes. The server STRUCTURALLY re-validates every key against the target's own
+    /// piece prefixes and applies the history→siteconfig dependency, so the returned
+    /// [`KvStratumWriteOutcome`] reports what landed + what was skipped. A run-level refusal (a
+    /// scope-guard rejection, a write failure) surfaces as a [`ClientError`].
+    pub async fn put_kv_stratum(
+        &self,
+        piece: &str,
+        source_project: &str,
+        exclude_prefixes: &[String],
+        entries: &[KvStratumEntry],
+    ) -> Result<KvStratumWriteOutcome> {
+        let Self {
+            http: client,
+            base: server,
+            project,
+            ..
+        } = self;
+        let resp = client
+            .post(format!("{server}/api/project-kv-stratum"))
+            .query(&[("project", project.as_str()), ("piece", piece)])
+            .json(&KvStratumWriteBody {
+                source_project,
+                exclude_prefixes,
+                entries,
+            })
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Refused(format!(
+                "kv-stratum write of `{piece}` to project `{project}` refused ({status}): {}",
+                text.trim_end()
+            )));
+        }
+        Ok(resp.json().await?)
+    }
+
     /// Fetch the read-only status view of a declared managed database
     /// (`GET /api/{seg}/databases/{name}/status`) — the declaration + derived server
     /// workload handle. Never returns a secret.
@@ -1665,6 +2128,51 @@ impl ControlPlane {
         ))
     }
 
+    /// HARD-DROP a managed database (`DELETE /api/{seg}/databases/{name}?confirm={name}`).
+    /// `Project·Admin`. IRREVERSIBLE: the explicit operator teardown / orphan-recovery verb. The
+    /// `?confirm={name}` echoes the name as the server's typed confirmation guard. With
+    /// `orphan = true` adds `?orphan=true` — the UNDECLARED-ORPHAN recovery path that hard-drops the
+    /// derived database even when no binding is declared (the derivation is reconstructed server-side
+    /// from `(project, name)`, never a raw name). Returns the derived PHYSICAL database name the
+    /// server dropped (for operator confirmation).
+    pub async fn drop_database(&self, name: &str, orphan: bool) -> Result<(String, Vec<String>)> {
+        let seg = project_seg(&self.project, "databases");
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        let mut query: Vec<(&str, &str)> = vec![("confirm", name)];
+        if orphan {
+            query.push(("orphan", "true"));
+        }
+        let v: serde_json::Value = client
+            .delete(format!("{server}/api/{seg}/{name}"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let physical = v
+            .get("physical")
+            .and_then(|p| p.as_str())
+            .unwrap_or(name)
+            .to_string();
+        // Per-tenant roles the server deliberately LEFT (shared with a live sibling binding) — a
+        // data-loss-safety fail-safe; absent on the clean path.
+        let retained_roles = v
+            .get("retained_roles")
+            .and_then(|r| r.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((physical, retained_roles))
+    }
+
     /// Clear the project's tenancy schema (revert to legacy `Uniform` scoping).
     pub async fn clear_project_tenancy(&self) -> Result<()> {
         let seg = project_seg(&self.project, "tenancy");
@@ -1752,8 +2260,11 @@ impl ControlPlane {
             .await?)
     }
 
-    /// Drop a host's ownership challenge (when detaching the host).
-    pub async fn remove_domain_verification(&self, site: &str, host: &str) -> Result<()> {
+    /// Detach a host from a site (`DELETE .../domains/{host}`): the server atomically clears it from
+    /// routing AND drops its verification record under one lock (backs `boatramp domain rm`), so a
+    /// still-verified host can't be silently re-preserved by the config write (which a cooperative
+    /// apply deliberately does for an omitted-but-verified host).
+    pub async fn detach_domain(&self, site: &str, host: &str) -> Result<()> {
         let seg = self.sites_seg();
         let Self {
             http: client,
@@ -1762,7 +2273,7 @@ impl ControlPlane {
         } = self;
         client
             .delete(format!(
-                "{server}/api/{seg}/{site}/domains/{}/verification",
+                "{server}/api/{seg}/{site}/domains/{}",
                 host_segment(host)
             ))
             .send()
@@ -2280,8 +2791,42 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// DESTRUCTIVELY purge an ungrouped WORK-QUEUE topic (`POST …/_boatramp/queue/purge`): drop every
+    /// live record + its payloads + the ready marker, the recovery primitive for a work-queue topic
+    /// with no consumer. Returns the number of records purged. NOT the dead-letter store (that is
+    /// `dlq`) nor any grouped state. Gated `Site·Write` (site scope) / `Project·Admin` (bus scope).
+    pub async fn purge_work_queue(&self, scope: OpScope<'_>, topic: &str) -> Result<usize> {
+        let url = self.op_url(scope, "queue/purge");
+        let client = &self.http;
+        #[derive(Serialize)]
+        struct Request<'a> {
+            topic: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            alias: Option<&'a str>,
+        }
+        #[derive(Deserialize)]
+        struct PurgeResponse {
+            #[allow(dead_code)]
+            ok: bool,
+            purged: usize,
+        }
+        let resp: PurgeResponse = client
+            .post(url)
+            .json(&Request {
+                topic,
+                alias: scope.alias(),
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp.purged)
+    }
+
     /// Set a topic's per-topic operator flow-control policy (`POST …/_boatramp/queue/policy`,
     /// v0.4.24). Each cap is optional (`None` = uncapped on that axis).
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_topic_policy(
         &self,
         scope: OpScope<'_>,
@@ -2289,6 +2834,8 @@ impl ControlPlane {
         max_depth: Option<usize>,
         max_rate_per_sec: Option<u32>,
         max_unflushed: Option<usize>,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
     ) -> Result<()> {
         let url = self.op_url(scope, "queue/policy");
         let client = &self.http;
@@ -2303,6 +2850,10 @@ impl ControlPlane {
             max_rate_per_sec: Option<u32>,
             #[serde(skip_serializing_if = "Option::is_none")]
             max_unflushed: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            retention_ms: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            retention_bytes: Option<u64>,
         }
         client
             .post(url)
@@ -2312,6 +2863,8 @@ impl ControlPlane {
                 max_depth,
                 max_rate_per_sec,
                 max_unflushed,
+                retention_ms,
+                retention_bytes,
             })
             .send()
             .await?
@@ -2901,6 +3454,39 @@ impl ControlPlane {
 mod tests {
     use super::*;
 
+    /// Stage 5 — the CLI's channel-bind identity is **provably the token's `cnf`**:
+    /// the Ed25519 TLS client identity built from `BOATRAMP_TOKEN_HOLDER_KEY`'s seed
+    /// presents an SPKI whose 32-byte key equals the holder's public key, so a server
+    /// binding `presented client key == cnf` accepts the channel. An ES256 or
+    /// malformed holder yields no seed (the CLI then pins the server with no client
+    /// cert — fail-safe, DPoP still binds).
+    #[test]
+    fn ed25519_holder_seed_builds_the_matching_tls_client_identity() {
+        use boatramp_core::cose::{LocalSigner, Signer, TokenAlg};
+        let holder = LocalSigner::generate(TokenAlg::Ed25519);
+        let seed = ed25519_seed_from_holder_hex(&holder.private_hex())
+            .expect("an ed25519 holder yields a 32-byte seed");
+        let identity = boatramp_rpktls::RpkIdentity::from_ed25519_seed(&seed).unwrap();
+        // The presented TLS identity's SPKI (44-byte Ed25519 SPKI) carries exactly the
+        // holder's raw public key in its 32-byte tail — i.e. the token's `cnf`.
+        let spki = identity.public_key();
+        assert_eq!(spki.len(), 44);
+        let cnf_hex = holder.public_key().to_hex();
+        let raw = cnf_hex.strip_prefix("ed25519:").unwrap();
+        assert_eq!(
+            hex::encode(&spki[12..]),
+            raw,
+            "the presented TLS client key must equal the token's cnf"
+        );
+        // An ES256 holder is not RPK-presentable → no seed (server-auth pin only).
+        let es = LocalSigner::generate(TokenAlg::Es256);
+        assert!(ed25519_seed_from_holder_hex(&es.private_hex()).is_none());
+        // Malformed holder specs yield None (no client cert; never a panic).
+        assert!(ed25519_seed_from_holder_hex("ed25519:zz").is_none());
+        assert!(ed25519_seed_from_holder_hex("ed25519:00").is_none());
+        assert!(ed25519_seed_from_holder_hex("not-a-key").is_none());
+    }
+
     #[test]
     fn blob_hash_detection_is_exact() {
         let hash = "a".repeat(64);
@@ -3048,6 +3634,359 @@ mod tests {
             resp.status(),
             reqwest::StatusCode::UNAUTHORIZED,
             "wrong-origin proof → 401"
+        );
+    }
+
+    /// Reproduce-first for the `project migrate` trigger path: a managed backend that answers
+    /// not-ready (`503` + `Retry-After`) twice, then returns a clean `MigrationReport` — the
+    /// trigger must BLOCK on the shared readiness wait, then succeed once ready (3 attempts). A
+    /// `no_wait` policy against an always-not-ready route fails FAST (one attempt) with the hint.
+    /// (MUTATION PROOF: drop the wait in `managed_wait::send_with_ready_wait` and the waits-then-
+    /// succeeds case fails on the first 503.)
+    #[tokio::test]
+    async fn migrate_trigger_waits_through_pending_then_succeeds() {
+        use axum::response::IntoResponse;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let apply_hits = Arc::new(AtomicUsize::new(0));
+        let apply_route = Arc::clone(&apply_hits);
+        let dryrun_hits = Arc::new(AtomicUsize::new(0));
+        let dryrun_route = Arc::clone(&dryrun_hits);
+
+        let app = axum::Router::new()
+            .route(
+                "/api/migrate/appdb/apply",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&apply_route);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            (
+                                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                                [(axum::http::header::RETRY_AFTER, "0")],
+                                "managed database not ready\n",
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                reqwest::StatusCode::OK,
+                                r#"{"newly_applied":[],"already_applied":[],"pending":[],"failed":null}"#,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/migrate/appdb/dry-run",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&dryrun_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                            [(axum::http::header::RETRY_AFTER, "0")],
+                            "managed database not ready\n",
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cp = ControlPlane::new(
+            format!("http://127.0.0.1:{}", addr.port()),
+            build_client(None, None, None, None),
+            boatramp_core::project::DEFAULT_PROJECT.into(),
+        );
+
+        // Waits through two not-ready answers, then applies.
+        let report = cp
+            .migrate_trigger(
+                "appdb",
+                "apply",
+                &"a".repeat(64),
+                None,
+                crate::managed_wait::WaitPolicy::new(std::time::Duration::from_secs(10)),
+            )
+            .await
+            .expect("the migrate trigger waits then succeeds");
+        assert!(report.newly_applied.is_empty());
+        assert_eq!(
+            apply_hits.load(Ordering::SeqCst),
+            3,
+            "two not-ready attempts, then the applied one"
+        );
+
+        // `no_wait` surfaces the not-ready 503 immediately (one attempt) with the cure hint.
+        let err = cp
+            .migrate_trigger(
+                "appdb",
+                "dry-run",
+                &"a".repeat(64),
+                None,
+                crate::managed_wait::WaitPolicy::no_wait(),
+            )
+            .await
+            .expect_err("no_wait fails fast on a not-ready backend");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--wait-ready-secs"),
+            "the refusal hints the wait cure: {msg}"
+        );
+        assert_eq!(
+            dryrun_hits.load(Ordering::SeqCst),
+            1,
+            "no_wait makes exactly one attempt"
+        );
+    }
+
+    // ---- clone/from long-transfer resilience (the v0.65 `error decoding response body` fix) ----
+
+    /// The stream-driver classifies each terminal shape correctly. The LOAD-BEARING case is the
+    /// severed mid-stream body — the reported `error decoding response body` — which must be a
+    /// RESUMABLE `Interrupted` (carrying the blobs-still-to-transfer the plan observed), NOT a fatal
+    /// error. Pre-fix, the same `chunk?` turned this into `ClientError::Http(..)` and failed the
+    /// whole clone.
+    #[tokio::test]
+    async fn drive_clone_ndjson_classifies_a_severed_stream_as_resumable() {
+        use boatramp_core::project_export::{CloneEvent, ClonePlan, ImportReport};
+
+        let plan = ClonePlan {
+            source_project: "src".into(),
+            target_project: "dst".into(),
+            blobs_total: 10,
+            blobs_present: 0,
+            blobs_to_transfer: 10,
+            ..Default::default()
+        };
+        let plan_line = format!(
+            "{}\n",
+            serde_json::to_string(&CloneEvent::Plan(plan)).unwrap()
+        );
+        let report_line = format!(
+            "{}\n",
+            serde_json::to_string(&CloneEvent::Report(ImportReport {
+                blobs: 10,
+                ..Default::default()
+            }))
+            .unwrap()
+        );
+
+        // A complete stream (plan + terminal report) converges to Applied.
+        let full = futures::stream::iter(vec![
+            Ok::<Vec<u8>, std::io::Error>(plan_line.clone().into_bytes()),
+            Ok(report_line.into_bytes()),
+        ]);
+        match drive_clone_ndjson(full, "dst").await {
+            CloneAttemptOutcome::Applied { report, .. } => assert_eq!(report.blobs, 10),
+            other => panic!("a complete stream must be Applied, got {other:?}"),
+        }
+
+        // A transport error mid-stream (`error decoding response body`) is a RESUMABLE Interrupted
+        // carrying the blobs still to transfer — the exact bug shape.
+        let severed = futures::stream::iter(vec![
+            Ok::<Vec<u8>, std::io::Error>(plan_line.clone().into_bytes()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "error decoding response body",
+            )),
+        ]);
+        match drive_clone_ndjson(severed, "dst").await {
+            CloneAttemptOutcome::Interrupted { remaining, .. } => assert_eq!(remaining, Some(10)),
+            other => panic!("a severed stream must be a resumable Interrupted, got {other:?}"),
+        }
+
+        // A clean end BEFORE the terminal report is ALSO a resumable Interrupted (truncated).
+        let truncated = futures::stream::iter(vec![Ok::<Vec<u8>, std::io::Error>(
+            plan_line.clone().into_bytes(),
+        )]);
+        match drive_clone_ndjson(truncated, "dst").await {
+            CloneAttemptOutcome::Interrupted { remaining, .. } => assert_eq!(remaining, Some(10)),
+            other => panic!("a truncated stream must be a resumable Interrupted, got {other:?}"),
+        }
+
+        // A terminal Error event is a REAL failure (Fatal) — never retried.
+        let errored = futures::stream::iter(vec![
+            Ok::<Vec<u8>, std::io::Error>(plan_line.into_bytes()),
+            Ok(format!(
+                "{}\n",
+                serde_json::to_string(&CloneEvent::Error {
+                    message: "restore blew up".into()
+                })
+                .unwrap()
+            )
+            .into_bytes()),
+        ]);
+        match drive_clone_ndjson(errored, "dst").await {
+            CloneAttemptOutcome::Fatal(m) => assert!(m.contains("restore blew up"), "{m}"),
+            other => panic!("a terminal Error event must be Fatal, got {other:?}"),
+        }
+    }
+
+    /// The give-up policy abandons a transfer ONLY after the stall budget of consecutive
+    /// NO-progress interruptions — a transfer that keeps shrinking its remaining-to-transfer is
+    /// resumed indefinitely.
+    #[test]
+    fn clone_resume_step_gives_up_only_without_progress() {
+        // No forward progress (same `remaining` every attempt) → stall climbs to the cap → give up.
+        let mut stall = 0u32;
+        let mut best = Some(100usize);
+        let mut gave_up = false;
+        for _ in 0..CLONE_RESUME_MAX_STALLED_ATTEMPTS {
+            let (s, b, g) = clone_resume_step(stall, best, Some(100));
+            stall = s;
+            best = b;
+            gave_up = g;
+        }
+        assert!(
+            gave_up,
+            "a stuck transfer must give up after {CLONE_RESUME_MAX_STALLED_ATTEMPTS} no-progress tries"
+        );
+
+        // Forward progress (shrinking `remaining`) resets the stall every time → never gives up,
+        // even across far more interruptions than the cap.
+        let mut stall = 0u32;
+        let mut best = None;
+        let mut remaining = 1000usize;
+        for _ in 0..(CLONE_RESUME_MAX_STALLED_ATTEMPTS * 3) {
+            remaining = remaining.saturating_sub(10);
+            let (s, b, g) = clone_resume_step(stall, best, Some(remaining));
+            stall = s;
+            best = b;
+            assert!(
+                !g,
+                "a progressing transfer must never give up (remaining={remaining}, stall={stall})"
+            );
+        }
+        assert_eq!(stall, 0, "forward progress keeps the stall counter at zero");
+    }
+
+    /// END-TO-END through the REAL `project_clone_from` + `reqwest`: a mock `/clone/from` node whose
+    /// FIRST response is severed mid-stream (the bug's `error decoding response body`) and whose
+    /// second completes. The client must RE-ISSUE and converge to `Applied` — pre-fix it failed the
+    /// whole clone on the first severed body.
+    #[tokio::test]
+    async fn project_clone_from_resumes_after_a_severed_stream() {
+        use axum::response::IntoResponse;
+        use boatramp_core::project_export::{CloneEvent, ClonePlan, ImportReport, ManagedRestore};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let count = Arc::new(AtomicUsize::new(0));
+
+        async fn handler(
+            axum::extract::State(count): axum::extract::State<Arc<AtomicUsize>>,
+            _req: axum::extract::Request,
+        ) -> axum::response::Response {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Attempt 1: plan + a heartbeat, then SEVER the body mid-stream (no terminal report).
+                let plan = ClonePlan {
+                    source_project: "src".into(),
+                    target_project: "dst".into(),
+                    blobs_total: 10,
+                    blobs_present: 0,
+                    blobs_to_transfer: 10,
+                    ..Default::default()
+                };
+                let lines = vec![
+                    Ok::<Vec<u8>, std::io::Error>(
+                        format!(
+                            "{}\n",
+                            serde_json::to_string(&CloneEvent::Plan(plan)).unwrap()
+                        )
+                        .into_bytes(),
+                    ),
+                    Ok(format!(
+                        "{}\n",
+                        serde_json::to_string(&CloneEvent::Progress {
+                            bytes_transferred: 1,
+                            elapsed_secs: 0,
+                        })
+                        .unwrap()
+                    )
+                    .into_bytes()),
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "severed mid-transfer",
+                    )),
+                ];
+                let mut resp =
+                    axum::body::Body::from_stream(futures::stream::iter(lines)).into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/x-ndjson"),
+                );
+                resp
+            } else {
+                // Resume attempt: the diff shows forward progress (7 present) and the stream completes.
+                let plan = ClonePlan {
+                    source_project: "src".into(),
+                    target_project: "dst".into(),
+                    blobs_total: 10,
+                    blobs_present: 7,
+                    blobs_to_transfer: 3,
+                    ..Default::default()
+                };
+                let report = ImportReport {
+                    blobs: 3,
+                    ..Default::default()
+                };
+                format!(
+                    "{}\n{}\n",
+                    serde_json::to_string(&CloneEvent::Plan(plan)).unwrap(),
+                    serde_json::to_string(&CloneEvent::Report(report)).unwrap(),
+                )
+                .into_response()
+            }
+        }
+
+        let app = axum::Router::new()
+            .route(
+                "/api/projects/{target}/clone/from",
+                axum::routing::post(handler),
+            )
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let cp = ControlPlane::new(base.clone(), http_client(None), "dst".into());
+        let outcome = cp
+            .project_clone_from(
+                "dst",
+                &base,
+                Some("src"),
+                b"srctok",
+                true,  // apply
+                false, // verify
+                true,  // overwrite
+                false, // force
+                true,  // data_only
+                Some(ManagedRestore::ShadowSwap),
+                false, // skip_control_plane_kv
+                false, // drop_soft_deleted
+                MismatchFlags::default(),
+            )
+            .await
+            .expect("the clone must RESUME past the severed first attempt and converge to Applied");
+        match outcome {
+            CloneOutcome::Applied { report, .. } => assert_eq!(report.blobs, 3),
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "the client must re-issue the clone after the severed first attempt"
         );
     }
 }

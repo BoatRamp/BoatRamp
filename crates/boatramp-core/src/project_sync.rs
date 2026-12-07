@@ -172,6 +172,98 @@ pub fn piece_kv_strata(piece: Piece, project: ProjectRef<'_>) -> Vec<String> {
     }
 }
 
+/// Whether a `piece` may cross the **node-side selective-sync KV endpoint** (the per-stratum,
+/// project-scoped admin KV read/write that carries [`Piece::Settings`]/[`Piece::Graphql`]/
+/// [`Piece::History`] — and, under `--identity adopt`, the domain-proof stratum — between nodes).
+/// TRUE iff the piece governs a NON-SECRET control-plane KV stratum: the data-plane pieces
+/// ([`Piece::Pg`]/[`Piece::Blobs`]) govern no KV stratum, and [`Piece::Secrets`] is sealed under the
+/// source KEK and must NEVER cross this seam (it is dropped under `--identity fresh`; an
+/// `--identity adopt` installs the source KEK through the export identity container, never this KV
+/// endpoint). Derived from [`piece_kv_strata`] so the rule can never drift from the taxonomy.
+#[must_use]
+pub fn kv_stratum_is_endpoint_carryable(piece: Piece) -> bool {
+    piece != Piece::Secrets && !piece_kv_strata(piece, ProjectRef::new("_")).is_empty()
+}
+
+/// STRUCTURAL project + piece scoping for a selective-sync KV write — the fail-closed gate the
+/// node-side DEST endpoint applies to every incoming entry AFTER it has been re-keyed to the
+/// authenticated TARGET project ([`crate::project_export::rekey_entries_to_target`]) and BEFORE a
+/// byte is written. The STRICTER, piece-restricted sibling of
+/// [`enforce_target_scoped_kv`](crate::project_export::enforce_target_scoped_kv): where that admits
+/// any target-owned key (sealed secrets INCLUDED — correct for a full bundle restore), this admits
+/// ONLY keys under the named NON-SECRET piece's own [`piece_kv_strata`] prefixes for the target, so
+/// a crafted settings/graphql/history slice can never smuggle a sealed `secret/` key, another
+/// tenant's key, or a global routing/TLS key onto the destination.
+///
+/// Two fail-closed refusals, each naming the offending key:
+///   1. the `piece` is not [`kv_stratum_is_endpoint_carryable`] (pg/blobs/secrets) — the endpoint
+///      refuses the whole request; and
+///   2. ANY entry whose key is outside the target's `piece` prefixes — including (asserted
+///      explicitly, defence in depth) anything under [`sealed_secret_prefixes`].
+///
+/// The scope is built from the AUTHENTICATED `target` binding and the compile-time piece taxonomy,
+/// NEVER from a client-supplied key path — the tenancy lesson: scope is enforced structurally or
+/// refused, never by trusting a client string.
+pub fn enforce_stratum_scoped_kv(
+    entries: &[crate::kv::KvDumpEntry],
+    piece: Piece,
+    target: ProjectRef<'_>,
+) -> Result<(), String> {
+    if !kv_stratum_is_endpoint_carryable(piece) {
+        return Err(format!(
+            "selective-sync KV endpoint refused the `{}` piece: only non-secret control-plane KV \
+             strata (settings / graphql / history / sites / domains / databases) may cross — \
+             pg/blobs have no KV stratum, and secrets are sealed under the source KEK and never \
+             cross this seam",
+            piece.as_str()
+        ));
+    }
+    let allowed = piece_kv_strata(piece, target);
+    let sealed = sealed_secret_prefixes(target);
+    for e in entries {
+        // Defence in depth: a sealed-prefix key must NEVER be written here, even if some future
+        // piece's stratum ever overlapped the sealed set.
+        if sealed.iter().any(|s| e.key.starts_with(s.as_str())) {
+            return Err(format!(
+                "selective-sync KV write refused: entry {:?} lies under a sealed-secret prefix — \
+                 this endpoint must never write KEK-sealed material",
+                e.key
+            ));
+        }
+        if !allowed.iter().any(|p| e.key.starts_with(p.as_str())) {
+            return Err(format!(
+                "selective-sync KV write refused: entry {:?} is outside target project {target}'s \
+                 `{}` stratum prefixes after re-key — a crafted / foreign / cross-tenant key is \
+                 never written (structural project+piece scoping)",
+                e.key,
+                piece.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// For a HISTORY-piece key (`project/<target>/current/<site>`, `current-principal/<site>`, or
+/// `history/<site>`), the `<site>` segment it points at — the site whose content-addressed config
+/// body MUST already exist on the destination for the pointer to be coherent (PLAN dependency
+/// model: `current/`/`history/` → `siteconfig/<hash>`; a `current/<site>` for a site the dest has
+/// no config for would dangle). `None` for any key that is not one of those per-site pointers.
+/// Pure string parsing over the canonical key shapes so the DEST endpoint's skip-and-report
+/// coherence check (PLAN rule 3) is unit-testable without a KV store.
+#[must_use]
+pub fn history_key_site<'a>(key: &'a str, target: ProjectRef<'_>) -> Option<&'a str> {
+    for infix in ["current-principal/", "current/", "history/"] {
+        let pref = format!("project/{target}/{infix}");
+        if let Some(rest) = key.strip_prefix(&pref) {
+            let site = rest.split('/').next().unwrap_or("");
+            if !site.is_empty() {
+                return Some(site);
+            }
+        }
+    }
+    None
+}
+
 /// What `sync` does with a piece or a single project-owned item — the CLOSED classification
 /// vocabulary the preflight reports (PLAN semantics §1–3 + the taxonomy table's "On sync" column).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,14 +419,88 @@ pub struct SiteItem {
     pub db_bindings: Vec<String>,
 }
 
+/// The engine of a database binding, for the per-DB restore-feasibility classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DbEngine {
+    /// Postgres — restores via the atomic non-superuser shadow+swap (dedicated → chunked; Shared →
+    /// sidecar shadow+swap).
+    #[default]
+    Postgres,
+    /// MySQL — restores via the atomic non-superuser shadow+swap for EITHER tenancy (dedicated/Single
+    /// → the chunked arm; Shared → the sidecar shadow+swap, mirroring Postgres).
+    Mysql,
+    /// An engine a sync restore does not know how to shadow+swap.
+    Other,
+}
+
+/// One database in the SOURCE project's inventory — the inputs the per-DB restore-FEASIBILITY check
+/// needs. Deliberately abstract: HOW the engine / managed-ness / tenancy are extracted from the
+/// source is the caller's job, keeping the planner pure + fixture-seedable. NB: a declared managed
+/// DB (`list_databases` / `ApplyDatabase`) is DEFINITIONALLY `managed = true` — the CLI inventory
+/// cannot represent an external/BYO (`url_env`) binding today, so `managed = false` is reachable only
+/// from a fixture (the planner is complete; the real CLI feeds only managed DBs — see the feasibility
+/// classification in [`plan_sync`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbItem {
+    /// The binding name (how a guest reaches it + the `project/<p>/database/<name>` key segment).
+    pub name: String,
+    /// The engine (Postgres / MySQL).
+    pub engine: DbEngine,
+    /// Whether boatramp MANAGES this binding (provisions + seals the credential). `false` = an
+    /// EXTERNAL / bring-your-own-URL binding, which the non-superuser shadow+swap cannot restore (it
+    /// would run on the operator's OWN server — refused by `pg_shadow_plan`).
+    pub managed: bool,
+    /// Whether the tenant isolation is Shared (one server, per-tenant db + role) vs dedicated/Single.
+    pub shared: bool,
+}
+
+impl DbItem {
+    /// A managed, dedicated/Single Postgres binding (the common case the CLI produces).
+    #[must_use]
+    pub fn managed_pg(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            engine: DbEngine::Postgres,
+            managed: true,
+            shared: false,
+        }
+    }
+
+    /// Why this DB CANNOT be restored by a sync (so the preflight classifies it `Skip` with this
+    /// reason, surfaced by `--strict` + the skipped count) — or `None` when it is feasible
+    /// (restorable via the shadow+swap this fix routes managed members through). Managed pg AND
+    /// managed MySQL are feasible for EITHER tenancy (dedicated → the chunked shadow, Shared → the
+    /// sidecar shadow+swap); an external/BYO binding or an unknown engine is not.
+    #[must_use]
+    pub fn infeasible_reason(&self) -> Option<String> {
+        if !self.managed {
+            return Some(
+                "external / bring-your-own-URL binding — the non-superuser shadow+swap cannot run \
+                 on the operator's own server; provision + replicate it out of band"
+                    .to_string(),
+            );
+        }
+        match self.engine {
+            DbEngine::Other => {
+                Some("unsupported managed engine for a sync shadow+swap restore".to_string())
+            }
+            // Managed pg + managed MySQL both restore via the non-superuser shadow+swap for either
+            // tenancy (dedicated → chunked, Shared → the sidecar shadow+swap); only a non-managed
+            // (external/BYO) binding or an unknown engine is infeasible.
+            _ => None,
+        }
+    }
+}
+
 /// The SOURCE project's inventory the preflight classifies. Only the fields a given selection
 /// touches need be populated; an empty inventory yields a piece-level plan with no item rows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SyncInventory {
     /// The source's sites (for the [`Piece::Sites`] per-item classification).
     pub sites: Vec<SiteItem>,
-    /// The source's declared managed databases (for [`Piece::Databases`] + the site coherence check).
-    pub databases: Vec<String>,
+    /// The source's declared databases, with the per-DB metadata the restore-feasibility check needs
+    /// (for [`Piece::Databases`] + the site coherence check).
+    pub databases: Vec<DbItem>,
 }
 
 /// The DESTINATION's observed state — the precondition the preflight reports up front. `Absent`
@@ -364,6 +530,88 @@ pub enum DestPrecondition {
     CreateAndProvision,
     /// The destination exists — excluded pieces are preserved verbatim on it.
     Exists,
+}
+
+/// The data-plane clone request `project sync` issues for its managed-DB-contents + blobs transfer
+/// (the `clone --from` data-only path). Split out as a PURE decision so the cross-node gate can
+/// drive the EXACT choice the CLI executor makes (the fix is a change to [`data_clone_request`], and
+/// the gate exercises the real choice over the real wire rather than a hand-built `ExportOptions`).
+///
+/// The two orthogonal bundle descriptors it maps to on the wire:
+/// - `data_only` — the control-plane [`BundleScope`](crate::project_export::BundleScope) requested of
+///   the SOURCE (`true` ⇒ DataPlane; `false` ⇒ a FULL bundle carrying schema + the control-plane KV
+///   slice).
+/// - `managed_restore` — the managed-member [`ManagedRestore`](crate::project_export::ManagedRestore)
+///   mode; `None` ⇒ let the source apply the legacy coupling (`data_only → Overlay`, full →
+///   ShadowSwap) — exactly what a PRE-v0.59.1 source does with the field it does not understand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataCloneRequest {
+    /// Request a `--data-only` (DataPlane-scope) clone of the SOURCE (`true`) vs a FULL bundle
+    /// (`false`). A full bundle also carries the control-plane KV slice (the target re-keys +
+    /// tenant-enforces + strips system-principal markers + mints a FRESH identity on restore).
+    pub data_only: bool,
+    /// The managed-restore MODE to request of the source (orthogonal to `data_only`); `None` ⇒ the
+    /// source's own legacy coupling decides it.
+    pub managed_restore: Option<crate::project_export::ManagedRestore>,
+    /// Overlay a non-empty control-plane KV destination on import (`kv_dump` commingle override).
+    /// With the data-plane-only clamp below the control-plane KV member is skipped entirely, so this
+    /// is `false` on the sync paths; retained for completeness of the request shape.
+    pub force: bool,
+    /// DATA-PLANE-ONLY CLAMP on import: apply the managed-DB (+ blob/libsql) members of the full
+    /// bundle but SKIP its control-plane KV slice — so a FULL bundle lands the managed DATA
+    /// source-version-independently WITHOUT carrying the source's control-plane slice (whose domain
+    /// layer must NOT cross a `--identity fresh` sync; the selective `carry_kv_stratum` carries the
+    /// control plane under sync's strict contract instead). Set on the ABSENT-dest path.
+    pub skip_control_plane_kv: bool,
+}
+
+/// Decide the data-plane clone request `project sync` issues, given whether the managed destination
+/// is ABSENT/fresh (env-replication — the dest project does not exist yet and sync will create +
+/// provision it) vs an EXISTING populated dest (incremental mirror).
+///
+/// This is the SOURCE-VERSION-INDEPENDENCE seam. A PRE-v0.59.1 source silently drops the
+/// `managed_restore` query param, so a `data_only=true` request degrades to a schema-less Overlay the
+/// v0.59.1+ target then correctly REFUSES for a managed binding (`RefuseManagedDataOnly`) — breaking a
+/// clone FROM an older prod into a fresh env. This is where that is fixed.
+///
+/// - **ABSENT/fresh managed dest** → a FULL bundle (`data_only=false`, legacy-coupled ShadowSwap via
+///   `None`) WITH the data-plane-only CLAMP (`skip_control_plane_kv`). A full bundle is understood by
+///   ANY source version (it is exactly construens's proven `--force` full-bundle recovery path): it
+///   carries schema+data and the target provisions + restores the managed member via the SAME safe
+///   non-superuser shadow+swap. Crucially this does NOT depend on the source honouring
+///   `managed_restore`, so a pre-v0.59.1 source works. The CLAMP then makes the target apply ONLY the
+///   managed-DB (+ blob/libsql) members and SKIP the full bundle's control-plane KV slice — so the
+///   source's DOMAIN layer (`domainverify`/`alias`/the `SiteConfig.domains` field) never lands on the
+///   fresh target (construens acceptance bar D: dest keeps its own domains, ZERO source-domain carry,
+///   `--identity fresh`). The control plane is carried by the SELECTIVE `carry_kv_stratum` instead
+///   (which honours `--exclude-domains`, drops `domainverify`/`alias`, and rewrites the `domains`
+///   field under fresh). So `force` is unnecessary (the KV member is skipped) and left `false`.
+/// - **EXISTING managed dest** → DataPlane + explicit ShadowSwap (the v0.59.1 shape), so an
+///   incremental mirror into a populated dest lands the managed delta WITHOUT dragging in the
+///   control-plane slice. This path needs a v0.59.1+ source; against an older source it degrades to a
+///   refused Overlay, which the import now reports as a clear VERSION SKEW (see `restore_member`).
+#[must_use]
+pub fn data_clone_request(dest_absent: bool) -> DataCloneRequest {
+    use crate::project_export::ManagedRestore;
+    if dest_absent {
+        // Source-version-independent: a FULL bundle (understood by every source version) with the
+        // data-plane-only clamp, so the managed DATA lands but the control-plane slice does NOT.
+        DataCloneRequest {
+            data_only: false,
+            managed_restore: None,
+            force: false,
+            skip_control_plane_kv: true,
+        }
+    } else {
+        // v0.59.1 incremental-mirror shape: DataPlane scope + an explicit ShadowSwap managed dump.
+        // (A DataPlane bundle carries no control-plane KV member, so the clamp is moot here.)
+        DataCloneRequest {
+            data_only: true,
+            managed_restore: Some(ManagedRestore::ShadowSwap),
+            force: false,
+            skip_control_plane_kv: false,
+        }
+    }
 }
 
 /// How one piece is handled under the resolved selection.
@@ -558,13 +806,18 @@ pub fn plan_sync(
     let sites_included = selection.includes(Piece::Sites);
 
     // A DB is "present on the destination after this sync" iff it is already on the dest, OR this
-    // sync carries it (databases included, the source declares it, and it is not per-item excluded).
+    // sync carries it (databases included, the source declares it as a FEASIBLE restore, and it is
+    // not per-item excluded). An INFEASIBLE DB (external/BYO, an unknown engine, …) is NOT carried, so a
+    // site binding it is correctly judged incoherent (its reason surfaces on the DB row).
     let db_present_after = |name: &str| -> bool {
         if dest_dbs.contains(name) {
             return true;
         }
         databases_included
-            && inventory.databases.iter().any(|d| d == name)
+            && inventory
+                .databases
+                .iter()
+                .any(|d| d.name == name && d.infeasible_reason().is_none())
             && !selection.exclude_dbs.contains(name)
     };
 
@@ -625,17 +878,30 @@ pub fn plan_sync(
 
     if databases_included {
         for db in &inventory.databases {
-            if selection.exclude_dbs.contains(db) {
+            if selection.exclude_dbs.contains(&db.name) {
                 items.push(ItemPlan {
                     kind: ItemKind::Database,
-                    name: db.clone(),
+                    name: db.name.clone(),
                     disposition: Disposition::Drop,
                     reason: Some("dropped by --exclude-db".into()),
                 });
-            } else {
+            } else if let Some(reason) = db.infeasible_reason() {
+                // FEASIBILITY preflight (fail in the PLAN, not at apply): a DB whose restore the
+                // sync cannot perform (external/BYO binding, an unknown engine) is SKIPPED
+                // with its reason — surfaced by `--strict` + the skipped count, so the operator sees
+                // it up front rather than hitting the node's late apply-time refusal.
                 items.push(ItemPlan {
                     kind: ItemKind::Database,
-                    name: db.clone(),
+                    name: db.name.clone(),
+                    disposition: Disposition::Skip,
+                    reason: Some(reason),
+                });
+            } else {
+                // Feasible: a managed pg or MySQL of either tenancy (dedicated or Shared) — carried
+                // and restored via the provision + non-superuser shadow+swap.
+                items.push(ItemPlan {
+                    kind: ItemKind::Database,
+                    name: db.name.clone(),
                     disposition: Disposition::Carry,
                     reason: None,
                 });
@@ -732,6 +998,29 @@ pub enum SyncApplyError {
         /// The conflict detail (which host, held by whom).
         message: String,
     },
+    /// The destination cannot COHERENTLY accept this site config YET: its handlers reference
+    /// control-plane that this sync does not carry and the destination does not already have — a
+    /// handler `secrets` reference to a secret not sealed on the destination, or a handler that
+    /// points at a function not deployed there. The write seam
+    /// ([`SyncExecutor::write_dest_site_config`]) returns this INSTEAD of writing the config, so the
+    /// engine DEFERS the site: nothing is written for it, the already-landed data plane is left
+    /// untouched, and the operator finishes it with `deploy:apply` (which OWNS function deploy +
+    /// secret sealing). Under the default posture the engine CATCHES this and records a deferred
+    /// site (exit 0, "N deferred — run deploy:apply"); under `--strict` it refuses the whole run.
+    /// Distinct from [`Skip`](Self::DomainConflict)/incoherent-dependency because the data itself
+    /// synced fine and the config is coherent — it is only WAITING on a `deploy:apply` the operator
+    /// was going to run anyway (matching the `sync --exclude-sites` + `deploy:apply` workaround).
+    #[error(
+        "site `{site}` deferred — handler references not present on the destination: {}",
+        missing.join(", ")
+    )]
+    IncoherentSiteConfig {
+        /// The site whose config references control-plane absent from the destination.
+        site: String,
+        /// The missing references (e.g. `secret:STRIPE_KEY`, `function:resize`) — what `deploy:apply`
+        /// must supply before the config is coherent.
+        missing: Vec<String>,
+    },
     /// A `SiteConfig` rewrite / (de)serialize failure.
     #[error("site config rewrite failed: {0}")]
     Rewrite(String),
@@ -818,9 +1107,14 @@ pub trait SyncExecutor: Send {
     /// `site/`+`current/`, rebuild the routing index, enforce the host-uniqueness hijack guard
     /// ([`crate::deploy::DeployStore::set_site_config`]). MUST return
     /// [`SyncApplyError::DomainConflict`] when a carried host is already a LIVE owner in a different
-    /// project/site (the exclusive-domain guard). MUST be idempotent (same body ⇒ same hash ⇒
-    /// pointer no-op). Returns `true` iff the write actually CHANGED the destination (so the report
-    /// can distinguish a real carry from an idempotent no-op).
+    /// project/site (the exclusive-domain guard), and SHOULD return
+    /// [`SyncApplyError::IncoherentSiteConfig`] (WITHOUT writing) when the config's handlers
+    /// reference control-plane not present on the destination after this sync — a handler `secrets`
+    /// reference to a secret not sealed there, or a handler that points at a function not deployed
+    /// there — so the engine DEFERS the site to a subsequent `deploy:apply` instead of failing the
+    /// run after the data plane already landed. MUST be idempotent (same body ⇒ same hash ⇒ pointer
+    /// no-op). Returns `true` iff the write actually CHANGED the destination (so the report can
+    /// distinguish a real carry from an idempotent no-op).
     async fn write_dest_site_config(
         &mut self,
         site: &str,
@@ -837,6 +1131,24 @@ pub struct SkippedItem {
     /// The item name.
     pub name: String,
     /// Why it was skipped (incoherent dependency, or an exclusive-domain double-claim).
+    pub reason: String,
+}
+
+/// One site the apply DEFERRED (did not write) because its config is coherent + its data synced,
+/// but its handlers reference control-plane the destination does not have YET — a secret not sealed
+/// there, or a function not deployed there. The sync completes with **exit 0**; the operator runs
+/// `deploy:apply` (which owns function deploy + secret sealing) to finish the deferred configs. The
+/// destination's prior, coherent state for the site is left intact (never half-applied) — the same
+/// end-state as excluding the site (`sync --exclude-sites`) and letting a later `deploy:apply`
+/// apply it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredSite {
+    /// The site whose config write was deferred.
+    pub site: String,
+    /// The missing references that must exist on the destination first (e.g. `secret:STRIPE_KEY`,
+    /// `function:resize`) — exactly what a `deploy:apply` supplies.
+    pub missing: Vec<String>,
+    /// A human reason: which references are missing and how to finish (run `deploy:apply`).
     pub reason: String,
 }
 
@@ -865,6 +1177,10 @@ pub struct SyncApplyReport {
     pub unchanged: Vec<String>,
     /// Items SKIPPED (incoherent, or exclusive-domain) with reasons — never half-applied.
     pub skipped: Vec<SkippedItem>,
+    /// Site configs DEFERRED to a subsequent `deploy:apply` — their data synced fine, but their
+    /// handlers reference a secret not sealed / a function not deployed on the destination yet. The
+    /// sync still completes (exit 0); these wait for `deploy:apply`. Never half-applied.
+    pub deferred: Vec<DeferredSite>,
     /// Items explicitly dropped by a per-item `--exclude-site`/`--exclude-db`.
     pub dropped: Vec<String>,
     /// Whether identity was `fresh` (source-sealed secrets dropped).
@@ -889,6 +1205,36 @@ impl SyncApplyReport {
         !self.skipped.is_empty()
     }
 
+    /// How many site configs were DEFERRED to a `deploy:apply` (their data synced; their config
+    /// awaits function deploy / secret sealing). A non-zero count is NOT a failure — the sync
+    /// succeeded; the operator just finishes with `deploy:apply`.
+    #[must_use]
+    pub fn deferred_count(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// Whether the apply completed WITH deferred site configs (the distinct "exit 0, N deferred —
+    /// run deploy:apply" outcome).
+    #[must_use]
+    pub fn completed_with_deferrals(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// The operator-facing one-line summary of the deferral, or `None` when nothing was deferred:
+    /// `N site config(s) deferred — run deploy:apply to finish them: a, b`.
+    #[must_use]
+    pub fn deferred_summary(&self) -> Option<String> {
+        if self.deferred.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = self.deferred.iter().map(|d| d.site.as_str()).collect();
+        Some(format!(
+            "{} site config(s) deferred — run deploy:apply to finish them: {}",
+            self.deferred.len(),
+            names.join(", ")
+        ))
+    }
+
     /// Whether this apply changed NOTHING at the destination — every carried item was an idempotent
     /// no-op and nothing was created/transferred. The converged resync signal.
     #[must_use]
@@ -900,6 +1246,9 @@ impl SyncApplyReport {
             && self.databases_carried.is_empty()
             && self.sites_carried.is_empty()
             && self.sites_rewritten.is_empty()
+            // A deferral means a site config is WAITING on a `deploy:apply`; the run is not a
+            // "converged — nothing to do" no-op even if no bytes moved this time.
+            && self.deferred.is_empty()
     }
 }
 
@@ -956,7 +1305,7 @@ pub async fn apply_sync(
     // The site names the apply did NOT carry (skipped-or-dropped) — their `current/`/`alias/`
     // dependants must be excluded from the history/domains stratum carries so a carry never leaves a
     // pointer to a site body that was not written (coherence).
-    let uncarried_sites: BTreeSet<String> = plan
+    let mut uncarried_sites: BTreeSet<String> = plan
         .items
         .iter()
         .filter(|i| {
@@ -1075,6 +1424,41 @@ pub async fn apply_sync(
                         reason: format!("exclusive-domain conflict: {message}"),
                     });
                 }
+                Err(SyncApplyError::IncoherentSiteConfig { site, missing }) => {
+                    // The config is coherent + its data synced, but its handlers reference a secret
+                    // not sealed / a function not deployed on the destination YET. DEFER the config
+                    // (write NOTHING for this site — the dest's prior state is intact; the
+                    // already-landed data plane is untouched) and finish the run with exit 0, telling
+                    // the operator to run `deploy:apply` (which owns function deploy + secret
+                    // sealing). This is NOT a hard-fail: the sync succeeded; the config is WAITING.
+                    // `--strict` turns a deferral into an all-or-nothing refusal, like a skip.
+                    if plan.strict {
+                        return Err(SyncApplyError::StrictRefused {
+                            count: 1,
+                            detail: format!(
+                                "  - site `{site}`: handler references not present on the \
+                                 destination: {}",
+                                missing.join(", ")
+                            ),
+                        });
+                    }
+                    // Its `current/`/`alias/` dependants must NOT be carried (coherence — never
+                    // leave a pointer to a site body that was not written); exclude it from the
+                    // site-dependent strata carries below exactly as a skipped/dropped site is.
+                    uncarried_sites.insert(site.clone());
+                    let reason = format!(
+                        "handlers reference control-plane not present on the destination [{}] — a \
+                         secret not sealed or a function not deployed yet; the data synced and the \
+                         destination's prior state for this site is left intact. Run `deploy:apply` \
+                         (it owns function deploy + secret sealing) to finish it",
+                        missing.join(", ")
+                    );
+                    report.deferred.push(DeferredSite {
+                        site,
+                        missing,
+                        reason,
+                    });
+                }
                 Err(other) => return Err(other),
             }
         }
@@ -1173,6 +1557,44 @@ mod tests {
     }
 
     #[test]
+    fn data_clone_request_is_source_version_independent_for_a_fresh_dest() {
+        use crate::project_export::ManagedRestore;
+        // ABSENT/fresh managed dest → a FULL bundle understood by ANY source version (no dependence
+        // on the source honouring `managed_restore`), CLAMPED to data-plane-only so the control-plane
+        // slice (incl. the domain layer) does NOT carry.
+        let fresh = data_clone_request(true);
+        assert!(
+            !fresh.data_only,
+            "a fresh dest pulls a FULL bundle (data_only=false)"
+        );
+        assert_eq!(
+            fresh.managed_restore, None,
+            "a fresh dest lets the source's legacy coupling pick ShadowSwap (works on an old source)"
+        );
+        assert!(
+            fresh.skip_control_plane_kv,
+            "a fresh dest clamps the full bundle to data-plane-only — the control-plane slice (incl. \
+             the domain layer) must NOT carry; `carry_kv_stratum` carries it selectively instead"
+        );
+        assert!(
+            !fresh.force,
+            "the clamp skips the KV member, so no commingle override is needed"
+        );
+        // EXISTING dest → the v0.59.1 incremental shape: DataPlane + an explicit ShadowSwap, no clamp.
+        let existing = data_clone_request(false);
+        assert!(
+            existing.data_only,
+            "an existing dest keeps a DataPlane (no control-plane) clone"
+        );
+        assert_eq!(existing.managed_restore, Some(ManagedRestore::ShadowSwap));
+        assert!(!existing.force);
+        assert!(
+            !existing.skip_control_plane_kv,
+            "a DataPlane bundle carries no control-plane KV member, so the clamp is moot (false)"
+        );
+    }
+
+    #[test]
     fn piece_tokens_round_trip_and_all_is_complete() {
         assert_eq!(Piece::ALL.len(), 9);
         for p in Piece::ALL {
@@ -1258,6 +1680,110 @@ mod tests {
         assert!(piece_kv_strata(Piece::Blobs, pr).is_empty());
     }
 
+    /// Only non-secret KV-stratum pieces cross the node-side selective-sync endpoint: pg/blobs (no
+    /// stratum) and secrets (sealed under the source KEK) are refused; settings/graphql/history
+    /// (and sites/domains/databases) are carryable.
+    #[test]
+    fn kv_stratum_endpoint_carryability_excludes_data_plane_and_secrets() {
+        for p in [Piece::Settings, Piece::Graphql, Piece::History] {
+            assert!(kv_stratum_is_endpoint_carryable(p), "{p:?} must carry");
+        }
+        for p in [Piece::Pg, Piece::Blobs, Piece::Secrets] {
+            assert!(
+                !kv_stratum_is_endpoint_carryable(p),
+                "{p:?} must NOT cross the KV endpoint"
+            );
+        }
+    }
+
+    fn kv_entry(key: &str) -> crate::kv::KvDumpEntry {
+        crate::kv::KvDumpEntry {
+            key: key.to_string(),
+            value: b"v".to_vec(),
+            version: 1,
+        }
+    }
+
+    /// The DEST write gate admits ONLY keys under the named piece's own target prefixes, refusing a
+    /// sealed-secret key, another tenant's key, a global routing key, and a wrong-piece key — the
+    /// structural project+piece scoping, fail-closed with the offending key named.
+    #[test]
+    fn enforce_stratum_scoped_kv_admits_only_the_target_pieces_prefixes() {
+        let target = ProjectRef::new("acme");
+
+        // A legitimate settings slice (project/<p>/config/) passes.
+        assert!(
+            enforce_stratum_scoped_kv(
+                &[kv_entry("project/acme/config/tenancy")],
+                Piece::Settings,
+                target
+            )
+            .is_ok()
+        );
+        // A legitimate graphql slice (graphql/<p>/ + hapq/<p>/) passes.
+        assert!(
+            enforce_stratum_scoped_kv(
+                &[kv_entry("graphql/acme/web"), kv_entry("hapq/acme/abc123")],
+                Piece::Graphql,
+                target
+            )
+            .is_ok()
+        );
+
+        // A sealed secret smuggled into a settings slice is refused (defence in depth) …
+        let sealed = enforce_stratum_scoped_kv(
+            &[kv_entry("project/acme/secret/stripe")],
+            Piece::Settings,
+            target,
+        )
+        .expect_err("sealed refused");
+        assert!(sealed.contains("sealed-secret") && sealed.contains("project/acme/secret/stripe"));
+
+        // … another tenant's key is refused (cross-tenant) …
+        let foreign = enforce_stratum_scoped_kv(
+            &[kv_entry("project/globex/config/tenancy")],
+            Piece::Settings,
+            target,
+        )
+        .expect_err("cross-tenant refused");
+        assert!(foreign.contains("globex") && foreign.contains("structural"));
+
+        // … a global routing key is refused …
+        assert!(
+            enforce_stratum_scoped_kv(&[kv_entry("domain/acme.example")], Piece::Settings, target)
+                .is_err()
+        );
+
+        // … and a WRONG-piece key (graphql SDL offered under the settings piece) is refused.
+        assert!(
+            enforce_stratum_scoped_kv(&[kv_entry("graphql/acme/web")], Piece::Settings, target)
+                .is_err()
+        );
+
+        // pg/blobs/secrets pieces are refused outright (not carryable over this seam).
+        for p in [Piece::Pg, Piece::Blobs, Piece::Secrets] {
+            assert!(enforce_stratum_scoped_kv(&[], p, target).is_err(), "{p:?}");
+        }
+    }
+
+    /// The history-dependency site extractor recognises `current/`, `current-principal/` and
+    /// `history/` per-site pointers (and only those), returning the `<site>` leaf.
+    #[test]
+    fn history_key_site_extracts_the_site_for_the_dependency_check() {
+        let t = ProjectRef::new("acme");
+        assert_eq!(history_key_site("project/acme/current/web", t), Some("web"));
+        assert_eq!(
+            history_key_site("project/acme/current-principal/web", t),
+            Some("web")
+        );
+        assert_eq!(history_key_site("project/acme/history/web", t), Some("web"));
+        // Not a per-site history pointer.
+        assert_eq!(history_key_site("project/acme/config/x", t), None);
+        assert_eq!(history_key_site("project/acme/site/web", t), None);
+        // A foreign project never matches this target's infix.
+        assert_eq!(history_key_site("project/globex/current/web", t), None);
+    }
+
     #[test]
     fn piece_dispositions_follow_the_selection() {
         // sites+domains included → carry sites whole; secrets excluded → preserve.
@@ -1310,7 +1836,7 @@ mod tests {
                     db_bindings: vec!["ghostdb".into()],
                 },
             ],
-            databases: vec!["maindb".into()],
+            databases: vec![DbItem::managed_pg("maindb")],
         }
     }
 
@@ -1372,6 +1898,133 @@ mod tests {
         assert_eq!(legacy.disposition, Disposition::Carry);
         assert_eq!(plan.skipped_count(), 0);
         assert_eq!(plan.dest, DestPrecondition::Exists);
+    }
+
+    /// FEASIBILITY preflight (fail in the PLAN, in seconds): classify each carried DB by whether a
+    /// sync can restore it. A managed pg AND a managed MySQL are feasible for EITHER tenancy
+    /// (dedicated → chunked shadow, Shared → the sidecar shadow+swap) → Carry; an EXTERNAL/BYO
+    /// binding and an unknown engine are NOT → `Disposition::Skip` with a clear reason (so the
+    /// skipped count and `--strict` surface it rather than the node's late apply-time refusal). Pure
+    /// `plan_sync` over a seeded fixture — the real CLI inventory only ever carries managed DBs (BYO
+    /// is not representable in `list_databases`), but the planner is complete, so the external case
+    /// is exercised here from the fixture.
+    #[test]
+    fn plan_sync_classifies_db_restore_feasibility() {
+        let selection = sel(SelectionInput {
+            include: [Piece::Databases].into_iter().collect(),
+            identity_fresh: true,
+            ..Default::default()
+        });
+        let inventory = SyncInventory {
+            sites: vec![],
+            databases: vec![
+                // Feasible: managed pg dedicated.
+                DbItem::managed_pg("pg_dedicated"),
+                // Feasible: managed pg Shared (Shared pg restores via the sidecar shadow+swap).
+                DbItem {
+                    name: "pg_shared".into(),
+                    engine: DbEngine::Postgres,
+                    managed: true,
+                    shared: true,
+                },
+                // Feasible: managed MySQL dedicated (the chunked shadow arm).
+                DbItem {
+                    name: "my_dedicated".into(),
+                    engine: DbEngine::Mysql,
+                    managed: true,
+                    shared: false,
+                },
+                // Feasible: managed MySQL Shared (restores via the sidecar shadow+swap, like pg).
+                DbItem {
+                    name: "my_shared".into(),
+                    engine: DbEngine::Mysql,
+                    managed: true,
+                    shared: true,
+                },
+                // Infeasible: external / BYO binding (shadow+swap can't run on the operator's server).
+                DbItem {
+                    name: "byo".into(),
+                    engine: DbEngine::Postgres,
+                    managed: false,
+                    shared: false,
+                },
+            ],
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let disp = |name: &str| plan.items.iter().find(|i| i.name == name).unwrap();
+        assert_eq!(disp("pg_dedicated").disposition, Disposition::Carry);
+        assert_eq!(disp("pg_shared").disposition, Disposition::Carry);
+        assert_eq!(disp("my_dedicated").disposition, Disposition::Carry);
+        // Managed Shared MySQL now carries too (the sidecar shadow+swap, like Shared pg).
+        assert_eq!(disp("my_shared").disposition, Disposition::Carry);
+        // The ONE infeasible DB (external/BYO) is SKIPPED with a reason.
+        let byo = disp("byo");
+        assert_eq!(byo.disposition, Disposition::Skip);
+        assert!(byo.reason.as_deref().unwrap().contains("external"));
+        // Exactly the one infeasible DB is skipped; `--strict` would refuse the whole run.
+        assert_eq!(plan.skipped_count(), 1);
+        assert!(
+            sel(SelectionInput {
+                include: [Piece::Databases].into_iter().collect(),
+                identity_fresh: true,
+                strict: true,
+                ..Default::default()
+            })
+            .strict
+        );
+        let strict_plan = plan_sync(
+            &sel(SelectionInput {
+                include: [Piece::Databases].into_iter().collect(),
+                identity_fresh: true,
+                strict: true,
+                ..Default::default()
+            }),
+            &inventory,
+            &DestState::Absent,
+            "src",
+            "dst",
+        );
+        assert!(strict_plan.is_refused());
+    }
+
+    /// A SITE binding an INFEASIBLE database is itself incoherent — the DB won't land, so the site
+    /// would serve a dangling binding. The coherence check treats an infeasible (skipped) DB as
+    /// NOT-present-after, so the site skips too.
+    #[test]
+    fn plan_sync_site_binding_an_infeasible_db_skips() {
+        let selection = sel(SelectionInput {
+            include: [Piece::Sites, Piece::Databases, Piece::Domains]
+                .into_iter()
+                .collect(),
+            identity_fresh: true,
+            ..Default::default()
+        });
+        let inventory = SyncInventory {
+            sites: vec![SiteItem {
+                name: "web".into(),
+                has_domains: false,
+                db_bindings: vec!["byo".into()],
+            }],
+            databases: vec![DbItem {
+                name: "byo".into(),
+                engine: DbEngine::Postgres,
+                managed: false,
+                shared: false,
+            }],
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let web = plan
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Site && i.name == "web")
+            .unwrap();
+        assert_eq!(web.disposition, Disposition::Skip);
+        let byo = plan
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Database && i.name == "byo")
+            .unwrap();
+        assert_eq!(byo.disposition, Disposition::Skip);
     }
 
     #[test]
@@ -1438,6 +2091,10 @@ mod tests {
         /// Hosts already LIVE-owned by a DIFFERENT owner — carrying one is an exclusive-domain
         /// conflict (the write-time hijack guard).
         live_hosts_elsewhere: BTreeSet<String>,
+        /// Sites whose config the destination cannot coherently accept yet (handler references to a
+        /// secret not sealed / a function not deployed): site name → the missing references. Models
+        /// the real executor's pre-write coherence probe → [`SyncApplyError::IncoherentSiteConfig`].
+        incoherent_sites: BTreeMap<String, Vec<String>>,
         /// Target keyspace the engine asked a stratum carry to write — recorded for the tenancy
         /// assertion (every prefix must be target-owned).
         carried_prefixes: Vec<String>,
@@ -1516,6 +2173,16 @@ mod tests {
             site: &str,
             cfg: &SiteConfig,
         ) -> Result<bool, SyncApplyError> {
+            // Pre-write coherence probe (models the real executor): a site whose handlers reference
+            // control-plane the destination does not have yet DEFERS — nothing is written for it.
+            if let Some(missing) = self.incoherent_sites.get(site)
+                && !missing.is_empty()
+            {
+                return Err(SyncApplyError::IncoherentSiteConfig {
+                    site: site.to_string(),
+                    missing: missing.clone(),
+                });
+            }
             // Exclusive-domain hijack guard: refuse a carried host live-owned by another owner.
             for host in cfg.domains.exact_hosts() {
                 if self.live_hosts_elsewhere.contains(host) {
@@ -1596,7 +2263,7 @@ mod tests {
                 has_domains: true,
                 db_bindings: vec!["maindb".into()],
             }],
-            databases: vec!["maindb".into()],
+            databases: vec![DbItem::managed_pg("maindb")],
         };
         let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
         let mut exec = FakeExecutor {
@@ -1874,6 +2541,264 @@ mod tests {
             .expect_err("strict refuses up front");
         assert!(matches!(err, SyncApplyError::StrictRefused { .. }));
         assert!(!exec.dest_exists, "nothing provisioned on a strict refusal");
+    }
+
+    /// DEFER (sync-sites-defer): a site whose DATA synced fine but whose config references a secret
+    /// not sealed / a function not deployed on the destination is DEFERRED to a `deploy:apply` — NOT
+    /// a hard-fail after the data plane landed. The run completes (exit 0 ⇔ `apply_sync` returns
+    /// `Ok`), the data plane is intact, nothing is written for the site, and the deferral names the
+    /// missing references + points at `deploy:apply`. MUTATION WITNESS: revert the sites-loop
+    /// `IncoherentSiteConfig` arm to `return Err(other)` and this `.expect("…")` panics (the run
+    /// aborts with the error instead of deferring), so this gate BINDS the defer behavior.
+    #[tokio::test]
+    async fn apply_defers_an_incoherent_site_config_and_still_exits_ok() {
+        // pg (data) + sites + domains: the data plane transfers in step 2, the site in step 5.
+        let selection =
+            selection_apply(&[Piece::Pg, Piece::Sites, Piece::Domains], &[], &[], false);
+        let inventory = SyncInventory {
+            sites: vec![SiteItem {
+                name: "admin".into(),
+                has_domains: true,
+                db_bindings: vec![], // coherent at PLAN level (no dangling DB) — Carry, not Skip.
+            }],
+            ..Default::default()
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let mut exec = FakeExecutor {
+            source_sites: BTreeMap::from([("admin".into(), cfg_with("admin.example.com", true))]),
+            // The destination has neither the secret sealed nor the function deployed YET.
+            incoherent_sites: BTreeMap::from([(
+                "admin".to_string(),
+                vec![
+                    "secret:STRIPE_KEY".to_string(),
+                    "function:resize".to_string(),
+                ],
+            )]),
+            ..Default::default()
+        };
+        // Returns Ok — exit 0, NOT the pre-fix hard-fail. (If the arm is reverted, this panics.)
+        let report = apply_sync(&plan, &mut exec)
+            .await
+            .expect("apply ok (deferred)");
+
+        // The data plane LANDED (the whole point — the deferral must not roll it back).
+        assert!(report.dest_created, "absent dest created");
+        assert!(
+            report.pg_transferred,
+            "pg data transferred before the site deferred"
+        );
+        assert!(exec.pg_synced, "pg is on the destination");
+
+        // The site was DEFERRED, not written and not hard-failed.
+        assert_eq!(report.deferred_count(), 1);
+        assert!(report.sites_carried.is_empty() && report.sites_rewritten.is_empty());
+        assert!(
+            report.skipped.is_empty(),
+            "a defer is distinct from an incoherent skip"
+        );
+        let d = &report.deferred[0];
+        assert_eq!(d.site, "admin");
+        assert_eq!(d.missing, vec!["secret:STRIPE_KEY", "function:resize"]);
+        assert!(
+            d.reason.contains("deploy:apply"),
+            "the reason points at deploy:apply"
+        );
+        assert!(
+            !exec.dest_sites.contains_key("admin"),
+            "nothing written for the deferred site — the dest's prior state is intact"
+        );
+
+        // The operator-facing summary: exit-0, N deferred, names the sites + deploy:apply.
+        let summary = report.deferred_summary().expect("a deferral summary");
+        assert!(summary.contains("1 site config(s) deferred"), "{summary}");
+        assert!(
+            summary.contains("deploy:apply") && summary.contains("admin"),
+            "{summary}"
+        );
+        assert!(report.completed_with_deferrals());
+        assert!(!report.is_noop(), "data moved — not a converged no-op");
+
+        // HAND-OFF: once `deploy:apply` has sealed the secret + deployed the function (modelled by
+        // clearing the incoherence), a re-sync of the SAME plan now writes the config and defers
+        // nothing — the deferred config is left in a state the follow-up picks up.
+        exec.incoherent_sites.clear();
+        let _ = exec.take_writes();
+        let report2 = apply_sync(&plan, &mut exec).await.expect("resync ok");
+        assert!(
+            report2.deferred.is_empty(),
+            "nothing deferred after the refs exist"
+        );
+        assert_eq!(report2.sites_carried, vec!["admin".to_string()]);
+        assert!(
+            exec.dest_sites.contains_key("admin"),
+            "the config lands on the resync"
+        );
+    }
+
+    /// DEFER is PER-SITE: a coherent site in the same run is applied normally; only the incoherent
+    /// one defers. The deferred site's `current/`/`alias/` dependants are EXCLUDED from the
+    /// site-dependent strata carries (coherence — never a pointer to a body that was not written).
+    #[tokio::test]
+    async fn apply_defers_only_the_incoherent_site_and_excludes_its_dependants() {
+        let selection = selection_apply(
+            &[Piece::Sites, Piece::Domains, Piece::History],
+            &[],
+            &[],
+            false,
+        );
+        let inventory = SyncInventory {
+            sites: vec![
+                SiteItem {
+                    name: "web".into(),
+                    has_domains: true,
+                    db_bindings: vec![],
+                },
+                SiteItem {
+                    name: "admin".into(),
+                    has_domains: true,
+                    db_bindings: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let mut exec = FakeExecutor {
+            source_sites: BTreeMap::from([
+                ("web".into(), cfg_with("web.example.com", true)),
+                ("admin".into(), cfg_with("admin.example.com", true)),
+            ]),
+            incoherent_sites: BTreeMap::from([(
+                "admin".to_string(),
+                vec!["secret:API_KEY".to_string()],
+            )]),
+            ..Default::default()
+        };
+        let report = apply_sync(&plan, &mut exec).await.expect("apply ok");
+
+        // The coherent site applied; the incoherent one deferred.
+        assert_eq!(report.sites_carried, vec!["web".to_string()]);
+        assert_eq!(report.deferred_count(), 1);
+        assert_eq!(report.deferred[0].site, "admin");
+        assert!(exec.dest_sites.contains_key("web") && !exec.dest_sites.contains_key("admin"));
+
+        // The deferred site's `current/` pointer was EXCLUDED from the history stratum carry, and
+        // the carried site's was NOT — so no history pointer dangles at an un-written body.
+        assert!(
+            exec.excluded_prefixes
+                .iter()
+                .any(|p| p == "project/dst/current/admin"),
+            "deferred site's current/ excluded: {:?}",
+            exec.excluded_prefixes
+        );
+        assert!(
+            !exec
+                .excluded_prefixes
+                .iter()
+                .any(|p| p == "project/dst/current/web"),
+            "carried site's current/ not excluded"
+        );
+    }
+
+    /// DEFER covers UNDEPLOYED SUBGRAPHS, not only secrets: a site whose data synced and whose
+    /// secrets are all sealed BUT whose `handlers.graphql.subgraphs` names subgraphs not registered
+    /// on the destination defers the SAME way (one `IncoherentSiteConfig` path, `missing` naming the
+    /// `subgraph:<name>`s) and is named in the exit-0 summary. The engine is reference-agnostic — the
+    /// executor classifies which refs are missing — so this reuses the mechanism, no second path.
+    #[tokio::test]
+    async fn apply_defers_a_site_with_an_undeployed_subgraph() {
+        let selection = selection_apply(&[Piece::Sites, Piece::Domains], &[], &[], false);
+        let inventory = SyncInventory {
+            sites: vec![SiteItem {
+                name: "admin".into(),
+                has_domains: true,
+                db_bindings: vec![],
+            }],
+            ..Default::default()
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let mut exec = FakeExecutor {
+            source_sites: BTreeMap::from([("admin".into(), cfg_with("admin.example.com", true))]),
+            // Secrets all sealed; the gap is two unregistered subgraphs (construens's admin case).
+            incoherent_sites: BTreeMap::from([(
+                "admin".to_string(),
+                vec![
+                    "subgraph:pack-admin".to_string(),
+                    "subgraph:catalog".to_string(),
+                ],
+            )]),
+            ..Default::default()
+        };
+        let report = apply_sync(&plan, &mut exec)
+            .await
+            .expect("apply ok (deferred)");
+
+        assert_eq!(report.deferred_count(), 1);
+        let d = &report.deferred[0];
+        assert_eq!(d.site, "admin");
+        assert_eq!(d.missing, vec!["subgraph:pack-admin", "subgraph:catalog"]);
+        assert!(
+            !exec.dest_sites.contains_key("admin"),
+            "nothing written for the deferred site"
+        );
+        let summary = report.deferred_summary().expect("a deferral summary");
+        assert!(
+            summary.contains("deploy:apply") && summary.contains("admin"),
+            "{summary}"
+        );
+    }
+
+    /// NO-REGRESSION: a sync with NO incoherent configs defers nothing — every site applies and the
+    /// deferral surface stays empty.
+    #[tokio::test]
+    async fn apply_without_incoherence_defers_nothing() {
+        let selection =
+            selection_apply(&[Piece::Pg, Piece::Sites, Piece::Domains], &[], &[], false);
+        let inventory = SyncInventory {
+            sites: vec![SiteItem {
+                name: "web".into(),
+                has_domains: true,
+                db_bindings: vec![],
+            }],
+            ..Default::default()
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let mut exec = FakeExecutor {
+            source_sites: BTreeMap::from([("web".into(), cfg_with("web.example.com", true))]),
+            ..Default::default() // incoherent_sites empty
+        };
+        let report = apply_sync(&plan, &mut exec).await.expect("apply ok");
+        assert!(report.deferred.is_empty() && !report.completed_with_deferrals());
+        assert!(report.deferred_summary().is_none());
+        assert_eq!(report.sites_carried, vec!["web".to_string()]);
+        assert!(exec.dest_sites.contains_key("web"));
+    }
+
+    /// `--strict` turns a deferral into an all-or-nothing refusal (like a skip): the operator asked
+    /// for coherent-or-nothing, so a config waiting on `deploy:apply` refuses the whole run.
+    #[tokio::test]
+    async fn apply_strict_refuses_a_deferred_site() {
+        let selection = selection_apply(&[Piece::Sites, Piece::Domains], &[], &[], true); // strict
+        let inventory = SyncInventory {
+            sites: vec![SiteItem {
+                name: "admin".into(),
+                has_domains: true,
+                db_bindings: vec![],
+            }],
+            ..Default::default()
+        };
+        let plan = plan_sync(&selection, &inventory, &DestState::Absent, "src", "dst");
+        let mut exec = FakeExecutor {
+            source_sites: BTreeMap::from([("admin".into(), cfg_with("admin.example.com", true))]),
+            incoherent_sites: BTreeMap::from([(
+                "admin".to_string(),
+                vec!["secret:API_KEY".to_string()],
+            )]),
+            ..Default::default()
+        };
+        let err = apply_sync(&plan, &mut exec)
+            .await
+            .expect_err("strict refuses");
+        assert!(matches!(err, SyncApplyError::StrictRefused { .. }));
     }
 
     /// TENANCY: every KV-stratum carry the engine requests is confined to the TARGET's OWN owned

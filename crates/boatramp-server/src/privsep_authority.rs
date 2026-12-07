@@ -3044,10 +3044,7 @@ mod tests {
     }
 
     fn role(name: &str) -> GrantedRole {
-        GrantedRole {
-            name: name.to_string(),
-            target: None,
-        }
+        GrantedRole::global(name)
     }
 
     // ---- the typed envelope forecloses KEY exfiltration (the compile tripwire) ----

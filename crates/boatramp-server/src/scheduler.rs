@@ -847,6 +847,46 @@ pub(super) async fn run_scheduler_tick(
                 }
             }
         }
+        // Run TTL / idle sweep (PLAN-run-streaming enable-precondition): reclaim this project's
+        // TERMINAL runs past their retention TTL and IDLE/ABANDONED runs (Active, no emit past the
+        // idle TTL, no live attacher → cancel + reclaim). This is the HARD precondition for enabling
+        // `allow_guest_run_streaming`: a never-advanced `ret` retention group pins a terminal run's log
+        // for life, and drop-cancel is best-effort (an abrupt teardown leaves a run Active + pinned).
+        // Once a minute, leader-only, off the hot path — the same cadence/gating as the consumer-group
+        // retention sweep + session reap (maintenance pass only — never on a per-ready-topic drain).
+        // Cheap when no runs exist (an empty prefix scan), and reclaims runs left behind even while the
+        // capability is posture-OFF. Host-internal + per-run within each scope — never cross-tenant.
+        #[cfg(feature = "run-streaming")]
+        if maintenance
+            && inner.cron_leader_gate.get().is_none_or(|gate| gate())
+            && let Some(messaging) = inner.messaging.clone()
+        {
+            let sweep_key = format!("__run_sweep/{project_name}");
+            if sweep_state
+                .get(&sweep_key)
+                .is_none_or(|stamp| *stamp != now.minute_stamp)
+            {
+                sweep_state.insert(sweep_key, now.minute_stamp);
+                let ttls = inner.run_sweep_ttls();
+                match crate::run_stream::sweep_runs(
+                    &messaging,
+                    &inner.kv,
+                    project.as_str(),
+                    ttls,
+                    boatramp_core::time::now_unix_ms(),
+                )
+                .await
+                {
+                    Ok(n) if n > 0 => {
+                        tracing::debug!(project = %project_name, reclaimed = n, "run sweep");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(project = %project_name, %err, "run sweep failed");
+                    }
+                }
+            }
+        }
         for site in deploy.list_sites(project).await? {
             let Some(site_config) = deploy.get_site_config(project, &site).await? else {
                 continue;
@@ -998,6 +1038,15 @@ pub(super) async fn run_scheduler_tick(
                                 }
                                 &wasm_cache[&entry.hash]
                             };
+                            // PLAN-egress-runtime-authz (#12): UNION this consumer's runtime egress
+                            // overlay (keyed by its `topic`, set via the authenticated site-config
+                            // PUT — host-authoritative) onto its DEPLOY-time static allowlist before
+                            // the UNCHANGED dial-time gate. This is the lane mailroom's fetch runs on
+                            // as a consumer. Additive-only; empty overlay ⇒ byte-identical.
+                            let effective_egress = site_handlers.effective_egress_allowlist(
+                                &consumer.topic,
+                                &consumer.egress_allowlist,
+                            );
                             let bindings = match build_bindings(
                                 inner,
                                 project,
@@ -1018,10 +1067,15 @@ pub(super) async fn run_scheduler_tick(
                                 &consumer.upload_containers,
                                 // The consumer's plain-`wasi:blobstore` allowlist (host-enforced tenant confinement).
                                 &consumer.blobstore_containers,
-                                // The consumer's outbound-TCP `egress_allowlist` (gated `wasi:sockets`): empty ⇒ deny-all.
-                                &consumer.egress_allowlist,
+                                // The consumer's outbound-TCP allowlist (gated `wasi:sockets`): the DEPLOY
+                                // slice unioned with the runtime egress overlay for this topic (#12); empty ⇒ deny-all.
+                                &effective_egress,
+                                // The consumer's DYNAMIC egress host allowlist (runtime-resolved host, BR-REQ-2).
+                                &consumer.dynamic_egress_hosts,
                                 // The consumer's `dns-publish` writable-zone allowlist (cap-req #24 WS3): empty ⇒ deny-all.
                                 &consumer.dns_publish_zones,
+                                // The consumer's runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
+                                &consumer.dynamic_dns_zones,
                                 // The consumer's `dns-publish` NS-target allowlist (MEDIUM-3): empty ⇒ deny-all under `allowlist`.
                                 &consumer.dns_publish_ns_targets,
                                 // Per-guest secret allowlist (task #492): empty ⇒ the whole site pool.
@@ -1071,6 +1125,21 @@ pub(super) async fn run_scheduler_tick(
                                     continue;
                                 }
                             };
+                            // PLAN-egress-runtime-authz (#12, Surface 2): attach the guest
+                            // `egress-register` self-register binding when granted, BAKED to
+                            // `consumer.topic` — the SAME per-workload key `effective_egress` above
+                            // unioned (one source ⇒ no drift). mailroom's fetch runs on this consumer
+                            // lane. (A `signed_context` per-message rebuild below is a parity follow-up.)
+                            #[cfg(feature = "egress-register")]
+                            let bindings = crate::egress_register::maybe_attach(
+                                bindings,
+                                inner,
+                                project,
+                                &site,
+                                &consumer.topic,
+                                &consumer.imports,
+                                &site_handlers.allow_imports,
+                            );
                             // R1 async lane: a consumer declaring `sources: [signed_context]` must resolve
                             // EACH message's sealed originator tenant, so its bindings are rebuilt per
                             // message from that message's envelope (the built-once `bindings` above can't
@@ -1095,6 +1164,7 @@ pub(super) async fn run_scheduler_tick(
                                     blobstore_containers: &consumer.blobstore_containers,
                                     egress_allowlist: &consumer.egress_allowlist,
                                     dns_publish_zones: &consumer.dns_publish_zones,
+                                    dynamic_dns_zones: &consumer.dynamic_dns_zones,
                                     dns_publish_ns_targets: &consumer.dns_publish_ns_targets,
                                     secret_allowlist: &consumer.secrets,
                                 });
@@ -1395,15 +1465,38 @@ pub(super) async fn run_scheduler_tick(
                             .contains(&boatramp_core::migrate::DEFAULT_SCOPE_REHOME_VERSION)
                     })
                     .unwrap_or(false);
+                // Subscriber-aware coverage (beyond manifest consumers): a `bus:` work-queue topic can
+                // be drained by an EXTERNALLY-registered consumer — a webhook sink (a host-run
+                // pseudo-consumer claiming the work-queue) or a durable SSE/WS group subscriber — NONE
+                // of which appear in `manifest.config.consumers`. Fold both in so the orphaned signal
+                // does not false-flag a topic that genuinely HAS a consumer, just not a manifest one.
+                // DIAGNOSTIC-only: this changes the warn + the `boatramp_orphaned_ready_topic` gauge,
+                // never delivery. The webhook-sink set (the drainer's OWN enumeration, so signal and
+                // delivery agree) is gathered once per pass; the registered-group probe (`list_groups`)
+                // is deferred below to only a would-be-orphan topic (the normally-empty set).
+                let sink_topics =
+                    crate::bus_webhook::active_sink_bus_topics(&inner.kv, deploy).await;
                 let indexed_set: std::collections::HashSet<&String> = indexed.iter().collect();
                 let mut orphaned = std::collections::BTreeMap::new();
+                // v0.77.0 retention (ROADMAP #15/#17b): the node-default work-queue retention policy
+                // (default-on), resolved per topic below over any per-topic `TopicPolicy` override.
+                // The reclaim runs over EXACTLY this true-orphan set — a live/slow-consumer topic
+                // never reaches here (it was `covered`/grouped above), so the sweep can never touch
+                // live work. Accumulated across the set for ONE summary line (the #17c WARN throttle)
+                // plus a reclaim total.
+                let node_retention = inner.messaging_retention();
+                let mut swept = boatramp_core::messaging::RetentionOutcome::default();
+                let mut sweep_failures = 0usize;
                 for topic in &indexed {
                     // Covered if ANY active subscription matches this concrete topic (an exact
                     // literal or a `{tenant}` template) — reuse the SAME matcher the dispatch uses,
-                    // so the orphaned signal and the delivery path agree exactly.
-                    let covered = active_subscriptions.iter().any(|sub| {
-                        boatramp_core::messaging::tenant_tmpl_matches(sub, topic).is_some()
-                    });
+                    // so the orphaned signal and the delivery path agree exactly — OR a webhook sink
+                    // drains this exact (already-namespaced) bus topic (a host-run pseudo-consumer the
+                    // manifest-consumer walk never sees).
+                    let covered = sink_topics.contains(topic)
+                        || active_subscriptions.iter().any(|sub| {
+                            boatramp_core::messaging::tenant_tmpl_matches(sub, topic).is_some()
+                        });
                     if covered {
                         continue;
                     }
@@ -1419,16 +1512,67 @@ pub(super) async fn run_scheduler_tick(
                     // so its whole backlog is never-attempted `attempts=0` work). A topic with zero
                     // backlog is not orphaned work — skip it (idle/drained).
                     let backlog = messaging.backlog(topic).await.unwrap_or(0);
-                    if backlog > 0 {
-                        tracing::warn!(
-                            topic = %topic,
-                            claimable = backlog,
-                            "orphaned ready topic: claimable work with NO active consumer \
-                             subscription covering it (a declared-but-un-routable consumer, or a \
-                             producer with no consumer) — messages will never be delivered"
-                        );
-                        orphaned.insert(topic.clone(), backlog as u64);
+                    if backlog == 0 {
+                        continue;
                     }
+                    // A live registered consumer GROUP (a durable external SSE/WS subscriber on this
+                    // topic) covers it: the operator intends consumption via the grouped lane, so the
+                    // work-queue backlog is not an orphaned producer-with-no-consumer. Probed LAST (the
+                    // most expensive check — a per-topic `mqgstate`/`mqglog` scan) and ONLY for a
+                    // would-be-orphan topic, so the common idle/covered path never pays it. Diagnostic
+                    // only (a group registered but not actively claiming the work-queue still drains it
+                    // on its own cursor — never the competing-consumer `mq/` lane this backlog counts;
+                    // suppressing the warn matches operator intent and never changes delivery).
+                    if messaging
+                        .list_groups(topic)
+                        .await
+                        .map(|groups| !groups.is_empty())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    // Retention reclaim (v0.77.0 — ROADMAP #15/#17b): bound this true-orphan topic's
+                    // no-consumer backlog. The effective policy is the per-topic `TopicPolicy` override
+                    // (if any) over the node default; both default-on. Continue-on-failure — one
+                    // topic's sweep error never aborts the rest ([[consolidate-duplicates]] note: the
+                    // sweep itself lives in the `Messaging` backend, single/cluster parity).
+                    let policy = messaging.topic_policy(topic).await.ok().flatten();
+                    let (ret_ms, ret_bytes) = node_retention.effective_for(policy.as_ref());
+                    match messaging
+                        .work_queue_retention_sweep(topic, ret_ms, ret_bytes)
+                        .await
+                    {
+                        Ok(o) => {
+                            swept.dead_lettered += o.dead_lettered;
+                            swept.dropped += o.dropped;
+                        }
+                        Err(err) => {
+                            sweep_failures += 1;
+                            tracing::debug!(topic = %topic, %err, "orphan retention sweep failed");
+                        }
+                    }
+                    orphaned.insert(topic.clone(), backlog as u64);
+                }
+                // #17c WARN throttle: ONE summary line per pass (was one warn per orphan topic — the
+                // ~100/sec journal churn the operator saw). The per-topic detail lives in the
+                // `boatramp_orphaned_ready_topic` gauge (queryable, no log churn). A non-zero `dropped`
+                // is the visible "size cap engaged — data hard-reclaimed" signal (lossy, so surfaced).
+                if !orphaned.is_empty() {
+                    let total_claimable: u64 = orphaned.values().sum();
+                    let sample: Vec<&String> = orphaned.keys().take(5).collect();
+                    tracing::warn!(
+                        orphan_topics = orphaned.len(),
+                        total_claimable,
+                        reclaimed = swept.total(),
+                        dead_lettered = swept.dead_lettered,
+                        dropped = swept.dropped,
+                        sweep_failures,
+                        sample = ?sample,
+                        "orphaned ready topics: claimable work with NO active consumer covering it \
+                         (producers with no consumer, or un-routable consumers) — see the \
+                         boatramp_orphaned_ready_topic gauge for the full set; retention sweep \
+                         dead-lettered aged records and hard-dropped oldest under size pressure"
+                    );
                 }
                 inner.metrics.set_orphaned_topics(orphaned);
             }
@@ -1503,6 +1647,11 @@ async fn fire_cron(
             true
         }
     };
+    // PLAN-egress-runtime-authz (#12): a cron-fired handler inherits the SAME per-route runtime egress
+    // overlay as its HTTP dispatch (keyed by `handler.route`), unioned onto the deploy allowlist before
+    // the UNCHANGED dial-time gate. Additive-only; empty overlay ⇒ byte-identical.
+    let effective_egress =
+        site_handlers.effective_egress_allowlist(&handler.route, &handler.egress_allowlist);
     let bindings = match build_bindings(
         inner,
         project,
@@ -1522,10 +1671,15 @@ async fn fire_cron(
         &handler.upload_containers,
         // A cron-triggered handler inherits the matched handler's plain-`wasi:blobstore` allowlist.
         &handler.blobstore_containers,
-        // A cron-triggered handler inherits the matched handler's outbound-TCP `egress_allowlist`.
-        &handler.egress_allowlist,
+        // A cron-triggered handler's outbound-TCP allowlist: the DEPLOY slice unioned with the runtime
+        // egress overlay for this route (#12); empty ⇒ deny-all.
+        &effective_egress,
+        // …and its DYNAMIC egress host allowlist for the runtime-resolved-host dial (BR-REQ-2).
+        &handler.dynamic_egress_hosts,
         // …and its `dns-publish` writable-zone allowlist (cap-req #24 WS3): empty ⇒ deny-all.
         &handler.dns_publish_zones,
+        // …and its runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
+        &handler.dynamic_dns_zones,
         // …and its `dns-publish` NS-target allowlist (MEDIUM-3): empty ⇒ deny-all under `allowlist`.
         &handler.dns_publish_ns_targets,
         // A cron-triggered handler inherits the matched handler's per-guest secret allowlist (#492).
@@ -1568,6 +1722,20 @@ async fn fire_cron(
             return;
         }
     };
+    // PLAN-egress-runtime-authz (#12, Surface 2): a cron-fired handler gets the guest
+    // `egress-register` binding BAKED to `handler.route` — the SAME per-workload key `effective_egress`
+    // above unioned (NOT the tenant, which is `None` for a cron fire), so a cron-fired fetch handler's
+    // self-register and its own dial read the identical overlay key (drift-proof).
+    #[cfg(feature = "egress-register")]
+    let bindings = crate::egress_register::maybe_attach(
+        bindings,
+        inner,
+        project,
+        site,
+        &handler.route,
+        &handler.imports,
+        &site_handlers.allow_imports,
+    );
     let limits = effective_limits(site_handlers, handler);
     let request = match axum::http::Request::builder()
         .method("GET")
@@ -1754,12 +1922,17 @@ pub(super) fn handler_error_response(err: &boatramp_handlers::HandlerError) -> R
             StatusCode::INTERNAL_SERVER_ERROR,
             "handler failed to compile\n",
         ),
-        // `ConsumerError` is produced only on the consumer/async lane (never here on the sync HTTP
-        // path), but the match must be exhaustive: a clean guest error is still a 500-class outcome.
+        // `ConsumerError` / `CommitFailed` are produced only on the consumer/async (and session/tcp)
+        // lanes, never here on the sync HTTP path, but the match must be exhaustive: a clean guest
+        // error or a lost-commit is still a 500-class outcome.
         HandlerError::Trap(_)
         | HandlerError::ConsumerError(_)
+        | HandlerError::CommitFailed(_)
         | HandlerError::NoResponse
         | HandlerError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "handler error\n"),
+        // `HandlerError` is `#[non_exhaustive]`: a future variant we do not yet handle maps to the
+        // same 500-class generic error — never a success status.
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "handler error\n"),
     };
     (status, body).into_response()
 }

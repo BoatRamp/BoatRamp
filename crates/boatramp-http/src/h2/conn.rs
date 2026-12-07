@@ -141,6 +141,25 @@ where
     };
 
     loop {
+        // Flush the transport before parking on the next frame read. Every response the
+        // previous iteration wrote (HEADERS/DATA — incl. a final END_STREAM — plus any
+        // ack / WINDOW_UPDATE / RST_STREAM) went out via `wire.write_all`, which only
+        // writes what the transport's `poll_write` *accepts*. A buffering writer
+        // (userspace rustls) accepts the plaintext but, when the TCP socket is
+        // backpressured, leaves the matching *encrypted* records queued in its own buffer
+        // and returns anyway. This driver is serial — its only await-the-next-request
+        // point is the `read_exact` below — so once an iteration has written its frames it
+        // would park here with no further `poll_write`/`poll_flush` scheduled, and that
+        // queued tail (for a completed response, no later frame ever comes) would sit
+        // unsent forever while the peer hangs waiting for bytes we already consider
+        // "written". A 0-RTT loopback never fills the socket, so this is invisible on the
+        // plaintext h2c / in-memory paths (where `flush` is a cheap no-op); a real-RTT /
+        // rate-limited / lossy userspace-TLS path fills it and strands the tail. Draining
+        // here before we idle makes the queued records reach the peer. (Mirrors the mux
+        // writer's pre-idle flush; `poll_flush` yields on backpressure without reading, so
+        // the serial order is unchanged.)
+        wire.flush().await?;
+
         // Read one frame header.
         let mut hdr = [0u8; frame::FRAME_HEADER_LEN];
         if wire.read_exact(&mut hdr).await.is_err() {
@@ -588,7 +607,9 @@ where
     // The serial driver can't interleave a streamed body, so drain it to bytes here
     // (the mux driver streams it natively). Done before content-length is derived.
     let body = match body {
-        http::Body::Stream(mut stream) => {
+        // The serial driver can't interleave, so drain any streamed body (sized or not) to
+        // bytes here; the resulting length becomes the content-length below.
+        http::Body::Stream(mut stream) | http::Body::StreamSized { mut stream, .. } => {
             let mut buf = Vec::new();
             while let Some(item) = stream.next().await {
                 match item {
@@ -693,10 +714,10 @@ where
                     .await
                     .map_err(|_| H2Error::conn(ErrorCode::InternalError))?;
             }
-            // `respond` drains a streamed body to `Bytes` — and materializes a file body
-            // to `Bytes` — before either is ever queued, so the serial driver never
-            // flushes a `Stream` or a `File`.
-            http::Body::Stream(_) => {
+            // `respond` drains a streamed body (sized or not) to `Bytes` — and materializes
+            // a file body to `Bytes` — before either is ever queued, so the serial driver
+            // never flushes a `Stream`, `StreamSized`, or `File`.
+            http::Body::Stream(_) | http::Body::StreamSized { .. } => {
                 unreachable!("serial driver buffers stream bodies in respond")
             }
             http::Body::File { .. } => {
@@ -749,5 +770,14 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     wire.write_all(&frame::goaway(last, code, &[])).await?;
+    // Flush/shut the write side so the diagnostic GOAWAY actually reaches the peer. Like a
+    // completed response (see the pre-idle `wire.flush()` above), `write_all` only writes
+    // what the transport's `poll_write` accepts — a backpressured userspace-TLS writer
+    // queues the matching encrypted records and returns, so without this the peer would see
+    // a bare FIN/RST and never the GOAWAY/error code. `shutdown()` flushes + FINs a plain
+    // socket and sends close_notify + drains on TLS — the clean error teardown. Mirrors the
+    // invalid-preface and peer-GOAWAY paths, and like them swallows the shutdown error so it
+    // never masks the original connection error that got us here.
+    let _ = wire.shutdown().await;
     Ok(())
 }

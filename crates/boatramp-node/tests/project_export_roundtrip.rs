@@ -1031,19 +1031,15 @@ async fn project_export_pg_crafted_escape_refused_via_driver_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "pg".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "pg".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -1135,6 +1131,312 @@ async fn project_export_pg_crafted_escape_refused_via_driver_live() {
     }
 
     println!("PROJECT EXPORT PG CRAFTED ESCAPE DRIVER OK");
+}
+
+/// **Live `project sync` managed-pg SHADOW-LAND gate THROUGH THE REAL DRIVER** (the incident
+/// regression proof — Tier-2 / nightly, needs a live pg + Docker + `BOATRAMP_TEST_PG_URL`).
+/// Self-skips.
+///
+/// The incident: `project sync --include-pg` into a managed-pg destination requested a `DataPlane`
+/// bundle, which the pre-split coupling forced to the schema-less `--data-only` OVERLAY — refused for
+/// a managed binding. This gate proves the FIX end-to-end: a `DataPlane + ShadowSwap` bundle (exactly
+/// what sync now requests) EXPORTS a FULL managed-pg dump through the driver and IMPORTS it into a
+/// fresh managed dest via the atomic non-superuser shadow+swap, so the ROWS LAND and are queryable,
+/// the dest DB is provisioned, no orphan `*__shadow_*` db / `brexp_apply_*` role remains, and the
+/// control-plane KV slice is NOT carried (identity clean). The MUTATION half re-exports the SAME
+/// data with `ManagedRestore::Overlay` and proves the import still REFUSES it with the
+/// "data-only restore of MANAGED pg … not supported" error — so this gate catches the real bug
+/// (a managed overlay), not merely "the refusal went away". Emits
+/// `PROJECT SYNC MANAGED PG SHADOW LAND OK`.
+#[tokio::test]
+async fn project_sync_managed_pg_shadow_land_live() {
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project_export::{
+        BundleScope, CloneSkip, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::ExternalDatabaseConfig;
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_storage::fs::FsStorage;
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (managed-pg sync shadow-land gate not run)");
+        return;
+    };
+    let Some((user, password, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!(
+                "SKIP: no reachable Docker daemon (managed-pg sync shadow-land gate not run)"
+            );
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    let s = now_suffix();
+    let table = format!("brsync_t_{s}");
+    let source_db = format!("brsync_src_{s}");
+    let live_db = format!("brsync_live_{s}");
+    let maint = conn(&user, &password, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    // --- SOURCE + (empty) dest DBs; seed the source with known rows ---
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {source_db}"),
+        format!("CREATE DATABASE {source_db}"),
+        format!("DROP DATABASE IF EXISTS {live_db}"),
+        format!("CREATE DATABASE {live_db}"),
+    ] {
+        let (c, o) = psql(backend.as_ref(), &image, &maint, &sql).await;
+        assert_eq!(c, 0, "setup `{sql}`: {o}");
+    }
+    let expect = "1:alpha\n2:beta\n3:gamma";
+    let src_conn = conn(&user, &password, &host, port, &source_db);
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &src_conn,
+        &format!(
+            "CREATE TABLE {table}(id int primary key, v text); \
+             INSERT INTO {table} VALUES (1,'alpha'),(2,'beta'),(3,'gamma');"
+        ),
+    )
+    .await;
+    assert_eq!(c, 0, "seed source rows: {o}");
+
+    // --- build a MANAGED Single/default driver pointing at a given physical db (seeded replica).
+    //     Returned as a closure-free local since each driver holds its own kv/blobs/work tempdirs. ---
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+    let build_driver = |db_name: String| {
+        let databases = BTreeMap::from([(
+            "app".to_string(),
+            ExternalDatabaseConfig {
+                kind: "postgres".to_string(),
+                compute: Some("pg".to_string()),
+                database: Some(db_name),
+                user: Some(user.clone()),
+                ..Default::default() // tenant=Single, tenant_scope=Project (dedicated)
+            },
+        )]);
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let td = tempfile::tempdir().unwrap();
+        let blobs: Arc<dyn boatramp_core::Storage> =
+            Arc::new(FsStorage::new(td.path().join("blobs")));
+        let deploy = DeployStore::new(blobs.clone(), kv.clone());
+        let work = td.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        (databases, kv, blobs, deploy, td, work)
+    };
+
+    // Seal + seed-replica helper applied to each driver's own kv/deploy.
+    async fn wire(
+        kv: &Arc<dyn boatramp_core::kv::KvStore>,
+        deploy: &boatramp_core::deploy::DeployStore,
+        envelope: &Arc<dyn boatramp_core::envelope::KeyEnvelope>,
+        password: &str,
+        host: &str,
+        port: u16,
+    ) {
+        use boatramp_core::compute::{
+            Endpoint, InstanceHandle, ObservedInstance, ReplicaPhase, Scheme,
+        };
+        let sealed = envelope.wrap(password.as_bytes()).await.unwrap();
+        kv.put("managed-sql-cred/default/pg", sealed).await.unwrap();
+        deploy
+            .set_replica_state(
+                boatramp_core::project::ProjectRef::new("default"),
+                &ObservedInstance {
+                    handle: InstanceHandle::new(
+                        "default".to_string(),
+                        "pg".to_string(),
+                        0,
+                        String::new(),
+                    ),
+                    node: 0,
+                    backend: "docker".to_string(),
+                    endpoint: Endpoint::new(Scheme::Http, host.to_string(), port),
+                    region: None,
+                    healthy: true,
+                    started_at: None,
+                    phase: ReplicaPhase::Running,
+                    readiness: boatramp_core::compute::Readiness::Provisioned,
+                    data_dir: None,
+                    snapshot: None,
+                    active_spec: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let op_for = |databases: BTreeMap<String, ExternalDatabaseConfig>,
+                  kv: Arc<dyn KvStore>,
+                  blobs: Arc<dyn boatramp_core::Storage>|
+     -> Arc<dyn boatramp_core::sql::OperatorSql> {
+        Arc::new(NodeOperatorSql::new(
+            databases,
+            kv.clone(),
+            Some(envelope.clone()),
+            DeployStore::new(blobs, kv),
+        ))
+    };
+
+    // --- SOURCE driver: export a DataPlane + ShadowSwap bundle of the seeded source db ---
+    let (sdbs, skv, sblobs, sdeploy, _std, swork) = build_driver(source_db.clone());
+    wire(&skv, &sdeploy, &envelope, &password, &host, port).await;
+    let sop = op_for(sdbs.clone(), skv.clone(), sblobs.clone());
+    let drv_src = NodeProjectExport::new(sdbs, sdeploy, skv.clone(), sblobs.clone(), swork)
+        .with_managed_pg(backend.clone(), envelope.clone(), sop, false);
+
+    let td_bundle = tempfile::tempdir().unwrap();
+    let export_bundle = |opts: ExportOptions| {
+        let drv = &drv_src;
+        let dir = td_bundle.path();
+        async move {
+            use tokio_util::compat::TokioAsyncWriteCompatExt;
+            let path = dir.join(format!("bundle-{}.brproj", now_suffix()));
+            let f = tokio::fs::File::create(&path).await.unwrap();
+            let mut sink = f.compat_write();
+            drv.export_clone("default", &opts, &CloneSkip::default(), &mut sink)
+                .await
+                .expect("export_clone");
+            std::fs::read(&path).unwrap()
+        }
+    };
+
+    let shadow_bundle = export_bundle(ExportOptions {
+        scope: BundleScope::DataPlane,
+        managed_restore: ManagedRestore::ShadowSwap,
+        ..Default::default()
+    })
+    .await;
+
+    // --- DEST driver: import the DataPlane+ShadowSwap bundle into the fresh dest → rows LAND ---
+    let (ddbs, dkv, dblobs, ddeploy, _dtd, dwork) = build_driver(live_db.clone());
+    wire(&dkv, &ddeploy, &envelope, &password, &host, port).await;
+    let dop = op_for(ddbs.clone(), dkv.clone(), dblobs.clone());
+    let drv_dst = NodeProjectExport::new(ddbs, ddeploy, dkv.clone(), dblobs.clone(), dwork)
+        .with_managed_pg(backend.clone(), envelope.clone(), dop, false)
+        .with_trusted_extensions(vec![]);
+
+    let mut body = futures::io::Cursor::new(shadow_bundle.clone());
+    let report = drv_dst
+        .import(
+            "default",
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("DataPlane+ShadowSwap import must SUCCEED (the fix)");
+    assert_eq!(report.pg_databases, 1, "one managed pg db restored");
+    // Identity clean: a DataPlane bundle carries no control-plane KV slice.
+    assert_eq!(
+        report.kv_records, 0,
+        "a DataPlane bundle carries no KV records"
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("control-plane KV") && n.contains("NOT imported")),
+        "the report must note the KV slice was not imported: {:?}",
+        report.notes
+    );
+
+    // --- rows LAND + are queryable on the provisioned dest db ---
+    let live_conn = conn(&user, &password, &host, port, &live_db);
+    let (_c, got) = psql(
+        backend.as_ref(),
+        &image,
+        &live_conn,
+        &format!("SELECT id || ':' || v FROM {table} ORDER BY id"),
+    )
+    .await;
+    assert_eq!(got, expect, "rows landed on the dest via shadow+swap");
+
+    // --- no orphan shadow db / ephemeral apply role remains ---
+    let (_c, shadows) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{live_db}__shadow_%'"),
+    )
+    .await;
+    assert!(
+        shadows.trim().is_empty(),
+        "no orphan shadow database must remain: {shadows:?}"
+    );
+    let (_c, roles) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        "SELECT rolname FROM pg_roles WHERE rolname LIKE 'brexp_apply_%'",
+    )
+    .await;
+    assert!(
+        roles.trim().is_empty(),
+        "no orphan ephemeral apply role must remain: {roles:?}"
+    );
+
+    // --- MUTATION: the SAME data as an Overlay bundle MUST still be refused on import (the real bug).
+    //     allow_schema_skew lets the restore reach the managed-overlay refusal instead of short-
+    //     circuiting on the fresh target's schema-ledger mismatch. ---
+    let overlay_bundle = export_bundle(ExportOptions {
+        scope: BundleScope::DataPlane,
+        managed_restore: ManagedRestore::Overlay,
+        ..Default::default()
+    })
+    .await;
+    let mut obody = futures::io::Cursor::new(overlay_bundle);
+    let refused = drv_dst
+        .import(
+            "default",
+            &mut obody,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                allow_schema_skew: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = refused.expect_err("an Overlay managed-pg import MUST be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("data-only restore of MANAGED pg"),
+        "the refusal must be the managed-overlay RCE guard, got: {msg}"
+    );
+
+    // --- cleanup (best-effort) ---
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {live_db}"),
+        format!("DROP DATABASE IF EXISTS {source_db}"),
+    ] {
+        let _ = psql(backend.as_ref(), &image, &maint, &sql).await;
+    }
+
+    println!("PROJECT SYNC MANAGED PG SHADOW LAND OK");
 }
 
 /// **Live POSITIVE pgvector round-trip THROUGH THE REAL DRIVER** (inc2 HIGH-1 L3 — the load-bearing
@@ -1265,19 +1567,15 @@ async fn project_export_pg_pgvector_roundtrip_via_driver_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "pg".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "pg".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -2194,6 +2492,8049 @@ async fn project_export_mysql_chunked_shadow_live() {
     println!("PROJECT EXPORT MYSQL SHADOW OK");
 }
 
+/// **Live Shared-tenant managed-MySQL `project sync` shadow-land gate** (Tier-2 / nightly — needs a
+/// Docker daemon AND a MySQL server whose DSN user can `CREATE USER`/`GRANT`/`CREATE DATABASE`).
+/// Self-skips.
+///
+/// Proves the NEW Shared managed-MySQL sidecar shadow+swap END-TO-END THROUGH THE REAL DRIVER
+/// (`NodeProjectExport::export`/`import` → `mysql_sidecar_shadow_restore`), mirroring the Shared
+/// Postgres clone gate. ONE Shared MySQL server hosts ≥2 provisioned tenants (`src`, `other`) via the
+/// shipped `provision_tenant` path (per the tenancy-gate rule — a single-tenant fixture is blind to a
+/// leak). It EXPORTS `src`'s `DataPlane + ShadowSwap` bundle (framed SIDECAR/tables-only for a Shared
+/// binding) and IMPORTS it into a BRAND-NEW `fresh` tenant whose per-tenant db was never provisioned,
+/// then asserts: the rows LAND and are queryable AS THE FRESH TENANT'S OWN LOGIN ROLE; ZERO
+/// cross-tenant bytes (the sibling `other`'s login role cannot reach `fresh`'s db, and `other` is
+/// byte-for-byte unchanged); no orphan `*__shadow_*` db / `brexp_apply_%` user survives; a re-import
+/// is idempotent; and the MUTATION — the SAME data re-exported as `Overlay` — is still REFUSED by the
+/// RCE guard. Emits `PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK`.
+#[tokio::test]
+async fn project_sync_managed_mysql_shared_shadow_land_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, IdentityChoice, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::{ManagedSqlCredentials, NodeOperatorSql};
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name, tenant_role_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_MYSQL_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL unset (managed-mysql Shared sync gate not run)");
+        return;
+    };
+    let Some((superuser, su_password, host, port, _db)) = parse_mysql_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL is not a mysql://user:pw@host:port/db URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (managed-mysql Shared sync gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+    let image = "mysql:8.0";
+
+    const COMPUTE: &str = "my";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "clonesp";
+    let s = now_suffix();
+    let src_project = format!("myclone-src-{s}");
+    let fresh_project = format!("myclone-fresh-{s}");
+    let other_project = format!("myclone-other-{s}");
+
+    // Superuser maintenance connection (no default db) for CREATE/DROP DATABASE + catalog probes.
+    let su = MysqlConnection {
+        host: host.clone(),
+        port,
+        user: superuser.clone(),
+        password: su_password.clone(),
+        database: String::new(),
+        connect_timeout_secs: 10,
+        ephemeral_network: None,
+    };
+
+    // --- control plane: MemoryKv + a throwaway FsStorage DeployStore + a reversible test envelope. ---
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-myclone-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([7u8; 32]));
+
+    // Pre-seal the SUPERUSER credential under the key the resolver + provisioner read —
+    // `(DEFAULT_PROJECT, COMPUTE)` — to the test URL's ACTUAL password.
+    let sealed_su = envelope
+        .wrap(su_password.as_bytes())
+        .await
+        .expect("seal superuser pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed_su,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+
+    // Seed ONE healthy, already-Provisioned replica of the `my` workload pointing at the test MySQL.
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-mysql".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    let binding = ExternalDatabaseConfig {
+        kind: "mysql".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(DB_BINDING.to_string(), binding.clone())]);
+
+    let db_name = |project: &str| tenant_db_name(DATABASE, &sanitize_ident(project));
+    let mkconn = |db: &str, u: &str, pw: &str| MysqlConnection {
+        host: host.clone(),
+        port,
+        user: u.to_string(),
+        password: pw.to_string(),
+        database: db.to_string(),
+        connect_timeout_secs: 10,
+        ephemeral_network: None,
+    };
+
+    // Teardown any prior run (re-runnable).
+    for p in [&src_project, &fresh_project, &other_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    // === Provision the SOURCE + the pre-existing sibling tenant through the SHIPPED path. ===
+    provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
+        .await
+        .expect("provision source tenant");
+    provision_tenant(&deploy, &kv, &envelope, &binding, &other_project, "")
+        .await
+        .expect("provision the pre-existing sibling tenant");
+
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&src_project)),
+        "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); \
+         INSERT INTO t VALUES (1,'alpha'),(2,'beta');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed source tenant table; mysql output:\n{o}");
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); \
+         INSERT INTO t VALUES (99,'untouched');",
+    )
+    .await;
+    assert_eq!(
+        c, 0,
+        "seed the pre-existing sibling tenant; mysql output:\n{o}"
+    );
+    let other_before = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+
+    // --- the driver, wired exactly like the normal serve path (managed mysql context). ---
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-myclone-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-myclone-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false);
+
+    // === EXPORT the source tenant as DataPlane + ShadowSwap (framed SIDECAR/tables-only). ===
+    let export_bundle = |restore: ManagedRestore| {
+        let driver = &driver;
+        let src_project = src_project.clone();
+        async move {
+            let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+            driver
+                .export(
+                    &src_project,
+                    &ExportOptions {
+                        scope: BundleScope::DataPlane,
+                        managed_restore: restore,
+                        include_identity: false,
+                        transport_key: None,
+                        delta: None,
+                    },
+                    &mut sink,
+                )
+                .await
+                .expect("driver export of the source tenant");
+            sink.into_inner()
+        }
+    };
+    let bundle = export_bundle(ManagedRestore::ShadowSwap).await;
+
+    // === IMPORT into the BRAND-NEW `fresh` tenant (its db was never provisioned → self-provision). ===
+    let report = {
+        let mut source = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(
+                &fresh_project,
+                &mut source,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: false, // a genuinely fresh target — no prior data to overlay.
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Shared managed-mysql DataPlane+ShadowSwap import must SUCCEED")
+    };
+    assert!(
+        report.pg_databases >= 1,
+        "the clone restored at least one mysql database"
+    );
+
+    // --- rows LAND + are queryable AS THE FRESH TENANT'S OWN LOGIN ROLE (never the superuser). ---
+    let fresh_db = db_name(&fresh_project);
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    let fresh_ident = sanitize_ident(&fresh_project);
+    let fresh_role = tenant_role_name(COMPUTE, &fresh_ident);
+    let fresh_pw = creds
+        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"))
+        .await
+        .expect("fresh login credential (minted at self-provision)");
+    let (c, got) = mysql_run(
+        backend.as_ref(),
+        image,
+        &mkconn(&fresh_db, &fresh_role, &fresh_pw),
+        Some(&fresh_db),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await;
+    assert_eq!(
+        c, 0,
+        "fresh tenant's own login role must read its rows:\n{got}"
+    );
+    assert_eq!(got, "1:alpha\n2:beta", "rows landed on the fresh tenant db");
+
+    // === ZERO cross-tenant bytes: the sibling `other`'s login role cannot reach `fresh`'s db. ===
+    let other_ident = sanitize_ident(&other_project);
+    let other_role = tenant_role_name(COMPUTE, &other_ident);
+    let other_pw = creds
+        .password(&other_project, &format!("{COMPUTE}/{other_ident}"))
+        .await
+        .expect("sibling login credential");
+    let (code, out) = mysql_run(
+        backend.as_ref(),
+        image,
+        &mkconn(&fresh_db, &other_role, &other_pw),
+        Some(&fresh_db),
+        "SELECT COUNT(*) FROM t;",
+    )
+    .await;
+    assert_ne!(
+        code, 0,
+        "CROSS-TENANT LEAK: the sibling reached fresh's db + read its rows: {out}"
+    );
+    assert!(
+        out.to_ascii_lowercase().contains("access denied"),
+        "the sibling must be denied at fresh's db (got: {out})"
+    );
+
+    // --- no orphan shadow db / ephemeral apply user remains (read from the global catalogs). ---
+    let (_c, shadows) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!(
+            "SELECT COUNT(*) FROM information_schema.schemata \
+             WHERE schema_name LIKE '{fresh_db}%__shadow_%';"
+        ),
+    )
+    .await;
+    assert_eq!(
+        shadows.trim(),
+        "0",
+        "no orphan shadow database must remain: {shadows:?}"
+    );
+    let (_c, users) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        "SELECT COUNT(*) FROM mysql.user WHERE user LIKE 'brexp_apply_%';",
+    )
+    .await;
+    assert_eq!(
+        users.trim(),
+        "0",
+        "no orphan ephemeral apply user must remain: {users:?}"
+    );
+
+    // --- TENANCY GATE: the pre-existing sibling tenant is byte-for-byte UNCHANGED. ---
+    let other_after = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        other_after, other_before,
+        "self-provisioning the fresh target must not touch the pre-existing sibling tenant"
+    );
+
+    // --- IDEMPOTENCY: re-importing into the now-provisioned `fresh` target is a clean success. ---
+    let report2 = {
+        let mut source = futures::io::Cursor::new(bundle);
+        driver
+            .import(
+                &fresh_project,
+                &mut source,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: true, // now has prior data from the first import.
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-importing into an already-provisioned target is idempotent")
+    };
+    assert!(
+        report2.pg_databases >= 1,
+        "the re-import still restored the db"
+    );
+    let got_again = mysql_run(
+        backend.as_ref(),
+        image,
+        &mkconn(&fresh_db, &fresh_role, &fresh_pw),
+        Some(&fresh_db),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        got_again, "1:alpha\n2:beta",
+        "idempotent re-import — rows unchanged, no clobber"
+    );
+
+    // === MUTATION: the SAME data as an Overlay bundle MUST still be refused on import (RCE guard). ===
+    let overlay_bundle = export_bundle(ManagedRestore::Overlay).await;
+    let mut obody = futures::io::Cursor::new(overlay_bundle);
+    let refused = driver
+        .import(
+            &fresh_project,
+            &mut obody,
+            ImportOptions {
+                apply: true,
+                force: true,
+                overwrite: true,
+                allow_schema_skew: true,
+                identity: IdentityChoice::Fresh,
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = refused.expect_err("an Overlay managed-mysql import MUST be refused");
+    assert!(
+        err.to_string()
+            .contains("data-only restore of MANAGED mysql"),
+        "the refusal must be the managed-overlay RCE guard, got: {err}"
+    );
+
+    // --- cleanup (best-effort) ---
+    for p in [&src_project, &fresh_project, &other_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    println!("PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK");
+}
+
+/// **Live Shared `rls_session` force-RLS REPLICATE gate** (Tier-2 / nightly — needs a Docker daemon
+/// AND a Postgres whose DSN user is the bootstrap superuser; self-skips). Proves, THROUGH the real
+/// export/import driver on real pg, that the v0.59.4 `serve_as` serving posture ("Option C") drives
+/// the superuser-only force-RLS machinery (`boatramp_force_rls_trg` event trigger +
+/// `boatramp_force_rls()` function) EXACTLY as the posture requires on both ends of a clone/sync.
+///
+/// Two arms, one per posture (the posture is a property of the DECLARED binding — Option C recoupled
+/// the FORCE-on-ENABLE trigger install from v0.59.3's `rls_session` to
+/// `install_force_rls == rls_session && serve_as==Owner && Postgres`):
+///
+///   * **ARM A — `serve_as: non-owner` (the DEFAULT — construens's deliberate model).** A Shared
+///     rls_session tenant that serves AS the per-tenant NON-OWNER runtime role. Plain `ENABLE` binds
+///     the non-owner, so NO force trigger is installed and the restore REPLICATES the source's
+///     per-table ENABLE/FORCE state FAITHFULLY (no blanket FORCE, no retroactive sweep). This is the
+///     path construens runs — non-owner runtime confined by `ENABLE`, an owner/migrator that seeds
+///     ACROSS tenants relying on NO-FORCE — so forcing or re-installing the fence on the dest would
+///     break it. Asserts: (A1) the non-super shadow restore SUCCEEDS; (A2) REPLICATE — every dest
+///     table's `relforcerowsecurity` == the source's (NO-FORCE stays NO-FORCE, FORCE stays FORCE,
+///     nothing swept); (A3) NO force trigger + NO `boatramp_force_rls()` function on the dest (the
+///     non-owner posture installs NONE — it would confine the owner-migrator and break seeding); (A4)
+///     BEHAVIORAL isolation — a DISTINCT NON-OWNER non-super role with tenant GUC = A sees ONLY A's
+///     rows on an A+B-seeded `ENABLE`+NO-FORCE table (zero foreign bytes), so isolation holds WITHOUT
+///     FORCE.
+///   * **ARM B — `serve_as: owner`.** A Shared rls_session tenant that serves AS the per-tenant OWNER
+///     role (operate-as-owner): `ENABLE` does NOT bind the owner, so the posture installs the
+///     superuser-only FORCE-on-ENABLE trigger. The source carries a DELIBERATELY `ENABLE`-only table
+///     (the Security-FINDING-1 leak-#2 shape: a pre-existing/cross-posture ENABLE-only table landing
+///     in an owner target). Asserts: (B1) the non-super shadow restore SUCCEEDS despite the dump
+///     carrying the superuser-only trigger — the `pg_restore -L` TOC filter EXCLUDES exactly the two
+///     reserved objects so it no longer hits construens's wall; (B2) FORCE-LIVE THROUGH THE RESTORE —
+///     the owner-posture post-swap re-provision's retroactive FORCE-sweep upgrades the source's
+///     ENABLE-only table to FORCE on the dest, so the dest is ALL-FORCE (owner-serving ⟺ FORCE live,
+///     closing FINDING-1 leak #2 end-to-end through the driver); (B3) the trigger + function are
+///     PRESENT (re-installed) on the dest; (B5) MUTATION — a PLAIN (unfiltered) non-super restore of
+///     the same dump FAILS with construens's exact wall, `permission denied to create event trigger`.
+///
+/// Emits `PROJECT SYNC SHARED RLS FORCE REPLICATE OK`.
+#[tokio::test]
+async fn project_sync_shared_rls_force_replicate_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, IdentityChoice, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, ServeAs, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::{ManagedSqlCredentials, NodeOperatorSql};
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{
+        sanitize_ident, tenant_db_name, tenant_owner_role_name, tenant_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (Shared rls_session force-RLS replicate gate)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (force-RLS replicate gate)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "rlsforce";
+    let s = now_suffix();
+
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    // --- control plane: MemoryKv + throwaway FsStorage DeployStore + a reversible test envelope. ---
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-rlsf-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([5u8; 32]));
+
+    // Pre-seal the SUPERUSER credential the resolver + provisioner read — `(DEFAULT_PROJECT, COMPUTE)`.
+    let sealed_su = envelope
+        .wrap(su_pw.as_bytes())
+        .await
+        .expect("seal superuser pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed_su,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+    // One healthy, already-Provisioned replica of the `pg` workload pointing at the test Postgres.
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    let db_name = |p: &str| tenant_db_name(DATABASE, &sanitize_ident(p));
+    // A SHARED, Project-grain, `rls_session = true` managed-pg binding for the given serving posture.
+    let binding_for = |serve_as: ServeAs| ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        serve_as,
+        tenant_guc: Some("app.tenant_id".into()),
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    // Build a managed-pg export/import driver for a single posture binding (its `databases` map drives
+    // the post-swap re-provision, so the dest is re-provisioned at the SAME posture it was declared).
+    let make_driver = |binding: ExternalDatabaseConfig, tag: &str| {
+        let databases = BTreeMap::from([(DB_BINDING.to_string(), binding)]);
+        let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+            databases.clone(),
+            kv.clone(),
+            Some(envelope.clone()),
+            deploy.clone(),
+        ));
+        let work = std::env::temp_dir().join(format!("boatramp-rlsf-{tag}-work-{s}"));
+        std::fs::create_dir_all(&work).unwrap();
+        let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+            std::env::temp_dir().join(format!("boatramp-rlsf-{tag}-blobs-{s}")),
+        ));
+        NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+            .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+            .with_trusted_extensions(vec![])
+    };
+
+    // The per-table force-state probe (the replicate baseline + the dest assertion share it).
+    const FORCE_Q: &str = "SELECT relname || ':' || relforcerowsecurity::text FROM pg_class \
+         WHERE relname IN ('t_noforce','t_forced') ORDER BY relname";
+
+    // =========================================================================================
+    // ARM A — `serve_as: non-owner` (the DEFAULT): REPLICATE-faithful, NO force trigger, ENABLE
+    // confines the non-owner runtime. This is construens's deliberate model.
+    // =========================================================================================
+    let a_src = format!("rlsf-a-src-{s}");
+    let a_fresh = format!("rlsf-a-fresh-{s}");
+    let a_binding = binding_for(ServeAs::NonOwner);
+    for p in [&a_src, &a_fresh] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{}\"", db_name(p)),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &a_binding, &a_src, "")
+        .await
+        .expect("provision ARM-A (non-owner) source tenant");
+
+    // Seed the SOURCE: an owner-owned ENABLE table left DELIBERATELY NO-FORCE (construens's shape —
+    // NO trigger exists under the non-owner posture, so NO FORCE is simply never applied) + a second
+    // table explicitly set FORCE (so the per-table REPLICATE of BOTH directions is proven).
+    let a_src_db = db_name(&a_src);
+    let a_owner = tenant_owner_role_name(COMPUTE, &sanitize_ident(&a_src));
+    let a_src_conn = conn(&superuser, &su_pw, &host, port, &a_src_db);
+    let a_seed = format!(
+        "CREATE TABLE t_noforce(id int primary key, tid text, v text); \
+         ALTER TABLE t_noforce OWNER TO \"{a_owner}\"; \
+         ALTER TABLE t_noforce ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY p_noforce ON t_noforce USING (tid = current_setting('app.tenant_id', true)); \
+         INSERT INTO t_noforce VALUES (1,'A','a1'),(2,'B','b1'),(3,'A','a2'); \
+         CREATE TABLE t_forced(id int primary key, tid text); \
+         ALTER TABLE t_forced OWNER TO \"{a_owner}\"; \
+         ALTER TABLE t_forced ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE t_forced FORCE ROW LEVEL SECURITY; \
+         INSERT INTO t_forced VALUES (1,'A'),(2,'B');"
+    );
+    let (c, o) = psql(backend.as_ref(), &image, &a_src_conn, &a_seed).await;
+    assert_eq!(c, 0, "ARM A seed source RLS tables: {o}");
+    // The non-owner posture installs NO fence trigger on the source either.
+    let (_c, a_src_trg) = psql(
+        backend.as_ref(),
+        &image,
+        &a_src_conn,
+        "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'boatramp_force_rls_trg'",
+    )
+    .await;
+    assert_eq!(
+        a_src_trg, "0",
+        "ARM A (non-owner): provisioning must install NO force-RLS trigger on the source"
+    );
+    let a_src_force = psql(backend.as_ref(), &image, &a_src_conn, FORCE_Q).await.1;
+    assert_eq!(
+        a_src_force, "t_forced:true\nt_noforce:false",
+        "ARM A source baseline: t_forced FORCE'd, t_noforce ENABLE-but-NO-FORCE (got {a_src_force:?})"
+    );
+
+    let a_driver = make_driver(a_binding, "a");
+    let mut a_sink = futures::io::Cursor::new(Vec::<u8>::new());
+    a_driver
+        .export(
+            &a_src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut a_sink,
+        )
+        .await
+        .expect("ARM A driver export of the non-owner source tenant");
+    let a_bundle = a_sink.into_inner();
+
+    // A1: the non-super shadow+swap restore into a BRAND-NEW tenant SUCCEEDS.
+    let a_report = {
+        let mut body = futures::io::Cursor::new(a_bundle.clone());
+        a_driver
+            .import(
+                &a_fresh,
+                &mut body,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: false,
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("ARM A Shared rls_session DataPlane+ShadowSwap import MUST SUCCEED")
+    };
+    assert!(
+        a_report.pg_databases >= 1,
+        "ARM A: the clone restored the pg database"
+    );
+    let a_dest_db = db_name(&a_fresh);
+    let a_dest_conn = conn(&superuser, &su_pw, &host, port, &a_dest_db);
+
+    // A2 (REPLICATE — the key one): per-table force state round-trips EXACTLY. NO sweep.
+    let a_dest_force = psql(backend.as_ref(), &image, &a_dest_conn, FORCE_Q)
+        .await
+        .1;
+    assert_eq!(
+        a_dest_force, a_src_force,
+        "ARM A: force-RLS state must REPLICATE the source per table — NO-FORCE stays NO-FORCE (never \
+         swept to FORCE), FORCE stays FORCE. source={a_src_force:?} dest={a_dest_force:?}"
+    );
+
+    // A3: the non-owner posture installs NEITHER the trigger NOR the function on the dest (it would
+    // confine the owner-migrator and break construens's cross-tenant seeding).
+    let (_c, a_trg) = psql(
+        backend.as_ref(),
+        &image,
+        &a_dest_conn,
+        "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'boatramp_force_rls_trg'",
+    )
+    .await;
+    assert_eq!(
+        a_trg, "0",
+        "ARM A (non-owner): the force-RLS event trigger must NOT be installed on the dest"
+    );
+    let (_c, a_func) = psql(
+        backend.as_ref(),
+        &image,
+        &a_dest_conn,
+        "SELECT count(*) FROM pg_proc WHERE proname = 'boatramp_force_rls'",
+    )
+    .await;
+    assert_eq!(
+        a_func, "0",
+        "ARM A (non-owner): the boatramp_force_rls() function must NOT be present on the dest"
+    );
+
+    // A4 (behavioral): a DISTINCT NON-OWNER, non-super runtime role with tenant GUC = A sees ONLY A's
+    // rows on the ENABLE+NO-FORCE table — isolation holds WITHOUT force.
+    let a_fresh_ident = sanitize_ident(&a_fresh);
+    let a_login = tenant_role_name(COMPUTE, &a_fresh_ident);
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    let a_login_pw = creds
+        .password(&a_fresh, &format!("{COMPUTE}/{a_fresh_ident}"))
+        .await
+        .expect("ARM A fresh login credential (minted at self-provision)");
+    let a_login_conn = conn(&a_login, &a_login_pw, &host, port, &a_dest_db);
+    let probe = "SET app.tenant_id = 'A'; \
+                 SELECT 'SEEN[' || coalesce(string_agg(v, ',' ORDER BY id), '') || '] B=' \
+                 || count(*) FILTER (WHERE tid = 'B') FROM t_noforce";
+    let (c, out) = psql(backend.as_ref(), &image, &a_login_conn, probe).await;
+    assert_eq!(
+        c, 0,
+        "ARM A: the non-owner login role must read its own tenant's rows: {out}"
+    );
+    let seen = out
+        .lines()
+        .find(|l| l.starts_with("SEEN["))
+        .unwrap_or("<no SEEN marker>");
+    assert_eq!(
+        seen, "SEEN[a1,a2] B=0",
+        "ARM A: RLS must confine the NON-OWNER runtime to tenant A on an ENABLE+NO-FORCE table — it \
+         must see EXACTLY A's rows (a1,a2) and ZERO B rows (B=0): isolation holds WITHOUT force. Full \
+         psql output: {out:?}"
+    );
+
+    // =========================================================================================
+    // ARM B — `serve_as: owner`: the posture that installs the superuser-only FORCE fence. Proves
+    // the EXCLUDE path (construens's wall) AND that FORCE is made actually-live THROUGH a restore
+    // (Security FINDING-1 leak #2: a source's pre-existing ENABLE-only table landing in an owner
+    // target is retroactively FORCE-swept on the dest).
+    // =========================================================================================
+    let b_src = format!("rlsf-b-src-{s}");
+    let b_fresh = format!("rlsf-b-fresh-{s}");
+    let b_binding = binding_for(ServeAs::Owner);
+    for p in [&b_src, &b_fresh] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{}\"", db_name(p)),
+        )
+        .await;
+    }
+    // Owner posture ⇒ provisioning installs the FORCE trigger (the retroactive sweep + zero-assert run
+    // on the empty db — a no-op there).
+    provision_tenant(&deploy, &kv, &envelope, &b_binding, &b_src, "")
+        .await
+        .expect("provision ARM-B (owner) source tenant");
+
+    let b_src_db = db_name(&b_src);
+    let b_owner = tenant_owner_role_name(COMPUTE, &sanitize_ident(&b_src));
+    let b_src_conn = conn(&superuser, &su_pw, &host, port, &b_src_db);
+    // Seed: `t_forced` (ENABLE ⇒ the trigger auto-FORCEs it) and `t_noforce`, a DELIBERATELY ENABLE-
+    // only table (disable the trigger around it) — the FINDING-1 leak-#2 pre-existing shape that the
+    // owner-posture restore's retroactive FORCE-sweep must close on the dest.
+    let b_seed = format!(
+        "CREATE TABLE t_forced(id int primary key, tid text); \
+         ALTER TABLE t_forced OWNER TO \"{b_owner}\"; \
+         ALTER TABLE t_forced ENABLE ROW LEVEL SECURITY; \
+         INSERT INTO t_forced VALUES (1,'A'),(2,'B'); \
+         ALTER EVENT TRIGGER boatramp_force_rls_trg DISABLE; \
+         CREATE TABLE t_noforce(id int primary key, tid text, v text); \
+         ALTER TABLE t_noforce OWNER TO \"{b_owner}\"; \
+         ALTER TABLE t_noforce ENABLE ROW LEVEL SECURITY; \
+         CREATE POLICY p_noforce ON t_noforce USING (tid = current_setting('app.tenant_id', true)); \
+         ALTER TABLE t_noforce NO FORCE ROW LEVEL SECURITY; \
+         ALTER EVENT TRIGGER boatramp_force_rls_trg ENABLE; \
+         INSERT INTO t_noforce VALUES (1,'A','a1'),(2,'B','b1'),(3,'A','a2');"
+    );
+    let (c, o) = psql(backend.as_ref(), &image, &b_src_conn, &b_seed).await;
+    assert_eq!(c, 0, "ARM B seed source RLS tables: {o}");
+    let b_src_force = psql(backend.as_ref(), &image, &b_src_conn, FORCE_Q).await.1;
+    assert_eq!(
+        b_src_force, "t_forced:true\nt_noforce:false",
+        "ARM B source baseline: t_forced trigger-FORCE'd, t_noforce DELIBERATELY ENABLE-only (the \
+         leak-#2 pre-existing shape) (got {b_src_force:?})"
+    );
+
+    let b_driver = make_driver(b_binding, "b");
+    let mut b_sink = futures::io::Cursor::new(Vec::<u8>::new());
+    b_driver
+        .export(
+            &b_src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut b_sink,
+        )
+        .await
+        .expect("ARM B driver export of the owner source tenant");
+    let b_bundle = b_sink.into_inner();
+
+    // B1: the non-super shadow+swap restore SUCCEEDS despite the dump carrying the superuser-only
+    // trigger — the EXCLUDE (TOC filter) drops exactly the two reserved objects. Without it the
+    // restore would exit 1 on `permission denied to create event trigger` (construens's wall, proven
+    // by the B5 mutation below).
+    let b_report = {
+        let mut body = futures::io::Cursor::new(b_bundle.clone());
+        b_driver
+            .import(
+                &b_fresh,
+                &mut body,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: false,
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect(
+                "ARM B Shared rls_session DataPlane+ShadowSwap import MUST SUCCEED (the EXCLUDE fix — \
+                 a non-super restore of a dump carrying boatramp_force_rls_trg)",
+            )
+    };
+    assert!(
+        b_report.pg_databases >= 1,
+        "ARM B: the clone restored the pg database"
+    );
+    let b_dest_db = db_name(&b_fresh);
+    let b_dest_conn = conn(&superuser, &su_pw, &host, port, &b_dest_db);
+
+    // B2 (FORCE-LIVE THROUGH THE RESTORE — the key owner-posture assertion): the source's pre-existing
+    // ENABLE-only `t_noforce` is retroactively FORCE-SWEPT by the owner-posture post-swap re-provision,
+    // so the dest is ALL-FORCE. This closes Security FINDING-1 leak #2 end-to-end through the driver:
+    // owner-serving ⟺ FORCE actually live, even for ENABLE-only tables carried across a clone/sync.
+    let b_dest_force = psql(backend.as_ref(), &image, &b_dest_conn, FORCE_Q)
+        .await
+        .1;
+    assert_eq!(
+        b_dest_force, "t_forced:true\nt_noforce:true",
+        "ARM B (owner): the owner-posture restore must leave the dest ALL-FORCE — the retroactive \
+         FORCE-sweep upgrades the source's ENABLE-only t_noforce (FINDING-1 leak #2 closed through \
+         the driver). source={b_src_force:?} dest={b_dest_force:?}"
+    );
+
+    // B3: the trigger + function are PRESENT (re-installed) on the dest under the owner posture.
+    let (_c, b_trg) = psql(
+        backend.as_ref(),
+        &image,
+        &b_dest_conn,
+        "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'boatramp_force_rls_trg'",
+    )
+    .await;
+    assert_eq!(
+        b_trg, "1",
+        "ARM B (owner): the force-RLS event trigger must be re-installed on the dest"
+    );
+    let (_c, b_func) = psql(
+        backend.as_ref(),
+        &image,
+        &b_dest_conn,
+        "SELECT count(*) FROM pg_proc WHERE proname = 'boatramp_force_rls'",
+    )
+    .await;
+    assert_eq!(
+        b_func, "1",
+        "ARM B (owner): the boatramp_force_rls() function must be present on the dest"
+    );
+
+    // B5 (MUTATION — "drop the EXCLUDE"): a PLAIN non-super restore of the owner dump (which carries
+    // the superuser-only event trigger) FAILS with construens's exact wall. Produce a full `-Fc` dump
+    // of the owner source, create a fresh db owned by a fresh NON-super role, and restore WITHOUT the
+    // TOC filter as that role → `permission denied to create event trigger`.
+    //
+    // The mut db/role names MUST be SHORT and independent of `b_src_db`: a real tenant db name is at
+    // Postgres's 63-byte NAMEDATALEN limit, so a `{db}__mut` suffix would TRUNCATE back to the source
+    // name — and `DROP DATABASE IF EXISTS {mut_db}` would then DROP THE SOURCE, leaving an empty dump.
+    let mut_db = format!("brexp_mutdb_{s}");
+    let mut_role = format!("brexp_mut_{s}");
+    let (mc, mo) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "DROP DATABASE IF EXISTS \"{mut_db}\"; \
+             DROP ROLE IF EXISTS \"{mut_role}\"; \
+             CREATE ROLE \"{mut_role}\" LOGIN PASSWORD 'mutpw' NOSUPERUSER; \
+             CREATE DATABASE \"{mut_db}\" OWNER \"{mut_role}\";"
+        ),
+    )
+    .await;
+    assert_eq!(mc, 0, "mutation setup (fresh non-super role + db): {mo}");
+    let (_c, issuper) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT rolsuper FROM pg_roles WHERE rolname = '{mut_role}'"),
+    )
+    .await;
+    assert_eq!(
+        issuper, "f",
+        "the mutation role {mut_role:?} MUST be NOSUPERUSER (rolsuper={issuper:?})"
+    );
+    let dumpfile = std::env::temp_dir().join(format!("rlsf-mut-dump-{s}.fc"));
+    {
+        use tokio_util::compat::TokioAsyncWriteCompatExt;
+        let argv = vec![
+            "pg_dump".to_string(),
+            "--no-owner".to_string(),
+            "--no-privileges".to_string(),
+            "--no-comments".to_string(),
+            "-Fc".to_string(),
+            "-d".to_string(),
+            b_src_db.clone(),
+        ];
+        let f = tokio::fs::File::create(&dumpfile).await.unwrap();
+        let mut out = f.compat_write();
+        let code = backend
+            .run_ephemeral(&image, &argv, &b_src_conn.env(), None, &mut out)
+            .await
+            .expect("pg_dump for the mutation");
+        assert_eq!(
+            code, 0,
+            "pg_dump of the owner source for the mutation must succeed"
+        );
+    }
+    let mut_toc = {
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        let argv = vec!["pg_restore".to_string(), "-l".to_string()];
+        let td = tempfile::tempdir().unwrap();
+        let outp = td.path().join("toc.out");
+        let inf = tokio::fs::File::open(&dumpfile).await.unwrap();
+        let mut rdr = inf.compat();
+        let f = tokio::fs::File::create(&outp).await.unwrap();
+        let mut sink = f.compat_write();
+        let _ = backend
+            .run_ephemeral(&image, &argv, &[], Some(&mut rdr), &mut sink)
+            .await
+            .expect("pg_restore -l for the mutation TOC");
+        tokio::fs::read_to_string(&outp).await.unwrap_or_default()
+    };
+    assert!(
+        mut_toc.contains("boatramp_force_rls_trg"),
+        "the mutation dump MUST carry the force-RLS EVENT TRIGGER (else the mutation is vacuous); \
+         TOC was: {mut_toc}"
+    );
+    let mut_conn = conn(&mut_role, "mutpw", &host, port, &mut_db);
+    let mut_out = {
+        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "exec pg_restore --no-owner --no-privileges --exit-on-error --single-transaction \
+                 -U {mut_role} -d {mut_db} 2>&1"
+            ),
+        ];
+        let td = tempfile::tempdir().unwrap();
+        let outp = td.path().join("mut.out");
+        let inf = tokio::fs::File::open(&dumpfile).await.unwrap();
+        let mut rdr = inf.compat();
+        let f = tokio::fs::File::create(&outp).await.unwrap();
+        let mut sink = f.compat_write();
+        let code = backend
+            .run_ephemeral(&image, &argv, &mut_conn.env(), Some(&mut rdr), &mut sink)
+            .await
+            .expect("plain non-super restore (mutation)");
+        let text = tokio::fs::read_to_string(&outp).await.unwrap_or_default();
+        (code, text)
+    };
+    assert_ne!(
+        mut_out.0, 0,
+        "MUTATION: a PLAIN (unfiltered) non-super restore MUST FAIL (construens's wall): {}",
+        mut_out.1
+    );
+    assert!(
+        mut_out
+            .1
+            .to_ascii_lowercase()
+            .contains("permission denied to create event trigger"),
+        "the plain-restore failure must be construens's exact wall (permission denied to create \
+         event trigger), got: {}",
+        mut_out.1
+    );
+
+    // --- cleanup (best-effort) ---
+    let _ = tokio::fs::remove_file(&dumpfile).await;
+    for sql in [
+        format!("DROP DATABASE IF EXISTS \"{mut_db}\""),
+        format!("DROP ROLE IF EXISTS \"{mut_role}\""),
+        format!("DROP DATABASE IF EXISTS \"{a_dest_db}\""),
+        format!("DROP DATABASE IF EXISTS \"{a_src_db}\""),
+        format!("DROP DATABASE IF EXISTS \"{b_dest_db}\""),
+        format!("DROP DATABASE IF EXISTS \"{b_src_db}\""),
+    ] {
+        let _ = psql(backend.as_ref(), &image, &maint, &sql).await;
+    }
+
+    println!("PROJECT SYNC SHARED RLS FORCE REPLICATE OK");
+}
+
+/// **Live construens-SHAPED idempotency + orphan-recovery gate** (Tier-2 / nightly; needs a live
+/// Postgres `BOATRAMP_TEST_PG_URL` + Docker). Self-skips. Reproduces the construens cross-node
+/// re-run incident and proves all four managed-DB fixes end-to-end on REAL pg, with ≥2 tenants in
+/// the shared keyspace so cross-tenant isolation (ZERO foreign bytes) is asserted throughout.
+///
+/// The incident: a `project sync --apply` into a managed-pg dest FAILED at pg (`ERROR: database
+/// "construens_…" already exists`); the best-effort deprovision then failed with a MISLABELED
+/// `sql syntax error: database … already exists` (a broken soft-deprovision renaming INTO an
+/// existing/collapsed name); `project rm` reported "owns nothing" yet LEFT the managed DB orphaned;
+/// and no operator verb could drop the orphan. This gate proves the fixes:
+///
+/// 1. GAP 3 — a RE-RUN of the restore into a SAME-named dest whose managed DB ALREADY EXISTS (and
+///    holds stale data) RECOVERS (idempotent replace / drop-and-recreate), twice, with the rows
+///    landing and no orphan `__shadow_`/`__old_` db left.
+/// 2. GAP 2 — the SOFT-deprovision of a tenant whose derived db name is AT Postgres's 63-byte cap
+///    SUCCEEDS: the rename-aside is BOUNDED, so it never collapses back to the live name (the
+///    construens `already exists`). MUTATION: the pre-fix unbounded `{db}__deleted_{ts}` overflows →
+///    truncates to the live name → `ALTER DATABASE <db> RENAME TO <db>` → `database … already
+///    exists`, so this `.expect(...)` fails without the fix.
+/// 3. GAP 1 — `project rm`'s deprovisioner, given an EMPTY node-static map (the node that serves
+///    managed DBs ONLY through the per-project declarative front door `project sync` uses), STILL
+///    tears down a project's OWN DECLARED managed database. MUTATION: pre-fix it walked only the
+///    static map, so the declared db was orphaned ("owns nothing").
+/// 4. GAP 4 — the operator `db drop database` verb (`drop_database`) clears an orphaned managed
+///    database, hard, scoped to the project's derived name.
+///
+/// Emits `PROJECT SYNC IDEMPOTENCY ORPHAN OK`.
+#[tokio::test]
+async fn project_sync_idempotency_orphan_recovery_live() {
+    use boatramp_core::compute::{
+        BackendRegistry, Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase,
+        Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_core::sql::{ManagedDbDeclare, TenantDeprovisioner};
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_db_declare::{self, DeclareQuota, NodeManagedDbDeclare};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::{
+        DEFAULT_DEPROVISION_GRACE_SECS, NodeTenantDeprovisioner, deprovision_tenant,
+        provision_tenant,
+    };
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (idempotency/orphan gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (idempotency/orphan gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "idem";
+    let s = now_suffix();
+    // A DELIBERATELY LONG dest project name so its derived tenant db name sits AT the 63-byte
+    // NAMEDATALEN cap — the regime where the pre-fix `__deleted_<ts>` aside overflows + collapses.
+    let dest = format!("idem-dest-{s}-{}", "z".repeat(28));
+    let src = format!("idem-src-{s}");
+    let sibling = format!("idem-sib-{s}");
+    let decl = format!("idem-decl-{s}"); // gap 1 + gap 4: a PROJECT-DECLARED db (declarative front door)
+
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    // --- control plane: MemoryKv + throwaway FsStorage DeployStore + a reversible test envelope. ---
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-idem-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([7u8; 32]));
+
+    // Seal the SUPERUSER credential + seed ONE healthy replica of the shared `pg` workload.
+    let seal_and_seed = |compute: String| {
+        let (kv, deploy, envelope, su_pw, host) = (
+            kv.clone(),
+            deploy.clone(),
+            envelope.clone(),
+            su_pw.clone(),
+            host.clone(),
+        );
+        async move {
+            let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+            kv.put(
+                &format!("managed-sql-cred/{DEFAULT_PROJECT}/{compute}"),
+                sealed,
+            )
+            .await
+            .expect("pre-seal superuser credential");
+            deploy
+                .set_replica_state(
+                    ProjectRef::DEFAULT,
+                    &ObservedInstance {
+                        handle: InstanceHandle::new(
+                            DEFAULT_PROJECT.to_string(),
+                            compute.clone(),
+                            0,
+                            "test-external-pg".to_string(),
+                        ),
+                        node: 0,
+                        backend: "external".to_string(),
+                        endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                        region: None,
+                        healthy: true,
+                        started_at: None,
+                        phase: ReplicaPhase::Running,
+                        readiness: Readiness::Provisioned,
+                        data_dir: None,
+                        snapshot: None,
+                        active_spec: None,
+                    },
+                )
+                .await
+                .expect("seed healthy replica");
+        }
+    };
+    seal_and_seed(COMPUTE.to_string()).await;
+
+    // A SHARED, Project-grain, NON-rls managed-pg binding (per-tenant db on the shared `pg` server).
+    let binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(DB_BINDING.to_string(), binding.clone())]);
+    let db_name = |p: &str| tenant_db_name(DATABASE, &sanitize_ident(p));
+    let dest_db = db_name(&dest);
+    let src_db = db_name(&src);
+    let sib_db = db_name(&sibling);
+
+    // Precondition: the dest db name is AT the 63-byte cap (the overflow regime the fix targets).
+    assert!(
+        dest_db.len() >= 60,
+        "the dest db name must be near the 63-byte cap to exercise the aside overflow, got {} bytes: {dest_db}",
+        dest_db.len()
+    );
+
+    // Teardown any prior run (re-runnable).
+    let decl_compute = managed_db_declare::derived_workload(&decl, "idemapp");
+    let decl_db = tenant_db_name("idemapp", &sanitize_ident(&decl));
+    for db in [&dest_db, &src_db, &sib_db, &decl_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    // Sweep any stale bounded asides from a prior run of THIS test's dest.
+    let aside_like = format!("{}%", &dest_db[..dest_db.len().min(30)]);
+    let (_c, stale) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{aside_like}' AND datname LIKE '%__deleted_%'"),
+    )
+    .await;
+    for a in stale.lines().filter(|l| !l.trim().is_empty()) {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{}\"", a.trim()),
+        )
+        .await;
+    }
+
+    // === Provision the three static-binding tenants (shared keyspace: ≥2 tenants). ===
+    for p in [&src, &dest, &sibling] {
+        provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+    }
+
+    // Seed: SOURCE rows, a DISTINCT sibling secret (the isolation witness), and STALE dest data
+    // (to prove the re-run REPLACES it). Marker table seeded as the superuser (reaches every tenant db).
+    let seed = |db: String, rows: &str| {
+        let c = conn(&superuser, &su_pw, &host, port, &db);
+        let sql =
+            format!("CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES {rows};");
+        let backend = backend.clone();
+        let image = image.clone();
+        async move {
+            let (code, o) = psql(backend.as_ref(), &image, &c, &sql).await;
+            assert_eq!(code, 0, "seed {db}: {o}");
+        }
+    };
+    seed(src_db.clone(), "('A','src-a'),('B','src-b')").await;
+    seed(sib_db.clone(), "('S','sibling-secret')").await;
+    seed(dest_db.clone(), "('X','stale-dest')").await;
+
+    // --- the driver (static binding, wired like the serve path). ---
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-idem-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-idem-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+
+    // === EXPORT the source tenant (DataPlane + ShadowSwap — a FULL `-Fc` dump). ===
+    let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+    driver
+        .export(
+            &src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("export source tenant");
+    let bundle = sink.into_inner();
+
+    // === GAP 3: RE-RUN the restore into the SAME-named dest whose managed DB ALREADY EXISTS (with
+    //     stale data) — TWICE. Each RECOVERS (idempotent replace / drop-and-recreate). ===
+    for attempt in 1..=2 {
+        let mut body = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(
+                &dest,
+                &mut body,
+                ImportOptions {
+                    apply: true,
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "RE-RUN #{attempt} into a same-named dest whose managed DB already exists MUST \
+                     RECOVER (idempotent replace), got: {e}"
+                )
+            });
+        let live = conn(&superuser, &su_pw, &host, port, &dest_db);
+        let (_c, got) = psql(
+            backend.as_ref(),
+            &image,
+            &live,
+            "SELECT tid || ':' || v FROM marker ORDER BY tid",
+        )
+        .await;
+        assert_eq!(
+            got, "A:src-a\nB:src-b",
+            "re-run #{attempt}: the source rows must land + the stale dest data must be gone"
+        );
+    }
+    // No orphan shadow/old db left behind by the swap.
+    let (_c, orphans) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT datname FROM pg_database WHERE datname LIKE '{aside_like}' AND (datname LIKE '%__shadow_%' OR datname LIKE '%__old_%')"
+        ),
+    )
+    .await;
+    assert!(
+        orphans.trim().is_empty(),
+        "no orphan __shadow_/__old_ db may remain after the swap: {orphans:?}"
+    );
+
+    // === ISOLATION (zero foreign bytes): the sibling tenant is a SEPARATE physical db, untouched by
+    //     all the dest churn — it still holds ONLY its own secret, no src/dest bytes. ===
+    let sib_conn = conn(&superuser, &su_pw, &host, port, &sib_db);
+    let (_c, sib_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &sib_conn,
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        sib_rows, "S:sibling-secret",
+        "cross-tenant isolation: the sibling db must hold ONLY its own row (zero foreign bytes)"
+    );
+
+    // === GAP 2: SOFT-deprovision the 63-byte-name dest tenant. The rename-aside must SUCCEED
+    //     (bounded) — the pre-fix unbounded name collapses to the live name → `already exists`. ===
+    deprovision_tenant(
+        &deploy,
+        &kv,
+        &envelope,
+        // Shared-Postgres soft-deprovision (non-zero grace) — never the `SingleDrop`
+        // arm, so no backend registry / volume reclaim is involved.
+        None,
+        &binding,
+        &dest,
+        "",
+        DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .expect(
+        "soft-deprovision of a 63-byte-name tenant MUST SUCCEED — the BOUNDED `__deleted_` aside \
+         never collapses to the live name (the pre-fix unbounded name would fail `database … \
+         already exists`, the construens soft-deprovision shape)",
+    );
+    // The live name is FREED (renamed aside) …
+    let (_c, still_live) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{dest_db}'"),
+    )
+    .await;
+    assert!(
+        still_live.trim().is_empty(),
+        "the soft-deprovision must FREE the live name (rename it aside): {dest_db}"
+    );
+    // … and the aside db exists, is ≤ 63 bytes, and is DISTINCT from the live name (never collapsed).
+    let (_c, asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{aside_like}' AND datname LIKE '%__deleted_%'"),
+    )
+    .await;
+    let aside_names: Vec<&str> = asides
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        aside_names.len(),
+        1,
+        "exactly one bounded aside must exist: {asides:?}"
+    );
+    assert!(
+        aside_names[0].len() <= 63,
+        "the aside must fit NAMEDATALEN (≤63 bytes), got {} bytes: {}",
+        aside_names[0].len(),
+        aside_names[0]
+    );
+    assert_ne!(
+        aside_names[0], dest_db,
+        "the aside must never collapse back to the live name"
+    );
+    // Clean up the aside (best-effort hard drop — grace recovery is not under test here).
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{}\"", aside_names[0]),
+    )
+    .await;
+
+    // === GAP 1: a PROJECT-DECLARED managed db (the declarative front door `project sync` uses) is
+    //     torn down by the deprovisioner even with an EMPTY node-static map. ===
+    // The declarative front door lowers a declaration to `user = database = <binding name>`, i.e.
+    // its managed server is initialized with a superuser NAMED after the binding ("idemapp"). Our
+    // one shared test container's superuser is "postgres", so stand up that superuser role (= su_pw)
+    // here so the declared-path provision/deprovision/drop authenticates exactly as production does.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='idemapp') THEN \
+             CREATE ROLE idemapp SUPERUSER LOGIN PASSWORD '{su_pw}'; END IF; END $$;"
+        ),
+    )
+    .await;
+    assert_eq!(c, 0, "create the declared-binding superuser role: {o}");
+    seal_and_seed(decl_compute.clone()).await; // the declared binding's DERIVED compute → same pg server
+    let applydb: boatramp_core::compute::ApplyDatabase =
+        serde_json::from_value(serde_json::json!({
+            "name": "idemapp",
+            "kind": "postgres",
+            "tenant": "shared",
+            "tenant_scope": "project",
+        }))
+        .expect("minimal ApplyDatabase");
+    deploy
+        .set_project_database(ProjectRef::new(&decl), &applydb)
+        .await
+        .expect("store the project declaration");
+    let decl_binding = managed_db_declare::lower(&decl, &applydb);
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect("provision the declared tenant");
+    let (_c, exists) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{decl_db}'"),
+    )
+    .await;
+    assert_eq!(exists.trim(), "1", "precondition: the declared db exists");
+
+    // EMPTY node-static map — the deprovisioner must still find the project's OWN declaration.
+    // grace=0 → immediate hard drop, so the teardown is directly observable.
+    let deprovisioner = NodeTenantDeprovisioner::new(
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        BTreeMap::new(),
+        0,
+        // This declared tenant is `Shared` → the drop never routes to the `SingleDrop`
+        // arm, so no backend registry / volume reclaim is exercised here.
+        BTreeMap::new(),
+    );
+    deprovisioner.deprovision_project(&decl).await;
+    let (_c, after_rm) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{decl_db}'"),
+    )
+    .await;
+    assert!(
+        after_rm.trim().is_empty(),
+        "GAP 1: `project rm`'s deprovisioner (empty static map) MUST drop the PROJECT-DECLARED db — \
+         pre-fix it walked only the static map and orphaned it"
+    );
+
+    // === GAP 4: the operator orphan-drop verb (`db drop database`) clears an orphan. ===
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect("re-provision the declared tenant for the orphan-drop");
+    let (_c, reexists) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{decl_db}'"),
+    )
+    .await;
+    assert_eq!(
+        reexists.trim(),
+        "1",
+        "precondition: re-provisioned declared db exists"
+    );
+    let declare = NodeManagedDbDeclare::new(
+        BTreeMap::new(), // EMPTY static map — resolves the project's own declaration
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        DeclareQuota::from_config(None, None),
+        BackendRegistry::new(),
+    );
+    let outcome = declare
+        .drop_database(&decl, "idemapp")
+        .await
+        .expect("GAP 4: `db drop database` must hard-drop the declared managed db");
+    assert_eq!(
+        outcome.database, decl_db,
+        "the orphan-drop must target the DERIVED physical name (project-scoped, never raw)"
+    );
+    let (_c, after_drop) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{decl_db}'"),
+    )
+    .await;
+    assert!(
+        after_drop.trim().is_empty(),
+        "GAP 4: `db drop database` must drop the managed db (the orphan is cleared)"
+    );
+    // The reserved `default` project is refused (the catastrophic-drop guard).
+    let refused = declare.drop_database(DEFAULT_PROJECT, "idemapp").await;
+    assert!(
+        refused.is_err(),
+        "the default project's install db must never be droppable"
+    );
+
+    // === FINAL ISOLATION RE-CHECK: the sibling survived every dest/decl operation intact. ===
+    let (_c, sib_final) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &sib_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        sib_final, "S:sibling-secret",
+        "the sibling tenant must be untouched by all dest/decl churn (zero foreign bytes)"
+    );
+
+    // --- cleanup (best-effort) ---
+    for db in [&src_db, &sib_db, &dest_db, &decl_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        "DROP ROLE IF EXISTS idemapp",
+    )
+    .await;
+
+    println!("PROJECT SYNC IDEMPOTENCY ORPHAN OK");
+}
+
+/// **Live UNDECLARED-ORPHAN reconcile + absent-dest FULL-bundle shadow-swap LAND gate** (Tier-2 /
+/// nightly — needs a Docker daemon AND real Postgres). The fifth-layer construens failure: a prior
+/// `project rm` / failed sync leaves a managed DB **ORPHANED + UNDECLARED** (the physical per-tenant
+/// db + roles exist in pg, but no declared binding), then a fresh `project sync --apply` runs an
+/// ABSENT-dest FULL-bundle restore into the SAME project identity. v0.59.3's gap-3 idempotency
+/// recovery lives in `pg_swap_shadow`'s shadow→live RENAME (the existing-dest swap path); the fresh
+/// path's reconciliation of a POPULATED occupant was the gap. This gate reproduces that EXACT shape
+/// on real pg and proves, with CONTENT checks (not just "no error"):
+///
+/// 1. **The FULL shadow-swap restore LANDS end-to-end**: create (reconciling the undeclared orphan at
+///    the target name) → the real `pg_restore` into the shadow → the atomic swap into the live name →
+///    the SOURCE rows are genuinely present + correct in the live dest DB afterward (exact rows).
+/// 2. **FAIL-SAFE reconciliation (fix #1; DATA-LOSS-SENSITIVE, flagged for Security)**: a POPULATED
+///    orphan occupying the target name is NOT silently clobbered — it is soft-deprovisioned to a
+///    recoverable `__deleted_<ts>` tombstone (grace recovery), which still holds its REAL data.
+///    MUTATION WITNESS: without the fix the orphan's data is destroyed with no recoverable aside — so
+///    the "the preserved tombstone holds the real data" assertion fails on the unfixed code (the
+///    construens silent-data-loss wall; the v0.59.2 restore mechanism itself had never completed
+///    end-to-end against a real cross-node run, so this LANDS it on our rig).
+/// 3. **Cross-tenant isolation**: ≥2 tenants, each a SEPARATE physical db (the Shared per-tenant-db
+///    model) under `rls_session`. The sibling holds ONLY its own secret — zero foreign bytes —
+///    through all the dest churn, and (this binding being the DEFAULT `serve_as: non-owner` posture)
+///    the restored dest carries NO FORCE-on-ENABLE fence trigger: v0.59.4 "Option C" installs the
+///    fence for the owner posture ONLY, since a non-owner runtime is already bound by plain `ENABLE`.
+/// 4. **Raw UNDECLARED-ORPHAN drop (fix #2)**: `drop_orphan_database` clears an orphan whose binding
+///    is GONE (the "no CLI path" case `drop_database` `NotDeclared`s), deriving the physical db +
+///    `_owner`/login roles STRUCTURALLY from `(project, name)` (never a raw name), and REFUSES the
+///    reserved `default` project (the catastrophic / out-of-namespace guard).
+///
+/// Emits `PROJECT SYNC UNDECLARED ORPHAN RECONCILE OK`.
+#[tokio::test]
+async fn project_sync_undeclared_orphan_reconcile_live() {
+    use boatramp_core::compute::{
+        BackendRegistry, Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase,
+        Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_core::sql::ManagedDbDeclare;
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_db_declare::{self, DeclareQuota, NodeManagedDbDeclare};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (undeclared-orphan reconcile gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!(
+                "SKIP: no reachable Docker daemon (undeclared-orphan reconcile gate not run)"
+            );
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "uorph";
+    let s = now_suffix();
+    let dest = format!("uorph-dest-{s}");
+    let src = format!("uorph-src-{s}");
+    let sibling = format!("uorph-sib-{s}");
+
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-uorph-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+
+    // Seal the superuser credential + seed one healthy replica of a named shared `pg` workload.
+    let seal_and_seed = |compute: String, su: String| {
+        let (kv, deploy, envelope, su_pw, host) = (
+            kv.clone(),
+            deploy.clone(),
+            envelope.clone(),
+            su_pw.clone(),
+            host.clone(),
+        );
+        async move {
+            let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+            kv.put(
+                &format!("managed-sql-cred/{DEFAULT_PROJECT}/{compute}"),
+                sealed,
+            )
+            .await
+            .expect("pre-seal superuser credential");
+            deploy
+                .set_replica_state(
+                    ProjectRef::DEFAULT,
+                    &ObservedInstance {
+                        handle: InstanceHandle::new(
+                            DEFAULT_PROJECT.to_string(),
+                            compute.clone(),
+                            0,
+                            "test-external-pg".to_string(),
+                        ),
+                        node: 0,
+                        backend: "external".to_string(),
+                        endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                        region: None,
+                        healthy: true,
+                        started_at: None,
+                        phase: ReplicaPhase::Running,
+                        readiness: Readiness::Provisioned,
+                        data_dir: None,
+                        snapshot: None,
+                        active_spec: None,
+                    },
+                )
+                .await
+                .expect("seed healthy replica");
+            let _ = su; // the shared `pg` server's superuser is the DSN's own ("postgres").
+        }
+    };
+    seal_and_seed(COMPUTE.to_string(), superuser.clone()).await;
+
+    // A SHARED, Project-grain, RLS-fenced managed-pg binding (per-tenant db on the shared `pg`
+    // server) — construens's tenancy shape: `rls_session` with the DEFAULT `serve_as: non-owner`
+    // posture, so the restore exercises the RLS-fenced path (any superuser-only force-RLS object in a
+    // dump is excluded from the non-super restore) while the non-owner post-swap re-provision installs
+    // NO fence trigger on the dest (owner-posture only — see assertion (3a)).
+    let binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(DB_BINDING.to_string(), binding.clone())]);
+    let db_name = |p: &str| tenant_db_name(DATABASE, &sanitize_ident(p));
+    let dest_db = db_name(&dest);
+    let src_db = db_name(&src);
+    let sib_db = db_name(&sibling);
+
+    // Teardown any prior run (re-runnable), including any bounded asides from a prior dest.
+    for db in [&dest_db, &src_db, &sib_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let aside_like = format!("{}%", &dest_db[..dest_db.len().min(24)]);
+    let (_c, stale) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{aside_like}' AND datname LIKE '%__deleted_%'"),
+    )
+    .await;
+    for a in stale.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{a}\""),
+        )
+        .await;
+    }
+
+    // === Provision the three tenants (shared keyspace: ≥2 tenants, each a SEPARATE physical db). ===
+    for p in [&src, &dest, &sibling] {
+        provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+    }
+
+    // Seed: SOURCE rows, a DISTINCT sibling secret (the isolation witness), and the POPULATED dest
+    // orphan's REAL data (what a fresh sync must NOT silently clobber).
+    let seed = |db: String, rows: &str| {
+        let c = conn(&superuser, &su_pw, &host, port, &db);
+        let sql =
+            format!("CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES {rows};");
+        let backend = backend.clone();
+        let image = image.clone();
+        async move {
+            let (code, o) = psql(backend.as_ref(), &image, &c, &sql).await;
+            assert_eq!(code, 0, "seed {db}: {o}");
+        }
+    };
+    seed(src_db.clone(), "('A','src-a'),('B','src-b')").await;
+    seed(sib_db.clone(), "('S','sibling-secret')").await;
+    seed(dest_db.clone(), "('X','REAL-DEST-DATA'),('Y','more-real')").await;
+
+    // --- the driver (static binding, wired like the serve path). ---
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-uorph-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-uorph-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases.clone(), deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+
+    // === EXPORT the source tenant as a FULL bundle (the absent-dest sync shape). ===
+    let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+    driver
+        .export(
+            &src,
+            &ExportOptions {
+                scope: BundleScope::Full,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("export source tenant");
+    let bundle = sink.into_inner();
+
+    // === THE FRESH SYNC: an ABSENT-dest FULL-bundle restore (`skip_control_plane_kv`, the sync's own
+    //     absent-dest shape) into the same project identity whose managed DB is a POPULATED orphan. ===
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    driver
+        .import(
+            &dest,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "absent-dest FULL-bundle shadow-swap restore into a POPULATED undeclared orphan MUST \
+                 LAND (reconcile the orphan + restore the source), got: {e}"
+            )
+        });
+
+    // (1) The FULL shadow-swap restore LANDED: the SOURCE rows are genuinely present + correct.
+    let live = conn(&superuser, &su_pw, &host, port, &dest_db);
+    let (_c, got) = psql(
+        backend.as_ref(),
+        &image,
+        &live,
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        got, "A:src-a\nB:src-b",
+        "the full shadow-swap restore must land the SOURCE rows in the live dest db (end-to-end on real pg)"
+    );
+
+    // (2) FAIL-SAFE: the POPULATED orphan was NOT clobbered — its REAL data survives in a recoverable
+    //     `__deleted_` tombstone. MUTATION WITNESS: without the fix no tombstone exists and the data is gone.
+    let (_c, asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{aside_like}' AND datname LIKE '%__deleted_%'"),
+    )
+    .await;
+    let tombstones: Vec<&str> = asides
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "the populated orphan MUST be preserved as EXACTLY ONE recoverable `__deleted_` tombstone \
+         (fail-safe reconcile) — WITHOUT the fix it is silently clobbered (no tombstone): {asides:?}"
+    );
+    assert!(
+        tombstones[0].len() <= 63 && tombstones[0] != dest_db,
+        "the tombstone must be bounded (≤63 bytes) and distinct from the live name: {}",
+        tombstones[0]
+    );
+    let tconn = conn(&superuser, &su_pw, &host, port, tombstones[0]);
+    let (_c, trows) = psql(
+        backend.as_ref(),
+        &image,
+        &tconn,
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        trows, "X:REAL-DEST-DATA\nY:more-real",
+        "the preserved tombstone MUST still hold the orphan's REAL data (fail-safe, never clobbered)"
+    );
+
+    // (3a) RLS posture through the restore: this binding is the DEFAULT `serve_as: non-owner`
+    // (`rls_session` with no posture set), so the post-swap re-provision installs NO FORCE-on-ENABLE
+    // fence trigger (v0.59.4 "Option C": the fence is owner-posture ONLY — `install_force_rls` —
+    // because a non-owner runtime is already bound by plain `ENABLE`, and forcing would confine the
+    // owner-migrator). Assert its ABSENCE so a regression that re-couples the fence to `rls_session`
+    // (and would FORCE a non-owner dest's tables, breaking construens's seeding) fails here.
+    let (_c, trg) = psql(
+        backend.as_ref(),
+        &image,
+        &live,
+        "SELECT count(*) FROM pg_event_trigger WHERE evtname = 'boatramp_force_rls_trg'",
+    )
+    .await;
+    assert_eq!(
+        trg.trim(),
+        "0",
+        "the restored dest db is a `serve_as: non-owner` tenant, so the post-swap re-provision must \
+         install NO force-RLS fence trigger (owner-posture only); got {trg:?}"
+    );
+
+    // (3b) Cross-tenant isolation (zero foreign bytes): the sibling is a SEPARATE physical db, untouched.
+    let sib_conn = conn(&superuser, &su_pw, &host, port, &sib_db);
+    let (_c, sib_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &sib_conn,
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        sib_rows, "S:sibling-secret",
+        "cross-tenant isolation: the sibling db must hold ONLY its own row (zero foreign bytes)"
+    );
+
+    // Clean up the tombstone (grace recovery is not under test here).
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{}\"", tombstones[0]),
+    )
+    .await;
+
+    // === (4) RAW UNDECLARED-ORPHAN DROP (fix #2). Provision a tenant via the DERIVED (declarative)
+    //     binding, DON'T declare it (⇒ UNDECLARED), prove `drop_database` can't reach it, then
+    //     `drop_orphan_database` clears it by reconstructed derivation. ===
+    let orphanp = format!("uorph-orphan-{s}");
+    let orphan_binding_name = "uorphapp";
+    let orphan_compute = managed_db_declare::derived_workload(&orphanp, orphan_binding_name);
+    let orphan_db = tenant_db_name(orphan_binding_name, &sanitize_ident(&orphanp));
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{orphan_db}\""),
+    )
+    .await;
+    // The declarative front door lowers `user = database = <binding name>`, so the managed server's
+    // superuser is NAMED after the binding; our one shared container's superuser is "postgres", so
+    // stand up that role (= su_pw) and seal/seed the DERIVED compute exactly as production would.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{orphan_binding_name}') THEN \
+             CREATE ROLE {orphan_binding_name} SUPERUSER LOGIN PASSWORD '{su_pw}'; END IF; END $$;"
+        ),
+    )
+    .await;
+    assert_eq!(c, 0, "create the derived-binding superuser role: {o}");
+    seal_and_seed(orphan_compute.clone(), orphan_binding_name.to_string()).await;
+    // The reconstructed managed Shared/Project/pg binding — EXACTLY what `drop_orphan_database`
+    // rebuilds for an undeclared name, so provisioning here derives the SAME physical db + roles.
+    let orphan_binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(orphan_compute.clone()),
+        database: Some(orphan_binding_name.into()),
+        user: Some(orphan_binding_name.into()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    provision_tenant(&deploy, &kv, &envelope, &orphan_binding, &orphanp, "")
+        .await
+        .expect("provision the (to-be-orphaned) tenant");
+    let (_c, exists) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{orphan_db}'"),
+    )
+    .await;
+    assert_eq!(exists.trim(), "1", "precondition: the orphan db exists");
+    // The owner role exists too (what the immediate declared drop LEAKS, and the orphan drop clears).
+    let owner_role = boatramp_storage::tenant_provision::tenant_owner_role_name(
+        &orphan_compute,
+        &sanitize_ident(&orphanp),
+    );
+    let (_c, owner_exists) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+    assert_eq!(
+        owner_exists.trim(),
+        "1",
+        "precondition: the orphan's _owner role exists"
+    );
+
+    // NO declaration stored ⇒ UNDECLARED. An EMPTY static map NodeManagedDbDeclare models a node that
+    // served this DB only through the declarative front door (construens).
+    let declare = NodeManagedDbDeclare::new(
+        BTreeMap::new(),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        DeclareQuota::from_config(None, None),
+        BackendRegistry::new(),
+    );
+    // The gap: the DECLARED drop can't reach an undeclared orphan ("no CLI path").
+    assert!(
+        matches!(
+            declare.drop_database(&orphanp, orphan_binding_name).await,
+            Err(boatramp_core::sql::DeclareError::NotDeclared(_))
+        ),
+        "the declared `db drop database` MUST `NotDeclared` an undeclared orphan (the gap the orphan verb fixes)"
+    );
+    // The fix: the ORPHAN drop clears it by reconstructed, project-scoped derivation.
+    let outcome = declare
+        .drop_orphan_database(&orphanp, orphan_binding_name)
+        .await
+        .expect("`db drop database --orphan` MUST clear an UNDECLARED orphan");
+    assert_eq!(
+        outcome.database, orphan_db,
+        "the orphan drop must target the DERIVED physical name (project-scoped, never raw)"
+    );
+    let (_c, after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{orphan_db}'"),
+    )
+    .await;
+    assert!(
+        after.trim().is_empty(),
+        "the orphan db must be gone after the orphan drop"
+    );
+    // The `_owner` role is also cleared (the leak the task requires fixed).
+    let (_c, owner_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+    assert!(
+        owner_after.trim().is_empty(),
+        "the orphan's `_owner` role must be dropped too (not leaked)"
+    );
+    // Idempotent: a second orphan drop on the now-absent db is a clean no-op.
+    declare
+        .drop_orphan_database(&orphanp, orphan_binding_name)
+        .await
+        .expect("orphan drop must be idempotent on an already-absent db");
+    // Out-of-namespace / catastrophic guard: the reserved `default` project is refused.
+    assert!(
+        declare
+            .drop_orphan_database(DEFAULT_PROJECT, orphan_binding_name)
+            .await
+            .is_err(),
+        "the reserved `default` project's install db must never be orphan-droppable"
+    );
+
+    // === FINAL isolation re-check: the sibling survived every dest/orphan operation intact. ===
+    let (_c, sib_final) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &sib_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        sib_final, "S:sibling-secret",
+        "the sibling tenant must be untouched by all dest/orphan churn (zero foreign bytes)"
+    );
+
+    // --- cleanup (best-effort) ---
+    for db in [&src_db, &sib_db, &dest_db, &orphan_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS {orphan_binding_name}"),
+    )
+    .await;
+
+    println!("PROJECT SYNC UNDECLARED ORPHAN RECONCILE OK");
+}
+
+/// **Live ORPHAN-DROP clears OBJECT-OWNING derived roles + role-sharing SAFETY GUARD gate** (Tier-2 /
+/// nightly — needs a Docker daemon AND real Postgres). The SIXTH-layer construens failure (v0.59.4
+/// acceptance): `db drop database --orphan` dropped the physical DB but LEFT the tenant's per-tenant
+/// derived roles (`_owner` + login) because they still OWN OBJECTS the single derived-name drop can
+/// NOT reach — a `__deleted_` aside a prior failed sync left behind, owner-owned. A plain `DROP ROLE`
+/// then errors ("role cannot be dropped because some objects depend on it — owner of database
+/// <aside>") and is best-effort-skipped, so the roles + the orphaned aside LEAK. This gate reproduces
+/// that EXACT tangled shape on real pg and proves, DATA-LOSS-SAFELY, with CONTENT checks:
+///
+/// A (EXCLUSIVE): a tenant whose `_owner`/login roles own ONLY its own derived DB + a `__deleted_`
+///    aside. `db drop database --orphan` now FORCE-clears those exclusively-owned object-owning roles
+///    (drop the orphan's own aside DBs + `DROP OWNED` + `DROP ROLE`). MUTATION WITNESS: WITHOUT the
+///    fix both roles AND the aside survive the drop (the construens leak); with it they are gone. A
+///    fresh re-sync into the SAME identity then LANDS end-to-end (source rows present, content-checked)
+///    — the tenant recovers on a clean, un-tangled identity.
+///
+/// B (SHARED — the HARD GUARD): a tenant with TWO bindings on the SAME shared server sharing ONE
+///    `_owner`/login role, one binding LIVE. Orphan-dropping the OTHER binding must LEAVE the shared
+///    roles intact (their `DROP OWNED` would destroy the LIVE sibling's objects) and SURFACE them in
+///    the drop outcome. MUTATION WITNESS: the live sibling's db + its secret row survive the orphan
+///    drop UNCHANGED (a naive force-clear would clobber them — zero foreign bytes), and the outcome
+///    reports the retained roles.
+///
+/// ≥2 tenants, each a SEPARATE physical db. Emits `PROJECT SYNC ORPHAN DROP OWNING-ROLES OK`.
+#[tokio::test]
+async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
+    use boatramp_core::compute::{
+        BackendRegistry, Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase,
+        Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_core::sql::ManagedDbDeclare;
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_db_declare::{DeclareQuota, NodeManagedDbDeclare};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (orphan owning-roles gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (orphan owning-roles gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-oor-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+
+    let seal_and_seed = |compute: String| {
+        let (kv, deploy, envelope, su_pw, host) = (
+            kv.clone(),
+            deploy.clone(),
+            envelope.clone(),
+            su_pw.clone(),
+            host.clone(),
+        );
+        async move {
+            let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+            kv.put(
+                &format!("managed-sql-cred/{DEFAULT_PROJECT}/{compute}"),
+                sealed,
+            )
+            .await
+            .expect("pre-seal superuser credential");
+            deploy
+                .set_replica_state(
+                    ProjectRef::DEFAULT,
+                    &ObservedInstance {
+                        handle: InstanceHandle::new(
+                            DEFAULT_PROJECT.to_string(),
+                            compute.clone(),
+                            0,
+                            "test-external-pg".to_string(),
+                        ),
+                        node: 0,
+                        backend: "external".to_string(),
+                        endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                        region: None,
+                        healthy: true,
+                        started_at: None,
+                        phase: ReplicaPhase::Running,
+                        readiness: Readiness::Provisioned,
+                        data_dir: None,
+                        snapshot: None,
+                        active_spec: None,
+                    },
+                )
+                .await
+                .expect("seed healthy replica");
+        }
+    };
+    seal_and_seed(COMPUTE.to_string()).await;
+
+    // ===== SCENARIO A (EXCLUSIVE) =====
+    const EXCL_BINDING: &str = "oorapp";
+    const EXCL_DB: &str = "oorx";
+    let src = format!("oor-src-{s}");
+    let orphan = format!("oor-excl-{s}");
+
+    let binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(EXCL_DB.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(EXCL_BINDING.to_string(), binding.clone())]);
+    let db_name = |p: &str| tenant_db_name(EXCL_DB, &sanitize_ident(p));
+    let src_db = db_name(&src);
+    let orphan_db = db_name(&orphan);
+    let owner_role = tenant_owner_role_name(COMPUTE, &sanitize_ident(&orphan));
+    let login_role = tenant_role_name(COMPUTE, &sanitize_ident(&orphan));
+    let aside_db = bounded_aside_db_name(&orphan_db, "__deleted_", &format!("{s}"));
+
+    for db in [&src_db, &orphan_db, &aside_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+
+    for p in [&src, &orphan] {
+        provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+    }
+
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &src_db),
+        "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES ('A','src-a'),('B','src-b');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed src: {o}");
+
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &orphan_db),
+        &format!("SET ROLE \"{owner_role}\"; CREATE TABLE owned_in_live(i int); INSERT INTO owned_in_live VALUES (1); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed orphan live owner table: {o}");
+
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{aside_db}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create owner-owned aside: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &aside_db),
+        &format!("GRANT CONNECT ON DATABASE \"{aside_db}\" TO \"{login_role}\"; ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner_role}\" IN SCHEMA public GRANT SELECT ON TABLES TO \"{login_role}\"; SET ROLE \"{owner_role}\"; CREATE TABLE owned_in_aside(i int); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed owner-owned aside objects: {o}");
+
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-oor-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-oor-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases.clone(), deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+    let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+    driver
+        .export(
+            &src,
+            &ExportOptions {
+                scope: BundleScope::Full,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("export source tenant");
+    let bundle = sink.into_inner();
+
+    // Precondition (proves the construens tangle EXISTS): the owner role owns the aside db — so a
+    // plain `DROP ROLE` would error, and the un-fixed orphan drop leaks the roles + the aside.
+    let (_c, owns) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT d.datname FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{owner_role}' ORDER BY 1"),
+    )
+    .await;
+    assert!(
+        owns.lines().any(|l| l.trim() == aside_db),
+        "precondition: the orphan's _owner role must OWN the `__deleted_` aside db (the construens \
+         tangle the single-name drop can't reach), owned dbs were {owns:?}"
+    );
+
+    let declare = NodeManagedDbDeclare::new(
+        databases.clone(),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        DeclareQuota::from_config(None, None),
+        BackendRegistry::new(),
+    );
+    let drop_res = declare
+        .drop_orphan_database(&orphan, EXCL_BINDING)
+        .await
+        .expect("`db drop database --orphan` MUST clear the orphan (object-owning roles and all)");
+    assert_eq!(
+        drop_res.database, orphan_db,
+        "orphan drop targets the DERIVED physical name"
+    );
+    assert!(
+        drop_res.retained_roles.is_empty(),
+        "an EXCLUSIVELY-owned orphan has NO role shared with a live binding, so NONE is retained: {:?}",
+        drop_res.retained_roles
+    );
+
+    // (A) MUTATION WITNESS: the object-owning derived roles are now GONE (without the fix they
+    // survive, un-droppable, because they own the aside — the construens leak).
+    let (_c, roles_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT rolname FROM pg_roles WHERE rolname IN ('{owner_role}','{login_role}') ORDER BY 1"),
+    )
+    .await;
+    assert!(
+        roles_after.trim().is_empty(),
+        "the orphan's object-owning `_owner` + login roles MUST be cleared by `--orphan` (WITHOUT \
+         the fix they leak, un-droppable because they own the aside): still present [{roles_after}]"
+    );
+    // (A) MUTATION WITNESS: the owner-owned aside db is dropped too (its leak is what kept the role).
+    let (_c, aside_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{aside_db}'"),
+    )
+    .await;
+    assert!(
+        aside_after.trim().is_empty(),
+        "the orphan's own `__deleted_` aside db MUST be dropped (the exclusively-owned disposable \
+         data that kept the roles un-droppable): still present"
+    );
+    // Idempotent: a second orphan drop on the now-cleared identity is a clean no-op.
+    declare
+        .drop_orphan_database(&orphan, EXCL_BINDING)
+        .await
+        .expect("orphan drop must be idempotent on an already-cleared identity");
+
+    // (A) End-to-end RECOVERY: a fresh re-sync into the SAME identity LANDS the source rows (the
+    // tenant recovers on a clean, un-tangled identity — no leftover role/aside collision).
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    driver
+        .import(
+            &orphan,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("fresh re-sync into the cleared orphan identity MUST LAND (no 'already exists'): {e}")
+        });
+    let (_c, got) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &orphan_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        got, "A:src-a\nB:src-b",
+        "the re-sync into the cleared identity must land the SOURCE rows end-to-end"
+    );
+
+    for db in [&src_db, &orphan_db, &aside_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{owner_role}\""),
+    )
+    .await;
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{login_role}\""),
+    )
+    .await;
+
+    // ===================================================================================
+    // SCENARIO B (SHARED — the HARD GUARD): two bindings on one server share ONE derived role; one
+    // LIVE. Orphan-dropping the other must LEAVE the shared roles (their DROP OWNED would clobber the
+    // live sibling) and preserve the live binding's data — zero foreign bytes.
+    // ===================================================================================
+    let shar = format!("oor-shar-{s}");
+    const B1: &str = "shb1";
+    const B2: &str = "shb2";
+    const DB1: &str = "shd1";
+    const DB2: &str = "shd2";
+    let mk = |database: &str| ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(database.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let b1 = mk(DB1);
+    let b2 = mk(DB2);
+    let databases_b = BTreeMap::from([(B1.to_string(), b1.clone()), (B2.to_string(), b2.clone())]);
+    let shar_ident = sanitize_ident(&shar);
+    // The ONE owner + login role both bindings share (per `(tenant, server)`).
+    let shared_owner = tenant_owner_role_name(COMPUTE, &shar_ident);
+    let shared_login = tenant_role_name(COMPUTE, &shar_ident);
+    let b1_db = tenant_db_name(DB1, &shar_ident);
+    let b2_db = tenant_db_name(DB2, &shar_ident);
+
+    for db in [&b1_db, &b2_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision B1: {e}"));
+    provision_tenant(&deploy, &kv, &envelope, &b2, &shar, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision B2: {e}"));
+
+    // Both derived DBs are owned by the SAME shared owner role (precondition for the guard).
+    let (_c, both_owned) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{shared_owner}' AND d.datname IN ('{b1_db}','{b2_db}')"),
+    )
+    .await;
+    assert_eq!(
+        both_owned.trim(),
+        "2",
+        "precondition: both bindings' dbs are owned by the ONE shared owner role"
+    );
+
+    // Seed the LIVE sibling (B2) with its secret + an owner-owned object (what a naive force-clear of
+    // the shared owner would DESTROY).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &b2_db),
+        &format!("SET ROLE \"{shared_owner}\"; CREATE TABLE live_secret(v text); INSERT INTO live_secret VALUES ('DO-NOT-CLOBBER'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed B2 live secret: {o}");
+
+    let declare_b = NodeManagedDbDeclare::new(
+        databases_b.clone(),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        DeclareQuota::from_config(None, None),
+        BackendRegistry::new(),
+    );
+    // Orphan-drop B1 — the shared roles own B2's LIVE db, so the guard must LEAVE them.
+    let drop_b = declare_b
+        .drop_orphan_database(&shar, B1)
+        .await
+        .expect("orphan drop of B1 must succeed (dropping its db, LEAVING the shared roles)");
+    assert_eq!(
+        drop_b.database, b1_db,
+        "B1 orphan drop targets B1's derived db"
+    );
+
+    // (B) B1's db is dropped (the orphan binding's own db — always correct).
+    let (_c, b1_gone) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{b1_db}'"),
+    )
+    .await;
+    assert!(b1_gone.trim().is_empty(), "B1's derived db must be dropped");
+
+    // (B) HARD GUARD: the SHARED roles are LEFT intact + SURFACED in retained_roles.
+    let (_c, shared_roles_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT rolname FROM pg_roles WHERE rolname IN ('{shared_owner}','{shared_login}') ORDER BY 1"),
+    )
+    .await;
+    let mut present: Vec<&str> = shared_roles_after
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    present.sort_unstable();
+    assert_eq!(
+        present,
+        {
+            let mut e = vec![shared_login.as_str(), shared_owner.as_str()];
+            e.sort_unstable();
+            e
+        },
+        "the HARD GUARD must LEAVE both shared roles intact (a live sibling binding still uses them)"
+    );
+    let mut retained = drop_b.retained_roles.clone();
+    retained.sort();
+    let mut expect_retained = vec![shared_login.clone(), shared_owner.clone()];
+    expect_retained.sort();
+    assert_eq!(
+        retained, expect_retained,
+        "the drop outcome MUST SURFACE the retained shared roles: got {:?}",
+        drop_b.retained_roles
+    );
+
+    // (B) MUTATION WITNESS (zero data loss): the LIVE sibling's db + its secret survive UNCHANGED (a
+    // naive force-clear of the shared owner would have `DROP OWNED`-destroyed them).
+    let (_c, live) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &b2_db),
+        "SELECT v FROM live_secret",
+    )
+    .await;
+    assert_eq!(
+        live.trim(),
+        "DO-NOT-CLOBBER",
+        "the live sibling binding's data MUST be preserved (the shared-role guard never force-clears)"
+    );
+
+    // cleanup B (now B2 is disposable, its roles no longer shared → drops cleanly).
+    let _ = declare_b.drop_orphan_database(&shar, B2).await;
+    for db in [&b1_db, &b2_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{shared_owner}\""),
+    )
+    .await;
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{shared_login}\""),
+    )
+    .await;
+
+    // ===================================================================================
+    // SCENARIO C (SHARED — the PREFIX-COLLISION false positive the loose classifier missed): two
+    // co-located bindings on one server share ONE derived role; the LIVE sibling's operator-chosen
+    // logical db name is `<orphan-db-name>__old_x` — a PREFIX of the orphan's name plus an aside
+    // marker substring. The orphan's derived primary (`shc1_<ident>`) and the sibling's
+    // (`shc1__old_x_<ident>`) both sit at the 63-byte cap and share the `shc1` head, so the OLD loose
+    // `base.starts_with(pre)` test (AND a bare `bounded_aside_db_name` reconstruction, which at the cap
+    // collapses `base[..keep=4]` back onto `shc1`) classify the LIVE sibling as the orphan's own aside
+    // → unconditional `DROP DATABASE` → silent clobber of live data + its shared roles. The fix
+    // REJECTS it (the recovered suffix carries the sibling's tenant ident + digest — not an all-numeric
+    // aside distinguisher), so the sibling SURVIVES and the shared roles are RETAINED. This is the case
+    // Scenario B's non-prefix `shd1`/`shd2` pair cannot reach.
+    // ===================================================================================
+    let shar_c = format!("oor-sharc-{s}");
+    const C1: &str = "shc1b"; // orphan binding
+    const C2: &str = "shc2b"; // live sibling binding
+    const C_DB1: &str = "shc1"; // orphan logical db
+    const C_DB2: &str = "shc1__old_x"; // sibling logical db = <orphan db>__old_x (prefix + marker)
+    let c1 = mk(C_DB1);
+    let c2 = mk(C_DB2);
+    let databases_c = BTreeMap::from([(C1.to_string(), c1.clone()), (C2.to_string(), c2.clone())]);
+    let shar_c_ident = sanitize_ident(&shar_c);
+    let shared_owner_c = tenant_owner_role_name(COMPUTE, &shar_c_ident);
+    let shared_login_c = tenant_role_name(COMPUTE, &shar_c_ident);
+    let c1_db = tenant_db_name(C_DB1, &shar_c_ident);
+    let c2_db = tenant_db_name(C_DB2, &shar_c_ident);
+
+    // Precondition: the derived names really collide the way the loose classifier keyed on — both at
+    // the 63-byte cap, sharing the `shc1` head, with the sibling carrying `__old_` right after it.
+    assert_eq!(
+        c1_db.len(),
+        63,
+        "orphan derived db must sit AT the 63-byte cap"
+    );
+    assert_eq!(
+        c2_db.len(),
+        63,
+        "sibling derived db must sit AT the 63-byte cap"
+    );
+    assert!(
+        c1_db.starts_with("shc1") && c2_db.starts_with("shc1") && c2_db.contains("__old_"),
+        "fixture precondition: the sibling carries the `__old_` marker over the orphan's shared prefix \
+         (c1_db={c1_db}, c2_db={c2_db})"
+    );
+
+    for db in [&c1_db, &c2_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &c1, &shar_c, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision C1 (orphan): {e}"));
+    provision_tenant(&deploy, &kv, &envelope, &c2, &shar_c, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision C2 (live sibling): {e}"));
+
+    // Both derived DBs are owned by the SAME shared owner role (precondition for the guard, and the
+    // reason the orphan drop even enumerates the sibling's db as a role dependency).
+    let (_c, c_both_owned) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{shared_owner_c}' AND d.datname IN ('{c1_db}','{c2_db}')"),
+    )
+    .await;
+    assert_eq!(
+        c_both_owned.trim(),
+        "2",
+        "precondition: both co-located bindings' dbs are owned by the ONE shared owner role"
+    );
+
+    // Seed the LIVE sibling (C2) with its secret — an owner-owned object a naive clobber would destroy.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &c2_db),
+        &format!("SET ROLE \"{shared_owner_c}\"; CREATE TABLE live_secret_c(v text); INSERT INTO live_secret_c VALUES ('DO-NOT-CLOBBER-C'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed C2 live secret: {o}");
+
+    let declare_c = NodeManagedDbDeclare::new(
+        databases_c.clone(),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        DeclareQuota::from_config(None, None),
+        BackendRegistry::new(),
+    );
+    // Orphan-drop C1 — the shared roles own C2's LIVE db, whose derived name is a PREFIX + marker of
+    // C1's. The fixed classifier must NOT mistake it for an aside; the guard must LEAVE the roles.
+    let drop_c = declare_c.drop_orphan_database(&shar_c, C1).await.expect(
+        "orphan drop of C1 must succeed (dropping ITS db, LEAVING the shared roles + sibling)",
+    );
+    assert_eq!(
+        drop_c.database, c1_db,
+        "C1 orphan drop targets C1's derived db"
+    );
+
+    // (C) C1's own db is dropped (always correct).
+    let (_c, c1_gone) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{c1_db}'"),
+    )
+    .await;
+    assert!(c1_gone.trim().is_empty(), "C1's derived db must be dropped");
+
+    // (C) MUTATION WITNESS — the core of this arm: the LIVE sibling's db SURVIVES. With the OLD loose
+    // `is_orphan_aside` (or a bare reconstruction), `is_orphan_aside(c1_db, c2_db)` is TRUE at the cap,
+    // so C2's db is `DROP DATABASE`d here → this assertion FAILS (silent data loss caught).
+    let (_c, c2_present) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{c2_db}'"),
+    )
+    .await;
+    assert!(
+        !c2_present.trim().is_empty(),
+        "the LIVE sibling's db (name = orphan-db + `__old_x`) MUST SURVIVE the orphan drop — the \
+         prefix-collision false positive this fix closes (without it, it is silently DROPped)"
+    );
+
+    // (C) The shared roles are LEFT intact + SURFACED in retained_roles (the HARD GUARD fired).
+    let (_c, c_roles_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT rolname FROM pg_roles WHERE rolname IN ('{shared_owner_c}','{shared_login_c}') ORDER BY 1"),
+    )
+    .await;
+    let mut c_present: Vec<&str> = c_roles_after
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    c_present.sort_unstable();
+    assert_eq!(
+        c_present,
+        {
+            let mut e = vec![shared_login_c.as_str(), shared_owner_c.as_str()];
+            e.sort_unstable();
+            e
+        },
+        "the guard must LEAVE both shared roles intact (the prefix-collision sibling still uses them)"
+    );
+    let mut c_retained = drop_c.retained_roles.clone();
+    c_retained.sort();
+    let mut c_expect_retained = vec![shared_login_c.clone(), shared_owner_c.clone()];
+    c_expect_retained.sort();
+    assert_eq!(
+        c_retained, c_expect_retained,
+        "the drop outcome MUST SURFACE the retained shared roles: got {:?}",
+        drop_c.retained_roles
+    );
+
+    // (C) ZERO FOREIGN BYTES + FULLY FUNCTIONAL: the sibling's secret row is intact and the shared
+    // owner role can still write + read it end-to-end (the db + its roles are untouched).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &c2_db),
+        &format!("SET ROLE \"{shared_owner_c}\"; INSERT INTO live_secret_c VALUES ('STILL-WORKS-C'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(
+        c, 0,
+        "the surviving sibling must remain fully functional (owner write): {o}"
+    );
+    let (_c, c_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &c2_db),
+        "SELECT v FROM live_secret_c ORDER BY v",
+    )
+    .await;
+    assert_eq!(
+        c_rows.trim(),
+        "DO-NOT-CLOBBER-C\nSTILL-WORKS-C",
+        "the sibling's secret row MUST be intact (zero foreign bytes) and the db fully functional"
+    );
+
+    // cleanup C (now the sibling is disposable, its roles no longer shared → drops cleanly).
+    let _ = declare_c.drop_orphan_database(&shar_c, C2).await;
+    for db in [&c1_db, &c2_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    for role in [&shared_owner_c, &shared_login_c] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{role}\""),
+        )
+        .await;
+    }
+
+    println!("PROJECT SYNC ORPHAN DROP OWNING-ROLES OK");
+}
+
+/// **Live COLLIDING-ORPHAN reconcile + role-untangle on the EXISTING-dest (fresh_dest=false) re-sync
+/// gate** (Tier-2 / nightly — needs a Docker daemon AND real Postgres). The construens re-sync gap the
+/// v0.59.4 fresh-dest reconcile did NOT cover: a prior FAILED/crashed sync swap leaves the managed DB
+/// orphaned at the derived target name WITH a stray `__old_` aside db its derived roles still OWN; a
+/// fresh `project sync` into the SAME identity is an EXISTING-dest incremental mirror
+/// (`skip_control_plane_kv = false` ⇒ `fresh_dest = false`), on which the sidecar shadow-restore's
+/// fresh-dest reconcile does NOT fire — so the swap lands the restore but LEAVES the orphan's stray
+/// aside + its tangled roles (the leak), and a later clean lifecycle (`db drop database`, a tenancy
+/// change) hits an un-droppable, object-owning role. This gate reproduces that EXACT shape on real pg
+/// and proves, with CONTENT checks:
+///
+/// A (DISPOSABLE, same-identity re-sync): the orphan at the derived target name is OWNED BY the derived
+///    owner role, holds an owner-owned table, AND the derived owner role ALSO owns a stray `__old_`
+///    aside db (owner-owned object inside) — the construens tangle a plain `DROP ROLE` would refuse.
+///    The existing-dest re-sync RECONCILES the colliding orphan: the restore LANDS (source rows
+///    present), the derived roles are REUSED (same-identity re-provision), and the stray aside is
+///    CLEARED so the roles own ONLY the restored live db — no leak. MUTATION WITNESS: WITHOUT the fix
+///    the sync completes but the stray `__old_` aside + the role tangle SURVIVE (leaked).
+///
+/// B (SHARED — the HARD GUARD / fail-safe): the orphan's derived roles are SHARED with a LIVE sibling
+///    binding on the same server (they own the sibling's live db too). The re-sync reconcile must LEAVE
+///    the shared roles AND the orphan's own stray aside fully intact (force-clearing would risk the
+///    live sibling's data) — the `shared_with_live` fail-safe. MUTATION WITNESS: the live sibling's db +
+///    its secret row survive the re-sync UNCHANGED (zero foreign bytes).
+///
+/// ≥2 tenants, each a SEPARATE physical db. Emits `PROJECT SYNC COLLIDING ORPHAN RECONCILE ROLES OK`.
+#[tokio::test]
+async fn project_sync_colliding_orphan_reconcile_roles_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (colliding-orphan reconcile gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (colliding-orphan reconcile gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-corph-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+
+    let seal_and_seed = |compute: String| {
+        let (kv, deploy, envelope, su_pw, host) = (
+            kv.clone(),
+            deploy.clone(),
+            envelope.clone(),
+            su_pw.clone(),
+            host.clone(),
+        );
+        async move {
+            let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+            kv.put(
+                &format!("managed-sql-cred/{DEFAULT_PROJECT}/{compute}"),
+                sealed,
+            )
+            .await
+            .expect("pre-seal superuser credential");
+            deploy
+                .set_replica_state(
+                    ProjectRef::DEFAULT,
+                    &ObservedInstance {
+                        handle: InstanceHandle::new(
+                            DEFAULT_PROJECT.to_string(),
+                            compute.clone(),
+                            0,
+                            "test-external-pg".to_string(),
+                        ),
+                        node: 0,
+                        backend: "external".to_string(),
+                        endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                        region: None,
+                        healthy: true,
+                        started_at: None,
+                        phase: ReplicaPhase::Running,
+                        readiness: Readiness::Provisioned,
+                        data_dir: None,
+                        snapshot: None,
+                        active_spec: None,
+                    },
+                )
+                .await
+                .expect("seed healthy replica");
+        }
+    };
+    seal_and_seed(COMPUTE.to_string()).await;
+
+    // ===== SCENARIO A (DISPOSABLE, same-identity existing-dest re-sync) =====
+    const A_BINDING: &str = "corphapp";
+    const A_DB: &str = "corph";
+    let src = format!("corph-src-{s}");
+    let dest = format!("corph-dest-{s}");
+
+    let binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(A_DB.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(A_BINDING.to_string(), binding.clone())]);
+    let db_name = |p: &str| tenant_db_name(A_DB, &sanitize_ident(p));
+    let src_db = db_name(&src);
+    let dest_db = db_name(&dest);
+    let owner_role = tenant_owner_role_name(COMPUTE, &sanitize_ident(&dest));
+    let login_role = tenant_role_name(COMPUTE, &sanitize_ident(&dest));
+    // A genuine transient swap-aside of the dest's derived name (the junk a prior FAILED/crashed swap
+    // leaves): `<dest-db>__old_<nanos>_<pid>` — classified as this orphan's OWN disposable aside.
+    let stray_aside = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}1_7"));
+
+    for db in [&src_db, &dest_db, &stray_aside] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+
+    for p in [&src, &dest] {
+        provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+    }
+
+    // Seed: SOURCE rows.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &src_db),
+        "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES ('A','src-a'),('B','src-b');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed src: {o}");
+
+    // The orphan at the derived target name: a table OWNED BY the derived owner role (so DROP ROLE
+    // would be refused until the objects are handled), + a stray `__old_` aside the SAME owner role
+    // owns (an owner-owned object inside it) — the construens tangle a prior failed sync left behind.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        &format!("SET ROLE \"{owner_role}\"; CREATE TABLE owned_live(i int); INSERT INTO owned_live VALUES (1); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed orphan owner-owned live table: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{stray_aside}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create owner-owned stray aside: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &stray_aside),
+        &format!("SET ROLE \"{owner_role}\"; CREATE TABLE owned_in_aside(i int); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed stray aside owner object: {o}");
+
+    // Precondition (the tangle EXISTS): the owner role owns BOTH the live dest db AND the stray aside.
+    let (_c, owns_pre) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{owner_role}' AND d.datname IN ('{dest_db}','{stray_aside}')"),
+    )
+    .await;
+    assert_eq!(
+        owns_pre.trim(),
+        "2",
+        "precondition: the derived owner role must own BOTH the live orphan db AND the stray `__old_` aside (the construens tangle)"
+    );
+
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-corph-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-corph-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases.clone(), deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+
+    let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+    driver
+        .export(
+            &src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("export source tenant");
+    let bundle = sink.into_inner();
+
+    // THE RE-SYNC: an EXISTING-dest incremental mirror (`skip_control_plane_kv = false` ⇒
+    // fresh_dest = false) — the path construens's re-sync took (NOT the explicit `--orphan`).
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    driver
+        .import(
+            &dest,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: false,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "existing-dest re-sync into a colliding orphan MUST LAND (reconcile + restore): {e}"
+            )
+        });
+
+    // (A1) The restore LANDED: the SOURCE rows are present + correct on the live dest db.
+    let live = conn(&superuser, &su_pw, &host, port, &dest_db);
+    let (_c, got) = psql(
+        backend.as_ref(),
+        &image,
+        &live,
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        got, "A:src-a\nB:src-b",
+        "the existing-dest re-sync must land the SOURCE rows in the live dest db (end-to-end on real pg)"
+    );
+
+    // (A2) MUTATION WITNESS: the stray `__old_` aside is CLEARED — WITHOUT the fix the fresh-dest
+    // reconcile does not fire on this path, so the aside + the role tangle SURVIVE (leaked).
+    let (_c, aside_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{stray_aside}'"),
+    )
+    .await;
+    assert!(
+        aside_after.trim().is_empty(),
+        "the orphan's stray `__old_` aside db MUST be cleared by the re-sync reconcile (WITHOUT the \
+         fix it LEAKS — the role-tangle construens hit): still present"
+    );
+
+    // (A3) The derived roles are REUSED (same-identity re-provision), and now own ONLY the restored
+    // live db — the tangle is gone (no stray aside left for them to own).
+    let (_c, owns_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT d.datname FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{owner_role}' ORDER BY 1"),
+    )
+    .await;
+    let owned: Vec<&str> = owns_after
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        owned,
+        vec![dest_db.as_str()],
+        "after the reconcile the derived owner role must own ONLY the restored live db (the stray \
+         aside is gone, the tangle cleared): owns {owned:?}"
+    );
+    let (_c, roles_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT count(*) FROM pg_roles WHERE rolname IN ('{owner_role}','{login_role}')"),
+    )
+    .await;
+    assert_eq!(
+        roles_after.trim(),
+        "2",
+        "the derived owner + login roles are REUSED by the same-identity re-provision (still present)"
+    );
+
+    for db in [&src_db, &dest_db, &stray_aside] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+
+    // ===== SCENARIO B (SHARED — the HARD GUARD / fail-safe) =====
+    // Two bindings on the SAME server share ONE derived owner/login role (per `(tenant, server)`); one
+    // binding LIVE. The re-sync reconcile of the OTHER must LEAVE the shared roles AND the orphan's own
+    // stray aside intact (force-clearing would risk the live sibling) — zero foreign bytes.
+    let shar = format!("corph-shar-{s}");
+    let shar_src = format!("corph-sharsrc-{s}");
+    const B1: &str = "cshb1";
+    const B2: &str = "cshb2";
+    const DB1: &str = "cshd1";
+    const DB2: &str = "cshd2";
+    let mk = |database: &str| ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(database.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let b1 = mk(DB1);
+    let b2 = mk(DB2);
+    let shar_ident = sanitize_ident(&shar);
+    let shared_owner = tenant_owner_role_name(COMPUTE, &shar_ident);
+    let shared_login = tenant_role_name(COMPUTE, &shar_ident);
+    let b1_db = tenant_db_name(DB1, &shar_ident);
+    let b2_db = tenant_db_name(DB2, &shar_ident);
+    let b1_stray = bounded_aside_db_name(&b1_db, "__old_", &format!("{s}2_9"));
+    // Source for re-syncing B1 (same binding name so the member resolves to B1 on import).
+    let shar_src_ident = sanitize_ident(&shar_src);
+    let b1_src_db = tenant_db_name(DB1, &shar_src_ident);
+
+    for db in [&b1_db, &b2_db, &b1_stray, &b1_src_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    // Provision the two bindings on `shar` (shared roles own both dbs) + the source's B1.
+    provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision B1: {e}"));
+    provision_tenant(&deploy, &kv, &envelope, &b2, &shar, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision B2: {e}"));
+    provision_tenant(&deploy, &kv, &envelope, &b1, &shar_src, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision B1 source: {e}"));
+
+    // Seed the LIVE sibling (B2) with its secret + an owner-owned object (what a naive force-clear of
+    // the shared owner would destroy).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &b2_db),
+        &format!("SET ROLE \"{shared_owner}\"; CREATE TABLE live_secret(v text); INSERT INTO live_secret VALUES ('DO-NOT-CLOBBER'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed B2 live secret: {o}");
+    // Seed the source B1 rows + a stray `__old_` aside of B1 the SHARED owner owns (the tangle).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &b1_src_db),
+        "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES ('A','b1-a');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed B1 source: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{b1_stray}\" OWNER \"{shared_owner}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create B1 stray aside owned by the shared owner: {o}");
+
+    // SOURCE export driver: ONLY binding B1 (so exporting `shar_src` dumps just B1, not an
+    // unprovisioned B2).
+    let databases_src = BTreeMap::from([(B1.to_string(), b1.clone())]);
+    let op_src_b: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases_src.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work_src_b = std::env::temp_dir().join(format!("boatramp-corph-bsrc-work-{s}"));
+    std::fs::create_dir_all(&work_src_b).unwrap();
+    let blobs_src_b: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-corph-bsrc-blobs-{s}")),
+    ));
+    let src_driver_b = NodeProjectExport::new(
+        databases_src.clone(),
+        deploy.clone(),
+        kv.clone(),
+        blobs_src_b,
+        work_src_b,
+    )
+    .with_managed_pg(backend.clone(), envelope.clone(), op_src_b, false)
+    .with_trusted_extensions(vec![]);
+
+    // The re-sync (import) driver for `shar` (binding map carries B1; B2 is live in pg).
+    let databases_b = BTreeMap::from([(B1.to_string(), b1.clone()), (B2.to_string(), b2.clone())]);
+    let op_b: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases_b.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work_b = std::env::temp_dir().join(format!("boatramp-corph-b-work-{s}"));
+    std::fs::create_dir_all(&work_b).unwrap();
+    let blobs_b: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-corph-b-blobs-{s}")),
+    ));
+    let driver_b = NodeProjectExport::new(
+        databases_b.clone(),
+        deploy.clone(),
+        kv.clone(),
+        blobs_b,
+        work_b,
+    )
+    .with_managed_pg(backend.clone(), envelope.clone(), op_b, false)
+    .with_trusted_extensions(vec![]);
+
+    // Export B1 from the source project, import into `shar` (existing-dest re-sync of B1).
+    let mut sink_b = futures::io::Cursor::new(Vec::<u8>::new());
+    src_driver_b
+        .export(
+            &shar_src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink_b,
+        )
+        .await
+        .expect("export B1 source");
+    let bundle_b = sink_b.into_inner();
+    let mut body_b = futures::io::Cursor::new(bundle_b.clone());
+    driver_b
+        .import(
+            &shar,
+            &mut body_b,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: false,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("re-sync of B1 (shared-role tenant) MUST LAND: {e}"));
+
+    // (B1) The LIVE sibling's db + its secret survive the re-sync UNCHANGED (zero foreign bytes).
+    let (_c, live_secret) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &b2_db),
+        "SELECT v FROM live_secret",
+    )
+    .await;
+    assert_eq!(
+        live_secret.trim(),
+        "DO-NOT-CLOBBER",
+        "the live sibling binding's data MUST be preserved across the re-sync (the shared-role \
+         fail-safe never force-clears)"
+    );
+    // (B2) The shared roles survive intact (a live sibling still uses them).
+    let (_c, shared_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT count(*) FROM pg_roles WHERE rolname IN ('{shared_owner}','{shared_login}')"
+        ),
+    )
+    .await;
+    assert_eq!(
+        shared_after.trim(),
+        "2",
+        "the shared owner + login roles MUST be LEFT intact (shared with a live sibling)"
+    );
+    // (B3) The fail-safe LEFT the orphan's own stray aside too (the guard aborts the untangle when a
+    // role is shared with a live sibling — it never force-touches anything).
+    let (_c, b1_stray_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{b1_stray}'"),
+    )
+    .await;
+    assert_eq!(
+        b1_stray_after.trim(),
+        "1",
+        "the shared-with-live fail-safe must LEAVE even the orphan's own stray aside intact (never \
+         force-clear a role entangled with a live sibling)"
+    );
+
+    // cleanup B
+    for db in [&b1_db, &b2_db, &b1_stray, &b1_src_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    for r in [&shared_owner, &shared_login, &owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+
+    println!("PROJECT SYNC COLLIDING ORPHAN RECONCILE ROLES OK");
+}
+
+/// Build a Shared-Postgres managed binding for the self-heal tangle gate (a project-scoped tenant,
+/// `rls_session`, per-tenant owner + login roles) — the construens cell the self-heal targets.
+fn mk_shared_binding(
+    superuser: &str,
+    compute: &str,
+    database: &str,
+) -> boatramp_node::config::ExternalDatabaseConfig {
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(compute.into()),
+        database: Some(database.into()),
+        user: Some(superuser.to_string()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    }
+}
+
+/// **Live SELF-HEAL of a prior-failed managed-DB sync TANGLE** (v0.59.7 — Tier-2 / nightly; needs a
+/// Docker daemon AND real Postgres). The construens requirement: `project sync --apply` must FULLY
+/// SELF-HEAL from any prior-failed Shared-Postgres managed-DB sync state with ZERO operator
+/// intervention — no `db drop --orphan`, no manual SQL. This gate reproduces construens's EXACT
+/// live-queried tangle on real pg16 and proves the sidecar restore self-heals it end-to-end:
+///
+/// THE TANGLE (seeded exactly): a Shared non-default tenant whose prior sync failed, leaving
+///   - the orphan DB at the derived target name, AT the 63-byte pg cap, OWNED BY the derived OWNER
+///     role (with an owner-owned AND a login-owned table inside);
+///   - a `__deleted_` grace TOMBSTONE whose name is the orphan name TRUNCATED to fit 63 bytes then
+///     `__deleted_<ts>` appended (a `bounded_aside_db_name` cap-collapse output), OWNED BY the OWNER
+///     role, carrying grace-recoverable data + an owner-owned AND a login-owned table;
+///   - TWO derived roles: the OWNER owns BOTH databases (orphan + tombstone); the LOGIN owns NO
+///     database (`datdba` null) but owns NON-DB objects (tables) inside both.
+///
+/// A (DEFAULT — preserve the tombstone): `project sync --apply` (no flag) self-heals with ZERO manual
+///    steps — the restore LANDS (source rows present), BOTH derived roles are DROPPED + reprovisioned
+///    FRESH (new OIDs), the orphan is reconciled, AND the `__deleted_` tombstone SURVIVES, REASSIGNED
+///    to the stable superuser with its grace data intact. MUTATION WITNESS: on current main the sync
+///    completes but the roles are REUSED (OIDs unchanged) and the tombstone stays OWNED BY the derived
+///    owner (never reassigned) — the tangle survives.
+///
+/// B (EXPLICIT FLAG — destroy the tombstone): the SAME tangle + `--drop-soft-deleted`
+///    (`drop_soft_deleted = true`) additionally DROPS the `__deleted_` tombstone; the rest self-heals
+///    identically. The operator's deliberate opt-in to destroy soft-deleted data.
+///
+/// C (HEALTHY NO-OP — the heal is gated on broken state only): a CLEAN tenant re-sync (no stray
+///    ownership) drops/rotates NOTHING — the derived roles are REUSED (OIDs UNCHANGED), no tombstone
+///    is created, and the restore lands. MUTATION WITNESS: if the heal fired on a clean sync the role
+///    OIDs would change (credential churn) — they must not.
+///
+/// D (FAIL-SAFE — never clobber a live sibling): the orphan's derived roles are SHARED with a LIVE
+///    sibling binding on the same server. The heal LEAVES the shared roles (OIDs UNCHANGED), their
+///    tombstone, and the live sibling's data fully intact (zero foreign bytes) — the `shared_with_live`
+///    HARD GUARD. MUTATION WITNESS: a naive force-heal would DROP the shared roles / clobber the live
+///    sibling's secret.
+///
+/// ≥2 tenants, each a SEPARATE physical db. Emits `PROJECT SYNC SELF-HEAL TANGLE OK`.
+#[tokio::test]
+async fn project_sync_self_heal_tangle_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::ExternalDatabaseConfig;
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (self-heal tangle gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (self-heal tangle gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shself-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([11u8; 32]));
+
+    // Seal the superuser credential + seed a healthy replica so the node's resolver reaches the DSN.
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    // A one-cell scalar probe on the maintenance connection (owned clones ⇒ reusable `Fn`).
+    let scalar = {
+        let (b, c, i) = (backend.clone(), maint.clone(), image.clone());
+        move |sql: String| {
+            let (b, c, i) = (b.clone(), c.clone(), i.clone());
+            async move {
+                let (_code, out) = psql(b.as_ref(), &i, &c, &sql).await;
+                out.trim().to_string()
+            }
+        }
+    };
+    let role_oid = |role: &str| scalar(format!("SELECT oid FROM pg_roles WHERE rolname='{role}'"));
+    let db_owner = |db: &str| {
+        scalar(format!(
+            "SELECT r.rolname FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE d.datname='{db}'"
+        ))
+    };
+    let db_exists = |db: &str| scalar(format!("SELECT 1 FROM pg_database WHERE datname='{db}'"));
+
+    // Seed the EXACT tangle into an ALREADY-PROVISIONED dest tenant (roles + live db exist): orphan
+    // objects (owner-owned + login-owned table), a truncated-name `__deleted_` tombstone owned by the
+    // owner, carrying grace data + an owner-owned + a login-owned table. Returns the derived names.
+    let seed_tangle = {
+        let (b, i, su, supw, host, maint) = (
+            backend.clone(),
+            image.clone(),
+            superuser.clone(),
+            su_pw.clone(),
+            host.clone(),
+            maint.clone(),
+        );
+        move |dest: String, ts: u64| {
+            let (b, i, su, supw, host, maint) = (
+                b.clone(),
+                i.clone(),
+                su.clone(),
+                supw.clone(),
+                host.clone(),
+                maint.clone(),
+            );
+            async move {
+                let ident = sanitize_ident(&dest);
+                let dest_db = tenant_db_name(BASE, &ident);
+                assert_eq!(
+                    dest_db.len(),
+                    63,
+                    "the derived orphan db must sit AT the 63-byte pg cap to exercise the tombstone \
+                     cap-collapse (gap #2) — got {} bytes: {dest_db}",
+                    dest_db.len()
+                );
+                let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+                let login_role = tenant_role_name(COMPUTE, &ident);
+                let tombstone = bounded_aside_db_name(&dest_db, "__deleted_", &ts.to_string());
+                assert!(
+                    tombstone.len() <= 63 && tombstone.ends_with(&format!("__deleted_{ts}")),
+                    "tombstone must be a cap-bounded `__deleted_` aside: {tombstone}"
+                );
+                // Orphan D: owner-owned + login-owned table (login owns NON-DB objects inside D).
+                let destc = conn(&su, &supw, &host, port, &dest_db);
+                let (c, o) = psql(
+                    b.as_ref(),
+                    &i,
+                    &destc,
+                    &format!(
+                        "SET ROLE \"{owner_role}\"; CREATE TABLE owned_live(i int); INSERT INTO owned_live VALUES(1); RESET ROLE; \
+                         GRANT CREATE ON SCHEMA public TO \"{login_role}\"; \
+                         SET ROLE \"{login_role}\"; CREATE TABLE login_live(i int); RESET ROLE;"
+                    ),
+                )
+                .await;
+                assert_eq!(c, 0, "seed orphan objects: {o}");
+                // Tombstone T: owner-owned db with grace data + an owner-owned + a login-owned table.
+                let _ = psql(
+                    b.as_ref(),
+                    &i,
+                    &maint,
+                    &format!("DROP DATABASE IF EXISTS \"{tombstone}\""),
+                )
+                .await;
+                let (c, o) = psql(
+                    b.as_ref(),
+                    &i,
+                    &maint,
+                    &format!("CREATE DATABASE \"{tombstone}\" OWNER \"{owner_role}\""),
+                )
+                .await;
+                assert_eq!(c, 0, "create tombstone db: {o}");
+                let tombc = conn(&su, &supw, &host, port, &tombstone);
+                let (c, o) = psql(
+                    b.as_ref(),
+                    &i,
+                    &tombc,
+                    &format!(
+                        "GRANT CREATE ON SCHEMA public TO \"{owner_role}\", \"{login_role}\"; \
+                         SET ROLE \"{owner_role}\"; \
+                         CREATE TABLE grace(v text); INSERT INTO grace VALUES('GRACE-RECOVERABLE'); \
+                         CREATE TABLE owned_in_tomb(i int); RESET ROLE; \
+                         SET ROLE \"{login_role}\"; CREATE TABLE login_in_tomb(i int); RESET ROLE;"
+                    ),
+                )
+                .await;
+                assert_eq!(c, 0, "seed tombstone objects: {o}");
+                (dest_db, tombstone, owner_role, login_role)
+            }
+        }
+    };
+
+    // Build a sync driver for a given databases map + tag (clones the shared node state per call).
+    let make_driver = {
+        let (kv, deploy, envelope, backend) = (
+            kv.clone(),
+            deploy.clone(),
+            envelope.clone(),
+            backend.clone(),
+        );
+        move |databases: BTreeMap<String, ExternalDatabaseConfig>, tag: &'static str| {
+            let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+                databases.clone(),
+                kv.clone(),
+                Some(envelope.clone()),
+                deploy.clone(),
+            ));
+            let work = std::env::temp_dir().join(format!("boatramp-shself-{tag}-work-{s}"));
+            std::fs::create_dir_all(&work).unwrap();
+            let blobs: Arc<dyn boatramp_core::Storage> =
+                Arc::new(boatramp_storage::FsStorage::new(
+                    std::env::temp_dir().join(format!("boatramp-shself-{tag}-blobs-{s}")),
+                ));
+            NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+                .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+                .with_trusted_extensions(vec![])
+        }
+    };
+
+    let export_opts = || ExportOptions {
+        scope: BundleScope::DataPlane,
+        managed_restore: ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: None,
+    };
+    let import_opts = |drop_soft_deleted: bool| ImportOptions {
+        apply: true,
+        overwrite: true,
+        skip_control_plane_kv: false,
+        expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+        drop_soft_deleted,
+        ..Default::default()
+    };
+
+    // =====================================================================================
+    // SCENARIO A (DEFAULT — the construens tangle, preserve the tombstone)
+    // =====================================================================================
+    {
+        const BINDING: &str = "shselfa";
+        let src = format!("shself-src-a-{s}");
+        let dest = format!("shself-dest-a-aaaaaaaaaaaaaaaaaaaa-{s}");
+        let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+        let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
+        let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
+
+        for p in [&src, &dest] {
+            provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+                .await
+                .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+        }
+        let (dest_db, tombstone, owner_role, login_role) =
+            seed_tangle(dest.clone(), 1_794_321_365 + (s % 1_000_000)).await;
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &src_db),
+            "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES('A','src-a'),('B','src-b');",
+        )
+        .await;
+        assert_eq!(c, 0, "seed src: {o}");
+
+        // Precondition: the tangle EXISTS. Owner owns BOTH orphan + tombstone; login owns NO db but
+        // owns non-DB objects inside the orphan.
+        let owns_dbs = scalar(format!(
+            "SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{owner_role}' AND d.datname IN ('{dest_db}','{tombstone}')"
+        ))
+        .await;
+        assert_eq!(
+            owns_dbs, "2",
+            "precondition: owner must own BOTH orphan + tombstone"
+        );
+        let login_owns_db = scalar(format!(
+            "SELECT count(*) FROM pg_database WHERE datdba=(SELECT oid FROM pg_roles WHERE rolname='{login_role}')"
+        ))
+        .await;
+        assert_eq!(login_owns_db, "0", "precondition: login owns NO database");
+        let (_c, login_objs) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            &format!("SELECT count(*) FROM pg_class WHERE relowner=(SELECT oid FROM pg_roles WHERE rolname='{login_role}') AND relkind='r'"),
+        )
+        .await;
+        assert_ne!(
+            login_objs.trim(),
+            "0",
+            "precondition: login owns non-DB objects inside the orphan"
+        );
+
+        let owner_oid_before = role_oid(&owner_role).await;
+        let login_oid_before = role_oid(&login_role).await;
+        assert!(!owner_oid_before.is_empty() && !login_oid_before.is_empty());
+
+        // THE SELF-HEAL SYNC — existing-dest re-sync (skip_control_plane_kv=false ⇒ fresh_dest=false),
+        // the path construens's re-sync took. NO flag (default preserve).
+        let driver = make_driver(databases.clone(), "a");
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        driver
+            .export(&src, &export_opts(), &mut sink)
+            .await
+            .expect("export source");
+        let bundle = sink.into_inner();
+        let mut body = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(&dest, &mut body, import_opts(false))
+            .await
+            .unwrap_or_else(|e| panic!("self-heal sync into the construens tangle MUST LAND: {e}"));
+
+        // (A1) restore LANDED: source rows present on the live dest.
+        let (_c, got) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            "SELECT tid||':'||v FROM marker ORDER BY tid",
+        )
+        .await;
+        assert_eq!(
+            got, "A:src-a\nB:src-b",
+            "the self-heal restore must land the SOURCE rows"
+        );
+
+        // (A2) MUTATION WITNESS — the tombstone SURVIVES, REASSIGNED to the stable superuser.
+        assert_eq!(
+            db_exists(&tombstone).await,
+            "1",
+            "the `__deleted_` tombstone must SURVIVE (default preserve)"
+        );
+        assert_eq!(
+            db_owner(&tombstone).await,
+            superuser,
+            "MUTATION WITNESS: the tombstone must be REASSIGNED to the stable superuser (on main it \
+             stays owned by the derived owner — the tangle survives)"
+        );
+        // (A3) the tombstone's grace data is intact.
+        let (_c, grace) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &tombstone),
+            "SELECT v FROM grace",
+        )
+        .await;
+        assert_eq!(
+            grace.trim(),
+            "GRACE-RECOVERABLE",
+            "the tombstone's grace data must survive intact"
+        );
+
+        // (A4) MUTATION WITNESS — BOTH derived roles DROPPED + reprovisioned FRESH (new OIDs).
+        let owner_oid_after = role_oid(&owner_role).await;
+        let login_oid_after = role_oid(&login_role).await;
+        assert!(
+            !owner_oid_after.is_empty() && !login_oid_after.is_empty(),
+            "roles must be reprovisioned (present)"
+        );
+        assert_ne!(
+            owner_oid_after, owner_oid_before,
+            "MUTATION WITNESS: the OWNER role must be DROPPED + reprovisioned FRESH (new OID); on main \
+             it is reused (OID unchanged)"
+        );
+        assert_ne!(
+            login_oid_after, login_oid_before,
+            "MUTATION WITNESS: the LOGIN role must be DROPPED + reprovisioned FRESH (new OID); on main \
+             it is reused (OID unchanged)"
+        );
+
+        // (A5) the fresh owner owns ONLY the restored live db (not the tombstone anymore).
+        let owns_after = scalar(format!(
+            "SELECT coalesce(string_agg(d.datname,',' ORDER BY d.datname),'') FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE r.rolname='{owner_role}'"
+        ))
+        .await;
+        assert_eq!(
+            owns_after, dest_db,
+            "after the heal the fresh owner must own ONLY the restored live db"
+        );
+
+        // The atomic shadow swap renamed the ORIGINAL live db to a FRESH `__deleted_<ts>` grace
+        // tombstone (a NEW name minted at swap time, distinct from the seeded `tombstone` above).
+        // Drop that swap-minted leftover too so the heal test leaves no orphan database behind. The
+        // bounded aside name keeps the first 43 chars of the 63-char live db name, so an exact
+        // `left(datname, 40)` prefix match (within the preserved region) + the `__deleted_` marker
+        // pins it without a LIKE-wildcard ambiguity.
+        let swap_prefix: String = dest_db.chars().take(40).collect();
+        let swap_minted = scalar(format!(
+            "SELECT coalesce(string_agg(datname, ',' ORDER BY datname), '') FROM pg_database \
+             WHERE left(datname, 40) = '{swap_prefix}' AND position('__deleted_' in datname) > 0"
+        ))
+        .await;
+        for db in [&src_db, &dest_db, &tombstone] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for db in swap_minted.split(',').filter(|d| !d.is_empty()) {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&owner_role, &login_role] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    // =====================================================================================
+    // SCENARIO B (EXPLICIT FLAG — same tangle + `--drop-soft-deleted`: destroy the tombstone)
+    // =====================================================================================
+    {
+        const BINDING: &str = "shselfb";
+        let src = format!("shself-src-b-{s}");
+        let dest = format!("shself-dest-b-bbbbbbbbbbbbbbbbbbbb-{s}");
+        let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+        let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
+        let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
+
+        for p in [&src, &dest] {
+            provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+                .await
+                .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+        }
+        let (dest_db, tombstone, owner_role, login_role) =
+            seed_tangle(dest.clone(), 1_794_000_001 + (s % 1_000_000)).await;
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &src_db),
+            "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES('A','src-b-a');",
+        )
+        .await;
+        assert_eq!(c, 0, "seed src b: {o}");
+        let owner_oid_before = role_oid(&owner_role).await;
+
+        let driver = make_driver(databases.clone(), "b");
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        driver
+            .export(&src, &export_opts(), &mut sink)
+            .await
+            .expect("export b");
+        let bundle = sink.into_inner();
+        let mut body = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(&dest, &mut body, import_opts(true)) // --drop-soft-deleted
+            .await
+            .unwrap_or_else(|e| panic!("self-heal sync (drop-soft-deleted) MUST LAND: {e}"));
+
+        let (_c, got) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            "SELECT tid||':'||v FROM marker ORDER BY tid",
+        )
+        .await;
+        assert_eq!(
+            got, "A:src-b-a",
+            "the drop-soft-deleted heal must land the source rows"
+        );
+        // MUTATION WITNESS: with the flag the tombstone is DROPPED.
+        assert_eq!(
+            db_exists(&tombstone).await,
+            "",
+            "with `--drop-soft-deleted` the `__deleted_` tombstone must be DROPPED"
+        );
+        assert_ne!(
+            role_oid(&owner_role).await,
+            owner_oid_before,
+            "flag path: owner role still reprovisioned fresh"
+        );
+
+        // The atomic shadow swap renamed the ORIGINAL live db to a FRESH `__deleted_<ts>` grace
+        // tombstone (a NEW name minted at swap time, distinct from the seeded `tombstone` above).
+        // Drop that swap-minted leftover too so the heal test leaves no orphan database behind. The
+        // bounded aside name keeps the first 43 chars of the 63-char live db name, so an exact
+        // `left(datname, 40)` prefix match (within the preserved region) + the `__deleted_` marker
+        // pins it without a LIKE-wildcard ambiguity.
+        let swap_prefix: String = dest_db.chars().take(40).collect();
+        let swap_minted = scalar(format!(
+            "SELECT coalesce(string_agg(datname, ',' ORDER BY datname), '') FROM pg_database \
+             WHERE left(datname, 40) = '{swap_prefix}' AND position('__deleted_' in datname) > 0"
+        ))
+        .await;
+        for db in [&src_db, &dest_db, &tombstone] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for db in swap_minted.split(',').filter(|d| !d.is_empty()) {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&owner_role, &login_role] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    // =====================================================================================
+    // SCENARIO C (HEALTHY NO-OP — a clean re-sync drops/rotates NOTHING)
+    // =====================================================================================
+    {
+        const BINDING: &str = "shselfc";
+        let src = format!("shself-src-c-{s}");
+        let dest = format!("shself-dest-c-cccccccccccccccccccc-{s}");
+        let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+        let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
+        let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
+        let ident = sanitize_ident(&dest);
+        let dest_db = tenant_db_name(BASE, &ident);
+        let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+        let login_role = tenant_role_name(COMPUTE, &ident);
+
+        for p in [&src, &dest] {
+            provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
+                .await
+                .unwrap_or_else(|e| panic!("provision {p}: {e}"));
+        }
+        // dest carries live data, NO stray ownership (a healthy tenant).
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            &format!("SET ROLE \"{owner_role}\"; CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES('X','old'); RESET ROLE;"),
+        )
+        .await;
+        assert_eq!(c, 0, "seed clean dest: {o}");
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &src_db),
+            "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES('X','new');",
+        )
+        .await;
+        assert_eq!(c, 0, "seed clean src: {o}");
+
+        let owner_oid_before = role_oid(&owner_role).await;
+        let login_oid_before = role_oid(&login_role).await;
+
+        let driver = make_driver(databases.clone(), "c");
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        driver
+            .export(&src, &export_opts(), &mut sink)
+            .await
+            .expect("export c");
+        let bundle = sink.into_inner();
+        let mut body = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(&dest, &mut body, import_opts(false))
+            .await
+            .unwrap_or_else(|e| panic!("clean re-sync MUST LAND: {e}"));
+
+        let (_c, got) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            "SELECT v FROM marker ORDER BY tid",
+        )
+        .await;
+        assert_eq!(
+            got.trim(),
+            "new",
+            "the clean re-sync must land the source rows"
+        );
+        // MUTATION WITNESS (gating): roles REUSED — OIDs UNCHANGED, no heal, no churn.
+        assert_eq!(
+            role_oid(&owner_role).await,
+            owner_oid_before,
+            "HEALTHY NO-OP: a clean re-sync must REUSE the owner role (OID unchanged — no drop/churn)"
+        );
+        assert_eq!(
+            role_oid(&login_role).await,
+            login_oid_before,
+            "HEALTHY NO-OP: a clean re-sync must REUSE the login role (OID unchanged — no drop/churn)"
+        );
+        // No tombstone was conjured by a clean re-sync.
+        let tomb_like = scalar(format!(
+            "SELECT count(*) FROM pg_database WHERE datname LIKE '{prefix}%__deleted_%'",
+            prefix = &dest_db[..dest_db.len().min(40)]
+        ))
+        .await;
+        assert_eq!(
+            tomb_like, "0",
+            "a clean re-sync must not conjure a `__deleted_` tombstone"
+        );
+
+        for db in [&src_db, &dest_db] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&owner_role, &login_role] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    // =====================================================================================
+    // SCENARIO D (FAIL-SAFE — shared-with-live: never clobber a live sibling)
+    // =====================================================================================
+    {
+        let shar = format!("shself-shar-d-dddddddddddddddddddd-{s}");
+        let shar_src = format!("shself-sharsrc-d-{s}");
+        const D1: &str = "shselfd1";
+        const D2: &str = "shselfd2";
+        const DB1: &str = "shdd1";
+        const DB2: &str = "shdd2";
+        let d1 = mk_shared_binding(&superuser, COMPUTE, DB1);
+        let d2 = mk_shared_binding(&superuser, COMPUTE, DB2);
+        let shar_ident = sanitize_ident(&shar);
+        let shared_owner = tenant_owner_role_name(COMPUTE, &shar_ident);
+        let shared_login = tenant_role_name(COMPUTE, &shar_ident);
+        let d1_db = tenant_db_name(DB1, &shar_ident);
+        let d2_db = tenant_db_name(DB2, &shar_ident);
+        let d1_tomb = bounded_aside_db_name(
+            &d1_db,
+            "__deleted_",
+            &format!("{}", 1_793_000_001 + (s % 1_000_000)),
+        );
+        let d1_src_db = tenant_db_name(DB1, &sanitize_ident(&shar_src));
+
+        provision_tenant(&deploy, &kv, &envelope, &d1, &shar, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision D1: {e}"));
+        provision_tenant(&deploy, &kv, &envelope, &d2, &shar, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision D2: {e}"));
+        provision_tenant(&deploy, &kv, &envelope, &d1, &shar_src, "")
+            .await
+            .unwrap_or_else(|e| panic!("provision D1 src: {e}"));
+
+        // Live sibling D2: a secret the shared owner owns (what a naive force-heal would destroy).
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &d2_db),
+            &format!("SET ROLE \"{shared_owner}\"; CREATE TABLE live_secret(v text); INSERT INTO live_secret VALUES('DO-NOT-CLOBBER'); RESET ROLE;"),
+        )
+        .await;
+        assert_eq!(c, 0, "seed D2 live secret: {o}");
+        // Source D1 rows + a `__deleted_` tombstone of D1 the SHARED owner owns (the tangle).
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &d1_src_db),
+            "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES('A','d1-a');",
+        )
+        .await;
+        assert_eq!(c, 0, "seed D1 src: {o}");
+        let (c, o) = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("CREATE DATABASE \"{d1_tomb}\" OWNER \"{shared_owner}\""),
+        )
+        .await;
+        assert_eq!(c, 0, "create D1 tombstone owned by the shared owner: {o}");
+
+        let shared_owner_oid_before = role_oid(&shared_owner).await;
+
+        let src_driver = make_driver(BTreeMap::from([(D1.to_string(), d1.clone())]), "dsrc");
+        let driver = make_driver(
+            BTreeMap::from([(D1.to_string(), d1.clone()), (D2.to_string(), d2.clone())]),
+            "d",
+        );
+
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        src_driver
+            .export(&shar_src, &export_opts(), &mut sink)
+            .await
+            .expect("export D1 src");
+        let bundle = sink.into_inner();
+        let mut body = futures::io::Cursor::new(bundle.clone());
+        driver
+            .import(&shar, &mut body, import_opts(false))
+            .await
+            .unwrap_or_else(|e| panic!("re-sync of D1 (shared-role tenant) MUST LAND: {e}"));
+
+        // (D1) the live sibling's data survives UNCHANGED (zero foreign bytes).
+        let (_c, live_secret) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &d2_db),
+            "SELECT v FROM live_secret",
+        )
+        .await;
+        assert_eq!(
+            live_secret.trim(),
+            "DO-NOT-CLOBBER",
+            "the live sibling's data MUST be preserved (fail-safe)"
+        );
+        // (D2) the shared roles are LEFT intact — OIDs UNCHANGED (never force-dropped).
+        assert_eq!(
+            role_oid(&shared_owner).await,
+            shared_owner_oid_before,
+            "the shared owner role MUST be LEFT intact (OID unchanged) — a live sibling still uses it"
+        );
+        assert!(
+            !role_oid(&shared_login).await.is_empty(),
+            "the shared login role must remain present"
+        );
+        // (D3) the fail-safe LEFT the orphan's own tombstone too (never force-touched).
+        assert_eq!(
+            db_exists(&d1_tomb).await,
+            "1",
+            "the shared-with-live fail-safe must LEAVE the tombstone intact"
+        );
+
+        for db in [&d1_db, &d2_db, &d1_tomb, &d1_src_db] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&shared_owner, &shared_login] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    println!("PROJECT SYNC SELF-HEAL TANGLE OK");
+}
+
+/// **Live SELF-HEAL restore-FAILURE recoverability** (v0.59.7 — Security review E1, DATA-LOSS corner;
+/// Tier-2 / nightly, needs Docker + real Postgres). The sync self-heal CLEARS the live orphan db
+/// BEFORE the shadow-swap restore lands; a mid-restore failure tears the shadow down and leaves live
+/// UNTOUCHED, so hard-dropping a POPULATED orphan up front would leave the tenant with NEITHER the
+/// source (didn't land) NOR the orphan (dropped) — unrecoverable data loss + an empty live name. This
+/// gate drives the REAL heal (`untangle_colliding_orphan_roles` — the EXACT reconcile the sidecar
+/// restore runs, called directly here so the restore does NOT follow: the precise "restore failed
+/// after the heal" window) on a POPULATED-orphan tangle and proves the fail-safe:
+///   - the orphan's PRE-HEAL rows SURVIVE in a RECOVERABLE `__deleted_` grace tombstone (reassigned to
+///     the superuser, divorced from the dropped derived roles — droppable later via
+///     `db drop database --orphan`);
+///   - the live name is a FRESH reprovisioned db (not left absent/empty-and-unrecoverable);
+///   - the stray aside is cleared and the derived roles are reprovisioned FRESH.
+///
+/// MUTATION WITNESS: the pre-fix heal HARD-DROPS the live orphan, so its rows are GONE — there is no
+/// recoverable tombstone and the `precious` row check FAILS (RED on the current branch tip).
+/// Emits `PROJECT SYNC SELF-HEAL RESTORE-FAILURE RECOVERABLE OK`.
+#[tokio::test]
+async fn project_sync_self_heal_restore_failure_recoverable_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        SelfHealReport, provision_tenant, untangle_colliding_orphan_roles,
+    };
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (self-heal restore-failure gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (self-heal restore-failure gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shselfef-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([12u8; 32]));
+
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    let dest = format!("shself-ef-eeeeeeeeeeeeeeeeeeee-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let ident = sanitize_ident(&dest);
+    let dest_db = tenant_db_name(BASE, &ident);
+    assert_eq!(
+        dest_db.len(),
+        63,
+        "the orphan db must sit AT the 63-byte cap (construens shape) — got {}",
+        dest_db.len()
+    );
+    let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+    let login_role = tenant_role_name(COMPUTE, &ident);
+    // A stray TRANSIENT `__old_` aside the owner owns — the detected tangle that makes the heal FIRE
+    // (without a stray object a healthy live db is a cheap NoOp and the heal never touches it).
+    let stray_old = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}1_7"));
+
+    for db in [&dest_db, &stray_old] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision dest: {e}"));
+
+    // POPULATED orphan: real tenant rows owned by the derived owner (what a hard-drop would clobber).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        &format!(
+            "SET ROLE \"{owner_role}\"; CREATE TABLE precious(id int, v text); \
+             INSERT INTO precious VALUES (1,'keep-a'),(2,'keep-b'); RESET ROLE;"
+        ),
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated orphan: {o}");
+    // Stray `__old_` aside owned by the owner (the tangle trigger).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{stray_old}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create stray __old_ aside: {o}");
+
+    // Precondition: orphan is populated + the owner owns the stray aside (the detected tangle).
+    let (_c, pre_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        "SELECT count(*) FROM precious",
+    )
+    .await;
+    assert_eq!(
+        pre_rows.trim(),
+        "2",
+        "precondition: the orphan holds real rows"
+    );
+    let (_c, owner_oid_before) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT oid FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+    assert!(!owner_oid_before.trim().is_empty());
+
+    // DRIVE THE REAL HEAL, then STOP (the restore does NOT follow — the exact "restore failed after
+    // the heal" window). Existing-dest (fresh_dest=false), default preserve (drop_soft_deleted=false).
+    let report = untangle_colliding_orphan_roles(
+        &deploy,
+        &kv,
+        &envelope,
+        &binding,
+        &dest,
+        false,
+        false,
+        boatramp_node::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("self-heal MUST succeed: {e}"));
+    let preserved = match report {
+        SelfHealReport::Healed {
+            preserved_tombstones,
+            ..
+        } => preserved_tombstones,
+        other => panic!("expected a Healed report on the detected tangle, got {other:?}"),
+    };
+    // v0.59.8 NEW INVARIANT (atomic swap = single destructive moment): the self-heal DIVORCES the live
+    // db in place and NEVER tombstones/empties it (the empty stray `__old_` is hard-dropped, not
+    // tombstoned), so it mints NO `__deleted_` tombstone. The restore-failure recoverability property
+    // (Security review E1) is now preserved by a STRONGER mechanism — the original live db is left
+    // SERVING, so a restore that fails after the heal leaves the real rows in place (not merely
+    // recoverable in a tombstone). [CROSSWALK: E1 recoverability — OLD "populated orphan → recoverable
+    // `__deleted_` tombstone before restore" → NEW "populated live divorced IN PLACE, still serving;
+    // asserted here + the end-to-end restore-FAILURE gate `construens_restore_failure_leaves_live_serving`;
+    // the SUCCESSFUL-recovery-swap tombstone is asserted by `construens_existing_dest_heal_lands_live`.]
+    assert!(
+        preserved.is_empty(),
+        "v0.59.8: the self-heal must NOT mint a `__deleted_` tombstone of the live db (it divorces live \
+         in place; the empty stray `__old_` is hard-dropped): preserved={preserved:?}"
+    );
+
+    // (E1 MUTATION WITNESS, new mechanism) the live db is PRESERVED IN PLACE, still holding its rows. On
+    // the pre-v0.59.8 up-front-empty heal the live rows are GONE → this is RED.
+    let (_c, live_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        "SELECT id || ':' || v FROM precious ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        live_rows, "1:keep-a\n2:keep-b",
+        "the POPULATED live db MUST be preserved IN PLACE (still serving its rows) after the self-heal — \
+         a restore failure after the heal must NOT have emptied it (Security review E1, new mechanism)"
+    );
+    // the live db is divorced to the stable superuser (so DROP ROLE succeeded) but NOT renamed/emptied.
+    let (_c, live_owner) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT r.rolname FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE d.datname='{dest_db}'"),
+    )
+    .await;
+    assert_eq!(
+        live_owner.trim(),
+        superuser,
+        "the live db is divorced to the stable superuser IN PLACE (not renamed aside), so DROP ROLE \
+         succeeded while the data kept serving"
+    );
+    // No `__deleted_` tombstone of the live was minted by the self-heal (that happens only at the swap).
+    let (_c, tomb_cnt) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT count(*) FROM pg_database WHERE datname LIKE '{p}%__deleted_%'",
+            p = &dest_db[..dest_db.len().min(40)]
+        ),
+    )
+    .await;
+    assert_eq!(
+        tomb_cnt.trim(),
+        "0",
+        "the self-heal must mint NO live `__deleted_` tombstone before the swap"
+    );
+    // stray aside cleared; roles reprovisioned fresh (the heal fully ran).
+    let (_c, stray_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{stray_old}'"),
+    )
+    .await;
+    assert_eq!(
+        stray_after.trim(),
+        "",
+        "the stray `__old_` aside must be cleared"
+    );
+    let (_c, owner_oid_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT oid FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+    assert_ne!(
+        owner_oid_after.trim(),
+        owner_oid_before.trim(),
+        "the derived roles must be reprovisioned FRESH (new OID) — the heal fully completed"
+    );
+
+    // cleanup: sweep the live db, the stray aside, and any `__deleted_` aside (defensive) + the roles.
+    let (_c, asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT datname FROM pg_database WHERE datname LIKE '{p}%'",
+            p = &dest_db[..dest_db.len().min(40)]
+        ),
+    )
+    .await;
+    for db in asides.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)"),
+        )
+        .await;
+    }
+    for r in [&owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+
+    println!("PROJECT SYNC SELF-HEAL RESTORE-FAILURE RECOVERABLE OK");
+}
+
+/// **Live SELF-HEAL — ABSENT primary + POPULATED `__old_` recoverable** (v0.59.7 — Security review
+/// FINDING 2 regression + FINDING 1; Tier-2 / nightly). A crash BETWEEN `pg_swap_shadow`'s renames can
+/// leave the derived live name FREE (absent) while a POPULATED `__old_` swap-aside holds the only copy
+/// of the tenant's data. The pre-fix heal (step C) fail-CONNECTED on the absent primary → FATAL abort
+/// (FINDING 2 — wedges every retry, forcing operator `db drop database --orphan`), and step A
+/// hard-dropped the populated `__old_` (FINDING 1 — the only copy lost). This gate drives the REAL heal
+/// (`untangle_colliding_orphan_roles`) on that exact state and proves ZERO-operator self-heal:
+///   - the heal does NOT abort on the absent primary (existence-guarded — FINDING 2);
+///   - the populated `__old_`'s rows SURVIVE in a recoverable `__deleted_` tombstone (FINDING 1);
+///   - the live name is reprovisioned fresh and both derived roles are reprovisioned (new OIDs).
+///
+/// MUTATION WITNESS: reverting the step-C existence guard aborts the heal (FINDING 2); reverting the
+/// `__old_` data-loss-safe clear hard-drops the only copy (FINDING 1). Emits
+/// `PROJECT SYNC SELF-HEAL ABSENT-PRIMARY RECOVERABLE OK`.
+#[tokio::test]
+async fn project_sync_self_heal_absent_primary_recoverable_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        SelfHealReport, provision_tenant, untangle_colliding_orphan_roles,
+    };
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (absent-primary recoverable gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (absent-primary recoverable gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shf2-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([13u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let dest = format!("shself-f2-ffffffffffffffffffff-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let ident = sanitize_ident(&dest);
+    let dest_db = tenant_db_name(BASE, &ident);
+    let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+    let login_role = tenant_role_name(COMPUTE, &ident);
+    let old_aside = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}3_9"));
+
+    for db in [&dest_db, &old_aside] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision: {e}"));
+    // POPULATED `__old_` owned by the derived owner — the ONLY copy of the data after the crash.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{old_aside}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create __old_: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &old_aside),
+        "CREATE TABLE precious(id int, v text); INSERT INTO precious VALUES (1,'crash-a'),(2,'crash-b');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed __old_ rows: {o}");
+    // SIMULATE the crash-between-swap-renames state: the live primary is GONE.
+    let (c, _o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE \"{dest_db}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "drop primary (simulate crash)");
+
+    let (_c, prim) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{dest_db}'"),
+    )
+    .await;
+    assert_eq!(prim.trim(), "", "precondition: the live primary is ABSENT");
+    let (_c, owner_oid_before) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT oid FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+
+    // DRIVE THE REAL HEAL — must NOT abort on the absent primary.
+    let report = untangle_colliding_orphan_roles(
+        &deploy,
+        &kv,
+        &envelope,
+        &binding,
+        &dest,
+        false,
+        false,
+        boatramp_node::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("self-heal MUST NOT abort on an absent primary (FINDING 2): {e}"));
+    let preserved = match report {
+        SelfHealReport::Healed {
+            preserved_tombstones,
+            ..
+        } => preserved_tombstones,
+        other => panic!("expected Healed, got {other:?}"),
+    };
+    assert_eq!(
+        preserved.len(),
+        1,
+        "the POPULATED `__old_` must be preserved as exactly ONE recoverable tombstone (FINDING 1): {preserved:?}"
+    );
+    let tomb = &preserved[0];
+    let (_c, rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, tomb),
+        "SELECT id || ':' || v FROM precious ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        rows, "1:crash-a\n2:crash-b",
+        "the populated `__old_`'s rows MUST survive recoverably (FINDING 1)"
+    );
+    let (_c, tomb_owner) = psql(backend.as_ref(), &image, &maint, &format!("SELECT r.rolname FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba WHERE d.datname='{tomb}'")).await;
+    assert_eq!(
+        tomb_owner.trim(),
+        superuser,
+        "the recovered tombstone is reassigned to the superuser"
+    );
+    let (_c, old_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{old_aside}'"),
+    )
+    .await;
+    assert_eq!(
+        old_after.trim(),
+        "",
+        "the `__old_` name is freed (renamed to the tombstone)"
+    );
+    let (_c, live_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{dest_db}'"),
+    )
+    .await;
+    assert_eq!(
+        live_after.trim(),
+        "1",
+        "the live name is reprovisioned fresh"
+    );
+    let (_c, owner_oid_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT oid FROM pg_roles WHERE rolname='{owner_role}'"),
+    )
+    .await;
+    assert_ne!(
+        owner_oid_after.trim(),
+        owner_oid_before.trim(),
+        "roles reprovisioned fresh"
+    );
+
+    for db in [&dest_db, &old_aside, &tomb.to_string()] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    for r in [&owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+    println!("PROJECT SYNC SELF-HEAL ABSENT-PRIMARY RECOVERABLE OK");
+}
+
+/// **Live SELF-HEAL — `--drop-soft-deleted` must NOT lose the live orphan** (v0.59.7 — Security review
+/// FINDING 3; Tier-2 / nightly). `--drop-soft-deleted` means "dispose of PRE-EXISTING grace
+/// `__deleted_` tombstones," NOT "accept losing the live orphan." The pre-fix heal hard-dropped the
+/// POPULATED live orphan under the flag (reopening E1 — a restore failure then loses it). This gate
+/// drives the REAL heal with the flag SET on a populated live orphan + a stray `__old_` trigger and
+/// proves the live orphan is STILL soft-deprovisioned to a recoverable tombstone (not clobbered).
+/// MUTATION WITNESS: reverting FINDING 3 (flag ⇒ hard-drop the populated orphan) loses the data — no
+/// recoverable tombstone. Emits `PROJECT SYNC SELF-HEAL DROP-SOFT-DELETED KEEPS ORPHAN OK`.
+#[tokio::test]
+async fn project_sync_self_heal_drop_soft_deleted_keeps_orphan_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        SelfHealReport, provision_tenant, untangle_colliding_orphan_roles,
+    };
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (drop-soft-deleted keeps-orphan gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!(
+                "SKIP: no reachable Docker daemon (drop-soft-deleted keeps-orphan gate not run)"
+            );
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shf3-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([14u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let dest = format!("shself-f3-gggggggggggggggggggg-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let ident = sanitize_ident(&dest);
+    let dest_db = tenant_db_name(BASE, &ident);
+    let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+    let login_role = tenant_role_name(COMPUTE, &ident);
+    let old_stray = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}4_9"));
+
+    for db in [&dest_db, &old_stray] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision: {e}"));
+    // POPULATED LIVE orphan — rows `--drop-soft-deleted` must NOT clobber.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        &format!("SET ROLE \"{owner_role}\"; CREATE TABLE precious(id int, v text); INSERT INTO precious VALUES (1,'live-a'),(2,'live-b'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed live orphan: {o}");
+    // EMPTY `__old_` stray owned by the owner — the detected-tangle trigger.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{old_stray}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create __old_ stray: {o}");
+    // A PRE-EXISTING `__deleted_` grace tombstone owned by the owner — the object `--drop-soft-deleted`
+    // governs (FINDING 3: the flag disposes of PRE-EXISTING tombstones, and NEVER the live orphan).
+    let pre_tomb = bounded_aside_db_name(&dest_db, "__deleted_", &format!("{s}99"));
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{pre_tomb}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create pre-existing __deleted_ tombstone: {o}");
+
+    // DRIVE THE REAL HEAL with `--drop-soft-deleted` SET.
+    let report = untangle_colliding_orphan_roles(
+        &deploy,
+        &kv,
+        &envelope,
+        &binding,
+        &dest,
+        false,
+        true,
+        boatramp_node::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("self-heal (drop-soft-deleted) MUST succeed: {e}"));
+    let (dropped, preserved) = match report {
+        SelfHealReport::Healed {
+            dropped_tombstones,
+            preserved_tombstones,
+            ..
+        } => (dropped_tombstones, preserved_tombstones),
+        other => panic!("expected Healed, got {other:?}"),
+    };
+    // v0.59.8 FINDING 3 CROSSWALK — the flag governs ONLY pre-existing tombstones, NEVER the live orphan:
+    //   OLD: even under `--drop-soft-deleted` the POPULATED live orphan is PRESERVED as a tombstone.
+    //   NEW: the live orphan is DIVORCED IN PLACE (never emptied/tombstoned by the heal) regardless of
+    //        the flag, so its data keeps serving; the flag DROPS the PRE-EXISTING `__deleted_` tombstone.
+    // So the flag still never causes LIVE data loss (the FINDING-3 invariant) — now even more strongly.
+    assert!(
+        dropped.iter().any(|d| d == &pre_tomb),
+        "`--drop-soft-deleted` must DROP the PRE-EXISTING `__deleted_` tombstone: dropped={dropped:?}"
+    );
+    let (_c, pre_gone) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{pre_tomb}'"),
+    )
+    .await;
+    assert_eq!(
+        pre_gone.trim(),
+        "",
+        "the pre-existing `__deleted_` tombstone must be gone under `--drop-soft-deleted`"
+    );
+    // The live orphan was NOT tombstoned by the heal (no live `__deleted_` minted) — it is preserved in
+    // place, still serving its rows. The flag never touched the live data (FINDING 3).
+    assert!(
+        preserved.is_empty(),
+        "the heal must not mint a live `__deleted_` tombstone (live is divorced in place): {preserved:?}"
+    );
+    let (_c, rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &dest_db),
+        "SELECT id || ':' || v FROM precious ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        rows, "1:live-a\n2:live-b",
+        "the live orphan's rows MUST still be SERVING in place even under `--drop-soft-deleted` \
+         (FINDING 3: the flag disposes of PRE-EXISTING tombstones, NEVER the live orphan's data)"
+    );
+
+    let (_c, asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT datname FROM pg_database WHERE datname LIKE '{p}%'",
+            p = &dest_db[..dest_db.len().min(40)]
+        ),
+    )
+    .await;
+    for db in asides.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)"),
+        )
+        .await;
+    }
+    for r in [&owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+    println!("PROJECT SYNC SELF-HEAL DROP-SOFT-DELETED KEEPS ORPHAN OK");
+}
+
+/// **Live STARTUP SWEEP preserves a POPULATED `__old_`** (v0.59.7 — Security review FINDING 1, boot
+/// sweep locus; Tier-2 / nightly). The node-startup `sweep_stale_sql_shadows` cleans crash-left
+/// `*__shadow_*`/`*__old_*` dbs. A `__shadow_` is incoming-restore SCRATCH (safe hard-drop), but a
+/// POPULATED `__old_` swap-aside may be the ONLY copy of tenant data (crash mid-swap), so the pre-fix
+/// unconditional DROP lost it. This gate seeds a POPULATED `__old_`, an EMPTY `__old_`, and a
+/// `__shadow_`, runs the REAL sweep, and proves: the populated `__old_` SURVIVES (rows intact) while
+/// the empty `__old_` + the `__shadow_` are swept. MUTATION WITNESS: reverting the sweep's
+/// populated-preserve drops the populated `__old_` (rows gone). Emits
+/// `PROJECT SYNC STARTUP SWEEP PRESERVES POPULATED OLD OK`.
+#[tokio::test]
+async fn project_sync_startup_sweep_preserves_populated_old_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (startup-sweep preserve gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (startup-sweep preserve gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    const BINDING: &str = "shswp";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shswp-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([15u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let proj = format!("shswp-hhhhhhhhhhhhhhhhhhhh-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
+    let dest_db = tenant_db_name(BASE, &sanitize_ident(&proj));
+    let pop_old = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}a1_1"));
+    let empty_old = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}b2_2"));
+    let shadow = bounded_aside_db_name(&dest_db, "__shadow_", &format!("{s}c3_3"));
+
+    for db in [&pop_old, &empty_old, &shadow, &dest_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    // POPULATED `__old_` (the only copy of tenant data after a crash mid-swap).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{pop_old}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create populated __old_: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &pop_old),
+        "CREATE TABLE precious(id int); INSERT INTO precious VALUES (1),(2),(3);",
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated __old_ rows: {o}");
+    // EMPTY `__old_` + `__shadow_` scratch (both must be swept).
+    let (c, _o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{empty_old}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create empty __old_");
+    let (c, _o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{shadow}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create __shadow_");
+
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-shswp-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shswp-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases.clone(), deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+
+    // RUN THE REAL STARTUP SWEEP.
+    driver.sweep_stale_sql_shadows(&proj).await;
+
+    // The POPULATED `__old_` SURVIVES with its rows (FINDING 1 — never the only copy dropped).
+    let (_c, pop_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{pop_old}'"),
+    )
+    .await;
+    assert_eq!(
+        pop_after.trim(),
+        "1",
+        "the startup sweep MUST PRESERVE a POPULATED `__old_` (it may be the only copy of tenant data) \
+         — not drop it (FINDING 1)"
+    );
+    let (_c, rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &pop_old),
+        "SELECT count(*) FROM precious",
+    )
+    .await;
+    assert_eq!(rows.trim(), "3", "the preserved `__old_`'s rows are intact");
+    // The EMPTY `__old_` + the `__shadow_` scratch are swept.
+    let (_c, empty_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{empty_old}'"),
+    )
+    .await;
+    assert_eq!(
+        empty_after.trim(),
+        "",
+        "an EMPTY `__old_` is swept (nothing to lose)"
+    );
+    let (_c, shadow_after) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{shadow}'"),
+    )
+    .await;
+    assert_eq!(
+        shadow_after.trim(),
+        "",
+        "a `__shadow_` restore-scratch db is swept"
+    );
+
+    for db in [&pop_old, &empty_old, &shadow, &dest_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    println!("PROJECT SYNC STARTUP SWEEP PRESERVES POPULATED OLD OK");
+}
+
+/// **Live SELF-HEAL tombstone — grace-REAPED + RECOVERABLE** (v0.59.7 — lifecycle unification;
+/// Tier-2 / nightly). The `__deleted_<ts>` tombstones the self-heal MINTS (`clear_db_dataloss_safe`)
+/// must join the SAME KV grace-reaper lifecycle as `deprovision_tenant`'s soft-delete tombstones —
+/// otherwise a self-heal-minted `__deleted_` db is never auto-reclaimed (unbounded disk growth) and
+/// `recover_tenant` can't restore it uniformly. This gate drives the REAL heal, then proves both ends
+/// of the lifecycle on real pg16:
+///   (a) the EXISTING reaper (`reap_due`) reclaims the self-heal tombstone once due — the DB is dropped
+///       AND its KV record deleted (superuser-owned: no derived role/cred is touched);
+///   (b) within the grace window `recover_tenant` restores it (renames it back to the live name once
+///       the name is freed), bringing the preserved rows back.
+///
+/// MUTATION WITNESS: omit the `tenant_tombstone::put` in `clear_db_dataloss_safe` → no KV record →
+/// `reap_due` never reclaims the tombstone (its DB survives) — RED. Emits
+/// `PROJECT SYNC SELF-HEAL TOMBSTONE REAPED+RECOVERED OK`.
+#[tokio::test]
+async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        SelfHealReport, provision_tenant, reap_due, recover_tenant, untangle_colliding_orphan_roles,
+    };
+    use boatramp_node::tenant_tombstone;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (tombstone reaped+recovered gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (tombstone reaped+recovered gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shrp-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([16u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let db_exists_q = |db: String| {
+        let (b, i, m) = (backend.clone(), image.clone(), maint.clone());
+        async move {
+            let (_c, o) = psql(
+                b.as_ref(),
+                &i,
+                &m,
+                &format!("SELECT 1 FROM pg_database WHERE datname='{db}'"),
+            )
+            .await;
+            o.trim().to_string()
+        }
+    };
+
+    // Mint a self-heal tombstone for `dest` (populated orphan + an empty `__old_` trigger), returning
+    // (dest_db, tombstone_name). Shared by both sub-scenarios.
+    let mint = |dest: String, seedval: &str| {
+        let (backend, image, su, supw, host, maint, deploy, kv, envelope, binding) = (
+            backend.clone(),
+            image.clone(),
+            superuser.clone(),
+            su_pw.clone(),
+            host.clone(),
+            maint.clone(),
+            deploy.clone(),
+            kv.clone(),
+            envelope.clone(),
+            binding.clone(),
+        );
+        let seedval = seedval.to_string();
+        async move {
+            let ident = sanitize_ident(&dest);
+            let dest_db = tenant_db_name(BASE, &ident);
+            let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+            let login_role = tenant_role_name(COMPUTE, &ident);
+            let old_stray = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}7_8"));
+            for db in [&dest_db, &old_stray] {
+                let _ = psql(
+                    backend.as_ref(),
+                    &image,
+                    &maint,
+                    &format!("DROP DATABASE IF EXISTS \"{db}\""),
+                )
+                .await;
+            }
+            provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+                .await
+                .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
+            // v0.59.8: the self-heal mints a recoverable `__deleted_` tombstone from a POPULATED `__old_`
+            // swap-aside (step A, via the SAME `register_crash_tombstone` lifecycle the atomic swap uses,
+            // `original_db` = the live name) and DIVORCES the live db in place (never empties it). So seed
+            // the preserved rows into the `__old_` aside.
+            let (c, o) = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("CREATE DATABASE \"{old_stray}\" OWNER \"{owner_role}\""),
+            )
+            .await;
+            assert_eq!(c, 0, "create populated __old_ aside: {o}");
+            let (c, o) = psql(
+                backend.as_ref(),
+                &image,
+                &conn(&su, &supw, &host, port, &old_stray),
+                &format!("SET ROLE \"{owner_role}\"; CREATE TABLE precious(v text); INSERT INTO precious VALUES ('{seedval}'); RESET ROLE;"),
+            )
+            .await;
+            assert_eq!(c, 0, "seed populated __old_ aside: {o}");
+            let report = untangle_colliding_orphan_roles(
+                &deploy,
+                &kv,
+                &envelope,
+                &binding,
+                &dest,
+                false,
+                false,
+                boatramp_node::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("self-heal {dest}: {e}"));
+            let preserved = match report {
+                SelfHealReport::Healed {
+                    preserved_tombstones,
+                    ..
+                } => preserved_tombstones,
+                other => panic!("expected Healed for {dest}, got {other:?}"),
+            };
+            assert_eq!(
+                preserved.len(),
+                1,
+                "exactly one minted tombstone for {dest}: {preserved:?}"
+            );
+            (
+                dest_db,
+                owner_role,
+                login_role,
+                preserved.into_iter().next().unwrap(),
+            )
+        }
+    };
+
+    // ===== (a) REAPER reclaims a self-heal tombstone once due =====
+    {
+        let dest = format!("shrp-reap-rrrrrrrrrrrrrrrrrrrr-{s}");
+        let (dest_db, owner_role, login_role, tomb) = mint(dest.clone(), "reap-keep").await;
+        // The KV grace record was written (the lifecycle-unification fix) — the reaper's input.
+        let rec = tenant_tombstone::get(&kv, &dest, &tomb)
+            .await
+            .expect("get tombstone record");
+        assert!(
+            rec.is_some(),
+            "a self-heal-minted tombstone MUST have a KV grace-reaper record (lifecycle unification)"
+        );
+        let rec = rec.unwrap();
+        assert!(
+            rec.role.is_empty() && rec.cred_workload.is_empty(),
+            "self-heal tombstone is superuser-owned: no derived role/cred"
+        );
+        assert_eq!(
+            db_exists_q(tomb.clone()).await,
+            "1",
+            "the tombstone db exists before reaping"
+        );
+
+        // Drive the REAL reaper with a far-future `now` so the tombstone is due regardless of grace.
+        let reaped = reap_due(&deploy, &kv, &envelope, u64::MAX).await;
+        assert!(
+            reaped >= 1,
+            "the reaper must reclaim at least the self-heal tombstone"
+        );
+
+        // (MUTATION WITNESS) with the KV record written, the reaper DROPPED the tombstone db + deleted
+        // the record. Omitting the `tenant_tombstone::put` → no record → reaper never reclaims (RED).
+        assert_eq!(
+            db_exists_q(tomb.clone()).await,
+            "",
+            "the reaper MUST drop the self-heal tombstone db once due"
+        );
+        assert!(
+            tenant_tombstone::get(&kv, &dest, &tomb)
+                .await
+                .expect("re-get")
+                .is_none(),
+            "the reaper must delete the KV tombstone record"
+        );
+        // The reaper NEVER touched the reprovisioned LIVE tenant (its db + roles survive).
+        assert_eq!(
+            db_exists_q(dest_db.clone()).await,
+            "1",
+            "the live tenant db must survive the reap"
+        );
+        let (_c, roles) = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!(
+                "SELECT count(*) FROM pg_roles WHERE rolname IN ('{owner_role}','{login_role}')"
+            ),
+        )
+        .await;
+        assert_eq!(
+            roles.trim(),
+            "2",
+            "the live tenant's derived roles must survive the reap (empty-field skip)"
+        );
+
+        for db in [&dest_db, &tomb] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&owner_role, &login_role] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    // ===== (b) recover_tenant restores a self-heal tombstone within the grace window =====
+    {
+        let dest = format!("shrp-rec-ssssssssssssssssssss-{s}");
+        let (dest_db, owner_role, login_role, tomb) = mint(dest.clone(), "recover-me").await;
+        // Free the derived name (an operator clearing the post-sync data before recovering the pre-sync
+        // copy): recover renames the tombstone back onto it.
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE \"{dest_db}\""),
+        )
+        .await;
+        let recovered = recover_tenant(&deploy, &kv, &envelope, &dest, &tomb)
+            .await
+            .unwrap_or_else(|e| panic!("recover_tenant: {e}"));
+        assert!(
+            recovered,
+            "recover_tenant must restore a present self-heal tombstone"
+        );
+        // The preserved rows are back at the live name, and the KV record is consumed.
+        let (_c, rows) = psql(
+            backend.as_ref(),
+            &image,
+            &conn(&superuser, &su_pw, &host, port, &dest_db),
+            "SELECT v FROM precious",
+        )
+        .await;
+        assert_eq!(
+            rows.trim(),
+            "recover-me",
+            "recover_tenant must bring the preserved rows back to the live name"
+        );
+        assert!(
+            tenant_tombstone::get(&kv, &dest, &tomb)
+                .await
+                .expect("re-get")
+                .is_none(),
+            "recover_tenant must consume (delete) the KV tombstone record"
+        );
+
+        for db in [&dest_db, &tomb] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP DATABASE IF EXISTS \"{db}\""),
+            )
+            .await;
+        }
+        for r in [&owner_role, &login_role] {
+            let _ = psql(
+                backend.as_ref(),
+                &image,
+                &maint,
+                &format!("DROP ROLE IF EXISTS \"{r}\""),
+            )
+            .await;
+        }
+    }
+
+    println!("PROJECT SYNC SELF-HEAL TOMBSTONE REAPED+RECOVERED OK");
+}
+
+/// **Live SELF-HEAL tombstone grace: honour LONGER, FLOOR shorter** (v0.59.7 — Security OBS 1 + its
+/// E1 re-review; Tier-2 / nightly). A self-heal-minted `__deleted_` tombstone is a CRASH-RECOVERY
+/// artifact (it may hold the tenant's only surviving copy if the restore then fails), so its retention
+/// is `max(configured_grace, DEFAULT)`: an operator-configured grace LONGER than the default is HONOURED
+/// (OBS 1's intent — drop the artificial 7d cap), but a SHORTER one — crucially
+/// `deprovision_grace_secs = 0` — is FLOORED to the proven-safe default, so the tombstone is never
+/// immediately due and the reaper can never reclaim the sole copy within a tick of a failed restore
+/// (the E1 window OBS 1 briefly reopened). This gate drives the REAL heal three times and asserts
+/// (i) a 2×default grace is honoured exactly, (ii) grace=0 is floored to the default AND the minted
+/// tombstone is NOT due within an hourly tick, (iii) a small grace is floored to the default. MUTATION
+/// WITNESS: removing the `.max(DEFAULT_DEPROVISION_GRACE_SECS)` floor → grace=0 ⇒ delta 0 ⇒ immediately
+/// due (would reap the sole copy) → RED. Emits `PROJECT SYNC SELF-HEAL TOMBSTONE CONFIGURED GRACE OK`.
+#[tokio::test]
+async fn project_sync_self_heal_tombstone_configured_grace_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        DEFAULT_DEPROVISION_GRACE_SECS, SelfHealReport, provision_tenant,
+        untangle_colliding_orphan_roles,
+    };
+    use boatramp_node::tenant_tombstone;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (configured-grace gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (configured-grace gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shg1-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([17u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    // Mint a self-heal tombstone for a fresh tenant with the given configured grace, returning its KV
+    // record. Seeds a populated orphan + an empty `__old_` trigger, heals, then cleans up the physical
+    // dbs/roles (the KV record stays in the MemoryKv for the caller to inspect).
+    let mint_with_grace = {
+        let (backend, image, su, supw, host, maint, deploy, kv, envelope, binding) = (
+            backend.clone(),
+            image.clone(),
+            superuser.clone(),
+            su_pw.clone(),
+            host.clone(),
+            maint.clone(),
+            deploy.clone(),
+            kv.clone(),
+            envelope.clone(),
+            binding.clone(),
+        );
+        move |suffix: &'static str, grace: u64| {
+            let (backend, image, su, supw, host, maint, deploy, kv, envelope, binding) = (
+                backend.clone(),
+                image.clone(),
+                su.clone(),
+                supw.clone(),
+                host.clone(),
+                maint.clone(),
+                deploy.clone(),
+                kv.clone(),
+                envelope.clone(),
+                binding.clone(),
+            );
+            async move {
+                let dest = format!("shg1-{suffix}-ggggggggggg-{s}");
+                let ident = sanitize_ident(&dest);
+                let dest_db = tenant_db_name(BASE, &ident);
+                let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+                let login_role = tenant_role_name(COMPUTE, &ident);
+                let old_stray = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}1_2"));
+                for db in [&dest_db, &old_stray] {
+                    let _ = psql(
+                        backend.as_ref(),
+                        &image,
+                        &maint,
+                        &format!("DROP DATABASE IF EXISTS \"{db}\""),
+                    )
+                    .await;
+                }
+                provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+                    .await
+                    .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
+                // v0.59.8: mint the tombstone from a POPULATED `__old_` aside (step A, same
+                // `register_crash_tombstone` + grace-floor path the swap uses); live is divorced in place.
+                let (c, o) = psql(
+                    backend.as_ref(),
+                    &image,
+                    &maint,
+                    &format!("CREATE DATABASE \"{old_stray}\" OWNER \"{owner_role}\""),
+                )
+                .await;
+                assert_eq!(c, 0, "create populated __old_ aside {dest}: {o}");
+                let (c, o) = psql(
+                    backend.as_ref(),
+                    &image,
+                    &conn(&su, &supw, &host, port, &old_stray),
+                    &format!("SET ROLE \"{owner_role}\"; CREATE TABLE precious(v text); INSERT INTO precious VALUES ('g'); RESET ROLE;"),
+                )
+                .await;
+                assert_eq!(c, 0, "seed populated __old_ aside {dest}: {o}");
+                let report = untangle_colliding_orphan_roles(
+                    &deploy, &kv, &envelope, &binding, &dest, false, false, grace,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("self-heal {dest}: {e}"));
+                let tomb = match report {
+                    SelfHealReport::Healed {
+                        preserved_tombstones,
+                        ..
+                    } => {
+                        assert_eq!(
+                            preserved_tombstones.len(),
+                            1,
+                            "one minted tombstone for {dest}"
+                        );
+                        preserved_tombstones.into_iter().next().unwrap()
+                    }
+                    other => panic!("expected Healed for {dest}, got {other:?}"),
+                };
+                let rec = tenant_tombstone::get(&kv, &dest, &tomb)
+                    .await
+                    .expect("get")
+                    .expect("record present");
+                for db in [&dest_db, &old_stray, &tomb] {
+                    let _ = psql(
+                        backend.as_ref(),
+                        &image,
+                        &maint,
+                        &format!("DROP DATABASE IF EXISTS \"{db}\""),
+                    )
+                    .await;
+                }
+                for r in [&owner_role, &login_role] {
+                    let _ = psql(
+                        backend.as_ref(),
+                        &image,
+                        &maint,
+                        &format!("DROP ROLE IF EXISTS \"{r}\""),
+                    )
+                    .await;
+                }
+                rec
+            }
+        }
+    };
+
+    // (i) A LONGER-than-default configured grace is HONOURED exactly (OBS 1's real intent — the 7d cap
+    //     is gone).
+    let longer = 2 * DEFAULT_DEPROVISION_GRACE_SECS;
+    let rec_longer = mint_with_grace("longer", longer).await;
+    assert_eq!(
+        rec_longer.delete_after - rec_longer.deleted_at,
+        longer,
+        "a configured grace LONGER than the default MUST be honoured (OBS 1): no artificial cap"
+    );
+
+    // (ii) grace = 0 is FLOORED to the default (E1 safety) and the minted crash tombstone is NOT due
+    //      within an hourly reaper tick — so a failed restore can never have its sole surviving copy
+    //      reaped out from under it. MUTATION WITNESS: dropping the `.max(DEFAULT)` floor → delta 0 →
+    //      due at `deleted_at` → both asserts RED.
+    let rec_zero = mint_with_grace("zero", 0).await;
+    assert_eq!(
+        rec_zero.delete_after - rec_zero.deleted_at,
+        DEFAULT_DEPROVISION_GRACE_SECS,
+        "deprovision_grace_secs=0 MUST be FLOORED to the default for a self-heal CRASH tombstone \
+         (Security re-review: a 0 grace would make it immediately due → reap the sole copy = E1)"
+    );
+    assert!(
+        !rec_zero.is_due(rec_zero.deleted_at.saturating_add(3600)),
+        "the floored grace=0 crash tombstone MUST NOT be due within an hourly reaper tick"
+    );
+
+    // (iii) a SMALL (sub-default) configured grace is likewise FLOORED to the default.
+    let rec_small = mint_with_grace("small", 60).await;
+    assert_eq!(
+        rec_small.delete_after - rec_small.deleted_at,
+        DEFAULT_DEPROVISION_GRACE_SECS,
+        "a sub-default configured grace MUST be FLOORED to the default for a self-heal crash tombstone"
+    );
+
+    println!("PROJECT SYNC SELF-HEAL TOMBSTONE CONFIGURED GRACE OK");
+}
+
+/// **Live SELF-HEAL recover on an OCCUPIED live name fails CLEARLY + fail-closed** (v0.59.7 — Security
+/// OBS 2; Tier-2 / nightly). After a self-heal lands, the live name is OCCUPIED by the reprovisioned
+/// tenant, so `recover_tenant` of the preserved tombstone cannot rename back — it must REFUSE (never
+/// clobber the live db) with a CLEAR, actionable message (not a raw Postgres `already exists`). This
+/// gate drives the real heal to mint a tombstone, then calls `recover_tenant` against the occupied
+/// name and asserts (1) a clear error naming where the data still lives, and (2) the tombstone data
+/// SURVIVES untouched (fail-closed). MUTATION WITNESS: reverting the error wrap → the raw opaque PG
+/// error (no "cannot auto-recover") → RED. Emits `PROJECT SYNC SELF-HEAL RECOVER OCCUPIED CLEAR OK`.
+#[tokio::test]
+async fn project_sync_self_heal_recover_occupied_clear_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::tenant_sql::{
+        DEFAULT_DEPROVISION_GRACE_SECS, SelfHealReport, provision_tenant, recover_tenant,
+        untangle_colliding_orphan_roles,
+    };
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (recover-occupied gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (recover-occupied gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shg2-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([18u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let dest = format!("shg2-recocc-hhhhhhhhhhhhhhhhhh-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let ident = sanitize_ident(&dest);
+    let dest_db = tenant_db_name(BASE, &ident);
+    let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+    let login_role = tenant_role_name(COMPUTE, &ident);
+    let old_stray = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}5_6"));
+
+    for db in [&dest_db, &old_stray] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision: {e}"));
+    // v0.59.8: the self-heal mints the recoverable `__deleted_` tombstone from a POPULATED `__old_`
+    // swap-aside (step A; `original_db` = the live name) and DIVORCES the live db in place. Seed the
+    // preserved rows into the `__old_` aside.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{old_stray}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create populated __old_ aside: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &old_stray),
+        &format!("SET ROLE \"{owner_role}\"; CREATE TABLE precious(v text); INSERT INTO precious VALUES ('occ'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated __old_ aside: {o}");
+
+    let report = untangle_colliding_orphan_roles(
+        &deploy,
+        &kv,
+        &envelope,
+        &binding,
+        &dest,
+        false,
+        false,
+        DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("self-heal: {e}"));
+    let tomb = match report {
+        SelfHealReport::Healed {
+            preserved_tombstones,
+            ..
+        } => preserved_tombstones.into_iter().next().unwrap(),
+        other => panic!("expected Healed, got {other:?}"),
+    };
+    // The live name is OCCUPIED (the self-heal preserved the live db in place). recover_tenant, which
+    // restores the tombstone onto its original (live) name, must REFUSE with a clear message.
+    let err = recover_tenant(&deploy, &kv, &envelope, &dest, &tomb)
+        .await
+        .expect_err("recover MUST refuse an occupied live name (fail-closed)");
+    assert!(
+        err.contains("cannot auto-recover") && err.to_lowercase().contains("occupied"),
+        "the occupied-name recover error MUST be clear + actionable (Security OBS 2), got: {err}"
+    );
+    // FAIL-CLOSED: the tombstone + its data SURVIVE untouched (no clobber), and the live db is intact.
+    let (_c, rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tomb),
+        "SELECT v FROM precious",
+    )
+    .await;
+    assert_eq!(
+        rows.trim(),
+        "occ",
+        "the preserved tombstone's data MUST survive the refused recover (fail-closed)"
+    );
+    let (_c, live) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{dest_db}'"),
+    )
+    .await;
+    assert_eq!(
+        live.trim(),
+        "1",
+        "the occupied live db is untouched by the refused recover"
+    );
+
+    for db in [&dest_db, &old_stray, &tomb] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    for r in [&owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+    println!("PROJECT SYNC SELF-HEAL RECOVER OCCUPIED CLEAR OK");
+}
+
+/// **Live boot-preserved populated `__old_` is TRACKED on the next sync** (v0.59.7 — Security OBS 3,
+/// approach (b); Tier-2 / nightly). The node-startup sweep PRESERVES a populated `__old_` in place but
+/// deliberately does NOT KV-track it (the global sweep cannot attribute a `LIKE`-found `__old_` to its
+/// owning project — the project is a non-reversible digest in the derived name — so a boot KV record's
+/// project key could not match the next sync's, and a reap-only record would have no recover path
+/// while risking reaping the only data copy; see `sweep_stale_sql_shadows`). This gate proves the
+/// reconciliation is nonetheless robust + bounded: a subsequent `project sync` self-heal CONVERTS the
+/// boot-preserved populated `__old_` into a TRACKED `__deleted_` grace tombstone (KV reaper record),
+/// which the grace reaper then reclaims. MUTATION WITNESS: omitting the KV `put` in
+/// `clear_db_dataloss_safe` → the converted tombstone is untracked → the reaper never reclaims it →
+/// RED. Emits `PROJECT SYNC BOOT-PRESERVED OLD TRACKED NEXT SYNC OK`.
+#[tokio::test]
+async fn project_sync_boot_preserved_old_tracked_next_sync_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::{
+        DEFAULT_DEPROVISION_GRACE_SECS, SelfHealReport, provision_tenant, reap_due,
+        untangle_colliding_orphan_roles,
+    };
+    use boatramp_node::tenant_tombstone;
+    use boatramp_storage::tenant_provision::{
+        bounded_aside_db_name, sanitize_ident, tenant_db_name, tenant_owner_role_name,
+        tenant_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (boot-preserved tracked gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (boot-preserved tracked gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BASE: &str = "shd";
+    const BINDING: &str = "shbp";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shbp-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([19u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal su pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("pre-seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    let dest = format!("shbp-track-jjjjjjjjjjjjjjjjjj-{s}");
+    let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
+    let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
+    let ident = sanitize_ident(&dest);
+    let dest_db = tenant_db_name(BASE, &ident);
+    let owner_role = tenant_owner_role_name(COMPUTE, &ident);
+    let login_role = tenant_role_name(COMPUTE, &ident);
+    let pop_old = bounded_aside_db_name(&dest_db, "__old_", &format!("{s}9_8"));
+
+    for db in [&dest_db, &pop_old] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("provision: {e}"));
+    // A POPULATED `__old_` owned by the derived owner (a crash-mid-swap artifact).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{pop_old}\" OWNER \"{owner_role}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create populated __old_: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &pop_old),
+        "CREATE TABLE precious(v text); INSERT INTO precious VALUES ('boot-keep');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed __old_ rows: {o}");
+
+    // (1) BOOT SWEEP preserves the populated `__old_` in place + does NOT KV-track it.
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-shbp-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-shbp-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases.clone(), deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false)
+        .with_trusted_extensions(vec![]);
+    driver.sweep_stale_sql_shadows(&dest).await;
+    let (_c, old_after_sweep) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{pop_old}'"),
+    )
+    .await;
+    assert_eq!(
+        old_after_sweep.trim(),
+        "1",
+        "the boot sweep must PRESERVE the populated `__old_` in place"
+    );
+    let tomb_records_before: usize = tenant_tombstone::list(&kv).await.expect("list").len();
+    assert_eq!(
+        tomb_records_before, 0,
+        "the boot sweep must NOT KV-track it (context-less — approach b)"
+    );
+
+    // (2) NEXT SYNC self-heal converts the preserved `__old_` into a TRACKED `__deleted_` tombstone.
+    let report = untangle_colliding_orphan_roles(
+        &deploy,
+        &kv,
+        &envelope,
+        &binding,
+        &dest,
+        false,
+        false,
+        DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("next-sync self-heal: {e}"));
+    let tomb = match report {
+        SelfHealReport::Healed {
+            preserved_tombstones,
+            ..
+        } => preserved_tombstones.into_iter().next().unwrap(),
+        other => panic!("expected Healed, got {other:?}"),
+    };
+    // The `__old_` is converted (renamed away) and now tracked by a KV reaper record with the rows.
+    let (_c, old_gone) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{pop_old}'"),
+    )
+    .await;
+    assert_eq!(
+        old_gone.trim(),
+        "",
+        "the next sync must convert (rename) the preserved `__old_`"
+    );
+    assert!(
+        tenant_tombstone::get(&kv, &dest, &tomb)
+            .await
+            .expect("get")
+            .is_some(),
+        "the converted tombstone MUST be KV-tracked by the next sync (approach b: bounded via the sync)"
+    );
+    let (_c, rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tomb),
+        "SELECT v FROM precious",
+    )
+    .await;
+    assert_eq!(
+        rows.trim(),
+        "boot-keep",
+        "the preserved data survives the conversion"
+    );
+
+    // (3) Now grace-reaped: the reaper reclaims the tracked tombstone once due. (MUTATION: omit the KV
+    //     put in the conversion → untracked → reaper never reclaims → RED.)
+    let reaped = reap_due(&deploy, &kv, &envelope, u64::MAX).await;
+    assert!(
+        reaped >= 1,
+        "the reaper must reclaim the now-tracked tombstone"
+    );
+    let (_c, tomb_gone) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT 1 FROM pg_database WHERE datname='{tomb}'"),
+    )
+    .await;
+    assert_eq!(
+        tomb_gone.trim(),
+        "",
+        "the boot-preserved `__old_`, once tracked, is grace-reaped — disk accumulation bounded"
+    );
+
+    for db in [&dest_db, &pop_old, &tomb] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    for r in [&owner_role, &login_role] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP ROLE IF EXISTS \"{r}\""),
+        )
+        .await;
+    }
+    println!("PROJECT SYNC BOOT-PRESERVED OLD TRACKED NEXT SYNC OK");
+}
+
+/// **Live CROSS-NODE TENANCY-MISMATCH fail-closed gate (I2 — DATA-LOSS corner)** (Tier-2 / nightly —
+/// needs a Docker daemon AND real Postgres). A cross-node `project sync` whose SOURCE framed the
+/// managed member as Single/dedicated (the CHUNKED streamed-shadow path) while the TARGET binding
+/// resolves the SAME binding name to a SHARED tenant cell. The chunked import path has NO fresh-dest
+/// reconcile and resolves the TARGET's binding, so without a guard it would atomic-swap the chunked
+/// dump into the Shared derived target name — CLOBBERING a POPULATED Shared occupant (its data gone,
+/// no recoverable tombstone), bypassing the Shared occupant-reconcile entirely. This gate reproduces
+/// the mismatch on real pg and proves the FAIL-CLOSED guard: the import is REFUSED and the populated
+/// Shared occupant's data survives UNCHANGED. MUTATION WITNESS: WITHOUT the guard the chunked swap
+/// lands and the occupant's secret row is CLOBBERED (zero → gone). Emits
+/// `PROJECT SYNC TENANCY MISMATCH FAIL-CLOSED OK`.
+#[tokio::test]
+async fn project_sync_tenancy_mismatch_fail_closed_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{
+        sanitize_ident, tenant_db_name, tenant_owner_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (tenancy-mismatch fail-closed gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!(
+                "SKIP: no reachable Docker daemon (tenancy-mismatch fail-closed gate not run)"
+            );
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BINDING: &str = "tmmapp";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-tmm-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.expect("seal");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .expect("seal su");
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed replica");
+
+    // SOURCE project = the reserved default (a Single/dedicated tenant there resolves the base shared
+    // `pg` workload — already seeded — so the dedicated-export side needs no extra per-project replica;
+    // the mismatch under test is purely the chunked FRAMING vs the Shared TARGET).
+    let src = DEFAULT_PROJECT.to_string();
+    let dest = format!("tmm-dest-{s}");
+
+    // SOURCE: a Single/dedicated binding → the managed member is framed CHUNKED on export.
+    let src_dd = format!("tmm_src_dd_{s}");
+    let src_binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(src_dd.clone()),
+        user: Some(superuser.clone()),
+        // tenant = Single, tenant_scope = Project (dedicated) by default.
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    // TARGET: the SAME binding name resolves to a SHARED tenant cell (the mismatch).
+    const TGT_DB: &str = "tmmshared";
+    let tgt_binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(TGT_DB.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let tgt_db = tenant_db_name(TGT_DB, &sanitize_ident(&dest));
+    let tgt_owner = tenant_owner_role_name(COMPUTE, &sanitize_ident(&dest));
+
+    for db in [&src_dd, &tgt_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+
+    // Provision the SOURCE dedicated db (create it + seed source rows).
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{src_dd}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create src dedicated db: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &src_dd),
+        "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES ('A','src-a');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed src dedicated: {o}");
+
+    // Provision the TARGET Shared tenant + seed a POPULATED occupant (the data a mismatch must NOT
+    // clobber).
+    provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
+        .await
+        .expect("provision target Shared tenant");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tgt_db),
+        &format!("SET ROLE \"{tgt_owner}\"; CREATE TABLE occupant(v text); INSERT INTO occupant VALUES ('SHARED-OCCUPANT-SECRET'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated Shared occupant: {o}");
+
+    // SOURCE driver (Single binding) → export a DataPlane+ShadowSwap bundle (CHUNKED member).
+    let src_dbs = BTreeMap::from([(BINDING.to_string(), src_binding.clone())]);
+    let src_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        src_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let src_work = std::env::temp_dir().join(format!("boatramp-tmm-src-work-{s}"));
+    std::fs::create_dir_all(&src_work).unwrap();
+    let src_blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-tmm-src-blobs-{s}")),
+    ));
+    let src_driver =
+        NodeProjectExport::new(src_dbs, deploy.clone(), kv.clone(), src_blobs, src_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), src_op, false)
+            .with_trusted_extensions(vec![]);
+    let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+    src_driver
+        .export(
+            &src,
+            &ExportOptions {
+                scope: BundleScope::DataPlane,
+                managed_restore: ManagedRestore::ShadowSwap,
+                include_identity: false,
+                transport_key: None,
+                delta: None,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("export Single source (chunked member)");
+    let bundle = sink.into_inner();
+
+    // TARGET driver (SHARED binding, SAME binding name) imports the chunked member → the mismatch.
+    let tgt_dbs = BTreeMap::from([(BINDING.to_string(), tgt_binding.clone())]);
+    let tgt_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        tgt_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let tgt_work = std::env::temp_dir().join(format!("boatramp-tmm-tgt-work-{s}"));
+    std::fs::create_dir_all(&tgt_work).unwrap();
+    let tgt_blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-tmm-tgt-blobs-{s}")),
+    ));
+    let tgt_driver =
+        NodeProjectExport::new(tgt_dbs, deploy.clone(), kv.clone(), tgt_blobs, tgt_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), tgt_op, false)
+            .with_trusted_extensions(vec![]);
+
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    let import_result = tgt_driver
+        .import(
+            &dest,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: false,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // MUTATION WITNESS (zero foreign bytes — the PRIMARY data-loss assertion): the populated Shared
+    // occupant's secret survives UNCHANGED. WITHOUT the guard the chunked swap replaces the whole
+    // derived db, so the `occupant` table is GONE (this query then errors ≠ the secret) — silent
+    // cross-tenancy data loss. (`-v ON_ERROR_STOP=1` surfaces the missing table as a clear failure.)
+    let (_c, occupant) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tgt_db),
+        "SELECT v FROM occupant",
+    )
+    .await;
+    assert_eq!(
+        occupant.trim(),
+        "SHARED-OCCUPANT-SECRET",
+        "the populated Shared occupant's data MUST survive the mismatch UNCHANGED (WITHOUT the guard \
+         the chunked swap CLOBBERS it — silent cross-tenancy data loss): got [{occupant}]"
+    );
+
+    // FAIL-CLOSED: the tenancy mismatch is REFUSED (never clobbers the Shared occupant).
+    assert!(
+        import_result.is_err(),
+        "a Single/dedicated-framed (chunked) managed member applied into a SHARED tenant cell is a \
+         tenancy mismatch and MUST be REFUSED fail-closed (WITHOUT the guard the chunked swap clobbers \
+         the Shared occupant): import unexpectedly succeeded"
+    );
+
+    // cleanup
+    for db in [&src_dd, &tgt_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{tgt_owner}\""),
+    )
+    .await;
+
+    println!("PROJECT SYNC TENANCY MISMATCH FAIL-CLOSED OK");
+}
+
+/// **Live DELTA-PATH cross-node TENANCY-MISMATCH fail-closed gate (I2 on the pg WAL true-delta chain)**
+/// (Tier-2 / nightly — needs a Docker daemon AND real Postgres with `wal_level=logical`). The SECOND
+/// managed-pg shadow+swap seam, parallel to the streaming import arm: `restore_pg_true_delta_in_chain`
+/// (reached via `import_resumable_dir` → `import_delta_chain` when the manifest declares a delta)
+/// builds the SAME non-superuser shadow, restores a base dump, replays the WAL deltas, and atomically
+/// swaps — but on the current branch it had NO I2 tenancy-mismatch guard (the only guard was on the
+/// streaming arm). A cross-node `project sync` whose SOURCE framed the member Single/dedicated (pg
+/// true-delta capture is Single-ONLY — `pg_capture_eligible` excludes Shared) while the TARGET resolves
+/// the SAME binding name to a SHARED tenant cell would therefore atomic-swap the delta restore into the
+/// Shared derived name, CLOBBERING a populated Shared occupant (silent cross-tenancy data loss),
+/// bypassing the Shared occupant-reconcile. This gate reproduces the mismatch on real pg and proves the
+/// FAIL-CLOSED guard on the delta path: the import is REFUSED and the populated Shared occupant's data
+/// survives UNCHANGED. MUTATION WITNESS: WITHOUT the guard the delta swap lands and the occupant's row
+/// is CLOBBERED (its table gone). Emits `PROJECT SYNC DELTA TENANCY MISMATCH FAIL-CLOSED OK`.
+#[tokio::test]
+async fn project_sync_delta_tenancy_mismatch_fail_closed_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_delta::{DeltaMode, DeltaRequest};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::fs::FsStorage;
+    use boatramp_storage::tenant_provision::{
+        sanitize_ident, tenant_db_name, tenant_owner_role_name,
+    };
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_PG_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL unset (delta tenancy-mismatch gate not run)");
+        return;
+    };
+    let Some((superuser, su_pw, host, port, _db)) = parse_pg_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_PG_URL is not a postgres URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (delta tenancy-mismatch gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "pg";
+    const BINDING: &str = "dtmmapp";
+    let s = now_suffix();
+    let maint = conn(&superuser, &su_pw, &host, port, "postgres");
+    let (code, ver) = psql(
+        backend.as_ref(),
+        "postgres:16",
+        &maint,
+        "SHOW server_version_num",
+    )
+    .await;
+    assert_eq!(code, 0, "version detect; is the DSN reachable?");
+    let image = pg_client_image_for_server_version(&ver).expect("client image");
+    let (_c, wal_level) = psql(backend.as_ref(), &image, &maint, "SHOW wal_level").await;
+    if wal_level.trim() != "logical" {
+        eprintln!("SKIP: test pg is not wal_level=logical (delta tenancy-mismatch gate not run)");
+        return;
+    }
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let td = tempfile::tempdir().unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(FsStorage::new(td.path().join("blobs")));
+    let deploy = DeployStore::new(blobs.clone(), kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+    let sealed = envelope.wrap(su_pw.as_bytes()).await.unwrap();
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .unwrap();
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    String::new(),
+                ),
+                node: 0,
+                backend: "docker".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // SOURCE: a Single/dedicated binding with delta_capture → a real pg WAL delta chain on export.
+    let src_dd = format!("dtmm_src_dd_{s}");
+    let src_binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(src_dd.clone()),
+        user: Some(superuser.clone()),
+        delta_capture: true,
+        // tenant = Single, tenant_scope = Project (dedicated) by default.
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    // TARGET: the SAME binding name resolves to a SHARED tenant cell (the mismatch).
+    let dest = format!("dtmm-dest-{s}");
+    const TGT_DB: &str = "dtmmshared";
+    let tgt_binding = ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(TGT_DB.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        rls_session: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let tgt_db = tenant_db_name(TGT_DB, &sanitize_ident(&dest));
+    let tgt_owner = tenant_owner_role_name(COMPUTE, &sanitize_ident(&dest));
+
+    for db in [&src_dd, &tgt_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    // Create + seed the SOURCE dedicated db.
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{src_dd}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "create src dedicated db: {o}");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &src_dd),
+        "CREATE TABLE marker(tid text, v text); INSERT INTO marker VALUES ('A','src-a');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed src dedicated: {o}");
+
+    // Provision the TARGET Shared tenant + seed a POPULATED occupant (what a mismatch must NOT clobber).
+    provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
+        .await
+        .expect("provision target Shared tenant");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tgt_db),
+        &format!("SET ROLE \"{tgt_owner}\"; CREATE TABLE occupant(v text); INSERT INTO occupant VALUES ('SHARED-OCCUPANT-SECRET'); RESET ROLE;"),
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated Shared occupant: {o}");
+
+    // SOURCE driver (Single binding, delta_capture) with a resumable base dir.
+    let resumable = td.path().join("resumable");
+    let src_dbs = BTreeMap::from([(BINDING.to_string(), src_binding.clone())]);
+    let src_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        src_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let src_work = td.path().join("src-work");
+    std::fs::create_dir_all(&src_work).unwrap();
+    let src_driver =
+        NodeProjectExport::new(src_dbs, deploy.clone(), kv.clone(), blobs.clone(), src_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), src_op, false)
+            .with_trusted_extensions(vec![])
+            .with_resumable_base(Some(resumable.clone()));
+
+    // BASE export (creates the capture slot + the full dump), then mutate, then an INCREMENTAL delta
+    // export (drains the slot into a PgWalDelta member) → a real delta chain with manifest.delta=Some.
+    let full = ExportOptions {
+        scope: BundleScope::Full,
+        managed_restore: ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: None,
+    };
+    src_driver
+        .export_resumable(DEFAULT_PROJECT, &full, "base")
+        .await
+        .expect("base resumable export");
+    let (c, _o) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &src_dd),
+        "INSERT INTO marker VALUES ('B','src-b');",
+    )
+    .await;
+    assert_eq!(c, 0, "mutate src for the delta");
+    let delta_opts = ExportOptions {
+        scope: BundleScope::Full,
+        managed_restore: ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: Some(DeltaRequest {
+            mode: DeltaMode::Incremental,
+            base_reference: "base".to_string(),
+        }),
+    };
+    src_driver
+        .export_resumable(DEFAULT_PROJECT, &delta_opts, "d1")
+        .await
+        .expect("incremental delta export");
+    // Confirm it really is a WAL delta chain (not a full-dump fallback) — so the import routes to
+    // `restore_pg_true_delta_in_chain`, the seam under test.
+    let d1_manifest: project_bundle::StreamManifest =
+        serde_json::from_slice(&std::fs::read(resumable.join("d1").join("MANIFEST")).unwrap())
+            .unwrap();
+    assert!(
+        d1_manifest.delta.is_some(),
+        "the d1 manifest must declare a delta (so the import takes the delta-chain restore path)"
+    );
+
+    // TARGET driver (SHARED binding, SAME binding name), SAME resumable dir → import the delta chain.
+    let tgt_dbs = BTreeMap::from([(BINDING.to_string(), tgt_binding.clone())]);
+    let tgt_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        tgt_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let tgt_work = td.path().join("tgt-work");
+    std::fs::create_dir_all(&tgt_work).unwrap();
+    let tgt_driver =
+        NodeProjectExport::new(tgt_dbs, deploy.clone(), kv.clone(), blobs.clone(), tgt_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), tgt_op, false)
+            .with_trusted_extensions(vec![])
+            .with_resumable_base(Some(resumable.clone()));
+
+    let import_result = tgt_driver
+        .import_resumable(
+            &dest,
+            "d1",
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                force: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // MUTATION WITNESS (zero foreign bytes — PRIMARY data-loss assertion): the populated Shared
+    // occupant's secret survives UNCHANGED. WITHOUT the delta-path guard the delta swap replaces the
+    // whole derived db, so the `occupant` table is GONE (this query then errors ≠ the secret).
+    let (_c, occupant) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &tgt_db),
+        "SELECT v FROM occupant",
+    )
+    .await;
+    assert_eq!(
+        occupant.trim(),
+        "SHARED-OCCUPANT-SECRET",
+        "the populated Shared occupant's data MUST survive the delta mismatch UNCHANGED (WITHOUT the \
+         delta-path guard the WAL-delta swap CLOBBERS it — silent cross-tenancy data loss): got [{occupant}]"
+    );
+    // FAIL-CLOSED: the mismatch is REFUSED on the delta path too.
+    assert!(
+        import_result.is_err(),
+        "a Single/dedicated-framed (delta-chain) managed member applied into a SHARED tenant cell is a \
+         tenancy mismatch and MUST be REFUSED fail-closed on the DELTA path (WITHOUT the guard the \
+         delta swap clobbers the Shared occupant): import unexpectedly succeeded"
+    );
+
+    // cleanup
+    for db in [&src_dd, &tgt_db] {
+        let _ = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            &format!("DROP DATABASE IF EXISTS \"{db}\""),
+        )
+        .await;
+    }
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP ROLE IF EXISTS \"{tgt_owner}\""),
+    )
+    .await;
+
+    println!("PROJECT SYNC DELTA TENANCY MISMATCH FAIL-CLOSED OK");
+}
+
+/// **Live mysql BINLOG-DELTA cross-node TENANCY-MISMATCH already-refused PROOF gate** (Tier-2 /
+/// nightly — needs a Docker daemon AND a binlog-on + GTID MySQL). The mysql analogue of the pg
+/// delta-path I2 corner. UNLIKE pg, the mysql binlog-delta restore (`restore_mysql_true_delta_in_chain`)
+/// ALREADY passes `allow_shared = false` to `mysql_shadow_plan`, which REFUSES a Shared target before
+/// any shadow is created (mysql binlog capture is Single/dedicated-only too). This gate PROVES that
+/// existing protection is real and reachable — not an empty claim: a Single/dedicated-framed mysql
+/// binlog-delta chain applied into a SHARED mysql tenant cell is REFUSED, and the populated Shared
+/// occupant's data survives UNCHANGED (zero foreign bytes). So the mysql delta path needs NO new guard
+/// (pg's new delta-path guard brings pg to parity). Emits
+/// `PROJECT SYNC MYSQL DELTA TENANCY MISMATCH REFUSED OK`.
+#[tokio::test]
+async fn project_sync_mysql_delta_tenancy_mismatch_refused_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_delta::{DeltaMode, DeltaRequest};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::fs::FsStorage;
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_MYSQL_URL") else {
+        eprintln!(
+            "SKIP: BOATRAMP_TEST_MYSQL_URL unset (mysql delta tenancy-mismatch gate not run)"
+        );
+        return;
+    };
+    let Some((user, password, host, port, _db)) = parse_mysql_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL is not a mysql URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!(
+                "SKIP: no reachable Docker daemon (mysql delta tenancy-mismatch gate not run)"
+            );
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+
+    const COMPUTE: &str = "mysql";
+    const BINDING: &str = "dmtmmapp";
+    let s = now_suffix();
+    let maint = MysqlConnection {
+        host: host.clone(),
+        port,
+        user: user.clone(),
+        password: password.clone(),
+        database: String::new(),
+        connect_timeout_secs: 10,
+        ephemeral_network: None,
+    };
+    let (code, _o) = mysql_run(backend.as_ref(), "mysql:8.0", &maint, None, "SELECT 1").await;
+    assert_eq!(code, 0, "mysql reachable; is the DSN right?");
+    // binlog must be on for a true binlog-delta (else the export falls back to a full dump and the
+    // import takes the sidecar path, not the delta path under test).
+    let (_c, logbin) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        None,
+        "SELECT @@log_bin",
+    )
+    .await;
+    if logbin.trim() != "1" {
+        eprintln!("SKIP: test mysql has log_bin off (mysql delta tenancy-mismatch gate not run)");
+        return;
+    }
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let td = tempfile::tempdir().unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(FsStorage::new(td.path().join("blobs")));
+    let deploy = DeployStore::new(blobs.clone(), kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([9u8; 32]));
+    let sealed = envelope.wrap(password.as_bytes()).await.unwrap();
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed,
+    )
+    .await
+    .unwrap();
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    String::new(),
+                ),
+                node: 0,
+                backend: "docker".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // SOURCE: a Single/dedicated mysql binding with delta_capture (binlog).
+    let src_dd = format!("dmtmm_src_{s}");
+    let src_binding = ExternalDatabaseConfig {
+        kind: "mysql".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(src_dd.clone()),
+        user: Some(user.clone()),
+        delta_capture: true,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    // TARGET: the SAME binding name resolves to a SHARED mysql tenant cell (the mismatch).
+    let dest = format!("dmtmm-dest-{s}");
+    const TGT_DB: &str = "dmtmmshared";
+    let tgt_binding = ExternalDatabaseConfig {
+        kind: "mysql".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(TGT_DB.into()),
+        user: Some(user.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let tgt_db = tenant_db_name(TGT_DB, &sanitize_ident(&dest));
+
+    for db in [&src_dd, &tgt_db] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            "mysql:8.0",
+            &maint,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{db}`"),
+        )
+        .await;
+    }
+    // Create + seed the SOURCE dedicated db.
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        None,
+        &format!("CREATE DATABASE `{src_dd}`"),
+    )
+    .await;
+    assert_eq!(c, 0, "create src mysql db: {o}");
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        Some(&src_dd),
+        "CREATE TABLE marker(tid varchar(8), v varchar(32)); INSERT INTO marker VALUES ('A','src-a');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed src mysql: {o}");
+
+    // Provision the TARGET Shared mysql tenant + seed a POPULATED occupant.
+    provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
+        .await
+        .expect("provision target Shared mysql tenant");
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        Some(&tgt_db),
+        "CREATE TABLE occupant(v varchar(64)); INSERT INTO occupant VALUES ('SHARED-OCCUPANT-SECRET');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed populated Shared mysql occupant: {o}");
+
+    // SOURCE driver with a resumable base dir → base + incremental binlog delta.
+    let resumable = td.path().join("resumable");
+    let src_dbs = BTreeMap::from([(BINDING.to_string(), src_binding.clone())]);
+    let src_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        src_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let src_work = td.path().join("src-work");
+    std::fs::create_dir_all(&src_work).unwrap();
+    let src_driver =
+        NodeProjectExport::new(src_dbs, deploy.clone(), kv.clone(), blobs.clone(), src_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), src_op, false)
+            .with_resumable_base(Some(resumable.clone()));
+
+    let full = ExportOptions {
+        scope: BundleScope::Full,
+        managed_restore: ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: None,
+    };
+    src_driver
+        .export_resumable(DEFAULT_PROJECT, &full, "base")
+        .await
+        .expect("base resumable export (mysql)");
+    let (c, _o) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        Some(&src_dd),
+        "INSERT INTO marker VALUES ('B','src-b');",
+    )
+    .await;
+    assert_eq!(c, 0, "mutate src mysql for the delta");
+    let delta_opts = ExportOptions {
+        scope: BundleScope::Full,
+        managed_restore: ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: Some(DeltaRequest {
+            mode: DeltaMode::Incremental,
+            base_reference: "base".to_string(),
+        }),
+    };
+    src_driver
+        .export_resumable(DEFAULT_PROJECT, &delta_opts, "d1")
+        .await
+        .expect("incremental binlog delta export");
+    let d1_manifest: project_bundle::StreamManifest =
+        serde_json::from_slice(&std::fs::read(resumable.join("d1").join("MANIFEST")).unwrap())
+            .unwrap();
+    assert!(
+        d1_manifest.delta.is_some(),
+        "the d1 manifest must declare a delta (so the import takes the mysql delta-chain restore path)"
+    );
+
+    // TARGET driver (SHARED binding), SAME resumable dir → import the binlog-delta chain.
+    let tgt_dbs = BTreeMap::from([(BINDING.to_string(), tgt_binding.clone())]);
+    let tgt_op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        tgt_dbs.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let tgt_work = td.path().join("tgt-work");
+    std::fs::create_dir_all(&tgt_work).unwrap();
+    let tgt_driver =
+        NodeProjectExport::new(tgt_dbs, deploy.clone(), kv.clone(), blobs.clone(), tgt_work)
+            .with_managed_pg(backend.clone(), envelope.clone(), tgt_op, false)
+            .with_resumable_base(Some(resumable.clone()));
+
+    let import_result = tgt_driver
+        .import_resumable(
+            &dest,
+            "d1",
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                force: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // ALREADY REFUSED (allow_shared=false): the mismatch is rejected before any shadow is created.
+    assert!(
+        import_result.is_err(),
+        "a Single/dedicated-framed (binlog-delta) mysql member applied into a SHARED tenant cell MUST \
+         be REFUSED (mysql_shadow_plan allow_shared=false) — the EXISTING protection the pg guard mirrors"
+    );
+    // MUTATION WITNESS (zero foreign bytes): the populated Shared occupant's secret survives UNCHANGED.
+    let (_c, occupant) = mysql_run(
+        backend.as_ref(),
+        "mysql:8.0",
+        &maint,
+        Some(&tgt_db),
+        "SELECT v FROM occupant",
+    )
+    .await;
+    assert_eq!(
+        occupant.trim(),
+        "SHARED-OCCUPANT-SECRET",
+        "the populated Shared mysql occupant's data MUST survive the refused mismatch UNCHANGED: got [{occupant}]"
+    );
+
+    // cleanup
+    for db in [&src_dd, &tgt_db] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            "mysql:8.0",
+            &maint,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{db}`"),
+        )
+        .await;
+    }
+
+    println!("PROJECT SYNC MYSQL DELTA TENANCY MISMATCH REFUSED OK");
+}
+
+/// **Live managed-MySQL triggers/routines/events carry + DEFINER re-point gate** (Tier-2 / nightly —
+/// needs a Docker daemon AND a MySQL server whose DSN user can `CREATE USER`/`GRANT`/`CREATE
+/// DATABASE`). Self-skips.
+///
+/// Proves Part 2 end-to-end THROUGH THE REAL DRIVER on a Shared tenant: a source schema with a
+/// TRIGGER + a stored PROCEDURE + a stored FUNCTION + an EVENT + a VIEW (DEFINER = the superuser) is
+/// EXPORTED and IMPORTED into a FRESH Shared tenant, and the carried objects: (1) LAND (they exist in
+/// the fresh tenant db); (2) were restored as a NON-SUPER user (the restore connects only as the
+/// ephemeral apply user — the whole import fails if a foreign DEFINER were required, and a non-SUPER
+/// `CREATE TRIGGER`/`CREATE FUNCTION` on a binlog-on server needs `log_bin_trust_function_creators`,
+/// which the managed-mysqld spec in `compute.rs` bakes on); (3) are RE-POINTED post-swap to the FRESH
+/// TENANT'S OWN LOGIN ROLE — asserted by querying `information_schema.{triggers,routines,events,views}`
+/// for each object's `DEFINER = <fresh_role>@%`; and (4) actually WORK — the carried trigger FIRES (an
+/// INSERT appends to the audit table), the carried procedure RUNS (a `CALL` inserts a row), the
+/// carried function RETURNS (`dbl(21)=42`), and the carried view is QUERYABLE over the live table.
+/// Requires a FAITHFUL binlog-on + ROW + GTID server configured the way `compute.rs` produces (incl.
+/// trust-function-creators), so the gate cannot false-green. Emits
+/// `PROJECT EXPORT MYSQL ROUTINES+TRIGGERS OK`.
+#[tokio::test]
+async fn project_export_mysql_routines_triggers_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, IdentityChoice, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name, tenant_role_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_MYSQL_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL unset (mysql routines/triggers gate not run)");
+        return;
+    };
+    let Some((superuser, su_password, host, port, _db)) = parse_mysql_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL is not a mysql://user:pw@host:port/db URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (mysql routines/triggers gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+    let image = "mysql:8.0";
+
+    const COMPUTE: &str = "my";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "deftest";
+    let s = now_suffix();
+    let src_project = format!("mydef-src-{s}");
+    let fresh_project = format!("mydef-fresh-{s}");
+
+    let su = MysqlConnection {
+        host: host.clone(),
+        port,
+        user: superuser.clone(),
+        password: su_password.clone(),
+        database: String::new(),
+        connect_timeout_secs: 10,
+        ephemeral_network: None,
+    };
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-mydef-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([5u8; 32]));
+
+    let sealed_su = envelope
+        .wrap(su_password.as_bytes())
+        .await
+        .expect("seal superuser pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed_su,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-mysql".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    let binding = ExternalDatabaseConfig {
+        kind: "mysql".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(DB_BINDING.to_string(), binding.clone())]);
+    let db_name = |project: &str| tenant_db_name(DATABASE, &sanitize_ident(project));
+
+    for p in [&src_project, &fresh_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
+        .await
+        .expect("provision source tenant");
+
+    // Seed the SOURCE tenant db with a schema that HAS a trigger + a stored procedure + an event
+    // (all with DEFINER = the superuser, as any normal CREATE would). The trigger fires on INSERT.
+    let src_db = db_name(&src_project);
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&src_db),
+        "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); \
+         CREATE TABLE audit(n INT); \
+         CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES (NEW.id); \
+         CREATE PROCEDURE addrow(IN i INT, IN sv TEXT) INSERT INTO t VALUES (i, sv); \
+         CREATE FUNCTION dbl(x INT) RETURNS INT DETERMINISTIC RETURN x * 2; \
+         CREATE EVENT ev ON SCHEDULE EVERY 1 HOUR DO DELETE FROM audit WHERE n < 0; \
+         CREATE VIEW vw AS SELECT id, v FROM t; \
+         INSERT INTO t VALUES (1,'alpha');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed source schema + objects; mysql output:\n{o}");
+    // The source trigger fired on the seed INSERT → audit has {1}.
+    let src_audit = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&src_db),
+        "SELECT n FROM audit ORDER BY n;",
+    )
+    .await
+    .1;
+    assert_eq!(src_audit, "1", "source trigger fired on seed INSERT");
+
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-mydef-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-mydef-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false);
+
+    // EXPORT the source tenant (DataPlane + ShadowSwap → sidecar/tables-only + routines/events).
+    let bundle = {
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        driver
+            .export(
+                &src_project,
+                &ExportOptions {
+                    scope: BundleScope::DataPlane,
+                    managed_restore: ManagedRestore::ShadowSwap,
+                    include_identity: false,
+                    transport_key: None,
+                    delta: None,
+                },
+                &mut sink,
+            )
+            .await
+            .expect("driver export of the source tenant");
+        sink.into_inner()
+    };
+
+    // IMPORT into the fresh tenant (self-provisions its db + role).
+    let report = {
+        let mut source = futures::io::Cursor::new(bundle);
+        driver
+            .import(
+                &fresh_project,
+                &mut source,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: false,
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("import carrying triggers/routines/events must SUCCEED (restored non-SUPER)")
+    };
+    assert!(report.pg_databases >= 1, "the mysql db restored");
+
+    let fresh_db = db_name(&fresh_project);
+    let fresh_ident = sanitize_ident(&fresh_project);
+    let fresh_role = tenant_role_name(COMPUTE, &fresh_ident);
+    let expect_definer = format!("{fresh_role}@%");
+
+    // (1)+(3) The carried objects LAND and are RE-POINTED to the fresh tenant's OWN login role
+    // (information_schema.*.definer is `user@host`, not backtick-quoted).
+    let trg_def = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!(
+            "SELECT definer FROM information_schema.triggers WHERE trigger_schema='{fresh_db}';"
+        ),
+    )
+    .await
+    .1;
+    assert_eq!(
+        trg_def, expect_definer,
+        "the carried TRIGGER is re-pointed to the tenant role (got {trg_def:?})"
+    );
+    let proc_def = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!(
+            "SELECT definer FROM information_schema.routines WHERE routine_schema='{fresh_db}' \
+             AND routine_name='addrow';"
+        ),
+    )
+    .await
+    .1;
+    assert_eq!(
+        proc_def, expect_definer,
+        "the carried PROCEDURE is re-pointed to the tenant role (got {proc_def:?})"
+    );
+    let ev_def = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!("SELECT definer FROM information_schema.events WHERE event_schema='{fresh_db}';"),
+    )
+    .await
+    .1;
+    assert_eq!(
+        ev_def, expect_definer,
+        "the carried EVENT is re-pointed to the tenant role (got {ev_def:?})"
+    );
+    // The stored FUNCTION (a plain-line `CREATE DEFINER=… FUNCTION` header — the case that hit the
+    // ERROR 1227/1419 regression) is carried + re-pointed too.
+    let fn_def = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!(
+            "SELECT definer FROM information_schema.routines WHERE routine_schema='{fresh_db}' \
+             AND routine_name='dbl';"
+        ),
+    )
+    .await
+    .1;
+    assert_eq!(
+        fn_def, expect_definer,
+        "the carried FUNCTION is re-pointed to the tenant role (got {fn_def:?})"
+    );
+    // The VIEW (schema-level, not swapped with the base tables) is carried + re-pointed too.
+    let vw_def = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        None,
+        &format!("SELECT definer FROM information_schema.views WHERE table_schema='{fresh_db}';"),
+    )
+    .await
+    .1;
+    assert_eq!(
+        vw_def, expect_definer,
+        "the carried VIEW is re-pointed to the tenant role (got {vw_def:?})"
+    );
+    // The carried VIEW is queryable (it resolves against the swapped-in base table).
+    let vw_rows = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "SELECT CONCAT(id, ':', v) FROM vw ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        vw_rows, "1:alpha",
+        "the carried view is queryable over the live table"
+    );
+    // The carried FUNCTION runs (deferred-resolution body + a DETERMINISTIC return).
+    let fn_run = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "SELECT dbl(21);",
+    )
+    .await
+    .1;
+    assert_eq!(
+        fn_run, "42",
+        "the carried function runs and returns its result"
+    );
+
+    // Row data landed too (the seed row + its trigger-written audit row rode the tables).
+    let landed = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(landed, "1:alpha", "table rows landed on the fresh tenant");
+
+    // (4) The carried PROCEDURE actually RUNS, and the carried TRIGGER actually FIRES.
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "CALL addrow(2, 'beta');",
+    )
+    .await;
+    assert_eq!(c, 0, "the carried procedure runs; mysql output:\n{o}");
+    let after = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        after, "1:alpha\n2:beta",
+        "the carried procedure inserted a row via CALL"
+    );
+    // The INSERT the procedure did must have fired the carried trigger → audit now has {1,2}.
+    let audit = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&fresh_db),
+        "SELECT n FROM audit ORDER BY n;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        audit, "1\n2",
+        "the carried trigger fired on the procedure's INSERT (audit got the new id)"
+    );
+
+    // cleanup (best-effort).
+    for p in [&src_project, &fresh_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    println!("PROJECT EXPORT MYSQL ROUTINES+TRIGGERS OK");
+}
+
+/// **Live managed-MySQL VIEW-NAME argument-injection refusal gate** (Tier-2 / nightly — Docker + a
+/// MySQL server whose DSN user can `CREATE USER`/`GRANT`/`CREATE DATABASE`). Self-skips.
+///
+/// NEGATIVE control for the Security HIGH: the by-name view capture passes the shadow's (ATTACKER-
+/// created) view names as positional `mysqldump` operands AS THE ADMIN, so a view named
+/// `--all-databases` / `--host=…` could inject a mysqldump OPTION (dump every tenant / redirect the
+/// superuser credential). A Shared source tenant is seeded with a view literally named
+/// `` `--all-databases` ``; on import into a FRESH tenant the restore must be REFUSED fail-closed by
+/// the view-name validator BEFORE the capture mysqldump runs — asserted by the error naming the
+/// unsafe view, the fresh target staying EMPTY (the swap never happened — the validation precedes
+/// it), and a pre-existing SIBLING tenant's data being byte-for-byte unchanged (no cross-tenant dump
+/// occurred). Emits `PROJECT EXPORT MYSQL VIEW-NAME INJECTION REFUSED OK`.
+#[tokio::test]
+async fn project_export_mysql_view_name_injection_refused_live() {
+    use boatramp_core::compute::{
+        Endpoint, InstanceHandle, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+    };
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::envelope::KeyEnvelope;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+    use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+    use boatramp_core::project_export::{
+        BundleScope, ExportOptions, IdentityChoice, ImportOptions, ManagedRestore, ProjectExport,
+    };
+    use boatramp_node::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
+    use boatramp_node::managed_sql::NodeOperatorSql;
+    use boatramp_node::project_export::NodeProjectExport;
+    use boatramp_node::tenant_sql::provision_tenant;
+    use boatramp_storage::tenant_provision::{sanitize_ident, tenant_db_name};
+    use std::collections::BTreeMap;
+
+    let Ok(url) = std::env::var("BOATRAMP_TEST_MYSQL_URL") else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL unset (mysql view-injection gate not run)");
+        return;
+    };
+    let Some((superuser, su_password, host, port, _db)) = parse_mysql_url(&url) else {
+        eprintln!("SKIP: BOATRAMP_TEST_MYSQL_URL is not a mysql://user:pw@host:port/db URL");
+        return;
+    };
+    let backend = match DockerBackend::connect() {
+        Ok(b) if b.reachable().await => b,
+        _ => {
+            eprintln!("SKIP: no reachable Docker daemon (mysql view-injection gate not run)");
+            return;
+        }
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(backend);
+    let image = "mysql:8.0";
+
+    const COMPUTE: &str = "my";
+    const DB_BINDING: &str = "app";
+    const DATABASE: &str = "injtest";
+    let s = now_suffix();
+    let src_project = format!("myinj-src-{s}");
+    let fresh_project = format!("myinj-fresh-{s}");
+    let other_project = format!("myinj-other-{s}");
+
+    let su = MysqlConnection {
+        host: host.clone(),
+        port,
+        user: superuser.clone(),
+        password: su_password.clone(),
+        database: String::new(),
+        connect_timeout_secs: 10,
+        ephemeral_network: None,
+    };
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let storage: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-myinj-{s}")),
+    ));
+    let deploy = DeployStore::new(storage, kv.clone());
+    let envelope: Arc<dyn KeyEnvelope> =
+        Arc::new(boatramp_server::envelope::LocalKek::from_bytes([3u8; 32]));
+
+    let sealed_su = envelope
+        .wrap(su_password.as_bytes())
+        .await
+        .expect("seal superuser pw");
+    kv.put(
+        &format!("managed-sql-cred/{DEFAULT_PROJECT}/{COMPUTE}"),
+        sealed_su,
+    )
+    .await
+    .expect("pre-seal superuser credential");
+
+    deploy
+        .set_replica_state(
+            ProjectRef::DEFAULT,
+            &ObservedInstance {
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-mysql".to_string(),
+                ),
+                node: 0,
+                backend: "external".to_string(),
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
+                region: None,
+                healthy: true,
+                started_at: None,
+                phase: ReplicaPhase::Running,
+                readiness: Readiness::Provisioned,
+                data_dir: None,
+                snapshot: None,
+                active_spec: None,
+            },
+        )
+        .await
+        .expect("seed healthy replica");
+
+    let binding = ExternalDatabaseConfig {
+        kind: "mysql".into(),
+        compute: Some(COMPUTE.into()),
+        database: Some(DATABASE.into()),
+        user: Some(superuser.clone()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    };
+    let databases = BTreeMap::from([(DB_BINDING.to_string(), binding.clone())]);
+    let db_name = |project: &str| tenant_db_name(DATABASE, &sanitize_ident(project));
+
+    for p in [&src_project, &fresh_project, &other_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
+        .await
+        .expect("provision source tenant");
+    provision_tenant(&deploy, &kv, &envelope, &binding, &other_project, "")
+        .await
+        .expect("provision the pre-existing sibling tenant");
+
+    // Seed the SOURCE with a table + a VIEW whose NAME is a mysqldump argument-injection payload.
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&src_project)),
+        "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); \
+         INSERT INTO t VALUES (1,'alpha'); \
+         CREATE VIEW `--all-databases` AS SELECT id FROM t;",
+    )
+    .await;
+    assert_eq!(
+        c, 0,
+        "seed source + injection-named view; mysql output:\n{o}"
+    );
+    // The sibling tenant's known data (must stay byte-for-byte unchanged).
+    let (c, o) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (99,'untouched');",
+    )
+    .await;
+    assert_eq!(c, 0, "seed sibling tenant; mysql output:\n{o}");
+    let other_before = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+
+    let op: Arc<dyn boatramp_core::sql::OperatorSql> = Arc::new(NodeOperatorSql::new(
+        databases.clone(),
+        kv.clone(),
+        Some(envelope.clone()),
+        deploy.clone(),
+    ));
+    let work = std::env::temp_dir().join(format!("boatramp-myinj-work-{s}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let blobs: Arc<dyn boatramp_core::Storage> = Arc::new(boatramp_storage::FsStorage::new(
+        std::env::temp_dir().join(format!("boatramp-myinj-blobs-{s}")),
+    ));
+    let driver = NodeProjectExport::new(databases, deploy.clone(), kv.clone(), blobs, work)
+        .with_managed_pg(backend.clone(), envelope.clone(), op, false);
+
+    let bundle = {
+        let mut sink = futures::io::Cursor::new(Vec::<u8>::new());
+        driver
+            .export(
+                &src_project,
+                &ExportOptions {
+                    scope: BundleScope::DataPlane,
+                    managed_restore: ManagedRestore::ShadowSwap,
+                    include_identity: false,
+                    transport_key: None,
+                    delta: None,
+                },
+                &mut sink,
+            )
+            .await
+            .expect("driver export of the source tenant");
+        sink.into_inner()
+    };
+
+    // IMPORT must be REFUSED fail-closed by the view-name validator.
+    let refused = {
+        let mut source = futures::io::Cursor::new(bundle);
+        driver
+            .import(
+                &fresh_project,
+                &mut source,
+                ImportOptions {
+                    apply: true,
+                    force: true,
+                    overwrite: false,
+                    identity: IdentityChoice::Fresh,
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    let err = refused.expect_err("an injection-named view MUST refuse the import fail-closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unsafe name") && msg.contains("--all-databases"),
+        "the refusal must be the view-name rejection, got: {msg}"
+    );
+
+    // Fail-closed: the swap never happened (the validation precedes it), so the fresh target's table
+    // did NOT land (the carried table is absent / the query errors).
+    let (code, _out) = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&fresh_project)),
+        "SELECT COUNT(*) FROM t;",
+    )
+    .await;
+    assert_ne!(
+        code, 0,
+        "the refused import must NOT have swapped the source table into the fresh tenant"
+    );
+
+    // No cross-tenant dump occurred: the sibling tenant is byte-for-byte unchanged.
+    let other_after = mysql_run(
+        backend.as_ref(),
+        image,
+        &su,
+        Some(&db_name(&other_project)),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await
+    .1;
+    assert_eq!(
+        other_after, other_before,
+        "a refused injection import must not touch the sibling tenant"
+    );
+
+    for p in [&src_project, &fresh_project, &other_project] {
+        let _ = mysql_run(
+            backend.as_ref(),
+            image,
+            &su,
+            None,
+            &format!("DROP DATABASE IF EXISTS `{}`;", db_name(p)),
+        )
+        .await;
+    }
+
+    println!("PROJECT EXPORT MYSQL VIEW-NAME INJECTION REFUSED OK");
+}
+
 /// **Live full-DRIVER round-trip** — drives the real `NodeProjectExport::export()` /
 /// `import()` (not the reconstructed primitives the pg/mysql/libsql tests use), closing the
 /// "driver has no end-to-end live coverage" gap for the pg path: it exercises the driver's
@@ -2312,7 +10653,8 @@ async fn project_export_roundtrip_driver_live() {
             .export(
                 "default",
                 &ExportOptions {
-                    data_only: false,
+                    scope: boatramp_core::project_export::BundleScope::Full,
+                    managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                     include_identity: false,
                     transport_key: None,
                     delta: None,
@@ -2739,7 +11081,8 @@ async fn project_export_cross_tenant_leak_gate() {
         drv.export(
             "acme",
             &ExportOptions {
-                data_only: false,
+                scope: boatramp_core::project_export::BundleScope::Full,
+                managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                 ..Default::default()
             },
             &mut sink,
@@ -3413,19 +11756,15 @@ async fn project_export_pg_true_delta_roundtrip_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "pg".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "pg".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -3453,7 +11792,8 @@ async fn project_export_pg_true_delta_roundtrip_live() {
 
     // --- BASE export: creates the pgoutput capture slot + the full dump ---
     let full = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: None,
@@ -3489,7 +11829,8 @@ async fn project_export_pg_true_delta_roundtrip_live() {
 
     // --- INCREMENTAL delta export: drains the slot into a PgWalDelta member ---
     let delta_opts = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -3771,19 +12112,15 @@ async fn project_export_pg_true_delta_overlap_window_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "pg".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "pg".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -3837,7 +12174,8 @@ async fn project_export_pg_true_delta_overlap_window_live() {
 
     // --- BASE export: SNAPSHOT-PINNED capture slot + base dump, while the writer commits ---
     let full = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: None,
@@ -3880,7 +12218,8 @@ async fn project_export_pg_true_delta_overlap_window_live() {
 
     // --- INCREMENTAL delta export: drains the WAL (every post-snapshot write) into a PgWalDelta ---
     let delta_opts = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -4078,19 +12417,15 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "mysql".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "mysql".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -4118,7 +12453,8 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
 
     // --- BASE export: records the snapshot GTID + start binlog in mysql_capture.json ---
     let full = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: None,
@@ -4167,7 +12503,8 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
 
     // --- INCREMENTAL delta export: streams the binlog into a MysqlBinlogDelta member ---
     let delta_opts = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -4487,7 +12824,8 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
         .await
         .expect("empty base export");
     let delta2 = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -5030,19 +13368,15 @@ async fn project_export_pg_true_delta_chain_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "pg".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "pg".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -5069,13 +13403,15 @@ async fn project_export_pg_true_delta_chain_live() {
         .with_resumable_base(Some(resumable.clone()));
 
     let full = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: None,
     };
     let incr = |base: &str| ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -5405,19 +13741,15 @@ async fn project_export_mysql_true_delta_chain_live() {
         .set_replica_state(
             boatramp_core::project::ProjectRef::new("default"),
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: "default".to_string(),
-                    workload: "mysql".to_string(),
-                    replica: 0,
-                    backend_ref: String::new(),
-                },
+                handle: InstanceHandle::new(
+                    "default".to_string(),
+                    "mysql".to_string(),
+                    0,
+                    String::new(),
+                ),
                 node: 0,
                 backend: "docker".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -5444,13 +13776,15 @@ async fn project_export_mysql_true_delta_chain_live() {
         .with_resumable_base(Some(resumable.clone()));
 
     let full = ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: None,
     };
     let incr = |base: &str| ExportOptions {
-        data_only: false,
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
         include_identity: false,
         transport_key: None,
         delta: Some(DeltaRequest {
@@ -6135,19 +14469,15 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
         .set_replica_state(
             ProjectRef::DEFAULT,
             &ObservedInstance {
-                handle: InstanceHandle {
-                    project: DEFAULT_PROJECT.to_string(),
-                    workload: COMPUTE.to_string(),
-                    replica: 0,
-                    backend_ref: "test-external-pg".to_string(),
-                },
+                handle: InstanceHandle::new(
+                    DEFAULT_PROJECT.to_string(),
+                    COMPUTE.to_string(),
+                    0,
+                    "test-external-pg".to_string(),
+                ),
                 node: 0,
                 backend: "external".to_string(),
-                endpoint: Endpoint {
-                    scheme: Scheme::Http,
-                    host: host.clone(),
-                    port,
-                },
+                endpoint: Endpoint::new(Scheme::Http, host.clone(), port),
                 region: None,
                 healthy: true,
                 started_at: None,
@@ -6279,7 +14609,8 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
             .export(
                 &src_project,
                 &ExportOptions {
-                    data_only: false,
+                    scope: boatramp_core::project_export::BundleScope::Full,
+                    managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                     include_identity: false,
                     transport_key: None,
                     delta: None,

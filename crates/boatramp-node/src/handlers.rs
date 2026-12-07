@@ -218,6 +218,12 @@ pub async fn build_handler_runtime(
     // (`PLAN-handler-tcp-egress`). Off under multi-tenant; when off the engine installs no permissive
     // socket check, so every connect fails closed regardless of a handler's `egress_allowlist`.
     allow_guest_tcp_egress: bool,
+    // Posture: whether a guest's host-mediated `tcp-egress` dial may reach a RUNTIME-resolved host
+    // validated against its per-component `dynamic_egress_hosts` allowlist (BR-REQ-2). Off under
+    // multi-tenant (a new egress surface — operator opts in); when off the engine refuses every
+    // runtime-host dial. INDEPENDENT of `allow_guest_tcp_egress` (the static IP path): the dynamic
+    // path is HTTPS-only, hostname-allowlisted, SSRF-floored, and DNS-rebind-choked.
+    allow_guest_dynamic_egress: bool,
     // Posture: whether host-owned inbound-TCP listeners (`[serve.listeners.<name>]`) may dispatch an
     // accepted connection to a guest `tcp-connection-handler` (`PLAN-handler-tcp-inbound`). Off under
     // multi-tenant; when off the engine refuses every listener dispatch. INDEPENDENT of
@@ -228,6 +234,22 @@ pub async fn build_handler_runtime(
     // the `DnsPublishHost` binding fail-closed to `access-denied` for every call. INDEPENDENT of the
     // egress knobs (DNS write is a distinct authority).
     allow_guest_dns_publish: bool,
+    // Posture: whether a guest may SELF-REGISTER its OWN workload's runtime egress overlay through the
+    // `egress-register` capability (PLAN-egress-runtime-authz #12 Surface 2). OFF in every built-in
+    // profile; when off the engine makes the `EgressRegisterHost` binding fail-closed to
+    // `access-denied` for every call. Writes the SAME overlay the control-plane `HandlerPolicy·Write`
+    // PUT edits; host-scoped to the guest's OWN per-workload key.
+    allow_guest_egress_register: bool,
+    // Posture: whether a guest may use the durable RUN capability — create / emit-to / attach-to /
+    // cancel a correlation-scoped, resumable run event stream (PLAN-run-streaming P1). OFF in every
+    // built-in profile; when off the engine makes the `RunHost` binding fail-closed to `access-denied`
+    // for every run op. Each run is fenced to the guest's OWN resolved tenant + project.
+    allow_guest_run_streaming: bool,
+    // Posture: whether a guest may register a RUNTIME, host-sealed, per-tenant DNS-write credential and
+    // route writes through it (cap-req #31). OFF under multi-tenant; when off the engine makes every
+    // `register`/`unregister` `access-denied` and routes no record to a runtime credential. INDEPENDENT
+    // of `allow_guest_dns_publish`.
+    allow_guest_dynamic_dns_publish: bool,
     // Posture: the sub-zone `NS` delegation setting for a guest's `dns-publish` (Security review
     // MEDIUM-3). `none` refuses all sub-zone NS, `allowlist` holds the NS target to the per-grant
     // allowlist, `any` is today's behavior. Typed as the `boatramp-core` posture enum (always
@@ -511,10 +533,22 @@ pub async fn build_handler_runtime(
     .with_outbound_timeout(outbound_timeout)
     .with_private_egress(allow_guest_private_egress)
     .with_tcp_egress(allow_guest_tcp_egress)
+    // Posture gate for the runtime-resolved-host dynamic egress dial (BR-REQ-2). OFF under
+    // multi-tenant ⇒ fail-closed. INDEPENDENT of `with_tcp_egress` (the static IP path).
+    .with_dynamic_egress(allow_guest_dynamic_egress)
     .with_tcp_listener(allow_guest_tcp_listener)
     // Posture gate for the guest `dns-publish` write capability (cap-req #24 WS3). OFF by default ⇒
     // fail-closed `access-denied`. INDEPENDENT of the egress knobs.
     .with_dns_publish(allow_guest_dns_publish)
+    // Posture gate for the guest `egress-register` self-register capability (#12 Surface 2). OFF by
+    // default ⇒ fail-closed `access-denied`. Writes the SAME overlay as the control-plane PUT.
+    .with_egress_register(allow_guest_egress_register)
+    // Posture gate for the durable RUN capability (PLAN-run-streaming P1). OFF by default ⇒
+    // fail-closed `access-denied`. Each run is fenced to the guest's OWN resolved tenant + project.
+    .with_run_streaming(allow_guest_run_streaming)
+    // Posture gate for the RUNTIME per-tenant DNS-credential path (cap-req #31). OFF under multi-tenant
+    // ⇒ every register/route is fail-closed. INDEPENDENT of `with_dns_publish`.
+    .with_dynamic_dns_publish(allow_guest_dynamic_dns_publish)
     // Sub-zone `NS` delegation posture (Security review MEDIUM-3): map the `boatramp-core` posture
     // enum onto the handler-engine mirror (this layer owns both; the engine crate can't see types).
     .with_dns_publish_ns(match guest_dns_publish_ns {
@@ -1079,6 +1113,10 @@ pub async fn build_handler_runtime(
     // node.rs caller (the caller passes the posture value unconditionally); a lean
     // node has no guest TCP-egress to gate, so it is ignored.
     _allow_guest_tcp_egress: bool,
+    // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature + the single node.rs caller
+    // (the caller passes the posture value unconditionally); a lean node has no guest `tcp-egress`
+    // dial to gate, so the BR-REQ-2 runtime-resolved-host posture is ignored.
+    _allow_guest_dynamic_egress: bool,
     // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature + the single
     // node.rs caller (the caller passes the posture value unconditionally); a lean
     // node has no guest listener to dispatch, so it is ignored.
@@ -1087,6 +1125,17 @@ pub async fn build_handler_runtime(
     // (the caller passes the posture value unconditionally); a lean node has no guest `dns-publish` to
     // gate, so it is ignored.
     _allow_guest_dns_publish: bool,
+    // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature + the single node.rs caller
+    // (the caller passes the posture value unconditionally); a lean node has no guest `egress-register`
+    // path to gate, so it is ignored (PLAN-egress-runtime-authz #12 Surface 2).
+    _allow_guest_egress_register: bool,
+    // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature + the single node.rs caller
+    // (the caller passes the posture value unconditionally); a lean node has no guest RUN path to gate,
+    // so it is ignored (PLAN-run-streaming P1).
+    _allow_guest_run_streaming: bool,
+    // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature (cap-req #31); a lean node has
+    // no guest `dns-publish` runtime path to gate, so it is ignored.
+    _allow_guest_dynamic_dns_publish: bool,
     // Kept in lockstep with the `#[cfg(feature = "handlers")]` signature + the single node.rs caller
     // (the caller passes the posture value unconditionally); a lean node has no guest `dns-publish` to
     // gate, so the sub-zone-NS posture is ignored (MEDIUM-3).
@@ -1262,30 +1311,10 @@ mod tests {
     /// credential), so resolving it seals a credential without a live replica — the
     /// observable we use below to tell "reached the MANAGED backend" from "fell to libsql".
     fn declared_default() -> boatramp_core::compute::ApplyDatabase {
-        use boatramp_core::compute::{
-            ApplyDatabase, ApplyDatabaseKind, ApplyDatabaseScope, ApplyDatabaseSize,
-            ApplyDatabaseTenant,
-        };
-        ApplyDatabase {
-            name: "default".to_string(),
-            kind: ApplyDatabaseKind::Postgres,
-            version: None,
-            extensions: vec![],
-            size: ApplyDatabaseSize::Small,
-            tenant: ApplyDatabaseTenant::Single,
-            tenant_scope: ApplyDatabaseScope::Project,
-            read_only: false,
-            rls_session: false,
-            tenant_guc: None,
-            session_guc: None,
-            tenant_all_marker: None,
-            pool_max: None,
-            connect_timeout_secs: None,
-            startup_grace_secs: None,
-            readiness_gate: Default::default(),
-            delta_capture: false,
-            restart_policy: Default::default(),
-        }
+        use boatramp_core::compute::{ApplyDatabase, ApplyDatabaseKind};
+        // Every optional knob at its default (small / single / project / …), so this is
+        // exactly `new(name, kind)`.
+        ApplyDatabase::new("default".to_string(), ApplyDatabaseKind::Postgres)
     }
 
     #[tokio::test]

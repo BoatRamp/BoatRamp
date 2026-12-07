@@ -131,6 +131,16 @@ pub struct CertCache {
     challenge: Mutex<HashMap<String, Arc<CertifiedKey>>>,
 }
 
+// A cache of signing keys is not meaningfully printable (and a `Debug` that locked the mutexes could
+// deadlock under a `{:?}` on a held lock); report it opaquely, matching `OnDemandResolver`. This lets a
+// composite resolver that carries an `Arc<CertCache>` (the Concept-1 control-plane challenge tier)
+// `#[derive(Debug)]`.
+impl std::fmt::Debug for CertCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertCache").finish_non_exhaustive()
+    }
+}
+
 impl CertCache {
     /// The serving cert for `sni`, if issued + cached.
     pub fn get_issued(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
@@ -465,14 +475,18 @@ pub fn from_serve_config(
     let challenge = match cfg.challenge {
         boatramp_node::config::OnDemandChallenge::TlsAlpn01 => AcmeChallenge::TlsAlpn01,
         boatramp_node::config::OnDemandChallenge::Dns01 => match dns_provider {
+            // The serve path passes the node's ACME DNS provider here (serve.rs), so `dns-01` on-demand
+            // issuance works once `challenge = dns-01` is set. This is the common DNS-01 path.
             Some(p) => AcmeChallenge::Dns01(p),
             None => {
-                // DNS-01 on-demand needs the node's ACME DNS provider wired to this path (a
-                // follow-up); don't silently serve nothing — refuse to start on-demand and log.
+                // No DNS provider in hand (e.g. the engine was built outside the `--tls acme-dns` serve
+                // arm). A `dns-01` challenge cannot proceed without one, so refuse to start on-demand
+                // and log rather than silently serving nothing.
                 tracing::error!(
                     target: "boatramp::acme",
-                    "on_demand_tls challenge = dns-01 but no DNS provider is wired here yet; \
-                     on-demand issuance NOT enabled (use challenge = tls-alpn-01)"
+                    "on_demand_tls challenge = dns-01 but no ACME DNS provider is available here; \
+                     on-demand issuance NOT enabled (serve with `--tls acme-dns`, or use \
+                     challenge = tls-alpn-01)"
                 );
                 return None;
             }
@@ -627,6 +641,22 @@ impl OnDemandResolver {
         None
     }
 
+    /// A resolver with NO issuance engine: an empty [`CertCache`] + a dead trigger channel + unscoped.
+    /// A miss simply fails the handshake (it never triggers issuance). The PRODUCTION seam for a
+    /// `use_node_cert` listener on a node that serves `--tls acme-dns` but has NO on-demand engine
+    /// (CHANGE 1): the Concept-1 managed tier is served from `node_certs`, and this inert resolver fills
+    /// the composite's Concept-2 slot so a non-managed SNI fails closed (the listener never issues
+    /// on-demand). Also the `:443` edge's inert Concept-2 slot when only a control-plane TLS-ALPN-01
+    /// challenge tier is wired (no on-demand engine).
+    pub(crate) fn dead() -> Arc<Self> {
+        let (tx, _rx) = mpsc::channel(1);
+        Arc::new(Self {
+            cache: Arc::new(CertCache::default()),
+            trigger: tx,
+            scope: None,
+        })
+    }
+
     /// Build a resolver over a pre-seeded [`CertCache`] with a dead trigger channel. Test-only seam
     /// (no engine, no issuance) for exercising the composite's handshake dispatch: a miss simply fails
     /// the handshake instead of triggering issuance. Unscoped (edge-like).
@@ -652,6 +682,23 @@ impl OnDemandResolver {
         Self {
             cache,
             trigger: tx,
+            scope: Some(ListenerScope { project, deploy }),
+        }
+    }
+
+    /// Like [`scoped_from_cache`](Self::scoped_from_cache) but with a CALLER-OWNED trigger channel, so a
+    /// test can assert whether a resolve TRIGGERED issuance (Security review F3: prove a confirmed
+    /// other-project SNI is refused AND triggers NO issuance — isolating the project-scope gate).
+    #[cfg(test)]
+    pub(crate) fn scoped_with_trigger(
+        cache: Arc<CertCache>,
+        project: String,
+        deploy: boatramp_core::deploy::DeployStore,
+        trigger: mpsc::Sender<String>,
+    ) -> Self {
+        Self {
+            cache,
+            trigger,
             scope: Some(ListenerScope { project, deploy }),
         }
     }
@@ -862,9 +909,7 @@ impl CertIssuer for AcmeIssuer {
                 }
             }
             AcmeChallenge::TlsAlpn01 => {
-                let solver = TlsAlpn01Solver {
-                    cache: Arc::clone(&self.cache),
-                };
+                let solver = TlsAlpn01Solver::new(Arc::clone(&self.cache));
                 boatramp_acme::acme::obtain_certificate_with(account, &request, &solver).await
             }
         }
@@ -879,10 +924,23 @@ impl CertIssuer for AcmeIssuer {
 }
 
 /// A `boatramp_acme` [`ChallengeSolver`](boatramp_acme::acme::ChallengeSolver) for TLS-ALPN-01: build
-/// the ephemeral challenge cert for the identifier and install it in the shared [`CertCache`], which
-/// the [`OnDemandResolver`] serves on the `acme-tls/1` handshake; clear it on cleanup.
-struct TlsAlpn01Solver {
+/// the ephemeral challenge cert for the identifier and install it in the shared [`CertCache`], which a
+/// resolver serves on the `acme-tls/1` handshake; clear it on cleanup.
+///
+/// `pub(crate)` + [`new`](Self::new) so the Concept-1 control-plane obtention path
+/// ([`crate::acme_dns::obtain_or_load_with`]) REUSES the exact same TLS-ALPN-01 solver + challenge-cache
+/// machinery the Concept-2 on-demand engine uses (one mechanism, not two) — the control-plane path
+/// installs into its OWN `CertCache`, which the `:443` edge serves on the `acme-tls/1` handshake.
+pub(crate) struct TlsAlpn01Solver {
     cache: Arc<CertCache>,
+}
+
+impl TlsAlpn01Solver {
+    /// A TLS-ALPN-01 solver that installs its ephemeral challenge cert into `cache` (served on the
+    /// `acme-tls/1` handshake by whichever resolver reads `cache`'s challenge slot).
+    pub(crate) fn new(cache: Arc<CertCache>) -> Self {
+        Self { cache }
+    }
 }
 
 #[async_trait]
@@ -1929,5 +1987,955 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         println!("SINGLE-NODE ON-DEMAND TLS OK");
+    }
+
+    /// FIX B LIVE GATE: `challenge = dns-01` SET FROM A CONFIG FILE (parsed, not a struct literal)
+    /// drives real DNS-01 on-demand issuance end to end. It parses `[serve.on_demand_tls]` from a RON
+    /// document (the exact shape an operator writes), asserts the challenge decoded to `Dns01`, builds
+    /// the engine through the production seam [`from_serve_config`] WITH the node's ACME DNS provider,
+    /// and drives the edge resolver: a seeded attached+VERIFIED domain issues on the first handshake via
+    /// DNS-01 against Pebble. This pins the config→challenge→DNS-01 wiring the stale comment denied.
+    ///
+    /// MUTATION SENSE: before the `try_from = "String"` change `challenge` was UNSETTABLE from a RON
+    /// file, so this document could not be authored at all; the engine then only ever ran TLS-ALPN-01.
+    ///
+    /// `#[ignore]`d — needs `pebble` + `pebble-challtestsrv` on PATH (nix dev shell) + binds local
+    /// ports. Run on lighthouse:
+    /// `cargo test -p boatramp --features acme-dns on_demand_dns01_from_config_against_pebble -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs pebble + pebble-challtestsrv on PATH (nix dev shell); binds local ports"]
+    async fn on_demand_dns01_from_config_against_pebble() {
+        use boatramp_acme::dns::{DnsError, DnsProvider, DnsRecord};
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::project::ProjectRef;
+        use boatramp_core::site::SiteName;
+        use boatramp_node::config::{ConfigFormat, OnDemandChallenge, ServerConfig};
+        use std::time::Duration;
+
+        // Distinct ports from the other Pebble gates (so a name-filtered `--ignored` run never collides).
+        const CHALLTESTSRV_MGMT: &str = "http://127.0.0.1:8255";
+        const DIRECTORY_URL: &str = "https://localhost:14200/dir";
+
+        struct ChallTestSrv {
+            client: reqwest::Client,
+        }
+        #[async_trait]
+        impl DnsProvider for ChallTestSrv {
+            async fn upsert(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/set-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name), "value": record.kind.flat_value() }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+            async fn delete(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/clear-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name) }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+        }
+        struct Child(tokio::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.start_kill();
+            }
+        }
+        fn on_path(bin: &str) -> bool {
+            std::process::Command::new(bin)
+                .arg("-help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        }
+        fn mint_certs(dir: &std::path::Path) -> std::path::PathBuf {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+            let ca_path = dir.join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+            std::fs::write(dir.join("cert.pem"), leaf_cert.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+            ca_path
+        }
+
+        if !on_path("pebble") || !on_path("pebble-challtestsrv") {
+            eprintln!(
+                "skipping: pebble / pebble-challtestsrv not on PATH (run inside `nix develop`)"
+            );
+            return;
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("br-dns01-cfg-pebble-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = mint_certs(&dir);
+        let config = serde_json::json!({ "pebble": {
+            "listenAddress": "[::]:14200", "managementListenAddress": "[::]:15200",
+            "certificate": dir.join("cert.pem"), "privateKey": dir.join("key.pem"),
+            "httpPort": 5202, "tlsPort": 5201, "ocspResponderURL": "" } });
+        let config_path = dir.join("pebble.json");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let _challtestsrv = Child(
+            tokio::process::Command::new("pebble-challtestsrv")
+                .args([
+                    "-dnsserver",
+                    "127.0.0.1:8253",
+                    "-management",
+                    "127.0.0.1:8255",
+                ])
+                .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble-challtestsrv"),
+        );
+        let _pebble = Child(
+            tokio::process::Command::new("pebble")
+                .args(["-config", config_path.to_str().unwrap()])
+                .args(["-dnsserver", "127.0.0.1:8253"])
+                .env("PEBBLE_VA_NOSLEEP", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble"),
+        );
+        let probe = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .user_agent("boatramp-dns01-cfg-pebble-test")
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if probe
+                .get(DIRECTORY_URL)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(ready, "Pebble directory did not become ready");
+        for _ in 0..50 {
+            if probe.get(CHALLTESTSRV_MGMT).send().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // THE FIX B CRUX: author `[serve.on_demand_tls]` in RON with `challenge: "dns-01"` and parse it.
+        // Before the `try_from = "String"` change this document was a RON parse error (hyphenated token).
+        let ron = format!(
+            r#"( serve: ( on_demand_tls: (
+                enabled: true,
+                challenge: "dns-01",
+                directory_url: "{DIRECTORY_URL}",
+                contact_email: "ops@example.test",
+                propagation_wait_secs: 2,
+                propagation_poll_interval_secs: 1,
+                rate_limit_per_hour: 0,
+            ) ) )"#
+        );
+        let parsed = ServerConfig::parse_with_format(&ron, ConfigFormat::Ron)
+            .expect("the RON config with challenge = \"dns-01\" parses");
+        let od_cfg = parsed
+            .serve
+            .expect("serve section")
+            .on_demand_tls
+            .expect("on_demand_tls section");
+        assert_eq!(
+            od_cfg.challenge,
+            OnDemandChallenge::Dns01,
+            "the config-authored challenge decoded to DNS-01"
+        );
+
+        // Seed the #02 allowlist: one attached + ownership-VERIFIED domain (order per the sibling gate).
+        let deploy = DeployStore::new(
+            Arc::new(NullStorage),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        let proj = ProjectRef::new("shop");
+        let site = SiteName::new("storefront");
+        deploy
+            .start_domain_verification(
+                proj,
+                &site,
+                "www.cfg.test",
+                boatramp_core::domain_verify::VerificationMethod::Dns,
+                100,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(proj, &site, "www.cfg.test")
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(proj, &site, "www.cfg.test")
+            .await
+            .unwrap();
+
+        // Build the engine through the production seam from the CONFIG-PARSED `od_cfg` + the DNS provider.
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let cert_store: Arc<dyn CertStore> =
+            Arc::new(boatramp_core::cert::KvCertStore::new(kv.clone()));
+        let provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+        let engine = from_serve_config(
+            &od_cfg,
+            deploy.clone(),
+            cert_store.clone(),
+            Arc::new(|| true),
+            Some(provider),
+            kv.clone(),
+            None,
+            Some(ca_path),
+        )
+        .expect("engine builds from the config-parsed DNS-01 on_demand_tls (DNS provider present)");
+        let resolver = engine.resolver();
+
+        // The VERIFIED SNI issues on the first handshake via DNS-01 (challenge came from the config).
+        let _ = resolver.resolve_sni("www.cfg.test", false);
+        let mut issued = false;
+        for _ in 0..80 {
+            if resolver.resolve_sni("www.cfg.test", false).is_some() {
+                issued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            issued,
+            "a verified domain must issue via DNS-01 driven by the config-authored challenge = dns-01"
+        );
+        assert!(
+            matches!(cert_store.get("www.cfg.test").await, Ok(Some(_))),
+            "the DNS-01-issued cert is persisted"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "ON-DEMAND DNS-01 FROM CONFIG OK: challenge = \"dns-01\" (RON) drove DNS-01 issuance"
+        );
+    }
+
+    /// cap-req #29 LIVE GATE (post-decouple): a host-owned TCP **listener** with `use_node_cert = true`,
+    /// a `server_names` domain that is a PURE CONTROL-PLANE FQDN (NOT tenant `attach_verified_domain`'d),
+    /// and NO static `cert_file` serves the node's CONTROL-PLANE cert for that domain — the SAME cert the
+    /// `:443` edge serves — over a REAL rustls handshake.
+    ///
+    /// It issues the node's control-plane cert for the domain via DNS-01 against a throwaway local Pebble
+    /// CA ([`crate::acme_dns::obtain_or_load`], exactly how the `--acme-domain` renewal loop obtains it),
+    /// wraps it in a [`crate::acme_dns::NodeCertSource`] (the shared handle the edge + listeners read),
+    /// and builds the listener TLS config through the exact `serve.rs` call
+    /// ([`crate::acme_dns::build_listener_server_config_composite`] with a `None` static cert + the
+    /// `server_names` managed allowlist + `catch_all_on_demand = false` + `Some(node_certs)`), then drives
+    /// an in-memory handshake and asserts the served leaf is that Pebble-issued control-plane cert.
+    ///
+    /// MUTATION SENSE (what the decouple fix changes): the domain is NEVER `attach_verified_domain`'d, so
+    /// the Concept-2 tenant-verification gate (`is_host_issuance_authorized`) would REFUSE it — the
+    /// pre-fix code (which routed the managed tier through the on-demand engine) could not serve this at
+    /// all. Here the managed tier serves it from `node_certs` directly. Two bound assertions pin the
+    /// envelope: an SNI OUTSIDE `server_names` is refused (bounded to the allowlist), and an SNI-less
+    /// handshake refuses cleanly (no static fallback → fail-closed).
+    ///
+    /// `#[ignore]`d — needs `pebble` + `pebble-challtestsrv` on PATH (nix dev shell) + binds local
+    /// ports. Run on lighthouse:
+    /// `cargo test -p boatramp --features acme-dns listener_use_node_cert_against_pebble -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs pebble + pebble-challtestsrv on PATH (nix dev shell); binds local ports"]
+    async fn listener_use_node_cert_against_pebble() {
+        use boatramp_acme::dns::{DnsError, DnsProvider, DnsRecord};
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{ClientConnection, DigitallySignedStruct, ServerConnection, SignatureScheme};
+        use std::time::Duration;
+
+        // Distinct ports from the other Pebble gates in this module (so a name-filtered `--ignored`
+        // run of this gate never collides with theirs).
+        const CHALLTESTSRV_MGMT: &str = "http://127.0.0.1:8155";
+        const DIRECTORY_URL: &str = "https://localhost:14100/dir";
+
+        struct ChallTestSrv {
+            client: reqwest::Client,
+        }
+        #[async_trait]
+        impl DnsProvider for ChallTestSrv {
+            async fn upsert(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/set-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name), "value": record.kind.flat_value() }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+            async fn delete(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/clear-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name) }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+        }
+        struct Child(tokio::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.start_kill();
+            }
+        }
+        fn on_path(bin: &str) -> bool {
+            std::process::Command::new(bin)
+                .arg("-help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        }
+        fn mint_certs(dir: &std::path::Path) -> std::path::PathBuf {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+            let ca_path = dir.join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+            std::fs::write(dir.join("cert.pem"), leaf_cert.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+            ca_path
+        }
+
+        // ---- a minimal in-memory rustls handshake harness (no sockets; the cert RESOLUTION path is
+        // identical to a real listener accept — `ServerConnection` drives the composite resolver). ----
+        #[derive(Debug)]
+        struct AcceptAny;
+        impl ServerCertVerifier for AcceptAny {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+        fn served_leaf(
+            config: &Arc<rustls::ServerConfig>,
+            name: ServerName<'static>,
+        ) -> Option<Vec<u8>> {
+            let client_config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth();
+            let mut client = ClientConnection::new(Arc::new(client_config), name).ok()?;
+            let mut server = ServerConnection::new(config.clone()).ok()?;
+            for _ in 0..32 {
+                let mut c2s = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut c2s).ok()?;
+                }
+                if !c2s.is_empty() {
+                    let mut rd: &[u8] = &c2s;
+                    while !rd.is_empty() {
+                        server.read_tls(&mut rd).ok()?;
+                    }
+                    server.process_new_packets().ok()?;
+                }
+                let mut s2c = Vec::new();
+                while server.wants_write() {
+                    server.write_tls(&mut s2c).ok()?;
+                }
+                if !s2c.is_empty() {
+                    let mut rd: &[u8] = &s2c;
+                    while !rd.is_empty() {
+                        client.read_tls(&mut rd).ok()?;
+                    }
+                    client.process_new_packets().ok()?;
+                }
+                if !client.is_handshaking() && !server.is_handshaking() {
+                    return client
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .map(|c| c.as_ref().to_vec());
+                }
+            }
+            None
+        }
+        /// The leaf DER of a PEM chain.
+        fn leaf_der(cert_pem: &str) -> Vec<u8> {
+            rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap()
+                .to_vec()
+        }
+
+        if !on_path("pebble") || !on_path("pebble-challtestsrv") {
+            eprintln!(
+                "skipping: pebble / pebble-challtestsrv not on PATH (run inside `nix develop`)"
+            );
+            return;
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!(
+            "br-listener-nodecert-pebble-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = mint_certs(&dir);
+        let config = serde_json::json!({ "pebble": {
+            "listenAddress": "[::]:14100", "managementListenAddress": "[::]:15100",
+            "certificate": dir.join("cert.pem"), "privateKey": dir.join("key.pem"),
+            "httpPort": 5102, "tlsPort": 5101, "ocspResponderURL": "" } });
+        let config_path = dir.join("pebble.json");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let _challtestsrv = Child(
+            tokio::process::Command::new("pebble-challtestsrv")
+                .args([
+                    "-dnsserver",
+                    "127.0.0.1:8153",
+                    "-management",
+                    "127.0.0.1:8155",
+                ])
+                .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble-challtestsrv"),
+        );
+        let _pebble = Child(
+            tokio::process::Command::new("pebble")
+                .args(["-config", config_path.to_str().unwrap()])
+                .args(["-dnsserver", "127.0.0.1:8153"])
+                .env("PEBBLE_VA_NOSLEEP", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble"),
+        );
+        let probe = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .user_agent("boatramp-listener-nodecert-pebble-test")
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if probe
+                .get(DIRECTORY_URL)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(ready, "Pebble directory did not become ready");
+        for _ in 0..50 {
+            if probe.get(CHALLTESTSRV_MGMT).send().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // The domain the listener serves the node's CONTROL-PLANE cert for. It is a PURE control-plane
+        // FQDN — NEVER tenant `attach_verified_domain`'d — so the Concept-2 tenant-verification gate
+        // would REFUSE it; the decouple fix serves it from the node control-plane source regardless.
+        const DOMAIN: &str = "mail.listener.test";
+
+        // Obtain the node's control-plane cert for DOMAIN via DNS-01 against Pebble — EXACTLY how the
+        // `--acme-domain` renewal loop (`cert_refresh.run` → `obtain_or_load`) gets the cert the `:443`
+        // edge serves. No DeployStore, no verify/attach: this is Concept 1, not tenant issuance.
+        let provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+        let base = boatramp_acme::acme::CertRequest {
+            directory_url: DIRECTORY_URL.to_string(),
+            contact_email: Some("ops@example.test".to_string()),
+            domains: Vec::new(), // `obtain_or_load` overrides with [DOMAIN]
+            dns_ttl: 60,
+            propagation_wait: Duration::from_secs(2),
+            propagation_poll_interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(120),
+            extra_root_ca: Some(ca_path.clone()),
+        };
+        let issued = crate::acme_dns::obtain_or_load(DOMAIN, &base, &*provider, &dir)
+            .await
+            .expect("obtain the node control-plane cert via DNS-01 (Concept 1)");
+        // Keep the leaf chain for the assertion before `issued` is moved into the resolver.
+        let control_plane_chain = issued.certificate_pem.clone();
+        let node_resolver = crate::acme_dns::sni_resolver(vec![(DOMAIN.to_string(), issued)])
+            .expect("build the node control-plane SNI resolver");
+        let node_certs = crate::acme_dns::NodeCertSource::new(node_resolver);
+
+        // The listener TLS config EXACTLY as `serve.rs` builds it for `use_node_cert = true`: NO static
+        // cert, `server_names` = the managed allowlist, `catch_all_on_demand = false`, and the shared
+        // `node_certs` source. The on-demand resolver is carried (tier-2 slot) but NEVER consulted for a
+        // managed name — here it is a dead/empty resolver to prove the managed tier doesn't touch it.
+        let dead_on_demand = Arc::new(OnDemandResolver::from_cache(Arc::new(CertCache::default())));
+        let server_names = vec![DOMAIN.to_string()];
+        let listener_config = Arc::new(
+            crate::acme_dns::build_listener_server_config_composite(
+                None, // NO static cert_file — pure node-cert listener (impossible to build before #29)
+                &server_names,
+                &server_names, // managed_names
+                false,         // catch_all_on_demand OFF — bounded to server_names
+                dead_on_demand,
+                Some(node_certs),
+            )
+            .expect("listener composite builds with no static cert (#29)"),
+        );
+
+        // THE decouple assertion: a REAL handshake on the listener config for its server_name is served
+        // the node CONTROL-PLANE cert (the SAME leaf the renewal loop obtained == what `:443` serves) —
+        // over a listener with NO static cert AND a domain that was NEVER tenant-verified/attached.
+        let sni = ServerName::try_from(DOMAIN).unwrap();
+        let served =
+            served_leaf(&listener_config, sni).expect("the listener completes the handshake");
+        assert_eq!(
+            served,
+            leaf_der(&control_plane_chain),
+            "the listener serves the node CONTROL-PLANE cert (the exact leaf the node obtained == :443)"
+        );
+        // It is genuinely CA-ISSUED (a Pebble round-trip), not self-signed: issuer DN != subject DN.
+        let (_, parsed) =
+            x509_parser::parse_x509_certificate(&served).expect("the served leaf parses as X.509");
+        assert_ne!(
+            parsed.issuer().to_string(),
+            parsed.subject().to_string(),
+            "the served cert is CA-issued (issuer != subject), not a self-signed static cert"
+        );
+
+        // BOUND 1: an SNI OUTSIDE `server_names` is REFUSED — the listener never serves a cert for a
+        // domain it did not declare (catch-all OFF, and `node_certs` holds no cert for it either).
+        assert_eq!(
+            served_leaf(
+                &listener_config,
+                ServerName::try_from("other.listener.test").unwrap()
+            ),
+            None,
+            "an SNI outside server_names is refused (bounded to the allowlist)"
+        );
+        // BOUND 2: an SNI-less handshake refuses cleanly (no static fallback → fail-closed).
+        assert_eq!(
+            served_leaf(&listener_config, ServerName::try_from("127.0.0.1").unwrap()),
+            None,
+            "an SNI-less handshake on a no-static-cert listener refuses cleanly (fail-closed)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "LISTENER NODE-CERT LIVE GATE OK: use_node_cert listener (no static cert) served the \
+             Pebble-issued node CONTROL-PLANE cert for a PURE control-plane server_name (NOT \
+             tenant-verified/attached), out-of-allowlist + SNI-less refused fail-closed"
+        );
+    }
+
+    /// CHANGE 2 LIVE GATE (Concept 1): obtain TWO control-plane (`--acme-domain`) certs via DIFFERENT
+    /// challenges against a local Pebble CA — one DNS-01, one TLS-ALPN-01 — through the per-domain
+    /// routing (`ControlPlaneTls::solver_for` → `obtain_or_load_with`). The DNS-01 domain validates via
+    /// challtestsrv's `_acme-challenge` TXT; the TLS-ALPN-01 domain validates on the node's OWN `:443`
+    /// edge, which is bound here on Pebble's `tlsPort` serving the edge composite's `node_challenge` tier
+    /// (the SAME `CertCache` the control-plane TLS-ALPN-01 solver installs its challenge cert into). This
+    /// is the mechanism CHANGE 2 adds, end to end against a real CA.
+    ///
+    /// `#[ignore]`d — needs `pebble` + `pebble-challtestsrv` on PATH (nix dev shell) + binds local
+    /// ports; CANNOT run on darwin — run on lighthouse / the mailroom DNS-01 gate:
+    /// `cargo test -p boatramp --features acme-dns control_plane_dual_challenge_against_pebble -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs pebble + pebble-challtestsrv on PATH (nix dev shell); binds local ports"]
+    async fn control_plane_dual_challenge_against_pebble() {
+        use boatramp_acme::dns::{DnsError, DnsProvider, DnsRecord};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CHALLTESTSRV_MGMT: &str = "http://127.0.0.1:8355";
+        const DIRECTORY_URL: &str = "https://localhost:14300/dir";
+        // Pebble's VA connects to this port for the TLS-ALPN-01 validation (the edge binds it below).
+        const TLS_ALPN_PORT: u16 = 5301;
+        const DNS_DOMAIN: &str = "dns.cp.test";
+        const ALPN_DOMAIN: &str = "alpn.cp.test";
+
+        /// A `DnsProvider` backed by challtestsrv's management API (the `_acme-challenge` TXT for DNS-01).
+        struct ChallTestSrv {
+            client: reqwest::Client,
+        }
+        #[async_trait]
+        impl DnsProvider for ChallTestSrv {
+            async fn upsert(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/set-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name), "value": record.kind.flat_value() }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+            async fn delete(&self, record: &DnsRecord) -> Result<(), DnsError> {
+                self.client
+                    .post(format!("{CHALLTESTSRV_MGMT}/clear-txt"))
+                    .json(&serde_json::json!({ "host": format!("{}.", record.name) }))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| DnsError::Backend(e.to_string()))?;
+                Ok(())
+            }
+        }
+        struct Child(tokio::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.start_kill();
+            }
+        }
+        fn on_path(bin: &str) -> bool {
+            std::process::Command::new(bin)
+                .arg("-help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        }
+        fn mint_certs(dir: &std::path::Path) -> std::path::PathBuf {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+            let ca_path = dir.join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+            std::fs::write(dir.join("cert.pem"), leaf_cert.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+            ca_path
+        }
+        /// Complete ONE `acme-tls/1` validation handshake over a real socket, then drop it (the CA's
+        /// successful handshake is the proof — the connection carries no request). A minimal manual
+        /// rustls server loop (no tokio-rustls dep).
+        async fn serve_one(mut stream: tokio::net::TcpStream, cfg: Arc<rustls::ServerConfig>) {
+            let mut conn = match rustls::ServerConnection::new(cfg) {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 8192];
+            loop {
+                while conn.wants_write() {
+                    let mut out = Vec::new();
+                    if conn.write_tls(&mut out).is_err() || out.is_empty() {
+                        break;
+                    }
+                    if stream.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+                if !conn.is_handshaking() {
+                    return; // handshake complete (challenge satisfied)
+                }
+                let n = match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let mut rd: &[u8] = &buf[..n];
+                while !rd.is_empty() {
+                    if conn.read_tls(&mut rd).is_err() || conn.process_new_packets().is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !on_path("pebble") || !on_path("pebble-challtestsrv") {
+            eprintln!(
+                "skipping: pebble / pebble-challtestsrv not on PATH (run inside `nix develop`)"
+            );
+            return;
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("br-cp-dual-pebble-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = mint_certs(&dir);
+        let config = serde_json::json!({ "pebble": {
+            "listenAddress": "[::]:14300", "managementListenAddress": "[::]:15300",
+            "certificate": dir.join("cert.pem"), "privateKey": dir.join("key.pem"),
+            "httpPort": 5302, "tlsPort": TLS_ALPN_PORT, "ocspResponderURL": "" } });
+        let config_path = dir.join("pebble.json");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let _challtestsrv = Child(
+            tokio::process::Command::new("pebble-challtestsrv")
+                .args([
+                    "-dnsserver",
+                    "127.0.0.1:8353",
+                    "-management",
+                    "127.0.0.1:8355",
+                ])
+                // DNS-01 only is served by TXT; the VA resolves A records via challtestsrv's DNS.
+                // Disable challtestsrv's OWN http/tls-alpn responders — the node's edge answers
+                // TLS-ALPN-01. `-defaultIPv4` answers A queries (both domains resolve to the loopback
+                // the edge + Pebble run on); `-defaultIPv6 ""` disables the default AAAA=::1 answer so
+                // the TLS-ALPN-01 VA dials the IPv4 edge (bound on 127.0.0.1) instead of an unbound
+                // [::1] (which would refuse → authz INVALID — a harness artifact, not a product fault).
+                .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
+                .args(["-defaultIPv4", "127.0.0.1", "-defaultIPv6", ""])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble-challtestsrv"),
+        );
+        let _pebble = Child(
+            tokio::process::Command::new("pebble")
+                .args(["-config", config_path.to_str().unwrap()])
+                .args(["-dnsserver", "127.0.0.1:8353"])
+                .env("PEBBLE_VA_NOSLEEP", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble"),
+        );
+        let probe = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .user_agent("boatramp-cp-dual-pebble-test")
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if probe
+                .get(DIRECTORY_URL)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(ready, "Pebble directory did not become ready");
+        for _ in 0..50 {
+            if probe.get(CHALLTESTSRV_MGMT).send().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+        let base = boatramp_acme::acme::CertRequest {
+            directory_url: DIRECTORY_URL.to_string(),
+            contact_email: Some("ops@example.test".to_string()),
+            domains: Vec::new(),
+            dns_ttl: 60,
+            propagation_wait: Duration::from_secs(2),
+            propagation_poll_interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(120),
+            extra_root_ca: Some(ca_path.clone()),
+        };
+
+        // Per-domain routing: DNS_DOMAIN → DNS-01 (default); ALPN_DOMAIN → TLS-ALPN-01 (override).
+        let control_plane = crate::acme_dns::ControlPlaneTls::from_overrides(&[
+            boatramp_node::config::ControlPlaneDomainTls {
+                domain: ALPN_DOMAIN.to_string(),
+                challenge: boatramp_node::config::ControlPlaneChallenge::TlsAlpn01,
+            },
+        ]);
+
+        // Bind the node's `:443` edge on Pebble's tlsPort, serving the composite's `node_challenge` tier
+        // (the control-plane TLS-ALPN-01 challenge cache) so the CA's validation handshake is answered.
+        let edge_cfg = Arc::new(crate::acme_dns::build_server_config_maybe_from_resolver(
+            crate::acme_dns::sni_resolver(Vec::new()).unwrap(),
+            None,
+            Some(control_plane.challenge_cache().clone()),
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", TLS_ALPN_PORT))
+            .await
+            .expect("bind the control-plane TLS-ALPN-01 edge on the Pebble tlsPort");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_one(stream, edge_cfg.clone()));
+            }
+        });
+
+        // Obtain the DNS-01 control-plane domain (default solver).
+        let dns_cert = crate::acme_dns::obtain_or_load_with(
+            DNS_DOMAIN,
+            &base,
+            provider.as_ref(),
+            &dir,
+            control_plane.solver_for(DNS_DOMAIN),
+            crate::acme_dns::ObtainLimits::default(),
+        )
+        .await
+        .expect("obtain the DNS-01 control-plane cert against Pebble");
+        assert!(
+            dns_cert.certificate_pem.contains("BEGIN CERTIFICATE"),
+            "a real Pebble-issued chain for the DNS-01 control-plane domain"
+        );
+
+        // Obtain the TLS-ALPN-01 control-plane domain (override solver): the solver installs the
+        // challenge cert into the shared cache, Pebble's VA validates on the bound edge above.
+        let alpn_cert = crate::acme_dns::obtain_or_load_with(
+            ALPN_DOMAIN,
+            &base,
+            provider.as_ref(),
+            &dir,
+            control_plane.solver_for(ALPN_DOMAIN),
+            crate::acme_dns::ObtainLimits::default(),
+        )
+        .await
+        .expect("obtain the TLS-ALPN-01 control-plane cert against Pebble (validated on the edge)");
+        assert!(
+            alpn_cert.certificate_pem.contains("BEGIN CERTIFICATE"),
+            "a real Pebble-issued chain for the TLS-ALPN-01 control-plane domain"
+        );
+
+        // cert-acquisition P1 — ISOLATION through the REAL `obtain_or_load_with` against Pebble: a
+        // good domain (its DNS-01 challenge CAN be presented) alongside a doomed domain (its
+        // challenge CANNOT — the provider refuses to publish the TXT, so Pebble validation fails).
+        // Driven exactly as the serve refresh loop drives it (continue-on-failure); the good cert
+        // must still be issued and the doomed domain merely skipped — one bad name never poisons the
+        // batch. This is the pebble-backed counterpart to the unit `collect_obtained` isolation test.
+        struct FailingProvider;
+        #[async_trait]
+        impl DnsProvider for FailingProvider {
+            async fn upsert(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Err(DnsError::Backend(
+                    "isolation test: this domain's challenge cannot be presented".to_string(),
+                ))
+            }
+            async fn delete(&self, _record: &DnsRecord) -> Result<(), DnsError> {
+                Ok(())
+            }
+        }
+        let good_provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+            client: reqwest::Client::new(),
+        });
+        let bad_provider: Arc<dyn DnsProvider> = Arc::new(FailingProvider);
+        const ISO_GOOD: &str = "iso-good.cp.test";
+        const ISO_DOOMED: &str = "iso-doomed.cp.test";
+        let mut served = Vec::new();
+        for (name, prov) in [(ISO_GOOD, &good_provider), (ISO_DOOMED, &bad_provider)] {
+            // Continue-on-failure — mirrors `serve::collect_obtained`.
+            if let Ok(cert) = crate::acme_dns::obtain_or_load_with(
+                name,
+                &base,
+                prov.as_ref(),
+                &dir,
+                control_plane.solver_for(name),
+                crate::acme_dns::ObtainLimits::default(),
+            )
+            .await
+            {
+                served.push((name, cert));
+            }
+        }
+        let served_names: Vec<&str> = served.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            served_names,
+            vec![ISO_GOOD],
+            "ISOLATION: a domain whose challenge can't be presented must NOT drop the good \
+             domain's cert (one bad name never poisons the batch)"
+        );
+
+        // cert-acquisition P2: an explicit DNS-01 `cert_source` obtains its cert via the SAME pebble
+        // provider (independent of the --acme-domain batch), alongside a BYOCert source — both served
+        // from the one `ExplicitCertSources` handle. Proves the real DNS-01 source path end-to-end and
+        // that a BYOCert source serves its static cert; one failing never drops the other.
+        {
+            use boatramp_node::config::CertSourceConfig;
+            let byo_kp =
+                rcgen::generate_simple_self_signed(vec!["byo.cp.test".to_string()]).unwrap();
+            let byo_cert = dir.join("byo.pem");
+            let byo_key = dir.join("byo.key");
+            std::fs::write(&byo_cert, byo_kp.cert.pem()).unwrap();
+            std::fs::write(&byo_key, byo_kp.key_pair.serialize_pem()).unwrap();
+            let mut sources_cfg = std::collections::BTreeMap::new();
+            sources_cfg.insert("src-dns.cp.test".to_string(), CertSourceConfig::Dns01);
+            sources_cfg.insert(
+                "byo.cp.test".to_string(),
+                CertSourceConfig::Byocert {
+                    cert_file: byo_cert,
+                    key_file: byo_key,
+                },
+            );
+            let sources = crate::acme_dns::ExplicitCertSources::from_config(&sources_cfg).unwrap();
+            let p2_provider: Arc<dyn DnsProvider> = Arc::new(ChallTestSrv {
+                client: reqwest::Client::new(),
+            });
+            sources
+                .refresh(
+                    p2_provider.as_ref(),
+                    &base,
+                    &dir,
+                    crate::acme_dns::ObtainLimits::default(),
+                )
+                .await;
+            let node = sources.node_source();
+            assert!(
+                node.resolve_sni("src-dns.cp.test").is_some(),
+                "the DNS-01 cert_source obtained a real cert via its provider (independent of the batch)"
+            );
+            assert!(
+                node.resolve_sni("byo.cp.test").is_some(),
+                "the BYOCert cert_source serves its static cert"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "CONTROL-PLANE DUAL-CHALLENGE + ISOLATION LIVE GATE OK: `{DNS_DOMAIN}` issued via \
+             DNS-01 and `{ALPN_DOMAIN}` via TLS-ALPN-01 (validated on the node's own :443 edge); \
+             and `{ISO_GOOD}` was still issued while `{ISO_DOOMED}` (un-presentable challenge) was \
+             isolated and skipped"
+        );
     }
 }

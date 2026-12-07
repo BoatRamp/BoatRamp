@@ -242,6 +242,49 @@ pub fn tenant_db_name(base: &str, tenant_ident: &str) -> String {
     sanitize_ident(&format!("{base}_{tenant_ident}"))
 }
 
+/// Postgres silently TRUNCATES a stored identifier to its first `NAMEDATALEN - 1`
+/// (= [`MAX_IDENT_LEN`], 63) bytes; MySQL caps at 64. So a derived name that crosses
+/// this limit is a correctness hazard, not just a cosmetic one.
+pub const PG_NAMEDATALEN_MINUS_1: usize = MAX_IDENT_LEN;
+
+/// Compose a transient **aside** database name `<base><marker><suffix>` (e.g. the
+/// `__deleted_<ts>` soft-delete rename-aside, or the shadow-restore `__shadow_` / `__old_`
+/// names) that NEVER exceeds Postgres's 63-byte identifier limit.
+///
+/// A per-tenant `base` ([`tenant_db_name`]) is already capped at [`MAX_IDENT_LEN`] and can
+/// sit *at* the 63-byte limit, so the naive `format!("{base}{marker}{suffix}")` pushes the
+/// identifier past `NAMEDATALEN`. Postgres then **truncates it back to its first 63 bytes**
+/// — which, for a `base` already at the cap, collapses **right back to `base`**, so an
+/// `ALTER DATABASE <base> RENAME TO <that>` renames the database to *itself* and fails with
+/// `database "<base>" already exists`, orphaning the delete (the construens soft-deprovision
+/// failure shape). This helper bounds the result so that can never happen.
+///
+/// Contract (identical to the shadow-restore bounding so both share one implementation):
+/// - **Short names unchanged.** When `<base><marker><suffix>` already fits in 63 bytes the
+///   result is byte-identical to `format!("{base}{marker}{suffix}")`.
+/// - **Long names bounded.** Otherwise the `base` PREFIX is truncated (on a UTF-8 char
+///   boundary, never splitting a multi-byte sequence) to whatever room is left, so the whole
+///   name is ≤ 63 bytes while the FULL `{marker}{suffix}` distinguisher is preserved intact
+///   and within the first 63 bytes. This guarantees the result is (a) ≤ 63 bytes; (b)
+///   distinct from `base` truncated to 63 bytes (it ends in the `{marker}{suffix}` tail that a
+///   plain truncation of `base` drops — the exact collapse that caused the bug); and (c)
+///   collision-free across calls when `suffix` is per-call-unique (it is retained verbatim).
+///   The `marker` (and `suffix`) are NEVER truncated — only the `base` prefix is.
+pub fn bounded_aside_db_name(base: &str, marker: &str, suffix: &str) -> String {
+    let tail_len = marker.len() + suffix.len();
+    if base.len() + tail_len <= PG_NAMEDATALEN_MINUS_1 {
+        return format!("{base}{marker}{suffix}");
+    }
+    // Keep the whole `{marker}{suffix}` distinguisher; give the base prefix whatever bytes are
+    // left (possibly zero). Floor the cut at a UTF-8 char boundary so a multi-byte char is intact.
+    let keep = PG_NAMEDATALEN_MINUS_1.saturating_sub(tail_len);
+    let mut end = keep.min(base.len());
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{marker}{suffix}", &base[..end])
+}
+
 /// Derive the per-tenant **login role** name.
 ///
 /// Scheme: `<base>_<tenant_ident>_role`, then re-sanitized and length-capped via
@@ -279,6 +322,27 @@ pub fn tenant_role_name(base: &str, tenant_ident: &str) -> String {
 /// corrects an earlier claim here that the runtime stayed a non-owner with RLS enforced.)
 pub fn tenant_owner_role_name(base: &str, tenant_ident: &str) -> String {
     sanitize_ident_capped(&format!("{base}_{tenant_ident}_owner"), MAX_ROLE_IDENT_LEN)
+}
+
+/// Derive the **STABLE non-superuser app login role** for a **superuser-owned managed-Postgres cell**
+/// that opts into `rls_session` — a `Single`-isolation (dedicated-container) database, OR the reserved
+/// `Shared` + default tenant (the shared server's own init database). Both are initialized with a
+/// **bootstrap superuser** (`POSTGRES_USER`, `rolsuper`/`rolbypassrls`), which silently bypasses the
+/// app's own `FORCE ROW LEVEL SECURITY` — so when the binding opts in, boatramp provisions THIS role,
+/// a non-superuser / non-BYPASSRLS login the runtime is served as instead.
+///
+/// Scheme: `<database>_rlsapp`, re-sanitized + length-capped via [`sanitize_ident_capped`]'s
+/// whole-input digest (so it is a valid, ≤ [`MAX_ROLE_IDENT_LEN`]-byte identifier and is injective
+/// over the database name). It is **STABLE** — one fixed role per database, NOT a per-replica dynamic
+/// role — which is deliberate: a stable role **owns nothing** (the superuser owns the schema; this
+/// role gets only `GRANT` + `ALTER DEFAULT PRIVILEGES`), so it sidesteps the PG
+/// object-ownership-orphaning constraint that forces the `Shared` non-default operate-as-owner path to
+/// mint per-replica roles. On a shared server it is a cluster role confined to its own database by the
+/// `CONNECT` grant + the non-superuser attribute (other tenants' databases `REVOKE CONNECT FROM
+/// PUBLIC`). The digest keeps it distinct from the bootstrap superuser even when the two are derived
+/// from the same base (e.g. `database == user == "postgres"`).
+pub fn rls_app_role_name(database: &str) -> String {
+    sanitize_ident_capped(&format!("{database}_rlsapp"), MAX_ROLE_IDENT_LEN)
 }
 
 /// Derive the actual cluster/server **principal name** for an operator-ensured login role
@@ -386,6 +450,51 @@ fn mysql_user(role: &str) -> String {
 ///    that upgrades a table whose owner opted into plain `ENABLE ROW LEVEL SECURITY` to `FORCE ROW
 ///    LEVEL SECURITY`, so RLS binds the owner the operate-as-owner role acts as.
 ///
+/// # Two serving postures — the `rls_session` soundness contract
+///
+/// `rls_session` is sound iff the role a request is actually served by is SUBJECT to the app's
+/// RLS on tenant tables. boatramp has two serving postures, with DIFFERENT requirements:
+///
+/// * **Handler / FaaS path** ([`NodeTenantSqlResolver::build_backend`](boatramp_node)) — connects
+///   as the per-tenant runtime `_role`, a **NON-OWNER** ([`tenant_role_name`], distinct from
+///   [`tenant_owner_role_name`]). PostgreSQL binds a plain `ENABLE ROW LEVEL SECURITY` table
+///   against a non-owner, so RLS holds here with **NO `FORCE`** — this is the primary guarantee,
+///   and it is why a tenant (e.g. `construens`) can legitimately run `ENABLE`-not-`FORCE` tables
+///   and seed through an owner-authority migrator that `ENABLE` deliberately exempts.
+/// * **Managed-compute path** (the per-replica dynamic role, operate-as-owner via `SET role`) —
+///   the serving role acts AS the table owner, which `ENABLE` does NOT bind, so here `FORCE` is
+///   **required** and is installed + re-asserted by [`force_rls_event_trigger_ddl`]. Its
+///   tamper-resistance against the owner holds on **PG ≥ 15** only (see that fn's version note).
+///
+/// So `FORCE` is the backstop for the OWNER posture; the NON-OWNER invariant is what makes the
+/// handler path sound. The two must not be crossed: an owner-posture role served against an
+/// `ENABLE`-not-`FORCE` table leaks cross-tenant (proven in the `managed_rls_nonowner_runtime` and
+/// `managed_rls_fencing` live gates). `build_backend` asserts the non-owner invariant fail-closed.
+///
+/// Both postures above are the **`Shared`, non-default** cell (the one with a per-tenant
+/// owner/runtime role split). The **superuser-owned cells** — **`Single`** isolation (a dedicated
+/// container per tenant, including the reserved `default` install) AND the reserved **`Shared` +
+/// default** tenant (the shared server's own init database, superuser-owned, no per-tenant split) —
+/// share one `rls_session` opt-in model with two cases:
+///
+/// * **un-opted** (`rls_session = false`, the default) — the serving identity IS the database's own
+///   DB login, the stock-image **superuser** (`POSTGRES_USER`), which **bypasses RLS**, and NO app
+///   role / force-trigger is installed. The cross-tenant boundary is the dedicated container (Single)
+///   or the per-tenant database (Shared), so `rls_session` here would be a non-load-bearing in-DB
+///   convenience — hence it is off by default.
+/// * **opted-in** (`rls_session = true`) — boatramp provisions a **STABLE non-superuser app role**
+///   ([`rls_app_role_name`] + [`ensure_login_role_ddl`]/[`grant_app_role_ddl`] +
+///   [`force_rls_event_trigger_ddl`]) that OWNS NOTHING (the superuser owns the schema), and the
+///   runtime serves AS that role. A plain `ENABLE ROW LEVEL SECURITY` table binds this non-owner,
+///   so the app's within-DB RLS is now **load-bearing** — capability parity with the `Shared`
+///   non-owner posture. The serving path refuses fail-closed if the resolved runtime role is still a
+///   superuser / BYPASSRLS ([`RUNTIME_ROLE_RLS_PRIVILEGED_PROBE_SQL`]). For `Shared` + default this
+///   is additive to the structural cross-tenant predicate (injected by the node query layer,
+///   independent of the PG role), which is unchanged and still applies to the non-superuser role.
+///
+/// See `ExternalDatabaseConfig::rls_session`'s trust-model note in `boatramp-node`. On the `Shared`
+/// non-default path the two owner/non-owner postures above apply.
+///
 /// Default **off**: a binding WITHOUT `rls_session` (+ `tenant_guc`) gets NEITHER, and the emitted
 /// DDL is byte-identical to the pre-feature output.
 ///
@@ -472,6 +581,17 @@ END $$;"#;
 /// connection installs the trigger in THAT database, so it must connect to the tenant DB (or run
 /// these four statements there separately).
 ///
+/// # PostgreSQL version dependency (PG ≥ 15 — read before supporting an older managed image)
+///
+/// FORCE's **tamper-resistance against the tenant owner** relies on the owner being unable to
+/// neutralize it — i.e. it cannot drop the (superuser-owned) event trigger and cannot create a new
+/// table OUTSIDE the trigger's reach. That holds on **PG ≥ 15**, where `PUBLIC` lost its default
+/// `CREATE` on schema `public` and the per-tenant owner is `NOCREATEROLE`/non-superuser. On **PG <
+/// 15** an owner could create objects the operate-as-owner posture then serves un-FORCED, so a
+/// guard (or refusing the older engine) would be needed there. The shipped managed image is
+/// `pgvector/pgvector:pg16`, so this is not currently exposed — but any older PG managed image must
+/// re-establish the guarantee before this trigger can be relied on.
+///
 /// # MySQL
 ///
 /// Empty — RLS fencing is **Postgres-only** (MySQL has neither row-level security nor event
@@ -490,6 +610,67 @@ pub fn force_rls_event_trigger_ddl(kind: ExternalSqlKind, owner_role: &str) -> V
                     .to_string(),
             ]
         }
+        ExternalSqlKind::Mysql => Vec::new(),
+    }
+}
+
+/// The count query backing the **`serve_as: owner` FORCE-live invariant** (Security FINDING 1): the
+/// number of ordinary tables whose RLS is `ENABLE`-but-NOT-`FORCE`. **Zero** ⇒ every RLS table is
+/// `FORCE`-bound, so the owner identity the operate-as-owner serving role acts as cannot bypass any
+/// table's row-level security. **Non-zero** ⇒ an owner-served table whose RLS the owner can bypass —
+/// a within-app cross-tenant leak. Run on the TENANT database (per-tenant DB ⇒ every row is this
+/// tenant's). Postgres-only; MySQL has no row-level security.
+pub const RLS_ENABLE_NOT_FORCE_COUNT_SQL: &str = "SELECT count(*)::int FROM pg_catalog.pg_class \
+     WHERE relkind = 'r' AND relrowsecurity AND NOT relforcerowsecurity";
+
+/// The fail-closed **runtime-role non-privilege probe** backing the `rls_session` serving guard:
+/// `1` iff the role the current connection authenticated as is a **SUPERUSER or has BYPASSRLS** —
+/// either attribute silently bypasses EVERY table's row-level security (FORCE or not), so an app
+/// served by such a role believes its RLS holds while it does not (a tenancy fail-open). The serving
+/// path runs this as the resolved RUNTIME role whenever `rls_session` is on + Postgres, and REFUSES
+/// fail-closed on `1` (and on any error / missing row — it must be able to PROVE the role is
+/// unprivileged). `pg_catalog`-qualified so a mutated `search_path` cannot redirect it; `::int` so
+/// the single cell is an `Integer` (`0` = unprivileged/OK, non-zero = refuse) regardless of the
+/// driver's boolean mapping. Postgres-only (MySQL has no row-level security).
+pub const RUNTIME_ROLE_RLS_PRIVILEGED_PROBE_SQL: &str =
+    "SELECT (rolsuper OR rolbypassrls)::int FROM pg_catalog.pg_roles WHERE rolname = current_user";
+
+/// A one-shot, **idempotent FORCE-sweep** (Postgres only): upgrade EVERY existing
+/// `ENABLE ROW LEVEL SECURITY`-but-NOT-`FORCE` table in the connected database to `FORCE ROW LEVEL
+/// SECURITY`. The retroactive companion to [`force_rls_event_trigger_ddl`].
+///
+/// # Why (Security FINDING 1)
+///
+/// The event trigger is **surgical / non-retroactive** — it upgrades only tables created/altered
+/// AFTER it is installed. So a **posture flip** (`non-owner` → `owner`) onto a POPULATED database,
+/// or a **cross-posture clone/sync** (a non-owner source's `ENABLE`-only tables landing in a
+/// `serve_as: owner` target), leaves PRE-EXISTING `ENABLE`-only tables un-`FORCE`d; the owner-serving
+/// role then serves them and plain `ENABLE` does NOT bind the owner ⇒ a within-app cross-tenant
+/// leak the posture guard alone would permit. This sweep closes that window RETROACTIVELY, so
+/// **owner-serving ⟺ `FORCE` actually live** (not merely posture-declared). The caller pairs it with
+/// a fail-closed assert ([`RLS_ENABLE_NOT_FORCE_COUNT_SQL`] must read zero) as the backstop.
+///
+/// # Owner-posture ONLY — the caller MUST gate this on `serve_as: owner` (`install_force_rls`)
+///
+/// It must **NEVER** run on the non-owner / REPLICATE path: a non-owner tenant (e.g. `construens`)
+/// deliberately runs `ENABLE`-not-`FORCE` tables seeded by an owner-authority migrator that `ENABLE`
+/// exempts, and v0.59's REPLICATE restore mode must stay byte-identical for non-owner. `FORCE`-ing
+/// those would break that model — so the sweep fires only under the owner posture.
+///
+/// Run as the superuser (or the table owner) on the **tenant** database. Idempotent: once every
+/// table is `FORCE`, the loop finds nothing. Everything is `pg_catalog`-qualified so a mutated
+/// `search_path` cannot redirect it. Empty for MySQL (no row-level security).
+pub fn force_rls_sweep_ddl(kind: ExternalSqlKind) -> Vec<String> {
+    match kind {
+        ExternalSqlKind::Postgres => vec![
+            "DO $$ DECLARE r record; BEGIN \
+             FOR r IN SELECT oid FROM pg_catalog.pg_class \
+             WHERE relkind = 'r' AND relrowsecurity AND NOT relforcerowsecurity LOOP \
+             EXECUTE pg_catalog.format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', \
+             r.oid::pg_catalog.regclass); \
+             END LOOP; END $$;"
+                .to_string(),
+        ],
         ExternalSqlKind::Mysql => Vec::new(),
     }
 }
@@ -771,6 +952,75 @@ pub fn grant_app_role_ddl(kind: ExternalSqlKind, role: &str, owner: &str) -> Vec
                      GRANT EXECUTE ON FUNCTIONS TO {role_id};"
                 ),
             ]
+        }
+        ExternalSqlKind::Mysql => Vec::new(),
+    }
+}
+
+/// Ordered, **idempotent** DDL that locks `CONNECT` on the **shared server's OWN init database**
+/// (the reserved `Shared` + default cell) down to only the principals that legitimately reach it —
+/// the belt-and-suspenders close of the Shared+default RLS review's INFO-1.
+///
+/// # The gap this closes (Postgres only)
+///
+/// Every per-tenant NON-default `Shared` database is created by [`provision_ddl`], which
+/// `REVOKE CONNECT … FROM PUBLIC` then admits only that tenant's own roles — so a stray cluster
+/// role can never reach it. The shared server's OWN default database, however, is created by the
+/// container image's `initdb`, which leaves Postgres's default everyone-in-`PUBLIC`-can-connect
+/// grant in place. A per-tenant cluster role (minted for some OTHER tenant's database) is a member
+/// of `PUBLIC`, so it CAN `CONNECT` to the default database even though nothing there is granted to
+/// it. That reads nothing today — there are no table grants, RLS binds the non-superuser app role,
+/// and PG ≥ 15 ships no `PUBLIC` `CREATE` on schema `public` — so it is defense-in-depth, not a live
+/// leak; but it is a gap in the isolation invariant the non-default path already enforces, so we run
+/// the SAME `REVOKE`-then-admit lockdown on the default database.
+///
+/// # Who legitimately connects (so nothing is locked out)
+///
+/// Exactly two principals reach the shared server's default database:
+/// - the **bootstrap superuser** (`POSTGRES_USER`) — it owns the cell and serves it when
+///   `rls_session` is off (and runs migrations); a `rolsuper` bypasses the `CONNECT` check
+///   regardless, but it is granted explicitly so the lockdown stays correct even if an operator
+///   image somehow initialized with a non-superuser bootstrap user;
+/// - when the cell opts into `rls_session`, the **STABLE non-superuser app role**
+///   ([`rls_app_role_name`]) the runtime is served as (it already holds its own `CONNECT` grant from
+///   [`ensure_login_role_ddl`]; re-asserted here so the lockdown is self-contained).
+///
+/// Per-tenant (non-default) roles connect to their OWN databases, NEVER this one, so they are
+/// deliberately NOT admitted here — blocking them is the whole point. Both legitimate principals are
+/// granted `CONNECT` BEFORE the `PUBLIC` revoke, so the revoke can never strip a live connector's
+/// access (and the superuser connection this DDL runs on is unaffected either way).
+///
+/// # MySQL
+///
+/// Empty. MySQL has no cluster-wide `CONNECT ON DATABASE` / `PUBLIC` grant — a user reaches a schema
+/// only through an explicit `db.*` grant — so there is no everyone-can-connect default on the shared
+/// server's init database to strip. The gap is Postgres-specific.
+pub fn shared_default_db_connect_lockdown_ddl(
+    kind: ExternalSqlKind,
+    database: &str,
+    superuser: &str,
+    rls_session: bool,
+) -> Vec<String> {
+    match kind {
+        ExternalSqlKind::Postgres => {
+            let db_id = quote_ident(kind, database);
+            let superuser_id = quote_ident(kind, superuser);
+            // Admit the legitimate connectors FIRST, THEN strip PUBLIC — so the revoke can never
+            // leave a live connector without CONNECT.
+            let mut stmts = vec![format!(
+                "GRANT CONNECT ON DATABASE {db_id} TO {superuser_id};"
+            )];
+            // The app role exists only when the cell opts into rls_session (provisioned by
+            // `provision_rls_app_role`); admit it so the serve-as-non-superuser runtime keeps
+            // CONNECT after the PUBLIC revoke.
+            if rls_session {
+                let app_role_id = quote_ident(kind, &rls_app_role_name(database));
+                stmts.push(format!(
+                    "GRANT CONNECT ON DATABASE {db_id} TO {app_role_id};"
+                ));
+            }
+            stmts.push(format!("REVOKE CONNECT ON DATABASE {db_id} FROM PUBLIC;"));
+            stmts
         }
         ExternalSqlKind::Mysql => Vec::new(),
     }
@@ -1662,6 +1912,33 @@ mod tests {
         assert!(!all.to_ascii_uppercase().contains("OWNER"));
     }
 
+    /// `rls_app_role_name` (the single-mode RLS app role) is a valid, bounded identifier,
+    /// DISTINCT from its base — even when the base equals the bootstrap superuser name
+    /// (`database == user == "postgres"`), the digest keeps them apart so the runtime app role can
+    /// never collide with the superuser it replaces.
+    #[test]
+    fn rls_app_role_name_is_bounded_and_distinct_from_base() {
+        let r = rls_app_role_name("postgres");
+        assert!(r.len() <= MAX_ROLE_IDENT_LEN, "over role cap: {r:?}");
+        assert_ne!(
+            r, "postgres",
+            "must differ from the bootstrap superuser name"
+        );
+        // Deterministic + injective over the database name (distinct DBs ⇒ distinct roles).
+        assert_eq!(r, rls_app_role_name("postgres"), "deterministic");
+        assert_ne!(
+            rls_app_role_name("appdb"),
+            rls_app_role_name("other"),
+            "distinct database names must yield distinct app roles"
+        );
+        // Valid identifier start (never digit-/pg_-leading; the superuser name `postgres` sanitizes
+        // but the digest makes it distinct).
+        assert!(
+            !r.starts_with("pg_") && !r.as_bytes()[0].is_ascii_digit(),
+            "valid identifier start: {r:?}"
+        );
+    }
+
     /// The MySQL path creates a locked `'<role>'@'%'` user with only `USAGE` (login, no
     /// schema rights), password quoted, and no database.
     #[test]
@@ -1853,6 +2130,82 @@ mod tests {
         assert!(!joined.contains(" deadbeef"), "unquoted password leaked");
     }
 
+    // ---- shared_default_db_connect_lockdown_ddl --------------------------
+
+    /// The INFO-1 lockdown on the shared server's OWN default DB: PUBLIC is stripped, the
+    /// superuser is re-admitted, the rls app role is re-admitted ONLY when the cell opts in, a
+    /// stray role is NEVER admitted, and every admit precedes the revoke (no lock-out window).
+    #[test]
+    fn shared_default_connect_lockdown_admits_only_legitimate_roles() {
+        // rls_session OFF: only the superuser is re-admitted, then PUBLIC is revoked. The rls app
+        // role (which does not exist on an un-opted cell) is never referenced.
+        let off = shared_default_db_connect_lockdown_ddl(
+            ExternalSqlKind::Postgres,
+            "shared_init_db",
+            "postgres",
+            false,
+        );
+        let joined = off.join("\n");
+        assert!(
+            joined.contains("GRANT CONNECT ON DATABASE \"shared_init_db\" TO \"postgres\""),
+            "the bootstrap superuser must keep CONNECT:\n{joined}"
+        );
+        assert!(
+            joined.contains("REVOKE CONNECT ON DATABASE \"shared_init_db\" FROM PUBLIC"),
+            "PUBLIC's default connect grant must be stripped:\n{joined}"
+        );
+        assert!(
+            !joined.contains("_rlsapp"),
+            "an un-opted cell must not reference the rls app role (it does not exist):\n{joined}"
+        );
+        // Ordering: the superuser is admitted BEFORE PUBLIC is revoked (no lock-out window).
+        let idx = |n: &str| off.iter().position(|s| s.contains(n)).unwrap();
+        assert!(
+            idx("GRANT CONNECT") < idx("REVOKE CONNECT"),
+            "every admit must precede the PUBLIC revoke:\n{joined}"
+        );
+
+        // rls_session ON: the superuser AND the STABLE app role are both re-admitted before the
+        // PUBLIC revoke, so the serve-as-non-superuser runtime keeps CONNECT.
+        let on = shared_default_db_connect_lockdown_ddl(
+            ExternalSqlKind::Postgres,
+            "shared_init_db",
+            "postgres",
+            true,
+        );
+        let joined_on = on.join("\n");
+        let app_role = rls_app_role_name("shared_init_db");
+        assert!(
+            joined_on.contains(&format!(
+                "GRANT CONNECT ON DATABASE \"shared_init_db\" TO \"{app_role}\""
+            )),
+            "the opted-in cell must re-admit the rls app role:\n{joined_on}"
+        );
+        // Both admits precede the single revoke, which is last.
+        assert_eq!(
+            on.last().map(String::as_str),
+            Some("REVOKE CONNECT ON DATABASE \"shared_init_db\" FROM PUBLIC;"),
+            "the PUBLIC revoke must be the final statement:\n{joined_on}"
+        );
+        assert_eq!(
+            on.iter().filter(|s| s.contains("REVOKE CONNECT")).count(),
+            1,
+            "exactly one PUBLIC revoke:\n{joined_on}"
+        );
+
+        // MySQL has no PUBLIC-connect default to strip → empty (no lockdown emitted).
+        assert!(
+            shared_default_db_connect_lockdown_ddl(
+                ExternalSqlKind::Mysql,
+                "shared_init_db",
+                "root",
+                true,
+            )
+            .is_empty(),
+            "MySQL emits no CONNECT lockdown (no PUBLIC-connect default exists)"
+        );
+    }
+
     // ---- deprovision_ddl / rotate_ddl ------------------------------------
 
     /// Deprovision uses IF EXISTS guards on both engines.
@@ -1919,6 +2272,52 @@ mod tests {
             "soft delete must not DROP the database:\n{joined}"
         );
         assert!(!joined.to_ascii_uppercase().contains("DROP ROLE"));
+    }
+
+    /// [`bounded_aside_db_name`]: a SHORT base is byte-identical to the naive join; a base AT the
+    /// 63-byte cap is bounded by truncating the PREFIX while keeping the FULL `{marker}{suffix}`
+    /// tail — so the result is ≤ 63 bytes AND distinct from the base (the collapse-to-live fix).
+    #[test]
+    fn bounded_aside_db_name_prevents_the_collapse() {
+        // Short: unchanged.
+        assert_eq!(
+            bounded_aside_db_name("appdb_acme", "__deleted_", "1700000000"),
+            "appdb_acme__deleted_1700000000",
+        );
+        // A base already AT the 63-byte cap — exactly what `tenant_db_name` can produce for a long
+        // tenant. The naive `format!("{base}__deleted_{ts}")` would be > 63 bytes; Postgres would
+        // truncate it back to its first 63 bytes = the base itself, so `ALTER DATABASE base RENAME
+        // TO <that>` renames the db to ITSELF → `database "base" already exists`. The bounded name
+        // must avoid that.
+        let base = tenant_db_name(
+            "appdb",
+            &sanitize_ident("a-very-long-tenant-project-name-xyz"),
+        );
+        assert_eq!(
+            base.len(),
+            MAX_IDENT_LEN,
+            "precondition: base is at the cap"
+        );
+        let aside = bounded_aside_db_name(&base, "__deleted_", "1700000000");
+        assert!(
+            aside.len() <= PG_NAMEDATALEN_MINUS_1,
+            "aside must fit NAMEDATALEN, got {} bytes: {aside}",
+            aside.len()
+        );
+        assert!(
+            aside.ends_with("__deleted_1700000000"),
+            "the distinguisher tail must be preserved intact: {aside}"
+        );
+        assert_ne!(
+            aside, base,
+            "the aside must never collapse back to the live name"
+        );
+        // Distinct per suffix (never collides across deletes).
+        let other = bounded_aside_db_name(&base, "__deleted_", "1700000099");
+        assert_ne!(
+            aside, other,
+            "distinct timestamps give distinct aside names"
+        );
     }
 
     /// Recovery reverses the soft delete: rename back to the original + re-enable
@@ -2301,6 +2700,31 @@ mod tests {
         );
         assert_eq!(off, on, "RLS fencing must be a no-op on MySQL provision");
         assert!(force_rls_event_trigger_ddl(ExternalSqlKind::Mysql, "appdb_acme_owner").is_empty());
+    }
+
+    /// The retroactive FORCE-sweep (Security FINDING 1): Postgres emits a single idempotent DO block
+    /// that FORCEs every `ENABLE`-not-`FORCE` table (fully `pg_catalog`-qualified so a mutated
+    /// search_path can't redirect it); MySQL is a no-op. The count-query constant targets exactly
+    /// the `relrowsecurity AND NOT relforcerowsecurity` population the sweep clears.
+    #[test]
+    fn force_rls_sweep_is_postgres_only_and_pg_catalog_qualified() {
+        assert!(force_rls_sweep_ddl(ExternalSqlKind::Mysql).is_empty());
+        let pg = force_rls_sweep_ddl(ExternalSqlKind::Postgres);
+        assert_eq!(pg.len(), 1, "a single DO-block sweep statement");
+        let s = &pg[0];
+        assert!(s.contains("FORCE ROW LEVEL SECURITY"), "it FORCEs tables");
+        assert!(
+            s.contains("relrowsecurity AND NOT relforcerowsecurity"),
+            "it targets exactly the ENABLE-not-FORCE population"
+        );
+        assert!(
+            s.contains("pg_catalog.pg_class") && s.contains("pg_catalog.format"),
+            "fully pg_catalog-qualified against search_path redirection: {s}"
+        );
+        assert!(
+            RLS_ENABLE_NOT_FORCE_COUNT_SQL.contains("relrowsecurity AND NOT relforcerowsecurity"),
+            "the assert backstop counts the same ENABLE-not-FORCE population"
+        );
     }
 
     fn tenant_fencing() -> RlsFencing {

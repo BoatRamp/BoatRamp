@@ -109,8 +109,17 @@ impl SecurityProfile {
                 allow_guest_self_egress: true,
                 allow_guest_egress_extra_ca: false,
                 allow_guest_tcp_egress: false,
+                // A new egress surface (BR-REQ-2): off under multi-tenant until the operator opts in.
+                allow_guest_dynamic_egress: false,
                 allow_guest_tcp_listener: false,
+                allow_guest_egress_register: false,
+                // A new durable surface + guest-facing WIT (PLAN-run-streaming P1): OFF under
+                // multi-tenant until the operator opts in (a Security review gates the default).
+                allow_guest_run_streaming: false,
                 allow_guest_dns_publish: false,
+                // A new, security-sensitive runtime zone-credential surface (cap-req #31): OFF under
+                // multi-tenant until the operator opts in. Its own Security review gates the default.
+                allow_guest_dynamic_dns_publish: false,
                 // A multi-tenant guest may NOT delegate a sub-zone NS to any nameserver (MEDIUM-3).
                 guest_dns_publish_ns: GuestDnsPublishNs::None,
                 max_handler_blob_bytes: MT_MAX_BLOB,
@@ -125,6 +134,7 @@ impl SecurityProfile {
                 ratelimit_fail_open: false,
                 allow_implicit_routing: false,
                 require_pop: false,
+                require_channel_bound_tokens: false,
                 require_domain_verification: true,
                 allow_env_secret_refs: false,
                 allow_guest_email: false,
@@ -146,10 +156,20 @@ impl SecurityProfile {
                 allow_guest_self_egress: true,
                 allow_guest_egress_extra_ca: true,
                 allow_guest_tcp_egress: true,
+                allow_guest_dynamic_egress: true,
                 allow_guest_tcp_listener: true,
                 // A new, security-sensitive zone-write surface: OFF even on single-tenant until the
                 // operator opts in explicitly (its Security review gates the broader default).
+                allow_guest_egress_register: false,
+                // A new durable surface + guest-facing WIT (PLAN-run-streaming P1): OFF even on
+                // single-tenant until the operator opts in explicitly (Security review gates it).
+                allow_guest_run_streaming: false,
                 allow_guest_dns_publish: false,
+                // The RUNTIME per-tenant zone-credential path (cap-req #31): ON under single-tenant —
+                // the one tenant supplies its OWN provider token for its OWN zone (still fenced by the
+                // per-component `dynamic_dns_zones` allowlist + the host-sealed store). An operator can
+                // still override it off. (Distinct from the operator serve-static path above.)
+                allow_guest_dynamic_dns_publish: true,
                 // A single operator who owns every site may delegate a sub-zone NS, but only to a
                 // nameserver on the per-grant allowlist (never an arbitrary target) — MEDIUM-3.
                 guest_dns_publish_ns: GuestDnsPublishNs::Allowlist,
@@ -165,6 +185,7 @@ impl SecurityProfile {
                 ratelimit_fail_open: false,
                 allow_implicit_routing: true,
                 require_pop: false,
+                require_channel_bound_tokens: false,
                 require_domain_verification: true,
                 allow_env_secret_refs: true,
                 allow_guest_email: true,
@@ -186,10 +207,18 @@ impl SecurityProfile {
                 allow_guest_self_egress: true,
                 allow_guest_egress_extra_ca: true,
                 allow_guest_tcp_egress: true,
+                allow_guest_dynamic_egress: true,
                 allow_guest_tcp_listener: true,
                 // Off even under dev — a guest `dns-publish` would mutate REAL external DNS (the
                 // provider credential is real); an operator opts in explicitly.
+                allow_guest_egress_register: false,
+                // A new durable surface + guest-facing WIT (PLAN-run-streaming P1): OFF even under dev
+                // until the operator opts in explicitly (Security review gates the broader default).
+                allow_guest_run_streaming: false,
                 allow_guest_dns_publish: false,
+                // The RUNTIME per-tenant zone-credential path (cap-req #31): ON under dev (the dev
+                // operator supplies its own token for its own zone; still allowlist- + seal-fenced).
+                allow_guest_dynamic_dns_publish: true,
                 // Dev is loopback-loose: once an operator opts `dns-publish` on, a sub-zone NS may
                 // delegate to any target (MEDIUM-3). The apex-NS guardrail still applies.
                 guest_dns_publish_ns: GuestDnsPublishNs::Any,
@@ -205,6 +234,7 @@ impl SecurityProfile {
                 ratelimit_fail_open: true,
                 allow_implicit_routing: true,
                 require_pop: false,
+                require_channel_bound_tokens: false,
                 // Dev serves arbitrary test hosts locally; the gate is off.
                 require_domain_verification: false,
                 allow_env_secret_refs: true,
@@ -288,6 +318,29 @@ pub struct PostureOverrides {
     /// Off under `multi-tenant`; on under `single-tenant`/`dev`. See
     /// [`SecurityPosture::allow_guest_tcp_egress`].
     pub allow_guest_tcp_egress: Option<bool>,
+    /// Permit a guest's host-mediated `tcp-egress` dial to a **runtime-resolved host** validated
+    /// against a per-component, host-authoritative `dynamic_egress_hosts` allowlist (BR-REQ-2).
+    /// Off under `multi-tenant` (a new egress surface — operator opts in); on under
+    /// `single-tenant`/`dev`. INDEPENDENT of [`allow_guest_tcp_egress`](Self::allow_guest_tcp_egress):
+    /// the dynamic path validates the guest-supplied HOSTNAME against a host-authoritative glob
+    /// allowlist (not the static IP list), is HTTPS-only (the implicit-TLS `connect-tls` dial only),
+    /// and keeps every existing egress guard (SSRF floor + the one-shot DNS-rebind choke). See
+    /// [`SecurityPosture::allow_guest_dynamic_egress`].
+    pub allow_guest_dynamic_egress: Option<bool>,
+    /// Permit a **guest** to SELF-REGISTER its OWN workload's runtime egress overlay via the
+    /// host-mediated `egress-register` capability (PLAN-egress-runtime-authz #12, Surface 2) — the
+    /// guest-facing analogue of the control-plane `HandlerPolicy·Write` overlay edit. **Off** in every
+    /// built-in profile (a new write surface onto the egress overlay — an operator opts in). The host
+    /// scopes every write to the guest's OWN per-workload key (it can never set another workload's
+    /// egress), validates each entry's grammar + the SSRF floor at register, and the UNCHANGED
+    /// dial-time floor stays authoritative. See [`SecurityPosture::allow_guest_egress_register`].
+    pub allow_guest_egress_register: Option<bool>,
+    /// Permit a **guest** to use the durable **run** capability (PLAN-run-streaming P1): create /
+    /// emit-to / attach-to / cancel a correlation-scoped, resumable run event stream. **Off** in every
+    /// built-in profile (a new durable surface + guest-facing WIT — an operator opts in). Each run is
+    /// fenced to the guest's OWN resolved tenant + project (the guest names only a `run-id`). See
+    /// [`SecurityPosture::allow_guest_run_streaming`].
+    pub allow_guest_run_streaming: Option<bool>,
     /// Permit host-owned inbound-TCP **listeners** to dispatch an accepted connection to a guest.
     /// Off under `multi-tenant`; on under `single-tenant`/`dev`. Independent of
     /// `allow_guest_tcp_egress` (inbound ≠ outbound). See
@@ -298,6 +351,12 @@ pub struct PostureOverrides {
     /// zone-write surface; an operator opts in explicitly. Independent of the egress knobs (DNS write
     /// is a distinct authority). See [`SecurityPosture::allow_guest_dns_publish`].
     pub allow_guest_dns_publish: Option<bool>,
+    /// Permit a **guest** to register a RUNTIME, host-sealed, per-tenant DNS-write credential and route
+    /// `dns-publish` writes through it (cap-req #31) — the dynamic analogue of the operator serve-static
+    /// `dns_providers` registry. **Off** under `multi-tenant`, **on** under `single-tenant`/`dev`.
+    /// INDEPENDENT of [`allow_guest_dns_publish`](Self::allow_guest_dns_publish) (which gates the
+    /// operator serve-static path). See [`SecurityPosture::allow_guest_dynamic_dns_publish`].
+    pub allow_guest_dynamic_dns_publish: Option<bool>,
     /// Posture for a guest's **sub-zone `NS` delegation** via `dns-publish` (Security review MEDIUM-3):
     /// `none` (refuse all sub-zone NS), `allowlist` (only an NS target on the per-grant
     /// `dns_publish_ns_targets` allowlist), or `any` (today's behavior). See
@@ -353,6 +412,17 @@ pub struct PostureOverrides {
     /// (a `cnf` token *always* requires a proof regardless — this knob additionally
     /// bans plain bearer tokens fleet-wide, so a leaked bearer alone is inert).
     pub require_pop: Option<bool>,
+    /// Require **every** control-plane token to be **channel-bound**: presented over
+    /// a mutual-RPK TLS channel whose client key equals the token's terminal holder
+    /// (`cnf`). The TLS 1.3 handshake proves possession of that key continuously, and
+    /// the auth middleware asserts the presented client key == `cnf`, so a captured
+    /// token cannot be replayed on another channel or off-channel (a stolen bearer is
+    /// inert without the holder's private key). Off by default (bearer semantics
+    /// preserved); when on, a plain (non-`cnf`) token and a token presented without a
+    /// matching channel key are both refused — no downgrade to an unbound bearer.
+    /// Requires `--tls rpk` with channel binding on the listener (RFC 7250 client
+    /// auth); see the bootstrap-TLS how-to.
+    pub require_channel_bound_tokens: Option<bool>,
     /// Refuse to serve a non-local `Host` that isn't a verified, attached
     /// virtualhost (serve the pending page instead). On under multi-/single-tenant.
     /// Setting `false` here (file + restart) disables the gate fleet-wide; a single
@@ -523,14 +593,34 @@ impl SecurityConfig {
             o.allow_guest_tcp_egress.is_some(),
         );
         row(
+            "allow_guest_dynamic_egress",
+            p.allow_guest_dynamic_egress.to_string(),
+            o.allow_guest_dynamic_egress.is_some(),
+        );
+        row(
             "allow_guest_tcp_listener",
             p.allow_guest_tcp_listener.to_string(),
             o.allow_guest_tcp_listener.is_some(),
         );
         row(
+            "allow_guest_egress_register",
+            p.allow_guest_egress_register.to_string(),
+            o.allow_guest_egress_register.is_some(),
+        );
+        row(
+            "allow_guest_run_streaming",
+            p.allow_guest_run_streaming.to_string(),
+            o.allow_guest_run_streaming.is_some(),
+        );
+        row(
             "allow_guest_dns_publish",
             p.allow_guest_dns_publish.to_string(),
             o.allow_guest_dns_publish.is_some(),
+        );
+        row(
+            "allow_guest_dynamic_dns_publish",
+            p.allow_guest_dynamic_dns_publish.to_string(),
+            o.allow_guest_dynamic_dns_publish.is_some(),
         );
         row(
             "guest_dns_publish_ns",
@@ -596,6 +686,11 @@ impl SecurityConfig {
             "require_pop",
             p.require_pop.to_string(),
             o.require_pop.is_some(),
+        );
+        row(
+            "require_channel_bound_tokens",
+            p.require_channel_bound_tokens.to_string(),
+            o.require_channel_bound_tokens.is_some(),
         );
         row(
             "allow_env_secret_refs",
@@ -700,6 +795,24 @@ pub struct SecurityPosture {
     /// unless [`allow_guest_private_egress`](Self::allow_guest_private_egress) is separately on. Any
     /// single wiring omission fails CLOSED.
     pub allow_guest_tcp_egress: bool,
+    /// Permit a **guest**'s host-mediated `tcp-egress` dial to a **runtime-resolved host** that is
+    /// validated against its per-component, host-authoritative `dynamic_egress_hosts` allowlist
+    /// (BR-REQ-2, the dynamic-allowlisted-egress capability). This is the runtime-host counterpart to
+    /// [`allow_guest_tcp_egress`](Self::allow_guest_tcp_egress)'s static deploy-time IP/CIDR/domain
+    /// list: instead of matching a resolved peer IP against a fixed deploy list, it matches the
+    /// guest-SUPPLIED HOSTNAME (resolved at runtime from the guest's own per-tenant config, e.g. a
+    /// per-tenant OIDC issuer) against an operator-authored host-glob allowlist (`*.okta.com:443`,
+    /// `oauth2.googleapis.com:443`). It is deliberately MORE constrained than the static path: it is
+    /// **HTTPS-only** (consulted ONLY on the implicit-TLS `connect-tls` dial — a `connect-plaintext`
+    /// dial never uses it), it keeps the **SSRF floor** (every resolved address must be globally
+    /// routable unless [`allow_guest_private_egress`](Self::allow_guest_private_egress) is on) and the
+    /// **one-shot DNS-rebind choke** (resolve once, gate each pinned candidate, connect only to a
+    /// pinned address). **Empty `dynamic_egress_hosts` ⇒ deny-all** (fail-closed). Off under
+    /// `multi-tenant` (a new egress surface — the operator opts in explicitly), on under
+    /// `single-tenant`/`dev`. INDEPENDENT of `allow_guest_tcp_egress` (a fleet may enable the
+    /// hostname-allowlisted dynamic path while keeping the raw-IP static path off). Any single wiring
+    /// omission fails CLOSED.
+    pub allow_guest_dynamic_egress: bool,
     /// Permit host-owned inbound-TCP **listeners** (`[serve.listeners.<name>]`) to dispatch an
     /// accepted connection to a guest `tcp-connection-handler` (`PLAN-handler-tcp-inbound`). Off under
     /// `multi-tenant` (deny-by-default: a new, unproven surface — an untrusted site writer would
@@ -723,6 +836,39 @@ pub struct SecurityPosture {
     /// default even on `single-tenant`/`dev` — an operator opts in explicitly. INDEPENDENT of every
     /// egress knob (DNS write is a distinct authority). Any single wiring omission fails CLOSED.
     pub allow_guest_dns_publish: bool,
+    /// Permit a **guest** to SELF-REGISTER its OWN workload's runtime egress overlay via the
+    /// host-mediated `egress-register` capability (PLAN-egress-runtime-authz #12, Surface 2). `false`
+    /// (every built-in profile) makes the `EgressRegisterHost` binding fail-closed to `access-denied`
+    /// for every call, regardless of grant. `true` lets a GRANTED component REPLACE-SET the `host:port`s
+    /// its OWN workload may dial — written to the SAME `handlers.egress_allow` overlay the control-plane
+    /// `HandlerPolicy·Write` PUT edits — host-scoped to the guest's own per-workload key (never another
+    /// workload's), grammar- + SSRF-floor-validated at register, and still held by the UNCHANGED
+    /// dial-time `is_global_ip` floor. A new write surface, so OFF by default even on
+    /// `single-tenant`/`dev` — an operator opts in explicitly. Any single wiring omission fails CLOSED.
+    pub allow_guest_egress_register: bool,
+    /// Permit a **guest** to use the durable **run** capability — create / emit-to / attach-to / cancel
+    /// a correlation-scoped, resumable run event stream on the v0.74 consumer-delivery core
+    /// (PLAN-run-streaming P1). `false` (every built-in profile) makes the `RunHost` binding fail-closed
+    /// to `access-denied` for every run op, regardless of grant. `true` lets a GRANTED component drive
+    /// runs — still fenced to the guest's OWN resolved tenant + project (the host composes the per-run
+    /// topic key; the guest supplies only a `run-id`, so it can never reach another tenant's run). A new
+    /// durable surface + guest-facing WIT, so OFF by default even on `single-tenant`/`dev` — an operator
+    /// opts in explicitly (and a Security review gates the broader default). Any single wiring omission
+    /// fails CLOSED.
+    pub allow_guest_run_streaming: bool,
+    /// Permit a **guest** to register a RUNTIME, host-sealed, per-tenant DNS-write credential and route
+    /// `dns-publish` writes through it (cap-req #31): the tenant connects its OWN zone with its OWN
+    /// provider API token; the host SEALS the token (the `[secrets]` key envelope), holds it keyed to
+    /// the resolved `(project, tenant)`, and routes a write whose name falls under a registered
+    /// `zone-root` to it — the token is NEVER returned to the guest. This is the dynamic analogue of the
+    /// operator serve-static `dns_providers` registry. `false` makes every `register`/`unregister`
+    /// `access-denied` and keeps every record on the operator serve-static path. **Off** under
+    /// `multi-tenant` (a new, security-sensitive surface — the operator opts in), **on** under
+    /// `single-tenant`/`dev`. Still fenced by the per-component `dynamic_dns_zones` allowlist (empty ⇒
+    /// deny-all) + the sealed per-tenant store. INDEPENDENT of
+    /// [`allow_guest_dns_publish`](Self::allow_guest_dns_publish). Any single wiring omission fails
+    /// CLOSED.
+    pub allow_guest_dynamic_dns_publish: bool,
     /// The posture governing a guest's **sub-zone `NS` delegation** via `dns-publish` (Security review
     /// MEDIUM-3, cap-req #24). A sub-zone NS hands a subtree to an arbitrary nameserver — a persistent,
     /// post-revocation, unaudited authority handoff — so it is gated SEPARATELY from the own-name
@@ -764,6 +910,13 @@ pub struct SecurityPosture {
     /// Require every control-plane token to be `cnf`-bound and PoP-proven
     /// (fleet-wide holder-key enforcement). Off by default.
     pub require_pop: bool,
+    /// Require every control-plane token to be **channel-bound** to its holder
+    /// (`cnf`) key over mutual-RPK TLS — the presented TLS client key must equal the
+    /// token's terminal `cnf`, binding the bearer to the channel (a captured token is
+    /// inert off-channel). Off by default; when on, a plain (non-`cnf`) token or a
+    /// missing/mismatched channel key is refused (no downgrade). Needs `--tls rpk`
+    /// with channel binding enabled on the listener.
+    pub require_channel_bound_tokens: bool,
     /// Refuse to serve a **non-local** `Host` that is not a verified, attached
     /// virtualhost — the request gets the "verification pending" holding page
     /// instead of any `default_site`/implicit fallback. On under multi-/single-
@@ -899,11 +1052,23 @@ fn apply(mut base: SecurityPosture, o: &PostureOverrides) -> SecurityPosture {
     if let Some(v) = o.allow_guest_tcp_egress {
         base.allow_guest_tcp_egress = v;
     }
+    if let Some(v) = o.allow_guest_dynamic_egress {
+        base.allow_guest_dynamic_egress = v;
+    }
     if let Some(v) = o.allow_guest_tcp_listener {
         base.allow_guest_tcp_listener = v;
     }
+    if let Some(v) = o.allow_guest_egress_register {
+        base.allow_guest_egress_register = v;
+    }
+    if let Some(v) = o.allow_guest_run_streaming {
+        base.allow_guest_run_streaming = v;
+    }
     if let Some(v) = o.allow_guest_dns_publish {
         base.allow_guest_dns_publish = v;
+    }
+    if let Some(v) = o.allow_guest_dynamic_dns_publish {
+        base.allow_guest_dynamic_dns_publish = v;
     }
     if let Some(v) = o.guest_dns_publish_ns {
         base.guest_dns_publish_ns = v;
@@ -943,6 +1108,9 @@ fn apply(mut base: SecurityPosture, o: &PostureOverrides) -> SecurityPosture {
     }
     if let Some(v) = o.require_pop {
         base.require_pop = v;
+    }
+    if let Some(v) = o.require_channel_bound_tokens {
+        base.require_channel_bound_tokens = v;
     }
     if let Some(v) = o.require_domain_verification {
         base.require_domain_verification = v;
@@ -1057,6 +1225,7 @@ mod tests {
         assert!(!p.ratelimit_fail_open);
         assert!(!p.allow_implicit_routing);
         assert!(!p.require_pop);
+        assert!(!p.require_channel_bound_tokens);
         // Bare/`env:` secret refs read the operator namespace → off under multi-tenant.
         assert!(!p.allow_env_secret_refs);
         assert_eq!(p.max_upload_bytes, MT_MAX_UPLOAD);
@@ -1262,6 +1431,36 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("require_pop") && l.contains("true") && l.contains("override"))
         );
+    }
+
+    #[test]
+    fn require_channel_bound_tokens_defaults_off_everywhere_and_overrides() {
+        // Off in every built-in preset (bearer semantics preserved unless opted in).
+        for profile in [
+            SecurityProfile::MultiTenant,
+            SecurityProfile::SingleTenant,
+            SecurityProfile::Dev,
+        ] {
+            assert!(
+                !profile.preset().require_channel_bound_tokens,
+                "{}",
+                profile.as_str()
+            );
+        }
+        // An explicit override turns fleet-wide channel binding on.
+        let cfg = SecurityConfig {
+            overrides: PostureOverrides {
+                require_channel_bound_tokens: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(cfg.resolve().unwrap().require_channel_bound_tokens);
+        assert!(cfg.explain().unwrap().lines().any(|l| {
+            l.contains("require_channel_bound_tokens")
+                && l.contains("true")
+                && l.contains("override")
+        }));
     }
 
     #[test]

@@ -187,8 +187,15 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     let max_component_bytes = options.posture.max_component_bytes;
     let allow_guest_private_egress = options.posture.allow_guest_private_egress;
     let allow_guest_tcp_egress = options.posture.allow_guest_tcp_egress;
+    let allow_guest_dynamic_egress = options.posture.allow_guest_dynamic_egress;
     let allow_guest_tcp_listener = options.posture.allow_guest_tcp_listener;
     let allow_guest_dns_publish = options.posture.allow_guest_dns_publish;
+    // The guest `egress-register` self-register posture (PLAN-egress-runtime-authz #12 Surface 2).
+    let allow_guest_egress_register = options.posture.allow_guest_egress_register;
+    // The durable RUN posture (PLAN-run-streaming P1).
+    let allow_guest_run_streaming = options.posture.allow_guest_run_streaming;
+    // The RUNTIME per-tenant DNS-credential posture (cap-req #31).
+    let allow_guest_dynamic_dns_publish = options.posture.allow_guest_dynamic_dns_publish;
     // Sub-zone `NS` delegation posture (Security review MEDIUM-3); mapped onto the handler-engine enum
     // inside `build_handler_runtime` (which owns both crates).
     let guest_dns_publish_ns = options.posture.guest_dns_publish_ns;
@@ -241,6 +248,17 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // closed with a clear 501 and the guest binding is not built.
     let tenant_secret_store = secrets_envelope.clone().map(|envelope| {
         Arc::new(boatramp_core::secret_store::TenantSecretStore::new(
+            secrets_kv.clone(),
+            envelope,
+        ))
+    });
+    // The per-TENANT sealed DNS-zone CREDENTIAL store (cap-req #31), sealed with the SAME `[secrets]`
+    // envelope and routed through the SAME `CheckpointKv` (an irreplaceable sealed token). Backs the
+    // runtime guest `dns-publish` register/route/unregister path (installed into the server's runtime
+    // source below, when the `dns-publish` feature is compiled). `None` when no envelope is configured,
+    // so the runtime path is fail-closed (every register is `access-denied`).
+    let dns_cred_store = secrets_envelope.clone().map(|envelope| {
+        Arc::new(boatramp_core::secret_store::TenantDnsCredStore::new(
             secrets_kv.clone(),
             envelope,
         ))
@@ -315,8 +333,12 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         max_component_bytes,
         allow_guest_private_egress,
         allow_guest_tcp_egress,
+        allow_guest_dynamic_egress,
         allow_guest_tcp_listener,
         allow_guest_dns_publish,
+        allow_guest_egress_register,
+        allow_guest_run_streaming,
+        allow_guest_dynamic_dns_publish,
         guest_dns_publish_ns,
         self_egress_addrs,
         guest_egress_extra_roots,
@@ -353,6 +375,15 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     #[cfg(feature = "handlers")]
     if let Some(store) = tenant_secret_store.clone() {
         handlers.set_tenant_secret_store(store);
+    }
+    // Hand the runtime the per-tenant DNS-zone CREDENTIAL store `Arc` (cap-req #31), so it installs the
+    // runtime `dns-publish` credential source (store + an acme-backed provider factory) into the serve
+    // binding seam. Unset when no `[secrets]` envelope, so the runtime register/route path stays
+    // fail-closed (`access-denied`). Handlers-gated like `set_tenant_secret_store`; a no-op when the
+    // `dns-publish` feature is not compiled.
+    #[cfg(feature = "handlers")]
+    if let Some(store) = dns_cred_store.clone() {
+        handlers.set_dns_cred_store(store);
     }
     // Record the node data directory so the node-health endpoint can report `/data` filesystem
     // headroom (a node-health-alerting request — the disk-full incident signal).
@@ -757,6 +788,11 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // moves the original.
     #[cfg(feature = "project-export")]
     let export_envelope = secrets_envelope.clone();
+    // U14: a clone for the cross-node snapshot store's seal envelope, captured BEFORE
+    // `secrets_envelope` is moved into the managed-DB resolver below. Used in the
+    // handlers-gated snapshot-store wiring further down.
+    #[cfg(feature = "handlers")]
+    let snapshot_envelope = secrets_envelope.clone();
     // Build the managed-DB server-init credential injector whenever a secrets envelope is
     // present — NOT only when the node-static `[databases]` map is non-empty. A turnkey,
     // ENV-configured node with EMPTY node-static `[databases]` still has APPLIED managed dbs
@@ -930,9 +966,17 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     let operator_sql: Option<Arc<dyn boatramp_core::sql::OperatorSql>> = None;
 
     // Tenant-deprovision capability (drop a deleted tenant's managed DB/role/sealed
-    // credential on project/site delete). Wired only when a compute-backed managed
-    // database + a secrets envelope are both present — same gating as operator_sql,
-    // plus the envelope requirement (it must seal/unseal per-tenant credentials).
+    // credential on project/site delete). Wired whenever a secrets envelope is present (it must
+    // seal/unseal per-tenant credentials) + a sqlx engine is compiled in. UNLIKE operator_sql it is
+    // NOT gated on `!sql.databases.is_empty()`: a node that serves managed DBs ONLY through the
+    // per-project declarative front door (`db ensure` / `project sync`, which store the binding at
+    // `project/<proj>/database/<name>`, never in the node-static map) has an EMPTY node-static
+    // `databases` map — gating on it left the deprovisioner `None`, so a declared tenant DB was
+    // NEVER deprovisioned on delete (orphaned on `project rm`). Matches the `managed_db_declare`
+    // wiring (the provisioning side), so provision + deprovision are gated identically. The
+    // node-static map (possibly empty) is still threaded so a node-static per-tenant binding is
+    // deprovisioned too; the deprovisioner ALSO enumerates the deleted project's OWN declared
+    // databases via the `DeployStore`.
     // The soft-delete grace window for a Shared-Postgres managed tenant
     // (`handlers.bindings.sql.deprovision_grace_secs`, env-settable). Default 7 days;
     // `0` disables the soft path (immediate hard drop). Threaded to the deprovisioner
@@ -946,19 +990,24 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         .and_then(|sql| sql.deprovision_grace_secs)
         .unwrap_or(crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS);
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
-    let tenant_deprovisioner: Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>> = config
-        .handlers
-        .as_ref()
-        .and_then(|h| h.bindings.sql.as_ref())
-        .filter(|sql| !sql.databases.is_empty())
-        .zip(deprovision_envelope)
-        .map(|(sql, envelope)| {
+    let tenant_deprovisioner: Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>> =
+        deprovision_envelope.map(|envelope| {
+            let static_dbs = config
+                .handlers
+                .as_ref()
+                .and_then(|h| h.bindings.sql.as_ref())
+                .map(|sql| sql.databases.clone())
+                .unwrap_or_default();
             Arc::new(crate::tenant_sql::NodeTenantDeprovisioner::new(
                 deploy.clone(),
                 kv.clone(),
                 envelope,
-                sql.databases.clone(),
+                static_dbs,
                 deprovision_grace_secs,
+                // A project/site delete reclaims a Single tenant's data volume too — hand
+                // it a clone of the backend registry (cloned before the reconcile loop
+                // consumes the original below).
+                compute_backends.clone(),
             )) as Arc<_>
         });
     #[cfg(not(any(feature = "sql-postgres", feature = "sql-mysql")))]
@@ -1066,17 +1115,102 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             .with_dynamic_cred_sweeper(reaper_dynamic_cred_sweeper),
     );
 
+    // The NODE-scope operator backend policy: the posture-derived base (isolation stance)
+    // with the `[compute.policy]` allow/forbid/prefer overlaid (v0.67.0). `None` ⇒ the base
+    // alone (today's behavior). Composed per-project inside the reconcile.
+    let node_backend_policy = {
+        let base =
+            boatramp_core::compute::BackendPolicy::from_shared_kernel_allowed(allow_shared_kernel);
+        match config.compute.as_ref().and_then(|c| c.policy.as_ref()) {
+            Some(p) => p.to_backend_policy(base),
+            None => base,
+        }
+    };
+
+    // Operator-tunable bin-packing floor: the conservative reservation the cumulative pre-pass
+    // charges a RUNNING replica whose own/workload spec can't be resolved (never zero, to avoid
+    // re-opening over-subscription). Defaults to the built-in 1 vCPU + 1 GiB floor; an operator
+    // raises either dimension via `[compute].unresolved_reservation_{vcpus,mib}` when their
+    // genuinely-orphaned replicas legitimately run larger. Operator-scope (node config), never
+    // tenant-settable.
+    let compute_binpack_tuning = {
+        let default = boatramp_core::compute::BinPackTuning::default();
+        match config.compute.as_ref() {
+            Some(c) => boatramp_core::compute::BinPackTuning {
+                unresolved_reservation: boatramp_core::compute::Reservation {
+                    vcpus: c
+                        .unresolved_reservation_vcpus
+                        .unwrap_or(default.unresolved_reservation.vcpus),
+                    mem_mib: c
+                        .unresolved_reservation_mib
+                        .unwrap_or(default.unresolved_reservation.mem_mib),
+                },
+            },
+            None => default,
+        }
+    };
+
+    // U14 cross-node scale-to-zero: when the operator opts in (`[compute]
+    // cross_node_scale_to_zero`), wire a tenant-scoped snapshot store over the SAME
+    // per-project blob backends the handler `blobstore` binding resolves through, so a
+    // parked replica's snapshot is exported to the project's OWN backend under a
+    // project-scoped key and can be fetched + restored on a different node. `None` (default)
+    // keeps scale-to-zero strictly same-node (the snapshot never leaves the home node).
+    let snapshot_store: Option<Arc<dyn boatramp_core::compute::SnapshotStore>> = {
+        #[cfg(feature = "handlers")]
+        {
+            if config
+                .compute
+                .as_ref()
+                .is_some_and(|c| c.cross_node_scale_to_zero)
+            {
+                match handlers.blob_backends() {
+                    Some(blob_backends) => {
+                        // Seal exported snapshots under the node's secrets envelope (the
+                        // cluster-shared key — the same one that seals portable tenant secrets,
+                        // so a resume node can verify). `None` ⇒ unsealed (prefix-confinement
+                        // only), warned per import.
+                        let store: Arc<dyn boatramp_core::compute::SnapshotStore> =
+                            Arc::new(crate::compute_snapshot_store::BlobSnapshotStore::new(
+                                blob_backends,
+                                snapshot_envelope.clone(),
+                            ));
+                        Some(store)
+                    }
+                    None => {
+                        tracing::warn!(
+                            "compute.cross_node_scale_to_zero is set but no blob backend is \
+                             configured; cross-node scale-to-zero is DISABLED (snapshots stay \
+                             same-node)"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        // Without the handler runtime there is no per-project blob backend to store snapshots
+        // in, so cross-node scale-to-zero is unavailable (strictly same-node).
+        #[cfg(not(feature = "handlers"))]
+        {
+            None
+        }
+    };
+
     let compute_reconcile = boatramp_server::spawn_compute_reconcile(
         deploy.clone(),
         compute_backends,
         vec![compute_node],
-        boatramp_core::compute::BackendPolicy::from_shared_kernel_allowed(allow_shared_kernel),
+        node_backend_policy,
         is_leader.clone(),
         compute_reconcile_tick(),
         COMPUTE_IDLE_TIMEOUT,
         binding_resolver,
         managed_db_resolver,
         registry_auth_resolver,
+        snapshot_store.clone(),
+        compute_binpack_tuning,
     );
 
     // Tenant tombstone reaper: leader-gated hard-drop of soft-deleted Shared-Postgres
@@ -1131,6 +1265,31 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             )
         });
 
+    // Project-bus WEBHOOK SINK drainer (PLAN-messaging-consumer-delivery, increment d): a periodic
+    // loop that drains every registered sink (runtime-registered KV + config-declared
+    // `routing.webhook_sinks`) and delivers each message as a signed, SSRF-confined POST. NOT
+    // leader-gated — a webhook sink is a consumer and the durable `claim_grouped` is leader-serialized,
+    // so every node may drain and at-least-once still holds (the wasm consumer model). Wired only when a
+    // messaging substrate + a secret store + a KV are all present (a sink's sealed URL/HMAC cannot
+    // resolve without the secret store, and there is nothing to drain without messaging). Off otherwise,
+    // so a node with no bus/secrets is byte-for-byte unchanged.
+    #[cfg(feature = "handlers")]
+    let bus_webhook_drainer: Option<tokio::task::JoinHandle<()>> =
+        match (handlers.messaging(), secret_store.clone(), handlers.kv()) {
+            (Some(messaging), Some(secret_store), Some(kv)) => {
+                Some(boatramp_server::spawn_bus_webhook_drainer(
+                    messaging,
+                    secret_store,
+                    kv,
+                    deploy.clone(),
+                    boatramp_server::WEBHOOK_DRAIN_TICK,
+                ))
+            }
+            _ => None,
+        };
+    #[cfg(not(feature = "handlers"))]
+    let bus_webhook_drainer: Option<tokio::task::JoinHandle<()>> = None;
+
     // Domain-verify auto-complete: periodically re-check every site's pending
     // ownership challenges and attach any that now pass — a published token (e.g.
     // via `domain add --provider`) converges without a manual `domain verify`.
@@ -1175,6 +1334,18 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 .serve
                 .as_ref()
                 .and_then(|s| s.resumable_export_dir.clone()),
+        )
+        // Security OBS 1: the managed-pg self-heal stamps the OPERATOR-configured deprovision grace
+        // (same config the deprovisioner reads, same default) onto any KV grace tombstone it mints,
+        // so a self-heal tombstone's reaper window matches the operator's deprovision soft-delete
+        // window rather than the hardcoded default.
+        .with_deprovision_grace(
+            config
+                .handlers
+                .as_ref()
+                .and_then(|h| h.bindings.sql.as_ref())
+                .and_then(|sql| sql.deprovision_grace_secs)
+                .unwrap_or(crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS),
         );
         // Operator digest-pin / override for the ephemeral SQL-client images (the `pg_dump`/
         // `mysqldump`/`psql` one-shots), so a `pgvector/pgvector:pg16@sha256:<hex>` ref can be
@@ -1259,6 +1430,10 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     options.dev_messaging_bind = dev_messaging_bind_resolver;
     options.compute_volumes = compute_volumes;
     options.compute_control = compute_control;
+    // U14: the project force-delete cascade sweeps parked snapshots (csnap/<project>/) through
+    // this so a purged tenant's exported guest-RAM never orphans in Storage. `None` ⇒ no sweep
+    // (cross-node s2z off, or no blob backend) — there is then nothing to orphan.
+    options.snapshot_store = snapshot_store;
     // The orphaned-replica reaper backs `POST /api/compute/maintenance/reap` (System·Admin).
     options.compute_reaper = Some(compute_reaper);
     // The internal secret store backs the admin secrets API (set/list/delete). Not
@@ -1282,6 +1457,9 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     }
     if let Some(alerts) = health_alert_loop {
         reconcile.push(alerts);
+    }
+    if let Some(drainer) = bus_webhook_drainer {
+        reconcile.push(drainer);
     }
 
     Ok(RunningNode {

@@ -281,6 +281,13 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
                 && name != "tcp-listener"
                 && name != "dns-resolve"
                 && name != "dns-publish"
+                // `egress-register` (guest egress self-register, PLAN-egress-runtime-authz #12 Surface 2)
+                // is likewise Experimental + cargo-gated below (advertised iff the `egress-register`
+                // feature is on) — not Stable, and not advertised unconditionally.
+                && name != "egress-register"
+                // `run` (the durable RUN capability, PLAN-run-streaming P1) is likewise Experimental +
+                // cargo-gated below (advertised iff the `run-streaming` feature is on) — not Stable.
+                && name != "run"
         })
         .map(|&name| CapabilityFeature {
             name,
@@ -292,16 +299,32 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
         name: "sql-json",
         lifecycle: Stable,
     });
-    // pgvector `distance` is new and Postgres-only (fail-closed elsewhere); the vector surface is
-    // the most likely to grow more operators/index hints — flagged experimental until it settles.
+    // pgvector `distance` / `vector-literal` (Postgres-only, fail-closed elsewhere). GRADUATED to
+    // Stable (v0.75.0): the metric set (cosine `<=>` / L2 `<->`) and the value round-trip
+    // (`vector-literal(string)`) are settled. The typed `ddl` builder emits matching `vector(N)`
+    // columns + hnsw/ivfflat opclass indexes on the owner-role migration seam.
     f.push(CapabilityFeature {
         name: "orm-vector",
-        lifecycle: Experimental,
+        lifecycle: Stable,
     });
     // The `is_own()` / `own_first()` own-vs-base ranking (base-vs-override reads). Always compiled
     // (a pure AST lowering into CASE, no deps); experimental until the shape settles.
     f.push(CapabilityFeature {
         name: "orm-own-pref",
+        lifecycle: Experimental,
+    });
+    // The `count-distinct` aggregate (`count(DISTINCT col)`) — the APPEND-ONLY sixth variant of the
+    // `orm.agg` enum (see `world.wit`). The host's `to_core_agg` lowers it unconditionally (no cargo
+    // gate, a pure AST render), so — like `orm-vector` / `orm-own-pref` — it is advertised whenever
+    // the handler engine is compiled. Registering the token is what lets a guest that emits the
+    // variant declare `requires = ["count-distinct"]` and have a host *predating* the variant refuse
+    // the deploy cleanly (via `unmet_requires`), instead of the guest misreading the unknown enum
+    // ordinal at runtime. Its ABSENCE was the gap: the variant shipped with no advertised token, so
+    // the append-only comment's "checked at deploy" promise could not actually engage. Purely
+    // additive — advertising a token forces no requirement on anyone (the gate is opt-in via the
+    // guest's own `requires`), exactly like its siblings. Experimental until the shape settles.
+    f.push(CapabilityFeature {
+        name: "count-distinct",
         lifecycle: Experimental,
     });
     f.push(CapabilityFeature {
@@ -448,6 +471,16 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
             name: "dns-resolve",
             lifecycle: Experimental,
         });
+        // The host-mediated HTTP-request-to-a-runtime-host capability (BR-REQ-3): the ergonomic sibling
+        // of `connect-tls` — the host owns the HTTP/1 framing + strict TLS and returns a buffered
+        // response. Rides the `tcp-egress` cargo feature + REUSES the `wasi:sockets` grant + the SAME
+        // `dynamic_egress_hosts` allowlist + `allow_guest_dynamic_egress` posture (no new grant kind).
+        // Its OWN `requires` name (`http-egress`) so a guest declaring `requires = ["http-egress"]` is
+        // refused cleanly on a pre-BR-REQ-3 host rather than failing to link the unknown import.
+        f.push(CapabilityFeature {
+            name: "http-egress",
+            lifecycle: Experimental,
+        });
     }
     // The host-side DNS **publish** (write) capability (cap-req #24, the WRITE counterpart to
     // `dns-resolve`): a granted guest NAMES a zone/record and the host performs the mutation through a
@@ -465,6 +498,39 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
     if cfg!(feature = "dns-publish") {
         f.push(CapabilityFeature {
             name: "dns-publish",
+            lifecycle: Experimental,
+        });
+    }
+    // The host-mediated egress SELF-REGISTER capability (PLAN-egress-runtime-authz #12, Surface 2): a
+    // granted guest REPLACE-SETs the `host:port`s its OWN workload may dial, written to the SAME
+    // `handlers.egress_allow` overlay the control-plane `HandlerPolicy·Write` PUT edits. Cargo-gated on
+    // `egress-register` (which pulls the `boatramp-handlers/egress-register` host binding + the server
+    // writer/`maybe_attach` wiring); deny-by-default at RUNTIME — the node posture
+    // `allow_guest_egress_register` (OFF by default) + the per-workload host-forced scope. Its OWN grant
+    // token (`egress-register`, a KNOWN_IMPORT — declarable offline), but advertised ONLY when the
+    // feature is compiled: a guest declares `requires = ["egress-register"]` (mailroom's fetch.wasm) so a
+    // deploy against a host that cannot serve it (feature off, or predating #12) is refused cleanly
+    // instead of failing to instantiate. Registering it here is what makes it appear in `boatramp
+    // capabilities` and pass `capabilities --check`/`sync` admission. Experimental until the shape settles.
+    if cfg!(feature = "egress-register") {
+        f.push(CapabilityFeature {
+            name: "egress-register",
+            lifecycle: Experimental,
+        });
+    }
+    // The durable RUN capability (PLAN-run-streaming P1): a granted guest creates / emits-to /
+    // attaches-to / cancels a correlation-scoped, resumable run event stream on the v0.74
+    // consumer-delivery core. Cargo-gated on `run-streaming` (which pulls the server run ENGINE +
+    // the `boatramp-handlers/run` host binding); deny-by-default at RUNTIME — the node posture
+    // `allow_guest_run_streaming` (OFF by default) + the host-forced per-tenant scope. Its OWN grant
+    // token (`run`, a KNOWN_IMPORT — declarable offline), advertised ONLY when the feature is compiled:
+    // a guest declares `requires = ["run"]` so a deploy against a host that cannot serve it (feature
+    // off, or predating P1) is refused cleanly instead of failing to instantiate. Registering it here
+    // is what makes it appear in `boatramp capabilities` and pass `capabilities --check`/`sync`
+    // admission. Experimental until the shape settles (P2 adds the external front door + run-scoped token).
+    if cfg!(feature = "run-streaming") {
+        f.push(CapabilityFeature {
+            name: "run",
             lifecycle: Experimental,
         });
     }
@@ -652,6 +718,14 @@ pub(super) async fn deploy_function(
     use boatramp_core::function::{Function, Owner};
     if let Some(resp) = reject_invalid_name("function", &name) {
         return resp;
+    }
+    // BR-REQ-2 INFO-2: fail loud at deploy on a malformed `dynamic_egress_hosts` entry (the standalone
+    // function lane HONORS the field), so a typo'd `host-glob:port` is a clear 400 now, not a silent
+    // never-match at runtime. Same lint the handler/consumer lanes run in `DeployConfig::compile_check`.
+    if let Err(err) =
+        boatramp_core::config::validate_dynamic_egress_hosts(&body.config.dynamic_egress_hosts)
+    {
+        return (StatusCode::BAD_REQUEST, format!("function egress: {err}\n")).into_response();
     }
     // Fail loud at deploy on a `secrets` map the posture forbids: under the
     // multi-tenant posture a bare / `env:` ref reads the operator's environment
@@ -999,6 +1073,11 @@ mod tests {
         );
         assert!(host.contains(&"orm-vector"));
         assert!(host.contains(&"orm-own-pref"));
+        // The `count-distinct` aggregate variant is lowered unconditionally, so (like the two
+        // ORM features above) its token is advertised whenever handlers are compiled. Its presence
+        // is what makes a guest's `requires = ["count-distinct"]` admissible on a host that has the
+        // variant and refused cleanly on one predating it (instead of a runtime enum misread).
+        assert!(host.contains(&"count-distinct"));
         // The correlated roll-up is cargo-gated: advertised iff this build enabled it.
         assert_eq!(
             host.contains(&"orm-subquery"),
@@ -1024,6 +1103,22 @@ mod tests {
         // instantiate. Its ABSENCE from the advertisement (it was auto-mapped Stable+always off
         // KNOWN_IMPORTS before WS3b) was a fail-OPEN admission gap — GATE.
         assert_eq!(host.contains(&"dns-publish"), cfg!(feature = "dns-publish"));
+        // The `egress-register` (host-mediated guest egress self-register, PLAN-egress-runtime-authz #12
+        // Surface 2) capability is cargo-gated: advertised iff this build enabled the `egress-register`
+        // feature. A lean host that cannot serve it must NOT advertise it, so a guest's
+        // `requires = ["egress-register"]` (mailroom's fetch.wasm) fails loud on a pre-feature host and
+        // is admitted on a supporting one — its absence would be a fail-OPEN admission gap (GATE).
+        assert_eq!(
+            host.contains(&"egress-register"),
+            cfg!(feature = "egress-register")
+        );
+        // The `run` (durable run-streaming, PLAN-run-streaming P1) capability is cargo-gated:
+        // advertised iff this build enabled the `run-streaming` feature. A lean host that cannot serve
+        // it must NOT advertise it, so a guest's `requires = ["run"]` fails loud on a pre-feature host
+        // and is admitted on a supporting one — its absence would be a fail-OPEN admission gap. This is
+        // the SAME CI consistency gate that caught the v0.75 `egress-register` advertisement gap
+        // (LOW-PIN-1).
+        assert_eq!(host.contains(&"run"), cfg!(feature = "run-streaming"));
         // The gated `wasi:sockets` outbound-TCP capability (PLAN-handler-tcp-egress) is advertised
         // whenever handlers are compiled (the socket host is always linked), so a guest's
         // `requires = ["wasi:sockets"]` is admitted on a supporting host and refused cleanly on one
@@ -1046,12 +1141,14 @@ mod tests {
         };
         assert_eq!(lifecycle("sql"), Some(super::Lifecycle::Stable));
         assert_eq!(lifecycle("sql-json"), Some(super::Lifecycle::Stable));
+        // Graduated Experimental→Stable in v0.75.0 (the float-metric set + value round-trip settled).
+        assert_eq!(lifecycle("orm-vector"), Some(super::Lifecycle::Stable));
         assert_eq!(
-            lifecycle("orm-vector"),
+            lifecycle("orm-own-pref"),
             Some(super::Lifecycle::Experimental)
         );
         assert_eq!(
-            lifecycle("orm-own-pref"),
+            lifecycle("count-distinct"),
             Some(super::Lifecycle::Experimental)
         );
         // `wasi:sockets` is advertised Experimental (NOT the blanket-Stable KNOWN_IMPORTS lifecycle).
@@ -1065,6 +1162,20 @@ mod tests {
         assert_eq!(
             lifecycle("dns-publish"),
             cfg!(feature = "dns-publish").then_some(super::Lifecycle::Experimental)
+        );
+        // `egress-register` is a KNOWN_IMPORT but, when advertised (feature on), it is Experimental —
+        // NOT the blanket-Stable auto-map lifecycle. Feature off ⇒ absent (`None`).
+        assert_eq!(
+            lifecycle("egress-register"),
+            cfg!(feature = "egress-register").then_some(super::Lifecycle::Experimental)
+        );
+        // `run` is a KNOWN_IMPORT but, when advertised (feature on), it is Experimental — NOT the
+        // blanket-Stable auto-map lifecycle (P2 adds the external front door + run-scoped token). Feature
+        // off ⇒ absent (`None`). A regression that re-admits it to the Stable auto-map (or drops the
+        // cargo gate) is caught here.
+        assert_eq!(
+            lifecycle("run"),
+            cfg!(feature = "run-streaming").then_some(super::Lifecycle::Experimental)
         );
         // The admission filter keeps only requirements the host cannot satisfy.
         let unmet: Vec<&str> = ["sql", "streaming", "quantum-teleport", "warp-drive"]

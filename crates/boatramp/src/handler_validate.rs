@@ -168,6 +168,27 @@ mod imp {
             // runtime; the host advertises the feature only under the `dns-publish` cargo feature, so a
             // guest `requires = ["dns-publish"]` fails loud on a pre-feature host.
             ("boatramp:handlers", "dns-publish") => Some("dns-publish"),
+            // The host-mediated egress SELF-REGISTER capability (PLAN-egress-runtime-authz #12,
+            // Surface 2): a guest REPLACE-SETs the `host:port`s its OWN workload may dial, written to
+            // the SAME `handlers.egress_allow` overlay the control-plane `HandlerPolicy·Write` PUT edits
+            // (the guest never carries a control-plane token). Its OWN declarable grant token
+            // `egress-register`, matching `KNOWN_IMPORTS`. The single interface carries the one
+            // `set-egress` verb (no `-types` sibling), so this one arm covers it. Posture-gated by
+            // `allow_guest_egress_register` (off by default) at runtime; the host advertises the feature
+            // only under the `egress-register` cargo feature, so a guest `requires = ["egress-register"]`
+            // fails loud on a pre-feature host.
+            ("boatramp:handlers", "egress-register") => Some("egress-register"),
+            // The durable RUN capability (PLAN-run-streaming P1): a granted guest creates / emits-to /
+            // attaches-to / cancels a correlation-scoped durable run stream. Its OWN declarable grant
+            // token `run`, matching `KNOWN_IMPORTS`. The guest `use`s `run-types` (the envelope + kind
+            // records) and imports `run` (the `run-stream` resource + create/emit/attach/cancel/status),
+            // so both label as this token. Without this arm the interface mapped to `None` → "disallowed
+            // interface", so a run-importing guest was refused at deploy even on a run-streaming host that
+            // ADVERTISES the capability (the advertisement in `function_api.rs` was wired, but this
+            // deploy-admission seam was missed — the same WS3/egress-register shape). Posture-gated by
+            // `allow_guest_run_streaming` (off by default) at runtime; advertised only under the
+            // `run-streaming` cargo feature, so a `requires = ["run"]` deploy fails loud on a pre-feature host.
+            ("boatramp:handlers", "run" | "run-types") => Some("run"),
             // `orm` is a **typed view of the same `sql` capability** — it runs on the
             // same per-invocation SQL session/backend and `use`s `sql-types`. So it
             // is the `sql` token: declaring `sql` grants orm (and inherits the
@@ -234,6 +255,15 @@ mod imp {
             // per-function. A component `use`s `tcp-egress-types` and imports `tcp-egress`; both label
             // as this token.
             ("boatramp:handlers", "tcp-egress-types" | "tcp-egress") => Some("wasi:sockets"),
+            // The host-mediated HTTP-request-to-a-runtime-host capability (BR-REQ-3): the ergonomic
+            // sibling of `tcp-egress`'s `connect-tls` runtime-host path — the host owns the HTTP
+            // framing and returns a buffered response. It REUSES the `wasi:sockets` token (not a new
+            // grant kind), exactly as `tcp-egress` does: the SAME deploy declaration (`wasi:sockets`)
+            // + the SAME per-component `dynamic_egress_hosts` allowlist + `allow_guest_dynamic_egress`
+            // posture + SSRF floor gate (`resolve_and_gate_tcp_egress`, one source of truth) authorize
+            // BOTH the raw `connect-tls` dial and this HTTP verb. A component `use`s `http-egress-types`
+            // and imports `http-egress`; both label as this token.
+            ("boatramp:handlers", "http-egress-types" | "http-egress") => Some("wasi:sockets"),
             _ => None,
         }
     }
@@ -261,7 +291,62 @@ mod imp {
     /// name (empty ⇒ deny-all). Unlike #22 this IS a new grant kind + interface, so the host
     /// advertises the feature only under the `dns-publish` cargo feature and a pre-#24 host
     /// refuses a `requires = ["dns-publish"]` deploy loudly (rather than failing to link).
-    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 12, 0);
+    ///
+    /// `0.13.0` (mailroom cap-req #30): the `dns-resolve` capability gained `resolve-txt`
+    /// (`resolve-txt: func(name: string) -> result<list<string>, dns-error>`) alongside
+    /// `resolve-mx` / `resolve-addr`. It rides the EXISTING `dns-resolve` import/grant (no new
+    /// grant kind) and the same egress posture + budget gate, so a pre-#30 host that lacks the
+    /// function simply rejects the unknown func at link — the loud-fail the surface bump makes
+    /// visible. No SSRF floor (a TXT value is opaque text, not a dialable address).
+    ///
+    /// `0.14.0` ships TWO capability-surface additions in the v0.61.0 release (on top of the
+    /// v0.60.0 0.13.0 `resolve-txt` surface):
+    ///
+    /// `0.14.0` (cap-req #31): the `dns-publish` interface gained two verbs —
+    /// `register-zone-credential(zone-root, provider, credential: list<credential-field>)` /
+    /// `unregister-zone-credential(zone-root)` — for the RUNTIME per-tenant zone-credential path (a
+    /// tenant connects its OWN zone with its OWN sealed provider credential bundle, covering the full
+    /// serve-static provider set). They ride the EXISTING `dns-publish` import/grant (no new grant kind),
+    /// gated deny-by-default by a NEW node posture `allow_guest_dynamic_dns_publish` (OFF under
+    /// multi-tenant) + a per-component `dynamic_dns_zones` allowlist (empty ⇒ deny-all) + the host-sealed
+    /// per-tenant store. A pre-#31 host lacking the new verbs rejects a guest that imports them at link —
+    /// the loud-fail this surface bump makes visible. The verb signatures carry the full
+    /// `credential-field` provider map (10 serve-static providers incl. gcp/azure OAuth).
+    ///
+    /// `0.14.0` (BR-REQ-3): a NEW `http-egress` interface — the host-mediated
+    /// HTTP-request-to-a-runtime-host verb (`emit-http-dynamic: func(host, port, request) ->
+    /// result<response, http-error>`), the ergonomic sibling of `tcp-egress`'s `connect-tls`
+    /// runtime-host path: the host owns the HTTP/1 framing + strict TLS and returns a buffered
+    /// response. It RIDES the EXISTING `wasi:sockets` grant (no new grant kind) + the SAME
+    /// `dynamic_egress_hosts` allowlist + `allow_guest_dynamic_egress` posture + SSRF floor +
+    /// DNS-rebind choke as `connect-tls` (one gate, `resolve_and_gate_tcp_egress`). It is a NEW
+    /// interface, so the host advertises the `http-egress` feature only under the `tcp-egress` cargo
+    /// feature and a pre-BR-REQ-3 host rejects the unknown import at link (the loud-fail the surface
+    /// bump makes visible). HTTPS-only; response-size- and time-bounded; redirects not followed.
+    ///
+    /// `0.15.0` (PLAN-egress-runtime-authz #12, Surface 2): a NEW `egress-register` interface — the
+    /// host-mediated guest egress self-register verb (`set-egress: func(hosts) -> result<_,
+    /// egress-register-error>`, replace-set). A guest REPLACE-SETs the `host:port`s its OWN workload
+    /// may dial, written to the SAME `handlers.egress_allow` overlay the control-plane
+    /// `HandlerPolicy·Write` PUT edits; the host bakes the invocation's OWN per-workload key (the guest
+    /// supplies only the host set), validates grammar + the SSRF floor at register, gated by the node
+    /// posture `allow_guest_egress_register` (OFF by default). A NEW interface (additive: a pinned
+    /// older guest that does not import it is unaffected); advertised only under the `egress-register`
+    /// cargo feature; a pre-#12 host rejects the unknown import at link (the loud-fail the bump makes
+    /// visible). The guest-facing WIT is vendored into `boatramp-uchron-shim` the same cycle.
+    ///
+    /// `0.16.0` (PLAN-run-streaming P1): a NEW `boatramp:handlers/run` interface — the durable
+    /// run-streaming capability (`create` / `emit(id, kind, payload)` / `attach(id, after-seq)` → a
+    /// resumable `run-stream` resource / `cancel(id)` / `status(id)`): a guest opens a
+    /// correlation-scoped, DURABLE, resumable event stream (built on the v0.74 consumer-delivery
+    /// core), fenced to THIS invocation's resolved tenant + project (the guest names only the
+    /// `run-id`). Its OWN grant (`requires = ["run"]`), gated deny-by-default by the node posture
+    /// `allow_guest_run_streaming` (OFF in every built-in profile). A NEW interface (additive: a
+    /// pinned older guest that does not import it is unaffected); advertised Experimental only under
+    /// the `run-streaming` cargo feature; a pre-run-streaming host rejects the unknown import at link
+    /// (the loud-fail the bump makes visible). The guest-facing WIT is vendored into
+    /// `boatramp-uchron-shim` the same cycle.
+    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 16, 0);
 
     /// The capability surface a host advertises (see the crate-level re-export).
     #[derive(Debug, serde::Serialize)]
@@ -764,6 +849,8 @@ mod imp {
                 ),
                 ("dns-resolve", "boatramp:handlers", "dns-resolve"),
                 ("dns-publish", "boatramp:handlers", "dns-publish"),
+                ("egress-register", "boatramp:handlers", "egress-register"),
+                ("run", "boatramp:handlers", "run"),
             ];
             // Each representative interface maps to exactly its grant token.
             for &(token, pkg, iface) in reps {
@@ -866,6 +953,7 @@ mod imp {
 
             let config = DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     tenancy: None,
                     token_claims: None,
                     no_secrets: false,
@@ -883,7 +971,9 @@ mod imp {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()

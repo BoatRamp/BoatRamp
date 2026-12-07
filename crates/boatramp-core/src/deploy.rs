@@ -534,6 +534,30 @@ pub(crate) mod keys {
         format!("project/{project}/tenant-secret-index/{tenant}")
     }
 
+    /// A per-tenant sealed **DNS-zone write credential** (cap-req #31, the runtime/dynamic analogue of
+    /// the operator serve-static `[serve.dns_providers]` registry):
+    /// `project/<proj>/dns-zone-cred/<tenant>/<zone-root>` → an envelope-sealed provider API token plus
+    /// small clear metadata (the provider kind + an optional opaque provider zone-id). The
+    /// `dns-zone-cred/` infix is a DISTINCT keyspace from BOTH the project `secret/` and the per-tenant
+    /// `tenant-secret/` stores — the guest-facing `tenant-secrets` binding can never address it (so the
+    /// sealed zone-write token is never readable back by the guest). The `<tenant>` segment is
+    /// [`validate_key_segment`](crate::project::validate_key_segment)-screened and the `<zone-root>`
+    /// segment screened to a canonical DNS name (both fail-closed) by
+    /// [`TenantDnsCredStore`](crate::secret_store::TenantDnsCredStore) BEFORE they reach here, so neither
+    /// can carry a `/` and reshape the key to a sibling tenant's — the register, route, and unregister
+    /// paths compose the SAME byte-identical segments.
+    pub fn dns_zone_cred(project: ProjectRef<'_>, tenant: &str, zone_root: &str) -> String {
+        format!("project/{project}/dns-zone-cred/{tenant}/{zone_root}")
+    }
+
+    /// The prefix listing ONE tenant's registered DNS-zone credentials within a project
+    /// (`project/<proj>/dns-zone-cred/<tenant>/`) — keyed on the TENANT, never project-wide, so a
+    /// `list` can only ever enumerate the resolved tenant's own registered zone-roots (no cross-tenant
+    /// oracle). The `strip_prefix` tail is a single `<zone-root>` segment.
+    pub fn dns_zone_cred_prefix(project: ProjectRef<'_>, tenant: &str) -> String {
+        format!("project/{project}/dns-zone-cred/{tenant}/")
+    }
+
     /// A project-scoped SMTP email profile: `project/<proj>/email/<name>` → the
     /// clear connection config plus an envelope-sealed password. Project-scoped so
     /// the `email` guest capability resolves only within its own project's
@@ -547,6 +571,24 @@ pub(crate) mod keys {
     /// The prefix listing a project's SMTP email profiles (for `email ls`).
     pub fn email_profile_prefix(project: ProjectRef<'_>) -> String {
         format!("project/{project}/email/")
+    }
+
+    /// A project-scoped **webhook sink** registration (PLAN-messaging-consumer-delivery, increment
+    /// d): `project/<proj>/bus-webhook-sink/<name>` → the JSON `WebhookSink` record. The
+    /// RUNTIME-registered half of the sink's two registration paths (the other is the
+    /// config-declared `routing.webhook_sinks` block folded into the manifest). Project-scoped so a
+    /// `Messaging·Admin`-on-`<proj>` grant reaches ONLY its own project's sinks, and so
+    /// `purge_project`'s residual sweep clears them when the project is torn down. The sink's URL +
+    /// HMAC secrets are NOT here — they are sealed `boatramp:<name>` references into the project
+    /// secret store, resolved host-side at delivery time.
+    pub fn bus_webhook_sink(project: ProjectRef<'_>, name: &str) -> String {
+        format!("project/{project}/bus-webhook-sink/{name}")
+    }
+
+    /// The prefix listing a project's runtime-registered webhook sinks; the `strip_prefix` tail is a
+    /// single `<name>`.
+    pub fn bus_webhook_sink_prefix(project: ProjectRef<'_>) -> String {
+        format!("project/{project}/bus-webhook-sink/")
     }
 
     /// A project-scoped config object: `project/<proj>/config/<key>` → JSON body. Project-scoped
@@ -1293,6 +1335,151 @@ impl DeployStore {
         Ok(())
     }
 
+    /// The project's **per-project operator backend policy**
+    /// ([`ProjectBackendPolicy`](crate::compute::ProjectBackendPolicy)) — the operator/
+    /// System·Admin-set allow/forbid/prefer triple composed (operator-first) with the node
+    /// `[compute.policy]` at placement (v0.67.0). `None` ⇒ the project declared none (the
+    /// back-compat shape; placement uses the node bound alone). Stored as a small JSON
+    /// singleton at `project/<proj>/config/backend_policy`, exactly like
+    /// [`get_project_tenancy`](Self::get_project_tenancy). A record that fails to
+    /// deserialize degrades to `None` (never fatal to a placement pass).
+    pub async fn get_project_backend_policy(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Option<crate::compute::ProjectBackendPolicy>, DeployError> {
+        match self
+            .kv
+            .get(&keys::project_config(project, "backend_policy"))
+            .await?
+        {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Store the project's per-project operator backend policy (replaces any prior one).
+    /// Security-load-bearing (it NARROWS placement — intersect allow / union forbid — within
+    /// the node bound), so frontier-sync it before ack, like the tenancy schema: a lost write
+    /// must never silently revert to a more-permissive (absent) policy.
+    pub async fn set_project_backend_policy(
+        &self,
+        project: ProjectRef<'_>,
+        policy: &crate::compute::ProjectBackendPolicy,
+    ) -> Result<(), DeployError> {
+        let bytes = serde_json::to_vec(policy).map_err(|e| DeployError::Serde(e.to_string()))?;
+        self.kv
+            .put_durable_checkpointed(&keys::project_config(project, "backend_policy"), bytes)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear the project's per-project operator backend policy, reverting to the node bound
+    /// alone. Idempotent; durable-past-frontier (a posture change must not silently revert).
+    pub async fn clear_project_backend_policy(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<(), DeployError> {
+        self.kv
+            .delete_checkpointed(&keys::project_config(project, "backend_policy"))
+            .await?;
+        Ok(())
+    }
+
+    /// The project's **per-project guest-log redaction** setting
+    /// ([`ProjectLogRedaction`](crate::compute::ProjectLogRedaction)) — the System·Admin-set
+    /// per-project opt-out tier of the v0.70.0 two-tier redaction posture, honored by a
+    /// backend only under the node-global admission gate. `None` ⇒ the project set none (the
+    /// back-compat shape; `opt_out = false`, redaction follows the node default). Stored as a
+    /// small JSON singleton at `project/<proj>/config/log_redaction`, exactly like
+    /// [`get_project_backend_policy`](Self::get_project_backend_policy). A record that fails
+    /// to deserialize degrades to `None` (never fatal to a reconcile pass — the caller then
+    /// treats it as not-opted-out, the secure default).
+    pub async fn get_project_log_redaction(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Option<crate::compute::ProjectLogRedaction>, DeployError> {
+        match self
+            .kv
+            .get(&keys::project_config(project, "log_redaction"))
+            .await?
+        {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Store the project's per-project guest-log redaction setting (replaces any prior one).
+    /// Security-load-bearing in the RE-ENABLING direction (clearing an opt-out restores a
+    /// security control), so frontier-sync it before ack like the backend policy / tenancy
+    /// schema: a lost write must never silently leave redaction DISABLED when the operator
+    /// meant to re-enable it.
+    pub async fn set_project_log_redaction(
+        &self,
+        project: ProjectRef<'_>,
+        setting: &crate::compute::ProjectLogRedaction,
+    ) -> Result<(), DeployError> {
+        let bytes = serde_json::to_vec(setting).map_err(|e| DeployError::Serde(e.to_string()))?;
+        self.kv
+            .put_durable_checkpointed(&keys::project_config(project, "log_redaction"), bytes)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear the project's per-project guest-log redaction setting, reverting to the node
+    /// default (redaction follows `[compute].redact_guest_log_secrets`). Idempotent;
+    /// durable-past-frontier (re-enabling a security control must not silently revert).
+    pub async fn clear_project_log_redaction(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<(), DeployError> {
+        self.kv
+            .delete_checkpointed(&keys::project_config(project, "log_redaction"))
+            .await?;
+        Ok(())
+    }
+
+    /// Store the latest per-workload [`PlacementExplain`](crate::compute::PlacementExplain)
+    /// the reconcile computed (v0.67.0 placement-explain), at
+    /// `project/<proj>/compute_placement/<workload>`. Pure status — regenerated every
+    /// reconcile pass — so it is a plain `put` (a lost write self-heals next tick), never
+    /// frontier-synced.
+    pub async fn set_placement_explain(
+        &self,
+        project: ProjectRef<'_>,
+        workload: &str,
+        explain: &crate::compute::PlacementExplain,
+    ) -> Result<(), DeployError> {
+        let bytes = serde_json::to_vec(explain).map_err(|e| DeployError::Serde(e.to_string()))?;
+        self.kv
+            .put(
+                &crate::compute::placement_explain_key(project.as_str(), workload),
+                bytes,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Read a workload's latest [`PlacementExplain`](crate::compute::PlacementExplain), or
+    /// `None` if none has been computed yet (a workload the reconcile has not reached, or a
+    /// node with no compute plane). A record that fails to deserialize degrades to `None`.
+    pub async fn get_placement_explain(
+        &self,
+        project: ProjectRef<'_>,
+        workload: &str,
+    ) -> Result<Option<crate::compute::PlacementExplain>, DeployError> {
+        match self
+            .kv
+            .get(&crate::compute::placement_explain_key(
+                project.as_str(),
+                workload,
+            ))
+            .await?
+        {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
     /// The typed declarative managed-DB binding stored for `(project, name)`, or
     /// `None` if the project has declared no database by that name (v0.6.0, #501
     /// Stage B). Stored as a small JSON singleton at `project/<proj>/database/<name>`,
@@ -1410,7 +1597,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, false)
+        self.set_site_config_locked(project, site, config, false, None)
             .await
     }
 
@@ -1430,7 +1617,74 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true)
+        self.set_site_config_locked(project, site, config, true, None)
+            .await
+    }
+
+    /// [`set_site_config_cooperative`](Self::set_site_config_cooperative) with an egress-overlay
+    /// PRECONDITION (PLAN-egress-runtime-authz #12, review LOW-3): the whole-config write lands ONLY if
+    /// the stored `handlers.egress_allow` still equals `expected` — read INSIDE the domain-claim lock,
+    /// so there is no read→write TOCTOU. The control-plane `put_site_config` makes its egress change-
+    /// detect + facet-authz decision against the overlay it read, then passes that overlay here; a
+    /// concurrent edit that changed the stored overlay in the window makes this return
+    /// [`DeployError::Conflict`] (the caller re-reads + retries) instead of silently clobbering the
+    /// concurrent edit or writing under a stale authz decision. A non-egress concurrent edit does not
+    /// change `egress_allow`, so it never conflicts here.
+    pub async fn set_site_config_cooperative_if_egress_unchanged(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        config: &SiteConfig,
+        expected: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        self.set_site_config_locked(project, site, config, true, Some(expected))
+            .await
+    }
+
+    /// Atomically REPLACE-SET one workload's runtime egress overlay
+    /// (`handlers.egress_allow[workload]`) — PLAN-egress-runtime-authz #12 Surface 2, the guest
+    /// `egress-register` persist path (and the control-plane analog for a targeted edit). The whole
+    /// read-modify-write runs UNDER the domain-claim lock (the SAME lock every site-config write
+    /// takes), so concurrent self-registers for DIFFERENT workloads each observe the prior's result and
+    /// BOTH land — convergent, with no last-writer-wins clobber of a sibling key (stronger than a
+    /// retry-on-conflict loop: the lock makes the RMW a single critical section, so no update is lost
+    /// and no retry is needed). `hosts` empty ⇒ **de-register** (clear this workload's entry); an empty
+    /// change (nothing to clear) is a no-op that writes nothing. The write is cooperative (preserves
+    /// runtime-managed domain aliases/contexts), exactly like [`set_site_config_cooperative`].
+    pub async fn update_handlers_egress_overlay(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        workload: &str,
+        hosts: Vec<String>,
+    ) -> Result<(), DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        // Read the CURRENT config inside the lock (get_site_config is lockless — it is also called by
+        // `set_site_config_locked` under this same held lock), so no concurrent write lands in the
+        // read→write window.
+        let mut config = self
+            .get_site_config(project, site)
+            .await?
+            .unwrap_or_default();
+        if hosts.is_empty() {
+            // De-register. Only write if there was actually an entry to remove (else no-op — never
+            // materialize a handlers block just to clear nothing).
+            let removed = config
+                .handlers
+                .as_mut()
+                .is_some_and(|h| h.egress_allow.remove(workload).is_some());
+            if !removed {
+                return Ok(());
+            }
+        } else {
+            config
+                .handlers
+                .get_or_insert_with(Default::default)
+                .egress_allow
+                .insert(workload.to_string(), hosts);
+        }
+        self.set_site_config_locked(project, site, &config, true, None)
             .await
     }
 
@@ -1444,6 +1698,11 @@ impl DeployStore {
         site: &str,
         config: &SiteConfig,
         cooperative: bool,
+        // PLAN-egress-runtime-authz #12 (review LOW-3): when `Some`, a precondition — the stored
+        // `handlers.egress_allow` (read below, under the lock) MUST still equal this, else
+        // [`DeployError::Conflict`]. Closes the control-plane put_site_config read→write TOCTOU on the
+        // egress overlay (a stale authz decision / a clobbered concurrent egress edit). `None` ⇒ no check.
+        expected_egress: Option<&std::collections::BTreeMap<String, Vec<String>>>,
     ) -> Result<(), DeployError> {
         // Validate the gateway on EVERY write, not just the CLI `gateway`/`apply` paths: a raw
         // operator-API PUT or a guest `admin:site` write must not persist a gateway a `gateway apply`
@@ -1458,6 +1717,24 @@ impl DeployStore {
         // by `get_site_config`). Reused for the context base, the alias oracle, and the
         // stale-domain-key deletes below.
         let old = self.get_site_config(project, site).await?;
+
+        // LOW-3 egress precondition: fail-closed CONFLICT if the stored egress overlay changed since the
+        // caller read it (under THIS lock, so the check + the write are one critical section). Only the
+        // control-plane `put_site_config` passes `Some` (with the overlay its authz decision used).
+        if let Some(expected) = expected_egress {
+            let empty = BTreeMap::new();
+            let stored = old
+                .as_ref()
+                .and_then(|o| o.handlers.as_ref())
+                .map_or(&empty, |h| &h.egress_allow);
+            if stored != expected {
+                return Err(DeployError::Conflict(
+                    "the site's runtime egress overlay (handlers.egress_allow) changed since it was \
+                     read; re-read the site config and retry the write"
+                        .to_string(),
+                ));
+            }
+        }
 
         // --- contexts: authoritative in their OWN store, never clobbered by a whole-config PUT
         // (v0.4.23). A domain→tenant binding is imperatively-written runtime state (tenants
@@ -1477,22 +1754,54 @@ impl DeployStore {
         }
 
         // --- effective config: the persisted blob is declarative-only. On the cooperative path
-        // (apply / operator / guest whole-config PUT), re-add any stored alias that is a VERIFIED
-        // (attached) domain — a host attached through the domain-verify lifecycle survives an
-        // `apply` that only declares the wildcard — while a merely-declared alias the incoming
-        // config drops is pruned (manifest-authoritative). The verification store is the ownership
-        // oracle. Raw callers (attach / domain writers, `cooperative = false`) use their computed
-        // aliases verbatim. Contexts are STRIPPED from the blob (they live in the store);
-        // routing sources them from `effective_ctx` below.
+        // (apply / operator / guest whole-config PUT), re-add any stored host that is a VERIFIED
+        // (attached) domain the incoming config drops — the PRIMARY, an alias, OR a wildcard — so a
+        // whole-config `apply` that omits (or changes) an out-of-band-attached live domain can NEVER
+        // strand it. A stranded host loses its routing-index entry in the delete/rewrite below and
+        // then serves the verification placeholder — the apply-outage this guards (a rejected apply
+        // must never take a live domain down). A merely-*declared* host the incoming config drops is
+        // still pruned (manifest-authoritative). The verification store is the ownership oracle. A
+        // dropped verified exact host is restored as the PRIMARY when the incoming config declares
+        // none (preserving its canonical-redirect / tenant-tag role), else as an ALIAS (which routes
+        // identically — only the apex↔www canonical role differs, which serving does not need); a
+        // dropped verified wildcard is restored as a wildcard. Raw callers (attach / domain writers,
+        // `cooperative = false`) use their computed domains verbatim. Contexts are STRIPPED from the
+        // blob (they live in the store); routing sources them from `effective_ctx` below.
         let mut effective = config.clone();
         if cooperative && let Some(o) = &old {
             let site_name = SiteName::new(site);
-            for alias in &o.domains.aliases {
-                if effective.domains.aliases.contains(alias) {
+            // Exact hosts the incoming config already serves (primary + aliases), snapshotted as
+            // owned strings so the re-add below can mutate `effective` without a borrow tangle.
+            let incoming_exact: Vec<String> = effective
+                .domains
+                .exact_hosts()
+                .map(str::to_string)
+                .collect();
+            for host in o.domains.exact_hosts() {
+                if incoming_exact.iter().any(|h| h == host) {
                     continue;
                 }
-                if self.is_domain_verified(project, &site_name, alias).await? {
-                    effective.domains.aliases.push(alias.clone());
+                if self.is_domain_verified(project, &site_name, host).await? {
+                    // Keep a dropped verified host serving. Prefer restoring the old primary AS
+                    // primary (only when the incoming config left primary unset), else as an alias.
+                    if effective.domains.primary.is_none()
+                        && o.domains.primary.as_deref() == Some(host)
+                    {
+                        effective.domains.primary = Some(host.to_string());
+                    } else {
+                        effective.domains.aliases.push(host.to_string());
+                    }
+                }
+            }
+            for wildcard in &o.domains.wildcards {
+                if effective.domains.wildcards.contains(wildcard) {
+                    continue;
+                }
+                if self
+                    .is_domain_verified(project, &site_name, wildcard)
+                    .await?
+                {
+                    effective.domains.wildcards.push(wildcard.clone());
                 }
             }
         }
@@ -2841,6 +3150,20 @@ impl DeployStore {
         host: &str,
     ) -> Result<bool, DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
+        self.remove_domain_verification_locked(project, site, host)
+            .await
+    }
+
+    /// [`remove_domain_verification`](Self::remove_domain_verification) assuming the
+    /// [`domain_claim_lock`](DeployStoreInner::domain_claim_lock) is **already held** — so
+    /// [`detach_domain`](Self::detach_domain) can drop the proof in the SAME critical section that
+    /// clears the host from routing (the lock is not reentrant).
+    async fn remove_domain_verification_locked(
+        &self,
+        project: ProjectRef<'_>,
+        site: &SiteName,
+        host: &str,
+    ) -> Result<bool, DeployError> {
         let Some(v) = self.get_domain_verification(project, site, host).await? else {
             return Ok(false);
         };
@@ -2858,6 +3181,59 @@ impl DeployStore {
         // state change — advance the frontier synchronously so it cannot silently reappear.
         self.kv.write_batch_checkpointed(ops).await?;
         Ok(true)
+    }
+
+    /// Detach `host` from the site: clear it from routing (primary / aliases / wildcards) AND drop
+    /// its ownership-verification record, as ONE [`domain_claim_lock`](DeployStoreInner::domain_claim_lock)
+    /// critical section — the inverse of [`attach_verified_domain`](Self::attach_verified_domain) and
+    /// the server-atomic backing for `boatramp domain rm`.
+    ///
+    /// The config is rewritten **non-cooperatively** (the host is stripped verbatim), so — unlike a
+    /// cooperative config `apply` that merely OMITS a still-verified host (which
+    /// [`set_site_config_locked`](Self::set_site_config_locked) deliberately PRESERVES, the
+    /// apply-outage fix) — a deliberate detach always drops it. This is the distinguisher between the
+    /// two: the cooperative path keeps a verified host; this path removes it. Because the write is
+    /// non-cooperative, correctness does NOT depend on the verification record already being gone —
+    /// the host is removed regardless.
+    ///
+    /// Routing is cleared FIRST, then the verification record, so a crash between the two KV batches
+    /// leaves the host already OUT of routing (never unverified-but-still-routing); a leftover
+    /// verification record for a non-routing host is harmless (`is_host_issuance_authorized` fails
+    /// closed on an unroutable host) and a retry clears it. Returns whether anything changed.
+    pub async fn detach_domain(
+        &self,
+        project: ProjectRef<'_>,
+        site: &SiteName,
+        host: &str,
+    ) -> Result<bool, DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        // 1. Clear the host from routing FIRST, non-cooperatively (the exact stripped config lands;
+        //    the still-present verification record can NOT re-preserve it, unlike a cooperative apply).
+        let mut config = self
+            .get_site_config(project, site.as_str())
+            .await?
+            .unwrap_or_default();
+        let mut changed = false;
+        if config.domains.primary.as_deref() == Some(host) {
+            config.domains.primary = None;
+            changed = true;
+        }
+        let before = config.domains.aliases.len();
+        config.domains.aliases.retain(|alias| alias != host);
+        changed |= config.domains.aliases.len() != before;
+        let before = config.domains.wildcards.len();
+        config.domains.wildcards.retain(|wildcard| wildcard != host);
+        changed |= config.domains.wildcards.len() != before;
+        if changed {
+            self.set_site_config_locked(project, site.as_str(), &config, false, None)
+                .await?;
+        }
+        // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
+        //    clear so the happy path never leaves the host unverified-but-still-routing.
+        let removed = self
+            .remove_domain_verification_locked(project, site, host)
+            .await?;
+        Ok(changed || removed)
     }
 
     /// Attach a verified `host` to the site's [`SiteConfig`] so it routes by
@@ -2923,7 +3299,7 @@ impl DeployStore {
         // Entry-level write (attach a verified domain): non-cooperative — this path already
         // read-modified-write the full config, so a merge would be redundant, and it must be able
         // to reflect the exact `config` it computed.
-        self.set_site_config_locked(project, site.as_str(), &config, false)
+        self.set_site_config_locked(project, site.as_str(), &config, false, None)
             .await?;
         Ok(config)
     }
@@ -2967,7 +3343,7 @@ impl DeployStore {
         // its effective context map is now the host-free store, so the host's routing-index value
         // is re-stamped without the tag. If the site has no config, just drop cached resolutions.
         if let Some(cfg) = self.get_site_config(project, site).await? {
-            self.set_site_config_locked(project, site, &cfg, false)
+            self.set_site_config_locked(project, site, &cfg, false, None)
                 .await?;
         } else {
             self.bump_domain_epoch();
@@ -3524,6 +3900,29 @@ impl DeployStore {
                     backfill_replica_project(&mut state, &project);
                     out.push(state);
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// List every observed replica state in **one** project (all its workloads) — the
+    /// per-tenant slice of [`list_all_replica_states`](Self::list_all_replica_states),
+    /// scoped to that project's single `project/<proj>/compute_state/` prefix so a
+    /// project-scoped `compute status` read never touches another tenant's keyspace
+    /// (it reads only its own bytes, not the whole node then filters).
+    pub async fn list_project_replica_states(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Vec<crate::compute::ObservedInstance>, DeployError> {
+        let mut out = Vec::new();
+        let prefix = crate::compute::replica_states_project_prefix(project.as_str());
+        for key in self.kv.list_prefix(&prefix).await? {
+            if let Some(bytes) = self.kv.get(&key).await?
+                && let Ok(mut state) =
+                    serde_json::from_slice::<crate::compute::ObservedInstance>(&bytes)
+            {
+                backfill_replica_project(&mut state, project.as_str());
+                out.push(state);
             }
         }
         Ok(out)
@@ -5019,6 +5418,165 @@ mod tests {
     use crate::ObjectMeta;
     use crate::config::DeployConfig;
 
+    /// The per-project guest-log redaction setting round-trips through the deploy store, is
+    /// project-scoped, and clears back to absent (the node-default shape). An absent record
+    /// reads as `None`, which the reconcile treats as not-opted-out (redaction follows the
+    /// node default) — the secure back-compat default.
+    #[tokio::test]
+    async fn project_log_redaction_roundtrips_and_is_project_scoped() {
+        use crate::compute::ProjectLogRedaction;
+        use crate::kv::MemoryKv;
+
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let acme = ProjectRef::new("acme");
+        let other = ProjectRef::new("other");
+
+        // Absent ⇒ None (back-compat: redaction follows the node default).
+        assert_eq!(store.get_project_log_redaction(acme).await.unwrap(), None);
+
+        // Set an opt-out for `acme` only.
+        store
+            .set_project_log_redaction(acme, &ProjectLogRedaction { opt_out: true })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_project_log_redaction(acme).await.unwrap(),
+            Some(ProjectLogRedaction { opt_out: true })
+        );
+        // Another project is unaffected (per-project, never cross-tenant).
+        assert_eq!(store.get_project_log_redaction(other).await.unwrap(), None);
+
+        // Clearing reverts to the node default (absent), idempotently.
+        store.clear_project_log_redaction(acme).await.unwrap();
+        assert_eq!(store.get_project_log_redaction(acme).await.unwrap(), None);
+        store.clear_project_log_redaction(acme).await.unwrap();
+    }
+
+    /// PLAN-egress-runtime-authz #12 Surface 2: `update_handlers_egress_overlay` is a per-workload,
+    /// lock-atomic replace-set — round-trips through `effective_egress_allowlist`, de-registers on an
+    /// empty set, and (refinement #1) CONVERGES two concurrent DIFFERENT-workload writes (both land —
+    /// no last-writer-wins clobber of a sibling key).
+    #[tokio::test]
+    async fn update_handlers_egress_overlay_replace_set_roundtrip_and_converges() {
+        use crate::kv::MemoryKv;
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let p = ProjectRef::new("acme");
+
+        // REGISTER (replace-set) a host for workload `/fetch`.
+        store
+            .update_handlers_egress_overlay(p, "web", "/fetch", vec!["imap.gstruct.com:993".into()])
+            .await
+            .unwrap();
+        let cfg = store.get_site_config(p, "web").await.unwrap().unwrap();
+        let h = cfg.handlers.as_ref().unwrap();
+        // ROUND-TRIP: the dispatch union reads exactly what was registered, scoped to `/fetch`.
+        assert_eq!(
+            h.effective_egress_allowlist("/fetch", &[]),
+            vec!["imap.gstruct.com:993".to_string()],
+            "a self-registered host is live for its OWN workload's next dial"
+        );
+        assert!(
+            h.effective_egress_allowlist("/other", &[]).is_empty(),
+            "the write is scoped to /fetch only — a sibling workload sees nothing"
+        );
+
+        // DE-REGISTER (empty set) clears the entry.
+        store
+            .update_handlers_egress_overlay(p, "web", "/fetch", vec![])
+            .await
+            .unwrap();
+        let cfg = store.get_site_config(p, "web").await.unwrap().unwrap();
+        assert!(
+            cfg.handlers
+                .as_ref()
+                .is_none_or(|h| !h.egress_allow.contains_key("/fetch")),
+            "an empty set de-registers the workload's overlay"
+        );
+
+        // CONVERGENCE: two concurrent self-registers for DIFFERENT workloads both land (the lock-atomic
+        // RMW reads the sibling's result inside the critical section — no clobber).
+        let (a, b) = tokio::join!(
+            store.update_handlers_egress_overlay(p, "web", "/a", vec!["a.example:993".into()]),
+            store.update_handlers_egress_overlay(p, "web", "/b", vec!["b.example:993".into()]),
+        );
+        a.unwrap();
+        b.unwrap();
+        let cfg = store.get_site_config(p, "web").await.unwrap().unwrap();
+        let h = cfg.handlers.as_ref().unwrap();
+        assert_eq!(
+            h.effective_egress_allowlist("/a", &[]),
+            vec!["a.example:993".to_string()]
+        );
+        assert_eq!(
+            h.effective_egress_allowlist("/b", &[]),
+            vec!["b.example:993".to_string()]
+        );
+    }
+
+    /// PLAN-egress-runtime-authz #12 review LOW-3: the control-plane put precondition —
+    /// `set_site_config_cooperative_if_egress_unchanged` writes ONLY if the stored overlay still
+    /// equals what the caller's authz decision was made against; a concurrent overlay change in the
+    /// read→write window yields `Conflict` instead of a silent clobber / stale-authz write.
+    #[tokio::test]
+    async fn set_site_config_if_egress_unchanged_precondition() {
+        use crate::config::{HandlersSiteConfig, SiteConfig};
+        use crate::kv::MemoryKv;
+        use std::collections::BTreeMap;
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let p = ProjectRef::new("acme");
+        let cfg = |overlay: &[(&str, &[&str])]| SiteConfig {
+            handlers: Some(
+                HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .egress_allow(
+                        overlay
+                            .iter()
+                            .map(|(k, hs)| {
+                                (k.to_string(), hs.iter().map(ToString::to_string).collect())
+                            })
+                            .collect(),
+                    )
+                    .build(),
+            ),
+            ..Default::default()
+        };
+
+        // Seed the stored overlay = {fetch: [x]}.
+        store
+            .set_site_config(p, "web", &cfg(&[("fetch", &["x:993"])]))
+            .await
+            .unwrap();
+
+        // A write whose precondition MATCHES the stored overlay lands.
+        let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        expected.insert("fetch".into(), vec!["x:993".into()]);
+        store
+            .set_site_config_cooperative_if_egress_unchanged(
+                p,
+                "web",
+                &cfg(&[("fetch", &["x:993", "y:993"])]),
+                &expected,
+            )
+            .await
+            .expect("matching precondition ⇒ write lands");
+
+        // A STALE precondition (stored is now {fetch:[x,y]}, we still claim {fetch:[x]}) ⇒ Conflict,
+        // not a silent clobber of the concurrent edit.
+        let err = store
+            .set_site_config_cooperative_if_egress_unchanged(
+                p,
+                "web",
+                &cfg(&[("fetch", &["z:993"])]),
+                &expected,
+            )
+            .await
+            .expect_err("stale precondition ⇒ Conflict");
+        assert!(
+            matches!(err, DeployError::Conflict(_)),
+            "stale egress precondition ⇒ Conflict"
+        );
+    }
+
     // The cluster-uniform "does this site belong to this project?" probe backing the standalone-
     // function blob-upload mint binding: a site pointer exists after its config is written, is scoped
     // to its OWN project (a same-named site in another project does not satisfy the probe), and is
@@ -5034,10 +5592,7 @@ mod tests {
         let other = ProjectRef::new("other");
 
         let cfg = SiteConfig {
-            handlers: Some(HandlersSiteConfig {
-                enabled: true,
-                ..Default::default()
-            }),
+            handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
             ..Default::default()
         };
 
@@ -5358,6 +5913,260 @@ mod tests {
                 .aliases
                 .contains(&"attached.example.com".to_string()),
             "an unverified declared alias prunes on an omitting apply (declarative-authoritative)"
+        );
+    }
+
+    // Control-plane robustness invariant: a cooperative apply must NEVER strand a verified/attached
+    // live domain. Both a verified PRIMARY and a verified WILDCARD survive an apply whose config
+    // names NEITHER — the incident shape (a `boatramp apply` from a config file that never lists the
+    // out-of-band-attached live domains). Before the fix only a verified ALIAS was preserved (see
+    // `aliases_oracle_keeps_verified_prunes_unverified_on_omit`), so an omitting apply dropped the
+    // primary/wildcard routing index and the host served the verification placeholder — the API down.
+    #[tokio::test]
+    async fn cooperative_apply_keeps_verified_primary_and_wildcard_on_omit() {
+        use crate::config::{DomainConfig, SiteConfig};
+        use crate::domain_verify::VerificationMethod;
+        use crate::kv::MemoryKv;
+
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let site = SiteName::new("portal");
+
+        // Attach a verified primary (the first attach becomes the primary) and a DNS-verified
+        // wildcard — both live, ownership-verified domains attached via the domain lifecycle.
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "live.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "*.exampleorg.com",
+                VerificationMethod::Dns,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+
+        // The primary is stored as `domains.primary`; both route before the apply.
+        assert_eq!(
+            store
+                .get_site_config(ProjectRef::DEFAULT, "portal")
+                .await
+                .unwrap()
+                .unwrap()
+                .domains
+                .primary
+                .as_deref(),
+            Some("live.example.com")
+        );
+        for host in ["live.example.com", "t1.exampleorg.com"] {
+            assert_eq!(
+                store
+                    .resolve_site_by_host(host)
+                    .await
+                    .unwrap()
+                    .map(|o| o.site)
+                    .as_deref(),
+                Some("portal")
+            );
+        }
+
+        // A declarative apply whose config names NEITHER domain (empty `domains`) — the shape a
+        // tenant's `apply` from a file that omits the out-of-band-attached hosts produces.
+        let omitting = SiteConfig {
+            domains: DomainConfig::default(),
+            ..Default::default()
+        };
+        store
+            .set_site_config_cooperative(ProjectRef::DEFAULT, "portal", &omitting)
+            .await
+            .unwrap();
+
+        // Both STILL serve — neither verified host was stranded by the omitting apply.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "a verified PRIMARY survives an apply that omits it (never stranded)"
+        );
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "a verified WILDCARD survives an apply that omits it (never stranded)"
+        );
+    }
+
+    // SECURITY REGRESSION GATE (the counterpart to the omit-preserves test above): a deliberate
+    // `boatramp domain rm` — the server-atomic `detach_domain` — MUST actually detach: the host is
+    // gone from routing AND its verification record removed. The two cases must diverge: a cooperative
+    // `apply` that OMITS a still-verified host keeps it (the test above); a detach drops it (this one).
+    // Finding reproduction: `detach_domain` writes the stripped config NON-cooperatively; flip that to
+    // cooperative and the still-present verification re-adds the host (the exact pre-fix `domain rm`
+    // bug: PUT-cooperative-then-remove-verification left the host routing-but-unverified) — this test
+    // then fails on the routing assertions.
+    #[tokio::test]
+    async fn domain_rm_detaches_host_and_removes_verification() {
+        use crate::domain_verify::VerificationMethod;
+        use crate::kv::MemoryKv;
+
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let site = SiteName::new("portal");
+
+        // Attach a verified primary + a DNS-verified wildcard.
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "live.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        store
+            .start_domain_verification(
+                ProjectRef::DEFAULT,
+                &site,
+                "*.exampleorg.com",
+                VerificationMethod::Dns,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        store
+            .attach_verified_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        // Both route, both verified.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal")
+        );
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal")
+        );
+
+        // `domain rm` the primary.
+        let changed = store
+            .detach_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+            .await
+            .unwrap();
+        assert!(
+            changed,
+            "detaching an attached+verified host reports a change"
+        );
+        // Gone from routing AND unverified — no re-persist, no unverified-but-routing leftover.
+        assert_eq!(
+            store
+                .resolve_site_by_host("live.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site),
+            None,
+            "domain rm actually detaches the host from routing"
+        );
+        assert!(
+            !store
+                .is_domain_verified(ProjectRef::DEFAULT, &site, "live.example.com")
+                .await
+                .unwrap(),
+            "domain rm removes the ownership-verification record"
+        );
+        // The wildcard is independent — still attached + routing after the primary's detach.
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("portal"),
+            "detaching one host leaves the site's other verified hosts serving"
+        );
+
+        // `domain rm` the wildcard too.
+        store
+            .detach_domain(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_site_by_host("t1.exampleorg.com")
+                .await
+                .unwrap()
+                .map(|o| o.site),
+            None,
+            "domain rm detaches a wildcard from routing"
+        );
+        assert!(
+            !store
+                .is_domain_verified(ProjectRef::DEFAULT, &site, "*.exampleorg.com")
+                .await
+                .unwrap(),
+            "domain rm removes the wildcard's verification record"
+        );
+        // Detaching an absent host is an idempotent no-op (false = nothing changed).
+        assert!(
+            !store
+                .detach_domain(ProjectRef::DEFAULT, &site, "live.example.com")
+                .await
+                .unwrap(),
+            "re-detaching an already-gone host changes nothing"
         );
     }
 
@@ -7519,33 +8328,12 @@ mod tests {
 
     #[tokio::test]
     async fn compute_store_round_trips() {
-        use crate::compute::{
-            ComputeSpec, ComputeWorkload, PlacementConstraints, RestartPolicy, RootSource,
-        };
+        use crate::compute::{ComputeSpec, ComputeWorkload, PlacementConstraints, RootSource};
         let s = store();
-        let spec = ComputeSpec {
-            version: crate::SCHEMA_VERSION,
-            root: RootSource::Rootfs("r".repeat(64)),
-            kernel: "k".repeat(64),
-            kernel_cmdline: None,
-            vcpus: 1,
-            mem_mib: 256,
-            entrypoint: vec!["/app".into()],
-            env: Default::default(),
-            port: 8080,
-            restart: RestartPolicy::Always,
-            startup_grace_secs: 30,
-            scale_to_zero: false,
-            volumes: vec![],
-            writable_root: false,
-            cap_add: Vec::new(),
-            user: None,
-            isolation: Default::default(),
-            prefer_backend: None,
-            pull_secret: None,
-            bindings: vec![],
-            post_launch: vec![],
-        };
+        let spec = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 256, 8080)
+            .kernel("k".repeat(64))
+            .entrypoint(vec!["/app".into()])
+            .build();
         // Content-addressed spec: storing returns the hash; re-reads match.
         let hash = s.put_compute_spec(&spec).await.unwrap();
         assert_eq!(hash, spec.id());
@@ -7559,6 +8347,7 @@ mod tests {
             active: hash.clone(),
             replicas: 3,
             placement: PlacementConstraints::default(),
+            priority: Default::default(),
         };
         s.set_compute_workload(ProjectRef::DEFAULT, &workload)
             .await
@@ -8407,8 +9196,7 @@ mod tests {
     #[tokio::test]
     async fn enumerate_and_purge_project_are_scoped() {
         use crate::compute::{
-            ComputeSpec, ComputeWorkload, PlacementConstraints, RestartPolicy, RootSource,
-            VolumeRef,
+            ComputeSpec, ComputeWorkload, PlacementConstraints, RootSource, VolumeRef,
         };
         use crate::function::{Function, FunctionConfig, Lifecycle, Owner};
         use crate::kv::MemoryKv;
@@ -8461,33 +9249,11 @@ mod tests {
             .unwrap();
 
         // A compute workload whose active spec mounts a named volume.
-        let spec = ComputeSpec {
-            version: crate::SCHEMA_VERSION,
-            root: RootSource::Rootfs("r".repeat(64)),
-            kernel: "k".repeat(64),
-            kernel_cmdline: None,
-            vcpus: 1,
-            mem_mib: 256,
-            entrypoint: vec!["/app".into()],
-            env: Default::default(),
-            port: 8080,
-            restart: RestartPolicy::Always,
-            startup_grace_secs: 30,
-            scale_to_zero: false,
-            volumes: vec![VolumeRef {
-                mount: "/data".into(),
-                name: "pg-data".into(),
-                size_mib: 1024,
-            }],
-            writable_root: false,
-            cap_add: Vec::new(),
-            user: None,
-            isolation: Default::default(),
-            prefer_backend: None,
-            pull_secret: None,
-            bindings: vec![],
-            post_launch: vec![],
-        };
+        let spec = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 256, 8080)
+            .kernel("k".repeat(64))
+            .entrypoint(vec!["/app".into()])
+            .volumes(vec![VolumeRef::new("/data", "pg-data", 1024)])
+            .build();
         let hash = store.put_compute_spec(&spec).await.unwrap();
         store
             .set_compute_workload(
@@ -8498,6 +9264,7 @@ mod tests {
                     active: hash,
                     replicas: 1,
                     placement: PlacementConstraints::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -8710,19 +9477,15 @@ mod tests {
             .set_replica_state(
                 ProjectRef::new("beta"),
                 &crate::compute::ObservedInstance {
-                    handle: crate::compute::InstanceHandle {
-                        project: "beta".into(),
-                        workload: "web".into(),
-                        replica: 0,
-                        backend_ref: "10.0.0.6:8080".into(),
-                    },
+                    handle: crate::compute::InstanceHandle::new(
+                        "beta".into(),
+                        "web".into(),
+                        0,
+                        "10.0.0.6:8080".into(),
+                    ),
                     node: 1,
                     backend: "container".into(),
-                    endpoint: Endpoint {
-                        scheme: Scheme::Http,
-                        host: "10.0.0.6".into(),
-                        port: 8080,
-                    },
+                    endpoint: Endpoint::new(Scheme::Http, "10.0.0.6".into(), 8080),
                     region: None,
                     healthy: true,
                     started_at: None,

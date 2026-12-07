@@ -75,8 +75,9 @@ use boatramp_core::envelope::KeyEnvelope;
 use boatramp_core::kv::KvStore;
 use boatramp_core::project::ProjectRef;
 use boatramp_core::project_export::{
-    CloneBlobRef, CloneManifest, CloneSkip, ContinueErrorKind, ExportOptions, IdentityChoice,
-    ImportOptions, ImportReport, ProjectExport, ProjectExportError, SkipManifest, SkippedBlob,
+    BundleHead, BundleScope, CloneBlobRef, CloneManifest, CloneSkip, ContinueErrorKind,
+    ExportOptions, IdentityChoice, ImportOptions, ImportReport, ManagedRestore, ProjectExport,
+    ProjectExportError, SkipManifest, SkippedBlob,
 };
 use boatramp_core::sql::SqlValue;
 use boatramp_storage::sql_libsql::LibsqlSqlBackends;
@@ -86,9 +87,9 @@ use crate::managed_sql::{ManagedSqlCredentials, operator_target, owner_target};
 use crate::pg_client::{
     MysqlConnection, PgConnection, mysql_admin_invocation, mysql_restore_invocation,
     mysql_shadow_invocation, mysqlbinlog_capture_invocation, mysqldump_capture_base_invocation,
-    mysqldump_invocation, mysqldump_tables_only_invocation, pg_dump_invocation,
-    pg_restore_invocation, pg_restore_shadow_invocation, pg_server_major, psql_invocation,
-    psql_script_invocation,
+    mysqldump_definer_objects_invocation, mysqldump_invocation, mysqldump_tables_only_invocation,
+    mysqldump_views_invocation, pg_dump_invocation, pg_restore_invocation,
+    pg_restore_shadow_invocation, pg_server_major, psql_invocation, psql_script_invocation,
 };
 use crate::project_bundle::{
     self, IDENTITY_MEMBER_PATH, KV_MEMBER_PATH, MemberKind, MemberSpec, PgMemberInfo, SourceInfo,
@@ -287,35 +288,82 @@ fn self_provisioned_managed_cred_keys(
     keys
 }
 
-/// How a SIDECAR (non-chunked) pg dump member must be applied on import — the narrowed post-HIGH-1
-/// policy (the untrusted dump must never reach the bootstrap superuser). A pure (managed × data_only)
-/// decision, factored out so the narrowing is unit-testable without a live backend.
+/// How a SIDECAR (non-chunked) MANAGED-engine dump member (pg OR mysql) must be applied on import —
+/// the narrowed post-HIGH-1 policy (the untrusted dump must never reach the bootstrap superuser). A
+/// pure (managed × [`ManagedRestore`]) decision, engine-agnostic, factored out so the narrowing is
+/// unit-testable without a live backend. Both the pg sidecar arm and the mysql sidecar arm route
+/// through this ONE classifier.
 #[derive(Debug, PartialEq, Eq)]
-enum SidecarPgApply {
+enum SidecarManagedApply {
     /// EXTERNAL bring-your-own-URL binding: the operator's OWN database + credential (their trust
     /// boundary, not our managed cluster) — the dump is applied directly.
     External,
-    /// MANAGED + FULL dump: apply via the atomic NON-superuser ephemeral-role shadow+swap. The
-    /// untrusted dump never reaches the bootstrap superuser, and the self-provisioned target is
-    /// replaced atomically (fresh or overwrite) — never a partial live overlay. This serves a Shared
-    /// tenant's sidecar-framed FULL export and any FULL dedicated dump staged sidecar.
+    /// MANAGED + [`ManagedRestore::ShadowSwap`]: apply via the atomic NON-superuser ephemeral-role
+    /// shadow+swap. The untrusted dump never reaches the bootstrap superuser, and the
+    /// self-provisioned target is replaced atomically (fresh or overwrite) — never a partial live
+    /// overlay. This serves a Shared tenant's sidecar-framed FULL export and any FULL dedicated dump
+    /// staged sidecar.
     ManagedShadowSwap,
-    /// MANAGED + data_only: an OVERLAY into the target's existing live schema. There is NO atomic
-    /// shadow for an overlay, and a direct apply would run as the bootstrap superuser (RCE) —
-    /// REFUSED fail-closed (a least-privilege overlay apply is a pending follow-up).
+    /// MANAGED + [`ManagedRestore::Overlay`]: an OVERLAY into the target's existing live schema.
+    /// There is NO atomic shadow for an overlay, and a direct apply would run as the bootstrap
+    /// superuser (RCE) — REFUSED fail-closed (a least-privilege overlay apply is a pending follow-up).
     RefuseManagedDataOnly,
 }
 
-/// Decide how a SIDECAR pg dump member is applied. The narrowing (vs. the prior blanket "refuse all
-/// managed sidecar apply") is EXACTLY: a managed FULL dump is now applied via the atomic
-/// non-superuser shadow+swap; a managed `data_only` dump is STILL refused (overlay into a live
-/// schema, no atomic shadow); an external binding is applied directly as before.
-fn sidecar_pg_apply(is_managed: bool, data_only: bool) -> SidecarPgApply {
-    match (is_managed, data_only) {
-        (false, _) => SidecarPgApply::External,
-        (true, false) => SidecarPgApply::ManagedShadowSwap,
-        (true, true) => SidecarPgApply::RefuseManagedDataOnly,
+/// Decide how a SIDECAR managed-engine (pg/mysql) dump member is applied, from the binding's
+/// managed-ness and the bundle's
+/// [`ManagedRestore`] mode. EXACTLY: a managed [`ShadowSwap`](ManagedRestore::ShadowSwap) dump is
+/// applied via the atomic non-superuser shadow+swap; a managed [`Overlay`](ManagedRestore::Overlay)
+/// dump is REFUSED (overlay into a live schema, no atomic shadow); an external binding is applied
+/// directly. NB: this reads the managed-restore mode, NOT a conflated `data_only` scope flag — a
+/// `DataPlane`-scoped bundle whose managed members are `ShadowSwap` (what `project sync` produces)
+/// now lands here as `ManagedShadowSwap`, where before the coupling forced it to refuse.
+fn sidecar_managed_apply(is_managed: bool, restore: ManagedRestore) -> SidecarManagedApply {
+    match (is_managed, restore) {
+        (false, _) => SidecarManagedApply::External,
+        (true, ManagedRestore::ShadowSwap) => SidecarManagedApply::ManagedShadowSwap,
+        (true, ManagedRestore::Overlay) => SidecarManagedApply::RefuseManagedDataOnly,
     }
+}
+
+/// The refusal message for a MANAGED member that arrived as a LEGACY Overlay head. The guard itself
+/// is unconditional (a managed overlay is ALWAYS refused — the RCE boundary; see `sidecar_managed_apply`);
+/// this only picks the MESSAGE. When the caller EXPECTED a shadow-swap (`project sync` / a clone sets
+/// it), an Overlay means the SOURCE dropped the `managed_restore` signal and streamed a schema-less
+/// data-only dump — a SOURCE VERSION SKEW — so the message names that cause distinctly, so a
+/// version-skew never again looks like a missing feature. Otherwise the generic data-only-overlay RCE
+/// refusal stands (a deliberate data-only overlay into a managed binding).
+fn managed_overlay_refusal(engine: &str, db: &str, expected: Option<ManagedRestore>) -> String {
+    if matches!(expected, Some(ManagedRestore::ShadowSwap)) {
+        format!(
+            "managed-DB restore refused: the source node did not emit a shadow-swap bundle head for \
+             MANAGED {engine} database ({db:?}) — it streamed a legacy data-only Overlay instead (a \
+             SOURCE VERSION SKEW: a pre-v0.59.1 source silently drops the `managed_restore` signal a \
+             cross-node sync sends). Fix: upgrade the source to v0.59.1+, or re-export as a FULL \
+             bundle (a `project sync` into an ABSENT dest pulls a full bundle automatically)."
+        )
+    } else {
+        format!(
+            "import refused: a data-only restore of MANAGED {engine} database ({db:?}) is not \
+             supported — it would overlay the untrusted dump onto the live schema as the bootstrap \
+             superuser (RCE risk), with no atomic shadow+swap; a least-privilege data-only/overlay \
+             apply is a pending follow-up. Re-export as a FULL bundle, or import into an external \
+             (bring-your-own-URL) binding."
+        )
+    }
+}
+
+/// Whether a MANAGED engine member (pg/mysql) is framed CHUNKED (a streamed dump → the atomic
+/// shadow-restore, Stage C/D) vs SIDECAR, from the binding's managed-ness, the bundle's
+/// [`ManagedRestore`] mode, and whether the tenant is Shared. Chunked IFF managed AND ShadowSwap AND
+/// not-Shared — a dedicated/Single managed ShadowSwap dump. The complementary cases stay SIDECAR: a
+/// Shared managed ShadowSwap reaches the shadow via `pg_sidecar_shadow_restore`
+/// ([`SidecarManagedApply::ManagedShadowSwap`]); an Overlay dump or an external binding applies on the
+/// sidecar arm too. The pure framing decision behind `plan_export`, keyed on the SPLIT managed-restore
+/// mode (NOT a conflated scope flag) so a `DataPlane`-scope `project sync` still frames a dedicated
+/// managed DB chunked.
+fn managed_member_chunked(is_managed: bool, restore: ManagedRestore, is_shared: bool) -> bool {
+    is_managed && matches!(restore, ManagedRestore::ShadowSwap) && !is_shared
 }
 
 /// Parse a `postgres://` / `mysql://` DSN into `(user, password, host, port, database)`
@@ -753,6 +801,11 @@ pub struct NodeProjectExport {
     /// shadow while it exists and prove a sibling can never CONNECT to it. The hold is a plain
     /// `tokio::time::sleep` that owns no DB connection; it changes no DDL and no statement order.
     shadow_restore_test_delay_ms: u64,
+    /// The operator-configured soft-delete grace window (`handlers.bindings.sql.deprovision_grace_secs`,
+    /// default [`DEFAULT_DEPROVISION_GRACE_SECS`](crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS))
+    /// stamped onto a KV grace tombstone the managed-pg self-heal mints for a preserved populated
+    /// orphan/`__old_` (Security OBS 1 — matches the deprovision soft-delete window, not a hardcode).
+    deprovision_grace_secs: u64,
 }
 
 impl NodeProjectExport {
@@ -788,7 +841,20 @@ impl NodeProjectExport {
             trusted_extensions: Vec::new(),
             resumable_base: None,
             shadow_restore_test_delay_ms: 0,
+            deprovision_grace_secs: crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
         }
+    }
+
+    /// Set the soft-delete grace window (`handlers.bindings.sql.deprovision_grace_secs`, default
+    /// [`DEFAULT_DEPROVISION_GRACE_SECS`](crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS)) the
+    /// managed-pg self-heal stamps onto a KV grace tombstone it mints for a preserved populated
+    /// orphan/`__old_` — so a self-heal tombstone's reaper window matches the operator's configured
+    /// deprovision grace rather than the hardcoded default (Security OBS 1). Threaded from the node
+    /// wiring, which reads the same config the deprovisioner does.
+    #[must_use]
+    pub fn with_deprovision_grace(mut self, secs: u64) -> Self {
+        self.deprovision_grace_secs = secs;
+        self
     }
 
     /// TEST-ONLY: hold the SHARED pg shadow in existence for `ms` milliseconds inside
@@ -1408,45 +1474,17 @@ fn shadow_suffix() -> String {
 /// Postgres `NAMEDATALEN - 1`: the maximum BYTE length of a stored identifier before the server
 /// silently TRUNCATES it to this prefix (emitting a `NOTICE: identifier … will be truncated`).
 /// MySQL's identifier cap is 64 bytes, so bounding a derived name to this value is safe for BOTH
-/// engines.
-const MAX_DERIVED_DB_NAME_LEN: usize = 63;
+/// engines. Aliased to the storage-crate constant so the limit has ONE source of truth. Used only
+/// by the bounding tests now that [`bounded_derived_db_name`] delegates to the storage helper.
+#[cfg(test)]
+const MAX_DERIVED_DB_NAME_LEN: usize = boatramp_storage::tenant_provision::PG_NAMEDATALEN_MINUS_1;
 
 /// Compose a transient database name `<live_db><marker><suffix>` (the `__shadow_` / `__old_` aside
-/// names) that NEVER exceeds Postgres's 63-byte identifier limit.
-///
-/// A Shared-tenant live db name is tenant-qualified and already close to the 63-byte cap, so the
-/// naive `format!("{live_db}{marker}{suffix}")` can push the identifier past `NAMEDATALEN`.
-/// Postgres then TRUNCATES the name back to its first 63 bytes — which, for a long live db,
-/// collapses right back to the LIVE name — so the shadow `CREATE DATABASE` fails with
-/// `database … already exists` and the clone/import fails. (Latent for ANY live db long enough
-/// that `<live><marker><suffix>` crosses 63 bytes, not only Shared tenants.)
-///
-/// Contract:
-/// - **Short names unchanged.** When `<live_db><marker><suffix>` already fits in 63 bytes the
-///   result is byte-identical to `format!("{live_db}{marker}{suffix}")`, so the dedicated/chunked
-///   path and every existing shadow-name test keep their exact names.
-/// - **Long names bounded.** Otherwise the `live_db` PREFIX is truncated (on a UTF-8 char
-///   boundary, never splitting a multi-byte sequence) to whatever room is left, so the whole name
-///   is ≤ 63 bytes while the FULL `{marker}{suffix}` distinguisher is preserved intact and within
-///   the first 63 bytes. This guarantees the result is (a) ≤ 63 bytes; (b) distinct from `live_db`
-///   truncated to 63 bytes (it ends in the `{marker}{suffix}` tail that a plain truncation of
-///   `live_db` drops — the exact collapse that caused the bug); (c) collision-free across imports,
-///   because the per-import-unique `suffix` is retained verbatim; and (d) still carrying the intact
-///   `marker` substring, so the `%__shadow_%` / `%__old_%` startup-sweep LIKE-patterns keep
-///   matching it. The marker (and suffix) are NEVER truncated — only the `live_db` prefix is.
+/// names) that NEVER exceeds Postgres's 63-byte identifier limit — see the canonical
+/// [`boatramp_storage::tenant_provision::bounded_aside_db_name`], which the soft-delete
+/// rename-aside names share so the 63-byte bounding has ONE implementation.
 fn bounded_derived_db_name(live_db: &str, marker: &str, suffix: &str) -> String {
-    let tail_len = marker.len() + suffix.len();
-    if live_db.len() + tail_len <= MAX_DERIVED_DB_NAME_LEN {
-        return format!("{live_db}{marker}{suffix}");
-    }
-    // Keep the whole `{marker}{suffix}` distinguisher; give the live_db prefix whatever bytes are
-    // left (possibly zero). Floor the cut at a UTF-8 char boundary so a multi-byte char is intact.
-    let keep = MAX_DERIVED_DB_NAME_LEN.saturating_sub(tail_len);
-    let mut end = keep.min(live_db.len());
-    while end > 0 && !live_db.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{marker}{suffix}", &live_db[..end])
+    boatramp_storage::tenant_provision::bounded_aside_db_name(live_db, marker, suffix)
 }
 
 /// Quote a Postgres **string literal** (single-quoted, doubling any embedded `'`) — for the
@@ -1454,6 +1492,16 @@ fn bounded_derived_db_name(live_db: &str, marker: &str, suffix: &str) -> String 
 /// utility SQL (the db name is driver-derived, never a credential or bundle data).
 fn pg_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Whether a trusted-DDL error is a Postgres "database already exists" (SQLSTATE `42P04`,
+/// `duplicate_database`). The pg shadow-swap DDL runs via `psql -c` and surfaces the failure as
+/// `Perr::Other("pg shadow DDL exited … : ERROR: database \"…\" already exists")`, so the match is
+/// on the message substring (case-insensitive), the same message-based recognition
+/// `is_database_exists_error` uses for the sqlx path. Powers the idempotent swap recovery below.
+fn is_pg_database_exists_error(e: &Perr) -> bool {
+    let m = e.to_string().to_ascii_lowercase();
+    m.contains("already exists") && m.contains("database")
 }
 
 /// Compose the superuser terminate-sweep that evicts EVERY backend attached to database `db`
@@ -1471,6 +1519,50 @@ fn pg_terminate_backends_sql(db: &str) -> String {
          WHERE datname = {} AND pid <> pg_backend_pid()",
         pg_lit(db)
     )
+}
+
+/// Node-side `pg_restore` TOC filter (DELETIONS ONLY, archive order PRESERVED): drop the TOC entries
+/// for boatramp's OWN superuser-only force-RLS machinery — the `boatramp_force_rls_trg` EVENT TRIGGER,
+/// the `boatramp_force_rls()` FUNCTION, and any COMMENT/ACL referencing them — so a NON-superuser
+/// shadow restore does not attempt the superuser-only `CREATE EVENT TRIGGER` (which exits 1). FIXED
+/// reserved names only; every other entry — including ALL `;`-comment / header lines — is preserved
+/// verbatim and IN ORDER, so `pg_restore -L` applies the retained entries over a non-seekable stdin
+/// archive without reordering (no seek). The tenancy FORCE those objects would enforce is re-asserted
+/// by the superuser sweep on the shadow + the post-swap re-provision.
+fn filter_force_rls_toc(listing: &str) -> String {
+    let mut out = String::with_capacity(listing.len());
+    for line in listing.split_inclusive('\n') {
+        if !force_rls_toc_entry_is_excluded(line) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Whether ONE `pg_restore -l` line is a force-RLS object entry to drop. Only a real TOC entry
+/// (`<dumpId>; …`) is a candidate — never a `;`-comment/header line — and only when it both names a
+/// fixed reserved force-RLS object (`boatramp_force_rls_trg` or the `boatramp_force_rls(` function
+/// header) AND is one of the object descs we installed (EVENT TRIGGER / FUNCTION) or a COMMENT/ACL on
+/// them. The `(` immediately after `boatramp_force_rls` is the discriminator: a user object merely
+/// PREFIXED `boatramp_force_rls_…` (e.g. `boatramp_force_rls_helper(`) does not match the function,
+/// and a table/other object never carries these descs.
+fn force_rls_toc_entry_is_excluded(line: &str) -> bool {
+    let is_entry = line
+        .trim_start()
+        .split_once(';')
+        .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    if !is_entry {
+        return false;
+    }
+    let names_trigger = line.contains("boatramp_force_rls_trg");
+    let names_function = line.contains("boatramp_force_rls(");
+    if !names_trigger && !names_function {
+        return false;
+    }
+    line.contains("EVENT TRIGGER")
+        || line.contains("FUNCTION")
+        || line.contains("COMMENT")
+        || line.contains("ACL")
 }
 
 /// POSIX-single-quote each token of a driver-composed argv and join with spaces, so the
@@ -1744,6 +1836,13 @@ enum StageJob {
         conn: MysqlConnection,
         image: String,
         data_only: bool,
+        /// Dump TABLES-ONLY ([`mysqldump_tables_only_invocation`] — a positional `<db>`, no
+        /// `--databases`, so NO `CREATE DATABASE`/`USE <original>`) rather than the FULL
+        /// [`mysqldump_invocation`]. Set for a MANAGED **Shared** ShadowSwap member so the sidecar
+        /// shadow+swap can apply it into a differently-named per-tenant shadow db — exactly the dump
+        /// shape the dedicated CHUNKED path already streams. External/Overlay members keep the FULL
+        /// (`--databases`) dump.
+        tables_only: bool,
     },
     /// A libsql `VACUUM INTO` snapshot of the project-qualified site DB.
     Libsql { qsite: String },
@@ -1844,9 +1943,11 @@ impl Read for ChunkedBodyReader {
 
 /// The import servicer's request, sent by the blocking atomic reader as it streams.
 enum ImportMsg {
-    /// The bundle head (surfaced before any member) — the source project + data-only flag.
+    /// The bundle head (surfaced before any member) — the source project + the two orthogonal
+    /// bundle-head descriptors ([`BundleHead`]: its [`BundleScope`] drives the control-plane
+    /// post-stream steps; its [`ManagedRestore`] drives each managed member's restore routing).
     Head {
-        data_only: bool,
+        head: BundleHead,
         source_project: String,
     },
     /// A Sidecar member staged + size/SHA-verified at `temp`; the servicer restores it then
@@ -2009,12 +2110,15 @@ enum ChunkState {
         out_path: PathBuf,
     },
     /// A MySQL member streaming into a SHADOW database (inc2 Stage D), mirror of [`Pg`](Self::Pg):
-    /// `mysql <shadow>` applies the tables-only dump as the non-superuser role; finish swaps via an
-    /// atomic `RENAME TABLE` (verified) or drops the shadow (abort).
+    /// the restore task drains the body to `dump_path`, rewrites its `DEFINER=` clauses, and applies
+    /// the dump as the non-superuser role; finish carries the DEFINER objects + swaps via the atomic
+    /// `RENAME TABLE` (verified) or drops the shadow (abort).
     Mysql {
         plan: Box<MysqlShadowPlan>,
         restore: tokio::task::JoinHandle<Result<i32, Perr>>,
         out_path: PathBuf,
+        /// The staged dump file the restore task drains + rewrites (cleaned up at finish/abort).
+        dump_path: PathBuf,
     },
 }
 
@@ -2057,6 +2161,13 @@ struct PgShadowPlan {
     /// the swapped-in db is re-provisioned to the per-tenant isolation + serving grants
     /// (`pg_swap_shadow` re-runs the idempotent tenant provisioning). See [`SharedReprovision`].
     shared_reprovision: Option<SharedReprovision>,
+    /// RECOVERY-swap flag (v0.59.8): set `true` by `pg_sidecar_shadow_restore` ONLY when the pre-restore
+    /// self-heal reported `Healed` — i.e. this restore is RECOVERING a prior-FAILED Shared tenant whose
+    /// live db we DIVORCED-in-place (never emptied). On a recovery swap the old POPULATED live db is
+    /// PRESERVED as a recoverable `__deleted_` grace tombstone (a recovery affordance); on a ROUTINE /
+    /// NoOp re-sync (flag `false`) the old live db is DROPPED after the swap exactly as v0.59.7 did, so
+    /// healthy syncs never accumulate tombstones. Default `false` (routine / dedicated / Shared-DEFAULT).
+    preserve_prior_live_on_swap: bool,
 }
 
 /// Post-swap re-provisioning context for a SHARED multi-tenant managed binding (a NON-default
@@ -2120,6 +2231,30 @@ struct MysqlShadowPlan {
     /// The ephemeral user's randomly-generated password.
     eph_password: String,
     image: String,
+    /// Where the swapped-in db's carried DEFINER-bearing objects (triggers/routines/events) have
+    /// their `DEFINER` RE-POINTED after the atomic swap — NEVER the ephemeral apply user (dropped
+    /// at swap) and NEVER a superuser/another tenant. For a Shared NON-default tenant this is the
+    /// tenant's own db-scoped LOGIN role (`` `<role>`@`%` ``); for Single/dedicated + Shared-DEFAULT
+    /// it is [`MysqlDefinerTarget::Strip`] (the clause is removed, so `DEFINER` defaults to the admin
+    /// connection that re-creates the object — i.e. the server's own served identity). See
+    /// [`rewrite_mysql_definers`].
+    repoint: MysqlDefinerTarget,
+}
+
+/// Where a mysqldump `DEFINER=` clause is (re)pointed by [`rewrite_mysql_definers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MysqlDefinerTarget {
+    /// Point every DEFINER at `` `<name>`@`%` ``: the ephemeral apply user at restore-into-shadow
+    /// time (so the untrusted objects create successfully as a non-superuser), or a Shared tenant's
+    /// own db-scoped LOGIN role at post-swap re-point time (so a malicious object body runs only with
+    /// the tenant's own grants — never cross-tenant or server-wide).
+    Account(String),
+    /// REMOVE the DEFINER clause entirely, so the object's DEFINER defaults to the CREATE statement's
+    /// issuer. Used for the dedicated/Single + Shared-DEFAULT post-swap re-point, where the admin
+    /// connection that re-creates the object IS the served identity (there is no separate per-tenant
+    /// role on a single-tenant server), so defaulting to it introduces no authority the tenant's own
+    /// app does not already hold.
+    Strip,
 }
 
 impl MysqlShadowPlan {
@@ -2131,6 +2266,168 @@ impl MysqlShadowPlan {
         c.database = self.shadow_db.clone();
         c
     }
+}
+
+/// Rewrite the STRUCTURAL mysqldump `DEFINER=`user`@`host`` clause of each object definition in
+/// `sql` to `target`, PRECISELY and SAFELY. The crux of the DEFINER-handling security story, so the
+/// matching is deliberately narrow — it rewrites a DEFINER clause ONLY where mysqldump actually emits
+/// an object's definer, in two forms, and ONLY the ONE structural clause per line (never a DEFINER
+/// that appears later on the same line inside a trigger/routine BODY or a string literal):
+///
+/// 1. **A mysqldump executable-comment line** (first non-whitespace is `/*!`). A TRIGGER's, EVENT's,
+///    and VIEW's definer rides inside a `/*!NNNNN DEFINER=…*/` version-gated comment that is the
+///    FIRST `DEFINER=` on the line (the object body/select text, which could contain the literal
+///    "DEFINER=", comes AFTER it on the line, or on later lines — and is left untouched).
+/// 2. **A plain top-level `CREATE [OR REPLACE] [ALGORITHM=…] DEFINER=… {PROCEDURE|FUNCTION|VIEW|
+///    TRIGGER|EVENT}` statement line.** mysqldump emits a stored PROCEDURE/FUNCTION (and a plain-form
+///    VIEW) definer OUTSIDE any `/*!…*/` wrapper — `CREATE DEFINER=`root`@`%` PROCEDURE …` — because
+///    the body must execute. The structural prefix (`CREATE`, then only `OR REPLACE` / `ALGORITHM=…`
+///    before `DEFINER=`) is matched, so this fires ONLY on a real object header, never on an
+///    `INSERT …`/`SET …` data line or a routine BODY line (which do not start with that prefix).
+///
+/// In BOTH forms, only the exact `DEFINER=`‹quoted-ident›`@`‹quoted-ident›`` shape (backtick quoting,
+/// doubled `` `` `` for a literal backtick — the shape mysqldump/`SHOW CREATE` always emit) is
+/// replaced; a `DEFINER=` not in that shape is copied through. The rewrite can only ever REDUCE
+/// privilege (point at the least-privilege apply user, the tenant's own role, or strip to the
+/// issuer) — never raise it — so even a crafted edge that slipped a DEFINER through would at worst
+/// fail the non-superuser restore FAIL-CLOSED, never escalate. `SQL SECURITY DEFINER` is deliberately
+/// LEFT INTACT: safety rides the re-pointed DEFINER being the tenant's own db-scoped role (or the
+/// served identity on a single-tenant server), so DEFINER semantics run within the tenant's authority.
+fn rewrite_mysql_definers(sql: &str, target: &MysqlDefinerTarget) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for line in sql.split_inclusive('\n') {
+        match structural_definer_offset(line) {
+            Some(off) => rewrite_one_definer_clause_at(line, off, target, &mut out),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// The byte offset within `line` of the ONE structural object-definer `DEFINER=` to rewrite, or
+/// `None` if this line carries no object definer. Handles both the `/*!…*/` comment form (trigger/
+/// event/view) and the plain `CREATE [OR REPLACE] [ALGORITHM=…] DEFINER=…` statement form (stored
+/// routine / plain view). Never matches a `DEFINER=` inside row data, a body, or a string literal.
+fn structural_definer_offset(line: &str) -> Option<usize> {
+    let ws = line.len() - line.trim_start().len();
+    let t = &line[ws..];
+    if t.starts_with("/*!") {
+        // The object's definer is the FIRST `DEFINER=` on a mysqldump version-comment line (the
+        // `CREATE*/` preamble before it carries none; the body/select AFTER it we must not touch).
+        return line.find("DEFINER=");
+    }
+    // A plain top-level CREATE-with-DEFINER object header (stored PROCEDURE/FUNCTION, plain VIEW).
+    plain_create_definer_offset(t).map(|off| ws + off)
+}
+
+/// If the whitespace-trimmed line `t` is a top-level `CREATE [OR REPLACE] [ALGORITHM=<token>]
+/// DEFINER=…` object header, return the byte offset (within `t`) of `DEFINER=`. ONLY `OR REPLACE` and
+/// `ALGORITHM=<token>` may sit between `CREATE` and `DEFINER=`, so a routine BODY line, a `SET …`
+/// save/restore line, or an `INSERT …` data line (none of which start with this exact prefix) is
+/// never matched — the structural guard the security review relies on.
+fn plain_create_definer_offset(t: &str) -> Option<usize> {
+    let rest = t.strip_prefix("CREATE")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = rest.trim_start();
+    if let Some(r) = rest.strip_prefix("OR REPLACE") {
+        if !r.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = r.trim_start();
+    }
+    if let Some(r) = rest.strip_prefix("ALGORITHM=") {
+        // Consume the algorithm token (UNDEFINED/MERGE/TEMPTABLE) up to the next whitespace.
+        let after = r.trim_start_matches(|c: char| !c.is_whitespace());
+        if after.len() == r.len() {
+            return None; // no token consumed — malformed
+        }
+        rest = after.trim_start();
+    }
+    rest.starts_with("DEFINER=").then(|| t.len() - rest.len())
+}
+
+/// Rewrite the single `DEFINER=` clause at byte offset `off` in `line` into `out`, copying the rest
+/// of the line verbatim. Only the exact backtick-quoted `` `u`@`h` `` shape is replaced.
+fn rewrite_one_definer_clause_at(
+    line: &str,
+    off: usize,
+    target: &MysqlDefinerTarget,
+    out: &mut String,
+) {
+    out.push_str(&line[..off]);
+    let after = &line[off + "DEFINER=".len()..];
+    match mysql_definer_account_len(after) {
+        Some(consumed) => match target {
+            MysqlDefinerTarget::Account(name) => {
+                out.push_str("DEFINER=");
+                out.push_str(&quote_ident(ExternalSqlKind::Mysql, name));
+                out.push_str("@`%`");
+                out.push_str(&after[consumed..]);
+            }
+            MysqlDefinerTarget::Strip => {
+                // Drop the clause AND a single trailing space, so `/*!50017 DEFINER=…*/` collapses to
+                // `/*!50017 */` and `CREATE DEFINER=…`@`…` PROCEDURE …` to `CREATE PROCEDURE …`.
+                let rest = &after[consumed..];
+                out.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        },
+        None => {
+            // A `DEFINER=` not in the exact backtick-quoted shape — copy it through verbatim (never
+            // corrupt text we do not recognize).
+            out.push_str("DEFINER=");
+            out.push_str(after);
+        }
+    }
+}
+
+/// Whether `name` is a SAFE mysql object name to pass as a positional `mysqldump` operand (a
+/// table/view name) that runs as the admin. The names come from ATTACKER-created objects, so this is
+/// fail-closed: a name is safe ONLY when it is non-empty, does NOT start with `-` (the
+/// argument-injection vector — `--all-databases`/`--host=…` as a `mysqldump` option run as the
+/// superuser), and every character is a normal mysql identifier character — ASCII alphanumeric,
+/// `_`, `$`, or non-ASCII (unicode identifier chars) — i.e. NO control characters and no ASCII
+/// punctuation/space. (With the `--` end-of-options guard the leading `-` can no longer become an
+/// option, and argv is `exec`'d not shelled; this is the belt to that suspenders, and it also keeps
+/// the newline-delimited enumeration unambiguous.)
+fn is_safe_mysql_object_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.chars().all(|c| {
+            !c.is_control() && (c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii())
+        })
+}
+
+/// If `s` begins with a complete `` `user`@`host` `` MySQL account spec (each a backtick-quoted
+/// identifier, doubled `` `` `` for a literal backtick), return its byte length; else `None`.
+fn mysql_definer_account_len(s: &str) -> Option<usize> {
+    let user = mysql_quoted_ident_len(s)?;
+    let at = &s[user..];
+    let at = at.strip_prefix('@')?;
+    let host = mysql_quoted_ident_len(at)?;
+    Some(user + 1 + host)
+}
+
+/// Byte length of a leading `` `…` `` backtick-quoted identifier (doubled `` `` `` = one literal
+/// backtick), or `None` if `s` does not start with a complete one.
+fn mysql_quoted_ident_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'`') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] == b'`' {
+            if b.get(i + 1) == Some(&b'`') {
+                i += 2; // doubled backtick = a literal backtick inside the identifier
+                continue;
+            }
+            return Some(i + 1); // the closing backtick
+        }
+        i += 1;
+    }
+    None // unterminated
 }
 
 /// A random token (32 hex chars) for an ephemeral role's login password — never persisted, never
@@ -2167,14 +2464,14 @@ impl ProjectExport for NodeProjectExport {
         // A data-only bundle carries NO control-plane / identity material at all, so the
         // two flags are mutually exclusive — refuse the contradiction rather than silently
         // pick one.
-        if opts.data_only && opts.include_identity {
+        if opts.scope.is_data_only() && opts.include_identity {
             return Err(Perr::Other(
                 "--data-only and --include-identity are mutually exclusive: a data-only \
                  bundle carries application data only (no control-plane KV, no identity)"
                     .into(),
             ));
         }
-        let data_only = opts.data_only;
+        let head = opts.head();
         let created_at = now_secs();
         let session = self.work_dir.join(format!("export-{project}-{created_at}"));
         let stage_dir = session.join("stage");
@@ -2237,7 +2534,7 @@ impl ProjectExport for NodeProjectExport {
                 project_bundle::write_bundle_streaming_v3(
                     writer_out,
                     created_at,
-                    data_only,
+                    head,
                     source_for_task,
                     specs_for_task,
                     chunk_size,
@@ -2425,11 +2722,11 @@ impl ProjectExport for NodeProjectExport {
         );
         let read_handle = tokio::task::spawn_blocking(move || -> ReadOutput {
             let head_tx = req_tx_task.clone();
-            let on_head = move |data_only: bool, source: &SourceInfo| {
-                // Surfaced before any member: the servicer needs the source project (to
-                // re-key each member to the TARGET) and the data-only flag.
+            let on_head = move |head: BundleHead, source: &SourceInfo| {
+                // Surfaced before any member: the servicer needs the source project (to re-key each
+                // member to the TARGET) and the bundle head (scope + managed-restore mode).
                 let _ = head_tx.blocking_send(ImportMsg::Head {
-                    data_only,
+                    head,
                     source_project: source.project.clone(),
                 });
             };
@@ -2491,7 +2788,13 @@ impl ProjectExport for NodeProjectExport {
                 dry_run: !opts.apply,
                 ..Default::default()
             };
-            let mut data_only = false;
+            // Defaults until the Head arrives (a bundle always sends Head first): the safe
+            // Full-scope + ShadowSwap head, so a malformed head-less stream never silently
+            // down-scopes or routes a managed member to the refused overlay.
+            let mut head = BundleHead {
+                scope: BundleScope::Full,
+                managed_restore: ManagedRestore::ShadowSwap,
+            };
             let mut source_project = String::new();
             let mut saw_identity = false;
             let mut pending_chunk: Option<ChunkState> = None;
@@ -2499,17 +2802,17 @@ impl ProjectExport for NodeProjectExport {
             while let Some(msg) = req_rx.recv().await {
                 match msg {
                     ImportMsg::Head {
-                        data_only: d,
+                        head: h,
                         source_project: s,
                     } => {
-                        data_only = d;
+                        head = h;
                         source_project = s;
                     }
                     ImportMsg::Member { spec, temp, reply } => {
                         let r = self
                             .restore_member(
                                 project,
-                                data_only,
+                                head,
                                 &source_project,
                                 &spec,
                                 &temp,
@@ -2665,6 +2968,28 @@ impl ProjectExport for NodeProjectExport {
                                             return Err(e);
                                         }
                                     };
+                                    // I2 FAIL-CLOSED (v0.59.6, cross-node tenancy mismatch —
+                                    // DATA-LOSS corner): reaching the CHUNKED streamed-shadow path
+                                    // means the SOURCE framed this member Single/dedicated
+                                    // (`managed_member_chunked` is keyed on the source's non-Shared
+                                    // tenancy). If the TARGET binding instead resolves to a SHARED
+                                    // tenant cell (`shared_reprovision` is `Some`), the two nodes
+                                    // DISAGREE on tenancy, and applying the chunked dump here would
+                                    // atomic-swap into the Shared derived name WITHOUT the Shared
+                                    // occupant-reconcile the sidecar path runs — CLOBBERING a
+                                    // populated Shared occupant (silent cross-tenancy data loss). The
+                                    // shadow is not created yet, so REFUSE now rather than clobber;
+                                    // the source + target must agree on the binding's tenancy.
+                                    if plan.shared_reprovision.is_some() {
+                                        let _ = reply.send(Err(()));
+                                        return Err(Perr::Other(format!(
+                                            "import: tenancy mismatch for database {db:?} — a \
+                                             Single/dedicated-framed (chunked) managed member cannot \
+                                             be applied into a SHARED tenant cell (refusing to clobber \
+                                             the Shared occupant); the source and target nodes must \
+                                             agree on the binding's tenancy"
+                                        )));
+                                    }
                                     // TRUSTED DDL (superuser/maint): mint the ephemeral NON-SUPERUSER
                                     // role + the shadow it owns + pre-create the allowlisted exts.
                                     if let Err(e) = self.pg_create_shadow(&plan, &stage_dir).await {
@@ -2738,14 +3063,20 @@ impl ProjectExport for NodeProjectExport {
                                     report.pg_databases += 1;
                                     pending_chunk = None;
                                 } else {
-                                    let plan =
-                                        match self.mysql_shadow_plan(project, &db, &cfg).await {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                let _ = reply.send(Err(()));
-                                                return Err(e);
-                                            }
-                                        };
+                                    // Defense-in-depth: only a DEDICATED/Single managed ShadowSwap
+                                    // member is framed chunked, so refuse a Shared one here
+                                    // (`allow_shared = false`) — a Shared managed mysql reaches the
+                                    // shadow via the SIDECAR path instead.
+                                    let plan = match self
+                                        .mysql_shadow_plan(project, &db, &cfg, false)
+                                        .await
+                                    {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            let _ = reply.send(Err(()));
+                                            return Err(e);
+                                        }
+                                    };
                                     if let Err(e) =
                                         self.mysql_create_shadow(&plan, &stage_dir).await
                                     {
@@ -2763,11 +3094,14 @@ impl ProjectExport for NodeProjectExport {
                                     }
                                     let out_path =
                                         stage_dir.join(format!("myrestore-{chunk_idx}.out"));
+                                    let dump_path =
+                                        stage_dir.join(format!("mydump-{chunk_idx}.sql"));
                                     chunk_idx += 1;
                                     let restore = match self.spawn_mysql_restore(
                                         &plan,
                                         body_rx,
                                         out_path.clone(),
+                                        dump_path.clone(),
                                     ) {
                                         Ok(h) => h,
                                         Err(e) => {
@@ -2781,6 +3115,7 @@ impl ProjectExport for NodeProjectExport {
                                         plan: Box::new(plan),
                                         restore,
                                         out_path,
+                                        dump_path,
                                     });
                                 }
                             }
@@ -2831,7 +3166,7 @@ impl ProjectExport for NodeProjectExport {
                                 } else {
                                     self.restore_member(
                                         project,
-                                        data_only,
+                                        head,
                                         &source_project,
                                         &spec,
                                         &temp,
@@ -2900,15 +3235,20 @@ impl ProjectExport for NodeProjectExport {
                                 plan,
                                 restore,
                                 out_path,
+                                dump_path,
                             }) => {
                                 let code = restore.await;
                                 let out = tokio::fs::read_to_string(&out_path)
                                     .await
                                     .unwrap_or_default();
                                 let _ = tokio::fs::remove_file(&out_path).await;
+                                let _ = tokio::fs::remove_file(&dump_path).await;
                                 match code {
                                     Ok(Ok(0)) if verified => {
-                                        match self.mysql_swap_shadow(&plan, &stage_dir).await {
+                                        // Carry the DEFINER objects + atomic swap + re-point to the
+                                        // tenant's own role (the ONE DEFINER-handling seam the sidecar
+                                        // path shares).
+                                        match self.mysql_finalize_shadow(&plan, &stage_dir).await {
                                             Ok(()) => {
                                                 report.pg_databases += 1;
                                                 Ok(())
@@ -2971,7 +3311,7 @@ impl ProjectExport for NodeProjectExport {
                 }
                 _ => {}
             }
-            Ok((report, data_only, saw_identity, source_project))
+            Ok((report, head, saw_identity, source_project))
         };
 
         let (feed_res, serv_res, read_res) = tokio::join!(feeder, servicer, read_handle);
@@ -2979,7 +3319,7 @@ impl ProjectExport for NodeProjectExport {
         // Error precedence: a restore failure is the most specific cause; a bundle-integrity
         // error (SHA / size / order / truncation) next; a body-read error last. On ANY error
         // skip the post-stream steps (fresh-drop etc.) so a half-stream never half-finishes.
-        let (mut report, data_only, saw_identity, source_project) = match serv_res {
+        let (mut report, head, saw_identity, source_project) = match serv_res {
             Ok(v) => v,
             Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&session).await;
@@ -3043,8 +3383,8 @@ impl ProjectExport for NodeProjectExport {
 
         // --- post-stream steps (only after a clean, fully-verified pass) ---
 
-        // A `--data-only` bundle carries app data only; record that KV was not restored.
-        if data_only {
+        // A data-plane-scope bundle carries app data only; record that KV was not restored.
+        if head.scope.is_data_only() {
             report
                 .notes
                 .push("control-plane KV (identity/RBAC/routing) NOT imported: --data-only".into());
@@ -3070,7 +3410,14 @@ impl ProjectExport for NodeProjectExport {
         // "zero source-sealed artifacts that unwrap" a POSITIVE absence rather than
         // present-but-inert. Only for a FULL bundle (data-only carries no KV/secrets) and
         // only when applying.
-        if matches!(opts.identity, IdentityChoice::Fresh) && !data_only && opts.apply {
+        // The data-plane-only clamp skipped the control-plane KV member, so NOTHING source-sealed was
+        // written — there is nothing to drop (the target holds only its own self-provisioned managed
+        // credential). Skip the scan under the clamp.
+        if matches!(opts.identity, IdentityChoice::Fresh)
+            && head.scope.carries_control_plane()
+            && !opts.skip_control_plane_kv
+            && opts.apply
+        {
             let prefixes =
                 boatramp_core::project_export::sealed_secret_prefixes(ProjectRef::new(project));
             // The managed-SQL credential prefix needs special handling. This import's OWN managed-DB
@@ -3109,8 +3456,9 @@ impl ProjectExport for NodeProjectExport {
         // Operational prerequisites after a FULL control-plane restore — the portable bundle
         // deliberately carries no function/component CODE (deploy artifacts live in blob storage,
         // not this slice), no TLS private keys and no global routing ownership. Surface the
-        // follow-up steps so the target is not silently half-restored.
-        if !data_only {
+        // follow-up steps so the target is not silently half-restored. (Suppressed under the
+        // data-plane-only clamp: no control-plane slice was restored, so there is nothing to re-attach.)
+        if head.scope.carries_control_plane() && !opts.skip_control_plane_kv {
             report.notes.push(
                 "post-import: re-deploy function/component code (deploy artifacts are not \
                  bundled), re-verify + re-attach the project's domains, and let ACME re-issue TLS \
@@ -3220,12 +3568,12 @@ impl NodeProjectExport {
         opts: &ExportOptions,
     ) -> Result<CloneManifest, Perr> {
         check_project_slug(project)?;
-        if opts.data_only && opts.include_identity {
+        if opts.scope.is_data_only() && opts.include_identity {
             return Err(Perr::Other(
                 "--data-only and --include-identity are mutually exclusive".into(),
             ));
         }
-        let data_only = opts.data_only;
+        let carries_control_plane = opts.scope.carries_control_plane();
 
         // Blobs: a metadata-only LIST under the project's OWN scope (`hblob/{project}/`).
         let blob_metas = self
@@ -3270,13 +3618,13 @@ impl NodeProjectExport {
                 }
             }
         }
-        if !data_only {
+        if carries_control_plane {
             non_blob_members.push(project_bundle::KV_MEMBER_PATH.to_string());
         }
 
         Ok(CloneManifest {
             source_project: project.to_string(),
-            data_only,
+            data_only: opts.scope.is_data_only(),
             blobs,
             non_blob_members,
         })
@@ -3379,7 +3727,16 @@ impl NodeProjectExport {
         opts: &ExportOptions,
         created_at: u64,
     ) -> Result<(Vec<MemberSpec>, HashMap<String, StageJob>, SourceInfo), Perr> {
-        let data_only = opts.data_only;
+        // The two orthogonal concepts the old single `data_only` flag conflated, now kept apart:
+        //   - `carries_control_plane` (SCOPE): does the bundle carry the KV slice + identity?
+        //   - `managed_restore`       (MODE):  how are MANAGED members dumped/restored?
+        // `overlay_dump` is the `--data-only` toggle passed to pg_dump/mysqldump (an Overlay dump is
+        // schema-less; a ShadowSwap dump is FULL). These were always equal before the split; the new
+        // `DataPlane + ShadowSwap` combination (what `project sync` requests) is what makes a managed
+        // DB's data land via the safe shadow+swap without dragging in the control-plane KV slice.
+        let carries_control_plane = opts.scope.carries_control_plane();
+        let managed_restore = opts.managed_restore;
+        let overlay_dump = managed_restore.is_overlay();
         let mut ordered: Vec<(MemberSpec, StageJob)> = Vec::new();
 
         // --- identity transport container (`--include-identity` only) — FIRST (an adopt
@@ -3428,9 +3785,9 @@ impl NodeProjectExport {
             }
         }
 
-        // Checkpoint the durable KV frontier BEFORE we enumerate (full export only), so the
+        // Checkpoint the durable KV frontier BEFORE we enumerate (full-SCOPE export only), so the
         // KV slice staged later reflects a consistent frontier.
-        if !data_only {
+        if carries_control_plane {
             self.deploy.checkpoint().await.map_err(other)?;
         }
 
@@ -3461,15 +3818,16 @@ impl NodeProjectExport {
         for (db, cfg) in &self.databases {
             let is_managed = cfg.compute.as_deref().is_some_and(|c| !c.is_empty());
             let dumpable = is_managed || !cfg.url_env.is_empty();
-            // A MANAGED, DEDICATED/Single pg/mysql FULL dump is framed ChunkedTrailer → the inc2
-            // streamed dump + atomic shadow-restore (Stage C/D). A `--data-only` import stays on the
-            // inc1 sidecar path (default #1: FULL-restore atomicity only); an EXTERNAL
-            // bring-your-own-URL binding stays sidecar (we never CREATE/RENAME/DROP databases on an
-            // operator's own server); and a SHARED multi-tenant server stays sidecar (HIGH-1 / #6:
-            // the per-import physical shadow db is a cross-tenant surface deferred to the temp-schema
-            // follow-up). So: chunked IFF managed AND full AND not-Shared.
+            // A MANAGED, DEDICATED/Single pg/mysql ShadowSwap dump is framed ChunkedTrailer → the
+            // inc2 streamed dump + atomic shadow-restore (Stage C/D). An Overlay (schema-less
+            // `--data-only`) dump stays on the inc1 sidecar path (default #1: FULL-restore atomicity
+            // only); an EXTERNAL bring-your-own-URL binding stays sidecar (we never CREATE/RENAME/DROP
+            // databases on an operator's own server); and a SHARED multi-tenant server stays sidecar
+            // (reaching the shadow via `pg_sidecar_shadow_restore`). So: chunked IFF managed AND
+            // ShadowSwap AND not-Shared. NB: keyed on the MANAGED-RESTORE mode, NOT the bundle scope —
+            // a `DataPlane` sync bundle still frames a dedicated managed DB chunked (ShadowSwap).
             let is_shared = matches!(cfg.tenant, crate::config::TenantIsolation::Shared);
-            let chunked = is_managed && !data_only && !is_shared;
+            let chunked = managed_member_chunked(is_managed, managed_restore, is_shared);
             if kind_is_postgres(&cfg.kind) && dumpable {
                 let (conn, image, server_version_num) = self.resolve_pg(project, db, cfg).await?;
                 let schema_fingerprint = self.schema_fingerprint(project, db).await;
@@ -3488,7 +3846,7 @@ impl NodeProjectExport {
                     StageJob::Pg {
                         conn,
                         image,
-                        data_only,
+                        data_only: overlay_dump,
                         server_version_num,
                         no_publications: cfg.delta_capture,
                     },
@@ -3511,7 +3869,16 @@ impl NodeProjectExport {
                     StageJob::Mysql {
                         conn,
                         image,
-                        data_only,
+                        data_only: overlay_dump,
+                        // A MANAGED Shared ShadowSwap member is framed SIDECAR but must restore into
+                        // a differently-named per-tenant shadow db, so it needs the TABLES-ONLY dump
+                        // (no `CREATE DATABASE <livedb>; USE <livedb>;`) — the exact dump the chunked
+                        // path streams. A dedicated managed ShadowSwap is framed chunked (its producer
+                        // already uses the tables-only dump), and external/Overlay members keep the
+                        // FULL `--databases` dump, so they are not tables-only here.
+                        tables_only: is_managed
+                            && is_shared
+                            && matches!(managed_restore, ManagedRestore::ShadowSwap),
                     },
                 ));
             }
@@ -3545,10 +3912,10 @@ impl NodeProjectExport {
             }
         }
 
-        // --- control-plane KV slice (FULL export only) — LAST in restore order. A
-        //     `--data-only` bundle carries application data ONLY, never the KV slice (RBAC,
-        //     routing, personas, sealed secrets), so it is not even staged for data-only. ---
-        if !data_only {
+        // --- control-plane KV slice (FULL-SCOPE export only) — LAST in restore order. A
+        //     `DataPlane`-scope bundle carries application data ONLY, never the KV slice (RBAC,
+        //     routing, personas, sealed secrets), so it is not even staged for a data-plane bundle. ---
+        if carries_control_plane {
             ordered.push((
                 MemberSpec::sidecar(KV_MEMBER_PATH.to_string(), MemberKind::Kv, None),
                 StageJob::Kv { created_at },
@@ -3758,8 +4125,16 @@ impl NodeProjectExport {
                 conn,
                 image,
                 data_only,
+                tables_only,
             } => {
-                let inv = mysqldump_invocation(conn, *data_only);
+                // A Shared managed ShadowSwap member stages TABLES-ONLY (so the sidecar shadow+swap
+                // can restore it into a differently-named per-tenant shadow); external/Overlay keep
+                // the FULL `--databases` dump.
+                let inv = if *tables_only {
+                    mysqldump_tables_only_invocation(conn)
+                } else {
+                    mysqldump_invocation(conn, *data_only)
+                };
                 let code = self
                     .run_sql_client(image, &inv.argv, &inv.env, None, &tmp)
                     .await?;
@@ -3809,7 +4184,7 @@ impl NodeProjectExport {
     async fn restore_member(
         &self,
         project: &str,
-        data_only: bool,
+        head: BundleHead,
         source_project: &str,
         spec: &MemberSpec,
         temp: &Path,
@@ -3817,6 +4192,11 @@ impl NodeProjectExport {
         report: &mut ImportReport,
         saw_identity: &mut bool,
     ) -> Result<(), Perr> {
+        // The bundle's two orthogonal descriptors: `head.scope` (does it carry the control-plane KV
+        // slice?) gates the Kv/KvDelta arms; `head.managed_restore` (Overlay vs ShadowSwap) routes
+        // each managed engine member. `overlay` is the `--data-only` toggle for an EXTERNAL binding's
+        // direct restore (a managed Overlay is refused before it reaches the invocation).
+        let overlay = head.managed_restore.is_overlay();
         // --only-blobs REPAIR (clone-robustness #3): restore ONLY the blob members named in the
         // manifest; SKIP every other member (non-blob members, and blobs not in the set). The body
         // was already streamed to its bounded temp by the reader — skipping means simply NOT writing
@@ -3963,7 +4343,7 @@ impl NodeProjectExport {
                     self.ensure_target_db_provisioned(project, db, cfg).await?;
                 }
                 let (conn, image, _ver) = self.resolve_pg(project, db, cfg).await?;
-                if data_only {
+                if overlay {
                     let src_fp = spec.pg.as_ref().and_then(|p| p.schema_fingerprint.clone());
                     let tgt_fp = self.schema_fingerprint(project, db).await;
                     if data_only_skew_blocks(src_fp.as_deref(), tgt_fp.as_deref()) {
@@ -3978,12 +4358,13 @@ impl NodeProjectExport {
                     // integrity, not authenticity). It must NEVER be applied as the binding's
                     // configured user, which on a MANAGED co-located server is the BOOTSTRAP SUPERUSER
                     // — a crafted `COPY … TO PROGRAM` / `CREATE FUNCTION … LANGUAGE c` / untrusted
-                    // `CREATE EXTENSION` would then execute = RCE. `sidecar_pg_apply` encodes the
-                    // (managed × data_only) policy, and the confinement is NON-SUPERUSER-APPLY, not
-                    // DDL/flag inspection (`data_only` is itself an untrusted manifest flag that does
-                    // not constrain the member's bytes).
-                    match sidecar_pg_apply(is_managed_binding(cfg), data_only) {
-                        SidecarPgApply::RefuseManagedDataOnly => {
+                    // `CREATE EXTENSION` would then execute = RCE. `sidecar_managed_apply` encodes the
+                    // (managed × ManagedRestore) policy, and the confinement is NON-SUPERUSER-APPLY,
+                    // not DDL/flag inspection (the managed-restore mode is itself an untrusted manifest
+                    // flag that does not constrain the member's bytes — a lying ShadowSwap can at worst
+                    // fail / empty-restore in a fresh shadow as a NOSUPERUSER role, never RCE).
+                    match sidecar_managed_apply(is_managed_binding(cfg), head.managed_restore) {
+                        SidecarManagedApply::RefuseManagedDataOnly => {
                             // Still REFUSED: a data-only sidecar is an OVERLAY into the target's
                             // EXISTING live schema (rows into tables that must already exist) — there
                             // is no atomic shadow+swap for an overlay (the shadow is a FRESH db, not
@@ -3991,17 +4372,16 @@ impl NodeProjectExport {
                             // bootstrap superuser. A least-privilege overlay apply is a pending
                             // follow-up (OPEN questions: grant surface on LIVE tenant tables,
                             // FK/trigger ordering without superuser, non-atomic partial-apply
-                            // semantics). Fail-closed.
-                            return Err(Perr::Unavailable(format!(
-                                "import refused: a data-only restore of MANAGED pg database \
-                                 ({db:?}) is not supported — it would overlay the untrusted dump \
-                                 onto the live schema as the bootstrap superuser (RCE risk), with no \
-                                 atomic shadow+swap; a least-privilege data-only/overlay apply is a \
-                                 pending follow-up. Re-export as a FULL bundle, or import into an \
-                                 external (bring-your-own-URL) binding."
+                            // semantics). Fail-closed. When the caller EXPECTED a shadow-swap (a
+                            // cross-node `project sync`), this Overlay is a SOURCE VERSION SKEW — the
+                            // message names that distinctly (see `managed_overlay_refusal`).
+                            return Err(Perr::Unavailable(managed_overlay_refusal(
+                                "pg",
+                                db,
+                                opts.expected_managed_restore,
                             )));
                         }
-                        SidecarPgApply::ManagedShadowSwap => {
+                        SidecarManagedApply::ManagedShadowSwap => {
                             // NOW SAFE: a FULL managed sidecar dump (a Shared tenant's pg export is
                             // framed sidecar/non-chunked; also any FULL dedicated dump staged
                             // sidecar). Apply it through the SAME non-superuser ephemeral-role +
@@ -4014,16 +4394,24 @@ impl NodeProjectExport {
                             let stage_dir = temp.parent().ok_or_else(|| {
                                 Perr::Other("sidecar pg member temp has no parent dir".into())
                             })?;
-                            self.pg_sidecar_shadow_restore(project, db, cfg, temp, stage_dir)
-                                .await?;
+                            self.pg_sidecar_shadow_restore(
+                                project,
+                                db,
+                                cfg,
+                                temp,
+                                stage_dir,
+                                opts.skip_control_plane_kv,
+                                opts.drop_soft_deleted,
+                            )
+                            .await?;
                         }
-                        SidecarPgApply::External => {
+                        SidecarManagedApply::External => {
                             // EXTERNAL bring-your-own-URL binding: the OPERATOR'S OWN database +
                             // credential (their trust boundary, not our managed cluster) — apply the
                             // dump directly. Capture stderr via `sh -c '… 2>&1'` so a failed restore
                             // is diagnosable instead of a causeless "exited N" (run_ephemeral drops
                             // stderr on nonzero).
-                            let inv = pg_restore_invocation(&conn, data_only);
+                            let inv = pg_restore_invocation(&conn, overlay);
                             let merged = merge_stderr_argv(&inv.argv);
                             let outfile = temp.with_extension("restore.out");
                             let code = self
@@ -4057,7 +4445,7 @@ impl NodeProjectExport {
                     self.ensure_target_db_provisioned(project, db, cfg).await?;
                 }
                 let (conn, image, _ver) = self.resolve_mysql(project, db, cfg).await?;
-                if data_only {
+                if overlay {
                     let src_fp = spec.pg.as_ref().and_then(|p| p.schema_fingerprint.clone());
                     let tgt_fp = self.schema_fingerprint(project, db).await;
                     if data_only_skew_blocks(src_fp.as_deref(), tgt_fp.as_deref()) {
@@ -4068,38 +4456,66 @@ impl NodeProjectExport {
                     }
                 }
                 if opts.apply {
-                    // HIGH-1 (mirror of the pg sidecar arm): refuse a MANAGED sidecar mysql apply —
-                    // it would connect as the bootstrap superuser against our co-located server. An
-                    // EXTERNAL binding applies with the operator's own credential (their trust).
-                    if is_managed_binding(cfg) {
-                        return Err(Perr::Unavailable(format!(
-                            "import refused: a MANAGED mysql database ({db:?}) can only be restored \
-                             via the atomic chunked shadow path (a FULL, dedicated/Single bundle); a \
-                             data-only/Shared sidecar restore would apply the untrusted dump as a \
-                             superuser (RCE risk). Re-export as a FULL dedicated bundle, or import \
-                             into an external binding."
-                        )));
+                    // HIGH-1 (mirror of the pg sidecar arm, same engine-agnostic classifier): a
+                    // SIDECAR mysql member is ATTACKER-CRAFTED and must NEVER be applied as the
+                    // binding's configured user, which on a MANAGED co-located server is the BOOTSTRAP
+                    // SUPERUSER — a crafted `LOAD DATA INFILE`/`INTO OUTFILE`/privileged routine would
+                    // then execute = RCE. `sidecar_managed_apply` encodes the (managed × ManagedRestore)
+                    // policy; the confinement is NON-SUPERUSER-APPLY, not DDL/flag inspection.
+                    match sidecar_managed_apply(is_managed_binding(cfg), head.managed_restore) {
+                        SidecarManagedApply::RefuseManagedDataOnly => {
+                            // STILL REFUSED (the RCE guard, preserved): a data-only/Overlay restore is
+                            // an OVERLAY into the target's EXISTING live schema — there is no atomic
+                            // shadow+swap for an overlay (the shadow is a FRESH db, not the live
+                            // schema), and a direct apply would run the untrusted dump as the bootstrap
+                            // superuser. A least-privilege overlay apply is a pending follow-up.
+                            // Fail-closed. A caller that EXPECTED a shadow-swap (a cross-node
+                            // `project sync`) gets the distinct SOURCE-VERSION-SKEW message.
+                            return Err(Perr::Unavailable(managed_overlay_refusal(
+                                "mysql",
+                                db,
+                                opts.expected_managed_restore,
+                            )));
+                        }
+                        SidecarManagedApply::ManagedShadowSwap => {
+                            // NOW SAFE: a FULL managed sidecar mysql dump — a Shared tenant's mysql
+                            // export is framed sidecar/non-chunked (a dedicated/Single managed
+                            // ShadowSwap is framed chunked and never reaches this arm). Apply it
+                            // through the SAME non-superuser ephemeral-user + shadow + atomic-swap
+                            // mechanism the chunked path uses — the untrusted dump is applied ONLY as
+                            // the ephemeral least-privilege user into a shadow db, then the verified
+                            // shadow is atomically swapped into the self-provisioned per-tenant target.
+                            let stage_dir = temp.parent().ok_or_else(|| {
+                                Perr::Other("sidecar mysql member temp has no parent dir".into())
+                            })?;
+                            self.mysql_sidecar_shadow_restore(project, db, cfg, temp, stage_dir)
+                                .await?;
+                        }
+                        SidecarManagedApply::External => {
+                            // EXTERNAL bring-your-own-URL binding: the operator's OWN database +
+                            // credential (their trust boundary) — apply the dump directly. Capture the
+                            // mysql client's stderr via `sh -c '… 2>&1'` so a failed restore is
+                            // diagnosable, not a causeless "exited N" (run_ephemeral drops stderr on
+                            // nonzero).
+                            let inv = mysql_restore_invocation(&conn, overlay);
+                            let merged = merge_stderr_argv(&inv.argv);
+                            let outfile = temp.with_extension("myrestore.out");
+                            let code = self
+                                .run_sql_client(&image, &merged, &inv.env, Some(temp), &outfile)
+                                .await?;
+                            if code != 0 {
+                                let diag = tokio::fs::read_to_string(&outfile)
+                                    .await
+                                    .unwrap_or_default();
+                                let _ = tokio::fs::remove_file(&outfile).await;
+                                return Err(Perr::Other(format!(
+                                    "mysql restore for {db:?} exited {code}: {}",
+                                    diag.trim()
+                                )));
+                            }
+                            let _ = tokio::fs::remove_file(&outfile).await;
+                        }
                     }
-                    let inv = mysql_restore_invocation(&conn, data_only);
-                    // Capture the mysql client's stderr (a failed statement's error) via
-                    // `sh -c '… 2>&1'` so a failed EXTERNAL restore is diagnosable, not a
-                    // causeless "exited N" (run_ephemeral drops stderr on nonzero).
-                    let merged = merge_stderr_argv(&inv.argv);
-                    let outfile = temp.with_extension("myrestore.out");
-                    let code = self
-                        .run_sql_client(&image, &merged, &inv.env, Some(temp), &outfile)
-                        .await?;
-                    if code != 0 {
-                        let diag = tokio::fs::read_to_string(&outfile)
-                            .await
-                            .unwrap_or_default();
-                        let _ = tokio::fs::remove_file(&outfile).await;
-                        return Err(Perr::Other(format!(
-                            "mysql restore for {db:?} exited {code}: {}",
-                            diag.trim()
-                        )));
-                    }
-                    let _ = tokio::fs::remove_file(&outfile).await;
                 }
                 report.pg_databases += 1;
             }
@@ -4127,9 +4543,25 @@ impl NodeProjectExport {
                 report.libsql_databases += 1;
             }
             MemberKind::Kv => {
-                if data_only {
-                    // A data-only bundle should not carry a KV slice; ignore one if present
-                    // (the post-stream note records that KV is not imported for data-only).
+                if head.scope.is_data_only() {
+                    // A data-plane bundle should not carry a KV slice; ignore one if present
+                    // (the post-stream note records that KV is not imported for a data-plane bundle).
+                    return Ok(());
+                }
+                if opts.skip_control_plane_kv {
+                    // DATA-PLANE-ONLY CLAMP (construens bar D): a FULL bundle whose managed-DB (+
+                    // blob/libsql) members we DO apply, but whose control-plane KV slice we SKIP
+                    // entirely — so the source's domain layer (`domainverify`/`alias`/the
+                    // `SiteConfig.domains` field, all in this slice) never lands on a fresh sync
+                    // target. The control plane is carried by sync's SELECTIVE `carry_kv_stratum`
+                    // instead (which honours `--exclude-domains` + the `--identity fresh` domain drop).
+                    // This only SKIPS the member — the managed-overlay RCE guard is untouched.
+                    report.notes.push(
+                        "control-plane KV slice NOT imported: data-plane-only clamp (managed-DB data \
+                         landed via the full bundle; the control plane is carried selectively by \
+                         `project sync`, keeping the source domain layer off the fresh target)"
+                            .into(),
+                    );
                     return Ok(());
                 }
                 // `adopt` must have installed the source KEK (from an identity member that
@@ -4167,6 +4599,25 @@ impl NodeProjectExport {
                     ProjectRef::new(project),
                 )
                 .map_err(Perr::Other)?;
+                // SYSTEM-PRINCIPAL NEUTRALIZATION (Security F3, release-gating): `project import` is
+                // `Project·Admin`-gated exactly like `project sync`, so the control-plane slice must
+                // never WRITE a site's `current-principal/<site>` (`system:<id>`) marker — that would
+                // let a tenant Project·Admin GRANT the node-global System principal to a site without
+                // holding System·Admin (forged bundle, or inherited source marker). Strip it here,
+                // fail-closed (the authoritative dest-side drop, mirroring the sync endpoint); the
+                // marker may only be (re)granted by a dest-side System·Admin activation.
+                let neutralized = boatramp_core::project_export::strip_system_principal_markers(
+                    &mut decoded.entries,
+                );
+                if !neutralized.is_empty() {
+                    tracing::warn!(
+                        project = %project,
+                        count = neutralized.len(),
+                        "project import: dropped system-principal marker(s) from the control-plane \
+                         KV slice (a Project·Admin import never grants a site the System principal; \
+                         re-grant via a dest-side System·Admin activation)"
+                    );
+                }
                 if opts.apply {
                     match boatramp_core::kv_dump::apply_import(
                         self.kv.as_ref(),
@@ -4201,8 +4652,13 @@ impl NodeProjectExport {
             }
             MemberKind::KvDelta => {
                 // The control-plane KV DELTA slice (a delta bundle only): the upserts + tombstones
-                // since the base. A data-only bundle carries no KV, so ignore one if present.
-                if data_only {
+                // since the base. A data-plane bundle carries no KV, so ignore one if present.
+                if head.scope.is_data_only() {
+                    return Ok(());
+                }
+                if opts.skip_control_plane_kv {
+                    // DATA-PLANE-ONLY CLAMP: skip the control-plane KV delta too (same rationale as
+                    // the full `Kv` arm — the control plane is carried by `carry_kv_stratum`).
                     return Ok(());
                 }
                 // adopt must have installed the source KEK before any sealed KV byte is written
@@ -4231,6 +4687,20 @@ impl NodeProjectExport {
                     ProjectRef::new(project),
                 )
                 .map_err(Perr::Other)?;
+                // SYSTEM-PRINCIPAL NEUTRALIZATION (Security F3): the delta's UPSERTS can carry a
+                // `current-principal/<site>` marker exactly like a full slice — strip it fail-closed
+                // (a delta tombstone that DELETES the marker is safe and left alone: it only ever
+                // CLEARS authority). Same authoritative dest-side drop as the full-slice arm.
+                let neutralized =
+                    boatramp_core::project_export::strip_system_principal_markers(&mut upserts);
+                if !neutralized.is_empty() {
+                    tracing::warn!(
+                        project = %project,
+                        count = neutralized.len(),
+                        "project import (delta): dropped system-principal marker(s) from the \
+                         control-plane KV delta upserts (never grant System via a Project·Admin seam)"
+                    );
+                }
 
                 // TOMBSTONES: a deleted key is equally attacker-influenceable; a tombstone that
                 // escaped the target's owned scope would be a CROSS-TENANT DELETE. Re-key each then
@@ -4356,7 +4826,7 @@ impl NodeProjectExport {
         dir: &Path,
     ) -> Result<(), Perr> {
         check_project_slug(project)?;
-        if opts.data_only && opts.include_identity {
+        if opts.scope.is_data_only() && opts.include_identity {
             return Err(Perr::Other(
                 "--data-only and --include-identity are mutually exclusive".into(),
             ));
@@ -4407,7 +4877,8 @@ impl NodeProjectExport {
                 magic: project_bundle::BUNDLE_MAGIC.to_string(),
                 format_version: project_bundle::BUNDLE_FORMAT_VERSION_V3,
                 created_at,
-                data_only: opts.data_only,
+                data_only: opts.scope.is_data_only(),
+                managed_restore: Some(opts.managed_restore),
                 source: source.clone(),
                 members: specs.clone(),
                 delta: delta_info,
@@ -4554,7 +5025,7 @@ impl NodeProjectExport {
     > {
         use boatramp_core::project_delta as pd;
 
-        if opts.data_only {
+        if opts.scope.is_data_only() {
             return Err(Perr::Other(
                 "delta export is not supported for a --data-only bundle (a delta carries the \
                  control-plane KV delta, which a data-only bundle excludes)"
@@ -5222,7 +5693,7 @@ impl NodeProjectExport {
                 if let Err(e) = self
                     .restore_member(
                         project,
-                        m.data_only,
+                        m.head(),
                         &m.source.project,
                         spec,
                         &obj,
@@ -5363,7 +5834,7 @@ impl NodeProjectExport {
             }
             self.restore_member(
                 project,
-                manifest.data_only,
+                manifest.head(),
                 &manifest.source.project,
                 spec,
                 &obj,
@@ -5482,6 +5953,10 @@ impl NodeProjectExport {
             image,
             trusted_extensions: self.trusted_extensions.clone(),
             shared_reprovision,
+            // Default routine: drop the prior live on swap. `pg_sidecar_shadow_restore` flips this to
+            // `true` only after the self-heal reports `Healed` (a recovery), so only a recovery swap
+            // preserves the prior live as a recoverable tombstone.
+            preserve_prior_live_on_swap: false,
         })
     }
 
@@ -5500,6 +5975,7 @@ impl NodeProjectExport {
     /// maintenance connection runs ONLY our own trusted scaffolding DDL (create shadow + eph role,
     /// pre-create allow-listed extensions, the atomic swap, Shared re-provision) — never a byte of
     /// the dump. Any create/restore/swap failure tears the shadow down and leaves live untouched.
+    #[allow(clippy::too_many_arguments)]
     async fn pg_sidecar_shadow_restore(
         &self,
         project: &str,
@@ -5507,8 +5983,117 @@ impl NodeProjectExport {
         cfg: &ExternalDatabaseConfig,
         temp: &Path,
         stage_dir: &Path,
+        fresh_dest: bool,
+        drop_soft_deleted: bool,
     ) -> Result<(), Perr> {
-        let plan = self.pg_shadow_plan(project, db, cfg).await?;
+        let mut plan = self.pg_shadow_plan(project, db, cfg).await?;
+        // FAIL-SAFE fresh-dest reconciliation (construens undeclared-orphan, DATA-LOSS-SENSITIVE):
+        // on the ABSENT-dest / fresh-sync path the sync treats the dest as absent, so a database
+        // already occupying the derived target name is an UNEXPECTED orphan a prior `project rm` /
+        // failed sync left behind. Preserve its data (soft-delete tombstone) before the swap lands,
+        // rather than let the swap silently clobber it. See `pg_reconcile_fresh_dest_occupant`.
+        if fresh_dest
+            && let Err(e) = self
+                .pg_reconcile_fresh_dest_occupant(project, db, cfg, &plan, stage_dir)
+                .await
+        {
+            return Err(e);
+        }
+        // COLLIDING-ORPHAN ROLE-TANGLE SELF-HEAL (v0.59.7; evolves the v0.59.6 light untangle —
+        // construens's requirement that `project sync --apply` fully self-heals any prior-failed
+        // managed-DB sync state with ZERO operator intervention). The fresh-dest reconcile above only
+        // fires on the absent-dest path and only PRESERVES a populated occupant. A prior FAILED/crashed
+        // sync can leave the Shared tenant's derived roles TANGLED — owning stray databases (a
+        // `__deleted_` grace tombstone, `__old_`/`__shadow_` swap-scratch asides) and/or NON-DB objects
+        // beyond the live db — which a later clean lifecycle then hits as an un-droppable,
+        // object-owning role. `untangle_colliding_orphan_roles` self-heals it (reusing
+        // `hard_drop_orphan_tenant`'s EXACT reconciliation core): GATED on DETECTING a tangle, a healthy
+        // re-sync is a cheap NO-OP that REUSES the stable roles; a detected EXCLUSIVE tangle on the
+        // existing-dest path (`fresh_dest = false` — construens's shape) is fully healed — each
+        // `__deleted_` tombstone PRESERVED (reassigned to the superuser) by default or DROPPED under
+        // `--drop-soft-deleted`, BOTH derived roles dropped + reprovisioned fresh.
+        //
+        // ATOMICITY (v0.59.8 — the construens empty-mirror fix): the self-heal NO LONGER empties the live
+        // db. The pre-v0.59.8 heal soft-deprovisioned the live db to a `__deleted_` tombstone AND
+        // fresh-provisioned an EMPTY live db HERE, so a restore that then failed (for ANY reason)
+        // stranded the tenant on that empty mirror. Now the live db's DATA is left in place (only its
+        // ownership is divorced to the superuser so the roles can be reprovisioned), and the ATOMIC SWAP
+        // (`pg_swap_shadow`) is the SINGLE destructive moment — it moves the old live db to a recoverable
+        // `__deleted_` grace tombstone (same KV record + retention floor) and the VERIFIED shadow to live
+        // in one step, so a restore failure leaves the ORIGINAL live db serving, untouched.
+        //
+        // The `shared_with_live` HARD GUARD leaves a role shared with a live sibling fully
+        // intact. FATAL on error: a detected tangle MUST self-heal, so a failure aborts the restore
+        // (the operator sees it rather than a silently half-healed state) — it runs BEFORE any shadow
+        // is created and never empties live, so live is untouched on abort. No-op off the Shared cell.
+        if plan.shared_reprovision.is_some()
+            && let Some(envelope) = self.envelope.as_ref()
+        {
+            use crate::tenant_sql::SelfHealReport;
+            let report = crate::tenant_sql::untangle_colliding_orphan_roles(
+                &self.deploy,
+                &self.kv,
+                envelope,
+                cfg,
+                project,
+                fresh_dest,
+                drop_soft_deleted,
+                self.deprovision_grace_secs,
+            )
+            .await
+            .map_err(|e| {
+                Perr::Other(format!(
+                    "sync self-heal of the managed-DB tangle on {db:?} failed — refusing to proceed \
+                     (the restore is aborted with live untouched so the operator sees the tangle \
+                     rather than a silently half-healed tenant): {e}"
+                ))
+            })?;
+            match report {
+                SelfHealReport::Healed {
+                    ref cleared_asides,
+                    ref preserved_tombstones,
+                    ref dropped_tombstones,
+                    ref roles_reprovisioned,
+                } => {
+                    // RECOVERY swap: the self-heal healed a prior-failed tangle and DIVORCED the live db
+                    // in place (never emptied it). Mark the swap to PRESERVE the old populated live as a
+                    // recoverable `__deleted_` tombstone (a recovery affordance) — routine/NoOp re-syncs
+                    // leave this `false` and drop the prior live as v0.59.7 did.
+                    plan.preserve_prior_live_on_swap = true;
+                    tracing::info!(
+                        database = %db,
+                        cleared_asides = ?cleared_asides,
+                        preserved_tombstones = ?preserved_tombstones,
+                        dropped_tombstones = ?dropped_tombstones,
+                        roles_reprovisioned = ?roles_reprovisioned,
+                        "sync self-heal: a prior-failed sync left this tenant's derived roles tangled \
+                         with stray objects — dropped + reprovisioned the roles fresh, cleared the \
+                         stray asides, and reconciled the orphan (grace tombstones preserved unless \
+                         --drop-soft-deleted). The live db's data is left in place and serving; the \
+                         atomic swap preserves it as a recoverable tombstone only on a verified restore"
+                    );
+                }
+                SelfHealReport::LightUntangle { ref cleared_asides }
+                    if !cleared_asides.is_empty() =>
+                {
+                    tracing::info!(
+                        database = %db,
+                        cleared_asides = ?cleared_asides,
+                        "sync reconcile (fresh-dest): cleared stray transient swap-aside databases a \
+                         prior failed sync left owned by this tenant's derived roles"
+                    );
+                }
+                SelfHealReport::SharedWithLive { ref roles } => {
+                    tracing::info!(
+                        database = %db,
+                        retained_roles = ?roles,
+                        "sync self-heal: the tenant's derived roles are SHARED with a live sibling \
+                         binding — LEFT intact (the fail-safe never force-clears a live binding's data)"
+                    );
+                }
+                _ => {}
+            }
+        }
         // TRUSTED DDL (superuser/maint): mint the ephemeral NON-SUPERUSER role + the shadow it owns +
         // (Shared) the REVOKE-PUBLIC lockdown + pre-create the allow-listed extensions.
         if let Err(e) = self.pg_create_shadow(&plan, stage_dir).await {
@@ -5543,42 +6128,169 @@ impl NodeProjectExport {
             return Err(e);
         }
         // Apply the untrusted dump into the shadow AS the ephemeral role, reading the staged member
-        // FILE on stdin. `--single-transaction` (in `pg_restore_shadow_invocation`) makes the shadow
-        // restore all-or-nothing; stderr is merged so a refused/failed object is diagnosable
-        // (`run_ephemeral` drops a container's stderr on a non-zero exit).
-        let inv = pg_restore_shadow_invocation(&plan.apply_conn(), &plan.shadow_db);
-        let merged = merge_stderr_argv(&inv.argv);
-        let outfile = stage_dir.join(format!("pgrestore-sidecar-{}.out", shadow_suffix()));
-        let code = match self
-            .run_sql_client(&plan.image, &merged, &inv.env, Some(temp), &outfile)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&outfile).await;
-                self.pg_drop_shadow(&plan, stage_dir).await;
-                return Err(e);
-            }
-        };
-        if code != 0 {
-            let diag = tokio::fs::read_to_string(&outfile)
+        // FILE on stdin. `--single-transaction` makes the shadow restore all-or-nothing; stderr is
+        // merged so a refused/failed object is diagnosable.
+        //
+        // SHARED rls_session (construens's wall, once both ends are v0.59.1): boatramp's OWN force-RLS
+        // machinery — the superuser-only `boatramp_force_rls_trg` EVENT TRIGGER + `boatramp_force_rls()`
+        // FUNCTION, installed at provision time as the bootstrap superuser — rides in the dump, and a
+        // NON-superuser restore CANNOT create a superuser-only event trigger (`pg_restore` exits 1). So
+        // for a Shared rls_session tenant we EXCLUDE those two superuser-only objects (+ any COMMENT/ACL
+        // on them) from the non-super restore via a `pg_restore` TOC filter — and NOTHING ELSE. The
+        // dump's OWN per-table `ALTER TABLE … ENABLE`/`FORCE ROW LEVEL SECURITY` statements carry the
+        // source's EXACT per-table RLS state, and the ephemeral role OWNS the restored shadow tables, so
+        // it applies them under the non-super restore — i.e. the clone faithfully REPLICATES the
+        // source's per-table ENABLE/FORCE state (never imposes FORCE: a deliberate ENABLE-not-FORCE
+        // table, where a non-owner runtime is confined by ENABLE while the owner/migrator relies on
+        // non-FORCE to seed, round-trips unchanged). TARGET-side only — works against an UNCHANGED
+        // (v0.49.0/v0.59.1) source — and also covers v0.59.2's own absent-dest FULL-bundle restore,
+        // which lands a Shared rls_session dest through this very path. Single/dedicated + Shared-DEFAULT
+        // do NOT carry the trigger, so they keep the plain restore untouched.
+        let rls_shared = plan.shared_reprovision.is_some() && cfg.rls_session;
+        let restore = if rls_shared {
+            self.pg_sidecar_restore_rls_filtered(&plan, db, temp, stage_dir)
                 .await
-                .unwrap_or_default();
-            let _ = tokio::fs::remove_file(&outfile).await;
+        } else {
+            self.pg_sidecar_restore_plain(&plan, db, temp, stage_dir)
+                .await
+        };
+        if let Err(e) = restore {
+            self.pg_drop_shadow(&plan, stage_dir).await;
+            return Err(e);
+        }
+        // FAIL-LOUD non-empty guard (v0.59.8), SCOPED to the RECOVERY path (guardrail c): a restore that
+        // exited 0 but produced an EMPTY shadow must never be swapped in OVER a populated live db we are
+        // RECOVERING — the swap would tombstone the tenant's real data for an empty mirror. The guard is
+        // gated on `preserve_prior_live_on_swap` (the self-heal reported `Healed`, so live PROVABLY held
+        // data a prior-failed sync left and an empty restore is unambiguously a FAILURE) rather than the
+        // naive "shadow empty while live populated" — so a LEGITIMATE empty-source sync on a routine path
+        // (an intentional truncate-to-empty) is NOT false-refused (we cannot cheaply prove, from the
+        // opaque staged dump, whether a non-recovery source carried objects). On a refusal, tear the
+        // shadow down; live is left intact + recoverable.
+        if plan.preserve_prior_live_on_swap
+            && !self
+                .pg_db_has_user_tables(&plan, &plan.shadow_db, stage_dir)
+                .await?
+            && self.pg_db_exists(&plan, &plan.live_db, stage_dir).await?
+            && self
+                .pg_db_has_user_tables(&plan, &plan.live_db, stage_dir)
+                .await?
+        {
             self.pg_drop_shadow(&plan, stage_dir).await;
             return Err(Perr::Other(format!(
-                "pg_restore into shadow {:?} for {db:?} exited {code}; live untouched: {}",
-                plan.shadow_db,
-                diag.trim()
+                "pg restore of {db:?} REFUSED at swap: recovering a prior-failed tenant, but the restored \
+                 shadow has NO user objects while the live db still holds data — refusing to replace the \
+                 recoverable live data with an empty restore (fail-closed; live left intact, recoverable)"
             )));
         }
-        let _ = tokio::fs::remove_file(&outfile).await;
         // Restore clean (and the sidecar member was SHA-verified at staging) → atomic swap. A swap
-        // failure tears the shadow down (its own rollback keeps live intact); live is untouched.
+        // failure tears the shadow down (its own rollback keeps live intact); live is untouched. The
+        // swap is the SINGLE destructive moment: it moves the old live db → a recoverable `__deleted_`
+        // tombstone (Shared cell) and the verified shadow → live, so a restore failure never strands
+        // the tenant on an emptied live.
         if let Err(e) = self.pg_swap_shadow(&plan, stage_dir).await {
             self.pg_drop_shadow(&plan, stage_dir).await;
             return Err(e);
         }
+        Ok(())
+    }
+
+    /// The standard non-super sidecar restore: `pg_restore` the staged dump into the shadow as the
+    /// ephemeral role, stdin-fed, `--single-transaction`, stderr merged for diagnostics. Factored out
+    /// so the Shared rls_session path can wrap it with the force-RLS TOC filter without duplicating the
+    /// exit-code/diagnostic handling.
+    async fn pg_sidecar_restore_plain(
+        &self,
+        plan: &PgShadowPlan,
+        db: &str,
+        temp: &Path,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let inv = pg_restore_shadow_invocation(&plan.apply_conn(), &plan.shadow_db);
+        let merged = merge_stderr_argv(&inv.argv);
+        let outfile = stage_dir.join(format!("pgrestore-sidecar-{}.out", shadow_suffix()));
+        let code = self
+            .run_sql_client(&plan.image, &merged, &inv.env, Some(temp), &outfile)
+            .await?;
+        self.pg_restore_check(code, db, &plan.shadow_db, &outfile)
+            .await
+    }
+
+    /// SHARED rls_session sidecar restore: pass-1 `pg_restore -l` the staged dump to capture its TOC,
+    /// node-side filter out boatramp's superuser-only force-RLS objects ([`filter_force_rls_toc`] —
+    /// DELETIONS ONLY, archive order preserved), then pass-2 `pg_restore -L <filtered>` so the
+    /// non-superuser restore never attempts the superuser-only `CREATE EVENT TRIGGER`. The `-Fc` dump
+    /// stays on STDIN in BOTH passes (never spilled to disk); the filtered list rides an env var into a
+    /// container-local tmpfs file (it is not a credential — the password stays in `PGPASSWORD`).
+    /// Preserving archive order means `pg_restore -L` streams the non-seekable stdin archive without
+    /// reordering (no seek), exactly as the plain restore already reads `-Fc` from stdin.
+    async fn pg_sidecar_restore_rls_filtered(
+        &self,
+        plan: &PgShadowPlan,
+        db: &str,
+        temp: &Path,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        // pass-1: list the archive TOC. No server connection (empty env); pure stdout, so NO merge.
+        let list_argv = vec!["pg_restore".to_string(), "-l".to_string()];
+        let (lcode, listing) = self
+            .run_sql_capture_nomerge(&plan.image, &list_argv, &[], Some(temp), stage_dir)
+            .await?;
+        if lcode != 0 {
+            return Err(Perr::Other(format!(
+                "pg_restore -l (TOC list) for {db:?} exited {lcode} while excluding the force-RLS \
+                 objects from a Shared rls_session restore; live untouched"
+            )));
+        }
+        let filtered = filter_force_rls_toc(&listing);
+        // pass-2: restore only the retained TOC entries (in archive order). The list is written to a
+        // container-local tmpfs file from an env var, then `exec pg_restore -L` applies it; `2>&1`
+        // merges stderr for diagnostics; the dump arrives on stdin.
+        let restore_argv = vec![
+            "pg_restore".to_string(),
+            "-L".to_string(),
+            "/tmp/br_restore.list".to_string(),
+            "--no-owner".to_string(),
+            "--no-privileges".to_string(),
+            "--exit-on-error".to_string(),
+            "--single-transaction".to_string(),
+            "-d".to_string(),
+            plan.shadow_db.clone(),
+        ];
+        let cmd = format!(
+            "printf %s \"$BR_RESTORE_LIST\" > /tmp/br_restore.list && exec {} 2>&1",
+            sh_join(&restore_argv)
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), cmd];
+        let mut env = plan.apply_conn().env();
+        env.push(("BR_RESTORE_LIST".to_string(), filtered));
+        let outfile = stage_dir.join(format!("pgrestore-rls-{}.out", shadow_suffix()));
+        let code = self
+            .run_sql_client(&plan.image, &argv, &env, Some(temp), &outfile)
+            .await?;
+        self.pg_restore_check(code, db, &plan.shadow_db, &outfile)
+            .await
+    }
+
+    /// Shared `pg_restore` exit-code + diagnostic handling for the sidecar restore helpers: on a
+    /// non-zero exit, read the merged stderr from `outfile` into a loud error (live untouched); on
+    /// success, clean up the temp. Always removes `outfile`.
+    async fn pg_restore_check(
+        &self,
+        code: i32,
+        db: &str,
+        shadow_db: &str,
+        outfile: &Path,
+    ) -> Result<(), Perr> {
+        if code != 0 {
+            let diag = tokio::fs::read_to_string(outfile).await.unwrap_or_default();
+            let _ = tokio::fs::remove_file(outfile).await;
+            return Err(Perr::Other(format!(
+                "pg_restore into shadow {shadow_db:?} for {db:?} exited {code}; live untouched: {}",
+                diag.trim()
+            )));
+        }
+        let _ = tokio::fs::remove_file(outfile).await;
         Ok(())
     }
 
@@ -5660,6 +6372,13 @@ impl NodeProjectExport {
 
     /// Whether a database `name` exists (via the maintenance connection) — so the swap can skip the
     /// rename-aside when cloning into a target that has no live db yet.
+    ///
+    /// Uses the NON-merging capture (pure stdout): the `datname` existence answer drives the swap's
+    /// rename-aside and the fresh-dest reconcile's occupant check, so a connection-time `NOTICE`/
+    /// `WARNING` on the maintenance db (e.g. a collation-version mismatch) must never co-mingle into
+    /// the output and flip the `== "1"` test (Security review LOW). A probe error (non-zero exit)
+    /// aborts the caller — the swap guards fail-closed (it refuses to rename live aside without a
+    /// proven shadow replacement), so losing the merged stderr detail here only costs a diagnostic.
     async fn pg_db_exists(
         &self,
         plan: &PgShadowPlan,
@@ -5669,14 +6388,170 @@ impl NodeProjectExport {
         let sql = format!("SELECT 1 FROM pg_database WHERE datname = {}", pg_lit(name));
         let inv = psql_invocation(&plan.maint, &sql);
         let (code, out) = self
-            .run_sql_capture(&plan.image, &inv.argv, &inv.env, None, stage_dir)
+            .run_sql_capture_nomerge(&plan.image, &inv.argv, &inv.env, None, stage_dir)
             .await?;
         if code != 0 {
             return Err(Perr::Other(format!(
-                "pg shadow: could not probe database {name:?} (exit {code}): {out}"
+                "pg shadow: could not probe database {name:?} (exit {code})"
             )));
         }
         Ok(out.trim() == "1")
+    }
+
+    /// Whether database `name` holds ANY user object — the "real data" signature that distinguishes a
+    /// POPULATED occupant (a red flag on the fresh-sync path — must NOT be clobbered) from an EMPTY
+    /// one (a freshly-`CREATE DATABASE`d-but-never-restored failed-restore orphan — the
+    /// "unrestored-orphan signature", safe to replace), via the SUPERUSER maintenance connection
+    /// pointed at `name`.
+    ///
+    /// Counts, in every schema EXCEPT the system ones (`pg_catalog`/`information_schema`/`pg_toast`),
+    /// ordinary + partitioned TABLES, MATERIALIZED VIEWS, SEQUENCES, and FOREIGN TABLES
+    /// (`pg_class.relkind IN ('r','p','m','S','f')`), PLUS LARGE OBJECTS (`pg_largeobject_metadata`) —
+    /// so data that lives only in a matview / large-object store / foreign table is NOT misread as
+    /// empty (Security review MEDIUM). A freshly-provisioned tenant db (only the empty `public`
+    /// schema) returns `false`; any restored/real object returns `true`.
+    ///
+    /// FAIL-CLOSED (Security review HIGH): the count is read via the NON-merging capture so a
+    /// connection-time `WARNING` (e.g. a collation-version mismatch after a PG-major/glibc change —
+    /// realistic on this restore path) can never co-mingle into the output; and an unparsable or
+    /// error result ABORTS the restore rather than being silently treated as "empty" (which would
+    /// green-light a clobber of real data). The only non-error path to `false` is an exact `0`.
+    async fn pg_db_has_user_tables(
+        &self,
+        plan: &PgShadowPlan,
+        name: &str,
+        stage_dir: &Path,
+    ) -> Result<bool, Perr> {
+        let mut on_db = plan.maint.clone();
+        on_db.database = name.to_string();
+        let inv = psql_invocation(
+            &on_db,
+            "SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+             AND c.relkind IN ('r', 'p', 'm', 'S', 'f')) \
+             + (SELECT count(*) FROM pg_largeobject_metadata)",
+        );
+        // NON-merging capture: pure stdout, so a NOTICE/WARNING on connect cannot pollute the count.
+        let (code, out) = self
+            .run_sql_capture_nomerge(&plan.image, &inv.argv, &inv.env, None, stage_dir)
+            .await?;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "pg fresh-dest reconcile: could not probe user objects in {name:?} (exit {code}) — \
+                 refusing to risk a clobber; live left intact"
+            )));
+        }
+        // FAIL-CLOSED: a clean `0` is EMPTY (safe to replace); any positive count is POPULATED
+        // (preserve); anything UNPARSABLE aborts (never a silent "empty" that licenses a clobber).
+        match out.trim().parse::<i64>() {
+            Ok(0) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(_) => Err(Perr::Other(format!(
+                "pg fresh-dest reconcile: unparsable user-object count in {name:?} ({out:?}) — \
+                 refusing to risk a clobber; live left intact"
+            ))),
+        }
+    }
+
+    /// FAIL-SAFE fresh-dest reconciliation (construens's UNDECLARED-orphan gap; DATA-LOSS-SENSITIVE
+    /// — flagged for Security review).
+    ///
+    /// On the ABSENT-dest / fresh-sync path (`project sync` into a dest it treats as absent — the
+    /// `skip_control_plane_kv` full-bundle shape), the managed-pg restore EXPECTS the derived target
+    /// name to be FREE. A database ALREADY occupying it is an orphan a prior `project rm` / failed
+    /// `project sync --apply` left behind (physically present in the cluster, but the sync no longer
+    /// sees a declared binding for it — exactly construens's shape). The shadow-swap's own
+    /// rename-aside+drop would otherwise SILENTLY REPLACE it, destroying whatever it held. A
+    /// failed-restore orphan is empty/stale and fine to replace; a POPULATED database at the target
+    /// name is a RED FLAG (it may hold real tenant data).
+    ///
+    /// This classifies the occupant and picks the FAIL-SAFE option:
+    /// - absent / EMPTY (the unrestored-orphan signature) ⇒ no-op — the swap replaces it (a
+    ///   fresh-identity sync replacing an empty orphan is fine).
+    /// - POPULATED ⇒ do NOT clobber: SOFT-DEPROVISION it to a recoverable `__deleted_<ts>` tombstone
+    ///   (reusing the v0.59.3 soft-delete + grace machinery via [`crate::tenant_sql::deprovision_tenant`]),
+    ///   which terminates sessions, renames the live db aside (FREEING the derived name), marks it
+    ///   `NOLOGIN`, KEEPS the sealed credential, and writes the grace tombstone. The restore then
+    ///   lands on the now-free name, and the preserved data is recoverable within the grace window (or
+    ///   droppable via `db drop database --orphan` once the operator has confirmed it is disposable).
+    ///
+    /// SCOPE: the Shared recoverable cell only — a non-default Shared tenant (`shared_reprovision`
+    /// is `Some`), whose per-tenant database is the deterministically-named thing a prior rm orphaned.
+    /// A Single/dedicated or Shared-DEFAULT occupant (`shared_reprovision` is `None`) has no
+    /// rename-aside soft-delete (Single's isolation unit is a whole container), so it is left to the
+    /// swap unchanged. The derived target name + the deprovision derivation are both computed
+    /// STRUCTURALLY from the caller's own `(project, binding)` — never from dump/guest content — so
+    /// this can only ever touch THIS caller's own derived database.
+    async fn pg_reconcile_fresh_dest_occupant(
+        &self,
+        project: &str,
+        db: &str,
+        cfg: &ExternalDatabaseConfig,
+        plan: &PgShadowPlan,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        // Only the Shared recoverable cell has a soft-delete tombstone path.
+        if plan.shared_reprovision.is_none() {
+            return Ok(());
+        }
+        // Nothing at the derived target name ⇒ a genuinely fresh dest; nothing to reconcile.
+        if !self.pg_db_exists(plan, &plan.live_db, stage_dir).await? {
+            return Ok(());
+        }
+        // An EMPTY occupant is a freshly-provisioned-but-never-restored failed-restore orphan — the
+        // swap replaces it cheaply (its own rename-aside+drop). Only a POPULATED occupant is a red flag.
+        if !self
+            .pg_db_has_user_tables(plan, &plan.live_db, stage_dir)
+            .await?
+        {
+            return Ok(());
+        }
+        let envelope = self.envelope.as_ref().ok_or_else(|| {
+            Perr::Unavailable(format!(
+                "fresh-dest reconcile of {:?} needs a [secrets] envelope to unseal its superuser \
+                 credential — none on this node",
+                plan.live_db
+            ))
+        })?;
+        tracing::warn!(
+            database = %db,
+            physical = %plan.live_db,
+            "fresh-sync dest reconcile: a POPULATED database already occupies the derived target name \
+             (an orphan a prior `project rm` / failed sync left behind); soft-deprovisioning it to a \
+             recoverable `__deleted_` tombstone (grace recovery) instead of clobbering it, then landing \
+             the restore on the freed name"
+        );
+        crate::tenant_sql::deprovision_tenant(
+            &self.deploy,
+            &self.kv,
+            envelope,
+            // No volume reclaim here: this is the `Shared`-Postgres soft-deprovision
+            // (non-zero grace → a recoverable `__deleted_` tombstone), which never routes
+            // to the `SingleDrop` arm, so no backend registry is needed.
+            None,
+            cfg,
+            project,
+            "",
+            crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+        )
+        .await
+        .map_err(|e| {
+            Perr::Other(format!(
+                "fresh-dest reconcile: failed to soft-deprovision the populated orphan at {:?} \
+                 (refusing to clobber real data; live left intact): {e}",
+                plan.live_db
+            ))
+        })?;
+        // Belt-and-suspenders: the soft-deprovision must have FREED the derived name (renamed it
+        // aside). If it somehow did not, refuse rather than let the swap clobber the occupant.
+        if self.pg_db_exists(plan, &plan.live_db, stage_dir).await? {
+            return Err(Perr::Other(format!(
+                "fresh-dest reconcile: the populated orphan at {:?} still occupies the derived name \
+                 after soft-deprovision — refusing to clobber it; live left intact",
+                plan.live_db
+            )));
+        }
+        Ok(())
     }
 
     /// TRUSTED DDL (superuser): mint the EPHEMERAL non-superuser apply role, create the shadow
@@ -5841,21 +6716,69 @@ impl NodeProjectExport {
         }
     }
 
-    /// TRUSTED DDL: atomically swap the verified shadow in for live. Terminate live sessions,
-    /// `ALTER DATABASE <live> RENAME TO <live>__old_<suffix>` (skipped if there is no live db yet),
-    /// terminate shadow sessions, `ALTER DATABASE <shadow> RENAME TO <live>`, then drop the aside
-    /// copy. A sub-ms window exists between the two renames where no `<live>` db is present
-    /// (acceptable for an import/clone, not a live cutover). If the shadow→live rename fails after
-    /// the aside, the aside is renamed back so live is never lost.
+    /// TRUSTED DDL: atomically swap the verified shadow in for live — the SINGLE destructive moment of
+    /// the restore. Terminate live sessions, `ALTER DATABASE <live> RENAME TO <aside>` (skipped if there
+    /// is no live db yet), terminate shadow sessions, `ALTER DATABASE <shadow> RENAME TO <live>`, then
+    /// dispose of the aside: for the Shared recoverable cell the aside is a `<live>__deleted_<ts>` grace
+    /// tombstone that is KEPT + registered with the grace reaper (so the prior data is `recover_tenant`-
+    /// restorable); for Single/dedicated + Shared-DEFAULT it is a transient `<live>__old_<suffix>` aside
+    /// that is DROPPED. A sub-ms window exists between the two renames where no `<live>` db is present
+    /// (acceptable for an import/clone, not a live cutover). If the shadow→live rename fails after the
+    /// aside, the aside is renamed back so live is never lost (and no tombstone record is written).
     async fn pg_swap_shadow(&self, plan: &PgShadowPlan, stage_dir: &Path) -> Result<(), Perr> {
         let live_q = quote_ident(ExternalSqlKind::Postgres, &plan.live_db);
         let shadow_q = quote_ident(ExternalSqlKind::Postgres, &plan.shadow_db);
         let role_q = quote_ident(ExternalSqlKind::Postgres, &plan.eph_role);
         let owner_q = quote_ident(ExternalSqlKind::Postgres, &plan.owner_user);
-        // Derive the rename-aside name through the SAME bounded helper as the shadow (above), so a
-        // long live db name keeps both the shadow and the `__old_<suffix>` aside within the 63-byte
-        // NAMEDATALEN limit and the `ALTER DATABASE … RENAME TO <old>` cannot overflow + collapse.
-        let old_db = bounded_derived_db_name(&plan.live_db, "__old_", &plan.suffix);
+        // The rename-aside target for the OLD live db — the SINGLE destructive moment of the whole
+        // restore. For the Shared recoverable cell (a per-tenant db — `shared_reprovision` is `Some`),
+        // the old live db is PRESERVED as a recoverable `__deleted_<ts>` grace tombstone (same KV grace
+        // record + retention floor the self-heal mints), so a restore that FAILED (handled before we
+        // reach here) never emptied live, and a SUCCESSFUL swap keeps the prior data recoverable.
+        // v0.59.8: the self-heal no longer empties live up front, so this swap is now the ONLY place the
+        // live db becomes a tombstone. For Single/dedicated + Shared-DEFAULT (no recoverable per-tenant
+        // cell) it stays the transient `__old_<suffix>` aside that is DROPPED on success (a whole-
+        // container / whole-server replacement). Both use the SAME bounded helper so a long live name
+        // keeps the aside within the 63-byte NAMEDATALEN limit (the `… RENAME TO <aside>` can't overflow
+        // + collapse).
+        // PRESERVE the old live db as a recoverable `__deleted_` tombstone ONLY on a RECOVERY swap
+        // (guardrail a): `preserve_prior_live_on_swap` is set true ONLY when the pre-restore self-heal
+        // reported `Healed` (recovering a prior-failed Shared tenant). A ROUTINE / NoOp re-sync leaves it
+        // `false` and DROPS the prior live after the swap exactly as v0.59.7 did — so healthy syncs never
+        // accumulate recoverable tombstones. ONE swap path, parameterized by this flag (no fork). Also
+        // gated on the Shared recoverable cell + the old live ACTUALLY holding data (the data-loss-safe
+        // EMPTY → drop / POPULATED → preserve rule) so an empty old live never mints an empty tombstone.
+        let preserve = plan.preserve_prior_live_on_swap
+            && plan.shared_reprovision.is_some()
+            && self.pg_db_exists(plan, &plan.live_db, stage_dir).await?
+            && self
+                .pg_db_has_user_tables(plan, &plan.live_db, stage_dir)
+                .await?;
+        let (old_db, aside_ts) = if preserve {
+            // Pick a collision-free `__deleted_<ts>` (bump `ts` past any existing one) — the SAME
+            // bounded, reaper-/`recover_tenant`-/`is_orphan_aside`-recognized tombstone name shape the
+            // self-heal mints.
+            let mut ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            loop {
+                let cand = boatramp_storage::tenant_provision::bounded_aside_db_name(
+                    &plan.live_db,
+                    "__deleted_",
+                    &ts.to_string(),
+                );
+                if !self.pg_db_exists(plan, &cand, stage_dir).await? {
+                    break (cand, Some(ts));
+                }
+                ts = ts.saturating_add(1);
+            }
+        } else {
+            (
+                bounded_derived_db_name(&plan.live_db, "__old_", &plan.suffix),
+                None,
+            )
+        };
         let old_q = quote_ident(ExternalSqlKind::Postgres, &old_db);
         // SWAP-SAFETY INVARIANT (defense in depth; mirror of the mysql guard): never rename live
         // aside + drop the aside without the shadow REPLACEMENT present. pg renames the whole shadow
@@ -5890,8 +6813,12 @@ impl NodeProjectExport {
             stage_dir,
         )
         .await?;
-        let live_exists = self.pg_db_exists(plan, &plan.live_db, stage_dir).await?;
-        if live_exists {
+        // Rename any live DB aside so the shadow→live rename lands on a FREE name. `aside_done`
+        // tracks whether an aside is in place (so the failure path can roll it back and the success
+        // path can drop it) regardless of WHICH probe found live — the early one here, or the
+        // late-recovery re-probe below.
+        let mut aside_done = self.pg_db_exists(plan, &plan.live_db, stage_dir).await?;
+        if aside_done {
             self.pg_run_ddl(
                 plan,
                 &format!(
@@ -5920,16 +6847,61 @@ impl NodeProjectExport {
             stage_dir,
         )
         .await?;
-        if let Err(e) = self
+        let mut swap = self
             .pg_run_ddl(
                 plan,
                 &format!("ALTER DATABASE {shadow_q} RENAME TO {live_q}"),
                 stage_dir,
             )
-            .await
+            .await;
+        // IDEMPOTENT REPLACE (construens seam-E recovery): if the shadow→live rename failed with
+        // `database "<live>" already exists`, a live DB of that name occupies the target that the
+        // earlier probe did NOT move aside — one a prior FAILED `project sync --apply` left orphaned
+        // (the re-run must RECOVER by replacing it, not die), or one a race created between the
+        // probe and the rename. Re-probe, move it aside, and retry the rename ONCE, so a
+        // fresh-identity sync REPLACES the dest's managed DB (drop-and-recreate). Guarded on NOT
+        // having already asided (we never clobber the rollback copy) + the error being an
+        // already-exists (any other failure stays fatal).
+        if !aside_done
+            && swap.as_ref().err().is_some_and(is_pg_database_exists_error)
+            && self
+                .pg_db_exists(plan, &plan.live_db, stage_dir)
+                .await
+                .unwrap_or(false)
         {
+            let _ = self
+                .pg_run_ddl(
+                    plan,
+                    &format!(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                         WHERE datname = {} AND pid <> pg_backend_pid()",
+                        pg_lit(&plan.live_db)
+                    ),
+                    stage_dir,
+                )
+                .await;
+            if self
+                .pg_run_ddl(
+                    plan,
+                    &format!("ALTER DATABASE {live_q} RENAME TO {old_q}"),
+                    stage_dir,
+                )
+                .await
+                .is_ok()
+            {
+                aside_done = true;
+                swap = self
+                    .pg_run_ddl(
+                        plan,
+                        &format!("ALTER DATABASE {shadow_q} RENAME TO {live_q}"),
+                        stage_dir,
+                    )
+                    .await;
+            }
+        }
+        if let Err(e) = swap {
             // Roll the aside back to live so a failed swap never loses the original.
-            if live_exists {
+            if aside_done {
                 let _ = self
                     .pg_run_ddl(
                         plan,
@@ -5940,22 +6912,59 @@ impl NodeProjectExport {
             }
             return Err(e);
         }
-        if live_exists {
-            // The swap succeeded; the aside copy is obsolete (best-effort drop).
-            let _ = self
-                .pg_run_ddl(
-                    plan,
-                    &format!(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                         WHERE datname = {} AND pid <> pg_backend_pid()",
-                        pg_lit(&old_db)
-                    ),
-                    stage_dir,
+        if aside_done {
+            if let Some(ts) = aside_ts {
+                // RECOVERABLE cell: the swap fully succeeded, so the old live db (renamed aside to
+                // `old_db`) is now a `__deleted_<ts>` grace tombstone — the SINGLE destructive moment is
+                // complete. Register its KV grace record (superuser-owned, retention FLOORED — the same
+                // helper + floor the self-heal uses) so the grace reaper auto-reclaims it after the
+                // window and `recover_tenant` can restore the prior data, then KEEP it (do NOT drop).
+                // Written ONLY after the swap succeeded, so a rolled-back swap (above) leaves no stale
+                // record. A record failure is loud (the data is preserved as a db but would not be
+                // reaper-tracked / recover-listed).
+                let rp = plan
+                    .shared_reprovision
+                    .as_ref()
+                    .expect("recoverable ⇒ shared_reprovision is Some");
+                let compute = rp.binding.compute.as_deref().unwrap_or_default();
+                let superuser = rp.binding.user.as_deref().unwrap_or_default();
+                crate::tenant_sql::register_crash_tombstone(
+                    &self.kv,
+                    &rp.project,
+                    compute,
+                    superuser,
+                    &plan.live_db,
+                    &old_db,
+                    ts,
+                    self.deprovision_grace_secs,
                 )
-                .await;
-            let _ = self
-                .pg_run_ddl(plan, &format!("DROP DATABASE IF EXISTS {old_q}"), stage_dir)
-                .await;
+                .await
+                .map_err(|e| {
+                    Perr::Other(format!(
+                        "pg swap: the old live db {:?} was preserved as recoverable tombstone \
+                         {old_db:?} but registering its grace record failed: {e}",
+                        plan.live_db
+                    ))
+                })?;
+            } else {
+                // Transient `__old_` aside (Single/dedicated + Shared-DEFAULT — a whole-container /
+                // whole-server replacement, no recoverable per-tenant cell): the swap succeeded, so the
+                // aside copy is obsolete (best-effort drop).
+                let _ = self
+                    .pg_run_ddl(
+                        plan,
+                        &format!(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                             WHERE datname = {} AND pid <> pg_backend_pid()",
+                            pg_lit(&old_db)
+                        ),
+                        stage_dir,
+                    )
+                    .await;
+                let _ = self
+                    .pg_run_ddl(plan, &format!("DROP DATABASE IF EXISTS {old_q}"), stage_dir)
+                    .await;
+            }
         }
         // The ephemeral apply role has no objects left (reassigned) — drop it.
         let _ = self
@@ -6038,26 +7047,39 @@ impl NodeProjectExport {
     // the maintenance connection runs the trusted `CREATE DATABASE` + atomic `RENAME TABLE` swap.
     // -----------------------------------------------------------------------
 
-    /// Resolve the [`MysqlShadowPlan`] for a MANAGED, non-Shared mysql binding (external bindings
-    /// stay sidecar; Shared multi-tenant is refused — dedicated/Single only). Mints an EPHEMERAL
-    /// apply user + password (HIGH-1: the configured user is the bootstrap superuser on a dedicated
-    /// instance, so the apply must NOT use it).
+    /// Resolve the [`MysqlShadowPlan`] for a MANAGED mysql binding (external bindings stay sidecar).
+    /// Mints an EPHEMERAL apply user + password (HIGH-1: the configured user is the bootstrap
+    /// superuser on a dedicated instance, so the apply must NOT use it).
+    ///
+    /// `allow_shared` gates the Shared multi-tenant tenancy: the CHUNKED servicer caller passes
+    /// `false` (defense-in-depth — a dedicated/Single managed ShadowSwap is the only member framed
+    /// chunked, so a Shared one reaching the chunked arm is a bug), while the SIDECAR shadow+swap
+    /// caller ([`mysql_sidecar_shadow_restore`](Self::mysql_sidecar_shadow_restore)) passes `true`.
+    /// A Shared tenant's per-tenant physical database is resolved tenant-qualified by
+    /// [`resolve_mysql`](Self::resolve_mysql) → `resolve_endpoint` (the same derivation served Shared
+    /// mysql uses), and [`ensure_target_db_provisioned`](Self::ensure_target_db_provisioned) has
+    /// already created that live per-tenant db + its login grant before the restore — so the
+    /// DATABASE-level shadow+swap applies exactly as for a dedicated server (MySQL has no PUBLIC
+    /// connect surface, so no restore-window lockdown is needed, and the tenant's db-level grant
+    /// already covers the swapped-in tables, so no post-swap re-provision is needed).
     async fn mysql_shadow_plan(
         &self,
         project: &str,
         db: &str,
         cfg: &ExternalDatabaseConfig,
+        allow_shared: bool,
     ) -> Result<MysqlShadowPlan, Perr> {
         if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
             return Err(Perr::Unavailable(format!(
-                "database {db:?}: the atomic chunked mysql shadow-restore is for MANAGED \
+                "database {db:?}: the atomic mysql shadow-restore is for MANAGED \
                  (compute-backed) databases only; an external binding uses the sidecar path"
             )));
         }
-        if matches!(cfg.tenant, crate::config::TenantIsolation::Shared) {
+        if !allow_shared && matches!(cfg.tenant, crate::config::TenantIsolation::Shared) {
             return Err(Perr::Unavailable(format!(
-                "database {db:?}: the atomic chunked mysql shadow-restore is for DEDICATED/Single \
-                 managed servers only; a Shared multi-tenant server is deferred"
+                "database {db:?}: the atomic CHUNKED mysql shadow-restore is for DEDICATED/Single \
+                 managed servers only; a Shared multi-tenant server restores via the sidecar \
+                 shadow+swap (mysql_sidecar_shadow_restore)"
             )));
         }
         // Clone self-provision — mirror of `pg_shadow_plan`'s call above (both callers only
@@ -6072,6 +7094,38 @@ impl NodeProjectExport {
         // keeping the `__shadow_<suffix>` distinguisher intact — latent overflow for a long db name.
         let shadow_db = bounded_derived_db_name(&live_db, "__shadow_", &suffix);
         let eph_user = format!("brexp_apply_{suffix}");
+        // The post-swap DEFINER re-point target for carried triggers/routines/events/views. For a
+        // SHARED NON-default tenant this is the tenant's OWN db-scoped login role (`` `<role>`@`%` ``)
+        // — the same role the runtime serves the tenant's db as, so a carried object runs with exactly
+        // the tenant's own grants, never SUPER/cross-tenant.
+        //
+        // For the two NON-shared-nondefault cases `Strip` removes the clause so the DEFINER defaults
+        // to the ADMIN connection that re-creates it, and what that admin IS differs by posture:
+        //   - SINGLE / dedicated: the admin IS the tenant's own served app user (its dedicated
+        //     server), so Strip re-points to the SAME identity the app already connects as — it grants
+        //     the object NO authority the tenant's app doesn't already hold on its own server.
+        //   - SHARED-DEFAULT (the plain install's default tenant): the admin is the cluster SUPERUSER,
+        //     so Strip defaults the DEFINER to that superuser. This is NOT a cross-tenant escalation
+        //     (the default tenant IS the operator-owned install, there is no OTHER tenant whose data it
+        //     could reach via its own server-wide privileges), but it is broader than a db-scoped role.
+        // LOW-3 regression note (security follow-up): if a lower-privilege per-replica RUNTIME login
+        // role is ever introduced for Single/dedicated (as the pg Phase-2 dynamic-role work does),
+        // switch THAT posture's re-point from `Strip` to `Account(<runtime_role>)` here — otherwise
+        // Strip-to-the-admin would silently become an escalation relative to that new, narrower runtime
+        // identity. (Today Single/dedicated genuinely has no narrower role, so Strip is correct.)
+        let (tenant_ident_raw, is_default) =
+            crate::tenant_sql::tenant_key(cfg.tenant_scope, project, "");
+        let shared_nondefault =
+            matches!(cfg.tenant, crate::config::TenantIsolation::Shared) && !is_default;
+        let repoint = if shared_nondefault {
+            let ident = boatramp_storage::tenant_provision::sanitize_ident(&tenant_ident_raw);
+            let compute = cfg.compute.as_deref().unwrap_or_default();
+            MysqlDefinerTarget::Account(boatramp_storage::tenant_provision::tenant_role_name(
+                compute, &ident,
+            ))
+        } else {
+            MysqlDefinerTarget::Strip
+        };
         Ok(MysqlShadowPlan {
             live_db,
             shadow_db,
@@ -6080,7 +7134,345 @@ impl NodeProjectExport {
             eph_user,
             eph_password: random_token(),
             image,
+            repoint,
         })
+    }
+
+    /// Apply a FULL MANAGED **sidecar** mysql dump (already staged + SHA-verified at `temp`) through
+    /// the SAME non-superuser ephemeral-user + shadow + atomic-swap mechanism the chunked/dedicated
+    /// path uses — now serving a SHARED tenant's sidecar-framed TABLES-ONLY export. The mysql analogue
+    /// of [`pg_sidecar_shadow_restore`](Self::pg_sidecar_shadow_restore); the Shared mysql case is
+    /// SIMPLER than Shared pg: MySQL has NO PUBLIC-connect surface, so there is no restore-window
+    /// lockdown, and the tenant's db-level `GRANT ALL ON <db>.*` already covers the swapped-in tables,
+    /// so there is no post-swap re-provision.
+    ///
+    /// THE INVARIANT (absolute): the untrusted tables-only dump is applied CONNECTED AS the ephemeral
+    /// least-privilege user ([`mysql_shadow_invocation`], `--local-infile=0`) into the shadow — so a
+    /// crafted `LOAD DATA INFILE` / `INTO OUTFILE` / privileged-routine statement FAILS at apply
+    /// (MySQL denies it to a user without `FILE`/`SUPER`), exactly as the chunked path and the
+    /// `mysql_assert_not_superuser` fail-closed probe prove. The SUPERUSER / maintenance connection
+    /// runs ONLY our own trusted scaffolding DDL (create shadow + eph user, the atomic `RENAME TABLE`
+    /// swap) — never a byte of the dump. Any create/apply/swap failure tears the shadow down and
+    /// leaves live untouched.
+    async fn mysql_sidecar_shadow_restore(
+        &self,
+        project: &str,
+        db: &str,
+        cfg: &ExternalDatabaseConfig,
+        temp: &Path,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let plan = self.mysql_shadow_plan(project, db, cfg, true).await?;
+        // TRUSTED DDL (superuser/maint): create the shadow db + mint the EPHEMERAL least-privilege
+        // apply user granted ONLY on the shadow.
+        if let Err(e) = self.mysql_create_shadow(&plan, stage_dir).await {
+            self.mysql_drop_shadow(&plan, stage_dir).await;
+            return Err(e);
+        }
+        // FAIL-CLOSED: refuse the untrusted apply unless the apply user is PROVABLY least-privilege
+        // (no SUPER/FILE/`*.*`).
+        if let Err(e) = self.mysql_assert_not_superuser(&plan, stage_dir).await {
+            self.mysql_drop_shadow(&plan, stage_dir).await;
+            return Err(e);
+        }
+        // Rewrite every `DEFINER=` clause in the staged dump to the ephemeral apply user, then apply
+        // the untrusted tables-only dump into the shadow AS that user (so its triggers/routines/
+        // events create successfully as a non-superuser). Any apply failure tears the shadow down;
+        // live is untouched.
+        if let Err(e) = self
+            .mysql_apply_staged_to_shadow(&plan, temp, stage_dir)
+            .await
+        {
+            self.mysql_drop_shadow(&plan, stage_dir).await;
+            return Err(e);
+        }
+        // Capture the carried DEFINER objects, drop the shadow's triggers, atomic `RENAME TABLE`
+        // swap, then re-create the objects in live with the DEFINER re-pointed to the tenant's own
+        // role. Any failure tears the shadow down (the swap keeps live intact on a pre-swap failure;
+        // a post-swap re-point failure is loud — the tables are live but the carried objects are not).
+        if let Err(e) = self.mysql_finalize_shadow(&plan, stage_dir).await {
+            self.mysql_drop_shadow(&plan, stage_dir).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Rewrite every `DEFINER=` clause in the staged mysql dump FILE to the ephemeral apply user
+    /// ([`rewrite_mysql_definers`]), then APPLY the rewritten dump into the shadow CONNECTED AS that
+    /// ephemeral non-superuser user ([`mysql_shadow_invocation`], `--local-infile=0`), reading it on
+    /// stdin. The DEFINER rewrite is what lets the untrusted triggers/routines/events create under the
+    /// non-superuser apply (a non-SUPER user cannot create an object with a FOREIGN definer); after
+    /// the swap the driver re-points them to the tenant's own role. Shared by the sidecar and chunked
+    /// paths. stderr is merged (`sh -c '… 2>&1'`) so a refused/failed statement is diagnosable.
+    async fn mysql_apply_staged_to_shadow(
+        &self,
+        plan: &MysqlShadowPlan,
+        staged_dump: &Path,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let raw = tokio::fs::read_to_string(staged_dump)
+            .await
+            .map_err(other)?;
+        let rewritten =
+            rewrite_mysql_definers(&raw, &MysqlDefinerTarget::Account(plan.eph_user.clone()));
+        let rewritten_path = stage_dir.join(format!("myapply-{}.sql", shadow_suffix()));
+        tokio::fs::write(&rewritten_path, rewritten.as_bytes())
+            .await
+            .map_err(other)?;
+        let inv = mysql_shadow_invocation(&plan.apply_conn(), &plan.shadow_db);
+        let merged = merge_stderr_argv(&inv.argv);
+        let outfile = stage_dir.join(format!("myapply-{}.out", shadow_suffix()));
+        let r = self
+            .run_sql_client(
+                &plan.image,
+                &merged,
+                &inv.env,
+                Some(&rewritten_path),
+                &outfile,
+            )
+            .await;
+        let _ = tokio::fs::remove_file(&rewritten_path).await;
+        let code = match r {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&outfile).await;
+                return Err(e);
+            }
+        };
+        if code != 0 {
+            let diag = tokio::fs::read_to_string(&outfile)
+                .await
+                .unwrap_or_default();
+            let _ = tokio::fs::remove_file(&outfile).await;
+            return Err(Perr::Other(format!(
+                "mysql apply into shadow {:?} exited {code}; live untouched: {}",
+                plan.shadow_db,
+                diag.trim()
+            )));
+        }
+        let _ = tokio::fs::remove_file(&outfile).await;
+        Ok(())
+    }
+
+    /// Finalize a populated shadow: carry its DEFINER-bearing objects (triggers / stored routines /
+    /// events / VIEWS) across the atomic swap with their `DEFINER` RE-POINTED to the tenant's own
+    /// role. Shared by BOTH the sidecar and the dedicated chunked mysql paths (ONE DEFINER-handling
+    /// seam).
+    ///
+    /// The mechanics MySQL forces on us: a trigger blocks a cross-schema `RENAME TABLE` (ERROR 1435
+    /// "Trigger in wrong schema"), and stored routines + events + views are SCHEMA-level — they do
+    /// NOT ride `RENAME TABLE` at all and would be lost when the shadow db is dropped. So, in order:
+    ///   1. CAPTURE the objects as clean DDL from the shadow (they exist there with `DEFINER` = the
+    ///      ephemeral apply user, having proven they are creatable by a non-superuser — fail-closed
+    ///      otherwise). Routines/events/triggers in one dump; VIEWS by name in a second (a
+    ///      `--no-create-info` dump drops views). Done BEFORE the swap (the swap drops the shadow).
+    ///   2. DROP the shadow's triggers (so the `RENAME TABLE` swap won't hit error 1435).
+    ///   3. Atomic `RENAME TABLE` swap — the base tables move shadow→live; the shadow db + ephemeral
+    ///      user are dropped.
+    ///   4. RE-CREATE the captured objects in LIVE via the ADMIN connection, with every `DEFINER`
+    ///      re-pointed (`plan.repoint`) to the tenant's own db-scoped role (Shared) or stripped to the
+    ///      admin/served identity (dedicated) — ROUTINES/EVENTS/TRIGGERS first, then VIEWS (a view's
+    ///      referenced tables/functions/views must already exist; a routine's references resolve
+    ///      lazily at call time, so routines-first is safe, and the view dump is internally
+    ///      dependency-ordered). The admin sets the definer; the object itself is only stored (CREATE
+    ///      does not run a body), and when it later runs it runs with the re-pointed definer's
+    ///      grants — the tenant's own, never SUPER/another tenant.
+    ///
+    /// A pre-swap failure leaves live intact; a post-swap re-create failure is LOUD (the tables are
+    /// live but the carried objects did not land) — the same loud-but-live shape the pg shared
+    /// re-provision has.
+    async fn mysql_finalize_shadow(
+        &self,
+        plan: &MysqlShadowPlan,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let objects_sql = self.mysql_dump_definer_objects(plan, stage_dir).await?;
+        let views_sql = self.mysql_dump_shadow_views(plan, stage_dir).await?;
+        // A dump with no trigger/routine/event/view carries no `DEFINER=` clause at all.
+        let has_objects = objects_sql.contains("DEFINER=");
+        let has_views = views_sql.contains("DEFINER=");
+        if has_objects {
+            // Only triggers block the cross-schema RENAME; drop them (routines/events/views do not).
+            self.mysql_drop_shadow_triggers(plan, stage_dir).await?;
+        }
+        self.mysql_swap_shadow(plan, stage_dir).await?;
+        if has_objects {
+            self.mysql_apply_definer_objects_to_live(plan, &objects_sql, stage_dir)
+                .await?;
+        }
+        if has_views {
+            // Views LAST — their referenced tables (now live) + any functions (created above) exist.
+            self.mysql_apply_definer_objects_to_live(plan, &views_sql, stage_dir)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Re-extract the shadow's VIEWS as CREATE-VIEW DDL (DEFINER-bearing, dependency-ordered) via the
+    /// admin connection. Views are suppressed by `--no-create-info`, so they are captured by NAME
+    /// ([`mysqldump_views_invocation`]) — enumerated from `information_schema.views`. Returns an EMPTY
+    /// string when the shadow has no views (so the caller skips the view re-create entirely — never
+    /// runs a bare `mysqldump <db>` that would dump the whole database).
+    async fn mysql_dump_shadow_views(
+        &self,
+        plan: &MysqlShadowPlan,
+        stage_dir: &Path,
+    ) -> Result<String, Perr> {
+        let sql = format!(
+            "SELECT table_name FROM information_schema.views WHERE table_schema = {};",
+            mysql_lit(&plan.shadow_db)
+        );
+        let (code, out) = self.mysql_run_admin(plan, &sql, stage_dir).await?;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not list views of {:?} (exit {code}): {out}",
+                plan.shadow_db
+            )));
+        }
+        let views: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if views.is_empty() {
+            return Ok(String::new());
+        }
+        // SECURITY (fail-closed): these view names are ATTACKER-CONTROLLED (views the untrusted dump
+        // created in the shadow), and the capture `mysqldump` below runs them as positional operands
+        // AS THE ADMIN / cluster superuser. Even with the `--` end-of-options guard in
+        // `mysqldump_views_invocation`, REFUSE any name that is not a plausible, safe identifier —
+        // reject a leading `-` (argument-injection: `--all-databases` dumps every tenant, `--host=…`
+        // redirects the superuser credential) and anything carrying a control character (which would
+        // also corrupt the newline-delimited enumeration) or ASCII punctuation/space that is not a
+        // normal mysql identifier char (`_`/`$`/alphanumeric/non-ASCII allowed). Abort the whole
+        // restore — never silently skip a rejected object.
+        if let Some(bad) = views.iter().find(|v| !is_safe_mysql_object_name(v)) {
+            return Err(Perr::Other(format!(
+                "mysql shadow REFUSED: a carried VIEW has an unsafe name {bad:?} (leading '-', a \
+                 control character, or a non-identifier character) — it could inject a mysqldump \
+                 option run as the admin; the import is aborted fail-closed, live untouched"
+            )));
+        }
+        let inv = mysqldump_views_invocation(&plan.maint, &plan.shadow_db, &views);
+        let outfile = stage_dir.join(format!("myviews-{}.sql", shadow_suffix()));
+        let code = self
+            .run_sql_client(&plan.image, &inv.argv, &inv.env, None, &outfile)
+            .await?;
+        let content = tokio::fs::read_to_string(&outfile)
+            .await
+            .unwrap_or_default();
+        let _ = tokio::fs::remove_file(&outfile).await;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not capture view DDL of {:?} (exit {code})",
+                plan.shadow_db
+            )));
+        }
+        Ok(content)
+    }
+
+    /// Re-extract the shadow's DEFINER-bearing objects (triggers/routines/events) as clean,
+    /// `DELIMITER`-wrapped DDL ([`mysqldump_definer_objects_invocation`]) via the admin connection.
+    /// Their `DEFINER` is the ephemeral apply user at this point; the re-point happens at apply time.
+    async fn mysql_dump_definer_objects(
+        &self,
+        plan: &MysqlShadowPlan,
+        stage_dir: &Path,
+    ) -> Result<String, Perr> {
+        let inv = mysqldump_definer_objects_invocation(&plan.maint, &plan.shadow_db);
+        let outfile = stage_dir.join(format!("mydefiner-{}.sql", shadow_suffix()));
+        let code = self
+            .run_sql_client(&plan.image, &inv.argv, &inv.env, None, &outfile)
+            .await?;
+        let content = tokio::fs::read_to_string(&outfile)
+            .await
+            .unwrap_or_default();
+        let _ = tokio::fs::remove_file(&outfile).await;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not capture trigger/routine/event DDL of {:?} (exit {code})",
+                plan.shadow_db
+            )));
+        }
+        Ok(content)
+    }
+
+    /// Drop every trigger on the SHADOW's tables (via the admin connection), so the cross-schema
+    /// `RENAME TABLE` swap does not hit ERROR 1435 "Trigger in wrong schema". The triggers are
+    /// re-created in LIVE after the swap from the captured DDL.
+    async fn mysql_drop_shadow_triggers(
+        &self,
+        plan: &MysqlShadowPlan,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let sql = format!(
+            "SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = {};",
+            mysql_lit(&plan.shadow_db)
+        );
+        let (code, out) = self.mysql_run_admin(plan, &sql, stage_dir).await?;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not list triggers of {:?} (exit {code}): {out}",
+                plan.shadow_db
+            )));
+        }
+        let triggers: Vec<String> = out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        let shadow_q = quote_ident(ExternalSqlKind::Mysql, &plan.shadow_db);
+        let mut stmts = String::new();
+        for t in &triggers {
+            let tq = quote_ident(ExternalSqlKind::Mysql, t);
+            stmts.push_str(&format!("DROP TRIGGER IF EXISTS {shadow_q}.{tq};\n"));
+        }
+        let (code, out) = self.mysql_run_admin(plan, &stmts, stage_dir).await?;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not drop triggers of {:?} (exit {code}): {out}",
+                plan.shadow_db
+            )));
+        }
+        Ok(())
+    }
+
+    /// Re-create a captured DEFINER-object DDL batch (routines/events/triggers, OR views) in the LIVE
+    /// (swapped-in) db via the ADMIN connection, with every `DEFINER` RE-POINTED to the tenant's own
+    /// role (`plan.repoint`). The attacker-shaped object BODIES are only stored here (CREATE does not
+    /// execute a routine/trigger/event/view body); when they later run they run with the re-pointed
+    /// definer's grants — the tenant's own db-scoped role (Shared) or the served identity (dedicated),
+    /// NEVER SUPER or another tenant. A missing-privilege object fails this step FAIL-CLOSED (loud)
+    /// rather than escalating.
+    async fn mysql_apply_definer_objects_to_live(
+        &self,
+        plan: &MysqlShadowPlan,
+        objects_sql: &str,
+        stage_dir: &Path,
+    ) -> Result<(), Perr> {
+        let rewritten = rewrite_mysql_definers(objects_sql, &plan.repoint);
+        // The DDL is unqualified (positional-db dump), so `USE` the live db to land it there.
+        // TODO(security follow-up, LOW-1): this re-create runs over the full maint/superuser admin
+        // connection. CREATE never executes an object body, and the DEFINER is re-pointed to the
+        // tenant's own role (so run-time authority is tenant-scoped), so the only residual surface is
+        // a hypothetical create-TIME MySQL-parser breakout on the attacker-shaped DDL. To shrink that
+        // blast radius we could mint a one-shot role holding ONLY `SET_USER_ID` (enough to set a
+        // foreign DEFINER) + the tenant db's grants, and run this apply as it instead of the superuser.
+        let live_q = quote_ident(ExternalSqlKind::Mysql, &plan.live_db);
+        let script = format!("USE {live_q};\n{rewritten}");
+        let (code, out) = self.mysql_run_admin(plan, &script, stage_dir).await?;
+        if code != 0 {
+            return Err(Perr::Other(format!(
+                "mysql shadow: could not re-create carried trigger/routine/event/view objects in \
+                 live {:?} (exit {code}); the tables swapped in but the carried objects did not \
+                 land: {out}",
+                plan.live_db
+            )));
+        }
+        Ok(())
     }
 
     /// Fail-closed probe: refuse the untrusted mysql apply unless the ephemeral user's grants carry
@@ -6319,23 +7711,57 @@ impl NodeProjectExport {
         Ok(())
     }
 
-    /// Spawn the `mysql <shadow>` subprocess that applies the untrusted tables-only dump as the
-    /// EPHEMERAL least-privilege user, reading the body channel as stdin.
+    /// Spawn the task that applies the untrusted tables-only dump into the shadow as the EPHEMERAL
+    /// least-privilege user. It DRAINS the streamed body to a staged `dump_path`, REWRITES every
+    /// `DEFINER=` clause to the ephemeral apply user ([`rewrite_mysql_definers`]) — so the carried
+    /// triggers/routines/events create under the non-superuser apply — then applies the rewritten
+    /// dump on stdin (`mysql <shadow>`, `--local-infile=0`, stderr merged). The DEFINER re-point to
+    /// the tenant's own role happens after the swap in [`mysql_finalize_shadow`]. (Draining to a file
+    /// is why the chunked path and the sidecar path share ONE file-based DEFINER-rewrite seam.)
     fn spawn_mysql_restore(
         &self,
         plan: &MysqlShadowPlan,
         body_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         out_path: PathBuf,
+        dump_path: PathBuf,
     ) -> Result<tokio::task::JoinHandle<Result<i32, Perr>>, Perr> {
+        use futures::io::AsyncWriteExt as _;
         let backend = self.require_backend()?.clone();
         let image = plan.image.clone();
-        let inv = mysql_shadow_invocation(&plan.apply_conn(), &plan.shadow_db);
+        let apply_conn = plan.apply_conn();
+        let shadow_db = plan.shadow_db.clone();
+        let eph_user = plan.eph_user.clone();
         Ok(tokio::spawn(async move {
-            let mut reader = AsyncChannelReader::new(body_rx);
+            // 1. Drain the streamed body to a staged file.
+            {
+                let mut reader = AsyncChannelReader::new(body_rx);
+                let f = tokio::fs::File::create(&dump_path).await.map_err(other)?;
+                let mut sink = f.compat_write();
+                futures::io::copy(&mut reader, &mut sink)
+                    .await
+                    .map_err(other)?;
+                sink.flush().await.map_err(other)?;
+            }
+            // 2. Rewrite every `DEFINER=` clause to the ephemeral apply user.
+            let raw = tokio::fs::read_to_string(&dump_path).await.map_err(other)?;
+            let rewritten = rewrite_mysql_definers(&raw, &MysqlDefinerTarget::Account(eph_user));
+            tokio::fs::write(&dump_path, rewritten.as_bytes())
+                .await
+                .map_err(other)?;
+            // 3. Apply the rewritten dump into the shadow AS the ephemeral user. `sh -c '… 2>&1'`
+            //    merges stderr so a refused/failed object is diagnosable (run_ephemeral drops a
+            //    container's stderr on a non-zero exit); the mysql apply writes nothing to stdout, so
+            //    the merge never corrupts a data stream. Only driver-derived flags + the shadow-db
+            //    identifier are composed into the command — never the password (it rides in the env).
+            let inv = mysql_shadow_invocation(&apply_conn, &shadow_db);
+            let cmd = format!("exec {} 2>&1", sh_join(&inv.argv));
+            let argv = vec!["sh".to_string(), "-c".to_string(), cmd];
+            let infile = tokio::fs::File::open(&dump_path).await.map_err(other)?;
+            let mut rdr = infile.compat();
             let out = tokio::fs::File::create(&out_path).await.map_err(other)?;
             let mut sink = out.compat_write();
             backend
-                .run_ephemeral(&image, &inv.argv, &inv.env, Some(&mut reader), &mut sink)
+                .run_ephemeral(&image, &argv, &inv.env, Some(&mut rdr), &mut sink)
                 .await
                 .map_err(other)
         }))
@@ -6368,6 +7794,36 @@ impl NodeProjectExport {
                         .await
                     {
                         for name in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                            // `__shadow_` is incoming-restore SCRATCH (never the only copy of tenant
+                            // data) → safe hard-drop. A `__old_` is a swap RENAME-ASIDE of the live db:
+                            // a crash between `pg_swap_shadow`'s renames can leave a POPULATED `__old_`
+                            // as the ONLY data copy, so dropping it here loses it (Security review
+                            // FINDING 1). PRESERVE a populated `__old_` in place (a later `project sync`
+                            // self-heal / `db drop database --orphan` reconciles it to a recoverable
+                            // tombstone); only an EMPTY `__old_` is swept. Fail-CLOSED: if the
+                            // populated-ness probe fails, assume POPULATED (preserve) — never drop blind.
+                            if name.contains("__old_")
+                                && self
+                                    .pg_db_has_user_tables(&plan, name, &session)
+                                    .await
+                                    .unwrap_or(true)
+                            {
+                                // Left IN PLACE (not renamed) — deliberately NOT recorded in the KV
+                                // grace reaper here: the boot sweep lacks the (project,binding) context
+                                // to derive the tenant identity, and the clean path is that the next
+                                // `project sync` self-heal's step A renames this populated `__old_` to a
+                                // proper `__deleted_` tombstone AND writes its KV reaper record
+                                // (`clear_db_dataloss_safe`), unifying it into the tracked lifecycle.
+                                // Preserving-in-place loses nothing in the meantime (the data stays).
+                                tracing::warn!(
+                                    database = %name,
+                                    "startup sweep: a POPULATED `__old_` swap-aside may be the only \
+                                     copy of tenant data (crash mid-swap) — PRESERVED in place, NOT \
+                                     dropped (the next sync self-heal reconciles it to a tracked \
+                                     `__deleted_` tombstone; `db drop database --orphan` also clears it)"
+                                );
+                                continue;
+                            }
                             let q = quote_ident(ExternalSqlKind::Postgres, name);
                             if self
                                 .pg_run_ddl(
@@ -6500,7 +7956,7 @@ impl NodeProjectExport {
                     }
                 }
             } else if kind_is_mysql(&cfg.kind)
-                && let Ok(plan) = self.mysql_shadow_plan(project, db, cfg).await
+                && let Ok(plan) = self.mysql_shadow_plan(project, db, cfg, true).await
             {
                 let sql = "SELECT schema_name FROM information_schema.schemata \
                            WHERE schema_name LIKE '%\\_\\_shadow\\_%';";
@@ -7438,6 +8894,42 @@ exit $RC
                 })?
                 .clone();
             let plan = self.pg_shadow_plan(project, &db, &cfg).await?;
+            // I2 FAIL-CLOSED (v0.59.6, cross-node tenancy mismatch — DATA-LOSS corner, on the SECOND
+            // managed-pg shadow+swap seam): reaching the pg WAL true-delta restore means the SOURCE
+            // framed this member Single/dedicated — pg true-delta capture is Single-ONLY
+            // (`pg_capture_eligible` excludes Shared). If the TARGET binding instead resolves to a
+            // SHARED tenant cell (`shared_reprovision` is `Some`), the nodes DISAGREE on tenancy, and
+            // the atomic swap below would land the delta restore into the Shared derived name WITHOUT
+            // the Shared occupant-reconcile — CLOBBERING a populated Shared occupant (silent
+            // cross-tenancy data loss). The shadow is not created yet, so REFUSE now rather than
+            // clobber — mirroring the streaming-arm guard and mysql's `allow_shared = false` refusal.
+            //
+            // NB: no colliding-orphan role-tangle UNTANGLE is run here (unlike the Shared sidecar
+            // path). The role tangle is a Shared-tenant-only concern (Single/dedicated tenants have no
+            // derived owner/login roles), and THE GUARD BELOW REFUSES EVERY Shared target before the
+            // shadow+swap — so no Shared shadow+swap is ever reached on this delta path, hence no
+            // tangle can be created or persist and an untangle would be dead code. (A Shared binding
+            // CAN route here: `plan_delta_export` keeps a full-dump FALLBACK for any non-capture-
+            // eligible member — i.e. every Shared binding — inside a `delta=Some` bundle, which
+            // `import_delta_chain` sends to this seam; it is REFUSED by the guard, NOT absent.)
+            // ⚠️ DO NOT relax this guard to admit a legitimate Shared→Shared delta (e.g. by
+            // distinguishing source framing) WITHOUT also running `untangle_colliding_orphan_roles`
+            // here first — relaxing it re-exposes the Shared shadow+swap and the role-tangle leak this
+            // guard currently forecloses.
+            //
+            // KNOWN LIMITATION (v0.59.6, fail-closed, non-data-loss): this refuses a legitimate
+            // Shared→Shared INCREMENTAL-delta sync (its full-dump fallback lands here), which the
+            // streaming sidecar path instead handles via the untangle. The operator falls back to a
+            // full (non-delta) sync, which works. Follow-up: route a Shared full-dump-fallback member
+            // in a delta chain to the sidecar reconcile path rather than a blanket refuse.
+            if plan.shared_reprovision.is_some() {
+                return Err(Perr::Other(format!(
+                    "import: tenancy mismatch for database {db:?} — a Single/dedicated-framed \
+                     (WAL true-delta) managed member cannot be applied into a SHARED tenant cell \
+                     (refusing to clobber the Shared occupant); the source and target nodes must \
+                     agree on the binding's tenancy"
+                )));
+            }
             if let Err(e) = self.pg_create_shadow(&plan, stage_dir).await {
                 self.pg_drop_shadow(&plan, stage_dir).await;
                 return Err(e);
@@ -8170,7 +9662,9 @@ impl NodeProjectExport {
                     Perr::Other(format!("import: no database named {db:?} on this node"))
                 })?
                 .clone();
-            let mut plan = self.mysql_shadow_plan(project, &db, &cfg).await?;
+            // mysql true-delta capture/replay is DEDICATED/Single-only (same scope as pg), so a
+            // Shared binding never reaches here — pass `allow_shared = false` (defense-in-depth).
+            let mut plan = self.mysql_shadow_plan(project, &db, &cfg, false).await?;
             // The delta member's row events were db-REWRITTEN at capture to the deterministic delta
             // shadow name (the member is SQL text, not re-rewritable at replay), so the shadow MUST be
             // exactly that name — override the per-import `__shadow_<hex>` the plan minted. The base
@@ -8921,6 +10415,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_force_rls_toc_drops_only_the_reserved_force_rls_objects() {
+        // A representative `pg_restore -l` listing: header comments, user objects, and boatramp's own
+        // superuser-only force-RLS machinery (function + its COMMENT/ACL + the event trigger).
+        let listing = "\
+;
+; Archive created at 2026-01-01
+;     dbname: brtenant
+;
+; Selected TOC Entries:
+;
+215; 1259 16456 TABLE public widgets tenant_owner
+216; 0 16456 TABLE DATA public widgets tenant_owner
+220; 1255 16500 FUNCTION public boatramp_force_rls_helper(integer) tenant_owner
+3000; 1255 16460 FUNCTION public boatramp_force_rls() postgres
+3001; 0 0 COMMENT - FUNCTION boatramp_force_rls() postgres
+3002; 0 0 ACL - FUNCTION boatramp_force_rls() postgres
+3003; 1262 16470 EVENT TRIGGER - boatramp_force_rls_trg postgres
+230; 1259 16600 TABLE public boatramp_force_rls_audit tenant_owner
+";
+        let out = filter_force_rls_toc(listing);
+        // The four reserved force-RLS entries are gone…
+        assert!(!out.contains("16460 FUNCTION public boatramp_force_rls()"));
+        assert!(!out.contains("COMMENT - FUNCTION boatramp_force_rls()"));
+        assert!(!out.contains("ACL - FUNCTION boatramp_force_rls()"));
+        assert!(!out.contains("EVENT TRIGGER - boatramp_force_rls_trg"));
+        // …and EVERYTHING else is preserved, in order (header comments, user table + data, a user
+        // function merely PREFIXED `boatramp_force_rls_` (different signature), and a user table named
+        // `boatramp_force_rls_audit` — none of which must be dropped).
+        for keep in [
+            "; Archive created at 2026-01-01",
+            "215; 1259 16456 TABLE public widgets tenant_owner",
+            "216; 0 16456 TABLE DATA public widgets tenant_owner",
+            "220; 1255 16500 FUNCTION public boatramp_force_rls_helper(integer) tenant_owner",
+            "230; 1259 16600 TABLE public boatramp_force_rls_audit tenant_owner",
+        ] {
+            assert!(
+                out.contains(keep),
+                "filter dropped a line it must keep: {keep}"
+            );
+        }
+        // Order preserved: widgets (215) precedes the helper (220) precedes the audit table (230).
+        let p215 = out.find("215;").unwrap();
+        let p220 = out.find("220;").unwrap();
+        let p230 = out.find("230;").unwrap();
+        assert!(
+            p215 < p220 && p220 < p230,
+            "archive order must be preserved"
+        );
+        // Exactly four entry lines were removed (8 entries in, 4 out) — count non-comment entry lines.
+        let count_entries = |s: &str| {
+            s.lines()
+                .filter(|l| force_rls_toc_entry_is_excluded(&format!("{l}\n")) || is_toc_entry(l))
+                .count()
+        };
+        fn is_toc_entry(l: &str) -> bool {
+            l.trim_start()
+                .split_once(';')
+                .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        assert_eq!(count_entries(listing), 8, "fixture has 8 TOC entries");
+        assert_eq!(
+            count_entries(&out),
+            4,
+            "exactly the 4 reserved entries were dropped"
+        );
+    }
+
+    #[test]
     fn create_replication_slot_export_sql_is_version_aware_and_quoted() {
         // PG15+ takes the generic option list `(SNAPSHOT 'export')`…
         let pg16 = create_replication_slot_export_sql("brexp_slot_x", "160004");
@@ -9067,7 +10629,7 @@ mod tests {
         let mut got: Vec<(MemberSpec, Vec<u8>)> = Vec::new();
         project_bundle::read_bundle_streaming_with_head(
             bytes,
-            |d, _s| data_only = d,
+            |h, _s| data_only = h.scope.is_data_only(),
             |spec, _sz, body| {
                 let mut v = Vec::new();
                 body.read_to_end(&mut v)
@@ -9193,7 +10755,8 @@ mod tests {
             &drv,
             "acme",
             &ExportOptions {
-                data_only: true,
+                scope: boatramp_core::project_export::BundleScope::DataPlane,
+                managed_restore: boatramp_core::project_export::ManagedRestore::Overlay,
                 ..Default::default()
             },
         )
@@ -9976,30 +11539,247 @@ mod tests {
         assert!(data_only_skew_blocks(None, None));
     }
 
-    /// The SIDECAR pg apply narrowing (the pure decision behind the restore_member PgDump arm).
-    /// Pins the precise boundary: a MANAGED FULL dump is now applied via the atomic non-superuser
-    /// shadow+swap (so a Shared tenant's sidecar-framed FULL clone succeeds), while a MANAGED
-    /// `data_only` dump is STILL refused (overlay into a live schema, no atomic shadow) — the
-    /// narrowing must not over-open the guard. An external binding is applied directly as before.
-    /// (The live shadow apply itself needs Docker + pg; this unit test fixes the dispatch that the
-    /// `*_live` gates then exercise end-to-end.)
+    /// The SIDECAR pg apply decision (the pure dispatch behind the restore_member PgDump arm), now
+    /// keyed on the SPLIT [`ManagedRestore`] mode rather than a conflated `data_only` flag. Pins the
+    /// precise boundary: a MANAGED `ShadowSwap` dump applies via the atomic non-superuser shadow+swap
+    /// (so a Shared tenant's sidecar-framed FULL clone AND a `project sync` DataPlane+ShadowSwap
+    /// clone succeed), while a MANAGED `Overlay` dump is STILL refused (overlay into a live schema,
+    /// no atomic shadow) — the guard must fire on a genuine overlay only. An external binding is
+    /// applied directly regardless of the mode. (The live shadow apply itself needs Docker + pg;
+    /// this unit test fixes the dispatch that the `*_live` gates then exercise end-to-end.)
     #[test]
-    fn sidecar_pg_apply_narrows_only_full_managed_dumps() {
-        // MANAGED + FULL (data_only = false): the NOW-SAFE case — atomic non-superuser shadow+swap.
+    fn sidecar_managed_apply_dispatches_by_managed_restore_mode() {
+        use ManagedRestore::{Overlay, ShadowSwap};
+        // MANAGED + ShadowSwap: the SAFE case — atomic non-superuser shadow+swap. This is the arm a
+        // `project sync` of a Shared managed pg now reaches (DataPlane scope + ShadowSwap mode); the
+        // pre-split coupling forced it to refuse because `data_only` implied Overlay.
         assert_eq!(
-            sidecar_pg_apply(true, false),
-            SidecarPgApply::ManagedShadowSwap,
-            "a FULL managed sidecar dump applies via the non-superuser shadow+swap"
+            sidecar_managed_apply(true, ShadowSwap),
+            SidecarManagedApply::ManagedShadowSwap,
+            "a ShadowSwap managed sidecar dump applies via the non-superuser shadow+swap"
         );
-        // MANAGED + data_only: STILL refused (the narrowing must not over-open the guard).
+        // MANAGED + Overlay: STILL refused — the RefuseManagedDataOnly guard must keep firing for a
+        // genuine overlay (external/BYO overlay, allow-schema-skew overlay), never over-opened.
         assert_eq!(
-            sidecar_pg_apply(true, true),
-            SidecarPgApply::RefuseManagedDataOnly,
-            "a data-only managed sidecar dump must STAY refused — no atomic shadow for an overlay"
+            sidecar_managed_apply(true, Overlay),
+            SidecarManagedApply::RefuseManagedDataOnly,
+            "an Overlay managed sidecar dump must STAY refused — no atomic shadow for an overlay (RCE guard)"
         );
-        // EXTERNAL (not managed): applied directly with the operator's own credential, FULL or not.
-        assert_eq!(sidecar_pg_apply(false, false), SidecarPgApply::External);
-        assert_eq!(sidecar_pg_apply(false, true), SidecarPgApply::External);
+        // EXTERNAL (not managed): applied directly with the operator's own credential, either mode.
+        assert_eq!(
+            sidecar_managed_apply(false, ShadowSwap),
+            SidecarManagedApply::External
+        );
+        assert_eq!(
+            sidecar_managed_apply(false, Overlay),
+            SidecarManagedApply::External
+        );
+    }
+
+    /// The SECURITY-load-bearing DEFINER rewrite, against REAL `mysqldump --routines --events` output
+    /// (NOT fabricated): it must re-point EVERY object's own definer — a stored PROCEDURE's and
+    /// FUNCTION's definer are on a PLAIN `CREATE DEFINER=…` line (NO `/*!…*/` wrapper, because the
+    /// body executes), while a TRIGGER's/EVENT's/VIEW's definer rides a `/*!…*/` comment — and NEVER
+    /// touch row data or a routine body (a string literal containing "DEFINER=" stays). Mutation
+    /// proof: the old `/*!`-only matcher leaves the procedure+function definers as `root@%`, so the
+    /// non-superuser restore would hit ERROR 1227 — exactly the live regression this replaces. These
+    /// fixtures are the actual lines MySQL 8.0 `mysqldump` emits.
+    #[test]
+    fn rewrite_mysql_definers_repoints_real_mysqldump_objects() {
+        let apply = MysqlDefinerTarget::Account("brexp_apply_deadbeef".to_string());
+
+        // A faithful fragment of `mysqldump --routines --events` of a db with a procedure, a
+        // function, a trigger, an event, a `/*!`-form view, a plain-form view, a data line whose
+        // string literal contains "DEFINER=", and a trigger whose BODY string literal (same line)
+        // contains "DEFINER=". Every OBJECT definer is `root@%`; the two NON-object DEFINER= texts
+        // are `evil@host` and must survive untouched.
+        let dump = "\
+/*!50003 DROP PROCEDURE IF EXISTS `addrow` */;
+/*!50003 SET @saved_cs_client      = @@character_set_client */ ;
+/*!50003 SET character_set_client  = utf8mb4 */ ;
+DELIMITER ;;
+CREATE DEFINER=`root`@`%` PROCEDURE `addrow`(IN i INT, IN sv TEXT)
+INSERT INTO t VALUES (i, sv) ;;
+DELIMITER ;
+/*!50003 SET character_set_client  = @saved_cs_client */ ;
+/*!50003 DROP FUNCTION IF EXISTS `dbl` */;
+DELIMITER ;;
+CREATE DEFINER=`root`@`%` FUNCTION `dbl`(x INT) RETURNS int
+    DETERMINISTIC
+RETURN x * 2 ;;
+DELIMITER ;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `trg` AFTER INSERT ON `t` FOR EACH ROW INSERT INTO audit VALUES (NEW.id) */;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `trg2` BEFORE INSERT ON `t` FOR EACH ROW INSERT INTO audit VALUES ('DEFINER=`evil`@`host`') */;;
+DELIMITER ;
+/*!50106 SET @save_time_zone= @@TIME_ZONE */ ;
+DELIMITER ;;
+/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`%`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 HOUR STARTS '2026-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO DELETE FROM audit WHERE n < 0 */ ;;
+DELIMITER ;
+/*!50001 DROP VIEW IF EXISTS `vw`*/;
+/*!50001 CREATE ALGORITHM=UNDEFINED */
+/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */
+/*!50001 VIEW `vw` AS select `t`.`id` AS `id`,`t`.`v` AS `v` from `t` */;
+CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `vw2` AS select 1 AS `one`;
+INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
+";
+        let got = rewrite_mysql_definers(dump, &apply);
+
+        // Every object's OWN definer is re-pointed — including the PLAIN-line routine headers (this is
+        // the case the old `/*!`-only matcher MISSED → ERROR 1227 on the live path).
+        for needle in [
+            "CREATE DEFINER=`brexp_apply_deadbeef`@`%` PROCEDURE `addrow`",
+            "CREATE DEFINER=`brexp_apply_deadbeef`@`%` FUNCTION `dbl`",
+            "/*!50017 DEFINER=`brexp_apply_deadbeef`@`%`*/ /*!50003 TRIGGER `trg` ",
+            "/*!50017 DEFINER=`brexp_apply_deadbeef`@`%`*/ /*!50003 TRIGGER `trg2` ",
+            "/*!50117 DEFINER=`brexp_apply_deadbeef`@`%`*/ /*!50106 EVENT `ev`",
+            "/*!50013 DEFINER=`brexp_apply_deadbeef`@`%` SQL SECURITY DEFINER */",
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`brexp_apply_deadbeef`@`%` SQL SECURITY DEFINER VIEW `vw2`",
+        ] {
+            assert!(
+                got.contains(needle),
+                "object definer not re-pointed: {needle}\n--- in ---\n{got}"
+            );
+        }
+        // No object definer `root@%` survives.
+        assert!(
+            !got.contains("DEFINER=`root`@`%`"),
+            "an object definer was left un-re-pointed:\n{got}"
+        );
+        // The 7 structural object definers are re-pointed; the 2 NON-object "DEFINER=" texts
+        // (the trigger-body string literal + the INSERT data line) are UNTOUCHED (`evil@host` stays,
+        // never rewritten to the apply user).
+        assert_eq!(
+            got.matches("DEFINER=`brexp_apply_deadbeef`@`%`").count(),
+            7,
+            "exactly the 7 object headers re-pointed:\n{got}"
+        );
+        assert_eq!(
+            got.matches("DEFINER=`evil`@`host`").count(),
+            2,
+            "the two DEFINER= texts inside a body/string literal are left byte-for-byte:\n{got}"
+        );
+        // The INSERT data line is byte-identical.
+        assert!(
+            got.contains(
+                "INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');"
+            ),
+            "the INSERT data line must be untouched:\n{got}"
+        );
+
+        // Edge cases on single lines.
+        // A doubled-backtick account name parses as one identifier (not a premature close).
+        let weird = "/*!50017 DEFINER=`we``ird`@`%`*/ /*!50003 TRIGGER `t` */;;\n";
+        assert!(
+            rewrite_mysql_definers(weird, &apply).contains("DEFINER=`brexp_apply_deadbeef`@`%`"),
+            "a doubled-backtick definer account is parsed + re-pointed"
+        );
+        // STRIP removes the clause (and one trailing space) for both forms.
+        let proc1 = "CREATE DEFINER=`root`@`%` PROCEDURE `p`() SELECT 1;\n";
+        let stripped = rewrite_mysql_definers(proc1, &MysqlDefinerTarget::Strip);
+        assert_eq!(
+            stripped, "CREATE PROCEDURE `p`() SELECT 1;\n",
+            "strip collapses `CREATE DEFINER=… PROCEDURE` to `CREATE PROCEDURE` with no double space"
+        );
+        let trig1 = "/*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `t` */;;\n";
+        assert!(
+            rewrite_mysql_definers(trig1, &MysqlDefinerTarget::Strip).contains("/*!50017 */"),
+            "strip collapses a `/*!…*/` definer comment to an empty version comment"
+        );
+        // A re-point target's own backtick is doubled in the emitted identifier.
+        let role = MysqlDefinerTarget::Account("ro`le".to_string());
+        assert!(
+            rewrite_mysql_definers(proc1, &role).contains("DEFINER=`ro``le`@`%`"),
+            "a re-point target's backtick is doubled in the emitted identifier"
+        );
+    }
+
+    /// SECURITY: the attacker-controlled VIEW-name validator (`is_safe_mysql_object_name`) that gates
+    /// the by-name view capture `mysqldump` run as the admin. It MUST reject the argument-injection
+    /// vectors (a leading `-`: `--all-databases` dumps every tenant, `--host=…` redirects the
+    /// superuser credential) and control characters, while accepting legitimate identifiers (incl.
+    /// unicode). Mutation proof: drop the `!starts_with('-')` guard and the injection names pass.
+    #[test]
+    fn mysql_view_name_validation_rejects_argv_injection() {
+        // REJECTED: the argv-injection view names.
+        for bad in [
+            "--all-databases",
+            "--host=attacker-listener",
+            "-anything",
+            "",
+            "has space",
+            "semi;colon",
+            "name`tick",
+            "quote'd",
+            "dot.name",
+            "new\nline",
+            "ctrl\u{0007}bell",
+        ] {
+            assert!(
+                !is_safe_mysql_object_name(bad),
+                "must reject unsafe view name {bad:?}"
+            );
+        }
+        // ACCEPTED: legitimate identifiers, including `_`/`$`/digits and non-ASCII (unicode).
+        for ok in [
+            "v_sales_2026",
+            "ViewName",
+            "view$1",
+            "_underscore",
+            "représentant",
+            "台帳",
+        ] {
+            assert!(
+                is_safe_mysql_object_name(ok),
+                "must accept legitimate view name {ok:?}"
+            );
+        }
+    }
+
+    /// The EXPORT-side framing decision behind `plan_export` (the pure complement of the import-side
+    /// `sidecar_managed_apply`): a managed member is CHUNKED iff managed AND ShadowSwap AND not-Shared.
+    /// Pins that `project sync` (ShadowSwap) frames a DEDICATED managed DB chunked (→ the atomic
+    /// chunked shadow) and a SHARED one sidecar (→ `pg_sidecar_shadow_restore`), while an Overlay or
+    /// external binding is always sidecar. `plan_export` itself needs a live DB (version-detect), so
+    /// this fixes the decision the `*_live` gate then exercises end-to-end.
+    #[test]
+    fn managed_member_framing_follows_shadow_swap_and_tenancy() {
+        use ManagedRestore::{Overlay, ShadowSwap};
+        // Dedicated managed + ShadowSwap → CHUNKED (streamed dump → atomic shadow). The sync case.
+        assert!(managed_member_chunked(true, ShadowSwap, false));
+        // Shared managed + ShadowSwap → SIDECAR (reaches the shadow via pg_sidecar_shadow_restore).
+        assert!(!managed_member_chunked(true, ShadowSwap, true));
+        // Managed + Overlay → SIDECAR (the refused/direct-overlay path), dedicated or Shared.
+        assert!(!managed_member_chunked(true, Overlay, false));
+        assert!(!managed_member_chunked(true, Overlay, true));
+        // External (not managed) → always SIDECAR (we never CREATE/RENAME/DROP on the operator's db).
+        assert!(!managed_member_chunked(false, ShadowSwap, false));
+        assert!(!managed_member_chunked(false, Overlay, false));
+    }
+
+    /// The legacy `data_only` wire bool maps, via [`BundleHead`], to exactly the pre-split coupling:
+    /// `true → DataPlane + Overlay`, `false → Full + ShadowSwap`. This is what keeps a pre-split
+    /// bundle (and every legacy caller) behaving UNCHANGED after the overload was split, and what
+    /// makes the `sidecar_managed_apply` boundary above equivalent to the old `(managed × data_only)` one
+    /// for any bundle that did NOT ask for the new `DataPlane + ShadowSwap` combination.
+    #[test]
+    fn bundle_head_from_bool_reproduces_the_legacy_coupling() {
+        let data_only_head = BundleHead::from(true);
+        assert_eq!(data_only_head.scope, BundleScope::DataPlane);
+        assert_eq!(data_only_head.managed_restore, ManagedRestore::Overlay);
+        let full_head = BundleHead::from(false);
+        assert_eq!(full_head.scope, BundleScope::Full);
+        assert_eq!(full_head.managed_restore, ManagedRestore::ShadowSwap);
+        // A managed pg under the legacy coupling: data_only → refuse; full → shadow+swap. Identical
+        // to the pre-split boundary, so nothing that did not opt into the new combination changes.
+        assert_eq!(
+            sidecar_managed_apply(true, BundleHead::from(true).managed_restore),
+            SidecarManagedApply::RefuseManagedDataOnly
+        );
+        assert_eq!(
+            sidecar_managed_apply(true, BundleHead::from(false).managed_restore),
+            SidecarManagedApply::ManagedShadowSwap
+        );
     }
 
     /// The SHARED-shadow restore-window closer's terminate-sweep SQL composes correctly: it targets
@@ -10065,7 +11845,8 @@ mod tests {
             &drv,
             "acme",
             &ExportOptions {
-                data_only: false,
+                scope: boatramp_core::project_export::BundleScope::Full,
+                managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                 ..Default::default()
             },
         )
@@ -10083,7 +11864,8 @@ mod tests {
             &drv,
             "acme",
             &ExportOptions {
-                data_only: true,
+                scope: boatramp_core::project_export::BundleScope::DataPlane,
+                managed_restore: boatramp_core::project_export::ManagedRestore::Overlay,
                 ..Default::default()
             },
         )
@@ -10142,7 +11924,8 @@ mod tests {
             &drv,
             "acme",
             &ExportOptions {
-                data_only: false,
+                scope: boatramp_core::project_export::BundleScope::Full,
+                managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                 include_identity: true,
                 transport_key: Some(pass.clone()),
                 delta: None,
@@ -10195,7 +11978,8 @@ mod tests {
                 &drv,
                 "acme",
                 &ExportOptions {
-                    data_only: true,
+                    scope: boatramp_core::project_export::BundleScope::DataPlane,
+                    managed_restore: boatramp_core::project_export::ManagedRestore::Overlay,
                     include_identity: true,
                     transport_key: Some(pass.clone()),
                     delta: None,
@@ -10210,7 +11994,8 @@ mod tests {
                 &drv,
                 "acme",
                 &ExportOptions {
-                    data_only: false,
+                    scope: boatramp_core::project_export::BundleScope::Full,
+                    managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                     include_identity: true,
                     transport_key: None,
                     delta: None,
@@ -10226,7 +12011,8 @@ mod tests {
                 &vault,
                 "acme",
                 &ExportOptions {
-                    data_only: false,
+                    scope: boatramp_core::project_export::BundleScope::Full,
+                    managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                     include_identity: true,
                     transport_key: Some(pass.clone()),
                     delta: None,
@@ -10292,7 +12078,8 @@ mod tests {
             &src,
             "acme",
             &ExportOptions {
-                data_only: false,
+                scope: boatramp_core::project_export::BundleScope::Full,
+                managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
                 include_identity: true,
                 transport_key: Some(pass.clone()),
                 delta: None,
@@ -10513,7 +12300,8 @@ mod tests {
             &src,
             "acme",
             &ExportOptions {
-                data_only: true,
+                scope: boatramp_core::project_export::BundleScope::DataPlane,
+                managed_restore: boatramp_core::project_export::ManagedRestore::Overlay,
                 ..Default::default()
             },
         )
@@ -11903,7 +13691,7 @@ mod tests {
         let r = drv
             .restore_member(
                 "acme",
-                false,
+                BundleHead::from(false),
                 "acme",
                 &spec,
                 &temp,

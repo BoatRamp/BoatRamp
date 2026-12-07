@@ -29,9 +29,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use boatramp_core::Storage;
 use boatramp_core::compute::{
-    Artifact, BackendError, Capabilities, ComputeBackend, ComputeSpec, Endpoint, Health, Instance,
-    InstanceHandle, IsolationClass, LaunchRequest, RootSource, Scheme, Snapshot, VolumeRef,
-    compute_instance_id,
+    Artifact, BackendError, Capabilities, ComputeBackend, ComputeSpec, ContentStageLocks, Endpoint,
+    Health, Instance, InstanceHandle, IsolationClass, LaunchRequest, RootSource, RootSourceKind,
+    Scheme, Snapshot, SourceSupport, VolumeRef, compute_instance_id,
 };
 use boatramp_core::ipam::{IpAuthority, IpPool};
 use boatramp_core::registry_auth::RegistryAuth;
@@ -162,6 +162,11 @@ pub struct VzBackend {
     verifier: Arc<dyn KernelVerifier>,
     /// Whether a spec's `writable_root` is honored (single-tenant posture only).
     writable_root_allowed: bool,
+    /// Per-content staging locks: with the decoupled pull the reconcile loop stages blobs
+    /// concurrently, so every VM racing to stage the one shared kernel (or a shared rootfs) would
+    /// otherwise stream into the same `.tmp` at once. These serialize same-content stagers so
+    /// exactly one streams and the rest reuse the published blob (see [`ContentStageLocks`]).
+    stage_locks: ContentStageLocks,
 }
 
 impl VzBackend {
@@ -188,6 +193,7 @@ impl VzBackend {
             running: Mutex::new(HashMap::new()),
             verifier,
             writable_root_allowed: false,
+            stage_locks: ContentStageLocks::new(),
         })
     }
 
@@ -218,6 +224,18 @@ impl VzBackend {
     ) -> Result<String, BackendError> {
         let dir = self.data_dir.join("compute").join(subdir);
         let dest = dir.join(format!("{hash}{ext}"));
+        // Fast path: an already-staged blob is reused with no lock.
+        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+            return Ok(dest.display().to_string());
+        }
+        // Serialize same-content stagers (the decoupled pull stages concurrently): without this,
+        // N VMs sharing a kernel/rootfs each `File::create` the same `.tmp` and interleave writes
+        // → a corrupt published blob. The winner streams + renames; the rest reuse it.
+        let lock = self
+            .stage_locks
+            .lock_for(&format!("blob:{subdir}:{hash}{ext}"));
+        let _guard = lock.lock().await;
+        // Double-check under the lock: a peer may have published while we waited.
         if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
             return Ok(dest.display().to_string());
         }
@@ -274,6 +292,7 @@ impl VzBackend {
             kernel_path,
             cmdline_override: req.spec.kernel_cmdline.clone(),
             env_cmdline: env_cmdline_fragment(&req.spec.env),
+            tmpfs_cmdline: crate::config::tmpfs_cmdline_fragment(&req.spec.ephemeral_mounts),
             guest_ip: ip.to_string(),
             gateway: self.gateway.clone(),
             writable_root: req.spec.writable_root && self.writable_root_allowed,
@@ -309,10 +328,10 @@ impl ComputeBackend for VzBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
+        Capabilities::new(IsolationClass::VmKvm)
             // A per-container hypervisor VM — the same strong isolation as the KVM
             // backend (satisfies untrusted / multi-tenant workloads).
-            isolation: IsolationClass::VmKvm,
+            //
             // Scale-to-zero: park an idle replica (pause + `saveMachineStateToURL:` +
             // stop) and later wake it (recreate the VM with the SAME stable machine
             // identity + `restoreMachineStateFromURL:` + resume). The resumed guest
@@ -320,15 +339,23 @@ impl ComputeBackend for VzBackend {
             // `snapshot`/`restore` and `tests/vz_live.rs`). The stable
             // `VZGenericMachineIdentifier` is the key: VZ rejects a restore whose
             // identifier differs from the saved VM's.
-            scale_to_zero: true,
+            .with_scale_to_zero(true)
             // Persistent volumes as writable virtio-block images.
-            persistent_volumes: true,
-            max_vcpus: None,
-            max_mem_mib: None,
+            .with_persistent_volumes(true)
+            // Directly scheduled against the node ledger — a preemption participant.
+            .with_preemptible(true)
             // Launches each microVM by re-execing `boatramp __vz-run` (per-VM worker) —
             // incompatible with the serving-process OS sandbox.
-            requires_host_privileged_spawn: true,
-        }
+            .with_requires_host_privileged_spawn(true)
+    }
+
+    fn source_support(&self) -> SourceSupport {
+        // A Virtualization.framework micro-VM boots a prebuilt **rootfs** block image
+        // (`RootSource::Rootfs`); `materialize` rejects an image/tar source and never
+        // pulls from a registry. Rootfs-only, not credential-capable.
+        SourceSupport::new(vec![RootSourceKind::Rootfs])
+            .with_private_registry_credential(false)
+            .with_primary_source(Some(RootSourceKind::Rootfs))
     }
 
     async fn materialize(
@@ -417,19 +444,15 @@ impl ComputeBackend for VzBackend {
             .expect("running mutex")
             .insert(id, RunningVm { child, ip, cfg });
 
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: req.project.clone(),
-                workload: req.workload.clone(),
-                replica: req.replica,
-                backend_ref: encode_ref(&ip.to_string(), port),
-            },
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: ip.to_string(),
-                port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                req.project.clone(),
+                req.workload.clone(),
+                req.replica,
+                encode_ref(&ip.to_string(), port),
+            ),
+            Endpoint::new(Scheme::Http, ip.to_string(), port),
+        ))
     }
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
@@ -526,12 +549,14 @@ impl ComputeBackend for VzBackend {
                 "worker exited {status} during snapshot"
             )));
         }
-        Ok(Some(Snapshot {
-            project: handle.project.clone(),
-            workload: handle.workload.clone(),
-            replica: handle.replica,
-            data_ref: encode_snap(&stem, &ip.to_string(), port),
-        }))
+        // Same-node only on the macOS VZ backend (no cross-node artifact wired):
+        // `exported` stays at its `false` default — the reconcile never flips it (U14).
+        Ok(Some(Snapshot::new(
+            handle.project.clone(),
+            handle.workload.clone(),
+            handle.replica,
+            encode_snap(&stem, &ip.to_string(), port),
+        )))
     }
 
     /// **Restore** (scale-to-zero wake): read the persisted config, re-reserve the
@@ -580,19 +605,15 @@ impl ComputeBackend for VzBackend {
             },
         );
 
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: snapshot.project.clone(),
-                workload: snapshot.workload.clone(),
-                replica: snapshot.replica,
-                backend_ref: encode_ref(&ip, port),
-            },
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: ip,
-                port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                snapshot.project.clone(),
+                snapshot.workload.clone(),
+                snapshot.replica,
+                encode_ref(&ip, port),
+            ),
+            Endpoint::new(Scheme::Http, ip, port),
+        ))
     }
 }
 
@@ -651,14 +672,11 @@ mod tests {
         // Strong per-VM isolation + persistent volumes + scale-to-zero (the VZ
         // save/restore round-trip is validated live — see `capabilities` and
         // `tests/vz_live.rs`).
-        let caps = Capabilities {
-            isolation: IsolationClass::VmKvm,
-            scale_to_zero: true,
-            persistent_volumes: true,
-            max_vcpus: None,
-            max_mem_mib: None,
-            requires_host_privileged_spawn: true,
-        };
+        let caps = Capabilities::new(IsolationClass::VmKvm)
+            .with_scale_to_zero(true)
+            .with_persistent_volumes(true)
+            .with_preemptible(true)
+            .with_requires_host_privileged_spawn(true);
         assert!(caps.isolation.is_strong());
         assert!(caps.scale_to_zero);
         assert!(caps.persistent_volumes);
@@ -690,6 +708,7 @@ mod tests {
             kernel_path: "/x/vmlinux".into(),
             cmdline_override: None,
             env_cmdline: env_cmdline_fragment(&env),
+            tmpfs_cmdline: String::new(),
             guest_ip: "192.168.64.5".into(),
             gateway: "192.168.64.1".into(),
             writable_root: false,
@@ -707,5 +726,204 @@ mod tests {
         // Round-trips as the single JSON argv element the worker parses.
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<WorkerConfig>(&json).unwrap(), cfg);
+    }
+
+    // --- staging-race fix: `stage_blob` serializes same-content stagers (the decoupled pull
+    //     reconcile loop now stages concurrently; every VM shares the one kernel) ---
+
+    use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, StorageError};
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A `Storage` serving one in-memory blob for every `get`, COUNTING its `get` calls and
+    /// streaming it in two chunks with a yield between — so two concurrent stagers of the SAME
+    /// blob would, absent the per-content lock, both `get` and interleave writes to the shared
+    /// `.tmp` (a corrupt published blob). With the lock, `get` happens exactly once and the loser
+    /// reuses the winner's published blob.
+    #[derive(Clone)]
+    struct CountingStorage {
+        blob: Vec<u8>,
+        gets: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for CountingStorage {
+        async fn get(&self, _key: &str) -> Result<GetObject, StorageError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let half = self.blob.len() / 2;
+            let first = Bytes::copy_from_slice(&self.blob[..half]);
+            let second = Bytes::copy_from_slice(&self.blob[half..]);
+            let body: ByteStream = Box::pin(futures::stream::unfold(0u8, move |step| {
+                let (first, second) = (first.clone(), second.clone());
+                async move {
+                    match step {
+                        0 => Some((Ok(first), 1u8)),
+                        1 => {
+                            tokio::task::yield_now().await;
+                            Some((Ok(second), 2u8))
+                        }
+                        _ => None,
+                    }
+                }
+            }));
+            Ok(GetObject {
+                meta: ObjectMeta {
+                    key: String::new(),
+                    size: Some(self.blob.len() as u64),
+                    content_type: None,
+                    etag: None,
+                },
+                body,
+            })
+        }
+        async fn get_range(
+            &self,
+            _: &str,
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<GetObject, StorageError> {
+            Err(StorageError::unsupported("range"))
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: ByteStream,
+            _: PutMeta,
+        ) -> Result<ObjectMeta, StorageError> {
+            Err(StorageError::unsupported("put"))
+        }
+        async fn head(&self, _: &str) -> Result<ObjectMeta, StorageError> {
+            Err(StorageError::NotFound(String::new()))
+        }
+        async fn delete(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn stage_test_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "boatramp-vztest-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn stage_backend(storage: Arc<dyn Storage>, data_dir: PathBuf) -> Arc<VzBackend> {
+        Arc::new(
+            VzBackend::new(
+                storage,
+                PathBuf::from("/proc/self/exe"),
+                data_dir,
+                "192.168.64.0/24",
+                Arc::new(crate::AllowAnyKernel),
+            )
+            .expect("backend"),
+        )
+    }
+
+    /// Two concurrent stagers of the SAME blob stage it exactly ONCE and the other reuses the
+    /// published blob — no ENOENT-rename, no corruption, no spurious failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_stage_blob_of_same_content_stages_once_and_reuses() {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let blob = vec![7u8; 4096];
+        let storage = Arc::new(CountingStorage {
+            blob: blob.clone(),
+            gets: gets.clone(),
+        });
+        let data_dir = stage_test_dir("same");
+        let backend = stage_backend(storage, data_dir.clone());
+        let hash = "a".repeat(64);
+
+        let (b1, b2, h1, h2) = (backend.clone(), backend.clone(), hash.clone(), hash.clone());
+        let t1 = tokio::spawn(async move { b1.stage_blob(&h1, "rootfs", ".ext4").await });
+        let t2 = tokio::spawn(async move { b2.stage_blob(&h2, "rootfs", ".ext4").await });
+        let d1 = t1
+            .await
+            .unwrap()
+            .expect("stager 1 did not fail (no ENOENT race)");
+        let d2 = t2
+            .await
+            .unwrap()
+            .expect("stager 2 did not fail (no ENOENT race)");
+
+        assert_eq!(d1, d2, "both stagers resolve to the SAME published blob");
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            1,
+            "the blob was fetched + staged exactly ONCE (same-content de-dupe at the fs layer)",
+        );
+        assert_eq!(
+            std::fs::read(&d1).unwrap(),
+            blob,
+            "the published blob is intact (no interleaved concurrent writes)",
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Different-content stagers run in PARALLEL — the lock is per content key, never global —
+    /// so each stages its own blob (two fetches, two distinct published paths).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_stage_blob_of_different_content_runs_in_parallel() {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let storage = Arc::new(CountingStorage {
+            blob: vec![3u8; 2048],
+            gets: gets.clone(),
+        });
+        let data_dir = stage_test_dir("diff");
+        let backend = stage_backend(storage, data_dir.clone());
+
+        let (b1, b2) = (backend.clone(), backend.clone());
+        let (h1, h2) = ("a".repeat(64), "b".repeat(64));
+        let t1 = tokio::spawn(async move { b1.stage_blob(&h1, "rootfs", ".ext4").await });
+        let t2 = tokio::spawn(async move { b2.stage_blob(&h2, "rootfs", ".ext4").await });
+        let d1 = t1.await.unwrap().expect("stage 1");
+        let d2 = t2.await.unwrap().expect("stage 2");
+
+        assert_ne!(d1, d2, "different content → different published paths");
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            2,
+            "different content keys stage independently (per-content lock, not a global one)",
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// An already-published blob is reused via the fast path with NO fetch (the warm steady
+    /// state and the no-remove-of-a-ready-artifact-in-use guarantee: a reader is never disrupted).
+    #[tokio::test]
+    async fn stage_blob_reuses_a_published_blob_without_refetching() {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let blob = vec![9u8; 1024];
+        let storage = Arc::new(CountingStorage {
+            blob: blob.clone(),
+            gets: gets.clone(),
+        });
+        let data_dir = stage_test_dir("reuse");
+        let backend = stage_backend(storage, data_dir.clone());
+        let hash = "c".repeat(64);
+
+        let first = backend.stage_blob(&hash, "rootfs", ".ext4").await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        // Second call: fast-path reuse, no refetch, no touch of the published file.
+        let second = backend.stage_blob(&hash, "rootfs", ".ext4").await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            1,
+            "reused — not refetched or re-published"
+        );
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            blob,
+            "published blob untouched"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

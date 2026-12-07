@@ -188,6 +188,91 @@ Two requirements make this safe and durable:
   keep accepting the same credential. See
   [persistent volumes](./compute.md).
 
+### Serving posture — `serve_as` (shared + `rls_session` Postgres)
+
+For a **`tenant: shared`** managed-**Postgres** binding with **`rls_session`**, boatramp mints a
+per-tenant *owner* role (which owns the schema + runs migrations) distinct from the per-tenant
+*runtime* role a request is served by. The optional `serve_as` knob declares **which identity serves
+a request**, and — mechanically — whether boatramp installs the `FORCE ROW LEVEL SECURITY` trigger:
+
+```ron
+"app": (
+    kind: "postgres",
+    compute: "pg",
+    database: "app",
+    user: "postgres",            // the shared server's superuser (runs provisioning DDL)
+    tenant: "shared", tenant_scope: "project",
+    rls_session: true, tenant_guc: "app.tenant_id",
+    serve_as: "non-owner",       // the default — may be omitted
+),
+```
+
+- **`serve_as: "non-owner"` (the default, the safe posture)** — the serving DSN authenticates as the
+  per-tenant **non-owner** runtime role. PostgreSQL enforces a plain `ENABLE ROW LEVEL SECURITY`
+  table against a non-owner, so your RLS holds **with no `FORCE`**. No FORCE trigger is installed.
+  This is the right choice for an RLS-aware app — serving as your own table owner would silently
+  **bypass** your `ENABLE`-only policies.
+- **`serve_as: "owner"`** — the serving DSN authenticates **as the per-tenant owner role**
+  (operate-as-owner, so one DSN can auto-migrate its own schema). Because `ENABLE` does *not* bind a
+  table's owner, boatramp installs the **FORCE-on-ENABLE** event trigger for this binding, so RLS
+  binds the owner too. Choose it only for a self-migrating app that must own its schema on its
+  serving DSN.
+
+The invariant **owner-serving ⟺ `FORCE` present** is enforced **fail-closed** in two coupled places:
+the serving-path guard refuses an owner serving role unless this binding declared `serve_as: "owner"`
+(the posture that installs `FORCE`); and, because the FORCE-on-ENABLE trigger only upgrades tables
+created/altered *after* it is installed, the owner-posture **provision** additionally FORCE-sweeps
+every pre-existing `ENABLE`-only table and refuses if any table is still `ENABLE`-but-not-`FORCE` —
+so `FORCE` is actually live (not merely posture-declared) before the owner is ever served, even after
+a posture flip onto a populated database or a cross-posture clone. `serve_as` is **ignored** outside the shared + `rls_session` +
+Postgres cell (a `tenant: single`/dedicated binding has no owner/non-owner choice — see the next
+section; the reserved `default` tenant on a shared server serves as its plain user; MySQL has no
+owner/runtime split). The migration/DDL identity
+(`migration_url_env`, `{{sql.migration_dsn}}`) is always the owner role, regardless of `serve_as`.
+
+### Non-superuser RLS on a superuser-owned cell — `rls_session` on `tenant: single` or `Shared` + default
+
+Some managed-Postgres cells have a database owned by the **bootstrap superuser** (`POSTGRES_USER`)
+with no per-tenant owner/runtime role split: a **`tenant: single`** dedicated container (any tenant),
+and the reserved **`Shared` + default** tenant (the shared server's own init database). By default the
+runtime is served as that superuser, which — like any superuser — **bypasses row-level security**, so
+an app's own `FORCE ROW LEVEL SECURITY` is silently un-enforced. Set **`rls_session: true`** on the
+binding to opt into capability parity with the shared non-owner posture: boatramp provisions a **stable
+non-superuser app role** and serves the runtime as it instead.
+
+```ron
+"app": (
+    kind: "postgres",
+    compute: "pg",
+    database: "app",
+    user: "postgres",            // the dedicated container's bootstrap superuser
+    tenant: "single", tenant_scope: "project",
+    rls_session: true, tenant_guc: "app.tenant_id",   // ← opt in: serve as a non-superuser app role
+),
+```
+
+- The superuser still **owns the schema** and runs migrations (the migration DSN,
+  `{{sql.migration_dsn}}`, stays the superuser); the provisioned app role **owns nothing** — it gets
+  only `GRANT` + default privileges, so it is a non-owner a plain `ENABLE ROW LEVEL SECURITY` table
+  binds. Your app's RLS is now **load-bearing** on the serving DSN.
+- The role is **stable** (one per database, not per-replica), so it sidesteps object-ownership
+  orphaning; its credential is sealed under its own key, never the superuser's. On a shared server it
+  is a cluster role confined to its own (default-tenant) database.
+- On a **`Shared`** server this layers on top of the **structural cross-tenant isolation** (the host
+  injects the tenant predicate and scopes each tenant to its own database — see
+  [tenant isolation](./tenant-isolation.md)); that boundary is unchanged and still applies to the
+  non-superuser role. The opt-in only *adds* enforcement of the app's **own** RLS.
+- **Default off:** an un-opted binding is unchanged — it serves as the superuser with no RLS
+  enforcement. When opted in, boatramp **refuses fail-closed** if the resolved runtime role is still a
+  superuser / `BYPASSRLS`, so an app can never silently believe it has RLS while served by a superuser.
+  (`serve_as` is not consulted — a superuser-owned cell always serves the non-superuser app role. A
+  `Shared` *non-default* tenant is a different cell: it already serves a per-tenant non-owner role.)
+- **Adopting it on a database that already exists:** turning `rls_session` on for a managed Postgres
+  that was already provisioned without it just works — flip it in the manifest and `apply`. The app
+  role is created **in place** on the existing database on the next reconcile (no restart, same data
+  volume, base credential untouched); until it exists the binding fails closed rather than serving as
+  the superuser. See [Adopt `rls_session` on a database that already exists](./managed-databases.md#adopt-rls_session-on-a-database-that-already-exists).
+
 ## Typed queries with the `orm` builder
 
 The `orm` binding is a **typed, injection-safe, tenant-scoped query builder** over the
@@ -207,9 +292,9 @@ portable function set; `RETURNING`; `ON CONFLICT` upserts; `UNION`; `CASE` (and 
 extract, a bound-key `->>`, and jsonb `||` merge; a narrow correlated roll-up
 (`related-aggregate`), a narrow scalar subquery, and an `IN`-subquery (all single-named-table,
 behind the `orm-subquery` capability); `INSERT … SELECT`; pgvector distance/`ORDER BY`
-nearest-neighbour (the experimental `orm-vector` capability, Postgres-only); and an **own-vs-base
-preference** for base-vs-override reads — `own_first()` / `is_own()` (the experimental `orm-own-pref`
-capability, see below). Every value is a bound parameter and every
+nearest-neighbour (the `orm-vector` capability — cosine `<=>` / L2 `<->`, Postgres-only); and an
+**own-vs-base preference** for base-vs-override reads — `own_first()` / `is_own()` (the experimental
+`orm-own-pref` capability, see below). Every value is a bound parameter and every
 identifier is validated, so a query **cannot** construct an injection; an unbounded `UPDATE`/`DELETE`
 (no filter, no tenant scope) is refused. Reach for raw `sql` only for what the builder still doesn't
 model — CTEs, window functions, open/free-form nested subqueries.
@@ -261,6 +346,55 @@ upserts, `RETURNING`, JSON, subqueries, `UNION`, `CASE`, expressions, `own_first
 See the [boatramp.cfg schema](../reference/boatramp-cfg.md#external-sql-databases)
 for the full field list and [Cargo features](../reference/features.md) for the
 build features.
+
+## Transactions: one per invocation, and when they commit
+
+Each invocation gets **one transaction per database** it opens, begun lazily on the first
+statement and closed by the host when the guest is done — you never `BEGIN`/`COMMIT` yourself.
+A database you never open starts no transaction. The `sql` and `orm` bindings share the *same*
+transaction for a given name, so you can mix them freely.
+
+**When the transaction commits depends on the handler kind — and the difference is deliberate:**
+
+- A **`wasi:http` handler** has no application-level outcome channel (it only produces a response),
+  so its SQL **commits whenever the guest does not trap**. A handler that returns a `500` (or any
+  status) *still commits* its writes. To abort the writes, **trap** (panic / `unreachable`).
+- A **messaging consumer** (and the **session** and **tcp-connection** handlers) returns
+  `result<_, error>`, so its SQL **commits only when `handle` returns `ok`**. Returning a non-`ok`
+  result — or trapping — **rolls back every SQL write and redelivers** the message (eventually
+  dead-lettering it after the max attempts). This is the natural way for a consumer to say "I could
+  not process this, try again": the transaction abort and the redelivery are the same decision.
+
+So a consumer that writes rows and then returns an error leaves **no rows behind** — plan your
+idempotency around redelivery, not around partial writes. **This "no rows behind" guarantee is the
+guest-`Err` rollback case only** — see the at-least-once caveat below for what a *commit failure*
+redelivers.
+
+**If a commit itself fails** (the backend rejected or dropped it at commit time), the write is
+lost — boatramp never hides this. The failure is logged at `ERROR`, counted on the component's
+`commit_failed` stat (watch it: every nonzero value is a lost write), and for a consumer / session /
+tcp handler the invocation is **failed** so the message redelivers rather than being acked as done.
+The one case it cannot fully recover is a `wasi:http` handler whose response head is already on the
+wire when the commit fails — there the `200` cannot be un-sent, so the failure is logged and metered
+but the client may have seen success. Keep commit-critical work on the consumer path when you need
+that guarantee.
+
+> **At-least-once on a commit failure — it can double-apply.** The rollback-on-`Err` path above
+> leaves no rows behind, but a redelivery caused by a *commit failure* is **at-least-once** and can
+> **apply the same write twice**. Two cases:
+>
+> - **Multiple databases in one invocation.** `finalize` commits each database **independently —
+>   there is no two-phase commit** across them. If the invocation opened DB-A *and* DB-B, DB-A's
+>   commit succeeds, and then DB-B's commit fails, the invocation is failed and the message
+>   redelivers — re-running the handler and **re-applying DB-A's already-committed write**.
+> - **Commit ambiguity.** A commit can land on the server yet report an error back to the host (a
+>   connection drop after the backend durably committed, a timeout on the ack). boatramp must treat
+>   that as a failure and redeliver, so the write that *did* land gets applied again.
+>
+> Therefore **idempotency keys or upserts are required** for any consumer that writes to **more than
+> one database** or whose writes are **not naturally idempotent**. Design the handler so a redelivery
+> that re-applies a committed write is a no-op (e.g. `INSERT ... ON CONFLICT DO NOTHING/UPDATE`,
+> keyed on a message/dedup id), not a duplicate row or a double-counted increment.
 
 ## See also
 

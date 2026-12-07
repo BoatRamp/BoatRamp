@@ -245,7 +245,36 @@ tcp-egress = [
 # per-grant binding attach) + the `boatramp-handlers/dns-publish` host binding. Fail-closed by default:
 # the provider source is installed by the top-level crate, so without it every guest call is
 # `access-denied`. Implies `handlers`. Experimental.
-dns-publish = ["handlers", "boatramp-handlers/dns-publish"]
+dns-publish = [
+  "handlers",
+  "boatramp-handlers/dns-publish",
+  # The RUNTIME per-tenant credential factory (cap-req #31) builds the FULL serve-static `boatramp-acme`
+  # adapter set; each adapter is behind its own `boatramp-acme` feature (its client deps are optional).
+  "dep:boatramp-acme",
+  "boatramp-acme/cloudflare",
+  "boatramp-acme/route53",
+  "boatramp-acme/oci",
+  "boatramp-acme/akamai",
+  "boatramp-acme/dnsimple",
+  "boatramp-acme/gcp-dns",
+  "boatramp-acme/azure-dns",
+  "boatramp-acme/digitalocean",
+  "boatramp-acme/hetzner",
+  "boatramp-acme/ns1",
+]
+# Host-mediated guest egress self-register capability (`boatramp:handlers/egress-register`,
+# PLAN-egress-runtime-authz #12, Surface 2): the server writer (validate + lock-atomic overlay RMW via
+# the deploy store) + `maybe_attach` + the `boatramp-handlers/egress-register` host binding. Writes the
+# SAME `handlers.egress_allow` overlay the control-plane `HandlerPolicy·Write` PUT edits. Fail-closed by
+# default (OFF node posture `allow_guest_egress_register`). Implies `handlers`. Experimental.
+egress-register = ["handlers", "boatramp-handlers/egress-register"]
+
+# The durable RUN capability (`boatramp:handlers/run`, PLAN-run-streaming P1): the server-side run
+# ENGINE (`run_stream.rs` — the tenancy-fenced per-run topic, the `seq` allocator, the claim pump over
+# the v0.74 consumer-delivery core, cancellation) + the `RunStore` seam adapter + `maybe_attach` grant,
+# plus the `boatramp-handlers/run-streaming` host binding. Fail-closed by default (OFF node posture
+# `allow_guest_run_streaming`). Implies `handlers`. Experimental.
+run-streaming = ["handlers", "boatramp-handlers/run-streaming"]
 
 # DNS-TXT domain ownership verification. Pulls a resolver (hickory)
 # for the public-DNS TXT lookup; off by default so the lean build verifies via
@@ -266,19 +295,19 @@ compression = ["dep:async-compression"]
 # HTTP/3 (QUIC) serving: a third listener transport feeding
 # the same router. Pulls quinn + h3; off by default. The QUIC handshake is
 # exercised only in live testing (no in-process round-trip).
-http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:tower"]
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:tower", "dep:rand_chacha"]
 
 # External token signer backends: the control-plane root key
-# lives outside the process (KMS/HSM/Vault). The REST backends (Vault/GCP/Azure)
-# reuse the in-tree `reqwest`; AWS pulls the KMS SDK; PKCS#11 pulls `cryptoki`.
-# All off by default (the `local` in-process signer needs no feature). The
-# request/response + signature-format logic is unit-tested; the live round-trip
-# is exercised only in integration testing.
-signer-vault = []
-signer-gcp = []
-signer-azure = []
-signer-aws = ["dep:aws-config", "dep:aws-sdk-kms"]
-signer-pkcs11 = ["dep:cryptoki"]
+# lives outside the process (KMS/HSM/Vault). The backends themselves live in the
+# standalone `boatramp-signer` crate (extracted v0.62.0); these features forward
+# one-to-one to it, so a caller's `--features signer-<x>` set is unchanged and the
+# `boatramp_server::signer::*` re-export carries the same types. All off by default
+# (the `local` in-process signer needs no feature).
+signer-vault = ["boatramp-signer/signer-vault"]
+signer-gcp = ["boatramp-signer/signer-gcp"]
+signer-azure = ["boatramp-signer/signer-azure"]
+signer-aws = ["boatramp-signer/signer-aws"]
+signer-pkcs11 = ["boatramp-signer/signer-pkcs11"]
 
 # The embedded web management console: bake the `boatramp-console` Wasm SPA
 # (its built `dist/`) into the binary via `include_dir` and serve it, when the
@@ -315,6 +344,11 @@ rmcp = { version = "1.2", features = [
 # for the server (it is the native binary's auth; `boatramp-core` keeps it opt-in
 # for library/wasm cleanliness).
 boatramp-core = { workspace = true, features = ["authz"] }
+# External KMS/HSM/Vault token-signer backends (extracted v0.62.0). Non-optional: the
+# server always re-exports `SignerConfig`/`build_signer`/`SignerError` at
+# `boatramp_server::signer::*`; the per-backend `signer-*` features forward into it, so a
+# lean build pulls only the crate's `boatramp-core` + `thiserror`, no heavy SDK.
+boatramp-signer = { workspace = true }
 # The hand-rolled HTTP serving stack (h1 loop + h2 mux driver + connection upgrade):
 # *the* serving path, replacing hyper/axum_server. Non-optional. A first-party,
 # published workspace member (its HPACK codec is our own — no external HPACK crate).
@@ -413,6 +447,13 @@ tokio-util = { workspace = true, features = ["io", "compat"] }
 quinn = { version = "0.11", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
+# Per-node routable QUIC Connection-ID generator (PLAN-anycast AC-3, security-review F2): a
+# ChaCha20 CSPRNG seeded ONCE (from `getrandom`) at generator construction fills the 7 random
+# CID bytes, so there is no per-CID `getrandom` syscall and never an all-zero fallback tail (which
+# would collide CIDs and corrupt Anycast routing). Default features only (`std`) — we seed via the
+# crate's existing `getrandom` and `from_seed`, so the `os_rng` feature is unneeded. Already in the
+# tree (resolved to 0.9.0 via `rand`/proptest); `http3`-gated, so a non-H3 build pulls nothing.
+rand_chacha = { version = "0.9", optional = true }
 # rustls is a base dep (the gateway's `wss` upstream upgrade needs a TLS client, HS-2);
 # it is already compiled in the base build via reqwest, so this adds negligible weight.
 # The `http3` feature reuses it for the QUIC crypto config.
@@ -440,14 +481,10 @@ thiserror.workspace = true
 async-graphql-parser = { version = "7", optional = true }
 async-graphql-value = { version = "7", optional = true }
 
-# External signer backends (optional). AWS KMS reuses the workspace `aws-config`
-# (already in the tree for s3) + the KMS SDK; PKCS#11 uses `cryptoki` (a thin,
-# audited binding). Vault/GCP/Azure are REST over the in-tree `reqwest`.
+# External signer backends live in the `boatramp-signer` crate; the heavy KMS/HSM
+# SDKs (`aws-sdk-kms`, `cryptoki`) moved there with them. `aws-config` stays here —
+# it is shared with the M4 AWS blob-upload minter below (enabled by `blob-upload-aws`).
 aws-config = { workspace = true, optional = true }
-aws-sdk-kms = { version = "1", features = [
-  "behavior-version-latest",
-], optional = true }
-cryptoki = { version = "0.12", optional = true }
 
 # The M4 cloud blob-upload minters (feature-gated). AWS reuses the workspace aws-config +
 # the STS SDK for session-policy brokering + aws-sdk-s3 for the presigned-PUT shape. GCS uses
@@ -480,6 +517,12 @@ time = { version = "0.3", default-features = false, features = [
 ], optional = true }
 
 boatramp-handlers = { workspace = true, optional = true }
+# The `boatramp-acme` DNS adapters (Cloudflare / DigitalOcean / Hetzner / NS1) the RUNTIME per-tenant
+# `dns-publish` credential factory builds (cap-req #31). OPTIONAL + tied to the `dns-publish` feature,
+# so a lean (no-dns-publish) build never pulls it (it is already in the graph transitively via
+# `boatramp-handlers` when `dns-publish` is on, so this adds no new crate). Also a dev-dependency below
+# (the serve-wiring gate uses it unconditionally in tests).
+boatramp-acme = { workspace = true, optional = true }
 # Byte buffers for the serving path (multipart/byteranges part headers) + the
 # handler/gateway body plumbing.
 bytes.workspace = true
@@ -502,6 +545,10 @@ tower-service = "0.3"
 chrono = { version = "0.4", default-features = false, features = [
   "clock",
 ], optional = true }
+# The gateway `buffer_requests` forward path (proxy.rs) spills a length-unknown request body to a
+# per-request UNNAMED temp file (`tempfile::tempfile_in`, unlinked at creation) to bound memory
+# before forwarding it with a Content-Length — see `buffer_body_to_length_in`.
+tempfile = "3"
 
 # The whole-process OS sandbox (`sandbox` feature): Linux-only crates, so they live in the
 # `cfg(target_os = "linux")` table and are `optional` (pulled in by the `sandbox` feature). On a
@@ -545,12 +592,6 @@ proptest = "1"
 # Emits federation SDL exactly as a live subgraph's `_service { sdl }` does, so the
 # composer is tested against real federation-v2 SDL — not only synthetic fixtures.
 async-graphql = { version = "7" }
-# P-256 for the signer backends' unit tests (building SPKI/DER fixtures). Already
-# in the tree via `boatramp-core[authz]`; exposing it directly is cheap. The
-# `getrandom` feature enables the `Generate` trait's `SigningKey::generate()`, used
-# for the fixture keys (the RustCrypto-0.14 replacement for `random(&mut OsRng)`), so
-# no direct rand_core dep is needed.
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem", "getrandom"] }
 # Ed25519 for signing a test app-token the GraphQL data connector verifies via a JWKS
 # (already in the tree via `boatramp-core[authz]`). Deterministic key, no keygen rng.
 ed25519-dalek = { version = "2" }
@@ -577,9 +618,8 @@ hyper = { workspace = true, features = ["server", "http1"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = [
   "connect",
 ] }
-# The `blob_drain::gate` battery (feature `blob-drain-gate-mutation`) drives a real DeployStore over
-# a `FallbackStorage(primary=fs, secondary=fs)` in scratch directories.
-tempfile = "3"
+# (`tempfile` — used by the `blob_drain::gate` battery over a `FallbackStorage(primary=fs,
+# secondary=fs)` in scratch directories — is now a normal dependency, see `[dependencies]`.)
 # Serialize the MF-3/MF-4 authz gates: they set/clear the process-global `BOATRAMP_KVSQL_MUTATION`
 # env var, so they must not run concurrently with each other (or the clean-path gates). Mirrors the
 # WS4 `boatramp-core` shared-mode gate serialization.

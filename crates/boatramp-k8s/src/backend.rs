@@ -17,7 +17,8 @@ use boatramp_core::compute::ComputeSpec;
 use boatramp_core::compute::RootSource;
 use boatramp_core::compute::{
     Artifact, BackendError, Capabilities, ComputeBackend, Endpoint, ExecOutput, Health, Instance,
-    InstanceHandle, IsolationClass, LaunchRequest, Scheme, VolumeInfo,
+    InstanceHandle, IsolationClass, LaunchRequest, RootSourceKind, Scheme, SourceSupport,
+    VolumeInfo,
 };
 use boatramp_core::registry_auth::RegistryAuth;
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
@@ -186,6 +187,12 @@ impl KubernetesBackend {
             storage_class: self.storage_class.clone(),
             image_pull_secret: self.image_pull_secret.clone(),
             strict: self.strict,
+            // Map the workload's operator priority class to a native k8s PriorityClass,
+            // delegating preemption to the cluster scheduler.
+            priority_class_name: req
+                .priority_class
+                .as_deref()
+                .map(crate::plan::k8s_priority_class_name),
         }
     }
 
@@ -294,24 +301,33 @@ impl ComputeBackend for KubernetesBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            // A pod is shared-kernel — classified like native-container / docker. The
-            // `require_strong_isolation` posture excludes it exactly as it excludes those.
-            isolation: IsolationClass::Container,
-            // No scale-to-zero parking: a managed DB / stateful pod is not snapshotted +
-            // stopped on idle (the trait's `snapshot`/`restore` stay unsupported). The
-            // CSI VolumeSnapshot support is a DATA backup/clone primitive
-            // (`snapshot_volume`/`restore_volume`), distinct from compute scale-to-zero.
-            scale_to_zero: false,
-            // The data volume is a PVC on a CSI/storage class — a real persistent volume.
-            persistent_volumes: true,
-            max_vcpus: None,
-            max_mem_mib: None,
-            // Schedules pods through the Kubernetes apiserver (remote) — like docker, it does NOT
-            // re-exec boatramp or wire a netns from the serving process, so it coexists with the
-            // serving-process OS sandbox (privsep Phase 0 WS1).
-            requires_host_privileged_spawn: false,
-        }
+        // A pod is shared-kernel — classified like native-container / docker (the
+        // `require_strong_isolation` posture excludes it exactly as it excludes those). No
+        // scale-to-zero parking (default `false`): a managed DB / stateful pod is not
+        // snapshotted + stopped on idle (the CSI VolumeSnapshot support is a DATA
+        // backup/clone primitive, distinct from compute scale-to-zero). A DELEGATED backend
+        // (default non-preemptible): the k8s scheduler owns capacity + eviction, so a k8s
+        // workload never enters boatramp's preemption pass — the operator priority TIER is
+        // mapped to a native k8s `PriorityClass` on the Deployment/StatefulSet instead.
+        // The data volume IS a PVC on a CSI/storage class — a real persistent volume.
+        // Schedules pods through the Kubernetes apiserver (remote) — like docker, it does NOT
+        // re-exec boatramp or wire a netns from the serving process, so it coexists with the
+        // serving-process OS sandbox (privsep Phase 0 WS1): `requires_host_privileged_spawn`
+        // stays at its `false` default.
+        Capabilities::new(IsolationClass::Container).with_persistent_volumes(true)
+    }
+
+    fn source_support(&self) -> SourceSupport {
+        // The kubelet pulls the operand **image** (`materialize` rejects a tar/rootfs
+        // source). A per-project sealed `pull_secret` is REFUSED at `materialize` — the
+        // backend's least-privilege Role grants no `secrets` verb to mint a pull Secret —
+        // so it is NOT per-project-credential-capable: the supported private-registry path
+        // is the operator-configured `[compute].k8s_image_pull_secret`, not a project
+        // `pull_secret`. Hence image-only, and (for the scheduler's `spec.pull_secret`
+        // gate) not credential-capable.
+        SourceSupport::new(vec![RootSourceKind::Image])
+            .with_private_registry_credential(false)
+            .with_primary_source(Some(RootSourceKind::Image))
     }
 
     async fn materialize(
@@ -361,19 +377,15 @@ impl ComputeBackend for KubernetesBackend {
         } else {
             self.launch_stateful(req).await?
         };
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: req.project.clone(),
-                workload: req.workload.clone(),
-                replica: req.replica,
-                backend_ref: self.namespace.clone(),
-            },
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host,
-                port: req.spec.port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                req.project.clone(),
+                req.workload.clone(),
+                req.replica,
+                self.namespace.clone(),
+            ),
+            Endpoint::new(Scheme::Http, host, req.spec.port),
+        ))
     }
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
@@ -769,11 +781,7 @@ impl KubernetesBackend {
             .join()
             .await
             .map_err(|e| BackendError::Other(format!("exec join on {pod}: {e}")))?;
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        Ok(ExecOutput::new(exit_code, stdout, stderr))
     }
 
     /// Fetch a workload replica's pod logs (the operator log surface). `tail_lines` bounds
@@ -957,6 +965,8 @@ impl KubernetesBackend {
             image_pull_secret: None,
             // A snapshot/restore object has no pod; the posture is irrelevant to it.
             strict: self.strict,
+            // A snapshot/restore object has no pod, so no PriorityClass applies.
+            priority_class_name: None,
         }
     }
 

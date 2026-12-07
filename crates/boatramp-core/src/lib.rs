@@ -17,11 +17,11 @@ pub mod blob_backends;
 pub mod blob_class;
 pub mod blob_provision;
 pub mod cache_coherence;
-#[cfg(feature = "authz")]
+#[cfg(feature = "cedar")]
 pub mod cedar;
 pub mod cert;
 pub mod compat;
-#[cfg(feature = "authz")]
+#[cfg(feature = "cose")]
 pub mod cose;
 /// Crown-jewel CAS conversion (MF-1): the test-only mutation seam + mutation-verified gate helpers.
 pub mod crownjewel;
@@ -30,7 +30,7 @@ pub mod crownjewel;
 /// never require mutating the global process environment.
 pub mod env;
 pub mod envelope;
-#[cfg(feature = "authz")]
+#[cfg(feature = "overlay-policy")]
 pub mod overlay_policy;
 // `compute` extends the wasm-clean `boatramp_types::compute` (re-exported within)
 // with the native control-plane layer: the `ComputeBackend` trait, the scheduler,
@@ -38,6 +38,9 @@ pub mod overlay_policy;
 /// A typed query AST + injection-safe `?N` SQL compiler backing the `orm` handler binding.
 pub mod claim_extract;
 pub mod compute;
+/// A pure, typed DDL (schema-change) AST → validated-SQL emitter — the create-table/column/index/
+/// type builder for the owner-role `project migrate` seam. No I/O, no authority (mirrors [`orm`]).
+pub mod ddl;
 pub mod deploy;
 /// Per-project SMTP email-profile store (sealed password) backing the `email`
 /// guest capability — credentials host-held, config admin-reconfigurable.
@@ -48,8 +51,8 @@ pub mod error;
 pub mod health_alert;
 /// Per-node guest-IP pool shared by the VMM (tap) + container (veth) backends.
 pub mod ipam;
-/// Posture-scaled kernel-trust verification (needs the `authz` signing primitives).
-#[cfg(feature = "authz")]
+/// Posture-scaled kernel-trust verification (needs the `cose` signing primitives).
+#[cfg(feature = "kernel-trust")]
 pub mod kernel_trust;
 /// Key-material hygiene (mlock + zeroize-on-drop + redacting Debug) for crown-jewel key buffers.
 pub mod keyguard;
@@ -85,6 +88,10 @@ pub mod project_prune;
 pub mod project_sync;
 pub mod redact;
 pub mod registry_auth;
+/// The **run** primitive (PLAN-run-streaming P1): a correlation-scoped, DURABLE, resumable event
+/// stream built on the v0.74 consumer-delivery core — the typed envelope, the tenancy-fenced
+/// keyspace, and the per-run state record. The engine that drives it lives in `boatramp-server`.
+pub mod run;
 pub mod sealed_state;
 pub mod secret_store;
 /// The duplex/resumable session delivery-semantics model (Stage 1 of `PLAN-session-primitive`).
@@ -93,6 +100,12 @@ pub mod session;
 /// identity / liveness roster (UX-C1) a multi-writer backend uses for N stateless nodes without Raft.
 pub mod shared_mode;
 pub mod sql;
+/// TEST-SUPPORT (never shipped): the shared [`Storage`] conformance suite, so every blob backend's
+/// test runs the IDENTICAL assertions — the object-storage analogue of [`kv::conformance`]. Compiled
+/// only for this crate's tests or behind the `storage-conformance` feature a downstream test build enables.
+#[cfg(any(test, feature = "storage-conformance"))]
+#[doc(hidden)]
+pub mod storage_conformance;
 /// Host-side parse-and-rewrite confinement of a guest's **raw-SQL target read** (R4/D8): the
 /// AST-level analog of the `orm` path's `PerTableTarget` per-table confinement, injecting
 /// `tenant = B AND <public subset>` onto EVERY table reference so a target read of another tenant
@@ -100,6 +113,8 @@ pub mod sql;
 pub mod target_sql;
 /// The one canonical wall-clock read for native crates (`now_unix`/`now_unix_ms`).
 pub mod time;
+/// The KV-backed registry of runtime-registered webhook sinks (PLAN-messaging-consumer-delivery, d).
+pub mod webhook_sink;
 
 // The shared wasm-clean layer lives in `boatramp-types`; re-export it so the
 // `boatramp_core::config`/`::route`/`::matcher`/`::domain_verify`/… paths are

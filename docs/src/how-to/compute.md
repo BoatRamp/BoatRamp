@@ -32,7 +32,7 @@ URL and the CLI uploads it for you:
 boatramp compute build web --image nginx:1.27 --kernel ./vmlinux --port 80
 # or a URL:
 boatramp compute build web --image nginx:1.27 \
-  --kernel https://example.com/vmlinux-6.1 --port 80
+  --kernel https://example.com/vmlinux-6.12 --port 80
 ```
 
 To upload a kernel once and reuse its hash across commands, use
@@ -194,6 +194,81 @@ fails the pull **closed** — it is never silently downgraded to an anonymous pu
 anonymous pull happens only when no `--pull-secret` is set AND no operator host entry
 matches (a public image). A wrong/failed credential never echoes the token in an error.
 
+> **Registry pulls are SSRF-screened — an internal/localhost registry is refused.** The
+> image pull runs in the node process (root, on a tenant-controlled reference), so boatramp
+> screens the registry host, the `WWW-Authenticate` auth realm, **and every redirect hop**
+> against an SSRF block-list and requires **https**. Any name that resolves to a
+> loopback, private (RFC-1918), link-local, CGNAT, ULA, or v4-mapped / 6to4 / Teredo /
+> v4-compat IPv6, or multicast address is refused (the vetted address is pinned against
+> DNS-rebinding; a legitimate blob→CDN redirect is re-screened and allowed). By default a
+> **private registry reachable only on an internal/localhost address is refused** — host it
+> on an externally-resolvable public address, preload the image into the node's local store
+> and launch it with [`--pull-policy if-not-present`/`never`](#use-a-locally-loaded-image---pull-policy),
+> or allow-list it (below).
+>
+> **Allow-list a trusted internal registry (`[compute].allow_private_registries`).** An
+> operator can exempt NAMED private registries from the screen — an exact host and/or a CIDR:
+>
+> ```ron
+> [compute]
+> allow_private_registries: (
+>     hosts: ["registry.internal"],   // this exact host only (precise)
+>     cidrs: ["10.42.0.0/16"],        // any address in this range (coarse)
+> )
+> ```
+>
+> This is **operator** config only (System·Admin, node-side — never influenced by a tenant's
+> image reference) and the screen stays **block-by-default**: an unset/empty allow-list
+> refuses every non-global address, exactly as before. Cloud instance-metadata endpoints
+> (`169.254.169.254` and the whole link-local range, Alibaba `100.100.100.200`, AWS IMDSv6
+> `fd00:ec2::254`) stay **always blocked** even if a broad CIDR would contain them. A `cidrs`
+> entry is **coarse** — any name a tenant image reference resolves into the range becomes
+> reachable (an SSRF window across that range) — so prefer an exact `hosts` entry, or the
+> narrowest CIDR. A malformed CIDR fails config load closed (the screen stays fully
+> block-by-default until corrected).
+>
+> **Digest-pinned pulls are verified.** A `repo@sha256:…` or `@sha512:…` reference has its
+> manifest and layer bytes hashed and checked against the pinned digest before boatramp
+> trusts them (an unknown/malformed digest algorithm is rejected, not waved through), so a
+> malicious or MITM registry cannot serve different bytes under a pinned reference.
+
+## Use a locally-loaded image (`--pull-policy`)
+
+By default boatramp **re-pulls** an `--image` from its registry on every launch. To run an
+image that lives only in the node's **local** image store — a `nix dockerTools` tarball you
+`docker load`'d, a `k3d image import`'d image, an air-gapped node — set a **pull policy** so
+the backend reuses the local image instead of reaching for a registry:
+
+```sh
+# Load a locally-built image, then deploy it without any registry round-trip:
+docker load < result            # nix dockerTools tarball -> acme/app:local
+boatramp compute set app --image acme/app:local --port 8080 \
+  --pull-policy if-not-present
+```
+
+| `--pull-policy` | Behavior | Equivalent |
+| --- | --- | --- |
+| `always` *(default)* | Re-pull from the registry every launch. | k8s `imagePullPolicy: Always` |
+| `if-not-present` | Reuse a locally-present image; pull only when absent. | `IfNotPresent` |
+| `never` | Require the image present locally; fail the launch if absent. | `Never` |
+
+The policy is honored on both the **docker** and **Kubernetes** backends (on k8s it maps
+straight to the pod's `imagePullPolicy`). A `--tar`/`--rootfs` source is staged from the
+content-addressed blob store and never pulled, so the policy is moot there.
+
+> **Tenancy caveat — prefer a digest.** A node's image store is **shared across every
+> tenant** on that node. Keyed by a *mutable* `name:tag`, a locally-cached image is ambient
+> state another tenant (or a stale earlier pull) can have populated with *different* bytes —
+> so `if-not-present`/`never` reuse is only **sound** for a **digest-pinned** reference
+> (`repo@sha256:…`, an immutable manifest). boatramp does not *refuse* a mutable-tag opt-in
+> (a locally-built image often has no registry digest), but it **logs a warning** at
+> `compute set` time. The default `always` is always safe. Pin by digest wherever you can:
+>
+> ```sh
+> boatramp compute set app --image acme/app@sha256:1a2b… --port 8080 \
+>   --pull-policy if-not-present      # sound reuse, no warning
+> ```
+
 ## Choose the isolation level
 
 `--isolation` decides which backend may run the workload:
@@ -211,6 +286,41 @@ boatramp compute build tenant-app --image ghcr.io/acme/app:1.4 \
 Under the strict `multi-tenant` security posture, shared-kernel (container)
 compute is disabled, so every workload runs in a microVM regardless of
 `--isolation`. See [Choose a security posture](./security-posture.md).
+
+## Node networking: nftables anti-spoof (required for multi-tenant)
+
+Every bridge-based compute backend — the microVM VMM taps and the native
+`container` veths — shares one node bridge (`br-boatramp`), so a workload could
+otherwise ARP- or source-IP-spoof a neighbor (including a co-located managed
+Postgres) at layer 2. boatramp closes that by installing a **per-port nftables
+anti-spoof filter** on each tap/veth, pinned to a deterministic per-IP guest MAC,
+**before** the port joins the bridge (fail-closed — a port whose filter cannot be
+installed never carries traffic).
+
+The filter needs a usable `nft` (nftables) on the host. The node probes it once at
+startup and gates on the [security posture](./security-posture.md):
+
+| nftables | Posture | Behavior |
+| --- | --- | --- |
+| usable | any | Filter installed on every launch/restore (fail-closed if an install fails). |
+| unusable | `multi-tenant` | **Every compute launch is refused** (fail-closed) — the node will not run a container/microVM without L2 isolation from its neighbors. |
+| unusable | `single-tenant` / `dev` | A startup **WARN** is logged and launches proceed (operator-trusted). |
+
+So **nftables is effectively required for multi-tenant compute**: install the `nft`
+binary and grant the node `CAP_NET_ADMIN` (on NixOS, set
+[`services.boatramp.compute = true`](./install.md#nix--nixos)), or run the node
+single-tenant. A refused multi-tenant launch reports it plainly (see
+[Diagnose compute issues](./diagnose-compute.md#launches-refused-nftables-anti-spoof-unavailable)).
+The Kubernetes backend does not use this bridge — it isolates workloads with
+[NetworkPolicies](#network-isolation-networkpolicy--cni) instead.
+
+> **The microVM (`firecracker`/VMM) backend hard-requires `nft` under every posture.** Beyond
+> the per-port anti-spoof filter above, the microVM backend also builds its guest **egress
+> NAT** with `nft` (an `nft` NAT table per node). So even on a `single-tenant` / `dev` node a
+> microVM has **no outbound connectivity** without a usable `nft` binary on the host `PATH`
+> (the native `container` backend uses the same bridge but does not add the NAT table). Install
+> `nftables` wherever the microVM backend runs — on NixOS, `services.boatramp.compute = true`
+> pulls it in.
 
 ## The Kubernetes backend (boatramp on k8s)
 
@@ -377,6 +487,24 @@ Inspect a workload's desired state:
 boatramp compute get api
 ```
 
+## No-ingress workers (`--port 0`)
+
+`--port` is mandatory, but a workload that takes **no inbound traffic** — a pure bus
+consumer, a cron-style loop, a background worker that only *reaches out* (to a `--bind`ed
+store or the project bus) — has no port to serve. Pass **`--port 0`**: boatramp publishes
+no host port and the gateway never routes to it. (There is no separate `--worker` /
+`--no-ingress` flag; `0` is the no-ingress value.)
+
+```sh
+# A queue consumer with no HTTP surface:
+boatramp compute set mailroom --image acme/mail-consumer:1 --port 0 \
+  --bind messaging:deliver --bind blob
+```
+
+The docker health probe is **container-run-state**, not a port check, so a no-port
+consumer still reports healthy while its process is up — it does not need a listener to
+pass readiness.
+
 ## Docker workloads: read-only root, writable root, and volumes
 
 A docker (or native-container) workload runs **hardened** by default: a read-only
@@ -403,6 +531,60 @@ Docker Desktop / macOS); `bind` uses a host directory under
 `<data_dir>/compute/volumes/<name>` (local daemon only). Either way the volume is
 **node-local** — it is not part of the blob-snapshot durability story the microVM
 backend's volumes get, and does not follow a workload across nodes.
+
+### Ephemeral scratch mounts (`--mount`)
+
+For **throwaway** scratch or cache space — a build dir, a render cache, a tmpfile
+area — an **ephemeral mount** is the right tool, not a persistent volume. It is a
+sized, RAM-backed `tmpfs` at a declared in-guest path, set up **fresh per replica**
+and reclaimed when the workload stops (never persisted, never snapshotted — the
+cheap counterpart to a persistent volume). Declare one (repeatable) with `--mount
+<path>[:<size_mib>]`:
+
+```sh
+boatramp compute set builder --image acme/builder:1 --port 8080 \
+  --mount /cache \            # 64 MiB (the default) at /cache
+  --mount /work:512           # 512 MiB at /work
+```
+
+Each mount is `nosuid,nodev` and its `<size_mib>` becomes the tmpfs `size=` cap, so
+it can never grow without bound; the pages are charged to the **workload's own
+memory** (the container memory cgroup, or the micro-VM's guest RAM), so a mount is
+bounded both by its explicit `size=` and by the workload's memory ceiling — size
+your `--mem-mib` to cover the mounts you declare.
+
+**This is the multi-tenant-safe way to get a writable path on the hardened
+read-only root.** Unlike [`--writable-root`](#docker-workloads-read-only-root-writable-root-and-volumes)
+and `--cap-add` (honored only single-tenant), an ephemeral mount is a per-workload
+tmpfs inside the workload's own mount namespace that can never reach another tenant,
+so it needs **no posture gating** — it is honored under **any** security posture, on
+the container, Docker, and micro-VM backends alike.
+
+The declarative surface is `ComputeSpec.ephemeral_mounts` in a `project.cfg`
+`compute` spec (the same record `--mount` builds):
+
+```ron
+spec: (
+    root: image("acme/builder:1"), vcpus: 1, mem_mib: 1024, port: 8080,
+    ephemeral_mounts: [ ( mount: "/cache", size_mib: 64 ), ( mount: "/work", size_mib: 512 ) ],
+),
+```
+
+Bounds, validated fail-closed at `compute set` **and** server-side at apply (a
+violation is a `400`, never a silently dead mount):
+
+| Rule | Value |
+| --- | --- |
+| Default size when `:<size_mib>` is omitted | **64 MiB** |
+| Max size per mount | **8 GiB** (`8192` MiB); `0` is rejected |
+| Max mounts per workload | **16** |
+| Path | absolute, canonical, no `..`; **not** a reserved mount (`/`, `/proc`, `/sys`, `/dev`, `/tmp`, `/run`) |
+| Collisions | no duplicate mount point, and no overlap with a persistent `volumes` mount at the same path |
+
+On a **micro-VM** backend the mount point must already exist in the guest image
+(best-effort); container backends honor any path. `compute build` does not take
+`--mount` — ephemeral mounts are a `compute set` / manifest concern; declaring none
+leaves the spec hash unchanged (an all-defaults spec round-trips byte-identically).
 
 ## Running a stock image that needs privileges (e.g. a database)
 
@@ -506,7 +688,7 @@ boatramp compute set app --image myapp:latest --port 8080 \
 | --- | --- | --- |
 | `sql` / `sql:<name>` | The site's default database, or a named external one. | `BOATRAMP_SQL_URL` |
 | `kv` / `kv:<bucket>` | The per-site `hkv/{site}/…` key/value store (default bucket, or one named bucket). | `BOATRAMP_KV_URL` |
-| `blob` / `blob:<container>` | The per-site `hblob/{site}/…` blob store (default, or one named container). | `BOATRAMP_BLOB_URL` |
+| `blob` / `blob:<container>` | The workload's PRIVATE `hblob/{project}/_compute/{workload}/…` blob namespace (whole, or one named container); share a site's tape with `@<site>` — see below. | `BOATRAMP_BLOB_URL` |
 | `messaging` / `messaging:<topic>` | BOTH halves of the project bus — publish AND consume (claim/ack/nack). | `BOATRAMP_MESSAGING_URL` |
 | `invoke` | Compute → function calls. **Declared only** — it parses and round-trips, but no shim backs it yet, so no env is injected (Phase 3). | — |
 
@@ -516,8 +698,23 @@ The `sql` endpoint above is the libsql / hrana shim. When the `sql` target is a
 Postgres/MySQL from a compute workload](#use-a-managed-postgresmysql-from-a-compute-workload-a-real-dsn)
 below.
 
-A bare `kv`/`blob` (no `:<name>`) is **site-wide** — the workload can read/write
-every bucket/container in the site's namespace; a bare `messaging` is
+> **A `blob` binding is PRIVATE by default; share a site's tape with `@<site>`.** As of
+> v0.73.0 a `blob` binding resolves to the workload's **own private namespace**
+> `hblob/{project}/_compute/{workload}/…`, disjoint from every site's blob tape — a compute
+> worker named like a site no longer silently shares that site's blobs. To deliberately
+> share a site's tape, append `@<site>`: `--bind blob@mailroom` (whole site tape) or
+> `--bind blob:assets@mailroom` (one container) resolves to `hblob/{project}/mailroom/…`, the
+> exact objects a `wasi:blobstore` handler for that site sees. The site must exist in **this
+> workload's own project** and you must hold its blob-write right; `compute set` rejects an
+> unknown or cross-project site. (`@<site>` is blob-only.)
+>
+> **`kv` still uses the workload-name-as-site convention.** A `kv` binding resolves its
+> namespace under **this workload's name** as the site-identity segment
+> (`hkv/{project}/{workload}/…`), so a `kv`-bound worker shares a site's key/value store only
+> when it is **named after that site**.
+
+A bare `kv`/`blob` (no `:<name>`) is **namespace-wide** — the workload can read/write
+every bucket/container in its namespace; a bare `messaging` is
 **project-bus-wide** (any topic). Name a target (`kv:cache`, `blob:assets`,
 `messaging:deliver`) to confine the credential. Each shim binds only the host its
 `[compute].<kind>_shim_url` names (the bridge gateway / loopback, never all
@@ -526,6 +723,95 @@ injects no env, so declaring it grants nothing until the operator configures the
 shim. See [`kv_shim_url`/`blob_shim_url`/`messaging_shim_url`/`sql_shim_url` and
 their `*_max_*_bytes` size caps](../reference/boatramp-cfg.md#compute) in the
 config reference.
+
+### Shim reachability from a docker workload
+
+The `docker` backend runs every workload on a **per-project** bridge
+(`boatramp-net-<project>`), so a container's `127.0.0.1` is its *own* loopback — not
+the host — and with several projects there is no single bridge gateway to pin into
+every guest. boatramp handles this automatically: at launch it adds
+`host.docker.internal:host-gateway` to the container and rewrites any shim URL bound
+on a host-local address (`127.0.0.1`, `localhost`, `0.0.0.0`, `::1`) to
+`http://host.docker.internal:<port>`. `host.docker.internal` resolves — from *any*
+per-project bridge — to the host's gateway IP, so the workload reaches the shims
+wherever the operator bound them. A shim URL that already names a routable address
+(the docker host-gateway IP `172.17.0.1`, a managed-DB DNS alias, or an external
+endpoint) is left untouched.
+
+The operator's only job is to bind the shims where that gateway lands — point each
+`[compute].<kind>_shim_url` at the **docker host-gateway IP** (`http://172.17.0.1:<port>`,
+the recommended least-exposure bind) or at `0.0.0.0`. The Linux bridge interface is
+named with a boatramp-scoped prefix (`boatramp-<hash>`) so the host firewall can admit
+the shim traffic on the boatramp bridges precisely — see [NixOS: open the compute
+firewall](#nixos-open-the-compute-firewall) below. The `native container` and
+`firecracker` backends share one bridge (`br-boatramp`, gateway `10.0.0.1`); point the
+shim URLs there and the same firewall rule admits them.
+
+### NixOS: open the compute firewall
+
+On a default-firewall NixOS host the INPUT chain DROPs the container→host:shim-port
+packet, so a bridged workload can't reach its `--bind` shims until the host admits that
+traffic. The module derives both the shim **env** (`BOATRAMP_COMPUTE_*_SHIM_URL`) and the
+shim **firewall** rule from `services.boatramp.computeShimUrls` (plus `computeShimPorts`) —
+**independent of `compute`**. Set the shim URLs and the module feeds them to the server
+AND opens **only** their ports on the boatramp compute bridges (least privilege by default
+— no separate port list to maintain). The rule is scoped to those bridges **only** — the
+static `br-boatramp` and the per-project docker `boatramp-*` bridges — never the
+LAN/public interface and never an unrelated docker `br-<hash>`.
+
+`compute` is a **separate** switch and is **not** required for shim networking: it adds
+the sandbox relaxation (ambient caps, `/dev/kvm`+`/dev/net/tun`, namespace/mount) that only
+the **native** `container`/`firecracker` backends need. The **docker** backend runs through
+the docker daemon and needs none of it, so a **docker-only node gets turnkey shim
+networking with `compute = false`**, keeping the tight sandbox:
+
+```nix
+# Docker-only node: no `compute = true` — the docker backend needs no cap/sandbox relaxation.
+services.boatramp = {
+  enable = true;
+  computeShimUrls = {
+    # Bind host-side; the docker backend injects `host.docker.internal:<port>` into the
+    # guest's `--bind` view, and the firewall admits these ports on the boatramp bridges.
+    blob      = "http://0.0.0.0:8082";
+    messaging = "http://0.0.0.0:8083";
+  };
+  # computeShimPorts = [ … ];   # add ports only for a shim URL set outside the module
+  # computeTrustBridges = true; # opt out of port-scoping (trust all TCP on the boatramp bridges)
+};
+```
+
+Add `compute = true` **only** when this node also runs the native `container`/`firecracker`
+backends (it grants the caps + `/dev/kvm`/`/dev/net/tun` those backends require and brings up
+the shared `br-boatramp` bridge):
+
+```nix
+# Native-backend node: compute relaxation PLUS the same computeShimUrls-driven shim networking.
+services.boatramp = {
+  enable = true;
+  compute = true; # ambient caps + kvm/tun + namespace relaxation for native container/microVM
+  computeShimUrls = {
+    sql = "http://10.0.0.1:8083"; # the br-boatramp gateway
+    kv  = "http://10.0.0.1:8084";
+  };
+};
+```
+
+With no `computeShimUrls`/`computeShimPorts`/`computeTrustBridges`, the firewall opens
+nothing (no bindings to admit) — regardless of `compute`. The shims stay unreachable
+off-node: they are bound on a host-internal address (the bridge gateway / loopback, not a
+public interface), and the firewall admits their port only on traffic arriving on the
+boatramp bridges — so a LAN or internet peer is blocked at both layers.
+
+> **Upgrade note.** The scoped docker bridge name is fixed when a per-project network is
+> CREATED, so a `boatramp-net-<project>` that pre-dates the scoped bridge keeps docker's old
+> `br-<hash>` bridge, which the firewall rule does not match — that workload's shim traffic is
+> DROPped (fail-closed) until the network is migrated. This migration is now **automatic**: on
+> launch, boatramp detects a stale unscoped bridge and, when the network has no attached
+> containers, recreates it on the scoped bridge (its per-project isolation labels preserved). So
+> a plain `compute restart` of a project's **last** workload migrates its network — the restart
+> stops the old container (emptying the network) before launching the new one, which triggers the
+> rebuild. A network that still has a live attached container is never torn down; cycle every
+> workload on that project (stop them all, then relaunch) to migrate it.
 
 ## Use a managed Postgres/MySQL from a compute workload (a real DSN)
 
@@ -619,6 +905,66 @@ injected only into this workload's env; rendered secret values are never logged.
 hand-set **literal** env value (no `{{…}}`) is left untouched; a template that can't
 be fully rendered (an unknown placeholder, an unset secret) is left in place and
 logged, so a typo is diagnosable rather than silently half-filled.
+
+#### Guest-log secret redaction
+
+boatramp forwards a workload's own stdout/stderr into observability — the per-container
+file `<data_dir>/compute/logs/<id>.log` and the `boatramp::guest` tracing target (which
+commonly ships to a central aggregator). A guest that prints its own environment (an
+accidental `echo $DATABASE_URL`, a crash dump, a debug handler) would otherwise land its
+injected credentials there. Because boatramp is the **injector**, it knows the exact
+secret values and **redacts them out of the forwarded stream by default**: the resolved
+`{{sql.*}}` managed-DB DSN/password, an unsealed `{{secret.<NAME>}}` / `boatramp:<name>`
+value, an external-vault value, and managed-service-generated keys are each replaced with
+`‹redacted›` in both sinks. Redaction is scoped by **provenance, not name**: only values
+that came from a secret source are redacted — a hardcoded/literal env value
+(`LOG_LEVEL=debug`) is never touched.
+
+This is **defense-in-depth, best-effort** (mirroring CI masking like GitHub Actions
+`::add-mask::` and GitLab masked variables), not the primary control — which remains
+short-lived credentials and guests not printing secrets. It matches an **exact,
+contiguous** occurrence of a secret value, and only values **at or above an 8-character
+floor** — a short secret can't blanket-redact benign output. That floor applies to a
+short `{{secret.<NAME>}}` value too: an operator-stored secret under 8 characters (a PIN,
+a 6-char key) is **not** redacted, matching GitLab's refusal to mask a short variable;
+treat such a value as unmaskable in logs (or lengthen it).
+
+**Out of scope** (and *not* defended): a guest that base64/hex/URL-encodes a secret,
+splits it across lines, or prints a derived substring — the exact-value match misses
+those, as every CI masker does. One substring case to keep in mind: a client workload
+collects its whole rendered **DSN** as one value, so a guest that prints the full
+`$DATABASE_URL` is redacted, but a guest — or an ORM that logs connection parameters
+individually — that prints the **bare password on its own** (a substring of the DSN,
+never injected into that client as a standalone value) is **not** redacted there. (The
+managed-DB *server* workload collects its `POSTGRES_PASSWORD` as its own value, so the
+bare password is covered on the server side. If a client must print discrete connection
+parts, inject them as discrete `{{sql.password}}` / `{{sql.user}}` env vars so each is a
+redactable value in its own right.)
+
+The opt-out is a **two-tier, admin-gated** control — never tenant-reachable at any tier:
+
+1. **Node default** — `[compute].redact_guest_log_secrets` (env
+   `BOATRAMP_COMPUTE_REDACT_GUEST_LOG_SECRETS`), default **on**. Setting it `false` forwards
+   every workload's guest logs on the node unredacted. When off, nothing on the node is
+   redacted and no per-project setting can re-enable it.
+2. **Per-project admission gate** — `[compute].allow_per_project_redaction_override` (env
+   `BOATRAMP_COMPUTE_ALLOW_PER_PROJECT_REDACTION_OVERRIDE`), default **off**. A per-project
+   opt-out is honored **only** when this is on, so an operator can't opt a project out unless
+   the node globally permits per-project overrides first.
+3. **Per-project opt-out** — a System·Admin per-project record set with
+   `PUT /api/compute/log-redaction/<project>` (`{"opt_out": true}`), read with `GET`, cleared
+   with `DELETE`. Honored only under tier 2; when honored it forwards **that project's** guest
+   logs unredacted — never another tenant's. A per-project opt-out can only ever *disable*
+   redaction, never re-enable it past a node-global off.
+
+The redaction decision is bound **at a replica's launch**. Changing a project's setting —
+clearing an opt-out to re-enable redaction, or setting one to disable it — therefore takes
+effect on each workload's **next (re)launch**, not retroactively: a replica already running
+keeps the redactor (or lack of one) it was launched with, and logs already forwarded are not
+re-processed. Stop and relaunch the project's workloads to apply the change immediately.
+
+All three are **System·Admin** (node config for tiers 1–2; a node-global operator endpoint for
+tier 3) — a tenant can never disable redaction of its own, or any other tenant's, logs.
 
 ### Reachability & tenancy
 

@@ -184,7 +184,31 @@ tcp-egress = ["engine", "dep:async-trait"]
 # itself pulls no provider-client deps (acme's `default = []`), so this stays lean. Off by default;
 # provided ONLY when the node posture `allow_guest_dns_publish` is on. The shipped binary turns it on
 # via batteries-included. `dep:async-trait` for the object-safe `DnsProvider`/audit-sink seams.
-dns-publish = ["engine", "dep:boatramp-acme", "dep:async-trait"]
+dns-publish = [
+  "engine",
+  "dep:boatramp-acme",
+  "dep:async-trait",
+  "dep:serde_json",
+]
+# The `egress-register` capability (host-mediated guest egress self-register, PLAN-egress-runtime-authz
+# #12, Surface 2): a granted, posture-ON guest REPLACE-SETs the `host:port`s its OWN workload may dial,
+# written to the SAME `handlers.egress_allow` site-config overlay the control-plane `HandlerPolicy·Write`
+# PUT edits. Self-scoped: the host bakes this invocation's per-workload key (the dial's own overlay key)
+# at `build_bindings`; the guest supplies only the host set, never a key. Gates the WIT
+# `egress-register-host` world + the `EgressRegisterHost` binding + linker. Off by default; provided
+# ONLY when the node posture `allow_guest_egress_register` is on AND the component was granted it. The
+# shipped binary turns it on via batteries-included. `dep:async-trait` for the object-safe writer seam.
+egress-register = ["engine", "dep:async-trait"]
+# The `run` capability (PLAN-run-streaming P1): a granted guest creates / emits-to / attaches-to /
+# cancels a durable, correlation-scoped RUN event stream built ON the v0.74 consumer-delivery core.
+# This gates ONLY the WIT `run-host` world + the `RunHost` binding + linker glue; the durable run
+# ENGINE (the tenancy-fenced per-run topic, the `seq` allocator, the claim pump, cancellation) lives
+# a layer up (boatramp-server) behind the `RunStore` seam, so the lean paths compile without it. Off
+# by default (experimental); the server turns it on inside its batteries-included `handlers` feature,
+# and it is provided ONLY when the node posture `allow_guest_run_streaming` is on AND the component
+# was granted it. `dep:async-trait` for the object-safe `RunStore` seam + `dep:futures` for the
+# attach stream (both already in the engine graph). `dep:serde` for the envelope round-trip in core.
+run-streaming = ["engine", "dep:async-trait"]
 
 [dependencies]
 boatramp-core.workspace = true
@@ -228,6 +252,9 @@ async-trait = { workspace = true, optional = true }
 lettre = { workspace = true, optional = true }
 # (De)serialize an outbound email onto the durable spool, behind `email`.
 serde = { workspace = true, optional = true }
+# Validate a guest-supplied GCP service-account JSON credential at register (cap-req #31). Optional,
+# pulled by the `dns-publish` feature only.
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
@@ -235,6 +262,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 async-trait.workspace = true
 # Mint a throwaway CA + leaf for the guest-egress extra-CA loopback-TLS handshake gate.
 rcgen = "0.13"
+# Assemble the host-world-lane (U7) test components from WAT inline (no wasm toolchain needed),
+# exactly as uchron's `boatramp-compat/tests/handlers_surface.rs` does.
+wat = "1"
 
 [lints]
 workspace = true

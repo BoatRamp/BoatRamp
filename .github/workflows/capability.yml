@@ -98,6 +98,74 @@ jobs:
           grep -qE 'running [1-9][0-9]* tests?' serve.log \
             || { echo "::error::serve path ran 0 tests" >&2; exit 1; }
 
+  # Tier A2 — per-tap L2/L3 anti-spoof (U16): on a real kernel with real nftables, prove
+  # the EXACT production `TapNetwork` setup/teardown command sequences load, then (via a
+  # counter-instrumented twin of the same ruleset) that every crafted spoof shape is
+  # dropped — wrong MAC, spoofed source IP, spoofed ARP sender-IP, spoofed ARP sender-HW,
+  # and non-ARP/non-IPv4 ethertypes including 802.1Q VLAN + QinQ — while EXACTLY the two
+  # legitimate frames (pinned-IP IPv4 + pinned ARP) are accepted. Needs root + nftables +
+  # /dev/net/tun; no KVM, no secrets.
+  tap-antispoof:
+    name: tap anti-spoof (nft L2 drops)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capability-tap-antispoof
+
+      - name: Host deps (nftables + iproute2 bridge tooling)
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+
+      - name: Install + drop-test the production anti-spoof ruleset (hard gate)
+        run: |
+          set -o pipefail
+          timeout -k 30 300 sudo -E env "PATH=$PATH" \
+            cargo test -p boatramp-firecracker --features embedded,backend \
+            --test antispoof_live \
+            tap_antispoof_accepts_production_rules_and_drops_spoofed_frames \
+            -- --ignored --nocapture 2>&1 | tee antispoof.log
+          # Anti-silent-skip: the success marker prints ONLY after accept==2 + every
+          # spoof shape dropped + the production ruleset accepted. 0 tests run (the
+          # embedded cfg compiled out) or any silent skip never reaches it.
+          grep -q 'ANTISPOOF-LIVE-OK:' antispoof.log \
+            || { echo "::error::tap anti-spoof never reached the success marker (0 tests / silent skip / bypass?)" >&2; exit 1; }
+
+  # The native container backend's per-veth anti-spoof twin of `tap-antispoof`: proves the
+  # EXACT production filtered `VethNetwork::host_setup`/`teardown` path is accepted on a live
+  # kernel, and that a counter twin of the same ruleset drops every spoof shape (wrong MAC,
+  # spoofed source IP, spoofed ARP sender-IP, spoofed ARP sender-HW, non-ARP/non-IPv4
+  # ethertypes incl. 802.1Q VLAN + QinQ) injected FROM the container end of the veth, while
+  # EXACTLY the two legitimate frames are accepted. Needs root + nftables + CAP_NET_RAW
+  # (an AF_PACKET injector); no KVM, no secrets.
+  veth-antispoof:
+    name: container veth anti-spoof (nft L2 drops)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capability-veth-antispoof
+
+      - name: Host deps (nftables + iproute2 bridge tooling)
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+
+      - name: Install + drop-test the production veth anti-spoof ruleset (hard gate)
+        run: |
+          set -o pipefail
+          timeout -k 30 300 sudo -E env "PATH=$PATH" \
+            cargo test -p boatramp-container \
+            --test veth_antispoof_live \
+            veth_antispoof_accepts_production_rules_and_drops_spoofed_frames \
+            -- --ignored --nocapture 2>&1 | tee veth-antispoof.log
+          # Anti-silent-skip: the success marker prints ONLY after accept==2 + every spoof
+          # shape dropped + the production filtered host_setup/teardown accepted. 0 tests run
+          # (cfg'd out) or any silent skip never reaches it.
+          grep -q 'VETH-ANTISPOOF-LIVE-OK:' veth-antispoof.log \
+            || { echo "::error::container veth anti-spoof never reached the success marker (0 tests / silent skip / bypass?)" >&2; exit 1; }
+
   # Tier B — the native container backend: root + user namespaces + a veth bridge +
   # CRIU checkpoint/restore. Uses a busybox rootfs exported from the public busybox
   # image (a test-double, not a private artifact) plus a public pgvector image pulled
@@ -358,6 +426,128 @@ jobs:
           grep -q 'RLS SESSION GUARD OK (mysql)' rls-mysql.log \
             || { echo "::error::mysql rls_session guard never reached the success marker (silent skip or guard bypass?)" >&2; exit 1; }
 
+      - name: rls_session non-superuser app-role tenancy invariant holds live (hard gate — single-mode + Shared+default RLS fail-opens closed)
+        run: |
+          set -o pipefail
+          # The load-bearing proof of the `rls_session` non-superuser-app-role opt-in for the two
+          # SUPERUSER-OWNED cells: a `tenant = single` dedicated container, AND the reserved `Shared` +
+          # default tenant (the shared server's own init DB). Both init a bootstrap SUPERUSER
+          # (rolsuper/rolbypassrls) that silently BYPASSES RLS, so an un-opted runtime served on that
+          # superuser DSN has its RLS un-enforced (the fail-open). The opt-in provisions a STABLE
+          # non-superuser app role (ensure_login_role_ddl + grant_app_role_ddl +
+          # force_rls_event_trigger_ddl) that OWNS NOTHING and serves the runtime AS it. Start a stock
+          # pgvector on the docker default bridge (NO sudo — the storage sqlx gate drives the pg wire
+          # protocol directly as the runner user, not the native container backend), reach it by its
+          # container IP as the SUPERUSER (needs CREATE DATABASE/ROLE + CREATE EVENT TRIGGER), and run
+          # the TWO gates — each a confined-app-role invariant + a superuser-flip MUTATION leak + the
+          # probe classification: (single) 2 app accounts keyed on app.account_id; (Shared+default) 2
+          # tenants × 2 accounts keyed on BOTH the injected tenant GUC AND the app's own account GUC
+          # (the structural tenant scoping + the app's own RLS COEXIST under the non-superuser role). A
+          # silent skip (pg/docker absent) still prints `test result: ok`, so gate on BOTH markers,
+          # which print ONLY after every arm held — a skip or a cross-tenant/account breach fails the job.
+          docker rm -f rls-single-pg >/dev/null 2>&1 || true
+          docker run -d --name rls-single-pg -e POSTGRES_PASSWORD=postgres \
+            pgvector/pgvector:pg16 >/dev/null
+          for i in $(seq 1 60); do
+            docker exec rls-single-pg pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 2
+          done
+          PGIP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rls-single-pg)"
+          echo "pgvector bridge IP: $PGIP"
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
+            timeout -k 30 600 cargo test -p boatramp-storage --features sql-postgres \
+            --test managed_rls_single_mode_sqlx_live \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee rls-single.log
+          docker rm -f rls-single-pg >/dev/null 2>&1 || true
+          grep -qE 'test result: ok' rls-single.log \
+            || { echo "::error::rls_session superuser-owned-cell gates did not pass" >&2; exit 1; }
+          grep -q 'MANAGED RLS SINGLE-MODE OK \[postgres\]' rls-single.log \
+            || { echo "::error::single-mode rls_session invariant never reached the success marker (silent skip — pg/docker absent — or the non-superuser app role leaked cross-account / the superuser-serving mutation did not leak)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SHARED-DEFAULT OK \[postgres\]' rls-single.log \
+            || { echo "::error::Shared+default rls_session invariant never reached the success marker (silent skip — pg/docker absent — or the tenant+account RLS did not coexist under the non-superuser app role / the superuser mutation did not leak)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SHARED-DEFAULT CONNECT-LOCKDOWN OK \[postgres\]' rls-single.log \
+            || { echo "::error::Shared+default CONNECT lockdown (INFO-1) never reached the success marker (silent skip — pg/docker absent — or the stray role was not blocked by REVOKE CONNECT … FROM PUBLIC / a legitimate role lost CONNECT / the idempotent re-run regressed)" >&2; exit 1; }
+
+      - name: rls_session ADOPTION on an already-provisioned managed Postgres holds live (hard gate — the v0.71.1 fix)
+        run: |
+          set -o pipefail
+          # The load-bearing proof of the v0.71.1 `rls_session` existing-DB adoption fix (a prod
+          # incident): a managed DB first provisioned WITHOUT rls_session, then re-applied with
+          # rls_session: true, adopts the non-superuser app role on the next reconcile WITHOUT a
+          # relaunch. Flipping the flag does not change the container launch spec, so the DB replica
+          # never re-enters Starting and the one-shot provisioning pass never re-ran — the serving
+          # path then routed to an ABSENT app role and failed closed (the incident). This node gate
+          # drives the REAL adoption path (ManagedDbEnv::needs_reprovision + provision_managed — the
+          # two calls advance_readiness makes for a Provisioned replica with a pending reprovision)
+          # against a stock pgvector reached by its container IP as the SUPERUSER (needs CREATE
+          # DATABASE/ROLE + CREATE EVENT TRIGGER). It proves: provisioned rls-OFF with 2 seeded
+          # accounts, serving-as-the-app-role FAILS CLOSED before adoption, needs_reprovision fires,
+          # then after the idempotent in-place reconcile the app role IS created on the EXISTING DB,
+          # the seeded rows + both accounts SURVIVE (same volume), serving switches to the
+          # non-superuser app role with 2-account isolation (zero foreign bytes), and the base
+          # superuser credential is UNCHANGED. A silent skip (pg/docker absent) still prints
+          # `test result: ok`, so gate on the marker, which prints ONLY after every assertion held.
+          docker rm -f rls-adopt-pg >/dev/null 2>&1 || true
+          docker run -d --name rls-adopt-pg -e POSTGRES_PASSWORD=postgres \
+            pgvector/pgvector:pg16 >/dev/null
+          for i in $(seq 1 60); do
+            docker exec rls-adopt-pg pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 2
+          done
+          PGIP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rls-adopt-pg)"
+          echo "pgvector bridge IP: $PGIP"
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
+            timeout -k 30 600 cargo test -p boatramp-node --features sql-postgres \
+            --test rls_adopt_existing_db_live \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee rls-adopt.log
+          docker rm -f rls-adopt-pg >/dev/null 2>&1 || true
+          grep -qE 'test result: ok' rls-adopt.log \
+            || { echo "::error::rls_session adoption gate did not pass" >&2; exit 1; }
+          grep -q 'RLS ADOPT EXISTING DB OK \[postgres\]' rls-adopt.log \
+            || { echo "::error::rls_session adoption invariant never reached the success marker (silent skip — pg/docker absent — or the app role was not reconciled onto the existing DB / data did not survive / serving did not switch to the non-superuser app role / the base credential was rotated)" >&2; exit 1; }
+
+      - name: rls_session ENGAGE on the SERVE path holds live (hard gate — the v0.72.1 fix)
+        run: |
+          set -o pipefail
+          # The load-bearing proof of the v0.72.1 `rls_session` ENGAGE-on-serve fix (the lighthouse
+          # repro follow-up to the v0.71.1 adoption fix): adopting the non-superuser app role on an
+          # already-provisioned cell was not enough to actually SERVE under it. Two serve-path gaps
+          # stayed live: (A) a cold-boot ordering window — the serve listener binds ~82ms before the
+          # detached reconcile's first tick, so a cold boot of an rls-on cell whose app role is not yet
+          # present could route to an absent role; the serve path now PROVISIONS-THEN-SERVES (creates
+          # the app role in place, fail-closed, BEFORE binding to it). (b1) a live `apply` flip of
+          # rls_session -> on left the running node serving on its WARM cached bootstrap-SUPERUSER
+          # backend (RLS silently OFF until the pods cycled); the adoption success path now INVALIDATES
+          # the serving-backend cache (a sql_binding_epochs bump) so the next request REBUILDS as the
+          # restricted app role, engaging RLS live with NO restart. This node gate drives BOTH through
+          # the REAL serving resolvers (NodeTenantSqlResolver + NodeDeclaredDbResolver) against a stock
+          # pgvector reached by its container IP as the SUPERUSER (needs CREATE DATABASE/ROLE + CREATE
+          # EVENT TRIGGER), each with an invariant + a MUTATION witness (the stale-warm-cache hit), and
+          # asserts never-serve-as-superuser-while-rls-on throughout (current_user is the non-superuser
+          # app role, the non-privilege probe reads 0, RLS binds with ZERO foreign rows). A silent skip
+          # (pg/docker absent) still prints `test result: ok`, so gate on BOTH markers, each of which
+          # prints ONLY after every engage + isolation assertion for its arm held.
+          docker rm -f rls-engage-pg >/dev/null 2>&1 || true
+          docker run -d --name rls-engage-pg -e POSTGRES_PASSWORD=postgres \
+            pgvector/pgvector:pg16 >/dev/null
+          for i in $(seq 1 60); do
+            docker exec rls-engage-pg pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 2
+          done
+          PGIP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rls-engage-pg)"
+          echo "pgvector bridge IP: $PGIP"
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
+            timeout -k 30 600 cargo test -p boatramp-node --features sql-postgres \
+            --test rls_engage_live \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee rls-engage.log
+          docker rm -f rls-engage-pg >/dev/null 2>&1 || true
+          grep -qE 'test result: ok' rls-engage.log \
+            || { echo "::error::rls_session engage-on-serve gate did not pass" >&2; exit 1; }
+          grep -q 'RLS ENGAGE LIVE OK \[provision-then-serve\]' rls-engage.log \
+            || { echo "::error::rls_session provision-then-serve (A) invariant never reached the success marker (silent skip — pg/docker absent — or the cold-boot serve path did not create+bind the non-superuser app role before serving / the first query failed closed / RLS isolation broke)" >&2; exit 1; }
+          grep -q 'RLS ENGAGE LIVE OK \[live-apply\]' rls-engage.log \
+            || { echo "::error::rls_session live-apply (b1) engage invariant never reached the success marker (silent skip — pg/docker absent — or the serving-backend cache was not invalidated on the rls-on flip, so RLS stayed silently off on the warm superuser backend without a restart)" >&2; exit 1; }
+
       - name: Single-mode per-tenant volume isolation holds live (hard gate — the v0.3.11 fix)
         run: |
           set -o pipefail
@@ -391,7 +581,7 @@ jobs:
           grep -q 'SINGLE VOLUME ISOLATION OK' single-vol.log \
             || { echo "::error::single-mode volume isolation never reached the success marker (silent skip or shared-volume regression?)" >&2; exit 1; }
 
-      - name: Single-mode reconcile stability holds live (hard gate — the v0.3.12 fixes)
+      - name: Single-mode reconcile stability + drop/re-provision lifecycle hold live (hard gate — v0.3.12 fixes + managed-DB re-provision Finding 1)
         run: |
           set -o pipefail
           BIN="$(realpath target/debug/boatramp)"
@@ -408,23 +598,32 @@ jobs:
           # (reachable), (3) after a boot-style reconcile (stop + relaunch on the same volume,
           # initdb skipped) the credential is STILL valid (the P1 == P2 core), and (4) the
           # `NodeOperatorSql` operator path reaches the tenant's OWN database + user (not a
-          # bare `pg`/`default`). No host DB client is needed — every connect goes through
-          # boatramp's own pg backend. --test-threads=1 so the launches don't contend on the
-          # single test bridge. The `sql-postgres` feature pulls the tenant_sql/managed_sql
-          # data plane in.
+          # bare `pg`/`default`). It THEN drives the SHIPPED drop (`deprovision_tenant` with
+          # the backend registry) and asserts (5) the native `container` SCOPED PGDATA dir
+          # `<data_dir>/compute/volumes/@<scope>/…` is REMOVED (the managed-DB re-provision
+          # Finding-1 proof — a docker-FLAT-only reclaim would strand it here, so this is the
+          # ONLY backend that catches that gap), then RE-PROVISIONS the same tenant (mints a
+          # NEW credential) and proves a relaunch `initdb`s fresh + the resolver authenticates
+          # with the NEW credential live (no stale-volume failure). No host DB client is
+          # needed. --test-threads=1 so the launches don't contend on the single test bridge.
+          # The `sql-postgres` feature pulls the tenant_sql/managed_sql data plane in.
           timeout -k 30 900 sudo -E env "PATH=$PATH" "BOATRAMP_BIN=$BIN" \
             cargo test -p boatramp-node --features sql-postgres \
             --test single_reconcile_live \
             -- --ignored --test-threads=1 --nocapture 2>&1 | tee single-reconcile.log
           # A silent skip (missing BOATRAMP_BIN) still prints `test result: ok` — the exact
-          # trap the project's anti-silent-skip rule guards against. Gate on the success marker
-          # that prints ONLY after the no-split, reachable-no-restart, credential-stable, AND
-          # operator-reaches-tenant assertions all held, so a skip or a regression (Bug 1 or
-          # Bug 2) fails the job.
+          # trap the project's anti-silent-skip rule guards against. Gate on BOTH success
+          # markers: the first prints only after the no-split, reachable-no-restart,
+          # credential-stable, AND operator-reaches-tenant assertions held; the second ONLY
+          # after the drop reclaimed the scoped PGDATA AND a re-provision authenticated with a
+          # fresh credential — so a skip, a v0.3.12 regression, OR a docker-flat-only volume
+          # reclaim (Finding 1) fails the job.
           grep -qE 'test result: ok' single-reconcile.log \
             || { echo "::error::single-mode reconcile stability test did not pass" >&2; exit 1; }
           grep -q 'SINGLE RECONCILE OK:' single-reconcile.log \
             || { echo "::error::single-mode reconcile stability never reached the success marker (silent skip or a v0.3.12 regression?)" >&2; exit 1; }
+          grep -q 'SINGLE REPROVISION OK:' single-reconcile.log \
+            || { echo "::error::managed-DB drop/re-provision never reached its marker (silent skip, OR the Finding-1 gap — the drop did not reclaim the native-container SCOPED PGDATA, so a same-name re-provision re-attached a stale, old-credential volume)" >&2; exit 1; }
 
       - name: Project export/import round-trip holds live (hard gate — the env-clone pipeline)
         run: |
@@ -458,9 +657,21 @@ jobs:
           echo "mysql bridge IP: $MYIP"
           BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
           BOATRAMP_TEST_MYSQL_URL="mysql://root:mysql@${MYIP}:3306/mysql" \
-            timeout -k 30 900 cargo test -p boatramp-node --features project-export,sql-delta-libsql \
+            timeout -k 30 1800 cargo test -p boatramp-node --features project-export,sql-delta-libsql \
             --test project_export_roundtrip \
+            --test construens_selfheal_empty_mirror_live \
+            --test construens_atomic_swap_live \
             -- --test-threads=1 --nocapture 2>&1 | tee project-export.log
+          # Cross-node SOURCE-VERSION-INDEPENDENCE gate (v0.59.2): drives the REAL boatramp-server
+          # clone/stream + project-import HANDLERS over the real axum stack on a SOURCE + TARGET node,
+          # so the wire layer where a pre-v0.59.1 source drops the `managed_restore` signal is
+          # exercised. The managed-restore mode travels ONLY as a wire query param (NO hand-built
+          # ExportOptions/ImportOptions). Same pg+mysql servers; self-skips → gate on its markers.
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@${PGIP}:5432/postgres" \
+          BOATRAMP_TEST_MYSQL_URL="mysql://root:mysql@${MYIP}:3306/mysql" \
+            timeout -k 30 900 cargo test -p boatramp-node --features project-export \
+            --test project_sync_cross_node_source_independent_live \
+            -- --test-threads=1 --nocapture 2>&1 | tee project-sync-xnode.log
           docker rm -f brexport-pg >/dev/null 2>&1 || true
           docker rm -f brexport-mysql >/dev/null 2>&1 || true
           # The test self-skips (and still prints `test result: ok`) when pg/docker are
@@ -508,6 +719,143 @@ jobs:
           # no-clobber no-op (idempotent). Same self-skip trap → gate on its marker.
           grep -q 'PROJECT EXPORT CLONE SELF-PROVISION SHARED TENANT OK' project-export.log \
             || { echo "::error::clone self-provision (Shared tenant) never reached its marker (silent skip or a regression?)" >&2; exit 1; }
+          # `project sync` managed-pg SHADOW-LAND (the incident regression gate): drives the REAL
+          # NodeProjectExport to EXPORT a DataPlane+ShadowSwap bundle of a seeded managed-pg source
+          # and IMPORT it into a fresh managed dest via the atomic non-superuser shadow+swap, asserts
+          # the rows LAND + the KV slice is not carried + no orphan shadow/apply-role remains, AND
+          # mutation-verifies that the SAME data as a ManagedRestore::Overlay bundle is STILL refused
+          # ("data-only restore of MANAGED pg … not supported"). Same self-skip trap → gate on its
+          # marker so a skip or a regression (the refusal creeping back, or the overlay guard being
+          # over-opened) fails the job.
+          grep -q 'PROJECT SYNC MANAGED PG SHADOW LAND OK' project-export.log \
+            || { echo "::error::project sync managed-pg shadow-land gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }
+          # `project sync` managed-MYSQL Shared SHADOW-LAND: the mysql analogue of the pg gate above —
+          # drives the REAL NodeProjectExport to EXPORT a Shared tenant's DataPlane+ShadowSwap bundle
+          # (framed sidecar/tables-only) and IMPORT it into a fresh Shared tenant via the NEW
+          # mysql_sidecar_shadow_restore (non-superuser shadow+swap), asserting rows land + queryable
+          # as the tenant role + ZERO cross-tenant bytes (≥2 tenants) + no orphan shadow/apply-user +
+          # idempotent re-import + the Overlay RCE guard still refusing. Same self-skip trap → gate on
+          # its marker.
+          grep -q 'PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK' project-export.log \
+            || { echo "::error::project sync managed-mysql Shared shadow-land gate never reached its marker (silent skip, a regression, or a cross-tenant leak)" >&2; exit 1; }
+          # Shared rls_session force-RLS REPLICATE (v0.59.2): the non-super shadow restore EXCLUDES
+          # boatramp's superuser-only force-RLS trigger+fn (no "permission denied to create event
+          # trigger"), REPLICATES the source's per-table ENABLE/FORCE state exactly (NO sweep —
+          # construens runs deliberate ENABLE-not-FORCE), re-installs the trigger via re-provision, and
+          # proves cross-tenant isolation under a NON-OWNER runtime + a MUTATION (plain restore → the
+          # exact wall). Same self-skip trap → gate on its marker.
+          grep -q 'PROJECT SYNC SHARED RLS FORCE REPLICATE OK' project-export.log \
+            || { echo "::error::Shared rls_session force-RLS replicate gate never reached its marker (silent skip, the exclude regressed into the event-trigger wall, or force was wrongly imposed)" >&2; exit 1; }
+          # Idempotency + orphan-recovery (construens re-run shape): a RE-RUN of the restore into a
+          # same-named dest whose managed DB ALREADY EXISTS RECOVERS (idempotent replace); the
+          # soft-deprovision of a 63-byte-name tenant SUCCEEDS (the bounded `__deleted_` aside never
+          # collapses to the live name → no `database … already exists`); `project rm`'s deprovisioner
+          # tears down a PROJECT-DECLARED db even with an empty node-static map; and `db drop database`
+          # clears an orphan — all with ≥2 tenants + zero foreign bytes. Self-skip trap → gate on marker.
+          grep -q 'PROJECT SYNC IDEMPOTENCY ORPHAN OK' project-export.log \
+            || { echo "::error::sync idempotency/orphan-recovery gate never reached its marker (silent skip, the aside overflow regressed into 'database already exists', a declared db was orphaned on rm, or the orphan-drop verb broke)" >&2; exit 1; }
+          # UNDECLARED-ORPHAN reconcile + absent-dest FULL-bundle shadow-swap LAND (construens's 5th
+          # layer): a fresh absent-dest FULL-bundle restore into a POPULATED UNDECLARED orphan at the
+          # target name LANDS the source rows AND preserves the orphan's real data in a recoverable
+          # `__deleted_` tombstone (fail-safe — never silently clobbered), under RLS with ≥2 tenants +
+          # zero foreign bytes; and `db drop database --orphan` clears an orphan whose binding is gone
+          # (the "no CLI path" case) + its `_owner` role, refusing the reserved default project.
+          grep -q 'PROJECT SYNC UNDECLARED ORPHAN RECONCILE OK' project-export.log \
+            || { echo "::error::undeclared-orphan reconcile gate never reached its marker (silent skip, a populated orphan was silently clobbered instead of preserved, the full shadow-swap restore failed to land, or the orphan-drop verb broke)" >&2; exit 1; }
+          # ORPHAN-DROP clears OBJECT-OWNING derived roles + the role-sharing HARD GUARD (construens's
+          # 6th layer): `db drop database --orphan` FORCE-clears an orphan's exclusively-owned
+          # object-owning `_owner`/login roles (+ its own `__deleted_` aside db) so a fresh re-sync
+          # LANDS; a role SHARED with a still-live sibling binding is LEFT intact + surfaced (its DROP
+          # OWNED would clobber the live binding — mutation-proven both ways). Self-skip trap → marker.
+          grep -q 'PROJECT SYNC ORPHAN DROP OWNING-ROLES OK' project-export.log \
+            || { echo "::error::orphan-drop owning-roles gate never reached its marker (silent skip, an object-owning derived role leaked un-cleared, or a role shared with a live binding was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # COLLIDING-ORPHAN role-untangle on the EXISTING-dest re-sync (v0.59.6): a `project sync` into
+          # a Shared tenant whose derived roles a prior failed swap left tangled with a stray `__old_`
+          # aside LANDS the restore AND clears the stray aside (data-loss-safe), with the
+          # shared-with-live fail-safe LEAVING a role shared with a live sibling. Self-skip trap → marker.
+          grep -q 'PROJECT SYNC COLLIDING ORPHAN RECONCILE ROLES OK' project-export.log \
+            || { echo "::error::colliding-orphan role-untangle gate never reached its marker (silent skip, the stray swap-aside leaked un-cleared on the existing-dest re-sync, or a role shared with a live sibling was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # SELF-HEAL of a prior-failed managed-DB sync TANGLE (v0.59.7): `project sync --apply` into the
+          # construens tangle self-heals with ZERO operator steps — restore lands, both derived roles
+          # dropped + reprovisioned fresh, the `__deleted_` tombstone preserved (reassigned to superuser)
+          # or dropped under --drop-soft-deleted, a clean re-sync a cheap no-op, the shared-with-live
+          # fail-safe intact. Self-skip trap → marker.
+          grep -q 'PROJECT SYNC SELF-HEAL TANGLE OK' project-export.log \
+            || { echo "::error::sync self-heal-tangle gate never reached its marker (silent skip, the tangle was not self-healed — roles left reused/un-dropped, the tombstone clobbered or left owner-owned, a clean re-sync churned roles, or a live sibling was force-cleared — DATA-LOSS risk)" >&2; exit 1; }
+          # SELF-HEAL restore-FAILURE recoverability (v0.59.7, Security review E1): a POPULATED orphan is
+          # soft-deprovisioned to a recoverable `__deleted_` tombstone before the restore lands, so a
+          # mid-restore failure never clobbers it. Self-skip trap → marker.
+          grep -q 'PROJECT SYNC SELF-HEAL RESTORE-FAILURE RECOVERABLE OK' project-export.log \
+            || { echo "::error::sync self-heal restore-failure recoverability gate never reached its marker (silent skip, or a populated orphan was HARD-DROPPED before the restore landed — unrecoverable DATA-LOSS, Security review E1)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC SELF-HEAL ABSENT-PRIMARY RECOVERABLE OK' project-export.log \
+            || { echo "::error::sync self-heal absent-primary gate never reached its marker (silent skip, the heal ABORTED on an absent primary — FINDING 2, or a populated __old_ was hard-dropped — FINDING 1)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC SELF-HEAL DROP-SOFT-DELETED KEEPS ORPHAN OK' project-export.log \
+            || { echo "::error::sync self-heal drop-soft-deleted keeps-orphan gate never reached its marker (silent skip, or --drop-soft-deleted HARD-DROPPED the populated live orphan — FINDING 3)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC STARTUP SWEEP PRESERVES POPULATED OLD OK' project-export.log \
+            || { echo "::error::startup-sweep preserve gate never reached its marker (silent skip, or the boot sweep HARD-DROPPED a populated __old_ — FINDING 1 via the sweep)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC SELF-HEAL TOMBSTONE REAPED+RECOVERED OK' project-export.log \
+            || { echo "::error::self-heal tombstone reaped+recovered gate never reached its marker (silent skip, or a self-heal-minted __deleted_ was NOT registered with the grace reaper)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC SELF-HEAL TOMBSTONE CONFIGURED GRACE OK' project-export.log \
+            || { echo "::error::self-heal configured-grace gate never reached its marker (silent skip, or a self-heal tombstone used the hardcoded default grace — OBS 1)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC SELF-HEAL RECOVER OCCUPIED CLEAR OK' project-export.log \
+            || { echo "::error::self-heal recover-occupied gate never reached its marker (silent skip, or the occupied-name recover returned an opaque error / clobbered — OBS 2)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC BOOT-PRESERVED OLD TRACKED NEXT SYNC OK' project-export.log \
+            || { echo "::error::boot-preserved-tracked gate never reached its marker (silent skip, or a boot-preserved populated __old_ was NOT tracked+reaped by the next sync — OBS 3)" >&2; exit 1; }
+          # ATOMIC-SWAP self-heal (v0.59.8 — the construens EMPTY-MIRROR data-loss fix): the self-heal no
+          # longer empties the live db up front; it divorces live in place and the ATOMIC SWAP is the
+          # SINGLE destructive moment (old populated live → recoverable `__deleted_` tombstone ONLY on a
+          # verified recovery restore, dropped on a routine re-sync). Three mutation-proven gates:
+          #  (1) the self-heal PRESERVES the live db serving its data (does NOT empty it) — reverting the
+          #      fix empties live → RED;
+          grep -q 'CONSTRUENS SELFHEAL PRESERVES LIVE OK' project-export.log \
+            || { echo "::error::construens self-heal preserve-live gate never reached its marker (silent skip, or the self-heal EMPTIED the live db before a verified restore — the v0.59.7 empty-mirror DATA-LOSS defect reopened)" >&2; exit 1; }
+          #  (2) a prior-failed existing-dest Shared tenant heals + LANDS the source data one-shot, with
+          #      the prior data recoverable in a `__deleted_` tombstone;
+          grep -q 'CONSTRUENS EXISTING-DEST HEAL LANDS OK' project-export.log \
+            || { echo "::error::construens existing-dest heal gate never reached its marker (silent skip, or the one-shot recovery restore failed to land / did not preserve the prior data recoverably)" >&2; exit 1; }
+          #  (3) NEGATIVE: an injected restore FAILURE (cause-agnostic) leaves the ORIGINAL live db still
+          #      serving its prior data, untouched (the atomicity invariant) — reverting the fix → RED.
+          grep -q 'CONSTRUENS RESTORE-FAIL LIVE INTACT OK' project-export.log \
+            || { echo "::error::construens restore-failure gate never reached its marker (silent skip, or a FAILED restore left the tenant on an emptied mirror instead of the original live db serving — the atomicity invariant broke)" >&2; exit 1; }
+          # CROSS-NODE TENANCY-MISMATCH fail-closed (v0.59.6, I2 DATA-LOSS corner): a Single/dedicated-
+          # framed (chunked) managed member applied into a SHARED tenant cell is REFUSED fail-closed, so
+          # a populated Shared occupant is NEVER clobbered. Self-skip trap → marker.
+          grep -q 'PROJECT SYNC TENANCY MISMATCH FAIL-CLOSED OK' project-export.log \
+            || { echo "::error::tenancy-mismatch fail-closed gate never reached its marker (silent skip, or a chunked member clobbered a Shared occupant instead of being refused — cross-tenancy DATA-LOSS)" >&2; exit 1; }
+          # DELTA-path cross-node tenancy-mismatch fail-closed (v0.59.6, I2 on the pg WAL true-delta
+          # shadow+swap seam): a Single/dedicated-framed delta-chain member applied into a SHARED cell is
+          # REFUSED fail-closed, so a populated Shared occupant is NEVER clobbered. Self-skip → marker.
+          grep -q 'PROJECT SYNC DELTA TENANCY MISMATCH FAIL-CLOSED OK' project-export.log \
+            || { echo "::error::delta-path tenancy-mismatch fail-closed gate never reached its marker (silent skip, or a WAL-delta member clobbered a Shared occupant — cross-tenancy DATA-LOSS on the delta path)" >&2; exit 1; }
+          # mysql binlog-delta tenancy-mismatch already-refused PROOF (v0.59.6): the EXISTING
+          # allow_shared=false refuses a Single-framed binlog-delta into a SHARED cell, occupant survives.
+          # Self-skip → marker.
+          grep -q 'PROJECT SYNC MYSQL DELTA TENANCY MISMATCH REFUSED OK' project-export.log \
+            || { echo "::error::mysql binlog-delta tenancy-mismatch proof gate never reached its marker (silent skip, or the allow_shared=false protection regressed — a mysql binlog-delta clobbered a Shared occupant)" >&2; exit 1; }
+          # Managed MySQL carries triggers/stored routines/events across the shadow+swap, restored as
+          # a non-SUPER user and RE-POINTED to the tenant's own role post-swap (the DEFINER-handling
+          # seam). Gate on its marker so a skip or a regression (a carried object NOT re-pointed, or
+          # the carry silently dropped) fails the job.
+          grep -q 'PROJECT EXPORT MYSQL ROUTINES+TRIGGERS OK' project-export.log \
+            || { echo "::error::mysql triggers/routines/events carry + DEFINER re-point gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }
+          # NEGATIVE control: an attacker-named view (`--all-databases`) in a bundle must be REFUSED
+          # fail-closed by the view-name validator before the by-name capture mysqldump runs as the
+          # admin — gate on its marker so the argv-injection guard can't silently regress.
+          grep -q 'PROJECT EXPORT MYSQL VIEW-NAME INJECTION REFUSED OK' project-export.log \
+            || { echo "::error::mysql view-name argument-injection refusal gate never reached its marker (silent skip, or the injection guard regressed)" >&2; exit 1; }
+          # Cross-node SOURCE-VERSION-INDEPENDENCE (v0.59.2 — construens's 3rd-repeat production
+          # failure): a managed-DB `project sync` into an ABSENT dest must land data CROSS-NODE against
+          # ANY source version. The gate drives the REAL clone/stream + project-import handlers over
+          # the real axum stack (SOURCE + TARGET node), simulates a pre-v0.59.1 source by OMITTING the
+          # `managed_restore` wire param, and asserts (a) the old-source Overlay is REFUSED with the
+          # distinct VERSION-SKEW message, and (b) the sync's own absent-dest decision
+          # (`data_clone_request`) LANDS the rows via a full-bundle shadow+swap. Self-skips without
+          # pg/mysql → gate on its markers so a skip or a regression (the fix or the version-skew error
+          # regressing) fails the job.
+          grep -q 'PROJECT SYNC CROSS-NODE PG SOURCE-INDEPENDENT OK' project-sync-xnode.log \
+            || { echo "::error::cross-node managed-pg source-independent sync gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }
+          grep -q 'PROJECT SYNC CROSS-NODE MYSQL SOURCE-INDEPENDENT OK' project-sync-xnode.log \
+            || { echo "::error::cross-node managed-mysql source-independent sync gate never reached its marker (silent skip or a regression?)" >&2; exit 1; }
 
       - name: CRIU checkpoint/restore (informational — restore is kernel-sensitive)
         continue-on-error: true
@@ -517,6 +865,22 @@ jobs:
             "BOATRAMP_BIN=$BIN" "BOATRAMP_CONTAINER_ROOTFS=/tmp/bb-rootfs.tar.gz" \
             cargo test -p boatramp-container --test container_live \
             container_criu_roundtrip -- --ignored --nocapture 2>&1 | tee criu.log || true
+
+      - name: CRIU CROSS-NODE scale-to-zero (informational — restore is kernel-sensitive)
+        continue-on-error: true
+        run: |
+          # Container parks on node A and wakes on node B (a backend with a SEPARATE data_dir
+          # that never ran it): node B re-materializes the content-addressed rootfs before the
+          # CRIU restore and serves the preserved nonce. Same informational tier as the
+          # same-node round-trip above — CRIU *restore* segfaults on the hosted runner's kernel,
+          # so this is validated live on lighthouse (real 6.12 kernel + criu 4.1); the success
+          # marker `CONTAINER-XNODE-S2Z-OK:` prints ONLY after the rootfs re-materialized on
+          # node B AND the checkpoint restored serving the SAME nonce.
+          BIN="$(realpath target/debug/boatramp)"
+          timeout -k 30 300 sudo -E env "PATH=$PATH" \
+            "BOATRAMP_BIN=$BIN" "BOATRAMP_CONTAINER_ROOTFS=/tmp/bb-rootfs.tar.gz" \
+            cargo test -p boatramp-container --test container_live \
+            container_cross_node_s2z_roundtrip -- --ignored --nocapture 2>&1 | tee criu-xnode.log || true
 
   # Tier F — ACME DNS-01 issuance against a throwaway local Pebble CA (a test-double).
   # No real ACME account, no real DNS, no secrets — Pebble + challtestsrv bind local
@@ -608,7 +972,7 @@ jobs:
           BOATRAMP_TEST_PKCS11_KEY: boatramp-signing-key
         run: |
           set -o pipefail
-          cargo test -p boatramp-server --features signer-pkcs11 pkcs11_live \
+          cargo test -p boatramp-signer --features signer-pkcs11 pkcs11_live \
             -- --ignored --nocapture 2>&1 | tee softhsm.log
           grep -qE 'test result: ok' softhsm.log \
             || { echo "::error::PKCS#11 signer round-trip failed" >&2; exit 1; }
@@ -804,20 +1168,74 @@ jobs:
           grep -q 'ACME-DNS-PERSIST GATE OK' pebble.log \
             || { echo "::error::pebble gate never reached the success marker (silent skip or dns-persist-01 regression?)" >&2; exit 1; }
 
+  # Tier — cap-req #29: a host-owned TCP LISTENER with `use_node_cert = true` + a verified+attached
+  # `server_names` domain + NO static cert_file serves the NODE-MANAGED (ACME) cert for that domain —
+  # the SAME cert the `:443` edge serves, via the SAME shared on-demand engine. The gate stands up the
+  # single-node on-demand engine (DNS-01 against a local Pebble CA, behind the REAL #02 verified-domain
+  # allowlist), builds the listener TLS config through the exact serve.rs seam (no static cert +
+  # server_names managed allowlist + catch-all OFF), drives a REAL rustls handshake on it, and asserts
+  # the served leaf is the Pebble-issued cert the node stored (what `:443` serves), with an SNI outside
+  # server_names and an SNI-less handshake both refused fail-closed. MUTATION SENSE: before #29 this
+  # listener could not even load (cert_file was required) and a server_name was always served the
+  # STATIC cert — here there is NO static cert and the node-managed cert is served. HARD marker gate
+  # (`--ignored` + the marker greps, so a silent skip when pebble is absent fails the job). A local
+  # Pebble test-double only — no privileges, no secrets, no egress.
+  listener-node-cert:
+    name: listener use_node_cert — node-managed cert on a TCP listener (Pebble)
+    runs-on: ubuntu-latest
+    env:
+      PEBBLE_VERSION: "2.10.1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capability-listener-node-cert
+
+      - name: Install Pebble + pebble-challtestsrv (>= 2.10.0)
+        run: |
+          set -o pipefail
+          base="https://github.com/letsencrypt/pebble/releases/download/v${PEBBLE_VERSION}"
+          mkdir -p "$HOME/pebble-bin"
+          for b in pebble pebble-challtestsrv; do
+            curl -fsSL "${base}/${b}-linux-amd64.tar.gz" -o "/tmp/${b}.tar.gz"
+            tar -xzf "/tmp/${b}.tar.gz" -C /tmp
+            install -m 0755 "$(find /tmp -type f -name "$b" | head -n1)" "$HOME/pebble-bin/$b"
+          done
+          echo "$HOME/pebble-bin" >> "$GITHUB_PATH"
+          "$HOME/pebble-bin/pebble" -version
+
+      - name: Listener serves the node-managed cert for its verified server_name (hard gate)
+        run: |
+          set -o pipefail
+          # In-crate live gate (reaches the private acme-dns cert-resolution modules). It spawns pebble
+          # + pebble-challtestsrv from PATH, issues the node-managed cert via DNS-01, and drives a real
+          # handshake on the `use_node_cert` listener config. `--ignored` (it binds local ports); the
+          # marker prints ONLY after the node-managed cert is served, so a silent skip fails the grep.
+          cargo test -p boatramp --features acme-dns listener_use_node_cert_against_pebble \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee listener-nodecert.log
+          grep -qE 'test result: ok' listener-nodecert.log \
+            || { echo "::error::listener use_node_cert gate did not pass" >&2; exit 1; }
+          grep -q 'LISTENER NODE-CERT LIVE GATE OK' listener-nodecert.log \
+            || { echo "::error::listener node-cert gate never reached the success marker (silent skip, or the listener did not serve the node-managed cert)" >&2; exit 1; }
+
   # Tier — the blob `/img` COLD-PATH FAN-OUT gate (image-serve-latency Ask 3c). N concurrent COLD
-  # fetches through the REAL `aws_sdk_s3` backend must FAN OUT, not serialize at the connector. MinIO is
-  # the local S3-compatible endpoint (a real aws client, real TCP — the `benchmark-must-exercise-real
+  # fetches through the REAL `aws_sdk_s3` backend must FAN OUT, not serialize at the connector. SeaweedFS
+  # is the local S3-compatible endpoint (a real aws client, real TCP — the `benchmark-must-exercise-real
   # -path` rule: no warm/in-memory stand-in). The object is PRE-SEEDED (so the burst is the first — cold
   # — op, empty pool). On a localhost endpoint this is a functional + coarse fan-out smoke; the NODE run
   # against Tigris (real cold-connect latency) is the AUTHORITATIVE measurement.
+  # (SeaweedFS — MinIO's open-source server/client are archived + unpullable.)
   blob-cold-fanout:
-    name: blob /img cold-path fan-out (MinIO)
+    name: blob /img cold-path fan-out (SeaweedFS)
     runs-on: ubuntu-latest
     env:
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
+      # SeaweedFS S3 runs anonymous (no SigV4 verify), but the aws_sdk client still signs, so give it
+      # dummy static creds.
+      AWS_ACCESS_KEY_ID: anykey
+      AWS_SECRET_ACCESS_KEY: anysecret
       AWS_REGION: us-east-1
-      BOATRAMP_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      BOATRAMP_TEST_S3_ENDPOINT: http://127.0.0.1:8333
       BOATRAMP_TEST_S3_BUCKET: boatramp
       # Pre-seeded key ⇒ the test's burst is the first S3 op (empty pool = genuinely cold).
       BOATRAMP_TEST_S3_COLD_KEY: zz/cold-fanout-seed.webp
@@ -828,27 +1246,27 @@ jobs:
         with:
           key: capability-blob-cold-fanout
 
-      - name: Start MinIO + pre-seed a 12 KB object
+      - name: Start SeaweedFS + pre-seed a 12 KB object
         run: |
           set -o pipefail
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio server /data
-          for i in $(seq 1 30); do
-            curl -sf http://127.0.0.1:9000/minio/health/ready >/dev/null 2>&1 && break
+          docker run -d --name seaweed -p 8333:8333 chrislusf/seaweedfs:latest \
+            server -s3 -ip.bind=0.0.0.0 -s3.port=8333
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/ 2>/dev/null || echo 000)
+            [ "$code" = "200" ] && { echo "seaweedfs s3 ready"; break; }
             sleep 1
           done
-          # aws CLI (preinstalled on the runner) reads the AWS_* creds from the job env.
-          aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://boatramp
+          # CreateBucket + seed the cold object (anonymous, path-style — no aws CLI needed).
+          curl -sf -X PUT http://127.0.0.1:8333/boatramp >/dev/null && echo "bucket created"
           head -c 12288 /dev/zero > /tmp/seed.webp
-          aws --endpoint-url http://127.0.0.1:9000 s3 cp /tmp/seed.webp \
-            s3://boatramp/zz/cold-fanout-seed.webp
-          echo "minio up + seeded"
+          curl -sf -X PUT --data-binary @/tmp/seed.webp \
+            http://127.0.0.1:8333/boatramp/zz/cold-fanout-seed.webp >/dev/null
+          echo "seaweedfs up + seeded"
 
       - name: N concurrent cold fetches must fan out, not serialize (hard gate)
         run: |
           set -o pipefail
-          # The REAL aws_sdk_s3 backend against MinIO, firing N concurrent cold get_range. The gate
+          # The REAL aws_sdk_s3 backend against SeaweedFS, firing N concurrent cold get_range. The gate
           # asserts the max per-request latency is not ~N× the median (serialization) and prints the
           # marker ONLY after the fan-out assertions hold.
           cargo test -p boatramp-storage --features s3 --test s3_minio \
@@ -858,8 +1276,70 @@ jobs:
           grep -q 'CONCURRENT-COLD FAN-OUT OK' fanout.log \
             || { echo "::error::blob cold fan-out never reached the success marker (silent skip or serialization?)" >&2; exit 1; }
 
+  # Tier — `project sync` BLOB-TRANSFER ROBUSTNESS (the construens cross-node incident). A real
+  # cross-node sync of ~42 GB transferred ~27 GB of blobs then ABORTED on a single Tigris
+  # `503 SlowDown` the dest's S3 backend returned under the write storm, because `project sync` had
+  # NO blob-robustness. The fix unifies sync onto the clone's `--continue-on-error=backend` +
+  # `--only-blobs` repair. This gate reproduces the SHAPE on our own rig: a many-blob set written
+  # through the REAL `aws_sdk_s3` client → a fault-injecting reverse PROXY (in the test) → a REAL
+  # S3-compatible store (SeaweedFS) that returns a real HTTP `503 SlowDown` on a chosen mid-stream
+  # blob. It asserts the restore ABORTS without the fix (continue_on_error OFF), RIDES PAST with it
+  # (skip-and-record), and that an `--only-blobs` repair lands ALL blobs byte-for-byte (zero loss).
+  # (SeaweedFS — MinIO's open-source server/client are archived + unpullable.)
+  sync-blob-503-ride-past:
+    name: project sync blob-transfer robustness — mid-stream 503 ride-past (SeaweedFS)
+    runs-on: ubuntu-latest
+    env:
+      # SeaweedFS S3 runs anonymous (no SigV4 verify), but the aws_sdk client still signs, so give it
+      # dummy static creds. The gate's dest store points at the IN-TEST proxy, which forwards here.
+      AWS_ACCESS_KEY_ID: anykey
+      AWS_SECRET_ACCESS_KEY: anysecret
+      AWS_REGION: us-east-1
+      BOATRAMP_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+      BOATRAMP_TEST_S3_BUCKET: boatramp
+      # Realistic-but-CI-friendly blob set (the ride-past logic holds at any scale; the
+      # construens-preview SCALE is run on the lighthouse rig, hundreds of blobs / GB-ish).
+      BOATRAMP_SYNC_GATE_BLOBS: "50"
+      BOATRAMP_SYNC_GATE_BLOB_KB: "512"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capability-sync-blob-503
+
+      - name: Start a real S3-compatible store (SeaweedFS) + create the bucket
+        run: |
+          set -o pipefail
+          docker run -d --name seaweed -p 8333:8333 chrislusf/seaweedfs:latest \
+            server -s3 -ip.bind=0.0.0.0 -s3.port=8333
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/ 2>/dev/null || echo 000)
+            [ "$code" = "200" ] && { echo "seaweedfs s3 ready"; break; }
+            sleep 1
+          done
+          # CreateBucket (anonymous, path-style).
+          curl -sf -X PUT http://127.0.0.1:8333/boatramp >/dev/null && echo "bucket created"
+
+      - name: A mid-transfer 503 must be RIDDEN PAST, not abort the run (hard gate)
+        run: |
+          set -o pipefail
+          # The REAL aws_sdk_s3 write path → in-test fault proxy (real HTTP 503 SlowDown on a
+          # mid-stream blob) → SeaweedFS. Arm A (no continue-on-error) ABORTS; Arm B
+          # (continue-on-error=backend) RIDES PAST with a skip-and-record; Arm C (--only-blobs
+          # repair) lands the recorded blob; the zero-loss read-back proves every blob intact. The
+          # marker prints ONLY after all three arms + the read-back hold.
+          cargo test -p boatramp-node --features project-export,s3 \
+            --test sync_blob_robustness_live \
+            sync_blob_transfer_rides_past_a_mid_stream_503_slowdown \
+            -- --ignored --nocapture 2>&1 | tee sync-blob-503.log
+          grep -qE 'test result: ok' sync-blob-503.log \
+            || { echo "::error::sync blob-transfer robustness gate did not pass (a failure or silent skip)" >&2; exit 1; }
+          grep -q 'SYNC BLOB ROBUSTNESS 503 RIDE-PAST OK' sync-blob-503.log \
+            || { echo "::error::sync blob-transfer robustness never reached the success marker (silent skip, or the mid-stream 503 was not ridden past / a blob was lost)" >&2; exit 1; }
+
   docker-compute-net:
-    name: docker compute backend — per-project-net DNS + cross-project isolation + recreate-on-redeploy resolution + one-shot default-bridge reachability
+    name: docker compute backend — per-project-net DNS + cross-project isolation + recreate-on-redeploy resolution + one-shot default-bridge reachability + managed-DB alias upgrade heal + guest-log forwarding to the shared sink + guest-log secret redaction + managed-DB drop/re-provision volume reclaim
     # The docker compute backend puts every long-lived workload on its per-project user-defined
     # network as the PRIMARY attachment (the sole tenancy boundary) so siblings resolve each other
     # by name over docker's embedded DNS. The one-shot export/import client (run_ephemeral), by
@@ -881,7 +1361,7 @@ jobs:
       - name: Pre-pull the alpine test-double image
         run: docker pull alpine:3.20
 
-      - name: Per-project-net DNS + cross-project isolation + recreate/resolution + ephemeral default-bridge (hard gate)
+      - name: Per-project-net DNS + cross-project isolation + recreate/resolution + ephemeral default-bridge + stale-bridge upgrade (hard gate)
         run: |
           set -o pipefail
           # All ignored gates in one run: (1) two workloads in one project resolve by name over
@@ -892,7 +1372,13 @@ jobs:
           # no reconcile churn loop); (3) a DUAL-ATTACHED run_ephemeral one-shot (per-project-net
           # hint set) still reaches a DB on the DEFAULT bridge (the v0.56.0 regression shape); (4) a
           # managed-DB workload whose RAW name exceeds the 63-octet DNS-label cap resolves by its
-          # SHORT alias (the Docker-29 RFC-1035 SD-registration fix). Each marker prints ONLY after
+          # SHORT alias (the Docker-29 RFC-1035 SD-registration fix); (5) the alias UPGRADE path — a
+          # producer created with a STALE pre-fix long alias is flagged for recreate by
+          # needs_redeploy, relaunched with the current SHORT alias, reached by a sibling over it,
+          # and reported idempotent (no churn); (6) the legacy-BRIDGE upgrade — an EMPTY per-project
+          # network on docker's unscoped br-<hash> is migrated to the scoped boatramp- bridge on
+          # relaunch (labels preserved, workload attached + reachable), while an OCCUPIED one with a
+          # live attached container is LEFT INTACT (never torn down). Each marker prints ONLY after
           # every assertion holds.
           BOATRAMP_TEST_DOCKER=1 cargo test -p boatramp-docker --test docker_live \
             -- --ignored --nocapture 2>&1 | tee docker-net.log
@@ -906,6 +1392,82 @@ jobs:
             || { echo "::error::dual-attached run_ephemeral never reached its default-bridge success marker (silent skip or the v0.56.0 per-project-net-PRIMARY regression — default-bridge DB unreachable)" >&2; exit 1; }
           grep -q 'DOCKER LONG MANAGED-DB SD OK' docker-net.log \
             || { echo "::error::long managed-DB workload (> 63-octet name) never reached its short-alias resolution marker (silent skip or the Docker-29 RFC-1035 label-cap regression — SD record for the over-long alias not published)" >&2; exit 1; }
+          grep -q 'DOCKER MANAGED-DB ALIAS UPGRADE HEAL OK' docker-net.log \
+            || { echo "::error::managed-DB alias UPGRADE auto-heal never reached its success marker (silent skip or a regression — a producer carrying a STALE pre-fix long alias was not flagged for recreate, not re-aliased to the current short label, or not idempotent afterwards)" >&2; exit 1; }
+          grep -q 'DOCKER STALE-BRIDGE UPGRADE OK' docker-net.log \
+            || { echo "::error::legacy-unscoped-bridge UPGRADE never reached its success marker (silent skip or a regression — an EMPTY legacy br-<hash> per-project network was not migrated to the scoped boatramp- bridge on relaunch, its isolation labels were dropped, OR an OCCUPIED legacy network with a live attached container was torn down instead of left intact)" >&2; exit 1; }
+
+      - name: Guest-log forwarding to the shared sink (hard gate)
+        run: |
+          set -o pipefail
+          # Observability parity (v0.64.0): a long-running container launched on the docker backend
+          # must have its stdout AND stderr forwarded through the SAME shared sink the native
+          # container backend uses — the per-container file `<data_dir>/compute/logs/<id>.log`
+          # (each line framed `<stream>: <line>`) AND the `boatramp::guest` tracing target (tagged
+          # container + stream). Run in ISOLATION (by test name) so the gate owns the process-global
+          # tracing subscriber the assertion captures. The marker prints ONLY after BOTH the file and
+          # the tracing assertions hold — a silent skip or a one-sided forward cannot earn it.
+          BOATRAMP_TEST_DOCKER=1 cargo test -p boatramp-docker --test docker_live \
+            docker_log_forwarding -- --ignored --nocapture 2>&1 | tee docker-logfwd.log
+          grep -qE 'test result: ok' docker-logfwd.log \
+            || { echo "::error::docker guest-log forwarding gate did not pass (a failure or silent skip)" >&2; exit 1; }
+          grep -q 'DOCKER GUEST-LOG FORWARDING OK' docker-logfwd.log \
+            || { echo "::error::docker guest-log forwarding never reached its success marker (silent skip, or stdout/stderr did not reach BOTH the per-container log file and the boatramp::guest tracing target)" >&2; exit 1; }
+
+      - name: Guest-log secret redaction in the shared sink (hard gate)
+        run: |
+          set -o pipefail
+          # Secret redaction (PLAN-guest-log-secret-redaction): a container that prints a
+          # SECRET-SOURCED value carried in its launch's redaction set must have that value
+          # redacted to the placeholder in BOTH the per-container file
+          # `<data_dir>/compute/logs/<id>.log` AND the `boatramp::guest` tracing target,
+          # while a hardcoded LITERAL value (not in the set) passes through untouched
+          # (provenance scoping, end-to-end). Redaction is ON by default. Run in ISOLATION
+          # (by test name) so the gate owns the shared tracing capture; the marker prints
+          # ONLY after the file + tracing redaction AND the literal-survives assertions all
+          # hold — a silent skip or a one-sided redact cannot earn it.
+          BOATRAMP_TEST_DOCKER=1 cargo test -p boatramp-docker --test docker_live \
+            docker_log_redaction -- --ignored --nocapture 2>&1 | tee docker-logredact.log
+          grep -qE 'test result: ok' docker-logredact.log \
+            || { echo "::error::docker guest-log redaction gate did not pass (a failure or silent skip)" >&2; exit 1; }
+          grep -q 'DOCKER GUEST-LOG REDACTION OK' docker-logredact.log \
+            || { echo "::error::docker guest-log redaction never reached its success marker (silent skip, or a secret-sourced value was NOT redacted in the file and/or the boatramp::guest tracing target, or a hardcoded literal was over-redacted)" >&2; exit 1; }
+
+      - name: Pre-pull the managed-Postgres (pgvector) image
+        run: docker pull pgvector/pgvector:pg16
+
+      - name: Managed-DB drop/re-provision volume reclaim holds on the docker backend (hard gate — the papercut's FLAT docker layout, Finding 1 sibling)
+        run: |
+          set -o pipefail
+          # The DOCKER analog of the native-container `single_reconcile_live` Assertion 5 (the
+          # managed-DB re-provision papercut). `single_reconcile_live` is native-container-only by
+          # construction — it asserts the SCOPED on-disk PGDATA dir
+          # (`<data_dir>/compute/volumes/@<scope>/…`, reclaimed by `remove_scoped_volume`) is gone.
+          # The remote-Docker backend uses a completely different FLAT layout: a daemon-managed
+          # named volume `boatramp-<workload>` reclaimed by `remove_volume` (which, with
+          # `list_volumes`, the fix ADDED to the docker backend — it had neither). This drives the
+          # SHIPPED drop (`deprovision_tenant` with a docker backend registry) against the runner's
+          # REAL docker daemon and asserts: a non-default `exampleorg` Single tenant managed
+          # Postgres launches on the docker backend + the SHIPPED resolver authenticates on its
+          # published host-loopback port; the drop stops+removes the container and reclaims the FLAT
+          # named volume (gone from `list_volumes`); and a same-name RE-PROVISION mints a NEW
+          # credential, relaunches onto a fresh (empty) named volume + `initdb`s, and authenticates
+          # with that NEW credential — no stale-volume "password authentication failed" failure.
+          # No host psql; the `sql-postgres` feature pulls the tenant_sql/managed_sql data plane in.
+          # --test-threads=1 so the one launch does not contend. A silent skip (no
+          # BOATRAMP_TEST_DOCKER) still prints `test result: ok`, so BOTH markers are hard-gated:
+          # the first after reachable+authenticate, the second ONLY after the drop reclaimed the
+          # FLAT named volume AND a re-provision authenticated fresh — so a skip, a regression, OR a
+          # missing docker `remove_volume` reclaim (the pre-fix docker papercut) fails the job.
+          BOATRAMP_TEST_DOCKER=1 timeout -k 30 600 cargo test -p boatramp-node --features sql-postgres \
+            --test single_reconcile_docker_live \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee docker-reprovision.log
+          grep -qE 'test result: ok' docker-reprovision.log \
+            || { echo "::error::docker managed-DB re-provision gate did not pass (a failure or silent skip)" >&2; exit 1; }
+          grep -q 'DOCKER SINGLE RECONCILE OK:' docker-reprovision.log \
+            || { echo "::error::docker managed-DB reachable/authenticate never reached its success marker (silent skip or a regression?)" >&2; exit 1; }
+          grep -q 'DOCKER SINGLE REPROVISION OK:' docker-reprovision.log \
+            || { echo "::error::docker managed-DB drop/re-provision never reached its marker (silent skip, OR the FLAT docker named-volume reclaim did not fire — a same-name re-provision re-attached a stale, old-credential cluster)" >&2; exit 1; }
 
   # Tier A' — the scoped privsep VM substrate's OPERATOR SUPERVISE-DISPATCH (S1 —
   # crates/boatramp/DESIGN-privsep-phase3-vm-scoped.md). The authoritative evidence is the

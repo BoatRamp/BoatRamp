@@ -97,6 +97,7 @@ async fn live_app() -> axum::Router {
         // HandlerConfig has no `Default`, so spell every field (least-privilege: no imports, no
         // secrets, no egress, no tenancy — the greeter is a pure transport echo).
         handlers: vec![HandlerConfig {
+            verify_caller: None,
             route: RPC_PATH.to_string(),
             methods: vec!["POST".to_string()],
             component: "connect/greeter.wasm".to_string(),
@@ -112,7 +113,9 @@ async fn live_app() -> axum::Router {
             upload_containers: vec![],
             blobstore_containers: vec![],
             egress_allowlist: vec![],
+            dynamic_egress_hosts: vec![],
             dns_publish_zones: vec![],
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: vec![],
             tenancy: None,
             token_claims: None,
@@ -134,11 +137,12 @@ async fn live_app() -> axum::Router {
             ProjectRef::DEFAULT,
             SITE,
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec![],
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec![])
+                        .build(),
+                ),
                 // On-the-fly compression ON (min_size 0 ⇒ every eligible 200 is a candidate) so the
                 // gRPC-web case actively exercises the host residual's never-compress-framed-bodies
                 // guard rather than passing because compression was simply off.

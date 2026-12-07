@@ -5,7 +5,1740 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
-## [Unreleased]
+## [0.77.3] — 2026-12-03
+
+### Added
+
+- **Opt-in credentialed CORS for host-served streams (`cors_allow_credentials`).** The host-served
+  CORS added in 0.77.1 (`cors_allowed_origins` on the `handlers.graphql` and stream-route blocks)
+  echoed `Access-Control-Allow-Origin` + `Vary` but never `Access-Control-Allow-Credentials`, so a
+  browser SPA fetching with `credentials: include` against a specific allowed origin was blocked
+  (browsers require that header). A new `cors_allow_credentials` flag (default **false**) on
+  `StreamConfig` and `HandlerGraphqlConfig` makes the host emit `Access-Control-Allow-Credentials:
+  true` alongside the specific echoed origin. Default-false is byte-for-byte identical to 0.77.1. The
+  header is emitted **only** with a matched specific origin — never with literal `*`, including a guard
+  against a crafted `Origin: *` on a `["*"]` allowlist. It does **not** by itself unlock cookie
+  cross-origin authentication: the GraphQL cookie-auth path gates on its own separate
+  `cookie_auth.allowed_origins` (same-origin default, no wildcard), unchanged here.
+
+## [0.77.2] — 2026-12-03
+
+### Fixed
+
+- **A rejected config apply can no longer take a live domain offline.** Two robustness fixes close the
+  apply-outage class. (1) **Validate-before-mutate:** the handler secret-ref admission previously
+  enforced only at `activate` now runs at the config PUT, *before* any store — a rejectable
+  `handlers.secrets` config (a plain literal where a `boatramp:`/`env:` reference belongs) fails with a
+  400 and zero live-state change, instead of being stored-and-served and then refused at activation
+  after the site's verified domain had already been dropped from routing. (2) **Verified-domain
+  preservation:** a cooperative `apply` that omits an out-of-band-attached verified host (primary,
+  alias, or wildcard) no longer strands it — only verified-in-store hosts are re-added (ownership-oracle
+  gated); a merely-declared host is still pruned.
+
+- **`boatramp apply --dry-run` now validates the site config server-side** (`?dry_run=true`, zero
+  mutation) — so a pre-deploy dry-run catches a rejectable config, including the secret-ref class above,
+  before any live change rather than only at activation.
+
+### Changed
+
+- **`boatramp domain rm` is now a single atomic server-side detach** (`DELETE
+  /api/sites/{site}/domains/{host}`): it clears the host from routing and drops its ownership-
+  verification record under one lock, writing the config non-cooperatively so the verified host being
+  removed can't be silently re-preserved by the write. (The previous PUT-then-remove-verification
+  sequence could re-persist the host.) Routing is cleared first, so an interrupted `rm` never leaves a
+  host routing without a verification record. Site-scoped `Config·Write`, unchanged authorization.
+
+## [0.77.1] — 2026-12-03
+
+### Fixed
+
+- **CORS for the host-served GraphQL subscription stream.** A browser on another origin can now read a
+  host-served GraphQL subscription (a `run_subscriptions` run-attach stream, or the topic-fan-out
+  graphql-sse path) when the operator lists its origin under `handlers.graphql.cors_allowed_origins` —
+  closing a parity gap with the native stream routes, which already take a `cors_allowed_origins`
+  allowlist. The host answers the `OPTIONS` preflight itself and echoes `Access-Control-Allow-Origin`
+  for a matched origin only (a single `"*"` permits any, still echoed specifically — never literal `*`),
+  always with `Vary: Origin`; `Access-Control-Allow-Credentials` is never set (bearer auth, not cookies).
+  Empty (the default) ⇒ no CORS headers at all (same-origin only), so an existing deploy is byte-for-byte
+  unchanged. Ordinary (non-subscription) GraphQL query/mutation responses are unaffected — the guest
+  handler already sets their CORS. The field reuses the control-plane CORS machinery end-to-end and is
+  covered by preflight/subscription allowed-and-disallowed conformance tests.
+
+## [0.77.0] — 2026-12-02
+
+### Added
+
+- **Independent per-name TLS certificate sources.** A served name can now be backed by its own
+  certificate source, resolved ahead of the node's `--acme-domain` batch and independent of every
+  other name and of the node's `--tls` mode: `byocert(cert_file, key_file)` serves a provided static
+  certificate (hot-reloaded each pass; the last-good cert is retained across a transient read
+  failure), and `dns01` obtains an independent ACME DNS-01 certificate via the configured
+  `[serve.dns_providers]` (zone-routed, fail-closed on an unconfigured zone). Declared under
+  `[serve.cert_sources]` (a `name → method` map; absent/empty ⇒ behaviour byte-for-byte unchanged).
+  One source's failure never drops another's certificate — the per-source isolation is verified
+  end-to-end against a live ACME (Pebble) CA. This closes the mesh-only control-plane-name gap in
+  which a single failing name could poison a whole batch's renewal.
+
+- **Default-on durable-topic retention / reclaim.** A leader-gated maintenance sweep now reclaims the
+  backlog of a *true-orphan* (no-consumer) messaging topic — and an ended run's event log — bounding
+  the previously unbounded `mq/` and run-log accumulation. Two independent, configurable axes: a
+  **time** window (`retention_ms`, default 7 days) dead-letters aged records (recoverable via the
+  dead-letter queue, honouring a shorter per-message TTL), and a **size** cap (`retention_bytes`,
+  default 256 MiB per topic) hard-drops the oldest records once a topic's footprint exceeds it. Node
+  defaults plus per-topic overrides on `TopicPolicy` (`queue policy --retention-ms` /
+  `--retention-bytes`). It never sweeps a topic with a live consumer, skips leased in-flight records,
+  and on a cluster reclaims via an explicit replicated-delete proposal (mixed-version safe). The
+  per-sweep orphan-ready warning is now throttled to one summary line per topic.
+
+### Fixed
+
+- **Certificate renewal no longer evicts a still-valid certificate on a transient failure.** The edge
+  cert-refresh pass is now continue-on-failure with a per-domain cooldown and a bounded per-pass
+  obtain budget: a renewal/issuance blip for one domain serves its last-good still-valid certificate
+  rather than dropping the domain or aborting the whole pass (single-node and cluster).
+
+### Changed
+
+- **(Library, breaking)** `boatramp-core::messaging::TopicPolicy` is now `#[non_exhaustive]` with a
+  builder (`TopicPolicy::new().with_*()`) and gains `retention_ms` / `retention_bytes`
+  (`#[serde(default)]`). A partial `queue policy` update now MERGES — an omitted axis preserves its
+  stored value — rather than replacing, so an unrelated edit can no longer silently reset a retention
+  opt-out. External exhaustive struct-literal constructors of `TopicPolicy` must move to the builder.
+
+## [0.76.1] — 2026-11-30
+
+### Fixed
+
+- **Consumer-drain isolation — a stalled consumer no longer wedges steady-state delivery.** The
+  ready-set delivery drainer dispatches each ready topic's consumer batch INLINE on a single loop, and
+  a consumer whose per-message step HUNG had no wall-clock bound: the wasmtime epoch deadline and fuel
+  budget bound only *wasm execution*, so a guest suspended in a never-returning host call (a wedged
+  downstream, a blocking `run::emit`), or a hung per-message `signed_context` binding rebuild, stalled
+  the entire node's consumer delivery until the next restart. The per-message step is now
+  wall-clock-bounded at both points: the guest invoke at `max(2 × timeout_ms, 60 s)` — rolling back any
+  open transaction (itself time-bounded, so a hang that was mid-SQL is abandoned rather than re-wedging
+  cleanup) and failing `Timeout` — and the binding rebuild at 10 s. A timed-out message nacks →
+  redelivers → dead-letters after `max_attempts`, so a persistently-hung consumer can no longer starve
+  the lane. The epoch still fires first for an ordinary wasm overrun, so the backstop only ever catches
+  a true host-call / rebuild hang, never a within-budget invocation. The invoke backstop floor is
+  tunable per node via `HandlerEngine::with_consumer_invoke_backstop_floor_ms`.
+
+### Documentation
+
+- **`messaging-producer` delivery-mode funcs documented.** The guest-facing `publish-batch` /
+  `publish-delayed` / `publish-with-ttl` / `publish-with-priority` functions (shipped on `main`
+  since 2026-09-19) were missing from the mdbook docs. "Use the messaging binding" now covers all
+  four alongside `publish`.
+
+## [0.76.0] — 2026-11-27
+
+### Added
+
+- **Scoped run streaming — the durable RUN primitive (P1).** A **run** is a correlation-scoped,
+  DURABLE, resumable event stream built ON the v0.74 consumer-delivery core (the durable
+  claim/lease/ack/retained-log model behind `claim_grouped` — never the lossy `Messaging::subscribe`
+  fan-out), so a client can invoke a server-side agent and watch its progress → result stream back
+  live, with lossless resume on reconnect. A long-lived bus-consumer agent can now EMIT events to a
+  run over time (the gap `invoke-streaming`'s synchronous HTTP re-entry did not cover). Behind the
+  OFF-by-default `run-streaming` cargo feature + the OFF-by-default node posture
+  `allow_guest_run_streaming`; batteries-included in the released image, runtime-opt-in via the
+  posture + a declared `run` import. A new guest-facing WIT interface (`boatramp:handlers/run`,
+  advertised Experimental) ⇒ needs a `boatramp-uchron-shim` rev to expose it to guests.
+  - **The run scope + envelope (core).** A run is its OWN durable grouped topic under a reserved,
+    tenancy-fenced namespace — `{project}/.boatramp-run/{scope}/{run_id}` — **structurally
+    unreachable by any guest messaging producer**: the host roots every guest topic under a host-chosen
+    prefix (`{project}/bus/` for a `bus:<topic>`, else the component-private `{project}/{site}/`) with
+    the guest's string riding only as an opaque suffix, so a guest topic can never reach the sibling
+    `{project}/.boatramp-run/…` root (the host-rooting-prefix invariant — the guest publish path runs
+    no object-key check). The scope segment is composed by the HOST from the invocation's
+    resolved own-tenant (`t_{tenant}`, or `u` untenanted), so a `run_id` from tenant A composes a
+    different key under tenant B — cross-tenant reach is structurally impossible (and the `run_id` is
+    a 128-bit-random, unguessable token on top). Typed envelope
+    `{run_id, seq (monotonic durable cursor), kind: progress|result|error|end|cancelled, timestamp,
+    payload (JSON bytes)}`.
+  - **Emit / attach / cancel (host API + guest WIT).** `create` / `emit(id, kind, payload)` /
+    `attach(id, after-seq)` (a resumable `run-stream` resource) / `cancel(id)` / `status(id)`. Emit
+    allocates the monotonic `seq` via an atomic CAS on the per-run state and publishes the envelope to
+    the retained log; attach opens a fresh consumer group per attacher (fan-out), replays the retained
+    log skipping `seq ≤ after-seq`, then tails — lossless, in `seq` order. **Cancellation, both
+    modes:** explicit `cancel`, and DROP-CANCEL (default) when an attacher drops before a terminal
+    event; either emits the distinct terminal `cancelled` envelope AND makes the emitting agent's next
+    `emit`/`status` observe the stop (so it does not keep burning compute). A run is **single-emitter**
+    (one run ⇔ one task): attach delivers in `seq` order and ends on the first terminal, so concurrent
+    emitters to one run can interleave/race — fan-in several producers onto a `bus:` topic instead.
+  - **Extends, does not duplicate.** The engine (`boatramp-server`) reuses the unchanged
+    `claim_grouped` / `ack` / lease / retained-log core and the shared durable claim pump; it adds
+    only the per-run correlation scope, the envelope, the `seq` allocator, and cancellation. P2 (the
+    external HTTP front door + a run-scoped token) and the sync-handler emit path (P1b) layer on top.
+  - **P1 Security-review hardening (fail-closed).** Folded in from the SHIP-WITH-FIXES review:
+    (1) **fail-close an untenanted run under a multi-tenant posture** — when a node is multi-tenant but
+    no own-tenant resolves (anonymous, a capability funnel, cron/system, empty-tenant), the run grant is
+    REFUSED rather than collapsed into the shared per-project `u` scope (a cross-tenant reach); the
+    resolved tenant is also screened as a clean key segment (def-in-depth, matching the blob container
+    path). (2) **per-run log cap** — a run may emit at most `RUN_MAX_EVENTS` (100 000) non-terminal
+    events; a further `progress` emit fails closed while a terminal emit is always admitted, bounding
+    the retained log (the per-event 1 MiB cap did not bound a run's total). (3) **ephemeral attach-group
+    cleanup** — the fresh consumer group each `attach` opens is deleted on stream end/drop, so repeated
+    attach/detach no longer leaks group state. (The terminal+idle-run TTL/sweep remains a tracked P2
+    enable-precondition.)
+- **Scoped run streaming — the external front door + run-scoped token (P2).** A NON-GUEST client (an
+  MCP app, a third-party GraphQL client) can now START a run, ATTACH to its event stream, and CANCEL
+  it over authenticated control-plane HTTP — a thin new transport onto P1's transport-agnostic
+  `RunEngine` (no new durability or scope primitive; it reuses the SAME SSE/WS/permit machinery the
+  project-bus consumer surface rides). Behind the SAME OFF-by-default posture `allow_guest_run_streaming`
+  as P1 (+ the `run-streaming` cargo feature); every door returns `403` until an operator opts in.
+  - **Routes.** `POST /api/projects/{project}/runs` — START: body `{ target, input }`; authorizes the
+    caller `Project·Deploy` (invoke rights on the target, the same grade as `/api/functions/{n}/invoke`)
+    + a host-resolved tenant (P1's `run_grant_scope` fence — a run with no resolved tenant under a
+    multi-tenant posture is REFUSED, identical to the guest door); creates the run in the caller's
+    tenant; dispatches a start-message tagged with the `run_id` to the target's `{project}/bus/<target>`
+    topic (the existing publish seam — the target emits to the run via P1's `run.emit`); returns
+    `{ run_id, attach_token }`. `GET …/runs/{run_id}/events` — ATTACH: SSE (default) / WebSocket (on
+    `Upgrade`) / long-poll (`?wait_ms`), resumable by `?after_seq` or `Last-Event-ID`, streaming the
+    typed envelope and ending on the terminal. `POST …/runs/{run_id}/cancel` — explicit CANCEL →
+    the terminal `cancelled`.
+  - **Run-scoped capability token (attach/cancel auth).** START mints a COSE/CWT token
+    (`KIND_RUN_CAP`, reusing boatramp's one capability-token machinery — no new format) scoped to
+    EXACTLY `{run_id, tenant-scope, rights ⊆ attach|cancel}`, fleet-signed, audience-bound to the
+    project, TTL-bound (1 h). An external client presents it as `Authorization: Bearer <token>`;
+    ATTACH/CANCEL verify it FAIL-CLOSED (fleet signature vs the trust root, not expired, audience ==
+    this project, `br_kind == run-cap`, the carried `run_id` equals the path, the scope grants the
+    needed right), then build the run engine from the token's VERIFIED tenant scope — so a token for
+    run A can never attach run B, and a token minted under tenant X's scope composes X's key and so can
+    never reach tenant Y's run. These two routes are therefore UNGATED at the RBAC layer (handler-
+    verified, like `/api/cluster/join`); START keeps its project invoke right. Minting needs an ISSUING
+    node (a fleet signer) — a non-issuing node returns `501` at START.
+  - **Drop-cancel on disconnect.** An SSE/WS attacher that drops before a terminal event cancels the
+    run (when the run armed drop-cancel), so a dropped external watcher stops the target; the ephemeral
+    per-attach consumer group is cleaned up on every teardown. Long-poll does not drop-cancel (a poll
+    gap is not a disconnect). The terminal/idle-run TTL sweep stays the tracked enable-precondition for
+    flipping the posture on — unchanged by P2.
+  - **INFO-1 doc fix.** Corrected a dangling symbol in `boatramp-core::run`'s security-invariant
+    comment (`MessagingHost::resolve_topic` → the real `MessagingBinding::namespace`).
+- **Scoped run streaming — enable-readiness: the TTL / idle-run sweep + P2 Security LOW/INFO
+  hardenings.** The HARD precondition for turning `allow_guest_run_streaming` on (the posture stays
+  OFF in every profile — this only makes the capability SAFE to enable; an operator still opts in).
+  - **Terminal / idle-run TTL sweep (the main deliverable).** P1 pins a run's retained log for LIFE
+    via the never-advanced `ret` retention group, and drop-cancel is best-effort (an abrupt instance
+    or connection teardown leaves a run `Active` with its log pinned) — so without a sweep a run's
+    bytes are NEVER reclaimed. A new scheduler-driven sweep (on the existing maintenance tick that
+    already runs the consumer-group retention sweep + session reap — once a minute per project,
+    leader-only, off the hot claim path) reclaims: **(a) a TERMINAL run** after a retention TTL
+    (default 24 h — kept that long so a reconnecting client can still fetch the result); **(b) an
+    IDLE/ABANDONED run** — `Active`, no emit for an idle TTL (default 1 h) AND no live attacher —
+    which it CANCELS (emits the terminal `cancelled`, the stop signal a returning emitter observes)
+    then reclaims. An actively-emitting run (recent emit) OR a currently-attached run (a live, non-`ret`
+    consumer group) is NEVER reclaimed. TTLs are configurable (`RunSweepTtls`, defaulting to the
+    `RUN_TERMINAL_RETENTION_MS` / `RUN_IDLE_TTL_MS` constants). Reclaim is a COMPLETE purge of the run
+    topic — a new `Messaging::purge_topic` removes the work-queue index + payloads, the retained
+    grouped log + payloads, EVERY group (incl. `ret`) + dead-letters, and the ready/logmax/policy/pause
+    markers (`delete_group` + `retention_sweep` alone leak the work-queue meta records a grouped
+    publish writes), plus the control-plane run-state record. On a cluster the purge is a REPLICATED
+    delete (explicit, version-independent — like the cluster retention sweep). The sweep is
+    host-internal and per-run WITHIN each scope — it never crosses a tenant boundary. Cheap when no
+    runs exist (an empty prefix scan), and reclaims runs left behind even while the posture is off.
+  - **TTL-sweep Security review — self-DoS fix + boundary hardenings (SHIP-WITH-FIXES).**
+    - **MEDIUM-1 (unbounded purge = messaging-delivery self-DoS).** A maxed run's purge is up to
+      ~4×`RUN_MAX_EVENTS` (~400k) deletes. Single-node `purge_topic` no longer holds the instance-GLOBAL
+      `claim_lock` across all of them (which starved consumer delivery — the claim path — on EVERY
+      topic for seconds-to-minutes): it enumerates lock-free and deletes in bounded 1024-key chunks,
+      RELEASING + re-acquiring the lock between chunks so other topics' claims interleave at every
+      boundary. The cluster purge splits its delete set into bounded `WriteOp::Batch` proposals (≤1024
+      each) instead of one ~400k-op Raft entry that would stall the apply loop. The sweep caps how many
+      runs it reclaims per tick (`RunSweepTtls::max_reclaim_per_tick`, default 256) so one tick can't do
+      unbounded work (this also bounds the blast radius of a single per-run failure); the remainder
+      drains on later ticks. The purge stays COMPLETE + IDEMPOTENT across a chunk-boundary interruption
+      (every delete is a no-op if absent, and the control-plane run-state record is removed only AFTER
+      the purge finishes, so a later sweep re-enumerates + finishes any partial). On the IDLE→cancel→
+      reclaim path the cancel has already made the run TERMINAL, so a purge that then FAILS leaves a
+      now-terminal run that re-reclaims via the terminal arm only after the terminal-retention window
+      (~24 h), NOT on the next tick — bounded, never a permanent leak.
+    - **LOW-2 (terminal arm live-attacher).** The terminal-retention arm now also skips a run with a
+      LIVE attacher, so a client replaying a 24h-old terminal log right at the retention boundary isn't
+      purged mid-replay; it reclaims on a later tick once no reader is attached (the same guard the idle
+      arm uses).
+    - **LOW-3 (serde-default `Active` 0-clock).** A legacy/pre-sweep `Active` record that deserializes
+      `created_ms` / `last_emit_ms` as `0` is backfilled to `now` at the sweep's read, so an
+      idle-since-1970 clock can't satisfy the idle test and get the run spuriously cancelled on the
+      first sweep.
+  - **LOW-2 — long-poll stream permits.** The long-poll attach now acquires the SAME per-scope +
+    per-IP stream permits SSE/WS do (keyed by `run:{run_id}`), so concurrent long-polls — and the
+    ephemeral-group churn each opens on the holder's own run — are bounded (shed to `503`/`429`)
+    exactly like the streaming transports, rather than being an un-capped hole.
+  - **INFO-1 — START target shape.** Documented that a START `target` is a bus TOPIC PATH (a real
+    `bus:` topic is dotted/slashed, e.g. `concept.generate` / `orders/created`), screened with
+    `validate_object_key` (rejects traversal, control bytes, `*`, and the reserved `.boatramp*`
+    namespace) rather than a single `validate_resource_name` segment (which would wrongly reject those
+    topics); the start is confined to `{project}/bus/<target>`, so a screened target can never escape
+    the bus or reach the run keyspace.
+  - **LOW-1 / INFO-2 / INFO-3 — documented.** The run-cap is a plain bearer (ATTACH/CANCEL bypass the
+    middleware's PoP / `require_channel_bound_tokens`): a leaked `attach_token` grants attach+cancel on
+    ONE run for its short mandatory TTL (3600 s) with no in-TTL revocation (INFO-3) — never broad creds,
+    never cross-run / cross-tenant / cross-project, and now further bounded by the sweep (a reclaimed
+    run's token resolves to `NotFound`). cnf-binding the run-cap (a holder-key `cnf` + per-request PoP
+    on the RBAC-ungated attach/cancel routes, plus the external-client contract change that implies) is
+    a LARGER change assessed and DEFERRED as an enable-time follow-up (NOT implemented; no posture
+    flipped). The ghost-tenant START (INFO-2 — a start for a non-existent target, RBAC-gated, matching
+    the bus precedent) and the orphan run it leaves (INFO-4) are noted; the orphan self-heals via the
+    idle-run sweep.
+- **Scoped run streaming — the GraphQL-subscription face (P3).** A GraphQL subscription can now ATTACH
+  to a durable RUN by id and watch its events stream back over the already-shipped graphql-sse
+  transport — the third door onto the same P1 run primitive, alongside the guest `run` binding and the
+  P2 external HTTP door. **D2 Option A (owner-confirmed): boatramp stays GraphQL-AWARE, not an engine.**
+  The guest's own `async-graphql` resolver runs in-guest and owns the subscription's authz — its START
+  mutation (via the P1 `run` capability) mints + hands the client an unguessable `run_id`; boatramp
+  NEVER executes the resolver. A subscription whose single root field is one of the site's declared
+  `[handlers.graphql] run_subscriptions` fields AND carries a `run-id` argument (named `id` / `runId`, a
+  string literal or a `$variable`) is ATTACHED to that run via P1's `RunEngine::attach`; each
+  `RunEnvelope` payload is framed as a graphql-sse `next` event (`id:` = the `seq`, for `Last-Event-ID`
+  resume), ending with a graphql-sse `complete` on the run's terminal event. Behind the SAME
+  OFF-by-default posture `allow_guest_run_streaming` (+ the `run-streaming` cargo feature) as P1/P2.
+  - **Authz = the guest-resolver path (D2-A), not a new credential.** The host resolves the
+    SUBSCRIBER's own-tenant from the request bearer under the site's `/graphql` tenancy declaration
+    (the same gateway caller-facts resolution the guest `run.create` door uses for a bearer `token`/`domain` tenant — but NOT the extra `session_cookie`/`signed_context`/`sealed_state`/`preauth` sources `build_bindings` also accepts, so a run created under one of THOSE resolves to None or a different scope and is simply not attachable via this face ⇒ `404`, always fail-closed, never a cross-tenant read) and attaches under `run_grant_scope` —
+    fail-closed exactly like the guest door: a subscription can NEVER attach a run outside its own
+    tenant (a foreign-tenant id composes a different key ⇒ `404`), and an untenanted subscription under
+    a multi-tenant posture is REFUSED. Within a tenant the guest resolver's START decision + the
+    unguessable id are the fence. (The run request is already authenticated by the site's own bearer
+    auth, so no separate run-cap token is minted here; P2's run-scoped token remains the path for a
+    purely external, no-site-principal client.)
+  - **NO new guest-facing WIT.** The run-binding rides the guest's OWN GraphQL schema (a declared
+    subscription field + the guest's START mutation over the existing P1 `boatramp:handlers/run`
+    interface) and a host config knob (`run_subscriptions`) — no new/changed WIT surface, so no shim
+    rev for P3 beyond P1's.
+  - **No drop-cancel on this face.** graphql-sse is a RESUMABLE transport (the client reconnects with
+    `Last-Event-ID`), so a transient `EventSource` drop must NOT cancel the run — that would kill a run
+    on a normal reconnect and defeat resume. A genuinely abandoned run is reclaimed by the idle-TTL
+    sweep; an explicit stop goes through the guest `run.cancel` or the P2 cancel route. The ephemeral
+    per-attach consumer group is still GC'd on teardown; the per-run connection caps (per-scope +
+    per-IP, keyed by `run:{run_id}`) match the other stream transports.
+- **Run streaming — folded review follow-ups.** (a) **LOW-1 (cluster payload-orphan).** The cluster
+  `RaftMessaging::purge_topic` now frees object-store payloads BEFORE proposing the index deletes
+  (mirroring the single-node inline free), so a propose-failure partway through a multi-batch purge can
+  no longer orphan a payload permanently — the ids are already freed (idempotent), and any index keys
+  left behind are re-enumerated + re-freed by the next sweep. (b) Corrected the single-node
+  `purge_topic` lock-discipline comment: the between-chunk anti-starvation rests on the YIELD + the
+  executor polling the woken waiter first, NOT on `futures::lock::Mutex` being FIFO-fair (the
+  uncontended fast path would otherwise let the purge re-win the lock every chunk). (c) Corrected the
+  MEDIUM-1 CHANGELOG note: on the IDLE→cancel→reclaim path a purge that then fails leaves a now-terminal
+  run that re-reclaims via the terminal arm only after the ~24 h terminal-retention window, not on the
+  next tick.
+
+- **Operator work-queue reclaim — `queue purge` + a subscriber-aware orphan signal (#15).** Recovery for the ungrouped work-queue (competing-consumer, delete-on-ack) backlog that otherwise grows without bound when a topic has NO consumer. (1) A new `Messaging::purge_work_queue(topic)` drops every live `mq/{topic}/{id}` record + its payload + the per-topic ready marker — scoped to the topic's OWN work-queue (direct children only), never the dead-letter store nor any grouped fan-out state; single-node deletes locally, the cluster impl routes an EXPLICIT replicated delete proposal through the leader (mirroring `gc_grouped` / `purge_dead_letters`). Exposed as two fail-closed operator endpoints — site-scoped `POST /api/sites/{site}/_boatramp/queue/purge` (`Site·Write`) and bus-scoped `POST /api/projects/{project}/_boatramp/bus/queue/purge` (`Project·Admin`) — plus a typed response, a `queue purge` CLI command, and a client method. (2) The scheduler's orphaned-ready signal (the `boatramp_orphaned_ready_topic` gauge + warn) is now subscriber-aware: a work-queue topic drained by an externally-registered consumer group (a durable SSE/WS subscriber) or a webhook sink is no longer false-flagged as orphaned. See `crates/boatramp-core/DESIGN-workqueue-retention.md`.
+
+### Security
+
+- **Data-integrity hardening: a failing SQL commit is no longer swallowed (silent lost writes).**
+  `SqlSession::finalize` closed each per-invocation transaction with `let _ = txn.commit()…` — a
+  COMMIT that errored was discarded with no log and no surfaced error, so an invocation could be
+  acked-as-done (a messaging **consumer**) or `200`'d (a `wasi:http` handler) while its SQL writes
+  were LOST at commit. `finalize` now returns the commit/rollback outcome and **never swallows it**:
+  every failure is logged at `ERROR` with the database name and whether it was a commit or a
+  rollback, and a failed COMMIT on a clean invocation is turned into a real failure:
+  - **Consumer / session / tcp-connection lanes** — a commit that fails after a clean `handle`
+    becomes a new `HandlerError::CommitFailed`, so the consumer drain **NACKs / redelivers** (and
+    eventually dead-letters, `last_error = commit-failed`) instead of acking the lost write. The
+    consumer's instantiation-error early return now also explicitly rolls back (symmetry with the
+    post-call path).
+  - **`wasi:http` lane** — the response head is produced via the out-param before finalize and
+    cannot be un-sent, so a post-response commit failure is logged **and metered** on a new
+    per-component `commit_failed` stat (the alertable signal for a silent lost write); documented as
+    a known limitation — keep commit-critical work on the consumer path.
+  - **New `commit_failed` per-component counter** on the admin instance-stats snapshot (every
+    nonzero value is a lost write to investigate).
+  - The by-design commit-condition divergence (an http handler commits unless it traps; a
+    consumer/session/tcp handler commits only on an `ok` return, else rolls back and redelivers) is
+    now documented in the `sql` handler guide and the `finalize` binding doc.
+  - `HandlerError` is now sealed **`#[non_exhaustive]`**. The same cut adds the `CommitFailed(String)`
+    variant, so this is the one breaking event; the seal lands with it so every *future* variant is
+    additive (per the non-exhaustive-public-struct policy). Downstream (cross-crate) exhaustive matches
+    must carry a wildcard `_ =>` arm mapping an unknown variant to a safe 500-class / generic-error
+    outcome (never a silent success); in-crate matches are unaffected.
+  - **Breaking (`boatramp-handlers` published crate → uchron / luigi):** both the new
+    `HandlerError::CommitFailed(String)` variant **and** the `#[non_exhaustive]` seal break any
+    downstream exhaustive `match` on `HandlerError` — such a match must add a wildcard `_ =>` arm
+    (which also absorbs every future variant). Relay to uchron / luigi before they bump.
+
+### Changed
+
+- **Gateway request-buffering (`buffer_requests`) slow-client guard is now throughput-aware
+  instead of a flat wall-clock cap — a steadily-progressing large upload no longer
+  false-`408`s.** The v0.73.0 buffering guard aborted a length-unknown upload once total
+  buffering time crossed a flat ~120 s whole-phase budget, regardless of progress — so a large
+  upload that was merely slow (a 1 GiB layer trickling at a legitimate 5 MB/s takes ~200 s)
+  was wrongly cut with `408 Request Timeout` (the latent secondary behind the tokenfield
+  git-LFS incident; the active cause, an h2 `Expect: 100-continue` deadlock, was fixed in
+  v0.75.0). The guard is now three parts, each aborting with `408`:
+  - **read-idle** (`--buffer-read-timeout-ms` / `buffer_read_timeout_ms`, default 30 s) —
+    unchanged; catches a fully-stalled client.
+  - **minimum-throughput floor** (NEW `--buffer-min-rate-bytes-per-sec` /
+    `buffer_min_rate_bytes_per_sec`, default **1024** = 1 KiB/s, averaged over the NEW
+    `--buffer-min-rate-window-ms` / `buffer_min_rate_window_ms`, default **30 s**) — replaces
+    the flat whole-phase cap as the primary backstop. It cuts a stalled OR a drip-feed
+    slow-loris that never idles, while letting a steadily-progressing upload of **any** total
+    size finish as long as it clears the floor. Set the floor to `0` to disable it (rely on
+    read-idle only); a positive floor below the **64 B/s minimum-effective** threshold is treated as
+    *near-disabling* (too low to cut a drip) and follows the same rule as a disabled floor — see the
+    validation note below.
+  - **absolute ceiling** (`--buffer-total-timeout-ms` / `buffer_total_timeout_ms`, now default
+    **1 hour, ON**) — a hard per-connection upper bound on total buffering time regardless of
+    throughput. The throughput floor alone leaves a residual gap: a client dripping just over the
+    floor clears the rate check AND never idles, so with no ceiling it could hold a connection slot +
+    up to `max_buffer_bytes` of temp spill for `max_buffer_bytes ÷ floor` (≈ 12 days at the 1 GiB +
+    1 KiB/s defaults) before the `413` cap fires. The 1 h default is anchored to a realistic minimum
+    legitimate rate (~291 KiB/s to fill 1 GiB in an hour — no real registry push is that slow), so it
+    does not false-`408` a legitimate upload the way the old flat 120 s cap did. Set
+    `--buffer-total-timeout-ms 0` to DISABLE it (opt-out for a rare genuinely-huge/slow-link
+    upstream) — permitted only while the throughput floor stays on.
+  - **node-wide buffering-concurrency cap** (NEW `--max-concurrent-buffering` /
+    `BOATRAMP_MAX_CONCURRENT_BUFFERING` / `[serve] max_concurrent_buffering`, default **128**) — the
+    structural total-exposure bound. Gateway buffering does not go through `max_concurrent_uploads`
+    (that gates only the blob/storage path), so a process-wide semaphore now caps simultaneous
+    buffering operations across all listeners/upstreams; beyond the cap, further buffering fails fast
+    with `503 Service Unavailable` (a local pre-dial refusal — it never contacts a backend, so it does
+    not affect passive health / eject a backend). Worst-case node temp spill is bounded at
+    `limit × max_buffer_bytes`. A configured `max_concurrent_buffering: 0` is **rejected at config
+    load** (the cap is a DoS bound and cannot be disabled — omit it for the default instead); the
+    runtime keeps a `≥ 1` clamp as defense-in-depth.
+
+  Default-off upstreams are unchanged (the new config fields are skipped when unset, so stored
+  gateways are byte-identical). Declare-time validation rejects a buffering knob set without
+  `buffer_requests`, a zero read-idle / window, and — to disable OR near-disable the throughput floor
+  (`buffer_min_rate_bytes_per_sec: 0`, or a positive value below the 64 B/s minimum-effective floor) —
+  requires an explicit positive absolute ceiling, so the floor and the ceiling can never both be off
+  (that would leave buffering bounded only by the per-read idle timeout, letting a ~1 B/s drip hold a
+  slot for years). A zero absolute ceiling (`buffer_total_timeout_ms: 0`) means "ceiling disabled"
+  (the opt-out), not an error.
+
+## [0.75.0] — 2026-11-26
+
+### Added
+
+- **New `boatramp handlers secrets` CLI verb — edit a site's handler↔secret bindings without a
+  content redeploy (roadmap #4).** `[handlers].secrets` (ENV name → secret-ref) lives in the site's
+  mutable config, not the deployment; folding a rotation into an `apply.cfg`
+  `config.handlers.secrets` block also deploys + activates the site's content — overkill for adding
+  or rotating one reference. The new verb edits just that map through the SAME site-config API
+  `apply`/`sync` use (a read-modify-write, config-only, no reactivate):
+  - `boatramp handlers secrets list <site>` — print the current ENV name → secret-ref bindings.
+  - `boatramp handlers secrets set <site> ENV_NAME=secret-ref …` — insert or update one or more
+    `ENV=reference` pairs (repeatable).
+  - `boatramp handlers secrets unset <site> ENV_NAME …` — remove the named ENV key(s) (an absent
+    name is a no-op, not an error).
+- **Runtime-editable handler egress authorization — widen a workload's outbound-TCP allowlist at
+  runtime, no redeploy (roadmap #12).** A handler / consumer / cron / session can now reach a
+  per-customer host known only at RUNTIME (e.g. `imap.gstruct.com:993`) by registering it in a new
+  runtime-editable overlay, instead of baking every host into the deploy manifest:
+  - **Shape** — a `handlers.egress_allow` map on the site config (`HandlersSiteConfig`, the
+    runtime-editable `handlers.secrets` analog), keyed by the workload's dispatch identity (a
+    handler/cron `route`, a consumer `topic`); its value is a list of ADDITIONAL static `host:port`
+    / `ip:port` / `CIDR:port` targets (the same grammar as the deploy `egress_allowlist`). Edited
+    via the EXISTING authenticated `PUT /api/sites/{site}/config` — the same path that edits
+    `handlers.secrets`, so no new endpoint. **Host-authoritative** (control-plane config, never
+    guest-supplied at dial). Each entry is validated fail-closed-loud at the PUT.
+  - **Semantics** — the overlay is **unioned** onto that workload's deploy-time `egress_allowlist`
+    at dispatch, then fed to the **UNCHANGED** dial-time gate. Strictly **additive — reach, not
+    authority**: it widens WHICH global `host:port`s a workload may reach; it does NOT grant
+    `wasi:sockets`, flip the node posture, or relax the `is_global_ip` SSRF floor — an
+    internal/metadata/RFC1918/loopback entry is still refused at dial. The static overlay is
+    consulted on BOTH the `connect-tls` (IMAPS) and `connect-plaintext` (POP3) legs. Empty overlay
+    ⇒ byte-identical to the deploy allowlist alone (`empty ⇒ deny-all` preserved). Cluster
+    propagation + TOCTOU safety ride the existing content-addressed site-config mechanism (no new
+    machinery), exactly as `handlers.secrets` does.
+  - **Operator integration (replace-set)** — the overlay IS the registered set: register = a PUT
+    adding the `host:port`; de-register = a PUT omitting it. Re-registering a present host is a
+    byte-identical no-op; drift self-heals to the last PUT.
+- **Host-mediated guest egress self-register capability (`boatramp:handlers/egress-register`).** The
+  guest-facing companion to the control-plane edit above, so a workload can self-manage the hosts it
+  dials from INSIDE its guest (e.g. a mailroom fetch handler replace-sets its own IMAP/POP3 upstreams
+  each tick) with no control-plane token: `set-egress(hosts)` REPLACE-SETs the `host:port`s, written
+  to the SAME `handlers.egress_allow` overlay. **Self-scoped (load-bearing):** the guest passes ONLY
+  the host set — the HOST bakes the invocation's OWN per-workload key (the handler/cron `route`, the
+  consumer `topic`, the session route — the SAME key its dial reads, so write and read cannot drift),
+  so a guest can set ONLY its own workload's egress, never another's. Gated by a new node posture
+  **`allow_guest_egress_register`** (OFF by default in every profile; an operator opts in) + the
+  `egress-register` grant — deny-by-default at every layer. Every entry is grammar- + SSRF-floor-
+  validated at register (all-or-nothing); the dial-time floor stays authoritative. The persist is a
+  lock-atomic per-workload overlay write, so concurrent self-registers for different workloads
+  converge (no clobber). A self-register takes effect on the next dispatch (overlay binds at dispatch).
+- **A broad typed DDL (schema-change) builder — `boatramp-core::ddl` (roadmap #13).** A pure AST →
+  validated-SQL emitter (the schema-creation counterpart to the `orm` query compiler: no I/O, no
+  credential, no authority), whose output runs **only** on the already-gated owner-role
+  `project migrate` seam (`Project·Admin`) — so it grants **zero new runtime authority**; it is pure
+  codegen that makes migration DDL typed and identifier-safe. v1 operation set:
+  - `CreateTable` — with a **tenant-scoped variant** that additionally emits the RLS policy (keyed on
+    the `rls_session` tenant-GUC convention, `USING`/`WITH CHECK current_setting(…)`) **and**
+    `ALTER TABLE … FORCE ROW LEVEL SECURITY`, so a builder-made tenant table can never ship RLS-less.
+  - `AddColumn`, `CreateIndex` (btree/hash/gin/gist/**hnsw/ivfflat**), `CreateType` (enum).
+  - `DropTable`/`DropColumn`/`DropIndex` + `AlterColumnType`/`RenameTable`/`RenameColumn`, each behind
+    an explicit `destructive: true` acknowledgement (a DX guard against accidental data loss — NOT a
+    new authority boundary; a raw `Sql` step can already `DROP` at the same owner altitude).
+  - Portable scalar column types + `jsonb`/`uuid`/**`vector(N)`** (the Postgres-specific types,
+    tenant RLS, indexes, and enum `CREATE TYPE` are Postgres-only and fail closed elsewhere).
+  - **No-injection by construction:** identifiers go through the shared `orm` ident rule and reject
+    any dot (so a schema-qualified name can never be emitted); defaults are a **closed enum**
+    (`literal` / `now()` / `null` / `gen_random_uuid()`), never a free-SQL string; the builder refuses
+    the host-owned `boatramp_migrations`/`schema_migrations` ledger namespace; it **never** emits
+    `CREATE EXTENSION` (that stays the operator-allowlisted `Extension` step). The vector
+    metric→opclass→query-operator coupling (`vector_cosine_ops`⇒`<=>`, `vector_l2_ops`⇒`<->`) is
+    derived from one `Metric`, so an index and its kNN query can't drift; `CONCURRENTLY` surfaces a
+    `no_transaction` flag for the migration step.
+  - The public `ddl` enums (`Ddl`, `ColumnType`, `ScalarDefault`, `TableConstraint`, `TypeBody`,
+    `IndexMethod`, `DdlError`) are `#[non_exhaustive]`, so the specced growth (composite/domain/range
+    types, further operations) stays additive.
+
+### Changed
+
+- **`orm-vector` graduated Experimental → Stable** — the metric set (cosine `<=>` / L2 `<->`) and the
+  `vector-literal(string)` value round-trip are settled; no WIT or `value`-variant change.
+
+### Breaking
+
+- **`#[non_exhaustive]` + builder seal of `StreamConfig`** (deferred from v0.74.0, which added
+  `cors_allowed_origins`: a bare seal there broke a cross-crate struct literal, even one using
+  `..Default::default()` — sealing a struct forbids a struct literal from outside its defining
+  crate regardless of `..Default`). `boatramp_types::config::StreamConfig` is now
+  `#[non_exhaustive]`, so a later field add stays non-breaking for downstream crates (uchron,
+  luigi). **Downstream construction must migrate**: build via
+  `StreamConfig::builder(route).topics(..).websocket(..).publish_topic(..).authz(..).cors_allowed_origins(..).build()`,
+  or `StreamConfig::default()` followed by field assignment — never an exhaustive or
+  `..Default::default()` struct literal. Every in-tree cross-crate construction site (all in
+  `boatramp-server` test code: `tests/conformance.rs`, `src/lib.rs`, `tests/connect_server_stream_live.rs`)
+  is migrated.
+- **`HandlersSiteConfig` sealed `#[non_exhaustive]` + builder** — this long-published site-config
+  struct is now `#[non_exhaustive]` with a fluent `HandlersSiteConfig::builder()` covering every
+  field (including the new `egress_allow`). A cross-crate struct literal (even
+  `HandlersSiteConfig { … , ..Default::default() }`) no longer compiles; migrate to the builder (or,
+  in-crate, `Default::default()` + field assignment). Sealing it makes every future field add — like
+  `egress_allow` itself — a non-breaking change.
+- **New `Resource::HandlerPolicy` authz right** (roadmap #12): the grouped control-plane right that
+  gates runtime handler-policy facets (`<project>/<site>/<facet>`, facet ∈ {`egress`} today), carried
+  by the global `admin` role by default. `Resource::ALL` grows 11 → 12; downstream crates
+  (uchron/luigi) that match the `Resource` enum exhaustively or compile the Cedar closures must add
+  the new arm (the enum stays non-`#[non_exhaustive]`, so adding a variant is the relayed break).
+- **Guest capability surface `HOST_HANDLERS_VERSION` 0.14.0 → 0.15.0** — a NEW
+  `boatramp:handlers/egress-register` import (additive: a pinned older guest that does not import it is
+  unaffected; a pre-#12 host rejects the unknown import at link). The guest-facing WIT is vendored into
+  `boatramp-uchron-shim` the same cycle (the new import off-by-default feature-gated).
+
+### Fixed
+
+- **HTTP/2 serving: a request carrying `Expect: 100-continue` no longer deadlocks.** boatramp
+  advertises h2-first in ALPN, so a client that negotiates HTTP/2 and sends its upload (e.g.
+  git-lfs doing a `PUT`) issues the request HEADERS with `expect: 100-continue` and then **waits**
+  for an interim `100 (Continue)` before sending any DATA. The h2 serving layer had no
+  `Expect: 100-continue` handling and never emitted that `100`, so a body-reading handler — a
+  reverse-proxy forward leg blocked on `data.next()` — hung waiting for a body the client was
+  withholding: zero bytes forwarded upstream, no response, the client timing out and retrying
+  forever (the h1 path already handled this). The h2 driver now emits a genuine **interim** `100`
+  (a `:status 100` HEADERS with **no** `END_STREAM`, so the stream stays open for the real final
+  response) **lazily, on the handler's first read of the request body** — matching Go's
+  `net/http2` server (`requestBody.Read` → `write100ContinueHeaders`) and a Go/Caddy reverse
+  proxy, which **terminate** the 100-continue handshake at the server leg (auto-send the `100`,
+  then forward the body) rather than relaying an upstream `100`. The `100` is sent at most once; a
+  client that ignores the handshake and streams its DATA without waiting still completes (a late,
+  harmless `100`, never a double-send), and a request without `Expect` is unchanged. A new
+  real-h2-stack regression gate (`boatramp-http/tests/h2_expect_continue.rs`, driven by the
+  reference `h2` client's `poll_informational` against `serve_connection_mux`) covers it: without
+  the fix the client's wait for the `100` deadlocks; with it the `100` arrives on the first body
+  read and the upload flows to completion.
+
+### Security
+
+- **Runtime egress authorization is capability-grade — gated above a pure config edit, and
+  per-workload-scoped.** Editing the `handlers.egress_allow` overlay (adding OR removing a host)
+  changes an outbound network surface: deploy-grade authority a pure `Site·Write` holder (a console
+  config editor) must NOT wield. Any change to `egress_allow` vs the stored config requires the new
+  **`HandlerPolicy·Write`** right on the MANDATORY-FACET target `<project>/<site>/egress`; a
+  byte-identical re-PUT needs only the base `Site·Write` (so a declarative re-apply by a non-policy
+  principal still works). The facet segment is mandatory: a facet-less `HandlerPolicy` grant
+  authorizes nothing, a different facet never retroactively widens to egress, and only a deliberate
+  project/global wildcard (`admin`) spans facets. The guest `egress-register` capability writes the
+  SAME overlay but **self-scoped** — the host bakes the invocation's OWN per-workload key, so a guest
+  can set ONLY its own workload's egress, never another's — and is off by default (node posture
+  `allow_guest_egress_register` + the `egress-register` grant, deny-by-default at every layer). The
+  overlay is strictly **additive — reach, not authority**: it never grants `wasi:sockets`, flips the
+  node posture, or relaxes the dial-time `is_global_ip` SSRF floor, which stays authoritative on both
+  the `connect-tls` and `connect-plaintext` legs (an internal/metadata/RFC1918/loopback entry is
+  still refused at dial).
+
+## [0.74.0] — 2026-11-26
+
+### Added
+
+- **Non-wasm bus-consumer delivery — external clients can consume their own project/site topics
+  without busy-polling.** Three consumer-selectable transports over the existing durable
+  claim/ack/nack lease + redelivery + DLQ core, on a new authenticated control-plane surface (NOT
+  the in-cluster shim), tenant-fenced by a new `Messaging` right:
+  - **Long-poll** — `POST /api/projects/{project}/bus/claim/{*topic}?wait_ms&lease_ms&max&group&…`:
+    the claim parks on a publish wake (zero busy-poll, bounded by `wait_ms`) and returns a batch, or
+    empty at the deadline; `POST …/bus/ack` / `POST …/bus/nack` settle via the opaque handle.
+  - **Durable stream** — `GET /api/projects/{project}/bus/subscribe/{*topic}?group&start&lease_ms&max_ack_pending`
+    (SSE, or WebSocket on `Upgrade`): a per-subscriber `group` lease with ack/nack (inline WS
+    frames, or the shared ack side-channel for SSE), `max_ack_pending` back-pressure, resume,
+    redelivery on lease expiry, and DLQ at `max_attempts`. Delivery rides the leader-serialized
+    grouped claim, so it is cluster-correct with no extra fan-out.
+  - **Webhook sink** — a host-run signed-POST consumer, registered at runtime
+    (`PUT`/`DELETE /api/projects/{project}/bus/sinks/{name}`, `Messaging·Admin`) or declaratively
+    (`routing.webhook_sinks`): HTTP 2xx = ack, non-2xx/timeout = `nack_after(backoff × attempts)`,
+    DLQ at `max_attempts`. Each POST is HMAC-SHA256-signed over `id + attempt + timestamp + topic +
+    body` (`X-Boatramp-Signature` + `X-Boatramp-Timestamp`); the destination is a sealed secret,
+    SSRF-floored (https-only, `is_global_ip`, DNS-rebind-pinned) at both register and delivery, with
+    a per-sink `egress_allow` allowlist (empty ⇒ deny-all).
+  - A new `Resource::Messaging` right fences consumers to their own project (`Messaging·Read` on
+    `<project>/<topic>` for claim/subscribe/ack/nack; `Messaging·Admin` on `<project>` for sinks).
+  - A new built-in **`messaging_consumer`** default role grants exactly `Messaging·Read` on the
+    project wildcard (`<project>/*`) — the least-privilege way to grant external bus-consume access
+    (claim/subscribe/ack/nack across every topic on one project's `{project}/bus/`) so a consumer
+    never needs global `admin` or a hand-authored policy; it does **not** grant webhook-sink
+    registration (`Messaging·Admin`) or any non-messaging right.
+- **Native (host-served) SSE/WebSocket stream routes support CORS.** A per-stream
+  `cors_allowed_origins` allowlist on `StreamConfig` answers the `OPTIONS` preflight and echoes the
+  matched origin (never `*`-with-credentials, never `Allow-Credentials`; off by default =
+  same-origin only), so a browser app on an allowed origin can read a host-served stream.
+- **Compute workloads can declare ephemeral tmpfs scratch mounts.** `ComputeSpec.ephemeral_mounts`
+  (`boatramp compute set --mount <path>[:<size_mib>]`) mounts a sized, RAM-backed, per-workload
+  tmpfs at a declared path on the container, Docker, and micro-VM backends — `nosuid,nodev`,
+  size-capped (charged to the workload's own memory), content-hash-neutral when unset, and
+  multi-tenant-safe without posture-gating (never shared across workloads, never snapshotted).
+
+### Security
+
+- The messaging consumer surface is fail-closed and tenant-fenced: the project is taken
+  structurally from the request path (never a client field or the opaque ack handle); the consumer
+  `group` is validated as a single segment at the core and at every surface (a `/`-bearing group can
+  no longer collide another topic's group-state keyspace to cause cross-topic message loss); `ack`
+  accounts inline-budget bytes from the authoritative stored record, not the client-supplied handle;
+  and the subscription knobs (`lease_ms`, `max_attempts`, `max_ack_pending`), per-project sink count,
+  and retry backoff are all clamped as DoS bounds.
+
+### Breaking
+
+- **`boatramp-types`: new `Resource::Messaging` enum variant.** Downstream crates (uchron/luigi)
+  that `match` on `Resource` exhaustively without a wildcard arm must add a `Messaging` (or `_`) arm;
+  `Resource::ALL` grows 10 → 11. Only the global `admin` role carries the new right by default.
+- **`boatramp-types`: `StreamConfig` gained a `cors_allowed_origins` field.** Downstream code that
+  constructs it with a fully-exhaustive struct literal must add the field or use
+  `..Default::default()` (serde/`Default` round-trips are unaffected). (Sealing it `#[non_exhaustive]`
+  is deferred to a later release, to land with a builder.)
+
+## [0.73.1] — 2026-11-25
+
+### Fixed
+
+- **HTTP/2 serving: a `HEAD` response that declares a `Content-Length` is no longer reset.** The
+  h2 serving writer framed any response carrying a `Content-Length` as a declared-length body
+  regardless of the request method, so a `HEAD` (whose body is empty) tripped the defensive
+  RFC 7540 §8.1.2.6 declared-length **under-run** check (`0 < len`) and the stream was
+  `RST_STREAM`'d — dropping the already-queued HEADERS. A real `HEAD /v2/<name>/blobs/<digest>`
+  relayed over HTTP/2 to the edge was therefore reset instead of completing, breaking registry
+  blob-existence checks (and any h2 `HEAD` to a `Content-Length`-bearing resource, e.g. a static
+  file). The h2 writer now applies the same **`no_body`** rule the h1 writer already did (`HEAD` /
+  `1xx` / `204` / `304`): it sends HEADERS — **including** the `Content-Length` — with `END_STREAM`
+  and **no** DATA, and does not treat the expected-empty body as an under-run. The defensive
+  under-run RST is unchanged for every other response: a non-`HEAD` body that falls short of its
+  declared `Content-Length` still resets. This completes the v0.70.0 response-path
+  `Content-Length`-preserve fix, which kept the header but did not stop the h2 writer from
+  resetting the stream. A new real-h2-stack regression gate
+  (`boatramp-http/tests/h2_head_framing.rs`, driven by the reference `h2` client against
+  `serve_connection_mux`) covers it — the in-process tower `oneshot` conformance path bypasses the
+  writer, which is why this slipped through.
+- **Gateway: the HTTP-upgrade decline passthrough no longer strips `Content-Length`.** When an
+  upstream *declines* a WebSocket/HTTP upgrade and returns an ordinary (non-101) response, the
+  gateway passed it through but dropped `Content-Length`, forcing the re-streamed body to chunked /
+  length-unknown — a latent inconsistency with the v0.70.0 response-path `Content-Length`
+  preservation. The known length is now kept (the `101 Switching Protocols` path is unaffected), so
+  a declined upgrade keeps progress/range and relays a `HEAD`'s `Content-Length`.
+
+## [0.73.0] — 2026-11-25
+
+### Added
+
+- **N4-B: the cluster peer-mesh + TLS runtime substrate is lifted into the `boatramp-node` library
+  (turnkey library `run-node` — PLAN-node-library N4 / N4-B).** The cluster mesh mutual-TLS listener
+  config and its non-loopback-empty-trust fail-closed guard (`boatramp_node::cluster`), the
+  joiner-side dynamic cluster-join (root-anchored join-ticket redemption against a seed's control
+  plane + the node's mesh-key possession proof, adopting only root-verified members —
+  `boatramp_node::join`, driven by the `cluster::bootstrap` run-entry), and the static-identity TLS
+  listener config assembly (the rustls `ServerConfig` builders for the `--tls custom` / `--tls rpk`
+  listeners and the HTTP/3 variant, plus the shared cert-PEM / ACME extra-CA-trust helpers —
+  `boatramp_node::tls`) all move out of the `boatramp` binary's `serve.rs` / `run_cluster` into the
+  `boatramp-node` library crate, so an embedder gets a turnkey cluster + TLS node from the library
+  and the mesh/TLS posture + fail-closed invariants are unit-testable in-process. The binary keeps
+  the file reads, the RPK-identity load/generate, the Raft store open, join/dial, the ACME renewal
+  loop, and the serve loop; it calls the lifted helpers to *build* the config. Behaviour-preserving
+  (a pure move); `cluster` / `tls` feature-gated (`cluster` implies `tls`).
+- **Gateway `buffer_requests`: opt-in per-upstream request-body buffering (Caddy `request_buffers`
+  parity).** A new per-upstream `buffer_requests` flag
+  (`boatramp gateway upstream add --buffer-requests`, default **off**) makes the reverse-proxy
+  forward leg read a **length-unknown** request body (an HTTP/2 `END_STREAM`-delimited body, or an
+  inbound `Transfer-Encoding: chunked` body) to a **bounded, per-request unnamed temp file**
+  (`tempfile::tempfile_in`, unlinked at creation — no reachable/guessable path, no symlink/TOCTOU
+  target, reclaimed on every exit path incl. 413, I/O error, panic), establish its length, and
+  forward it with a `Content-Length` instead of chunked. This is for a strict upstream that rejects a
+  **length-less request body** and demands a declared `Content-Length`. (Note: a normal `docker push`
+  is **not** such a case — its blob `PUT` carries a `Content-Length`, which the proxy preserves
+  unchanged across h1/h2; the blob-`HEAD` `Content-Length` issue some registries hit on older edges
+  was a separate **response-path bug fixed in v0.70.0**, unrelated to this flag.) The buffer is
+  hard-capped by a per-upstream
+  `max_buffer_bytes` (default **1 GiB**, checked before every write → `413 Payload Too Large`), so
+  buffering can never grow memory unbounded (RSS stays flat; the body lives on disk, not in a `Vec`)
+  or fill the disk. A body that already declares a `Content-Length` is never buffered (it forwards
+  fixed-length, unchanged), and the flag is off for every existing upstream, so default behavior is
+  byte-identical. Drives the shared `UpstreamClient::send` seam, so both the site-tier and
+  absolute-URL forward paths honor it. Config validation refuses a dangling `max_buffer_bytes`
+  without `buffer_requests` and a zero cap.
+- **Compute `blob` site-targeting via the new `ComputeBinding.site` field.** A `blob` binding can
+  now **deliberately share a site's blob tape** with a native worker: set `ComputeBinding.site`, or
+  on the CLI append `@<site>` to the bind — `--bind blob@blog` (whole site tape) or
+  `--bind blob:assets@blog` (one container) resolves to `hblob/{project}/blog/…`, the exact objects
+  a `wasi:blobstore` handler for that site sees. The share is **gated at `compute set`**: the site
+  must be a real site in the **workload's own project** (the project is taken from the workload's
+  key, never the binding — the tenant invariant), the site name must be a valid slug, and the caller
+  must hold that site's blob-write right (`Site·Write` on `<project>/<site>`); the resolver
+  additionally fails closed on a malformed site. `@<site>` is valid only on a `blob` binding. The
+  new field is additive and **content-hash-neutral** when unset (omitted from the wire, so existing
+  specs keep their `ComputeSpec::id()`) — the same zero-churn pattern as `writable_root` /
+  `priority`. `boatramp compute bind-blob --site <s>` (the dev/CI loop) is unchanged for callers — it
+  now reaches the site's tape through the explicit `site`.
+
+### Changed
+
+- **Compute `blob` bindings no longer auto-share a same-named site's tape; share is now an explicit,
+  authorized opt-in (behavior change — tenancy).** Before v0.73.0 a compute workload's `blob`
+  binding resolved its namespace under the **workload name** as the site-identity segment
+  (`hblob/{project}/{workload}/…`), so a workload *named after a site* implicitly read and wrote that
+  site's blob tape — an undiscoverable, error-prone coupling (and a workload named after nothing wrote
+  to an invisible namespace of its own). That name-match convention is **dropped**: a `blob` binding
+  with **no explicit `site`** now resolves to the workload's own **private reserved namespace**
+  `hblob/{project}/_compute/{workload}/…`. The `_compute` segment can never be a site name (it is not
+  a valid resource slug), so this namespace is provably **disjoint from every site's blob tape** — a
+  compute workload can no longer silently collide with a same-named site. To share a site's tape
+  instead, set the new `ComputeBinding.site` field (see **Added**), which resolves into
+  `hblob/{project}/{site}/…` and is same-project and authz-gated. The `kv` binding is unchanged (it
+  still resolves under the workload name). **Migration: none required** — a fleet survey found no
+  production workload relying on the name-match (all `blob`-bound workloads were already explicit or
+  sql-only); a workload that *was* relying on it must now add `--bind blob:<container>@<site>` to
+  keep sharing a site's tape.
+
+### Fixed
+
+- **`rls_session` now ENGAGES live on an already-serving managed Postgres — no restart (tenancy).**
+  v0.72.0 made `rls_session` *adoptable* on an already-provisioned managed Postgres (the reconcile
+  creates the missing non-superuser **app role** in place), but a running node did not actually
+  start serving under it without a pod cycle: the warm, process-cached serving backend — built as
+  the bootstrap **superuser** while the cell was rls-off — was never invalidated when the config
+  flipped, so RLS stayed silently off until the pods recycled. The reconcile now **invalidates the
+  cached serving backend on the adoption success path** (after, and only after, the app role is
+  confirmed created), so the next request rebuilds the serving backend as the restricted app role
+  and RLS engages live. Fail-closed is preserved end to end: the invalidation fires only once the
+  app role exists, and an rls-on cell never falls back to serving as the superuser — a missing or
+  unconnectable app role refuses the request instead.
+- **Provision-then-serve closes the cold-boot ordering window for an rls-on managed Postgres
+  (tenancy).** The compute reconcile loop is spawned detached, so on a cold boot the serve listener
+  could bind slightly before the first reconcile tick provisioned the app role — a brief window
+  where an rls-on cell's serving identity could route to a not-yet-created role. The serve path now
+  **ensures the app role exists before binding the serving identity to it** — provisioning it in
+  place (as the bootstrap superuser) if absent — so there is no timing window by construction. If
+  the role cannot be provisioned the request is refused (fail-closed); the serve path never falls
+  back to the superuser while `rls_session` is on. The role-creation DDL is shared with the
+  reconcile's provisioning pass, so the app role is byte-identical whichever path creates it first.
+- **Native `container` backend honors `port: 0` (no-ingress) consumer workloads in `health`.** The
+  native container backend's health check TCP-probed the app port unconditionally, so a no-ingress
+  consumer workload (`port: 0`) — one that only *consumes* bindings and exposes no port — probed
+  `<ip>:0`, always failed, and false-looped `Unhealthy`, never reaching `Provisioned`. It now
+  derives such a workload's liveness from its container run-state (the same cgroup liveness the
+  orphan reaper uses), matching the docker backend, so a no-ingress consumer becomes healthy across
+  both backends. A workload that exposes a port keeps the TCP readiness probe unchanged.
+
+### Security
+
+- **Gateway request buffering is time-bounded (inbound slow-loris closed).** The buffering loop
+  reads an untrusted body to the temp file *before* the upstream write, so it was bounded by neither
+  `request_timeout_ms` (which wraps only the upstream write + response head, after buffering) nor the
+  connection idle timeout (which never fires on an actively-trickling stream). A slow-trickle client
+  (e.g. one byte every few seconds) could therefore hold a connection slot + a growing temp file
+  indefinitely. The inbound body read is now bounded by **two** per-upstream timeouts, defaulted so
+  the attack is closed out of the box: a **read-idle** timeout (`buffer_read_timeout_ms`, default
+  **30 s**) on each inbound read, and a **whole-phase wall-clock budget** (`buffer_total_timeout_ms`,
+  default **120 s**) over the entire buffering phase — the backstop the per-read timeout cannot
+  provide against a trickle that never idles. On either, buffering aborts with `408 Request Timeout`,
+  dropping the temp file and releasing the slot; `408` is a 4xx, so passive health never ejects the
+  (healthy) backend for a client-side stall. Covers both the HTTP/2 and inbound-chunked paths (one
+  buffering loop). Config validation refuses either timeout without `buffer_requests`, and a zero
+  value; set them via `boatramp gateway upstream add --buffer-requests [--buffer-read-timeout-ms N]
+  [--buffer-total-timeout-ms N]`. A normal fast/large upload completes well within the bounds and is
+  unaffected.
+- **Direct-S3 blob-upload STS write path now anchors on the resolved site, not the workload name
+  (HIGH — tenancy / `Site·Write` write-side bypass).** The explicit-site targeting above fixed the
+  HMAC blob shim's read/write resolution (`BlobShimResolver::scope`), but the **direct-S3 STS mint**
+  path (`contribute_blob_sts`, injected as `AWS_*` credentials for an off-the-shelf S3 client) was a
+  *separate* derivation that still hardcoded the mint scope's site to the **workload name**. The
+  minted write credential therefore anchored at `hblob/{project}/{workload}/{container}/`, ignoring
+  `binding.site` and the `_compute` default — reviving the exact name-match coupling on the **write**
+  side: (1) a no-site `blob` binding on a workload *named after a site* minted an **ungated write
+  credential to that site's real tape** (the `Site·Write` set-time gate only fires for an explicit
+  `binding.site`), and (2) an explicit `@site` share minted creds anchored at the workload name rather
+  than the authorized site, so the gated share was non-functional over the S3 client. Both stayed
+  **within the workload's own project** (not cross-tenant). The STS mint is now anchored on the SAME
+  resolved `BlobScope` the HMAC path uses: an explicit-site binding mints for `MintScope.site =
+  binding.site` (the resource prefix `keypath::container_prefix` composes is pinned byte-identical to
+  the HMAC `site_prefix` + container, failing closed to the HMAC shim on any divergence), and a
+  **no-site binding skips the direct-S3 mint entirely** — its private two-segment
+  `hblob/{project}/_compute/{workload}/` namespace has no single-segment site tape to mint into, and
+  the HMAC shim already provides its full confined R/W, so no S3 write credential to any site tape is
+  issued. Only a `blob-upload`-enabled build with a wired cloud STS minter was affected.
+
+## [0.72.0] — 2026-11-24
+
+### Fixed
+
+- **`rls_session` adoption on an already-provisioned managed Postgres (data-safety / tenancy).**
+  Turning `rls_session` **on** for a managed Postgres that was already provisioned *without* it (a
+  database first created under an earlier version, then re-`apply`d with `rls_session: true`) failed
+  closed: the non-superuser **app role** the runtime must be served as was never created. Flipping the
+  flag does not change the container launch spec, so the DB replica is never relaunched and never
+  re-enters `Starting`, and the one-shot post-ready provisioning pass that creates the app role never
+  re-ran — the serving path then routed to an absent role and failed closed indefinitely (a k8s pod
+  rollout does not reset the observed `Provisioned`). The reconcile now **detects** this on an
+  already-`Provisioned` replica (a read-only probe, scoped to the `rls_session` + Postgres
+  superuser-owned cell whose app role is missing) and **re-runs the idempotent provisioning in place**
+  to create the app role — connecting as the bootstrap superuser on the **same data volume**, never
+  destroying/recreating the volume and never rotating the base credential. Adoption now "just works"
+  on the next reconcile with no restart. Fail-closed is preserved: the binding still refuses to serve
+  as a superuser / `BYPASSRLS` while `rls_session` is on, and never serves before the app role exists.
+
+### Security
+
+- **`REVOKE CONNECT` on the shared server's own init database (Shared+default RLS review INFO-1).**
+  Every per-tenant NON-default `Shared` database is provisioned with `REVOKE CONNECT … FROM PUBLIC`
+  + an explicit per-role `GRANT CONNECT`, so a stray cluster role can never reach it. The shared
+  server's OWN default database, however, is created by the container image's `initdb`, which leaves
+  Postgres's default everyone-in-`PUBLIC`-can-connect grant in place — so a per-tenant cluster role
+  minted for some *other* tenant could `CONNECT` to the default database (it reads nothing there —
+  no table grants, RLS binds the non-superuser app role, and PG ≥ 15 ships no `PUBLIC` `CREATE` on
+  schema `public` — so this was defense-in-depth, not a live leak). The shared-server reconcile's
+  post-ready pass now runs the same lockdown on the default database: it re-admits the bootstrap
+  superuser (and, when the cell opts into `rls_session`, the STABLE non-superuser app role), then
+  `REVOKE CONNECT … FROM PUBLIC`. Idempotent (re-asserted every reconcile), data-safe (pure CONNECT
+  privilege tightening — no data, schema, or ownership change), and Postgres-only (MySQL has no
+  cluster-wide `PUBLIC` connect default to strip). A live-gated mutation test proves a stray role
+  can connect before the lockdown but not after, while the superuser and the rls app role keep
+  connecting across an idempotent re-run.
+
+### Added
+
+- **Cross-node scale-to-zero for native container (CRIU) workloads (U14 follow-up).** A parked
+  container can now wake on a node that never ran it, reaching parity with the microVM backend
+  (which has had cross-node scale-to-zero since U14). On a cross-node wake the resume node
+  **re-materializes the container's root filesystem** from its content-addressed source —
+  re-staging the tar rootfs blob, or re-pulling + overlaying the digest-pinned image — into the
+  exact path the CRIU restore expects, *before* restoring the checkpoint, the same way a microVM
+  re-materializes its content-addressed kernel/rootfs blobs. The exported CRIU checkpoint rides the
+  same tenant-scoped snapshot store U14 added (a per-project `csnap/<project>/…` key on the
+  project's own backend, an authenticated-integrity seal verified fail-closed on import, and an
+  import byte-cap), so a node can only ever fetch its own tenant's snapshot and rootfs inputs.
+  - **Boundary (surfaced, not forced).** A container is cross-node-capable only when its rootfs is
+    deterministically re-materializable offline and it carries no node-local-only state: the source
+    is a **tar blob** or a **digest-pinned image** (`…@sha256:…`), and the workload declares **no
+    persistent volume**. A mutable-tag image (not content-addressed) or a volume-bearing workload
+    (node-local data) stays **same-node**, exactly as before — it still parks and wakes on its home
+    node, just isn't re-placed elsewhere.
+  - **Fail-closed.** A failed re-materialization or CRIU restore on the resume node drops the parked
+    record and cold-starts the replica cleanly on the next reconcile — never a partial or wrong
+    container.
+
+## [0.71.0] — 2026-11-23
+
+### Breaking
+
+- **`#[non_exhaustive]` audit of the published compute/config library types (U26 follow-through,
+  #12).** Continuing the v0.69.0 work that sealed `ComputeSpec` / `ComputeBinding` / `VolumeRef` /
+  `BackendKind`, the next tranche of growable public types in `boatramp-types` / `boatramp-core` /
+  `boatramp-cwt` are now `#[non_exhaustive]` with an additive constructor/builder, so a later
+  field/variant is a non-breaking change for the peers (uchron, luigi, mailroom) that build against
+  the published crates. **Downstream crates that constructed these with a struct literal, or matched
+  the enum exhaustively, must migrate** (pre-1.0, called out here per the format note above):
+  - `boatramp_types::compute::PlacementConstraints` — construct via
+    `PlacementConstraints::new().with_regions(..).with_labels(..)` instead of a struct literal.
+  - `boatramp_types::compute::PostLaunchAction` (enum) — a `match` on it now needs a `_` arm; the
+    runtime fails an action kind it does not understand, fail-closed (a newer-client spec on an older
+    node surfaces as a provisioning failure, never a silent skip).
+  - `boatramp_types::compute::ReadinessGate` — construct via
+    `ReadinessGate::new().with_answerability(..)/.with_routing(..)/.with_migration(..)`.
+  - `boatramp_types::daemon_config::ComputeDefaults` — construct via
+    `ComputeDefaults::new().with_vcpus(..)/.with_mem_mib(..)/.with_default_kernel(..)`.
+  - `boatramp_core::compute::PlacementExplain` / `BackendCandidate` and
+    `boatramp_cwt::CredentialChain` are library **outputs** (the engine builds them; consumers only
+    read their fields), so sealing them is additive — no constructor is needed and only a downstream
+    that *destructured* one exhaustively (none in-tree) is affected.
+
+- **`#[non_exhaustive]` + builder seal of the compute-backend return/input family and the client DB
+  struct (owner-approved follow-up to the audit above).** The wide-blast-radius surfaces the audit
+  deferred are now sealed, each with an additive constructor/builder whose defaults preserve PRIOR
+  behavior (a consumer that omits a new field gets exactly the pre-field semantics). **Every backend
+  impl and in-tree construction site migrated to the constructors/builders** (pre-1.0; downstream
+  `uchron` / `luigi` that construct these — or match `Artifact` exhaustively — must migrate the same
+  way):
+  - `boatramp_core::compute::Capabilities` — `Capabilities::new(isolation)` + `with_scale_to_zero` /
+    `with_persistent_volumes` / `with_max_vcpus` / `with_max_mem_mib` / `with_preemptible`. Every
+    optional axis defaults to the conservative pre-field value (not preemptible, no
+    scale-to-zero/volumes, unbounded); `isolation` is a required constructor arg (no safe default).
+  - `boatramp_core::compute::SourceSupport` — `SourceSupport::new(accepted_sources)` +
+    `with_private_registry_credential` (default `false`, fail-closed) / `with_primary_source`
+    (default `None`). `SourceSupport::any()` is unchanged (reseated onto the builder).
+  - `boatramp_core::compute::LaunchRequest` — `LaunchRequest::new(project, workload, replica, spec,
+    artifact)` + `with_redaction` (default empty set) / `with_priority_class` (default `None`).
+  - `boatramp_core::compute::Snapshot` — `Snapshot::new(project, workload, replica, data_ref)` +
+    `with_exported` (default `false` = the pre-U14 home-node-only confinement).
+  - `boatramp_core::compute::InstanceHandle` / `Endpoint` / `Instance` / `ExecOutput` /
+    `SnapshotArtifact` — `::new(..)` over the current (all-required) fields.
+  - `boatramp_core::compute::Artifact` (enum) — a `match` on it now needs a `_` arm; every in-tree
+    `materialize`/launch match already carries a fail-closed catch-all, so the seal is
+    behavior-neutral in-tree.
+  - `boatramp_types::compute::ApplyDatabase` — `ApplyDatabase::new(name, kind)` + a `with_*` setter
+    per optional knob; `new(name, kind)` equals deserializing a minimal `{name, kind}` manifest
+    (every knob at its serde default = prior behavior).
+  - `boatramp_types::authz::Right` / `GrantedRole` / `RightTemplate` — already had constructors
+    (`Right::new`; `GrantedRole::global`/`scoped`/`parse`; `RightTemplate::any`/`scoped`/
+    `project_wildcard`); now `#[non_exhaustive]` so a future field stays additive (no in-tree site
+    used a struct literal, so nothing migrated).
+
+  Deliberately **kept exhaustive (NOT sealed)**, matching the audit's own reasoning: the growable
+  enums heavily exhaustively-matched in-tree (`BindingKind`, `RootSource`/`RootSourceKind`,
+  `RestartPolicy`, `IsolationRequirement`, `PullPolicy`) and the small closed DB-projection enums
+  (`ApplyDatabaseKind`/`Tenant`/`Scope`/`Size`, `ReadinessLevel`, `DbRestartPolicy`) — sealing these
+  would force `_` arms across many in-tree matches and erode the compile-time exhaustiveness we rely
+  on, for low external payoff (peers construct, rarely match them). The security-control enums
+  (`authz::Action`/`Resource`/`TargetKind`/`TargetScope`, `cwt::TokenAlg`/`TokenPublicKey`/
+  `LocalSigner`) stay sealed-by-exhaustive-match as a deliberate control (an endpoint can't go
+  unclassified, a crypto alg unhandled).
+
+### Added
+
+- **Single-mode RLS opt-in.** `rls_session: true` is now honored for single/default-mode
+  managed-Postgres projects (previously only the Shared non-default cell): boatramp provisions a
+  stable **non-superuser app role that owns nothing** (the bootstrap superuser still owns the
+  schema, sidestepping PG ownership-orphaning) and serves guest connections as that role, so a plain
+  `ENABLE ROW LEVEL SECURITY` binds the guest. A broad fail-closed guard — a live
+  `rolsuper OR rolbypassrls` probe on the handler path, a static by-name backstop on the DSN
+  composition path — refuses to serve any `rls_session` Postgres posture as a superuser/BYPASSRLS
+  role. The migration/superuser identity stays off the default guest DSN. Default (un-opted) serving
+  is byte-for-byte unchanged; a mutation-proven cross-account live gate is wired into CI.
+- **`rls_session` enforcement extended to the Shared+default cell (closes the last silent
+  fail-open).** The same non-superuser app-role machinery now covers the Shared+default
+  managed-Postgres cell, and the broad fail-closed `rolsuper OR rolbypassrls` guard no longer
+  excludes it — so an operator's `rls_session: true` is enforced (or fail-closed refused), never
+  silently un-enforced, in **every** posture (single/default, single/non-default, Shared/non-default,
+  Shared/default). The internal `single_*` serving/provisioning helpers were renamed to the
+  posture-neutral `rls_*`/`rls_cell_*`. Lighthouse-verified live gate.
+- **Mutual-RPK TLS + channel-bound tokens (rpk-bootstrap-tls stage 5).** The control-plane RPK-TLS
+  listener can now require **mutual** raw-public-key auth and bind a holder (`cnf`) token to its TLS
+  channel: the client presents its token's `cnf` key as the RFC 7250 client identity and the server
+  asserts the presented key equals the token's `leaf_cnf`, so a stolen token replayed off its
+  channel — or a MITM — fails. Additive to the per-request DPoP proof (never replaces it); gated by
+  a new tighten-only `require_channel_bound_tokens` posture (off by default); closes the documented
+  cross-node DPoP replay window. Stages 1–4 are unchanged when the posture is off.
+- **Cross-node scale-to-zero (U14).** A parked compute replica's snapshot is now exported to
+  **tenant-scoped Storage** (sealed with an authenticated-integrity envelope over the archive
+  digest) so it can wake on a different node, not only the one that parked it: the planner prefers
+  the home node and re-places cross-node only when home is gone/full **and** the export succeeded,
+  with a clean cold-start fallback. Off by default (`[compute] cross_node_scale_to_zero`); microVM
+  workloads get full cross-node, container (CRIU) stays same-node until rootfs re-materialization
+  lands. The snapshot store is swept on project teardown and bounded by an import byte cap.
+- **Sub-path mounts (`base_path`).** An opt-in additive `base_path` on a deploy config serves an app
+  under a path prefix (e.g. `/myapp`) instead of only at the site root; the mount is stripped before
+  app-internal routing and re-added on server-generated redirects, mirrored on the Cloudflare edge.
+  The operator gateway tier (routes + reserved paths) is judged on the **full external path**, so a
+  tenant `base_path` can never shadow an operator-reserved route (an overlapping operator route
+  wins; a disjoint one 404s on that based deploy — fail-closed).
+- **`boatramp config set` refuses a posture-invalid write at set time.** A `config set` that would
+  loosen a tighten-only posture knob or exceed a posture-derived ceiling is now refused client-side
+  with an explanatory error **before** the request, instead of surfacing as a bare server `400`. The
+  posture ceilings are advertised by the admin-gated `GET /api/daemon/config`; the server remains
+  authoritative (validate-before-commit retained as defense in depth).
+- **`brt_` token prefix.** Freshly minted plain tokens now carry a `brt_` transport prefix (appended
+  after signing, outside the signed bytes); verification is lenient — the prefix is stripped before
+  decode — so legacy prefix-less tokens still verify unchanged.
+- **Testable control-plane library seam (node-library N3/N4).** The reconcile `trait ControlPlane`
+  and the apply driver (helper sequencing + dry-run plan assembly) moved out of the CLI binary into
+  `boatramp_node::reconcile`, so the ordering contract (config-before-activate; tenancy/databases
+  before sites; deferred compose after functions) is now covered by mock-driven library tests. CLI
+  behavior is byte-for-byte unchanged.
+- **Shared `KvStore` conformance for SlateDB + Cloudflare-KV, plus snapshot drift-guards.** The
+  SlateDB backend now runs the shared `KvStore` conformance suite at the merge gate (Cloudflare-KV
+  as a credentialed, `#[ignore]`-gated capability marker); new `insta` snapshot tests pin the MCP
+  tool-schema and the on-disk/API config serialization against silent drift.
+
+### Security
+
+- **OCI pull disk-fill bounds (#11a).** On top of v0.70.0's compressed-download caps, layer unpack
+  is now bounded against **decompressed** size (a gzip zip-bomb aborts fail-closed before filling
+  the node disk — per-layer and whole-rootfs ceilings), against **hard-link copy amplification** (the
+  `fs::copy` fallback's bytes are charged against the same decompressed budget), and against
+  **inode exhaustion** (a `max_tar_entries` cap). All operator-configurable under
+  `[compute].registry_pull_limits`.
+- **Image pull decoupled from the serial reconcile (#11b).** A slow or large image pull no longer
+  blocks the reconcile of every other workload on a node: each workload's pull runs as a background
+  task the reconcile polls, and the launch side-effects (dynamic DB credential mint, shim-token
+  registration, privilege) now run only **after** the pull is ready — which also removes a
+  pre-existing leak where the old inline path minted a fresh credential/token on every in-flight or
+  failed tick. Same-content stagers are serialized by a per-content lock (the content cache is
+  public-images-only; per-project pull-auth is unchanged).
+
+### Changed
+
+- **Default managed-compute kernel bumped to the signed v0.3.0 vmlinux (6.12 LTS, Landlock ABI
+  ≥5).** The built-in per-arch content-hash trust anchor now pins the 6.12 kernel (verified
+  end-to-end against the unchanged built-in signing pubkey); an operator pinning an older kernel can
+  extend `kernel_allowed_hashes` in their own config.
+
+## [0.70.0] — 2026-11-22
+
+### Added
+
+- **`boatramp config convert <file> --to <ron|json>` — convert a config FILE between RON and
+  JSON.** Works for BOTH config kinds (the node daemon config `boatramp.cfg` and the project config
+  `project.cfg`). It reuses the one existing config parser — RON ⇒ `ron`, JSON ⇒ `serde_json`, both
+  decoding into the SAME typed structs — and re-serializes the parsed value in the target format
+  (`ron` pretty / `serde_json` pretty), so there is no second parser. The source format is
+  auto-detected by extension (`.json` ⇒ JSON, else RON; override with `--from`) and the kind by
+  filename/content (`boatramp.cfg` ⇒ node, `project.cfg` ⇒ project, else inferred from the top-level
+  keys; override with `--kind`). It is **lossless at the typed level** — RON→JSON→RON and
+  JSON→RON→JSON preserve the config value — but it converts the config **value**, so source comments
+  and formatting are dropped. Purely client-side; the converted document is printed to stdout.
+- **`boatramp config diff <a> <b>` — semantic config diff + a CI drift-lint.** Both files are parsed
+  into the same typed config and the typed values compared, so a pure RON-vs-JSON **format**
+  difference reports **no** diff — only real value/topology changes do. Each file may be in either
+  format and of either kind (node or project; the two must match). `--exit-code` turns it into a
+  fail-closed drift-lint that exits non-zero when the configs differ (after printing the diff, like
+  `git diff --exit-code`), so `config diff --exit-code prod.json dev.json` can gate CI on topology
+  drift. `--topology` narrows the comparison to the deployment topology (routes, handler↔component
+  bindings, functions, consumer topics, and the `imports`/`invoke_targets` capability grants),
+  dropping the dev/prod expected-to-differ set — the per-route `tenancy`/`token_claims` block,
+  domains, and the project's publish target (`PLAN-dev-prod-manifest-overlay`). Both renderings honor
+  `--output-format` (human text or JSON).
+- **Compute workload scheduling priority + a tenancy-safe preemption engine.** A two-axis
+  `Priority { class, rank, min_available }` on the MUTABLE `ComputeWorkload` (never the
+  content-addressed spec, so a reprioritize is a pointer update) with an operator class catalog
+  (`system`/`standard`/`spot`, tiers + preemption modes) and a per-project `priority_ceiling`
+  (default `standard`) enforced fail-closed at `compute set`. The reconcile placement sort becomes
+  the global comparator `operator_tier DESC → project → rank DESC → name` (because `project`
+  outranks `rank`, a tenant's rank can never leapfrog another project), and a pure
+  `plan_preemptions` engine evicts lower-priority replicas under real contention — same-project
+  higher-rank, or cross-project only for a `CrossTenantOptIn` strictly-higher tier (two `standard`
+  tenants never preempt) — with dry-run-before-evict strict improvement, Park (snapshot→zero) vs
+  Drain dispositions, `min_available` floors (hard same-tier, advisory to a higher tier) and an
+  anti-thrash cooldown. A reconcile-time ceiling CLAMP neutralizes a stored over-ceiling class at
+  placement + preemption time, completing the revocation the write-time gate alone cannot. Scoped
+  by a new `Capabilities::preemptible` gate (vmm/container/docker/vz true; cloudflare/kubernetes
+  delegated — for k8s the tier maps to a native `PriorityClass`). Surfaced via `compute status`
+  (PRI/REASON columns, tenant-redacted preemptor attribution), `compute events`, `compute get`, and
+  a `compute set --dry-run` blast-radius preview. Defaults omit from the wire, so existing workloads
+  deserialize to `standard`/rank-0 with zero churn/eviction on upgrade (schema stays v1).
+- **Anycast-VIP support (PLAN-anycast).** Drain-aware `/readyz` (flips to 503 on SIGTERM/Ctrl-C for
+  a configurable `drain_delay`, default 5s, `--drain-delay` / `[serve] drain_delay_secs`, while
+  `/healthz` stays 200) so an Anycast/ECMP load balancer withdraws a node before it stops accepting
+  — closing the rolling-restart connection blip; routable QUIC Connection IDs (`--anycast-node-id`
+  encodes the node id in byte 0 of every CID for a CID-steering L4 LB; `--http3-advertise false`
+  keeps clients on H2/TCP behind a plain VIP; a node with no id keeps quinn's random CIDs,
+  unchanged); a startup self-check warning on Anycast-unsafe config (node-local fs blobs, per-node
+  rate limiting, H3 advertised without a node id); and an "Expose a cluster behind an Anycast VIP"
+  how-to.
+- **Two-tier System-Admin opt-out for guest-log secret redaction (PLAN-guest-log-secret-redaction).**
+  On top of v0.64.0's on-by-default redaction: a node-global `[compute].redact_guest_log_secrets`
+  (default on), a node-global admission gate `[compute].allow_per_project_redaction_override`
+  (default off), and a System-Admin per-project opt-out
+  (`/api/compute/log-redaction/{project}`, set/get/clear) honored ONLY when the node admits
+  overrides. A per-project opt-out can only ever DISABLE redaction (never re-enable past a
+  node-global off) and only for that one project's workloads. The decision composes in ONE place
+  (`boatramp_guestlog::should_redact`), which both the native-container and docker backends gate
+  `build_log_redactor` on. Fail-secure: the admission gate defaults off, and a per-project read
+  error leaves redaction on and never holds placement.
+- **ACME capability requests U19–U22 (`boatramp-acme`).** U19: a caller-selectable rustls crypto
+  provider (`CryptoProviderChoice` + `install_crypto_provider`) installed before instant-acme's
+  no-arg `ClientConfig::builder()` runs, fixing the panic when a process links both `ring` and
+  `aws-lc-rs`. U20: multiple TXT records per name (`DnsProvider::upsert_txt_set`) so a wildcard+apex
+  order's two `_acme-challenge` values coexist instead of racing one to `invalid` (Cloudflare +
+  manual providers converge the RRset; multi-value refused with a typed error, never a silent
+  drop). U21: a typed `AcmeError::RateLimited { retry_after, detail }` parsed from the ACME
+  `rateLimited` problem. U22: the propagation self-check resolver no longer caches
+  (`cache_size = 0`), so a freshly-published TXT is never masked by a cached negative.
+- **RFC 2136 dynamic-DNS provider for self-hosted authoritative nameservers (BIND/PowerDNS/Knot).**
+  An 11th `DnsProvider` speaking the DNS-wire dynamic-UPDATE protocol with RFC 8945 TSIG signing
+  over `hickory-proto` (already in-tree — adds NO new crate, only its `dnssec-ring` feature; the
+  UDP/TCP transport is hand-rolled over tokio, no async-client/rustls stack). Additive TXT upsert
+  (coexisting wildcard+apex values; a duplicate add is a protocol no-op, so retries are idempotent),
+  atomic A/AAAA/CNAME replace, idempotent delete. The TSIG secret is a credential (env
+  `RFC2136_TSIG_SECRET` or a sealed/`env:` ref, never a manifest literal, never logged); an owner
+  outside the configured zone is refused before any packet leaves the host. Wired into
+  `dns --provider rfc2136`, `serve --acme-dns-provider rfc2136`, and the `[serve.dns_providers]`
+  multi-zone registry.
+- **HTTP body streaming (U27–U29, `boatramp-http`).** U27: h2 request bodies stream to the handler
+  as DATA frames arrive (the concurrent mux no longer buffers to END_STREAM), mirroring h1/h3 —
+  receive flow control, the request-body cap and content-length validation preserved and now
+  feeding a `BodyError` on a truncated/malformed body. U28: the h1 loop stops draining an abandoned
+  request body once a closing response is written (e.g. an early 413) instead of reading a large
+  rejected upload in full (a keep-alive response still drains to keep the pipeline framed). U29: a
+  declared-length streaming body (`Body::StreamSized`) framed with `Content-Length` (h1 raw, not
+  chunked, force-closing on over/under-run; h2 via header), and the proxy stops stripping an
+  upstream `Content-Length` — so a proxied known-length download keeps its length (client progress +
+  range) instead of being forced to chunked.
+- **OCI registry-pull bounds (U30/U31).** U30: operator-tunable `[compute].registry_pull_timeouts`
+  (`connect_secs`/`read_secs`/`response_secs`, node config, never guest-influenced) so a registry
+  that accepts the connection then never answers can no longer hold a pull — and, because reconcile
+  is serial across all projects, every tenant's launches behind it — open forever. U31: a hostname
+  registry resolving to a non-global address now surfaces a typed `ScreenRefusal` carrying the
+  `[compute].allow_private_registries` hint instead of reqwest's opaque transport error (the
+  node-resolved IP is withheld from the tenant-facing message to deny a DNS→IP reconnaissance
+  oracle; it is persisted to `LaunchFailed.reason` for `compute status`).
+- **Operator-configurable bin-packing reservation floor.** `[compute].unresolved_reservation_vcpus`
+  / `_mib` override the conservative reservation the cumulative pre-pass charges a still-running
+  replica whose own launched spec AND its workload's active spec are both unresolvable (was a
+  hardcoded 1 vCPU + 1 GiB); unset keeps the built-in default exactly. Operator-scope (System-Admin,
+  node-side), never tenant-settable.
+- **Per-call `Limits` override on the world-lane `call_export` (authz follow-up).** A handler
+  invocation can carry a per-call resource-limit override, with the load-bearing per-request Cedar
+  schema check locked by a regression test.
+
+### Changed
+
+- **Single per-workload reconcile fetch (bin-packing follow-up).** The bin-packing pre-pass, the
+  per-workload planning loop, and the new preemption pass share ONE `get_compute_spec` +
+  `list_replica_states` read per workload per tick instead of two — output-identical (the pre-pass
+  is read-only and the planning loop only ever writes the CURRENT workload's own replica states;
+  specs are immutable, content-addressed), proven by a counting-store test (N reads, not 2N).
+
+### Security
+
+- **h2 receive backpressure for the mux request-body path** (Security HIGH, folds into U27): the
+  streaming request-body reader honors receive flow control so a client cannot force unbounded
+  buffering while uploading.
+- **OCI pull slow-drip + unbounded-allocation hardening** (Security HIGH + LOW×2): an overall
+  per-pull wall-clock deadline (`[compute].registry_pull_timeouts.overall_pull_secs`, default 600s)
+  bounds a slow-drip that beats the per-chunk idle timeout, and each layer streams to disk with a
+  byte cap enforced DURING the read (`[compute].registry_pull_limits` `max_layer_bytes` 10 GiB /
+  `max_image_bytes` 20 GiB defaults, config/manifest reads capped the same way) so node memory is
+  O(one chunk) instead of the whole blob + all layers — both vectors amplified because the pull
+  runs on the serial reconcile critical path.
+- **Anycast cluster TLS + Connection-ID hardening** (Security review): TLS-ALPN-01 (`--tls acme`)
+  is refused in a clustered posture at startup (the validation connection can land on any node;
+  steer to `--tls acme-dns` / the cluster cert store), and QUIC Connection-ID generation is
+  fail-closed on a CSPRNG.
+- **ACME Cloudflare TXT converge scoped to own-created records** (+ empty-set and `Retry-After`
+  absolute-year handling), and **RFC 2136 UPDATE replies are TSIG-authenticated**, not just the
+  request (reply-auth F1).
+
+## [0.69.1] — 2026-11-21
+
+### Fixed
+
+- **`computeShimUrls` turnkey networking now works on a docker-only node (no `compute = true`).**
+  The NixOS module's compute-shim env (`BOATRAMP_COMPUTE_*_SHIM_URL`) and the derived firewall
+  admit rule were gated on `services.boatramp.compute = true` — but that flag exists only to relax
+  the systemd sandbox for the **native** container/microVM backends (ambient `CAP_SYS_ADMIN`/etc.,
+  `/dev/kvm`, namespace/mount relaxations). The **docker** backend needs none of that relaxation,
+  so a docker-only node that set `computeShimUrls` (leaving `compute = false`, as it should) got no
+  shim env and no firewall opening — the whole turnkey-networking feature was silently inert for it.
+  The shim env and the shim-port firewall rule are now driven by
+  `computeShimUrls`/`computeShimPorts`/`computeTrustBridges` **independently of `compute`**, so a
+  docker-only node gets its shims configured and its boatramp bridges admitted while keeping the
+  tight sandbox. Everything genuinely native-backend-only — the ambient/bounding caps, the
+  `/dev/kvm`+`/dev/net/tun` `DeviceAllow`, and the `PrivateDevices`/`RestrictNamespaces`/`AF_NETLINK`
+  relaxations — stays gated on `compute` and is unchanged. The firewall rule itself is **unchanged**
+  (still interface-scoped to `br-boatramp` + the per-project docker `boatramp-*` bridges and
+  port-scoped to the shim ports; off-node stays default-DROP) — only *when* it is installed changed.
+  On a docker-only node `br-boatramp` does not exist and that arm of the rule harmlessly never
+  matches. No new off-node exposure. (nix-module only; no Rust/behavioral change.)
+
+## [0.69.0] — 2026-11-21
+
+Four fixes reported by the uchron team integrating boatramp 0.67.0 — native-container
+backend defects, an over-strict registry SSRF screen, and a published-crate API-hygiene miss
+— plus a docs callout.
+
+### Breaking
+
+- **Published compute lib types are now `#[non_exhaustive]`, with constructors/builders.** The
+  growth-prone public structs peers (uchron, luigi) build against —
+  [`ComputeSpec`](https://docs.rs/boatramp-types) + [`ComputeBinding`] + [`VolumeRef`] in
+  `boatramp-types`, and [`BackendKind`] in `boatramp-core` — are now `#[non_exhaustive]`, so a
+  field or variant added in a later release is a non-breaking change (v0.67.0's
+  `ComputeSpec.require_backend` addition broke uchron's struct-literal build — U26). Adding
+  `#[non_exhaustive]` is itself a one-time breaking change: **a downstream struct literal
+  (`ComputeSpec { … }`) no longer compiles**. Use the new ergonomic constructors instead, which
+  never need a literal and stay source-stable across field adds:
+  - `ComputeSpec::builder(root, vcpus, mem_mib, port)` → a fluent `ComputeSpecBuilder` with a
+    `.with_*`-style setter per optional field and `.build()`.
+  - `ComputeBinding::new(kind)` with `.with_name(…)` / `.with_url_env(…)` /
+    `.with_migration_url_env(…)`.
+  - `VolumeRef::new(mount, name, size_mib)`.
+  - `BackendKind::new(id, isolation)` with `.with_persistent_volumes(…)` /
+    `.with_scale_to_zero(…)` / `.with_accepted_sources(…)` /
+    `.with_private_registry_credential(…)` / `.with_primary_source(…)`.
+
+### Added
+
+- **Operator allow-list opt-in for private/internal registries
+  (`[compute].allow_private_registries`).** The v0.66.1 registry SSRF hardening refused EVERY
+  non-globally-routable pull target with no override, so an operator's in-house registry on a
+  private network (RFC-1918 / ULA / CGNAT) could not be used (U25). An operator can now exempt
+  NAMED private registries — exact `hosts` and/or `cidrs` — while the screen stays
+  **block-by-default** (an unset/empty allow-list refuses every non-global address, exactly as
+  before) and cloud instance-metadata endpoints (`169.254.169.254` and the whole link-local
+  range, Alibaba `100.100.100.200`, AWS IMDSv6 `fd00:ec2::254`) stay **always blocked** even if a
+  broad CIDR would contain them. Operator config only (System·Admin, node-side — never
+  influenced by a tenant's image reference); a malformed CIDR fails config load closed. A `cidrs`
+  entry is coarse (any name resolving into the range becomes reachable); prefer an exact `hosts`
+  entry or the narrowest CIDR. See
+  [Run a container or microVM](https://boatramp.dev/how-to/compute.html).
+
+### Fixed
+
+- **Native-container entrypoint resolves against the CONTAINER's `PATH`, not the worker's host
+  `PATH`** (U23). A bare (non-absolute) entrypoint was resolved by glibc `execvpe`, whose `PATH`
+  search reads the worker PROCESS's environment (`getenv("PATH")`), IGNORING the `PATH` in the
+  env it is handed — so on a host whose `PATH` lacks `/bin` (e.g. NixOS) a bare `sh` / `pg_dump`
+  failed with `ENOENT`. The worker now searches the container's own `PATH` (the image/spec
+  `PATH`, else the OCI runtime-spec default) and `execve`s the resolved absolute path. An
+  absolute-path entrypoint is unchanged.
+- **The image config's `Env` and `WorkingDir` now apply on the native-container LAUNCH path**
+  (U24), not only the one-shot ephemeral path. A long-running `RootSource::Image` workload now
+  starts with the image's `PATH`/env (the spec's own env winning on conflict) and `WorkingDir`,
+  through a single shared `SandboxPlan::apply_image_config` seam both paths call — so a stock
+  image's bare entrypoint resolves (pairs with U23) and its working directory is honored.
+
+### Security
+
+- **Registry SSRF screen: closed a parser-differential bypass (HIGH).** The OCI pull screen
+  introduced in v0.66.1 validated the registry/realm host with Rust's strict IP parser, but the HTTP
+  client decodes non-canonical IPv4 literals (hex `0xa9fea9fe`, decimal `2852039166`, octal
+  `0251.0376.0251.0376`, short/overflow forms) per the WHATWG URL rules — so a tenant image reference
+  whose registry host was such a literal could be dialed directly, past both the literal screen and the
+  screening resolver, reaching internal/non-global addresses including cloud instance metadata
+  (present in v0.66.1–v0.68.1; mitigated in practice by the hard-forced `https://` scheme, since cloud
+  IMDS is HTTP-only). The screen now normalizes the host the same way the client resolves it (screens
+  `url::Host` at every pull entry point and the token-realm path) and fails closed on an unparseable
+  host, so non-canonical literals are decoded and refused through the un-exemptable metadata gate.
+
+### Documentation
+
+- Document that the **microVM (`firecracker`/VMM) backend hard-requires `nft`** under every
+  posture — beyond the multi-tenant anti-spoof filter, it builds guest egress NAT with `nft`, so
+  a microVM has no outbound connectivity without it even on a single-tenant/dev node.
+
+## [0.68.1] — 2026-11-21
+
+
+### Fixed
+
+- **Docker compute: a legacy per-project network migrates to the scoped bridge on relaunch.** v0.68.0
+  pins each per-project docker network's Linux bridge to a scoped `boatramp-<hash>` name so the NixOS
+  compute-firewall can admit the shim ports on it, but the name applies only at network CREATE — a
+  network left over from before the upgrade kept its old unscoped `br-<hash>` bridge, which the firewall
+  does not match, and `stop()`'s best-effort reap raced the reconcile relaunch so a plain `compute
+  restart` re-used the stale network. `ensure_project_network` now inspects the existing network and,
+  when it is on a non-scoped bridge **and has no attached containers**, removes and recreates it with the
+  scoped bridge (same name, same per-project isolation labels) — so a `compute restart` of a project's
+  last workload migrates it automatically. A network with a live attached container is never torn down
+  (guarded on an explicitly-empty container set, with docker's own refusal to delete a network with
+  active endpoints as the backstop); a multi-workload project migrates once its workloads are cycled.
+
+## [0.68.0] — 2026-11-20
+
+### Added
+
+- **Turnkey, firewall-coherent compute networking (docker + native container).** `--bind
+  blob/messaging/sql/kv` compute workloads are now reachable on a default-firewall NixOS host
+  without the operator hand-wiring per-bridge gateway IPs or `trustedInterfaces`:
+  - **Docker shim reachability.** The docker backend runs each workload on a per-project bridge, so a
+    shim bound on the host loopback is the container's OWN loopback and there is no single gateway to
+    pin into every guest. At launch the backend now adds `host.docker.internal:host-gateway` to the
+    container and rewrites any bind-local shim URL (loopback / `0.0.0.0` / `localhost`) to
+    `http://host.docker.internal:<port>` — one stable name that resolves to the host from ANY
+    per-project bridge. A URL that already names a routable host (the host-gateway IP, a managed-DB
+    DNS alias, an external endpoint) is left untouched.
+  - **Scoped docker bridge name.** Per-project docker networks now pin their Linux bridge interface to
+    a boatramp-scoped, deterministic `boatramp-<hash>` name (≤ 15 bytes) via the
+    `com.docker.network.bridge.name` driver-opt, so the firewall can trust a boatramp prefix instead
+    of the broad `br-+`.
+  - **NixOS firewall.** `services.boatramp.compute = true` now also opens the firewall for the
+    compute-shim data plane on the boatramp compute bridges ONLY (`br-boatramp` +
+    `boatramp-*`), across both the iptables and nftables backends. New
+    `services.boatramp.computeShimUrls` is the single source for the shim URLs — fed to the server as
+    `BOATRAMP_COMPUTE_*_SHIM_URL` AND parsed for the `:port` the firewall opens, so the least-privilege
+    (shim-ports-only) rule is the default and the operator needn't hand-list ports.
+    `computeShimPorts` adds extra ports; `computeTrustBridges` opts out to trusting the whole
+    (boatramp-scoped) interface. The shims stay unreachable off-node (bound host-internal; the
+    firewall admits only traffic arriving on a boatramp bridge).
+
+### Upgrade notes
+
+- **Cycle docker compute workloads after upgrading.** The scoped docker bridge name applies only at
+  network CREATE — a pre-existing `boatramp-net-<project>` keeps docker's old `br-<hash>` bridge, which
+  the new firewall rule does NOT match, so that workload's shim traffic is DROPped (fail-closed) until
+  its per-project network is recreated. After upgrading, redeploy/cycle docker compute workloads (stop
+  the last replica of each project so the network is GC'd, then relaunch) so their networks recreate
+  with the scoped bridge name. Native-container/firecracker (`br-boatramp`) is unaffected.
+
+## [0.67.0] — 2026-11-20
+
+### Added
+
+- **Operator and tenant control over compute backend selection.** Building on v0.66.2's
+  capability-aware scheduler, backend selection is now policy-driven through one matcher (backend
+  capabilities ⋈ workload requirements ⋈ policy):
+  - **Operator policy** at NODE scope (`[compute.policy]` in the config) and PER-PROJECT scope
+    (System·Admin; `PUT/GET/DELETE /api/compute/policy/{project}`): `allow` (allowlist — only these
+    backends may run compute in scope), `forbid` (denylist), and `prefer` (a soft default affinity).
+    Node and per-project policy compose by intersecting `allow`s and unioning `forbid`s, and a
+    per-project record can only NARROW the node's bounds — it carries no isolation field, so it can
+    never relax the node's posture. This makes e.g. "docker-only on this node" a declared, reversible
+    config instead of an out-of-band workaround.
+  - **Tenant policy** per workload: `compute set --prefer-backend <id>` (soft) and
+    `--require-backend <id>` (hard — the workload is left legibly unscheduled if that backend is not
+    eligible). A tenant choice is honored only WITHIN the operator's bounds and the capability floor:
+    it can never escape an operator `forbid` or the isolation posture.
+  - **Placement legibility:** `compute get` now reports, per candidate backend, whether it was
+    eligible and (if not) why — forbidden by node/project policy, can't run the source kind, no
+    credential for a private image, insufficient isolation, or no capacity — and a no-placement
+    surfaces that reason rather than a bare stuck-at-0.
+  Fail-closed throughout: no capable/permitted backend ⇒ the workload is left unscheduled (never
+  crash-looped onto an incapable one), and a per-project-policy store-read error HOLDS new placement
+  (without tearing down running replicas) rather than silently reverting to a more-permissive bound.
+  No policy configured = the prior all-capable behavior, with v0.66.2's capability floor underneath.
+  (Design: `PLAN-backend-policy-dx`.)
+
+## [0.66.2] — 2026-11-20
+
+### Fixed
+
+- **Compute scheduler no longer selects a backend that can't run the workload** (hotfix for a
+  v0.66.1 regression). v0.66.1 made the native `container` compute backend available on nodes where
+  it previously was not (the NixOS compute-caps fix), and the scheduler's backend eligibility checked
+  isolation / volumes / scale-to-zero but NOT the workload's source kind or its registry credential —
+  so with the native `container` backend sorting first, an `image()` workload carrying a `pull_secret`
+  (a private-registry image) was handed to the native container backend, which cannot apply a registry
+  credential, and crash-looped (`launched=0`, "cannot apply a registry credential"). Backend
+  eligibility is now **source- and credential-aware**: each backend advertises which `RootSource` kinds
+  it can run (`ComputeBackend::source_support()`) and whether it can apply a private-registry
+  credential; a workload places only on a backend that accepts its source kind, and a private
+  (`pull_secret`) image places only on a credential-capable backend (docker / cloudflare), never the
+  native container or firecracker backends. A default source-affinity tie-break keeps an `image()`
+  routing to an image-native backend over the native container backend when both are eligible — so a
+  dual-backend node preserves the documented `image()`→docker behavior while a container-only node
+  (e.g. a daemonless fly.io guest running a co-located managed database from a public image) still
+  places. Fail-closed throughout: a workload with no capable backend is left unscheduled (a legible
+  no-placement) rather than crash-looped onto an incapable one.
+
+## [0.66.1] — 2026-11-20
+
+A compute-backend security-hardening release (plus two live-service fixes and a NixOS-module
+fix). Every item below was independently security-reviewed; the per-tenant L2 anti-spoof and the
+OCI-unpack containment are live-proven on a real kernel. (0.66.0 was tagged but never published —
+its release preflight failed on a TOML-formatting check; 0.66.1 is the first published cut of this
+slate, adding only that formatting fix.)
+
+### Security
+
+- **OCI image unpack hardened against a tenant-image host escape.** The OCI layer unpack (run in
+  the privileged node process, used by both the firecracker `compute build` and native-container
+  image staging) now resolves EVERY destination — layer unpack, whiteout delete, hard-link target,
+  and the post-unpack init/config/`resolv.conf` writes — through a cross-platform
+  `RESOLVE_IN_ROOT`-style containment that follows in-root symlinks (so usrmerge base images still
+  work) but contains any escape, closing an arbitrary root-owned host write/delete/read via a
+  symlink planted in a tenant image. The registry client now screens the `WWW-Authenticate`
+  auth-realm and every redirect hop against an SSRF block-list (loopback / RFC-1918 / link-local
+  incl. `169.254.169.254` / CGNAT / ULA / v4-mapped, 6to4, Teredo and v4-compatible IPv6 /
+  multicast), https-only, with DNS screened at resolution time so there is no rebind window; and a
+  digest-pinned pull now verifies the manifest body (sha256 + sha512, fail-closed on an unknown
+  algorithm), not just the layer blobs.
+- **Per-tenant L2 anti-spoofing on the shared compute bridge.** Both embedded-VMM taps and
+  native-container veths now install a per-port nftables filter (pinned MAC + source IP + ARP
+  sender IP/HW; non-ARP/IPv4 ethertypes dropped; installed fail-closed BEFORE the port joins the
+  bridge), closing cross-tenant ARP / source-IP spoofing. Gated by node security posture: under
+  multi-tenant, a node where the filter cannot be installed REFUSES compute launches (fail-closed);
+  single-tenant warns and proceeds. The guest MAC is now deterministic and unique per IP.
+- **Embedded-VMM lifecycle + secret-handling hardening.** VMM worker processes re-arm a
+  parent-death `SIGKILL` after the capability drop; a boot sweep reaps orphaned workers and stale
+  taps and reserves in-use IPs before allocating, with a release quarantine on reuse; and the worker
+  config (which carries per-binding identity tokens) is delivered over stdin instead of argv, with
+  snapshot artifacts written `0600` — so tokens no longer land in host `/proc/<pid>/cmdline` or
+  world-readable files.
+- **Least-privilege secrets management on the default project.** The bare `/api/secrets` and
+  `/api/email` endpoints (the default-project credential surfaces the CLI uses) are now authorized
+  by `Secrets` on the default project instead of falling through to node-global `System·Admin`, so a
+  `project_admin` can manage the default project's secrets without a node-global `admin` token.
+
+### Fixed
+
+- **Gateway: body-carrying uploads forward correctly.** A client `Content-Length: 0` on a bodied
+  request (a docker registry blob-upload finalize `PUT`) is now preserved when forwarding upstream,
+  fixing a persistent 502 on `docker push` through the gateway. The gateway also no longer forwards
+  `Expect: 100-continue` upstream (it terminates that handshake itself) and skips any interim `1xx`
+  on the upstream read, closing a pooled-connection response desync.
+- **`project sync` / `clone` survives a severed long transfer.** The long-held `/clone/from`
+  transfer now resumes on a transport interruption (e.g. an edge idle-timeout cutting the near-idle
+  heartbeat connection) instead of failing the whole multi-GB clone, converging via the existing
+  server-side per-blob resumability.
+- **NixOS: `services.boatramp.compute = true` can create the compute bridge.** The module now grants
+  the ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`/`CAP_SETUID`/`CAP_SETGID` and the `AF_NETLINK` address
+  family the non-root, `NoNewPrivileges` service needs to create `br-boatramp` and plumb
+  container/VMM networking — previously those caps were only in the bounding set and `AF_NETLINK`
+  was absent, so bridge creation silently failed and the container/VMM backends were disabled.
+
+### Changed
+
+- **`boatramp-firecracker` rust-vmm dependencies pinned to exact versions** (`vm-memory`,
+  `linux-loader`, `virtio-queue`, `vm-superio`, `vmm-sys-util`, `kvm-bindings`, `kvm-ioctls`) for a
+  deterministic, co-embeddable dependency graph.
+- **`boatramp-container` exports its re-exec worker** (`SANDBOX_SUBCOMMAND` + `run_sandbox_worker`),
+  so an embedder can run the container backend's sandbox worker without copying the handshake —
+  matching `boatramp-firecracker`'s `VMM_RUN_SUBCOMMAND`.
+
+### Added
+
+- **Cumulative bin-packing across workloads in the compute reconcile scheduler.** The scheduler
+  previously sized each workload's placement against every node's _full advertised_ free capacity
+  afresh, so N workloads that each fit a node alone could collectively over-subscribe it. Each
+  reconcile pass now seeds one shared remaining-capacity ledger (`NodeCapacities`) — advertised
+  capacity minus the reservation of every currently-running replica (a pre-pass, resolving each
+  replica's spec by content hash with a conservative never-charge-zero floor for an unresolvable
+  one) — and threads it (mutable) through every workload's placement in a deterministic
+  `(project, workload)` order, debiting each launch and each scale-to-zero wake. A workload the
+  ledger cannot fit is left unscheduled on a stable basis (it does not flap) rather than packed
+  onto a full node, and that rejection composes with the placement-observability surfacing above:
+  the ledger decides _not placeable_ and the unplaced ordinal is reported through
+  `ReconcilePlan::unscheduled` as a "not scheduled: no eligible backend with capacity" entry (never
+  silently dropped). A durable `LaunchFailed` marker — recorded `Running` but holding no live
+  instance — is excluded from the pre-pass so it neither phantom-occupies its node nor blocks its
+  own relaunch.
+- **Compute workloads can reuse a locally-loaded image via `compute set --pull-policy`
+  (`always` | `if-not-present` | `never`).** The default `always` re-pulls from the registry
+  every launch (unchanged behavior). `if-not-present` reuses an image already in the node's
+  local store — a `docker load`'d `nix dockerTools` tarball, a `k3d image import`'d image, or a
+  cached pull — and pulls only on absence; `never` requires it present already (air-gapped) and
+  fails otherwise. Honored on both the docker and Kubernetes backends (on k8s it maps to the
+  pod `imagePullPolicy`). **Local-image reuse is a single-tenant-only relaxation**: on a node
+  whose image store is shared across tenants, reusing a co-tenant-cached `name:tag`/digest would
+  bypass this tenant's registry-auth check and expose tag poisoning, so under the multi-tenant
+  posture a non-`always` policy is **refused**. Even single-tenant, reuse is sound only for a
+  digest-pinned reference (`repo@sha256:…`); a mutable-tag opt-in is accepted but warns.
+- **`compute set --port 0` declares a no-ingress worker.** A pure bus consumer / background
+  worker that listens on no port now has a first-class value: `--port 0` publishes no host port
+  and the gateway never routes to it (the docker health probe is container-run-state, so such a
+  worker still reports healthy). Documented on the flag and in the compute how-to.
+- **A `compute set` with a `blob`/`kv` binding now warns when the workload's name matches no
+  site in the project.** Such a binding resolves its namespace under the WORKLOAD name as the
+  site segment (`hblob/<project>/<workload>/…`), so a worker shares a site's store only when
+  named after that site — a misnamed worker silently uses an empty namespace of its own. The
+  advisory (and the mutable-tag pull-reuse nudge) is returned in the `PUT /api/compute/:name`
+  response and printed by the CLI, not only logged node-side.
+
+- **Silent compute placement/launch failures are now surfaced on the status plane.**
+  A replica that could not be scheduled (a capacity/eligibility shortfall) or whose launch
+  returned an error previously vanished from `compute status` with zero diagnostics — the blind
+  spot behind a multi-hour live incident. Reconcile now reports the unplaced tail per-ordinal
+  (with a resource-need reason) instead of silently truncating it: each unplaced ordinal is logged
+  as a structured warn and recorded in `report.errors`, firing the aggregated "compute reconcile:
+  partial" warning. A launch that errors now persists a durable `Readiness::LaunchFailed { reason }`
+  replica record carrying the backend error; `compute status` shows the ordinal + reason (new
+  READINESS column) and `db status` reports `launch_failed` + reason instead of "no
+  replicas"/pending, while reconcile keeps retrying each tick (a success overwrites the marker) and
+  `db ensure --wait` treats `launch_failed` as terminal. `compute get` gains an additive
+  `active_spec` summary (image ref/source + pull-secret name) so an operator sees what is pulled and
+  with which credential, and an image that resolves to an anonymous pull now warns — scoped to the
+  actionable cases (a named `pull_secret` that still resolved to anonymous, or a non-default/private
+  registry host) so a routine public `docker.io` pull stays quiet.
+
+### Security
+
+- **`boatramp-cwt` / control-plane tokens: closed a chain-prefix _truncation_ escalation and
+  tightened token-kind domain separation.** A presented delegation credential is now verified
+  "sealed-or-PoP": the non-proof-of-possession gates (protected previews, `whoami`) require a
+  _sealed_ leaf (the terminal block names no further holder, or the root's own key), so a holder of
+  an intermediate delegation key can no longer strip the trailing narrowing blocks and present the
+  shorter prefix to recover the parent's un-narrowed authority; the caveat-enforcing authz path keeps
+  its per-request proof-of-possession of the leaf key. The role verifiers now also enforce the token
+  kind on **both** the plain-token path (`cose::verify`) and the chain/role-gate path
+  (`verify_credential`/`verify_presented`), so a sealed, root-signed non-role credential — such as a
+  node's internal `cluster-write` capability — is no longer accepted as a role credential at any
+  control-plane role gate.
+
+### Changed
+
+- **The live documentation site (`docs.boatramp.dev`) is now published automatically by the release
+  pipeline, no longer by hand.** A terminal `deploy-docs` job in `.github/workflows/release.yml`
+  runs at the end of every `vX.Y.Z` release — after the GitHub Release, the GHCR images, and the
+  crates.io publish have all succeeded — and builds the mdBook, then `boatramp sync`s it to the live
+  site. It reuses the release's already-built static musl `boatramp` binary (no workspace rebuild)
+  and is non-blocking: being a terminal job that runs strictly after the shipping jobs, a docs-deploy
+  failure cannot fail or un-ship a release. The same job is re-runnable on demand via the workflow's
+  `deploy_docs` dispatch input (with an optional `ref`) for a docs backlog or a re-deploy. The
+  publisher token is the `BOATRAMP_TOKEN` repository secret, read by the CLI from the environment on
+  the sync step only (never logged). `just deploy-docs` remains as the local/manual escape hatch.
+
+- **The Kubernetes compute backend now sets an explicit `imagePullPolicy` on every launched pod
+  container (default `Always`), from the spec's `pull_policy`.** Previously no policy was set, so
+  the kube-apiserver's tag-dependent default applied — `Always` for a `:latest` tag but
+  `IfNotPresent` for any other tag. A non-`:latest` workload that relied on that implicit
+  `IfNotPresent` (e.g. an air-gapped cluster running a pre-`image import`'d tagged image) must now
+  pass `compute set --pull-policy if-not-present` explicitly. This is the safe direction (it closes
+  the same shared-node-store cross-tenant reuse hazard the docker backend has) and brings the two
+  backends to one pull-policy model; local-image reuse is refused under the multi-tenant posture.
+
+- **A holder-bound (`cnf`) or attenuated control-plane token presented WITHOUT a proof-of-possession
+  is now rejected (401) at the "any valid token" gates — protected previews and `whoami` — where it
+  was previously accepted as a plain bearer.** This closes the truncation vector above and is
+  consistent with how the authz path already treats such tokens. Present the sealed delegate (no
+  onward `cnf`), or include the per-request `Boatramp-PoP` proof.
+
+### Fixed
+
+- **`db drop database` now reclaims a dedicated (`tenant: single`) managed database's data volume as
+  part of the drop, on every compute backend, so a same-name re-provision initializes fresh against
+  its new credential.** Previously the drop tore down the container + binding + sealed credential but
+  LEFT the workload's data volume behind; re-provisioning a managed Postgres of the same name then
+  silently re-attached that stale volume (whose cluster was `initdb`-ed with the OLD credential), so
+  the fresh credential never took and every connection failed `password authentication failed … data
+  volume was initialized with a different credential`. The Single-tenant drop (the explicit `db drop
+  database`, and the project/site delete that tears a tenant down — never a restart/reconcile/heal,
+  which reattach the same volume) now stops the container and removes its per-`(project, workload)`
+  data volume across BOTH on-node layouts: the FLAT docker named volume / bind dir, and the SCOPED
+  native-`container` PGDATA (`<data_dir>/compute/volumes/@<scope>/…`) and the Kubernetes PVC
+  (`data-<workload>`). The remote-Docker backend also gained `remove_volume`/`list_volumes` (it had
+  neither), so `compute volume rm` and `GET /api/compute/volumes` now work against docker-managed
+  volumes; docker refuses to address a native-container `@<scope>` directory when the two backends
+  share a `data_dir`.
+- **A managed database re-provisioned with a fresh credential is now picked up LIVE by running
+  handlers, with no `serve` restart.** The serve process caches a managed `sql` binding's resolved
+  backend (with its credential) for the process lifetime; after a `db drop database` + re-create
+  minted a new credential, a running handler kept using the stale cached credential and failed auth
+  until the serve was restarted. The credential-deleting paths — `db drop database`, the
+  `--orphan` drop, AND a project/site delete — now bump a per-`(project, database)` credential epoch
+  that the binding caches (the static per-tenant composite cache and the apply-declared resolver
+  cache) consult, so the next use after a re-provision (including a same-name project recreate)
+  re-resolves and rebuilds against the new credential. The rebuild is atomic (the backend is swapped
+  whole under the cache lock) and scoped to exactly the re-provisioned binding.
+- **A compute node now advertises its REAL schedulable memory instead of a hardcoded 1 GiB.**
+  `[compute].mem_mib = 0` (the default) previously advertised a fixed `1024` MiB to the scheduler
+  regardless of the host's actual RAM, so any workload requesting more than 1 GiB (e.g. a docker
+  workload with `mem_mib = 2048`) failed the placement fit-check (`node.free_mem_mib >= spec.mem_mib`)
+  on EVERY node — even a 64 GiB box — with an opaque placement shortfall. vCPUs were already
+  host-detected; only memory was hardcoded. The node now **auto-detects** its memory total (the
+  smaller of `/proc/meminfo` `MemTotal` and the process's cgroup limit — cgroup v2 `memory.max`, else
+  cgroup v1 — so a containerized node advertises its cgroup ceiling, not the whole host) and advertises
+  that minus an OS/boatramp reserve. A new `[compute].mem_reserve_mib` (env
+  `BOATRAMP_COMPUTE_MEM_RESERVE_MIB`) tunes the headroom; `0` (default) uses the policy of the larger of
+  1 GiB or 6.25% of the detected total. An explicit non-zero `[compute].mem_mib` still pins the
+  advertised capacity verbatim. Detection failure (non-Linux / unreadable) falls back to the
+  conservative legacy 1 GiB so an undetectable host never over-advertises into OOM.
+
+## [0.59.2]
+
+### Fixed
+
+- **`project sync --apply --include-pg` (and `--include-mysql`) into an ABSENT/fresh managed-DB
+  destination now lands the data CROSS-NODE against ANY source version** — including a pre-v0.59.1
+  source (e.g. a production node still on v0.49.0). The v0.59.1 shadow-swap fix is split across the
+  source and target: it needs the SOURCE to emit a `managed_restore=shadow-swap` marker in the
+  streamed bundle head (new in v0.59.1). A pre-v0.59.1 source silently drops the unknown
+  `managed_restore` query param and streams a LEGACY data-only head, which the v0.59.1 target
+  correctly refuses for a managed binding — so a new node cloning FROM an older prod failed. Sync now
+  requests a **FULL bundle** for an absent managed dest (the schema+data shape every source version
+  understands) with a **data-plane-only clamp**: the target applies the managed-DB (+ blob/libsql)
+  members via the SAME safe non-superuser shadow+swap, but SKIPS the full bundle's control-plane KV
+  slice entirely. So the managed DATA lands source-version-independently while the source's control
+  plane — critically its DOMAIN layer (`domainverify`/`alias`/the `SiteConfig.domains` field) — never
+  carries onto the fresh target: that would silently ignore `--exclude-domains` and break the
+  `--identity fresh` guarantee that domain proofs are re-earned, not carried (construens acceptance
+  bar D). The control plane is instead carried by sync's existing SELECTIVE KV-stratum path (which
+  honours `--exclude-domains`, drops `domainverify`/`alias`, and rewrites the `domains` field under
+  `--identity fresh`). An EXISTING managed dest keeps the v0.59.1 DataPlane + shadow-swap incremental
+  path unchanged (no control-plane slice dragged into a mirror).
+- **A managed-DB restore that was requested as shadow-swap but arrives as a legacy data-only Overlay
+  now fails with a distinct VERSION-SKEW error** naming the cause ("the source node did not emit a
+  shadow-swap bundle head … upgrade the source to v0.59.1+, or re-export as a full bundle"), instead
+  of the generic data-only-overlay RCE refusal — so a source/target version skew is never again
+  mistaken for a missing feature. The genuine RCE guard (a deliberate data-only overlay into a
+  managed binding) keeps its refusal; this only sharpens the message, keyed on the caller's
+  requested managed-restore mode (`project sync`/clone sets `shadow-swap`; the clone orchestrator and
+  `project import` both carry it into the import).
+
+## [0.59.1]
+
+### Fixed
+
+- **`project sync --apply --include-pg` into a managed-Postgres (or managed-MySQL) destination now
+  LANDS the data, instead of being refused on the DB member.** Sync drove the managed-DB restore
+  through the schema-less `--data-only` overlay, which the import categorically refuses for a
+  managed binding (an overlay onto a live schema as the bootstrap superuser is an RCE risk). Sync
+  now requests the SAFE path — provision + the non-superuser atomic shadow+swap the `--force` clone
+  already used — so a managed Postgres OR MySQL binding of EITHER tenancy lands (a dedicated/single
+  server via the chunked shadow, a Shared-tenant server via the sidecar shadow+swap), with the
+  control-plane KV slice still excluded.
+- **Shared-tenant managed MySQL now syncs**, via a new `mysql_sidecar_shadow_restore` — the MySQL
+  analogue of the Shared-pg sidecar shadow+swap. A Shared binding's mysql export is framed
+  sidecar/tables-only (positional `<db>`, no `CREATE DATABASE`/`USE`) so it restores into a
+  differently-named per-tenant shadow db as the ephemeral least-privilege apply user, then the
+  verified shadow is atomically `RENAME TABLE`-swapped into the self-provisioned per-tenant target.
+  MySQL has no PUBLIC-connect surface (so no restore-window lockdown is needed) and the tenant's
+  db-level grant already covers the swapped-in tables (so no post-swap re-provision is needed) —
+  simpler than the Shared-pg path. The engine-agnostic sidecar-apply classifier (renamed
+  `sidecar_managed_apply`) now routes both the pg and mysql sidecar arms; the RCE guard is preserved
+  (a genuine `Overlay`-into-managed-MySQL stays refused fail-closed).
+- **Managed MySQL sync/clone now carries triggers, stored routines, scheduled events, and views**
+  (both the dedicated chunked and the Shared sidecar path), restored SAFELY as a non-privileged user.
+  The staged dump adds `--routines --events` (triggers are mysqldump's default; views are captured by
+  name post-restore), and the driver rewrites every `DEFINER=` clause to the ephemeral apply user
+  before applying — so the objects create under the non-superuser restore (a non-SUPER user cannot
+  create an object with a foreign `DEFINER`). The rewrite is precise: it re-points only the ONE
+  structural object-definer per line — a stored PROCEDURE/FUNCTION definer on a plain
+  `CREATE DEFINER=… {PROCEDURE|FUNCTION}` header AND a trigger/event/view definer inside a
+  `/*!… DEFINER=…*/` comment — and never a `DEFINER=` inside row data or a routine body. After the
+  atomic swap the driver re-points each carried object's `DEFINER` to the tenant's OWN db-scoped login
+  role (Shared) — or strips it to the served identity (dedicated) — via drop+recreate as the admin
+  (MySQL has no `ALTER … DEFINER`; triggers/routines/events/views are re-created in the live db since
+  routines/events/views do not ride `RENAME TABLE` and a trigger blocks a cross-schema rename).
+  REQUIREMENT: on a binary-logging server MySQL 8.0 refuses a non-SUPER `CREATE TRIGGER`/
+  `CREATE FUNCTION` (ERROR 1419) unless `log_bin_trust_function_creators=ON`, so the managed-mysqld
+  spec now bakes that on alongside `--log-bin` (benign under `--binlog-format=ROW`; a managed server
+  launched before this change must relaunch to adopt it). SECURITY INVARIANTS: the apply user never
+  gains SUPER/SET_USER_ID (and `trust_function_creators` does NOT grant foreign-DEFINER ability, which
+  stays gated by `SET_USER_ID`, so the DEFINER rewrite is still load-bearing); the re-pointed DEFINER
+  is ONLY ever the tenant's own role (a malicious object body then runs with the tenant's own grants —
+  its own risk, never cross-tenant or server-wide); an object requiring a privilege the tenant role
+  lacks fails the import fail-closed rather than escalating.
+  The attacker-controlled object names that reach a `mysqldump` run as the admin are fenced: the
+  by-name VIEW capture passes a literal `--` end-of-options marker and the driver validates each view
+  name fail-closed (rejecting a leading `-` / control characters), so a view named `--all-databases`
+  or `--host=…` cannot inject a `mysqldump` option (cross-tenant dump / superuser-credential redirect).
+- **Managed MySQL now authenticates over the isolated per-project network** (pre-existing bug,
+  affecting every managed MySQL — dedicated and Shared). The official `mysql:8.0` image defaults new
+  accounts to `caching_sha2_password`, whose first auth over plain TCP needs TLS or the server's RSA
+  public key; boatramp's clients connect with only host/port/user + password (no TLS, no public-key
+  exchange), so no managed-MySQL account could authenticate. The managed-mysqld launch spec now
+  defaults accounts to `mysql_native_password` (`--default-authentication-plugin`), so password auth
+  works over the plain-TCP intra-project link — the SAME trust-the-isolated-network posture managed
+  Postgres already uses. (Caveat: `--default-authentication-plugin` is deprecated and removed in
+  MySQL 8.4; a future image bump past 8.0 must serve `caching_sha2_password` with TLS or
+  `--get-server-public-key` instead.)
+- **The overloaded `data_only` flag that caused the bug is SPLIT into two orthogonal concepts**,
+  threaded end-to-end (export options → the bundle manifest → the clone/sync wire → import routing):
+  - **`BundleScope` (`DataPlane` | `Full`)** — WHAT the bundle carries: the data plane only (pg/mysql
+    rows + libsql + blobs) vs everything (plus the control-plane KV slice + identity reseal).
+  - **`ManagedRestore` (`Overlay` | `ShadowSwap`)** — HOW managed engine members are dumped+restored:
+    a schema-less `--data-only` overlay (refused for a managed binding) vs a full dump → shadow+swap.
+  The RCE guard is preserved: a genuine `Overlay`-into-managed still refuses fail-closed; only the
+  now-expressible `DataPlane + ShadowSwap` combination (what sync requests) reaches the safe
+  shadow+swap. The bundle manifest records `managed_restore` as a back-compatible `serde` field, so a
+  pre-split bundle reads unchanged (legacy coupling: `data_only → Overlay`, full → `ShadowSwap`).
+- **`project sync`'s dry-run preflight now classifies each carried DB's restore FEASIBILITY**, so an
+  unrestorable database fails in the PLAN (in seconds) rather than at apply: a managed pg OR MySQL
+  binding of EITHER tenancy carries; only an external/BYO binding (or an unknown engine) is
+  `Skip`ped with a clear reason (surfaced by `--strict` and the skipped count).
+- **Stale `project sync` help** calling `--apply` "increment 2 / not-yet-implemented" is corrected —
+  `--apply` shipped in v0.56.0.
+
+### Notes
+
+- **Mixed-version fleets.** The new `managed_restore` wire field (clone `managed_restore` query
+  param / `clone/from` body field, and the bundle manifest's `managed_restore`) is **silently
+  ignored by a pre-0.59.1 node**: an older source or target falls back to the legacy coupling
+  (`data_only → Overlay`), so a cross-node `project sync` of a managed DB only lands the data when
+  **both** ends run v0.59.1+. The degradation is graceful (an older node refuses the managed member
+  exactly as before — never a silent wrong restore); it matters only while a fleet straddles the
+  upgrade.
+
+## [0.59.0] - 2026-11-06
+
+### Added
+
+- **Per-control-plane-domain ACME challenge override (`[serve.control_plane_tls]`).** A new
+  file-only `{ domain, challenge }` list (mirroring the `[serve.dns_providers]` idiom) lets each
+  `--acme-domain` control-plane domain be obtained via a different challenge — `dns-01` or
+  `tls-alpn-01` — overriding the node-wide `--tls` default (`acme-dns` ⇒ DNS-01). So one
+  control-plane host can be validated on the node's own `:443` edge (TLS-ALPN-01, no DNS write)
+  while the zone wildcard stays on DNS-01, from the same `serve`. A domain with no entry uses the
+  `--tls` default, so an existing flat config is unchanged. A `tls-alpn-01` override on a wildcard
+  domain (and a blank domain) is refused at config load, fail-closed (only DNS-01 can satisfy a
+  wildcard). This is **Concept 1** (how the node obtains its OWN cert) and is deliberately separate
+  from `[serve.on_demand_tls].challenge` (Concept 2).
+- **BREAKING (config format) — `[serve.on_demand_tls].challenge` is now a quoted string, and is
+  settable from a config file and the environment.** The on-demand engine's challenge (Concept 2 —
+  how it issues OTHER/tenant domains' certs) was effectively unsettable: its kebab tokens
+  (`tls-alpn-01` / `dns-01`) are not valid RON identifiers, so the previous bare-variant encoding
+  could not be written from a RON file at all. It now (de)serializes as a quoted **string** in both
+  RON (`challenge: "dns-01"`) and JSON (`"challenge": "dns-01"`), and every `[serve.on_demand_tls]`
+  scalar — including `challenge` — is env-settable via `BOATRAMP_ON_DEMAND_TLS_*` (the `serve`
+  segment dropped, like `[serve.alerts]`), so the block can be configured with no config file.
+  **Migration:** if you set `challenge` explicitly in the old bare-token form, quote it —
+  `challenge: dns01` → `challenge: "dns-01"` (the canonical token; parsing is lenient and
+  case-insensitive, so `"dns01"` / `"dns"` / `"dns_01"` are also accepted). The default is
+  `"tls-alpn-01"`, so a config that never set `challenge` needs no change. See
+  [Upgrade boatramp → Breaking config-file changes](docs/src/how-to/upgrade-boatramp.md).
+
+### Fixed
+
+- **`use_node_cert` listeners now serve the node's control-plane cert directly, so a pure
+  control-plane domain is served (mailroom cap-req #29).** A `use_node_cert` listener was routed
+  through the on-demand (Concept 2) engine, which cannot see the node's own `--acme-domain`
+  (Concept 1) cert — it re-issued, used the wrong challenge, and was refused by the tenant
+  verify/attach gate for a pure control-plane FQDN, so such a name could not be served on a listener
+  at all. The listener resolver is now three clearly-separated tiers: a name in the listener's
+  `server_names` allowlist resolves against the node's shared, hot-swappable control-plane cert
+  source (a renewal reaches the listener live) and is served directly, with no on-demand issuance or
+  tenant gate; the on-demand catch-all and the static `cert_file` tiers are unchanged.
+- **`use_node_cert` no longer requires `[serve.on_demand_tls] enabled`.** Because it now serves the
+  control-plane cert directly instead of through the on-demand engine, a `use_node_cert` listener
+  needs only the node running `--tls acme-dns` (a serve-time precondition enforced fail-closed — a
+  listener with no node cert source refuses to bind) and a non-empty `server_names`. A
+  `use_node_cert`-only listener keeps its on-demand catch-all off, so a non-managed SNI still fails
+  closed.
+
+## [0.58.0] - 2026-11-05
+
+### Added
+
+- **`project sync` now carries the control-plane KV strata (`settings` / `graphql` / `history`).**
+  Completes the v0.56.0 gap where these three were refused over the CLI ("not carried"). A new
+  project-scoped node-side endpoint `GET`/`POST /api/project-kv-stratum` (`Project·Admin` on both
+  ends, reusing the export/import key-scoping) lets `project sync --include-settings` /
+  `--include-graphql` / `--include-history --apply` reconcile them to a target, with structural
+  per-project key-scoping (only the authenticated project's prefixes; a fail-closed target-scope
+  gate on the write), the `history`→`siteconfig` dependency resolved per item (skip-and-report;
+  `--strict` refuses), and idempotent resync. KEK-sealed secret families are refused on both verbs.
+  The system-principal activation marker (`current-principal`) is **neutralized on every
+  control-plane carry** (sync dest-write and `project import`), so a replica never inherits the
+  source's system authority — a dest-side `System·Admin` activation is required to (re)grant it.
+- **Host-owned TCP `[serve.listeners]` listeners can serve the node-managed ACME cert
+  (`use_node_cert`).** A new per-listener `[serve.listeners.<name>.tls] use_node_cert = true` makes
+  the listener present the node's managed/on-demand cert for a verified+attached domain in its
+  `server_names` — cert parity with the `:443` HTTP path, reusing the same on-demand resolver,
+  issuance budget, verified-domain gate, and per-project scope. `cert_file`/`key_file` become
+  optional (a static cert, if present, stays the fallback for SNIs the node does not manage and for
+  an SNI-less handshake). Requires `[serve.on_demand_tls] enabled = true` and a non-empty
+  `server_names`. Fail-closed: a `tls` block with neither a static cert pair nor `use_node_cert` is
+  refused at config load; a managed SNI with no cert and no static fallback fails the handshake
+  rather than serving a wrong cert. (mailroom cap-req #29.)
+- **`compute status --project <p> <workload>` polls a workload's readiness per-project, without
+  node-global admin.** It now routes to the project-scoped `/api/projects/<p>/compute/status`
+  (authorized by `Project·Read`), returning the same `healthy`+`running` signal as the node-global
+  form — so a tenant's CI can gate its own deploy readiness with a `project_admin` token instead of
+  a node-global `admin` one. Bare `compute status` (no `--project`) stays node-global
+  (`System·Admin`), unchanged; the project-scoped reader is confined to the tenant's own compute
+  state (never another tenant's).
+
+### Fixed
+
+- **docker compute backend: an existing managed DB adopts the ≤63-octet network alias on upgrade,
+  with no manual recreate.** v0.57.0 fixed managed-DB DNS registration on Docker 29 for FRESH
+  deployments, but upgrading a managed DB created pre-v0.57.0 (with the old ~69-octet alias) left a
+  half-applied state — the reconcile recreated the consumer (new short DSN host) but not the
+  producer, so the DB kept answering only its old long alias and the consumer got NXDOMAIN. The
+  reconcile now also recreates a producer whose live network alias differs from the current
+  `managed_db_alias(workload)` (volume-preserving), so an upgraded deployment self-heals on the
+  first reconcile.
 
 ## [0.57.0] - 2026-11-05
 

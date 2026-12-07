@@ -210,7 +210,7 @@ resolves to. Takes the common `--server` flag.
 | `show <name>` | Print one project's full record. |
 | `doctor` | Scan for resource identifiers the v0.7.0 strict slug allowlist no longer accepts (`Project·Read`, read-only) — a CI preflight for that breaking cutover. Lists each non-conforming name, why it fails, what it affects, and a suggested fix; exits non-zero if any are found. |
 | `rm <name>` | Delete a project. Refused (with an enumeration of what remains) while it still owns resources, and always for the reserved `default`. `--force` cascades the teardown (deprovision managed DBs, remove compute workloads + volumes, delete functions + sites, clear secrets + GraphQL safelist, then remove the project); `--dry-run` prints what would be destroyed and changes nothing; `--force` prompts for a typed-name confirmation unless `--yes`/`-y` (required when stdin isn't a terminal). |
-| `migrate {apply,dry-run,baseline,status}` | Drive the project's owner-gated schema migrations for a managed database. The mutating verbs run as the project's non-superuser owner role and need `Project·Admin`; `status` needs `Project·Read`. See [In-app schema migrations](../how-to/in-app-migrations.md). |
+| `migrate {apply,dry-run,baseline,status}` | Drive the project's owner-gated schema migrations for a managed database — **the ordered, ledger-tracked migration mechanism** (`--dir migrations/` applies in filename order, stops on the first failure, records each step in `schema_migrations`). The mutating verbs run as the project's non-superuser owner role and need `Project·Admin`; `status` needs `Project·Read`. The trigger verbs **wait** for a still-provisioning managed backend to become ready (bounded, default 120 s; `--wait-ready-secs <n>` / `--no-wait`). See [In-app schema migrations](../how-to/in-app-migrations.md). |
 | `repair [--apply]` | Repair a managed tenant's provisioning drift (the owner-model retrofit that unblocks `migrate`). Defaults to a dry-run; `--apply` converges. Fixes provisioning only — never touches schema or data. `Project·Admin`. |
 | `tenant-secrets {set,rotate,ls,rm}` | Manage the project's **per-tenant** sealed secrets — each tenant's own third-party credential, sealed server-side under `(tenant, name)`, each verb taking `--tenant <t>`. Distinct from the per-project `boatramp secrets` env store. Mutating verbs need `Secrets·Write`; `ls` needs `Secrets·Read`. |
 | `export <name> --out <file>` | Stream the project (managed-DB dumps + control-plane KV slice + blobs) to a portable `BRPROJ` bundle, from a **running node** (`Project·Admin` on the project). See [Export, import & clone a project](../how-to/clone-project.md). |
@@ -551,10 +551,16 @@ See [Send email from a function](../how-to/send-email.md).
 
 Operator SQL to a managed database. See [Handler bindings](../how-to/handler-bindings.md).
 
+> **`exec` is the single-SCRIPT escape hatch — not the migration mechanism.** To evolve a schema,
+> use the ordered, ledger-tracked runner [`boatramp project migrate --dir migrations/ --db <db>
+> apply`](#boatramp-project) (applies in filename order, stops on the first failure, records each
+> step in `schema_migrations` so a re-run is a no-op). Reach for `sql exec` only for a one-off
+> ad-hoc script. See [Run owner-gated schema migrations](../how-to/in-app-migrations.md).
+
 | Sub-action | Description |
 | --- | --- |
-| `exec [--db <name>] [--file <path>]` | Apply a migration **script** (multiple statements — `CREATE EXTENSION`, tables, RLS, chained DDL/DML) to a managed database, from `--file` or stdin. `--db` is the binding name (empty = the site's default database). |
-| `query <sql> [--db <name>]` | Run one row-returning query and print the result (add the global `--output-format json` for structured rows). |
+| `exec [--db <name>] [--file <path>] [--wait-ready-secs <n>] [--no-wait]` | Run a single ad-hoc SQL **script** (multiple statements — `CREATE EXTENSION`, tables, RLS, chained DDL/DML) against a managed database, from `--file` or stdin — the one-off escape hatch (for an ordered migration SET use `project migrate`, above). `--db` is the binding name (`default` = the project's default database). On a managed-pg cold start it **waits** for the backend to become ready (bounded, default 120 s; `--no-wait` to fail fast). |
+| `query <sql> [--db <name>] [--wait-ready-secs <n>] [--no-wait]` | Run one row-returning query and print the result (add the global `--output-format json` for structured rows). Waits on a still-provisioning backend like `exec`. |
 | `ping [--db <name>]` | Actively TCP-probe each replica of a managed database — a reachability check that bypasses the stored-health gate `query` trips on (distinguishes "the DB is down" from "up but the resolver won't serve it"). Admin-scoped. |
 | `move --db <name> --to <name> [--site <site>]` | **Relocate** a managed libsql database to a new binding name, data intact — vacuum-copies to the destination, verifies it, then removes the source. `--db` is the **source** binding (default = the site's default database); `--to` is the **destination** binding and must not already exist; `--site` falls back to `[publish].site`. Local single-node only — a remote/sqld backend is refused. Destructive; node-level `System·Admin` (not the project-scoped right `exec`/`query`/`ping` use). |
 
@@ -980,7 +986,7 @@ Manage Firecracker microVM compute workloads. See
 | `--startup-grace-secs <n>` | `30` | Seconds a freshly launched replica has to become healthy before a still-unhealthy one is treated as a broken launch (stop + relaunch). Raise it for a slow-initializing image (a stock database's first `initdb`). Managed databases use a larger per-engine default (Postgres 60, MySQL 120). |
 | `--isolation <trusted\|untrusted>` | `trusted` | `untrusted` forces a microVM (never a shared kernel). |
 | `--region <name>` | — | Allowed placement region (repeatable; empty = any). |
-| `--bind <kind>[:<name>]` | — | Managed binding the workload depends on (repeatable): `sql`/`sql:<name>` the site database (or a named external DB); `kv`/`kv:<name>` the site key/value store (or one named bucket); `blob`/`blob:<name>` the site blob store (or one named container); `messaging`/`messaging:<topic>` the project bus — BOTH halves, publish AND consume. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). A bare `kv`/`blob` (no `:<name>`) is **site-wide**; a bare `messaging` is **project-bus-wide** — name a target to confine it. `invoke` (compute→function) is declared only — it parses and round-trips but injects no env yet (Phase 3). `set`/`build`. |
+| `--bind <kind>[:<name>][@<site>]` | — | Managed binding the workload depends on (repeatable): `sql`/`sql:<name>` the site database (or a named external DB); `kv`/`kv:<name>` the site key/value store (or one named bucket); `blob`/`blob:<name>` the workload's **private** blob namespace `hblob/{project}/_compute/{workload}/…` (or one named container) — append `@<site>` (`blob@<site>` / `blob:<name>@<site>`) to instead share that site's tape `hblob/{project}/{site}/…`, authz-gated at `compute set`; `messaging`/`messaging:<topic>` the project bus — BOTH halves, publish AND consume. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). A bare `kv`/`blob` (no `:<name>`) is **namespace-wide** (every bucket/container in that namespace); a bare `messaging` is **project-bus-wide** — name a target to confine it. `invoke` (compute→function) is declared only — it parses and round-trips but injects no env yet (Phase 3). `set`/`build`. |
 | `--writable-root` | `false` | Allow a writable root filesystem (single-tenant posture only; the hardened read-only root is the default). Prefer a persistent volume for app writes. `set`/`build`. |
 | `--cap-add <CAP>` | — | Add back a Linux capability on the shared-kernel backends (docker / native container), without the `CAP_` prefix, e.g. `CHOWN` (repeatable; single-tenant posture only). `set`/`build`. |
 | `--user <uid[:gid]>` | — | Run the entrypoint as this user instead of the backend default, so a stock image can run rootless against a pre-owned volume. Honored under any posture. `set`/`build`. |
@@ -1003,7 +1009,8 @@ restarts. There is deliberately **no `db create`**: the manifest is the sole aut
 surface (a create verb would compete as a second source of truth). The read verbs
 (`ls`/`get`/`status`) are `Project·Read`; the provisioning verbs (`ensure database`,
 `ensure user`, `drop user`) re-run an idempotent action against an **already-declared**
-database and gate at `Project·Admin`. Takes the common `--server` flag.
+database and gate at `Project·Admin`. The separate **destructive** `drop database` (see the
+table) tears one down. Takes the common `--server` flag.
 
 | Sub-action | Description |
 | --- | --- |
@@ -1013,6 +1020,7 @@ database and gate at `Project·Admin`. Takes the common `--server` flag.
 | `ensure database <name>` | Idempotently (re-)provision an already-declared database — e.g. force the default-project database setup to run now rather than waiting for the first binding. `Project·Admin`. |
 | `ensure user <name> <user>` | Idempotently provision a login role `<user>` on the managed database `<name>`. By default the host mints + seals the password; `--password-secret <secret>` binds a **bring-your-own** password from a sealed secret instead. On a shared cluster the role name is per-tenant-qualified so it can't collide across tenants. `Project·Admin`. |
 | `drop user <name> <user>` | Drop the login role `<user>` on `<name>` (idempotent — absent is still success). `Project·Admin`. |
+| `drop database <name> -y [--orphan]` | **Destructive** teardown of a managed database (requires `-y`). `--orphan` drops an **undeclared** orphan database left by a prior failed sync/`rm` (one the manifest no longer declares) — the imperative escape hatch when you deliberately want to clear a broken tenant by hand rather than let a re-`sync` self-heal it. `Project·Admin`. |
 | `restart [--db <name>]` | Restart a **dedicated, project-scoped** managed database — stop its replica so the reconcile loop relaunches it fresh (same data volume), applying any **pending** restart-requiring config change (e.g. a flipped `delta_capture`) in the process. `--db` defaults to `default`. A shared-tenant/site-scoped/BYO binding is refused. Prints the workload, whether a pending change was applied, and replicas stopped. `Project·Admin`. |
 
 The global `--output-format json` emits the raw record instead of the human table.
@@ -1216,6 +1224,8 @@ fleet-wide without a restart. See the
 | `describe <key>` | A key's change class (`dynamic` vs `restart`). |
 | `dump [--file boatramp.cfg] [--explain]` | Print the resolved **static** daemon config (`boatramp.cfg` + `BOATRAMP_*` env) as JSON, secrets redacted. **Client-side only** — no server is contacted. |
 | `migrate <file> [--write]` | Upgrade an [`apply`](#boatramp-apply) manifest to the current schema. **Client-side only** — no server is contacted. |
+| `convert <file> --to <ron\|json>` | Convert a config file between RON and JSON (node or project kind); source format auto-detected (`--from`/`--kind` to force). Lossless at the typed level; comments/formatting are dropped. **Client-side only**, prints to stdout. |
+| `diff <a> <b>` | Semantic diff of two config files (values, not text) — a pure RON-vs-JSON format difference shows no diff. `--exit-code` for a CI drift-lint; `--topology` narrows to the deployment topology. **Client-side only.** |
 
 `config set` on a `restart`-class key (a trust anchor, posture, or listener
 setting) fails with a pointer to `boatramp.cfg` rather than silently doing

@@ -154,6 +154,7 @@ pub(super) async fn delete_project(
     State(deploy): State<DeployStore>,
     Extension(deprovisioner): Extension<Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>>>,
     Extension(volumes): Extension<Option<Arc<dyn boatramp_core::compute::ComputeVolumes>>>,
+    Extension(snapshot_store): Extension<Option<Arc<dyn boatramp_core::compute::SnapshotStore>>>,
     Path(proj): Path<String>,
     Query(q): Query<DeleteProjectQuery>,
 ) -> Response {
@@ -176,7 +177,7 @@ pub(super) async fn delete_project(
     }
 
     if q.force {
-        return force_delete_project(&deploy, deprovisioner, volumes, &proj).await;
+        return force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
     }
 
     // The failsafe path — unchanged: delete only an empty project.
@@ -206,6 +207,7 @@ async fn force_delete_project(
     deploy: &DeployStore,
     deprovisioner: Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>>,
     volumes: Option<Arc<dyn boatramp_core::compute::ComputeVolumes>>,
+    snapshot_store: Option<Arc<dyn boatramp_core::compute::SnapshotStore>>,
     proj: &str,
 ) -> Response {
     use boatramp_core::project::ProjectRef;
@@ -287,6 +289,28 @@ async fn force_delete_project(
         }
     }
 
+    // 8a. U14 data-retention: sweep any parked cross-node snapshots the tenant's replicas
+    //     exported to Storage (`csnap/<project>/…` — raw guest RAM that may hold secrets/PII).
+    //     Must run BEFORE `purge_project` nukes the replica-state records, after which the
+    //     reconcile's own per-replica cleanup can never Stop them. Best-effort + logged: a
+    //     storage hiccup must not abort the cascade (a lingering snapshot is a lesser evil than a
+    //     half-deleted project, and the operator's Storage lifecycle still reclaims the orphan).
+    if let Some(snapshot_store) = &snapshot_store {
+        match snapshot_store.remove_project(proj).await {
+            Ok(n) if n > 0 => tracing::info!(
+                project = proj,
+                removed = n,
+                "force-delete: swept parked cross-node snapshots"
+            ),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(
+                project = proj,
+                error = %err,
+                "force-delete: sweeping parked snapshots failed (leaving them orphaned)"
+            ),
+        }
+    }
+
     // 8. Purge any residual KV (incl. the graphql registry/safelist) + the project
     //    pointer/history/reverse-index.
     if let Err(err) = deploy.purge_project(proj).await {
@@ -300,8 +324,8 @@ async fn force_delete_project(
 mod tests {
     use super::*;
     use boatramp_core::compute::{
-        ComputeSpec, ComputeVolumes, ComputeWorkload, PlacementConstraints, RestartPolicy,
-        RootSource, VolumeError, VolumeRef, VolumeStatus,
+        ComputeSpec, ComputeVolumes, ComputeWorkload, PlacementConstraints, RootSource,
+        VolumeError, VolumeRef, VolumeStatus,
     };
     use boatramp_core::deploy::DeployStore;
     use boatramp_core::kv::MemoryKv;
@@ -381,6 +405,42 @@ mod tests {
         }
     }
 
+    /// Records which projects the force-delete cascade swept parked snapshots for (U14).
+    #[derive(Default)]
+    struct RecordingSnapshotStore {
+        swept: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl boatramp_core::compute::SnapshotStore for RecordingSnapshotStore {
+        async fn export(
+            &self,
+            _key: &boatramp_core::compute::SnapshotKey,
+            _art: &boatramp_core::compute::SnapshotArtifact,
+        ) -> Result<(), boatramp_core::compute::SnapshotStoreError> {
+            Ok(())
+        }
+        async fn import(
+            &self,
+            _key: &boatramp_core::compute::SnapshotKey,
+            _art: &boatramp_core::compute::SnapshotArtifact,
+        ) -> Result<bool, boatramp_core::compute::SnapshotStoreError> {
+            Ok(false)
+        }
+        async fn remove(
+            &self,
+            _key: &boatramp_core::compute::SnapshotKey,
+        ) -> Result<(), boatramp_core::compute::SnapshotStoreError> {
+            Ok(())
+        }
+        async fn remove_project(
+            &self,
+            project: &str,
+        ) -> Result<usize, boatramp_core::compute::SnapshotStoreError> {
+            self.swept.lock().unwrap().push(project.to_string());
+            Ok(0)
+        }
+    }
+
     fn deploy() -> DeployStore {
         DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()))
     }
@@ -451,33 +511,11 @@ mod tests {
             .await
             .unwrap();
 
-        let spec = ComputeSpec {
-            version: boatramp_core::SCHEMA_VERSION,
-            root: RootSource::Rootfs("r".repeat(64)),
-            kernel: "k".repeat(64),
-            kernel_cmdline: None,
-            vcpus: 1,
-            mem_mib: 256,
-            entrypoint: vec!["/app".into()],
-            env: Default::default(),
-            port: 8080,
-            restart: RestartPolicy::Always,
-            startup_grace_secs: 30,
-            scale_to_zero: false,
-            volumes: vec![VolumeRef {
-                mount: "/data".into(),
-                name: format!("{name}-data"),
-                size_mib: 512,
-            }],
-            writable_root: false,
-            cap_add: Vec::new(),
-            user: None,
-            isolation: Default::default(),
-            prefer_backend: None,
-            pull_secret: None,
-            bindings: vec![],
-            post_launch: vec![],
-        };
+        let spec = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 256, 8080)
+            .kernel("k".repeat(64))
+            .entrypoint(vec!["/app".into()])
+            .volumes(vec![VolumeRef::new("/data", format!("{name}-data"), 512)])
+            .build();
         let hash = deploy.put_compute_spec(&spec).await.unwrap();
         deploy
             .set_compute_workload(
@@ -488,6 +526,7 @@ mod tests {
                     active: hash,
                     replicas: 1,
                     placement: PlacementConstraints::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -509,6 +548,7 @@ mod tests {
         let (st, plan) = body_json(
             delete_project(
                 State(deploy.clone()),
+                Extension(None),
                 Extension(None),
                 Extension(None),
                 Path("acme".to_string()),
@@ -552,6 +592,7 @@ mod tests {
                 State(deploy.clone()),
                 Extension(Some(deprov.clone() as Arc<dyn TenantDeprovisioner>)),
                 Extension(Some(vols.clone() as Arc<dyn ComputeVolumes>)),
+                Extension(None),
                 Path("acme".to_string()),
                 Query(DeleteProjectQuery {
                     force: true,
@@ -611,6 +652,34 @@ mod tests {
         );
     }
 
+    /// U14 data-retention: the force-delete cascade sweeps the tenant's parked cross-node
+    /// snapshots (`csnap/<project>/`) so a purged tenant's guest-RAM never orphans in Storage.
+    #[tokio::test]
+    async fn force_delete_sweeps_parked_snapshots() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "acme").await;
+        let snaps = Arc::new(RecordingSnapshotStore::default());
+
+        let resp = delete_project(
+            State(deploy.clone()),
+            Extension(None),
+            Extension(None),
+            Extension(Some(
+                snaps.clone() as Arc<dyn boatramp_core::compute::SnapshotStore>
+            )),
+            Path("acme".to_string()),
+            Query(DeleteProjectQuery {
+                force: true,
+                dry_run: false,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The cascade asked the snapshot store to purge exactly this project's parked snapshots.
+        assert_eq!(*snaps.swept.lock().unwrap(), vec!["acme".to_string()]);
+        assert!(deploy.get_project("acme").await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn non_force_nonempty_is_409_with_enumeration() {
         let deploy = deploy();
@@ -618,6 +687,7 @@ mod tests {
 
         let resp = delete_project(
             State(deploy.clone()),
+            Extension(None),
             Extension(None),
             Extension(None),
             Path("acme".to_string()),
@@ -647,6 +717,7 @@ mod tests {
         let deploy = deploy();
         let resp = delete_project(
             State(deploy.clone()),
+            Extension(None),
             Extension(None),
             Extension(None),
             Path(DEFAULT_PROJECT.to_string()),

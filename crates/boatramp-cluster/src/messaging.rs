@@ -707,6 +707,20 @@ impl RaftMessaging {
             .collect()
     }
 
+    /// The ids of `topic`'s live WORK-QUEUE index records (`mq/{topic}/{id}`, direct children only —
+    /// a subtopic is a different topic), read from this node's applied state. The work-queue analog of
+    /// [`dead_ids`](Self::dead_ids), behind [`purge_work_queue`](Messaging::purge_work_queue).
+    async fn work_queue_ids(&self, topic: &str) -> Vec<String> {
+        let prefix = messaging::meta_prefix(topic);
+        self.state
+            .list_prefix(&prefix)
+            .await
+            .into_iter()
+            .filter(|k| messaging::is_direct_child(k, &prefix))
+            .map(|k| k[prefix.len()..].to_string())
+            .collect()
+    }
+
     /// `topic`'s grouped (fan-out) dead-letters as `(group, id)`, read from this node's applied
     /// state (`mqgd/{topic}/{group}/{id}`). The work-queue `dead_ids` above and this together are
     /// the full DLQ; before this both count/purge/redrive saw only the work-queue keyspace.
@@ -976,6 +990,12 @@ impl Messaging for RaftMessaging {
         if group.is_empty() {
             return self.claim(topic, lease, max_batch, max_attempts).await;
         }
+        // M-A (single/cluster parity): a non-empty group MUST be a single clean key segment — fail
+        // closed BEFORE it is ever composed into `gstate_key`/proposed, so a `/`-bearing group can
+        // neither collide another group's per-topic keyspace nor cross the per-topic authz grain. The
+        // IDENTICAL backstop `LogMessaging` applies; a backstop in one posture and not the other is a
+        // security bug.
+        messaging::check_group(group)?;
         // Flow control (P2): a paused topic delivers nothing to any group.
         if self.is_paused(topic).await? {
             return Ok(Vec::new());
@@ -1025,6 +1045,9 @@ impl Messaging for RaftMessaging {
         // A grouped ack drops only this group's in-flight entry (the retained
         // payload stays for the other groups until the sweep reclaims it).
         if !msg.group.is_empty() {
+            // M-A (single/cluster parity): fail closed on a `/`-bearing group reconstructed from a
+            // forged handle before it keys the group state — identical to `LogMessaging::ack`.
+            messaging::check_group(&msg.group)?;
             self.propose(WriteOp::MqAckGrouped {
                 topic: msg.topic.clone(),
                 group: msg.group.clone(),
@@ -1071,6 +1094,9 @@ impl Messaging for RaftMessaging {
             now_unix_ms().saturating_add(delay_ms)
         };
         if !msg.group.is_empty() {
+            // M-A (single/cluster parity): fail closed on a `/`-bearing group reconstructed from a
+            // forged handle before it keys the group state — identical to `LogMessaging::nack_after`.
+            messaging::check_group(&msg.group)?;
             self.propose(WriteOp::MqNackGrouped {
                 topic: msg.topic.clone(),
                 group: msg.group.clone(),
@@ -1147,6 +1173,9 @@ impl Messaging for RaftMessaging {
     }
 
     async fn group_lag(&self, topic: &str, group: &str) -> Result<usize, MessagingError> {
+        // M-A invariant: every grouped-op path that builds `mqgstate/{topic}/{group}` validates the
+        // group (consistency with `claim`/`ack`/`nack`; the operator surface is already authz'd).
+        messaging::check_group(group)?;
         let Some(raw) = self.state.get(&messaging::gstate_key(topic, group)).await else {
             return Ok(0);
         };
@@ -1226,6 +1255,229 @@ impl Messaging for RaftMessaging {
                     });
         }
         Ok(ids.len() + grouped.len())
+    }
+
+    async fn purge_work_queue(&self, topic: &str) -> Result<usize, MessagingError> {
+        // The ungrouped work-queue backlog with no consumer, reclaimed via an EXPLICIT replicated
+        // delete proposal (the index IS the Raft state machine — never a raw local KV delete on a
+        // cluster; mirrors `purge_dead_letters` / `retention_sweep`). The record deletes replicate
+        // through Raft; the shared object-store payloads are deleted directly (object storage is never
+        // replicated through Raft). Scoped to EXACTLY `topic`'s own work-queue (`mq/{topic}/` direct
+        // children) — never the DLQ (`mqdead/…`) nor any grouped state (`mqgstate/…`/`mqglog/…`).
+        let ids = self.work_queue_ids(topic).await;
+        if ids.is_empty() {
+            // Still drop any stale ready marker (cheap, idempotent) — a topic drained to empty may
+            // have left one, and the drainer would otherwise do one empty claim to prune it (B5).
+            self.propose(WriteOp::Delete {
+                key: messaging::ready_key(topic),
+            })
+            .await?;
+            return Ok(0);
+        }
+        // Classify each record BEFORE the delete proposal removes it (reading THIS node's applied
+        // state — identical to `purge_dead_letters`): an inline one carried its payload in the record
+        // (no object to free) and its bytes are still charged to the SA1 aggregate-inline budget; a
+        // non-inline one has an object-store payload to delete afterward.
+        let mut inline_release = 0usize;
+        let mut object_ids: Vec<String> = Vec::new();
+        for id in &ids {
+            let inline_len = self
+                .state
+                .get(&messaging::meta_key(topic, id))
+                .await
+                .and_then(|raw| serde_json::from_slice::<messaging::Record>(&raw).ok())
+                .and_then(|r| r.inline.map(|p| p.len()));
+            match inline_len {
+                Some(len) => inline_release += len,
+                None => object_ids.push(id.clone()),
+            }
+        }
+        // One replicated batch: delete every index record, then the now-stale ready marker (B5), so a
+        // crash mid-purge leaves a consistent — never half-marked — index on every replica.
+        let mut deletes: Vec<WriteOp> = ids
+            .iter()
+            .map(|id| WriteOp::Delete {
+                key: messaging::meta_key(topic, id),
+            })
+            .collect();
+        deletes.push(WriteOp::Delete {
+            key: messaging::ready_key(topic),
+        });
+        self.propose(WriteOp::Batch(deletes)).await?;
+        for id in &object_ids {
+            self.storage
+                .delete(&messaging::payload_key(topic, id))
+                .await
+                .map_err(|e| MessagingError::Backend(e.to_string()))?;
+        }
+        if inline_release > 0 {
+            let _ =
+                self.inline_inflight_bytes
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(inline_release))
+                    });
+        }
+        Ok(ids.len())
+    }
+
+    async fn work_queue_retention_sweep(
+        &self,
+        topic: &str,
+        retention_ms: Option<u64>,
+        retention_bytes: Option<u64>,
+    ) -> Result<messaging::RetentionOutcome, MessagingError> {
+        // The LEADER computes the EXACT reclaim set from its applied state and proposes EXPLICIT
+        // Put/Delete ops (version-independent apply on every replica) — NEVER a re-evaluated-param
+        // sweep that would diverge a mixed-version cluster (same discipline as the grouped
+        // `retention_sweep` + `purge_work_queue`). The caller (scheduler orphan block) is leader-gated
+        // and passes only true-orphan topics; object-store payloads + the SA1 inline budget are
+        // node-local (never replicated) and cleaned up after the batch applies.
+        let time_win = retention_ms.filter(|&m| m > 0);
+        let size_cap = retention_bytes.filter(|&b| b > 0);
+        if time_win.is_none() && size_cap.is_none() {
+            return Ok(messaging::RetentionOutcome::default());
+        }
+        let now = now_unix_ms();
+        struct Rec {
+            dead: bool,
+            id: String,
+            millis: u64,
+            bytes: u64,
+            inline_len: Option<usize>,
+            expires_at_ms: u64,
+            leased: bool,
+        }
+        let mut recs: Vec<Rec> = Vec::new();
+        let mut footprint: u64 = 0;
+        for (dead, ids) in [
+            (false, self.work_queue_ids(topic).await),
+            (true, self.dead_ids(topic).await),
+        ] {
+            for id in ids {
+                let key = if dead {
+                    messaging::dead_key(topic, &id)
+                } else {
+                    messaging::meta_key(topic, &id)
+                };
+                let raw = self.state.get(&key).await;
+                let rec = raw
+                    .as_ref()
+                    .and_then(|r| serde_json::from_slice::<messaging::Record>(r).ok());
+                let inline_len = rec.as_ref().and_then(|r| r.inline.as_ref().map(Vec::len));
+                let bytes = inline_len
+                    .map(|l| l as u64)
+                    .unwrap_or_else(|| raw.as_ref().map(|r| r.len() as u64).unwrap_or(0));
+                let expires_at_ms = rec.as_ref().map(|r| r.expires_at_ms).unwrap_or(0);
+                let leased = !dead
+                    && rec
+                        .as_ref()
+                        .map(|r| r.lease_until_ms > now)
+                        .unwrap_or(false);
+                footprint = footprint.saturating_add(bytes);
+                recs.push(Rec {
+                    dead,
+                    millis: messaging::id_millis(&id),
+                    id,
+                    bytes,
+                    inline_len,
+                    expires_at_ms,
+                    leased,
+                });
+            }
+        }
+        let mut ops: Vec<WriteOp> = Vec::new();
+        let mut object_drops: Vec<String> = Vec::new();
+        let mut inline_release = 0usize;
+        let mut outcome = messaging::RetentionOutcome::default();
+        let mut reclaimed: std::collections::HashSet<(bool, String)> = Default::default();
+
+        // Time axis: a LIVE record past the effective expiry (window OR shorter TTL) → dead-letter.
+        // DLQ records are NOT touched here — the size axis is their sole bound (a dead-letter keeps a
+        // real recovery window rather than being re-dropped one tick later). Same decision as the
+        // single-node sweep. Capped per pass (bounds the replicated batch size).
+        for r in &recs {
+            if outcome.total() >= messaging::WORK_QUEUE_RETENTION_MAX_PER_SWEEP {
+                break;
+            }
+            if r.leased || r.dead {
+                continue;
+            }
+            let ttl = (r.expires_at_ms > 0).then_some(r.expires_at_ms);
+            let (expiry, reason) = match (time_win.map(|w| r.millis.saturating_add(w)), ttl) {
+                (Some(ret), Some(t)) if t < ret => (Some(t), "ttl-expired"),
+                (Some(ret), _) => (Some(ret), "retention-expired"),
+                (None, Some(t)) => (Some(t), "ttl-expired"),
+                (None, None) => (None, ""),
+            };
+            if let Some(exp) = expiry
+                && exp < now
+                && let Some(raw) = self.state.get(&messaging::meta_key(topic, &r.id)).await
+                && let Ok(mut record) = serde_json::from_slice::<messaging::Record>(&raw)
+            {
+                record.last_error = Some(messaging::sanitize_reason(reason));
+                record.lease_until_ms = 0;
+                if let Ok(json) = serde_json::to_vec(&record) {
+                    // Put the dead record, delete the live one — the payload stays at its shared key
+                    // (reachable from the DLQ), exactly like the single-node move. Never an object drop.
+                    ops.push(WriteOp::Put {
+                        key: messaging::dead_key(topic, &r.id),
+                        value: json,
+                    });
+                    ops.push(WriteOp::Delete {
+                        key: messaging::meta_key(topic, &r.id),
+                    });
+                    reclaimed.insert((false, r.id.clone()));
+                    outcome.dead_lettered += 1;
+                }
+            }
+        }
+        // Size axis: oldest-first (DLQ before live at equal age) hard-drop until under cap.
+        if let Some(cap) = size_cap
+            && footprint > cap
+        {
+            let mut order: Vec<&Rec> = recs
+                .iter()
+                .filter(|r| !r.leased && !reclaimed.contains(&(r.dead, r.id.clone())))
+                .collect();
+            order.sort_by(|a, b| a.millis.cmp(&b.millis).then(b.dead.cmp(&a.dead)));
+            for r in order {
+                if footprint <= cap
+                    || outcome.total() >= messaging::WORK_QUEUE_RETENTION_MAX_PER_SWEEP
+                {
+                    break;
+                }
+                let key = if r.dead {
+                    messaging::dead_key(topic, &r.id)
+                } else {
+                    messaging::meta_key(topic, &r.id)
+                };
+                ops.push(WriteOp::Delete { key });
+                match r.inline_len {
+                    Some(l) => inline_release += l,
+                    None => object_drops.push(r.id.clone()),
+                }
+                footprint = footprint.saturating_sub(r.bytes);
+                outcome.dropped += 1;
+            }
+        }
+        if ops.is_empty() {
+            return Ok(outcome);
+        }
+        self.propose(WriteOp::Batch(ops)).await?;
+        for id in &object_drops {
+            self.storage
+                .delete(&messaging::payload_key(topic, id))
+                .await
+                .map_err(|e| MessagingError::Backend(e.to_string()))?;
+        }
+        if inline_release > 0 {
+            let _ =
+                self.inline_inflight_bytes
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(inline_release))
+                    });
+        }
+        Ok(outcome)
     }
 
     async fn redrive_dead_letters(&self, topic: &str) -> Result<usize, MessagingError> {
@@ -1608,6 +1860,8 @@ impl Messaging for RaftMessaging {
         group: &str,
         start: messaging::StartPosition,
     ) -> Result<(), MessagingError> {
+        // M-A invariant: validate the group before it keys `mqgstate/{topic}/{group}` (consistency).
+        messaging::check_group(group)?;
         // Refuse an unknown group (read from applied state); the apply recomputes hwm deterministically
         // from `start` so every replica lands the same cursor.
         if self
@@ -1630,6 +1884,8 @@ impl Messaging for RaftMessaging {
     }
 
     async fn delete_group(&self, topic: &str, group: &str) -> Result<(), MessagingError> {
+        // M-A invariant: validate the group before it keys `mqgstate/{topic}/{group}` (consistency).
+        messaging::check_group(group)?;
         self.propose(WriteOp::MqDeleteGroup {
             topic: topic.to_string(),
             group: group.to_string(),
@@ -1755,6 +2011,116 @@ impl Messaging for RaftMessaging {
                 .map_err(|e| MessagingError::Backend(e.to_string()))?;
         }
         Ok(reclaim.len())
+    }
+
+    async fn purge_topic(&self, topic: &str) -> Result<(), MessagingError> {
+        // Complete, REPLICATED reclaim of every durable key of `topic` (see the trait doc). Mirrors
+        // `retention_sweep`'s cluster shape: the leader computes the exact delete set from its applied
+        // state, FREES the `Storage` payloads client-side FIRST (consensus never touches Storage — see
+        // the LOW-1 ordering note at the free loops below), then proposes EXPLICIT index deletes
+        // (version-independent — a mixed-version replica applies the identical set). Idempotent (a
+        // repeated purge is a no-op batch + idempotent `Storage::delete`s). Unconditional: the caller
+        // has decided the whole topic (e.g. a terminal/abandoned run) is reclaimable.
+        //
+        // BOUNDED BATCHES (Security MEDIUM-1): a maxed run has up to ~4×RUN_MAX_EVENTS keys, so a
+        // single `WriteOp::Batch` of the whole set would be one enormous Raft entry that stalls the
+        // apply loop (and bloats the log/snapshot) on every node. We split the delete set into
+        // `PURGE_MAX_BATCH`-sized proposals; each applies as an ordinary batch. Idempotent across a
+        // partial purge: an interruption after some batches leaves the rest in applied state, and the
+        // next sweep re-enumerates + re-proposes them (the caller deletes the run-state record only
+        // after this returns Ok).
+        //
+        // TRANSIENT (Security P3 LOW, accepted): freeing payloads before the index delete means the
+        // index momentarily references freed payloads, so a reader that races in between the reclaim's
+        // no-live-attacher decision and this purge sees a dangling-payload (truncated/errored) stream
+        // rather than a clean index-miss. Bounded — purge runs only on a reclaimable, no-live-attacher
+        // run — non-leaking, and self-heals on the next sweep; free-first remains the correct trade (a
+        // permanent payload orphan on a propose-failure is worse than a transient read error on an
+        // already-abandoned run).
+        const PURGE_MAX_BATCH: usize = 1024;
+        let mut deletes: Vec<WriteOp> = Vec::new();
+        // Work-queue meta records (`mq/{topic}/{id}`) + collect ids for their object-store payloads.
+        let meta_prefix = messaging::meta_prefix(topic);
+        let mut wq_ids: Vec<String> = Vec::new();
+        for key in self.state.list_prefix(&meta_prefix).await {
+            if !messaging::is_direct_child(&key, &meta_prefix) {
+                continue;
+            }
+            wq_ids.push(key[meta_prefix.len()..].to_string());
+            deletes.push(WriteOp::Delete { key });
+        }
+        // Retained grouped log (`mqglog/{topic}/{id}`) + collect ids for their retained payloads.
+        let log_prefix = messaging::glog_prefix(topic);
+        let mut glog_ids: Vec<String> = Vec::new();
+        for key in self.state.list_prefix(&log_prefix).await {
+            if !messaging::is_direct_child(&key, &log_prefix) {
+                continue;
+            }
+            glog_ids.push(key[log_prefix.len()..].to_string());
+            deletes.push(WriteOp::Delete { key });
+        }
+        // Every group's compact state (incl. the never-advanced run `ret` group).
+        let state_prefix = messaging::gstate_prefix(topic);
+        for key in self.state.list_prefix(&state_prefix).await {
+            if messaging::is_direct_child(&key, &state_prefix) {
+                deletes.push(WriteOp::Delete { key });
+            }
+        }
+        // Grouped dead-letters (`mqgd/{topic}/{group}/{id}`, two segments below the prefix).
+        let gdead_prefix = messaging::gdead_topic_prefix(topic);
+        for key in self.state.list_prefix(&gdead_prefix).await {
+            if messaging::split_group_id(&key[gdead_prefix.len()..]).is_some() {
+                deletes.push(WriteOp::Delete { key });
+            }
+        }
+        // Work-queue dead-letters (`mqdead/{topic}/{id}`) + collect ids for their payloads.
+        let dead_prefix = messaging::dead_prefix(topic);
+        for key in self.state.list_prefix(&dead_prefix).await {
+            if !messaging::is_direct_child(&key, &dead_prefix) {
+                continue;
+            }
+            wq_ids.push(key[dead_prefix.len()..].to_string());
+            deletes.push(WriteOp::Delete { key });
+        }
+        // The per-topic single markers.
+        for key in [
+            messaging::ready_key(topic),
+            messaging::logmax_key(topic),
+            messaging::mqpolicy_key(topic),
+            messaging::pause_key(topic),
+        ] {
+            deletes.push(WriteOp::Delete { key });
+        }
+        // LOW-1 (cluster payload-orphan) — free the object-store payloads (work-queue non-inlined +
+        // retained grouped) BEFORE proposing the index deletes, mirroring the single-node inline free
+        // (each record's payload is freed before its index key is removed). The ids were collected from
+        // the pre-delete scan above, so a FAILED propose partway through can never orphan a payload
+        // PERMANENTLY: the payloads are already gone (an idempotent `Storage::delete`), and any index
+        // keys left by an interrupted propose are re-enumerated + re-freed + re-proposed by the next
+        // sweep (the caller deletes the run-state record only AFTER this returns Ok). Doing it the
+        // other way round — index deletes first — would strand the payloads of every already-committed
+        // batch: their ids vanish from the index, so no later sweep could ever find them to free them.
+        for id in &wq_ids {
+            self.storage
+                .delete(&messaging::payload_key(topic, id))
+                .await
+                .map_err(|e| MessagingError::Backend(e.to_string()))?;
+        }
+        for id in &glog_ids {
+            self.storage
+                .delete(&messaging::gpayload_key(topic, id))
+                .await
+                .map_err(|e| MessagingError::Backend(e.to_string()))?;
+        }
+        // Propose the INDEX deletes as BOUNDED batches (never one ~400k-op entry) — each a replicated
+        // apply. The payloads above are already freed, so this only removes the now-dangling index.
+        for batch in deletes.chunks(PURGE_MAX_BATCH) {
+            if batch.is_empty() {
+                continue;
+            }
+            self.propose(WriteOp::Batch(batch.to_vec())).await?;
+        }
+        Ok(())
     }
 
     fn subscribe(
@@ -2307,6 +2673,18 @@ mod tests {
         false
     }
 
+    /// Poll a (possibly-follower) node's LOCAL applied-state backlog until it equals `want` — so a
+    /// cross-node replication assertion tolerates apply lag without flaking.
+    async fn poll_backlog(mq: &RaftMessaging, topic: &str, want: usize) -> bool {
+        for _ in 0..100 {
+            if mq.backlog(topic).await.unwrap() == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     /// **C4 gate:** consumers on every node, **no double-delivery**. Publish a
     /// batch, then have all three nodes claim concurrently (every claim forwards
     /// to the leader, which applies it atomically). With a long lease and no
@@ -2418,6 +2796,243 @@ mod tests {
         assert_eq!(mqs[&1].backlog("t").await.unwrap(), 0);
 
         shutdown(rafts).await;
+    }
+
+    /// `purge_topic` (PLAN-run-streaming reclaim) on the cluster is a REPLICATED, COMPLETE delete: a
+    /// run-shaped grouped topic — a never-advanced `ret` retention group (pins the log for life) +
+    /// retained events + the work-queue meta records a grouped publish writes — is fully reclaimed
+    /// fleet-wide. The explicit deletes ride the leader-serialized apply exactly like the retention
+    /// sweep, so every replica converges to an empty topic.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cluster_purge_topic_replicates_a_complete_reclaim() {
+        let (rafts, mqs) = cluster_mq(3).await;
+        let t = "acme/.boatramp-run/t_firm-a/run1";
+        // Register the never-advanced retention group + publish two retained events (from any node).
+        assert!(
+            mqs[&1]
+                .claim_grouped(t, "ret", messaging::StartPosition::Earliest, LEASE, 1, 1000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        mqs[&2].publish(t, b"progress").await.unwrap();
+        mqs[&2].publish(t, b"result").await.unwrap();
+        // Precondition on the leader: the `ret` group exists and the topic has backlog (work-queue
+        // meta records a grouped publish writes — the leak `delete_group` + `retention_sweep` miss).
+        assert_eq!(mqs[&1].list_groups(t).await.unwrap().len(), 1);
+        assert_eq!(mqs[&1].backlog(t).await.unwrap(), 2);
+
+        // Purge from node 3 (forwards to the leader); the batch of explicit deletes replicates + applies.
+        mqs[&3].purge_topic(t).await.unwrap();
+
+        // `propose().await` returns on COMMIT; the state-machine APPLY lags slightly, so the LEADER
+        // can momentarily still show the pre-purge state just like a follower (an immediate leader read
+        // raced ~20% of the time). Poll BOTH nodes to convergence, then assert granularly. The budget
+        // is deliberately generous (~60s nominal, longer under load since each poll iteration is itself
+        // slower when contended): under the FULL parallel test suite the 3-node purge replicate+apply
+        // gets CPU-starved and occasionally takes far longer than a second to converge — a 10s budget
+        // still flaked here on heavily-loaded CI runners (merge-CI + release preflight). The loop breaks
+        // the instant it converges, so the big budget only costs wall-time on a genuinely slow/contended
+        // runner, never the common case; a timeout here then means a real non-convergence, not a race.
+        for _ in 0..3000 {
+            if mqs[&1].list_groups(t).await.unwrap().is_empty()
+                && mqs[&1].backlog(t).await.unwrap() == 0
+                && mqs[&2].list_groups(t).await.unwrap().is_empty()
+                && mqs[&2].backlog(t).await.unwrap() == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // On the leader (which applied the proposal): no groups, no backlog — a COMPLETE reclaim.
+        assert!(
+            mqs[&1].list_groups(t).await.unwrap().is_empty(),
+            "the `ret` retention group is reclaimed"
+        );
+        assert_eq!(
+            mqs[&1].backlog(t).await.unwrap(),
+            0,
+            "the work-queue meta records are reclaimed too"
+        );
+        // And it REPLICATES: the follower converged to the same empty topic.
+        assert!(
+            mqs[&2].list_groups(t).await.unwrap().is_empty()
+                && mqs[&2].backlog(t).await.unwrap() == 0,
+            "the purge replicated to the follower"
+        );
+
+        shutdown(rafts).await;
+    }
+
+    /// v0.77.0 (ROADMAP #15/#17b) cluster: the work-queue retention sweep reclaims a TRUE-ORPHAN
+    /// topic's backlog via an EXPLICIT replicated delete batch routed through the leader — never a
+    /// raw local delete, never a re-evaluated-param sweep. The SIZE axis (fresh records + a tiny cap)
+    /// hard-drops, and the deletes APPLY ON EVERY NODE. Polls the leader AND both followers to
+    /// convergence (openraft commits before it applies — [[cluster-raft-tests-poll-every-node]]).
+    #[tokio::test]
+    async fn cluster_work_queue_retention_sweep_replicates_to_every_node() {
+        let (rafts, mqs) = cluster_mq(3).await;
+        let t = "acme/orphan-with-no-consumer";
+        // Four fresh records, NO consumer ever registered (a true orphan — the sweep's class).
+        for _ in 0..4 {
+            mqs[&2].publish(t, &[7u8; 64]).await.unwrap();
+        }
+        for _ in 0..3000 {
+            if mqs[&1].backlog(t).await.unwrap() == 4 && mqs[&2].backlog(t).await.unwrap() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            mqs[&1].backlog(t).await.unwrap(),
+            4,
+            "four records enqueued"
+        );
+
+        // Leader-gated in production → call on the leader (node 1). A 1-byte cap forces every record
+        // (each ≫ 1 byte) to be hard-dropped oldest-first; no time axis.
+        let out = mqs[&1]
+            .work_queue_retention_sweep(t, None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(out.dropped, 4, "every over-cap record hard-dropped");
+        assert_eq!(
+            out.dead_lettered, 0,
+            "the size axis drops, it does not dead-letter"
+        );
+
+        // Replicates to EVERY node (leader + both followers) — poll each to convergence.
+        for _ in 0..3000 {
+            let mut all_zero = true;
+            for n in [1, 2, 3] {
+                if mqs[&n].backlog(t).await.unwrap() != 0 {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for n in [1, 2, 3] {
+            assert_eq!(
+                mqs[&n].backlog(t).await.unwrap(),
+                0,
+                "node {n} applied the replicated retention drops"
+            );
+            assert_eq!(
+                mqs[&n].dead_letter_count(t).await.unwrap(),
+                0,
+                "node {n}: size-axis drops reclaim bytes, never relocate to the DLQ"
+            );
+        }
+        shutdown(rafts).await;
+    }
+
+    /// A [`Forwarder`] that RECORDS every proposed op (flattening `Batch`es) instead of replicating —
+    /// so a test can assert how a purge splits its delete set, with no live cluster.
+    #[derive(Default)]
+    struct RecordingForwarder {
+        batch_sizes: StdMutex<Vec<usize>>,
+        deleted: StdMutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Forwarder for RecordingForwarder {
+        async fn commit(&self, op: WriteOp) -> Result<WriteResponse, crate::raft::ForwardError> {
+            match op {
+                WriteOp::Batch(ops) => {
+                    self.batch_sizes.lock().unwrap().push(ops.len());
+                    for o in ops {
+                        if let WriteOp::Delete { key } = o {
+                            self.deleted.lock().unwrap().push(key);
+                        }
+                    }
+                }
+                WriteOp::Delete { key } => {
+                    self.batch_sizes.lock().unwrap().push(1);
+                    self.deleted.lock().unwrap().push(key);
+                }
+                _ => {}
+            }
+            Ok(WriteResponse::Kv)
+        }
+    }
+
+    /// An [`AppliedState`] seeded with a fixed key set — the read side a purge enumerates.
+    struct SeededState {
+        data: BTreeMap<String, Vec<u8>>,
+    }
+    #[async_trait]
+    impl AppliedState for SeededState {
+        async fn get(&self, key: &str) -> Option<Vec<u8>> {
+            self.data.get(key).cloned()
+        }
+        async fn list_prefix(&self, prefix: &str) -> Vec<String> {
+            self.data
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// MEDIUM-1 (cluster): a maxed run's purge must propose BOUNDED `WriteOp::Batch`es, never one
+    /// enormous ~400k-op entry that stalls the apply loop (and bloats the log/snapshot). We seed a run
+    /// topic's applied state with well over `PURGE_MAX_BATCH` durable keys, run the purge against a
+    /// recording forwarder, and assert every proposed batch is within the bound AND the union of
+    /// deleted keys covers every seeded key + marker (COMPLETE — the chunking loses nothing).
+    #[tokio::test]
+    async fn cluster_purge_splits_into_bounded_batches() {
+        let t = "acme/.boatramp-run/t_firm-a/runbig";
+        let mut data = BTreeMap::new();
+        const META: usize = 2100; // > 2×PURGE_MAX_BATCH once the other classes + markers are added
+        for i in 0..META {
+            data.insert(format!("{}{i:08}", messaging::meta_prefix(t)), vec![1u8]);
+        }
+        // A never-advanced `ret` group state + a few retained-log entries, so the other enumerated
+        // key classes ride the batching too.
+        data.insert(format!("{}ret", messaging::gstate_prefix(t)), vec![1u8]);
+        for i in 0..3 {
+            data.insert(format!("{}{i:08}", messaging::glog_prefix(t)), vec![1u8]);
+        }
+
+        let forward = Arc::new(RecordingForwarder::default());
+        let state = Arc::new(SeededState { data: data.clone() });
+        let bus = InProcessStreamBus::new();
+        let mq = RaftMessaging::new(
+            Arc::new(MemStorage::default()),
+            forward.clone(),
+            state,
+            1,
+            bus.register(),
+            Arc::new(bus.clone()),
+        );
+
+        mq.purge_topic(t).await.unwrap();
+
+        let sizes = forward.batch_sizes.lock().unwrap().clone();
+        assert!(
+            sizes.len() >= 2,
+            "a big purge spans multiple bounded batches, got {sizes:?}"
+        );
+        assert!(
+            sizes.iter().all(|&n| n <= 1024),
+            "every batch stays within PURGE_MAX_BATCH, got {sizes:?}"
+        );
+        // COMPLETE: every seeded durable key was proposed for deletion across the batches.
+        let deleted: HashSet<String> = forward.deleted.lock().unwrap().iter().cloned().collect();
+        for k in data.keys() {
+            assert!(deleted.contains(k), "the bounded-batch purge missed {k}");
+        }
+        for k in [
+            messaging::ready_key(t),
+            messaging::logmax_key(t),
+            messaging::mqpolicy_key(t),
+            messaging::pause_key(t),
+        ] {
+            assert!(deleted.contains(&k), "the purge missed the marker {k}");
+        }
     }
 
     /// Event-driven delivery (B1, cluster): a publish flags the topic in the REPLICATED ready-set (in
@@ -3367,11 +3982,7 @@ mod tests {
         );
         mq.set_topic_policy(
             ptopic,
-            messaging::TopicPolicy {
-                max_depth: Some(2),
-                max_rate_per_sec: None,
-                max_unflushed: None,
-            },
+            messaging::TopicPolicy::new().with_max_depth(Some(2)),
         )
         .await
         .unwrap();
@@ -3572,6 +4183,97 @@ mod tests {
         assert_conformance(mqs[&leader].as_ref(), "conformance/topic").await;
         shutdown(rafts).await;
         println!("MESSAGING WQ DLQ MATRIX OK [cluster]");
+    }
+
+    /// M-A (single/cluster PARITY): the fail-closed `/`-group backstop the single-node `LogMessaging`
+    /// carries (`grouped_ops_reject_a_slash_bearing_group` + `slash_group_cannot_collide_a_victim_group_keyspace`)
+    /// MUST also hold on the cluster `RaftMessaging` backend — a security backstop present in one
+    /// posture but not the other reopens M-A. The exploit: a WS consumer scoped to topic `orders`
+    /// forges an inline-ack with `group:"created/evil"` + a victim in-flight id to corrupt a victim
+    /// consumer's `orders/created` group state (message loss / lease reset). This mirrors the
+    /// single-node collision test for the cluster path: the forged `/`-group claim/ack/nack are
+    /// REFUSED before any key is composed, and the victim's group state is byte-identical afterward.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cluster_slash_group_is_refused_and_cannot_collide_a_victim_keyspace() {
+        use boatramp_core::messaging::{StartPosition, gstate_key};
+        let (rafts, mqs) = cluster_mq(1).await;
+        let mq = mqs[&1].clone();
+
+        // Register the VICTIM group `created` on topic `orders`, publish, then claim one (left
+        // in-flight, unacked) so `mqgstate/orders/created` holds real state.
+        let _ = mq
+            .claim_grouped("orders", "created", StartPosition::Earliest, LEASE, 10, 5)
+            .await
+            .unwrap();
+        mq.publish("orders", b"legit").await.unwrap();
+        let v = mq
+            .claim_grouped("orders", "created", StartPosition::Earliest, LEASE, 10, 5)
+            .await
+            .unwrap();
+        assert_eq!(v.len(), 1, "victim claims its one message");
+        let victim_key = gstate_key("orders", "created");
+        let before = mq.state.get(&victim_key).await;
+        assert!(before.is_some(), "victim group state exists");
+
+        // --- core parity: `RaftMessaging::claim_grouped` refuses a `/`-bearing group ---
+        assert!(
+            mq.claim_grouped(
+                "orders",
+                "created/evil",
+                StartPosition::Earliest,
+                LEASE,
+                10,
+                5
+            )
+            .await
+            .is_err(),
+            "RaftMessaging::claim_grouped must refuse a '/'-bearing group"
+        );
+
+        // --- the surface-fix shape: a forged inline-ack/nack handle reconstructs a `/`-group over a
+        //     REAL victim in-flight id; ack / nack / nack_after must refuse it before it keys state ---
+        let forged = ClaimedMessage {
+            id: v[0].id.clone(),
+            topic: "orders".into(),
+            payload: Vec::new(),
+            attempts: 1,
+            group: "created/evil".into(),
+            signed_context: None,
+            inline: false,
+        };
+        assert!(
+            mq.ack(&forged).await.is_err(),
+            "RaftMessaging::ack must refuse a '/'-group"
+        );
+        assert!(
+            mq.nack(&forged).await.is_err(),
+            "RaftMessaging::nack must refuse a '/'-group"
+        );
+        assert!(
+            mq.nack_after(&forged, 1000).await.is_err(),
+            "RaftMessaging::nack_after must refuse a '/'-group"
+        );
+
+        // The victim's group state is byte-identical — the exploit never touched it.
+        let after = mq.state.get(&victim_key).await;
+        assert_eq!(before, after, "the victim group state is untouched");
+
+        // The empty (work-queue) group and a clean group are still accepted.
+        assert!(
+            mq.claim_grouped("orders", "", StartPosition::Latest, LEASE, 10, 5)
+                .await
+                .is_ok(),
+            "the default work-queue (empty group) is unaffected"
+        );
+        assert!(
+            mq.claim_grouped("orders", "created", StartPosition::Latest, LEASE, 10, 5)
+                .await
+                .is_ok(),
+            "a clean single-segment group is accepted"
+        );
+
+        shutdown(rafts).await;
     }
 
     fn payloads(msgs: &[ClaimedMessage]) -> Vec<Vec<u8>> {
@@ -4058,6 +4760,63 @@ mod tests {
         shutdown(rafts).await;
     }
 
+    /// **The operator work-queue purge REPLICATES (cluster).** An ungrouped work-queue topic with no
+    /// consumer accumulates immortal records; `purge_work_queue` reclaims them via an EXPLICIT
+    /// replicated delete proposal through the leader (never a raw local KV delete — the index IS the
+    /// Raft state machine). The deletes + the ready-marker prune must therefore be visible on EVERY
+    /// node, and the purging node's SA1 inline budget is released.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cluster_purge_work_queue_replicates() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (rafts, mqs) = cluster_mq(3).await;
+
+        // Three ungrouped work-queue messages, never claimed (producer with no consumer), published
+        // from node 1 — small ⇒ A3-inline ⇒ charged to node 1's SA1 budget.
+        let payload = b"orphan";
+        for _ in 0..3 {
+            mqs[&1].publish("t", payload).await.unwrap();
+        }
+        assert_eq!(
+            mqs[&1].inline_inflight_bytes.load(Relaxed),
+            payload.len() * 3
+        );
+        assert!(
+            poll_ready(&mqs[&1], &["t"]).await,
+            "publish armed the replicated ready marker"
+        );
+        assert!(
+            poll_backlog(&mqs[&2], "t", 3).await,
+            "the backlog replicated to a follower"
+        );
+
+        // Purge on node 1 (the leader): an EXPLICIT replicated batch of index deletes + the ready prune.
+        assert_eq!(mqs[&1].purge_work_queue("t").await.unwrap(), 3);
+
+        // The deletes replicated: the backlog is gone on EVERY node, and the ready marker is pruned
+        // cluster-wide (read from a follower, so this proves replication, not just a local delete).
+        assert_eq!(mqs[&1].backlog("t").await.unwrap(), 0);
+        assert!(
+            poll_backlog(&mqs[&2], "t", 0).await,
+            "purge replicated to node 2"
+        );
+        assert!(
+            poll_backlog(&mqs[&3], "t", 0).await,
+            "purge replicated to node 3"
+        );
+        assert!(
+            poll_ready(&mqs[&2], &[]).await,
+            "the ready marker prune replicated"
+        );
+        assert_eq!(
+            mqs[&1].inline_inflight_bytes.load(Relaxed),
+            0,
+            "the purging node released its inline budget"
+        );
+
+        shutdown(rafts).await;
+    }
+
     /// **Grouped no-double-delivery across nodes.** A group registered cluster-wide
     /// is drained concurrently from every node; the leader serializes each group's
     /// claim, so each message is delivered to the group exactly once regardless of
@@ -4113,7 +4872,11 @@ mod tests {
                         .unwrap();
                     if batch.is_empty() {
                         empty_rounds += 1;
-                        if empty_rounds >= 50 {
+                        // Bumped 50→200 (250ms→1s): under extreme concurrent CI load a straggler can
+                        // exceed the old window on all three nodes (a delivery-timing flake, not a loss —
+                        // the long lease makes re-polling safe). The post-loop exactly-N + no-dup asserts
+                        // still require a complete, non-duplicated delivery, so this masks no real defect.
+                        if empty_rounds >= 200 {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;

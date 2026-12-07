@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use boatramp_core::daemon_config::{DaemonConfig, KernelRef};
+use boatramp_core::daemon_config::{ConfigLimits, DaemonConfig, KernelRef};
 use clap::Subcommand;
 use serde::Deserialize;
 
@@ -43,12 +43,21 @@ pub enum Error {
     /// The server rejected the config (validate-before-commit).
     #[error("server rejected the config: {0}")]
     Rejected(String),
+    /// A proposed write this server's posture/ceilings forbid, refused at SET time —
+    /// before any write reaches the server — with the reason, so the operator is told
+    /// immediately instead of via a late apply-time `400`. (Loosening a tighten-only
+    /// posture knob, or a cap above the server's static ceiling.)
+    #[error("{0}")]
+    PostureRefused(String),
     /// Migrating an `apply` manifest to the current schema failed.
     #[error(transparent)]
     Migrate(#[from] crate::apply::Error),
     /// Resolving the STATIC daemon config (`boatramp.cfg` + env) for `config dump` failed.
     #[error(transparent)]
     DaemonConfig(#[from] crate::config::ConfigError),
+    /// A `config convert` / `config diff` (local config-FILE tooling) failure.
+    #[error(transparent)]
+    ConfigFile(#[from] crate::config_file::Error),
 }
 
 /// `config` module result; `Err` is [`Error`].
@@ -117,6 +126,48 @@ enum ConfigCommand {
         #[arg(long)]
         explain: bool,
     },
+    /// Convert a local config FILE between RON and JSON. Reuses the one config parser
+    /// (RON ⇒ ron, JSON ⇒ serde_json, into the SAME typed structs) and re-serializes the
+    /// parsed value in the target format. Works for BOTH kinds (node `boatramp.cfg` /
+    /// project `project.cfg`). Lossless at the TYPED level (round-trips RON↔JSON), but it
+    /// converts the config VALUE — source comments and formatting are dropped. Purely
+    /// client-side; the converted document is printed to stdout (redirect it to a file).
+    Convert {
+        /// The config file to convert (RON or JSON). The source format is auto-detected by
+        /// extension (`.json` ⇒ JSON, else RON); override with `--from`.
+        file: PathBuf,
+        /// Target format to render.
+        #[arg(long)]
+        to: crate::config::ConfigFormat,
+        /// Force the SOURCE format instead of detecting it from the file extension.
+        #[arg(long)]
+        from: Option<crate::config::ConfigFormat>,
+        /// Force the config KIND when the filename/content can't disambiguate it.
+        #[arg(long)]
+        kind: Option<crate::config_file::ConfigKind>,
+    },
+    /// Diff two local config FILES and report the SEMANTIC differences (values, not text):
+    /// both are parsed into the same typed config and the typed values compared, so a pure
+    /// RON-vs-JSON format difference shows NO diff — only real value/topology changes do.
+    /// Each file may be in either format. Purely client-side.
+    Diff {
+        /// First config file (node or project; RON or JSON).
+        a: PathBuf,
+        /// Second config file (must be the same kind as the first).
+        b: PathBuf,
+        /// CI drift-lint: exit non-zero when the two configs differ (after printing the diff).
+        #[arg(long)]
+        exit_code: bool,
+        /// Restrict the comparison to deployment TOPOLOGY (routes / handler↔component
+        /// bindings / functions / consumer topics / capability grants), dropping the
+        /// expected-to-differ set (per-route tenancy/token_claims, domains, and the project
+        /// publish target) — the dev/prod-overlay drift-lint subset.
+        #[arg(long)]
+        topology: bool,
+        /// Force the config KIND for both files when it can't be inferred.
+        #[arg(long)]
+        kind: Option<crate::config_file::ConfigKind>,
+    },
 }
 
 /// The `GET /api/daemon/config` response.
@@ -124,6 +175,13 @@ enum ConfigCommand {
 struct ConfigResponse {
     generation: Option<String>,
     config: DaemonConfig,
+    /// The server's advertised static ceilings (posture-derived upload cap + the
+    /// concurrency ceiling), used to refuse an over-ceiling/loosening write at set
+    /// time. `#[serde(default)]` so an older server that doesn't advertise them
+    /// yields no ceilings — the client then never *wrongly* refuses, and the server's
+    /// own validation stays the authority.
+    #[serde(default)]
+    limits: ConfigLimits,
 }
 
 /// One dynamic config key and its one-line note (the `config list` rows).
@@ -181,6 +239,52 @@ pub enum ConfigOutput {
         /// The parsed redacted config, so a JSON consumer reads it structurally.
         config: serde_json::Value,
     },
+    /// `config convert` — a config document re-rendered in the target format.
+    Converted {
+        /// The config kind that was parsed (`"node"` / `"project"`).
+        kind: &'static str,
+        /// The format it was rendered to (`"ron"` / `"json"`).
+        to: &'static str,
+        /// The converted document (printed verbatim in human mode).
+        text: String,
+    },
+    /// `config diff` — the semantic differences between two config files.
+    Diff {
+        /// The config kind both inputs were parsed as.
+        kind: &'static str,
+        /// Whether `--topology` narrowed the comparison.
+        topology: bool,
+        /// Whether `--exit-code` was set (drives the process exit, not rendered to JSON).
+        #[serde(skip)]
+        exit_code: bool,
+        /// Whether the two configs differ.
+        differ: bool,
+        /// The differences, sorted by path (empty ⇒ equal).
+        entries: Vec<crate::config_file::DiffEntry>,
+    },
+}
+
+impl ConfigOutput {
+    /// Whether a `config diff --exit-code` found drift — the process should exit non-zero
+    /// AFTER [`crate::output::emit`] has rendered the diff.
+    pub fn drift_exit(&self) -> bool {
+        matches!(
+            self,
+            Self::Diff {
+                exit_code: true,
+                differ: true,
+                ..
+            }
+        )
+    }
+}
+
+/// The lowercase label for a [`crate::config::ConfigFormat`] (output only).
+fn format_label(f: crate::config::ConfigFormat) -> &'static str {
+    match f {
+        crate::config::ConfigFormat::Ron => "ron",
+        crate::config::ConfigFormat::Json => "json",
+    }
 }
 
 impl crate::output::Rendered for ConfigOutput {
@@ -263,6 +367,47 @@ impl crate::output::Rendered for ConfigOutput {
                 }
             }
             Self::Dump { text, .. } => writeln!(w, "{text}"),
+            Self::Converted { text, .. } => {
+                // The converted document itself (so `… > out.json` captures it); the
+                // kind/target metadata lives in the JSON rendering, not the human stream.
+                write!(w, "{text}")?;
+                if !text.ends_with('\n') {
+                    writeln!(w)?;
+                }
+                Ok(())
+            }
+            Self::Diff {
+                topology,
+                differ,
+                entries,
+                ..
+            } => {
+                let scope = if *topology { " (topology)" } else { "" };
+                if !*differ {
+                    return writeln!(w, "no differences{scope}");
+                }
+                // Render a value on one line (compact JSON), empty for an absent side.
+                let compact = |v: &Option<serde_json::Value>| {
+                    v.as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| v.to_string()))
+                        .unwrap_or_default()
+                };
+                for e in entries {
+                    use crate::config_file::DiffChange::{Added, Changed, Removed};
+                    match e.change {
+                        Changed => writeln!(
+                            w,
+                            "~ {}: {} => {}",
+                            e.path,
+                            compact(&e.left),
+                            compact(&e.right)
+                        )?,
+                        Added => writeln!(w, "+ {}: {}", e.path, compact(&e.right))?,
+                        Removed => writeln!(w, "- {}: {}", e.path, compact(&e.left))?,
+                    }
+                }
+                writeln!(w, "{} difference(s){scope}", entries.len())
+            }
         }
     }
 }
@@ -294,6 +439,35 @@ pub async fn run(args: ConfigArgs, config: &ProjectConfig) -> Result<ConfigOutpu
             let config = serde_json::from_str(&text)?;
             return Ok(ConfigOutput::Dump { text, config });
         }
+        ConfigCommand::Convert {
+            file,
+            to,
+            from,
+            kind,
+        } => {
+            let c = crate::config_file::convert(file, *from, *to, *kind)?;
+            return Ok(ConfigOutput::Converted {
+                kind: c.kind.as_str(),
+                to: format_label(c.to),
+                text: c.text,
+            });
+        }
+        ConfigCommand::Diff {
+            a,
+            b,
+            exit_code,
+            topology,
+            kind,
+        } => {
+            let d = crate::config_file::diff(a, b, *kind, *topology)?;
+            return Ok(ConfigOutput::Diff {
+                kind: d.kind.as_str(),
+                topology: d.topology,
+                exit_code: *exit_code,
+                differ: d.differs(),
+                entries: d.entries,
+            });
+        }
         _ => {}
     }
     let server = client::resolve_server(args.server, config)?;
@@ -306,7 +480,9 @@ pub async fn run(args: ConfigArgs, config: &ProjectConfig) -> Result<ConfigOutpu
         ConfigCommand::List
         | ConfigCommand::Describe { .. }
         | ConfigCommand::Migrate { .. }
-        | ConfigCommand::Dump { .. } => {
+        | ConfigCommand::Dump { .. }
+        | ConfigCommand::Convert { .. }
+        | ConfigCommand::Diff { .. } => {
             unreachable!("handled above")
         }
     }
@@ -376,6 +552,18 @@ async fn get(
     })
 }
 
+/// Refuse — at SET time, before the write reaches the server — a proposed dynamic
+/// config the server's advertised ceilings / tighten-only posture ratchet would
+/// reject with a `400`. Runs the SAME [`DaemonConfig::validate_limits`] the server
+/// runs, against the [`ConfigLimits`] the client fetched, so the operator gets a
+/// clean, early, explained refusal (naming WHY + pointing at `boatramp.cfg` +
+/// restart for a posture loosening) instead of a late, bare apply-time `400`.
+/// `what` names the action for the message (e.g. `set compute.vcpus = 64`).
+fn refuse_if_invalid(cfg: &DaemonConfig, limits: &ConfigLimits, what: &str) -> Result<()> {
+    cfg.validate_limits(limits)
+        .map_err(|msg| Error::PostureRefused(format!("refusing to {what}: {msg}")))
+}
+
 async fn set(
     http: &crate::client::ApiClient,
     server: &str,
@@ -384,6 +572,10 @@ async fn set(
 ) -> Result<ConfigOutput> {
     let mut r = fetch(http, server).await?;
     write_key(&mut r.config, key, value)?;
+    // Set-time refusal: validate the proposed config against the server's advertised
+    // ceilings/posture ratchet BEFORE the PUT, so a loosening or over-ceiling write is
+    // refused cleanly and early rather than via a late apply-time 400.
+    refuse_if_invalid(&r.config, &r.limits, &format!("set {key} = {value}"))?;
     let generation = put(http, server, &r.config).await?;
     Ok(ConfigOutput::Set {
         key: key.to_string(),
@@ -413,6 +605,11 @@ async fn apply(
 ) -> Result<ConfigOutput> {
     let bytes = std::fs::read(file)?;
     let cfg: DaemonConfig = serde_json::from_slice(&bytes)?;
+    // Set-time refusal (same contract as `set`): fetch the server's advertised limits
+    // and refuse an over-ceiling/loosening replacement cleanly and early, before the
+    // PUT, instead of surfacing the identical late apply-time 400.
+    let limits = fetch(http, server).await?.limits;
+    refuse_if_invalid(&cfg, &limits, &format!("apply {}", file.display()))?;
     let generation = put(http, server, &cfg).await?;
     Ok(ConfigOutput::Applied {
         file: file.display().to_string(),
@@ -704,5 +901,59 @@ mod tests {
                 "`config describe {key}` must report restart-class under [serve]"
             );
         }
+    }
+
+    #[test]
+    fn set_time_refusal_catches_loosening_posture() {
+        // A loosening posture knob is refused at SET time (no server round-trip), with
+        // a clear, actionable message — not a bare late 400.
+        let mut cfg = DaemonConfig::default();
+        write_key(&mut cfg, "posture.ratelimit_fail_open", "true").unwrap();
+        let err = refuse_if_invalid(
+            &cfg,
+            &ConfigLimits::default(),
+            "set posture.ratelimit_fail_open = true",
+        )
+        .unwrap_err();
+        let Error::PostureRefused(msg) = &err else {
+            panic!("expected a set-time PostureRefused, got {err:?}");
+        };
+        assert!(
+            msg.contains("refusing to set posture.ratelimit_fail_open = true"),
+            "{msg}"
+        );
+        assert!(msg.contains("tighten-only"), "{msg}");
+        assert!(msg.contains("boatramp.cfg"), "{msg}");
+    }
+
+    #[test]
+    fn set_time_refusal_catches_over_ceiling_cap() {
+        // A cap above the server's advertised (posture-derived) ceiling is refused early.
+        let mut cfg = DaemonConfig::default();
+        write_key(&mut cfg, "max_upload_bytes", "1000").unwrap();
+        let limits = ConfigLimits {
+            max_upload_ceiling: 100,
+            max_concurrent_uploads_ceiling: None,
+        };
+        let err = refuse_if_invalid(&cfg, &limits, "set max_upload_bytes = 1000").unwrap_err();
+        assert!(
+            matches!(err, Error::PostureRefused(ref m) if m.contains("exceeds the static ceiling"))
+        );
+    }
+
+    #[test]
+    fn set_time_refusal_allows_a_valid_write() {
+        // A valid tighten / within-ceiling write is NOT refused — the accepted set is
+        // unchanged; only a would-be-400 write is turned into an early refusal.
+        let mut cfg = DaemonConfig::default();
+        write_key(&mut cfg, "posture.ratelimit_fail_open", "false").unwrap(); // tighten
+        write_key(&mut cfg, "max_upload_bytes", "50").unwrap();
+        let limits = ConfigLimits {
+            max_upload_ceiling: 100,
+            max_concurrent_uploads_ceiling: None,
+        };
+        assert!(refuse_if_invalid(&cfg, &limits, "set …").is_ok());
+        // With no advertised ceiling (older server), the cap check can't fire client-side.
+        assert!(refuse_if_invalid(&cfg, &ConfigLimits::default(), "set …").is_ok());
     }
 }

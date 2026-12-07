@@ -89,15 +89,12 @@ pub(super) async fn proxy(
     match client.send(req).await {
         Ok(resp) => {
             let status = resp.status();
-            // Pass response headers through, minus hop-by-hop + content-length
-            // (we re-stream, so let the framing be recomputed).
+            // Pass response headers through, minus hop-by-hop. A known `Content-Length` is
+            // KEPT so the serving stack can frame the re-streamed body with it (a proxied
+            // download keeps progress + range); `append` preserves REPEATED headers —
+            // notably every `Set-Cookie` (see `forward_response_headers`).
             let mut headers = HeaderMap::new();
-            for (name, value) in resp.headers() {
-                if is_hop_by_hop(name) || name == header::CONTENT_LENGTH {
-                    continue;
-                }
-                headers.insert(name.clone(), value.clone());
-            }
+            forward_response_headers(resp.headers(), &[], &mut headers);
             // Stream the upstream body straight to the client off the pooled connection —
             // no hyper connection task, no intermediate copy (see [`ClientBody`]).
             (status, headers, Body::from_stream(resp.into_body())).into_response()
@@ -107,6 +104,19 @@ pub(super) async fn proxy(
             (StatusCode::GATEWAY_TIMEOUT, "upstream timeout\n").into_response()
         }
         Err(UpstreamError::Failed) => (StatusCode::BAD_GATEWAY, "upstream error\n").into_response(),
+        // Unreachable on the absolute-URL path (buffering is never enabled on `pinned_client`),
+        // but mapped for exhaustiveness and so the shared `send` seam has one 413/408/503 contract.
+        Err(UpstreamError::PayloadTooLarge) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n").into_response()
+        }
+        Err(UpstreamError::RequestBodyTimeout) => {
+            (StatusCode::REQUEST_TIMEOUT, "request body read timed out\n").into_response()
+        }
+        Err(UpstreamError::BufferingOverloaded) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node buffering capacity reached\n",
+        )
+            .into_response(),
     }
 }
 
@@ -123,6 +133,29 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
         "upgrade",
     ];
     HOP.contains(&name.as_str())
+}
+
+/// Copy an upstream response's headers into the downstream `out` map, **preserving every
+/// repeated header**. This is load-bearing for authentication: HTTP permits multiple
+/// `Set-Cookie` fields and a login flow relies on it — a 303 from an upstream like Gitea
+/// carries several distinct cookies at once (the session cookie plus a CSRF cookie, often
+/// more). A [`HeaderMap::insert`] would collapse the repeats to the **last** value, silently
+/// dropping the session `Set-Cookie`, so the browser never establishes the session and is
+/// bounced back to the login page. [`HeaderMap::append`] keeps each value as a separate
+/// field, matching how the request leg (and the `splice` fast-path) already forward headers.
+///
+/// Drops hop-by-hop headers (including `Transfer-Encoding`, so a chunked upstream re-frames
+/// downstream) plus any header named in the upstream's `header_down.remove`. A known
+/// `Content-Length` is KEPT: the serving stack now frames the re-streamed body with it (a
+/// declared-length streaming body), so a proxied download keeps its length — and the h1
+/// writer is defensive if the upstream's length and body ever disagree.
+fn forward_response_headers(upstream_headers: &HeaderMap, remove: &[String], out: &mut HeaderMap) {
+    for (name, value) in upstream_headers {
+        if is_hop_by_hop(name) || remove.iter().any(|h| name.as_str().eq_ignore_ascii_case(h)) {
+            continue;
+        }
+        out.append(name.clone(), value.clone());
+    }
 }
 
 /// Validate a proxy target against the SSRF policy and return the parsed URL,
@@ -162,6 +195,126 @@ async fn check_proxy_target(
 /// the knee (profiled) — far below hyper's 400 KiB default, at a few percent read
 /// overhead. Operators can override it per upstream (`read_buffer_bytes`).
 const DEFAULT_UPSTREAM_READ_BUFFER: usize = 32 * 1024;
+
+/// Default hard cap on a buffered request body (`buffer_requests`), used when an upstream sets
+/// no `max_buffer_bytes`. 1 GiB covers a large registry layer while bounding the temp space a
+/// single length-unknown upload can hold; the operator raises it per upstream for larger layers,
+/// or lowers it on a space-tight node. This bounds BOTH memory and disk: the body is streamed to
+/// a temp file (so RSS stays flat regardless of size) and the running total is checked before
+/// every write, so a single request can never spill past this (→ 413), and total exposure is this
+/// cap × the number of concurrent buffered uploads.
+const DEFAULT_MAX_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default read-idle timeout for a buffered (length-unknown) request body: the longest a single
+/// inbound body read (`data.next()`) may stall during buffering before the buffering is aborted
+/// (`408 Request Timeout`). Matches the inbound serve read-timeout default
+/// ([`boatramp_http::h1::DEFAULT_READ_TIMEOUT`], 30 s): a legitimate upload hands the proxy body
+/// bytes continuously, so it never idles this long, while a stalled peer is dropped promptly
+/// instead of pinning a connection slot + its temp file. Independent of `request_timeout_ms` (which
+/// bounds only the upstream write + response head, AFTER buffering), and of the connection's
+/// idle-timeout (which never fires on an ACTIVELY-trickling stream). Per-upstream overridable via
+/// `buffer_read_timeout_ms`.
+const DEFAULT_BUFFER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default minimum sustained inbound throughput for a buffered (length-unknown) request body, in
+/// bytes/sec. This is the throughput-aware backstop the per-read idle timeout cannot provide — a
+/// slow-loris that trickles JUST often enough to keep resetting the read-idle timer (e.g. one byte
+/// every few seconds) never idles, but it also cannot sustain this floor, so the rate check cuts it
+/// (`408 Request Timeout`). Crucially, unlike the flat whole-phase wall-clock budget it replaces, a
+/// throughput floor lets a steadily-progressing upload of ANY total size finish: the old flat 120 s
+/// cap falsely `408`'d a 1 GiB layer trickling at a legitimate-but-slow 5 MB/s (~200 s > 120 s),
+/// implying an ~8.5 MB/s floor just to complete. 1 KiB/s is ~7× below a 56k dial-up link yet far
+/// above any byte-trickle, so it discriminates a drip from a slow-but-real upload. Per-upstream
+/// overridable via `buffer_min_rate_bytes_per_sec`; `0` disables the floor (read-idle only).
+const DEFAULT_BUFFER_MIN_RATE_BYTES_PER_SEC: u64 = 1024;
+
+/// Default trailing window over which [`DEFAULT_BUFFER_MIN_RATE_BYTES_PER_SEC`] is averaged. The
+/// rate check fires once per elapsed window: a body that failed to deliver `floor × window` bytes in
+/// the just-elapsed window is below the floor and aborted. 30 s smooths over a brief pause (a legit
+/// upload that stutters then catches up averages out) while reacting to a sustained rate drop within
+/// ~1–2 windows. Per-upstream overridable via `buffer_min_rate_window_ms`.
+const DEFAULT_BUFFER_MIN_RATE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Default for the absolute whole-phase wall-clock ceiling: **`Some(1 hour)` — ON**. The throughput
+/// floor (above) is the primary slow-client backstop, but on its own it leaves a residual TIME bound
+/// gap: a client that drips at just over the floor (e.g. ~1.1 KiB/s) clears the rate check AND never
+/// trips the read-idle timer, so with no ceiling it could hold a connection slot + up to
+/// `max_buffer_bytes` of temp spill for `max_buffer_bytes ÷ floor` ≈ **12 days** (1 GiB ÷ 1 KiB/s)
+/// before the `413` cap finally fires. A sane default ceiling restores a per-connection time bound.
+///
+/// The ceiling is anchored to a REALISTIC minimum legitimate rate, NOT to the floor: at 1 h with the
+/// 1 GiB cap a legitimate upload only false-`408`s if it sustains below ~291 KiB/s for a FULL hour —
+/// no real registry push does (a 1 GiB layer at 1 MB/s finishes in ~18 min). This is far less
+/// aggressive than the v0.73.0 flat 120 s cap it effectively restores (which false-positived a 5 MB/s
+/// 1 GiB upload at ~200 s); 1 h does not. An operator may raise, lower, or explicitly DISABLE it per
+/// upstream via `buffer_total_timeout_ms` (`0` → off) — see [`UpstreamClient::with_buffering`].
+/// Disabling it is an opt-in choice for a rare genuinely-huge/slow-link upstream, and it re-exposes
+/// the drip-holds-a-slot-for-days window above, so it may only be done alongside the throughput floor
+/// (the config validator refuses "floor disabled + ceiling off").
+const DEFAULT_BUFFER_TOTAL_TIMEOUT: Option<Duration> = Some(Duration::from_secs(3600));
+
+/// Default node-wide cap on CONCURRENT request-buffering operations (across every listener and
+/// upstream). This is the structural total-exposure bound the per-request guards cannot provide:
+/// each in-flight buffered upload holds up to `max_buffer_bytes` of temp spill, so without a node
+/// aggregate cap the only ceiling on simultaneous buffering is the listener `max_conns` — worst-case
+/// spill would be `max_conns × max_buffer_bytes`. With this cap, worst-case spill is bounded by
+/// `limit × max_buffer_bytes` and further buffering fails fast with `503 Service Unavailable` (a
+/// LOCAL pre-dial refusal — it never contacts a backend, so it does not touch passive health). The
+/// blob/storage upload path has its own `max_concurrent_uploads` ([`crate::limits`]); this is the
+/// independent gateway-buffering analog. 128 is a defensible default: at the 1 GiB cap default it
+/// bounds node spill at ~128 GiB worst case, while being far above any realistic concurrent-registry-
+/// push count. Operator-overridable via `serve.max_concurrent_buffering` (see
+/// [`set_buffering_concurrency_limit`]).
+const DEFAULT_MAX_CONCURRENT_BUFFERING: usize = 128;
+
+/// The configured node-wide buffering-concurrency limit, read ONCE when [`BUFFER_SLOTS`] is first
+/// initialized (the first buffering request). [`set_buffering_concurrency_limit`] stores the operator
+/// value here at serve startup, before any request is served.
+static BUFFER_SLOTS_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_CONCURRENT_BUFFERING);
+
+/// Set `true` the first time [`BUFFER_SLOTS`] is forced — the point at which its slot count is read
+/// from [`BUFFER_SLOTS_LIMIT`] and fixed for the life of the process. Lets
+/// [`set_buffering_concurrency_limit`] detect (and warn about) a late call that can no longer affect
+/// the live count. `Release`/`Acquire` paired with the store below for self-documenting visibility.
+static BUFFER_SLOTS_INITIALIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Process-wide semaphore bounding concurrent request-buffering operations, shared across every
+/// listener and upstream (like [`POOL`]). A buffering request acquires an OWNED permit BEFORE it
+/// spills (before any pool checkout / dial) and holds it for the whole buffering + forward phase, so
+/// the permit — and thus the temp spill it represents — is released on EVERY exit path by RAII drop
+/// (success, every `408`/`413` abort, dial failure, client disconnect, panic). Sized from
+/// [`BUFFER_SLOTS_LIMIT`] at first use.
+static BUFFER_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let slots = BUFFER_SLOTS_LIMIT
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(1);
+        BUFFER_SLOTS_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+        Arc::new(tokio::sync::Semaphore::new(slots))
+    });
+
+/// Set the node-wide buffering-concurrency cap from the operator config. Call ONCE at serve startup,
+/// before any request is served (buffering only happens while serving a request, so the cap is in
+/// place before [`BUFFER_SLOTS`] is first read). `None` keeps the built-in default
+/// ([`DEFAULT_MAX_CONCURRENT_BUFFERING`]); `Some(n)` sets `n` (clamped to ≥ 1 as defense-in-depth —
+/// the cap can be raised or lowered, but never removed: it is a DoS bound that must always exist. A
+/// configured `0` is rejected earlier, at config load — `ServerConfig::validate_serve_limits` — so
+/// this clamp is a backstop, not the primary guard). A call made AFTER the semaphore has already been
+/// initialized (i.e. after the first request was served) cannot change the live count — the slot
+/// count is fixed at first use — so it is logged as a warning rather than silently ignored.
+pub(crate) fn set_buffering_concurrency_limit(limit: Option<usize>) {
+    if let Some(n) = limit {
+        BUFFER_SLOTS_LIMIT.store(n.max(1), std::sync::atomic::Ordering::Release);
+    }
+    if BUFFER_SLOTS_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!(
+            "set_buffering_concurrency_limit called after the node buffering semaphore was already \
+             initialized; the live slot count is fixed at first use and is left unchanged"
+        );
+    }
+}
 
 /// Pool key for pinned upstream connections: the pinned resolution plus the per-upstream
 /// options that determine how a connection is dialed (so a TLS and a plaintext connection,
@@ -249,7 +402,33 @@ enum UpstreamError {
     Timeout,
     /// Connect / handshake / protocol failure → `502 Bad Gateway`.
     Failed,
+    /// A buffered (length-unknown) request body exceeded the upstream's `max_buffer_bytes`
+    /// → `413 Payload Too Large`. Only reachable on a `buffer_requests` upstream.
+    PayloadTooLarge,
+    /// The inbound body read stalled or trickled while buffering a length-unknown request body — a
+    /// single read idled past the upstream's `buffer_read_timeout_ms`, the body's sustained
+    /// throughput fell below `buffer_min_rate_bytes_per_sec` over its window, or (if set) the
+    /// optional `buffer_total_timeout_ms` absolute ceiling elapsed (a slow-trickle / slow-loris
+    /// client). Mapped to `408 Request Timeout` — a 4xx, so (unlike a `504`) it is NOT recorded as a
+    /// backend health failure: the fault is the client's, not the upstream's. Only reachable on a
+    /// `buffer_requests` upstream.
+    RequestBodyTimeout,
+    /// The node-wide buffering-concurrency cap ([`BUFFER_SLOTS`]) is saturated — too many request
+    /// bodies are already being buffered node-wide. Mapped to `503 Service Unavailable`. This is a
+    /// LOCAL pre-dial refusal (raised BEFORE any pool checkout or dial), so it never contacts a
+    /// backend and must NOT be recorded against passive health (carried out of the gateway path via
+    /// [`LocalPreDialOverload`]). Only reachable on a `buffer_requests` upstream.
+    BufferingOverloaded,
 }
+
+/// Internal, NEVER-serialized marker on a gateway response that reflects a LOCAL pre-dial condition
+/// (node-wide buffering saturation → `503`). The gateway dispatch checks for it and SKIPS the
+/// passive-health `record` for this request: no connection to the selected backend was ever
+/// attempted, so the refusal is the node's, not the backend's, and must not count toward ejecting a
+/// healthy backend. Lives only in the in-process `Response::extensions`; it is dropped before the
+/// response is written to the client.
+#[derive(Clone, Copy)]
+struct LocalPreDialOverload;
 
 /// An idle keep-alive upstream connection plus when it went idle (for the reap bound).
 struct IdleConn {
@@ -327,7 +506,9 @@ fn tls_client_config(tls_insecure: bool) -> Result<Arc<rustls::ClientConfig>, ()
 /// forwarded headers + the inbound body stream; `None`/idempotent requests are retryable on
 /// a stale pooled connection, bodied requests are not (the stream can't be replayed).
 enum BodyPlan {
-    /// No request body.
+    /// No request body is written. The head may still carry an explicit `Content-Length: 0`
+    /// (preserved when the client declared one — some upstreams require it); it never carries
+    /// a `Transfer-Encoding`, so the empty-body framing stays unambiguous.
     None,
     /// A fixed-length body (the forwarded `Content-Length`) — forward the stream raw.
     Fixed,
@@ -340,14 +521,100 @@ enum BodyPlan {
 /// for `Fixed`/`Chunked` plans (never for the retryable `None` path).
 type BodyData = Pin<Box<dyn Stream<Item = Result<Bytes, axum::Error>> + Send>>;
 
+/// Time + throughput guards for buffering one length-unknown request body, all derived from the
+/// per-upstream config (or the server defaults). Only consulted on the `buffer_requests` path.
+#[derive(Clone, Copy)]
+struct BufferGuards {
+    /// Read-idle timeout: the longest a single inbound body read may stall before buffering aborts
+    /// (`408`). Correctly catches a FULLY-stalled client (a read that never yields).
+    read_idle: Duration,
+    /// Minimum sustained inbound throughput (bytes/sec): if the body's average rate over a trailing
+    /// [`BufferGuards::rate_window`] falls below this, buffering aborts (`408`). `0` DISABLES the
+    /// floor (rely on `read_idle` only). This — not a flat wall-clock cap — is what lets a
+    /// steadily-progressing upload of any size finish while still cutting a sub-floor drip-feed that
+    /// never idles.
+    min_rate_bytes_per_sec: u64,
+    /// The trailing window over which `min_rate_bytes_per_sec` is averaged.
+    rate_window: Duration,
+    /// Absolute whole-phase wall-clock ceiling (defense-in-depth): a hard upper bound on total
+    /// buffering time regardless of throughput. `None` = no ceiling (explicitly disabled); `Some` =
+    /// the bound. The server default is now `Some(1 h)` (ON) — see [`DEFAULT_BUFFER_TOTAL_TIMEOUT`]
+    /// for why — so this restores a per-connection time bound the throughput floor alone cannot. It
+    /// is set high enough never to cut a legitimate upload.
+    abs_ceiling: Option<Duration>,
+}
+
 /// A pinned upstream client: a handle over the shared connection pool for one upstream
 /// identity. Cheap to clone (just the key); the connections live in [`POOL`].
 #[derive(Clone)]
 struct UpstreamClient {
     key: UpstreamClientKey,
+    /// Opt-in: buffer a length-unknown request body to a bounded temp file and forward it with a
+    /// `Content-Length` (default OFF — a length-unknown body forwards `chunked`). NOT part of the
+    /// pool key: it changes only how THIS request's body is framed, never how a connection is
+    /// dialed, so two upstreams differing only here may share pooled connections.
+    buffer_requests: bool,
+    /// Hard cap (bytes) on a buffered body before `413`; only read when `buffer_requests`.
+    max_buffer_bytes: u64,
+    /// Time + throughput guards for the buffering phase; only read when `buffer_requests`.
+    buffer_guards: BufferGuards,
+    /// The node-wide buffering-concurrency semaphore. Every handle built by [`cached_client`] clones
+    /// the ONE process-wide [`BUFFER_SLOTS`] (so the cap is shared across all listeners/upstreams);
+    /// the buffering path acquires an owned permit from it before spilling. Carried as a field (not
+    /// read from the global directly in `send`) only so a test can inject a small semaphore.
+    buffer_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl UpstreamClient {
+    /// Turn request buffering on (or off) for this handle, with optional per-upstream overrides for
+    /// the byte cap, the read-idle timeout, the throughput floor + its window, and the absolute
+    /// whole-phase ceiling. Each `None` keeps the server default. A `0` throughput floor explicitly
+    /// DISABLES the floor; a `0` absolute ceiling explicitly DISABLES the ceiling (the server default
+    /// ceiling is now ON at 1 h, so `0` is the opt-out — see [`DEFAULT_BUFFER_TOTAL_TIMEOUT`]). A
+    /// no-op when `enabled` is false — the handle keeps today's streaming semantics, and the guards
+    /// are only consulted on the buffering path.
+    fn with_buffering(
+        mut self,
+        enabled: bool,
+        max_bytes: Option<u64>,
+        read_timeout_ms: Option<u64>,
+        min_rate_bytes_per_sec: Option<u64>,
+        min_rate_window_ms: Option<u64>,
+        total_timeout_ms: Option<u64>,
+    ) -> Self {
+        self.buffer_requests = enabled;
+        if let Some(n) = max_bytes {
+            self.max_buffer_bytes = n;
+        }
+        if let Some(ms) = read_timeout_ms {
+            self.buffer_guards.read_idle = Duration::from_millis(ms);
+        }
+        if let Some(bps) = min_rate_bytes_per_sec {
+            self.buffer_guards.min_rate_bytes_per_sec = bps;
+        }
+        if let Some(ms) = min_rate_window_ms {
+            self.buffer_guards.rate_window = Duration::from_millis(ms);
+        }
+        // `None` keeps the server default (now `Some(1 h)`, ON); `Some(0)` explicitly DISABLES the
+        // ceiling (the opt-out for a rare genuinely-huge/slow-link upstream); `Some(ms>0)` sets a
+        // hard ceiling of that many ms.
+        match total_timeout_ms {
+            None => {}
+            Some(0) => self.buffer_guards.abs_ceiling = None,
+            Some(ms) => self.buffer_guards.abs_ceiling = Some(Duration::from_millis(ms)),
+        }
+        self
+    }
+
+    /// TEST-ONLY: inject a specific buffering-concurrency semaphore in place of the shared
+    /// process-wide [`BUFFER_SLOTS`], so a test can drive saturation + the permit-release-on-abort
+    /// paths against a small, isolated semaphore without perturbing the global one.
+    #[cfg(test)]
+    fn with_buffer_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.buffer_slots = slots;
+        self
+    }
+
     /// Send `req` upstream and return the response with its body streamed straight back to
     /// the client — no hyper connection task, and no copy of the body between the upstream
     /// read buffer and the downstream writer. Enforces the per-upstream total-request
@@ -370,6 +637,17 @@ impl UpstreamClient {
             .and_then(|s| s.trim().parse::<u64>().ok());
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::TRANSFER_ENCODING);
+        // Drop `Expect` before forwarding. The gateway terminates the client's
+        // `Expect: 100-continue` handshake on the inbound leg itself (the serve loop already
+        // wrote the downstream `100 Continue` before invoking the handler), so re-forwarding
+        // `Expect` double-negotiates — and makes a spec-compliant upstream (Go/nginx/Gitea)
+        // emit its OWN interim `100 Continue`, which this single-shot client would otherwise
+        // read as the final response head (a cross-request response desync). We own the
+        // upstream-leg framing end to end, so the upstream must never be asked to interim-ack.
+        // This is the single chokepoint for both the gateway (`proxy_upstream`) and the
+        // absolute-URL (`proxy`) forward paths. (`read_response_head` also skips any interim
+        // 1xx as defense-in-depth, e.g. an unsolicited `103 Early Hints`.)
+        parts.headers.remove(header::EXPECT);
         if !parts.headers.contains_key(header::HOST)
             && let Some(auth) = parts.uri.authority()
             && let Ok(v) = HeaderValue::from_str(auth.as_str())
@@ -380,8 +658,31 @@ impl UpstreamClient {
         // Decide request-body framing. A declared length forwards the stream fixed; no
         // length peeks the body — empty ⇒ no body (a GET), non-empty ⇒ chunked.
         let mut data: BodyData = Box::pin(body.into_data_stream());
+        // Node-wide buffering-concurrency permit (HIGH-2). Acquired below ONLY on the
+        // `buffer_requests` spill path, BEFORE any pool checkout / dial, and held in this `send`
+        // scope through the whole buffering + replay-forward phase. It is released by RAII drop on
+        // EVERY exit — the `?`/`return` abort paths below, a dial failure, a client disconnect, or a
+        // panic/cancel that unwinds this frame — so a temp-spill slot is never leaked. `None` on the
+        // non-buffering path (no permit taken).
+        let mut _buffer_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         let plan = match declared_len {
-            Some(0) => BodyPlan::None,
+            // A client-declared *zero*-length body. Re-emit the explicit `Content-Length: 0`
+            // that was stripped above: a well-behaved upstream treats a missing length on a
+            // bodied method as zero, but some REQUIRE the header's presence even when it is
+            // zero and reject the request outright ("missing content-length header") if a proxy
+            // drops it — notably a container registry's blob-upload finalize `PUT
+            // …/blobs/…?digest=sha256:…` (empty body, `Content-Length: 0`), the Gitea-fronted
+            // `docker push` this path was 400-looping. We still send NO body and NO
+            // Transfer-Encoding, so the framing stays unambiguous: exactly one canonical
+            // `Content-Length: 0`, never a `Content-Length`×`Transfer-Encoding` pair. Kept as
+            // `BodyPlan::None` (not `Fixed`) so an idempotent empty request stays retryable on a
+            // stale pooled connection.
+            Some(0) => {
+                parts
+                    .headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(0u64));
+                BodyPlan::None
+            }
             Some(n) => {
                 parts
                     .headers
@@ -390,6 +691,53 @@ impl UpstreamClient {
             }
             None => match data.next().await {
                 None => BodyPlan::None,
+                Some(Ok(first)) if self.buffer_requests => {
+                    // `buffer_requests` upstream (e.g. a container registry that rejects chunked
+                    // uploads): read the whole length-unknown body to a bounded temp file, so we
+                    // can forward it with a `Content-Length` instead of `Transfer-Encoding:
+                    // chunked`. Bounded + spilled to disk (see `buffer_body_to_length_in`), so an
+                    // untrusted upload can neither exhaust memory nor the disk — over the cap it is
+                    // rejected `413`.
+                    //
+                    // FIRST claim a node-wide buffering slot (HIGH-2), BEFORE spilling and before any
+                    // pool checkout / dial. When the node is already buffering its cap worth of
+                    // uploads, fail fast with `503` (BufferingOverloaded) rather than pile on another
+                    // `max_buffer_bytes` of temp spill. The owned permit is held in `_buffer_permit`
+                    // for the rest of `send` (buffering + the replay forward), so the slot — and the
+                    // spill it represents — is released by drop on every exit path.
+                    _buffer_permit = Some(
+                        self.buffer_slots
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| UpstreamError::BufferingOverloaded)?,
+                    );
+                    let (len, replay) = match buffer_body_to_length_in(
+                        first,
+                        &mut data,
+                        self.max_buffer_bytes,
+                        self.buffer_guards,
+                        &std::env::temp_dir(),
+                    )
+                    .await
+                    {
+                        Ok(buffered) => buffered,
+                        Err(BufferError::TooLarge) => return Err(UpstreamError::PayloadTooLarge),
+                        // A slow-trickle / stalled client (read idled, throughput fell below the
+                        // floor, or the optional absolute ceiling elapsed): buffering is aborted,
+                        // `data` + the (unlinked) temp file drop here, the connection slot is
+                        // released, and the client gets `408` (not a `504`, so a healthy upstream is
+                        // never ejected for a client-side stall).
+                        Err(BufferError::Timeout) => return Err(UpstreamError::RequestBodyTimeout),
+                        Err(BufferError::Io) => return Err(UpstreamError::Failed),
+                    };
+                    // The `&mut data` borrow above has ended; swap in the temp-file replay stream
+                    // and forward it fixed-length.
+                    data = replay;
+                    parts
+                        .headers
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+                    BodyPlan::Fixed
+                }
                 Some(Ok(first)) => {
                     parts.headers.insert(
                         header::TRANSFER_ENCODING,
@@ -568,6 +916,150 @@ fn empty_body_data() -> BodyData {
     Box::pin(futures::stream::empty())
 }
 
+/// Why bounded request-body buffering stopped short.
+#[derive(Debug)]
+enum BufferError {
+    /// The body exceeded the upstream's `max_buffer_bytes` → `413 Payload Too Large`.
+    TooLarge,
+    /// The inbound body read stalled or trickled below the throughput floor: a single read idled
+    /// past `read_idle`, the sustained rate fell below `min_rate_bytes_per_sec` over its window, or
+    /// (if set) the optional absolute ceiling elapsed (a slow-trickle / slow-loris client) → `408
+    /// Request Timeout`.
+    Timeout,
+    /// A temp-file I/O error (create/write/seek) or an inbound body-read error → `502 Bad Gateway`.
+    Io,
+}
+
+/// Buffer a length-unknown request body — the already-peeked `first` chunk plus the rest of
+/// `data` — to a **bounded, per-request temp file** in `dir`, returning `(content_length, replay)`
+/// where `replay` streams the buffered bytes back so the body can be forwarded fixed-length.
+///
+/// This is the resource-sensitive seam (an untrusted upload body), designed so it cannot become a
+/// memory, disk, or cross-tenant vector:
+///
+/// - **Bounded.** The running total is checked BEFORE every write; a body that would cross `max`
+///   is rejected ([`BufferError::TooLarge`] → `413`) WITHOUT spilling past the bound. A single
+///   request therefore spends at most `max` bytes of temp space, and total exposure across the
+///   node is `max` × concurrent buffered uploads (itself bounded by the server's connection
+///   limits). RSS stays flat regardless of body size — the body lives on disk, not in a `Vec`;
+///   only one read/write chunk (≤ 64 KiB) is resident at a time.
+/// - **Safe temp file.** [`tempfile::tempfile_in`] creates the spill file and immediately unlinks
+///   it (or uses `O_TMPFILE`), so it has NO reachable directory entry: no guessable or shared
+///   name, no symlink/TOCTOU target, and nothing another tenant or process can open by path. Each
+///   call gets its own fresh file. Under the packaged systemd unit the spill dir is the service's
+///   `PrivateTmp` (private to the boatramp process), so even the directory is not shared off-box.
+/// - **Cleaned up on EVERY path.** Because the inode is unlinked at creation, its storage is
+///   reclaimed the moment the owning handle closes — on success (the `replay` stream owns the
+///   handle and drops after the forward), on the `413` / `408` / I/O-error returns here (the local
+///   `file` drops), and on a panic or task-cancel (drop still runs). There is no unlink step to
+///   forget on an error path, so no leak is possible.
+/// - **Time + throughput bounded.** The inbound body read is NOT bounded by `request_timeout_ms`
+///   (which wraps only the upstream write + response head, AFTER buffering) nor by the connection
+///   idle timeout (which never fires on an actively-trickling stream). So this bounds the read
+///   itself, with three independent guards ([`BufferGuards`]), each ending buffering at
+///   [`BufferError::Timeout`] → `408`:
+///   1. **Read-idle** — each `data.next()` may stall at most `read_idle`. Catches a FULLY-stalled
+///      client (a read that never yields).
+///   2. **Minimum throughput** — the body's average inbound rate over a trailing `rate_window` must
+///      stay at or above `min_rate_bytes_per_sec`. Catches the slow-loris the read-idle guard alone
+///      cannot: a drip-feed that trickles just often enough to keep resetting the idle timer never
+///      idles, but it also cannot sustain the floor. Crucially, this is a RATE bound, not a flat
+///      wall-clock cap, so a steadily-progressing upload of ANY total size finishes as long as it
+///      clears the floor — a 1 GiB layer at a slow-but-real 5 MB/s is fine, where a flat 120 s cap
+///      would falsely `408` it. `min_rate_bytes_per_sec == 0` disables this guard (read-idle only).
+///   3. **Optional absolute ceiling** — if `abs_ceiling` is `Some`, a hard upper bound on total
+///      buffering time regardless of throughput, as blunt defense-in-depth. `None` (the default) =
+///      no ceiling, so it never false-positives a legitimate upload.
+///
+///   All three are enforced on the SAME reads, so they cover both the HTTP/2 END_STREAM-delimited
+///   and the inbound-`chunked` body (both reach here through the one buffering loop).
+///
+/// NOTE: the spill store is `std::env::temp_dir()` in production. If an operator points that at a
+/// RAM-backed `tmpfs`, buffering consumes RAM rather than disk — still hard-bounded by `max`, so
+/// it cannot OOM unbounded, but size `max_buffer_bytes` accordingly.
+async fn buffer_body_to_length_in(
+    first: Bytes,
+    data: &mut BodyData,
+    max: u64,
+    guards: BufferGuards,
+    dir: &std::path::Path,
+) -> Result<(u64, BodyData), BufferError> {
+    use futures::StreamExt;
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    // An unnamed temp file in `dir` — unlinked at creation, so there is no path to leak or race.
+    let std_file = tempfile::tempfile_in(dir).map_err(|_| BufferError::Io)?;
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut total: u64 = 0u64;
+    // The OPTIONAL absolute whole-phase ceiling, measured from buffering start (defense-in-depth;
+    // `None` by default). The throughput floor — not this — is the primary slow-client backstop.
+    let start = tokio::time::Instant::now();
+    let abs_deadline = guards.abs_ceiling.map(|c| start + c);
+    // Trailing-window anchor for the throughput floor: the time + byte count at the start of the
+    // current window. Each time a full `rate_window` elapses we require that at least
+    // `min_rate_bytes_per_sec × elapsed` bytes arrived in it, then slide the anchor forward.
+    let rate_floor_on = guards.min_rate_bytes_per_sec > 0;
+    let mut window_anchor_time = start;
+    let mut window_anchor_bytes: u64 = 0;
+
+    // Spill `first`, then each subsequent chunk, enforcing the cap BEFORE each write so the temp
+    // file never grows past `max` even by one chunk, and bounding every inbound read in time.
+    let mut chunk = first;
+    loop {
+        let would_be = total
+            .checked_add(chunk.len() as u64)
+            .filter(|n| *n <= max)
+            .ok_or(BufferError::TooLarge)?;
+        file.write_all(&chunk).await.map_err(|_| BufferError::Io)?;
+        total = would_be;
+        // Throughput floor (tumbling window): once a full window has elapsed since the anchor, the
+        // body must have delivered at least `floor × elapsed` bytes within it — otherwise its
+        // sustained rate is below the floor (a drip-feed that never idles) and buffering aborts.
+        // Checked here, after a chunk lands, so a client that stops delivering is caught by the
+        // read-idle guard below instead. The anchor then slides forward to start the next window.
+        if rate_floor_on {
+            let now = tokio::time::Instant::now();
+            let elapsed = now.duration_since(window_anchor_time);
+            if elapsed >= guards.rate_window {
+                let got = u128::from(total - window_anchor_bytes);
+                let required =
+                    u128::from(guards.min_rate_bytes_per_sec) * elapsed.as_millis() / 1000;
+                if got < required {
+                    return Err(BufferError::Timeout);
+                }
+                window_anchor_time = now;
+                window_anchor_bytes = total;
+            }
+        }
+        // Bound the next read by the sooner of the per-read idle timeout and (if set) the absolute
+        // ceiling. On elapse, the pending `data.next()` future is dropped and we return — `file`
+        // (the unlinked temp inode) drops with the stack, so the spill is reclaimed and the slot
+        // released.
+        let idle_deadline = tokio::time::Instant::now() + guards.read_idle;
+        let read_deadline = match abs_deadline {
+            Some(abs) => idle_deadline.min(abs),
+            None => idle_deadline,
+        };
+        match tokio::time::timeout_at(read_deadline, data.next()).await {
+            Ok(Some(Ok(next))) => chunk = next,
+            Ok(Some(Err(_))) => return Err(BufferError::Io),
+            Ok(None) => break,
+            Err(_elapsed) => return Err(BufferError::Timeout),
+        }
+    }
+    file.flush().await.map_err(|_| BufferError::Io)?;
+    // Rewind to replay the buffered body from the start.
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(|_| BufferError::Io)?;
+
+    // Stream the temp file back as the request body; the stream owns `file`, so the (unlinked)
+    // temp file is reclaimed when the forward finishes and the stream drops.
+    let replay = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024)
+        .map(|r| r.map_err(axum::Error::new));
+    Ok((total, Box::pin(replay)))
+}
+
 /// The reverse-proxy response body: streams the upstream response body straight to the
 /// downstream client off the pooled connection, then — on a clean, fully-drained,
 /// keep-alive response — returns that connection to [`POOL`] for reuse. A mid-body error
@@ -699,6 +1191,18 @@ fn cached_client(
             tls_insecure,
             read_buffer_bytes,
         },
+        // Buffering is OFF unless the caller opts in via `with_buffering` (so the default path —
+        // and the absolute-URL `proxy` path, which has no per-upstream config — is unchanged).
+        buffer_requests: false,
+        max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
+        buffer_guards: BufferGuards {
+            read_idle: DEFAULT_BUFFER_READ_TIMEOUT,
+            min_rate_bytes_per_sec: DEFAULT_BUFFER_MIN_RATE_BYTES_PER_SEC,
+            rate_window: DEFAULT_BUFFER_MIN_RATE_WINDOW,
+            abs_ceiling: DEFAULT_BUFFER_TOTAL_TIMEOUT,
+        },
+        // Share the ONE process-wide buffering-concurrency semaphore across every handle.
+        buffer_slots: BUFFER_SLOTS.clone(),
     })
 }
 
@@ -978,12 +1482,21 @@ pub(super) async fn dispatch_gateway(
             posture,
         )
         .await;
-        state.record(
-            target,
-            !response.status().is_server_error(),
-            upstream.passive_health,
-            now,
-        );
+        // A node-wide buffering-overload `503` is a LOCAL pre-dial refusal (no backend was
+        // contacted), so it must not count against this backend's passive health. Every other
+        // outcome feeds passive health as before.
+        if response
+            .extensions()
+            .get::<LocalPreDialOverload>()
+            .is_none()
+        {
+            state.record(
+                target,
+                !response.status().is_server_error(),
+                upstream.passive_health,
+                now,
+            );
+        }
         return response;
     }
 
@@ -1006,6 +1519,17 @@ pub(super) async fn dispatch_gateway(
             posture,
         )
         .await;
+        // A node-wide buffering-overload `503` is a LOCAL pre-dial refusal — don't fault the backend
+        // and don't advance to the next candidate (the node, not this backend, is saturated). In
+        // practice this never fires on the retry path (it is reached only for body-less idempotent
+        // requests, which are never buffered), but guard it for correctness.
+        if response
+            .extensions()
+            .get::<LocalPreDialOverload>()
+            .is_some()
+        {
+            return response;
+        }
         let ok = !response.status().is_server_error();
         state.record(target, ok, upstream.passive_health, now);
         if ok {
@@ -1103,6 +1627,28 @@ pub(super) async fn await_warm(
     }
 }
 
+/// Production [`PullSpawner`](boatramp_core::compute::PullSpawner): runs each workload's
+/// background image pull on the tokio runtime, keeping the pull off the serial reconcile pass.
+struct TokioPullSpawner;
+
+impl boatramp_core::compute::PullSpawner for TokioPullSpawner {
+    fn spawn_pull(
+        &self,
+        fut: futures::future::BoxFuture<'static, ()>,
+    ) -> Box<dyn boatramp_core::compute::PullTaskHandle> {
+        Box::new(TokioPullTask(tokio::spawn(fut)))
+    }
+}
+
+/// A handle to a tokio-spawned pull task; `abort` cancels it (idempotent, a no-op once done).
+struct TokioPullTask(tokio::task::JoinHandle<()>);
+
+impl boatramp_core::compute::PullTaskHandle for TokioPullTask {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
 /// Spawn the leader-gated compute reconcile loop:
 /// every `tick`, while `is_leader()`, run one [`reconcile_once`] pass over the
 /// backend registry + node inventory to converge each workload's replicas. A
@@ -1120,11 +1666,20 @@ pub fn spawn_compute_reconcile(
     resolver: Option<std::sync::Arc<dyn boatramp_core::compute::ComputeBindingResolver>>,
     managed_db: Option<std::sync::Arc<dyn boatramp_core::compute::ManagedDbEnvResolver>>,
     registry_auth: Option<std::sync::Arc<dyn boatramp_core::registry_auth::RegistryAuthResolver>>,
+    snapshot_store: Option<std::sync::Arc<dyn boatramp_core::compute::SnapshotStore>>,
+    tuning: boatramp_core::compute::BinPackTuning,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // drive scale-to-zero from the gateway's per-workload activity —
         // a workload idle for `idle_timeout` is slept, a requested one is woken.
         let activity = gateway::GatewayActivitySource::new(idle_timeout);
+        // Decouple each workload's OCI image pull (`materialize`) from the serial reconcile
+        // critical path: this coordinator — OWNED for the loop's lifetime so pull state (in
+        // flight / ready / failed) persists across ticks — runs each pull as a background task
+        // and lets `reconcile_once` POLL it, so one tenant's big/slow pull can't stall the
+        // reconcile of every other workload on the node.
+        let pull =
+            boatramp_core::compute::PullCoordinator::new(std::sync::Arc::new(TokioPullSpawner));
         let mut interval = tokio::time::interval(tick);
         loop {
             // Periodic convergence, or an immediate wake-from-zero nudge from the
@@ -1145,6 +1700,9 @@ pub fn spawn_compute_reconcile(
                 resolver.as_deref(),
                 managed_db.as_deref(),
                 registry_auth.as_deref(),
+                snapshot_store.as_deref(),
+                tuning,
+                Some(&pull),
             )
             .await
             {
@@ -1283,6 +1841,19 @@ async fn proxy_upstream(
         Ok(client) => client,
         Err(_) => return (StatusCode::BAD_GATEWAY, "gateway client error\n").into_response(),
     };
+    // Opt this upstream into request buffering when configured (registry-fronting parity): a
+    // length-unknown body is spilled to a bounded temp file and forwarded with a Content-Length,
+    // with the inbound read bounded by a read-idle timeout + a minimum-throughput floor (and an
+    // optional absolute ceiling) so a stalled or drip-feed client cannot pin a connection slot + its
+    // temp file, while a steadily-progressing upload of any size still completes.
+    let client = client.with_buffering(
+        upstream.buffer_requests,
+        upstream.max_buffer_bytes,
+        upstream.buffer_read_timeout_ms,
+        upstream.buffer_min_rate_bytes_per_sec,
+        upstream.buffer_min_rate_window_ms,
+        upstream.buffer_total_timeout_ms,
+    );
 
     let scheme = parts
         .headers
@@ -1324,12 +1895,25 @@ async fn proxy_upstream(
     if let Some(h) = &requested_host {
         out_headers.append(HeaderName::from_static("x-forwarded-host"), h.clone());
     }
-    // Host header: explicit override, else (no Host set) the upstream's own host,
-    // which hyper fills from the URI authority.
-    if let Some(hh) = &upstream.host_header
-        && let Ok(v) = HeaderValue::from_str(hh)
-    {
-        out_headers.insert(header::HOST, v);
+    // Host header (see `Upstream::host_forward` for the single-source precedence):
+    //  - Fixed:  the operator-configured `host_header` value.
+    //  - PreserveClient: the client's own inbound Host, forwarded unchanged.
+    //  - UpstreamAuthority (default): leave Host unset here, so `UpstreamClient::send` fills it from
+    //    the pinned URI authority (the upstream's own host) — unchanged behavior.
+    // This is a forward-leg-only decision; the site/route was already matched on the client's
+    // verified domain, so no header here can change which upstream was selected.
+    match upstream.host_forward() {
+        boatramp_core::gateway::HostForward::Fixed(hh) => {
+            if let Ok(v) = HeaderValue::from_str(hh) {
+                out_headers.insert(header::HOST, v);
+            }
+        }
+        boatramp_core::gateway::HostForward::PreserveClient => {
+            if let Some(h) = &requested_host {
+                out_headers.insert(header::HOST, h.clone());
+            }
+        }
+        boatramp_core::gateway::HostForward::UpstreamAuthority => {}
     }
     // Request header set/overrides (skip any that are malformed rather than
     // failing the whole request).
@@ -1351,19 +1935,7 @@ async fn proxy_upstream(
         Ok(resp) => {
             let status = resp.status();
             let mut headers = HeaderMap::new();
-            for (name, value) in resp.headers() {
-                if is_hop_by_hop(name)
-                    || name == header::CONTENT_LENGTH
-                    || upstream
-                        .header_down
-                        .remove
-                        .iter()
-                        .any(|h| name.as_str().eq_ignore_ascii_case(h))
-                {
-                    continue;
-                }
-                headers.insert(name.clone(), value.clone());
-            }
+            forward_response_headers(resp.headers(), &upstream.header_down.remove, &mut headers);
             // Response header set/overrides.
             for (name, value) in &upstream.header_down.set {
                 set_header_str(&mut headers, name, value);
@@ -1375,6 +1947,29 @@ async fn proxy_upstream(
             (StatusCode::GATEWAY_TIMEOUT, "upstream timeout\n").into_response()
         }
         Err(UpstreamError::Failed) => (StatusCode::BAD_GATEWAY, "upstream error\n").into_response(),
+        Err(UpstreamError::PayloadTooLarge) => {
+            tracing::warn!(%host, "gateway upstream request body exceeded the buffer_requests cap");
+            (StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n").into_response()
+        }
+        // A 4xx (client-side stall), so passive health does NOT count it against the backend.
+        Err(UpstreamError::RequestBodyTimeout) => {
+            tracing::warn!(%host, "gateway upstream request body read timed out while buffering (slow client)");
+            (StatusCode::REQUEST_TIMEOUT, "request body read timed out\n").into_response()
+        }
+        // Node-wide buffering saturation: a LOCAL pre-dial refusal (no backend was contacted). Tag
+        // it so `dispatch_gateway` skips the passive-health record — a `503` here must never eject a
+        // healthy backend (unlike a backend-origin `503`, which flows through the `Ok` arm above and
+        // IS counted).
+        Err(UpstreamError::BufferingOverloaded) => {
+            tracing::warn!(%host, "gateway refused request buffering: node-wide buffering-concurrency cap reached");
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node buffering capacity reached; retry shortly\n",
+            )
+                .into_response();
+            resp.extensions_mut().insert(LocalPreDialOverload);
+            resp
+        }
     }
 }
 
@@ -1437,10 +2032,18 @@ async fn proxy_upstream_unix(
         Some(q) => format!("{forwarded}?{q}"),
         None => forwarded.into_owned(),
     };
-    let host = upstream
-        .host_header
-        .clone()
-        .unwrap_or_else(|| "localhost".to_string());
+    // Host: fixed override, the client's own Host (preserve), or `localhost` (the unix default, which
+    // has no authority of its own). Forward-leg only — never a routing input.
+    let host = match upstream.host_forward() {
+        boatramp_core::gateway::HostForward::Fixed(hh) => hh.to_string(),
+        boatramp_core::gateway::HostForward::PreserveClient => parts
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| "localhost".to_string()),
+        boatramp_core::gateway::HostForward::UpstreamAuthority => "localhost".to_string(),
+    };
 
     let mut builder = hyper::Request::builder()
         .method(parts.method.clone())
@@ -1475,19 +2078,7 @@ async fn proxy_upstream_unix(
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut headers = HeaderMap::new();
-            for (name, value) in resp.headers() {
-                if is_hop_by_hop(name)
-                    || name == header::CONTENT_LENGTH
-                    || upstream
-                        .header_down
-                        .remove
-                        .iter()
-                        .any(|h| name.as_str().eq_ignore_ascii_case(h))
-                {
-                    continue;
-                }
-                headers.insert(name.clone(), value.clone());
-            }
+            forward_response_headers(resp.headers(), &upstream.header_down.remove, &mut headers);
             for (name, value) in &upstream.header_down.set {
                 set_header_str(&mut headers, name, value);
             }
@@ -1520,6 +2111,27 @@ fn upgrade_transport(scheme: &str) -> Option<bool> {
         "http" | "ws" => Some(false),
         "https" | "wss" => Some(true),
         _ => None,
+    }
+}
+
+/// The `Host` to forward on an upgrade (WebSocket) request, by the upstream's
+/// [`host_forward`](boatramp_core::gateway::Upstream::host_forward) precedence: a fixed
+/// `host_header`, the client's own inbound Host (`preserve_host`), or `default_host` (the resolved
+/// upstream authority, or `localhost` for a unix socket) when neither is set. Forward-leg only — the
+/// route was already matched on the client's verified domain.
+fn upgrade_host(
+    upstream: &boatramp_core::gateway::Upstream,
+    client_headers: &HeaderMap,
+    default_host: &str,
+) -> String {
+    match upstream.host_forward() {
+        boatramp_core::gateway::HostForward::Fixed(hh) => hh.to_string(),
+        boatramp_core::gateway::HostForward::PreserveClient => client_headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_host.to_string()),
+        boatramp_core::gateway::HostForward::UpstreamAuthority => default_host.to_string(),
     }
 }
 
@@ -1585,10 +2197,7 @@ async fn proxy_upgrade(
                         .into_response();
                 }
             };
-            let host = upstream
-                .host_header
-                .clone()
-                .unwrap_or_else(|| "localhost".to_string());
+            let host = upgrade_host(upstream, &req_headers, "localhost");
             return upgrade_over(
                 hyper_util::rt::TokioIo::new(stream),
                 method,
@@ -1665,7 +2274,7 @@ async fn proxy_upgrade(
             return (StatusCode::BAD_GATEWAY, "gateway upstream unreachable\n").into_response();
         }
     };
-    let host_hdr = upstream.host_header.clone().unwrap_or_else(|| host.clone());
+    let host_hdr = upgrade_host(upstream, &req_headers, &host);
     // `wss`/`https`: complete the TLS handshake to the upstream first, then run the
     // WebSocket upgrade over the encrypted stream. SNI + cert verification use the
     // resolved upstream host against the platform's webpki roots.
@@ -1806,22 +2415,29 @@ where
             }
         });
         // Return the upstream's 101 (with its Upgrade/Sec-WebSocket-Accept headers).
+        // `append` preserves repeated headers (no hop-by-hop filter here — the upgrade
+        // handshake legitimately needs `Connection`/`Upgrade` forwarded).
         let mut headers = HeaderMap::new();
         for (name, value) in upstream_resp.headers() {
-            headers.insert(name.clone(), value.clone());
+            headers.append(name.clone(), value.clone());
         }
         return (StatusCode::SWITCHING_PROTOCOLS, headers, Body::empty()).into_response();
     }
 
-    // Upstream declined the upgrade — pass its response through.
+    // Upstream declined the upgrade — this is an ordinary (non-101) response, so pass it
+    // through like the normal reverse-proxy path. A known `Content-Length` is KEPT (not
+    // stripped): the serving stack frames the re-streamed body with it so a proxied
+    // known-length download keeps progress + range, and a registry blob `HEAD` relays its
+    // `content-length` — matching the v0.70.0 response-path CL-preserve fix (stripping it
+    // here was a latent inconsistency). The strip is NOT needed for upgrade framing: this
+    // branch is reached only when the upstream did NOT switch protocols, and the 101 path
+    // above forwards headers verbatim. `append` preserves REPEATED headers — notably every
+    // `Set-Cookie` (see `forward_response_headers`).
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = HeaderMap::new();
     for (name, value) in upstream_resp.headers() {
-        if name == header::CONTENT_LENGTH {
-            continue;
-        }
-        headers.insert(name.clone(), value.clone());
+        headers.append(name.clone(), value.clone());
     }
     (status, headers, Body::new(upstream_resp.into_body())).into_response()
 }
@@ -2029,5 +2645,1301 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(echoed.as_ref(), b"the quick brown fox jumps".as_slice());
+    }
+
+    /// Regression (gateway login / Set-Cookie drop): a login response carries SEVERAL
+    /// distinct `Set-Cookie` fields at once. `forward_response_headers` must keep EVERY one
+    /// as a separate header — a `HeaderMap::insert` (the prior behavior) collapsed the repeats
+    /// to the last value, silently dropping the session cookie so the browser was bounced back
+    /// to the login page. Hop-by-hop headers + the upstream's `header_down.remove` are dropped;
+    /// a known `Content-Length` is now KEPT (preserved so the re-streamed body keeps its
+    /// length); other repeated headers survive too.
+    #[test]
+    fn forward_response_headers_preserves_repeated_set_cookie() {
+        // A Gitea-shaped login 303's header set: five distinct cookies, plus a hop-by-hop
+        // header, a Content-Length, and a to-be-removed header, and a repeated Vary.
+        let mut upstream = HeaderMap::new();
+        upstream.append(header::LOCATION, HeaderValue::from_static("/"));
+        for cookie in [
+            "session=abc123; Path=/; HttpOnly; Secure; SameSite=Lax",
+            "_csrf=csrftok; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax",
+            "lang=en-US; Path=/; Max-Age=2147483647",
+            "i_like_gitea=likeit; Path=/; HttpOnly; Secure",
+            "macaron_flash=; Path=/; Max-Age=0; HttpOnly",
+        ] {
+            upstream.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+        }
+        upstream.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        upstream.append(header::VARY, HeaderValue::from_static("Cookie"));
+        upstream.append(header::CONNECTION, HeaderValue::from_static("keep-alive")); // hop-by-hop
+        upstream.append(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        upstream.append(
+            HeaderName::from_static("x-internal"),
+            HeaderValue::from_static("secret"),
+        );
+
+        let mut out = HeaderMap::new();
+        forward_response_headers(&upstream, &["x-internal".to_string()], &mut out);
+
+        // Every distinct Set-Cookie survives, as SEPARATE fields (never comma-joined).
+        let cookies: Vec<&str> = out
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            cookies.len(),
+            5,
+            "all five Set-Cookie fields must survive; got {cookies:?}"
+        );
+        assert!(
+            cookies.iter().any(|c| c.starts_with("session=")),
+            "the session cookie must not be dropped; got {cookies:?}"
+        );
+        assert!(
+            cookies.iter().any(|c| c.starts_with("_csrf=")),
+            "the CSRF cookie must survive; got {cookies:?}"
+        );
+        // No single field smuggles two cookies (a comma-join corruption).
+        for c in &cookies {
+            assert!(
+                !(c.contains("session=") && c.contains("_csrf=")),
+                "Set-Cookie fields must not be comma-joined: {c:?}"
+            );
+        }
+        // Other repeated headers survive too.
+        assert_eq!(out.get_all(header::VARY).iter().count(), 2);
+        // Hop-by-hop + header_down.remove targets are dropped.
+        assert!(!out.contains_key(header::CONNECTION));
+        assert!(!out.contains_key(HeaderName::from_static("x-internal")));
+        // A known Content-Length is now PRESERVED (U29: the re-streamed body keeps its
+        // length so the downstream frames it with Content-Length, not chunked).
+        assert_eq!(
+            out.get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "a known Content-Length must be preserved for the re-streamed body"
+        );
+    }
+
+    /// End-to-end over the real upstream codec: a raw mock upstream emits an actual
+    /// `303 See Other` login response with five distinct `Set-Cookie` lines on the wire; the
+    /// native client parses it and `forward_response_headers` relays it. Asserts all five
+    /// cookies reach the downstream map intact and separate — the faithful shape of the
+    /// `cad.tokenfield.ai` → Gitea login that v0.63.1's edge broke.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_login_303_relays_all_set_cookie_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const RESP: &[u8] = b"HTTP/1.1 303 See Other\r\n\
+Location: /\r\n\
+Set-Cookie: session=abc123; Path=/; HttpOnly; Secure; SameSite=Lax\r\n\
+Set-Cookie: _csrf=csrftok; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax\r\n\
+Set-Cookie: lang=en-US; Path=/; Max-Age=2147483647\r\n\
+Set-Cookie: i_like_gitea=likeit; Path=/; HttpOnly; Secure\r\n\
+Set-Cookie: macaron_flash=; Path=/; Max-Age=0; HttpOnly\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n";
+
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = raw.accept().await {
+                let _ = sock.set_nodelay(true);
+                // Drain the request head, then emit the raw login 303.
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(RESP).await;
+                let _ = sock.flush().await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let uri = format!("http://127.0.0.1:{}/user/login", addr.port());
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        // Relay the upstream response headers exactly as `proxy_upstream` does.
+        let mut out = HeaderMap::new();
+        forward_response_headers(resp.headers(), &[], &mut out);
+
+        let cookies: Vec<&str> = out
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            cookies.len(),
+            5,
+            "the client must receive all five Set-Cookie fields from the 303; got {cookies:?}"
+        );
+        assert!(cookies.iter().any(|c| c.starts_with("session=")));
+        assert!(cookies.iter().any(|c| c.starts_with("_csrf=")));
+    }
+
+    // --- bodied upload forward path (docker registry blob PUT through the gateway) -------
+    //
+    // These exercise the fallback (non-splice) forwarder that every bodied request takes:
+    // the native upstream client `UpstreamClient::send` (driven identically by `proxy_upstream`
+    // and the absolute-URL `proxy`). A raw one-shot upstream reads the forwarded request off
+    // the wire — head *and* body, honoring the framing the client emitted — so the assertions
+    // are on the actual bytes gitea would receive, not on an assumption.
+
+    /// Decode a complete HTTP/1.1 `chunked` body buffer into its payload bytes.
+    fn decode_chunked_body(mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(nl) = data.windows(2).position(|w| w == b"\r\n") {
+            let size_hex = data[..nl].split(|&b| b == b';').next().unwrap_or(&[]);
+            let size =
+                usize::from_str_radix(std::str::from_utf8(size_hex).unwrap_or("0").trim(), 16)
+                    .unwrap_or(0);
+            data = &data[nl + 2..];
+            if size == 0 {
+                break; // terminal chunk
+            }
+            if data.len() < size {
+                break;
+            }
+            out.extend_from_slice(&data[..size]);
+            data = &data[(size + 2).min(data.len())..]; // skip chunk data + its trailing CRLF
+        }
+        out
+    }
+
+    /// A raw one-shot upstream: accept one connection, read the full request (head, then the
+    /// body per its declared framing — fixed `Content-Length` or `chunked`), reply with
+    /// `response`, and hand back the captured `(head_text, decoded_body)`. Faithful to a real
+    /// origin — the framing is read off the wire, never assumed.
+    async fn capture_upstream(
+        response: &'static [u8],
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Receiver<(String, Vec<u8>)>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = raw.accept().await else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            let mut buf: Vec<u8> = Vec::new();
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                let mut tmp = [0u8; 4096];
+                match sock.read(&mut tmp).await {
+                    Ok(0) => break buf.len(),
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => return,
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let lower = head.to_ascii_lowercase();
+            let mut raw_body: Vec<u8> = buf[head_end..].to_vec();
+            let body = if let Some(cl) = lower
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+            {
+                while raw_body.len() < cl {
+                    let mut tmp = [0u8; 4096];
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => raw_body.extend_from_slice(&tmp[..n]),
+                        Err(_) => break,
+                    }
+                }
+                raw_body.truncate(cl);
+                raw_body
+            } else if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+                // Read until the terminal `0\r\n\r\n` the client emits (`chunked::encode_last`).
+                while !raw_body.ends_with(b"0\r\n\r\n") {
+                    let mut tmp = [0u8; 4096];
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => raw_body.extend_from_slice(&tmp[..n]),
+                        Err(_) => break,
+                    }
+                }
+                decode_chunked_body(&raw_body)
+            } else {
+                Vec::new()
+            };
+            let _ = sock.write_all(response).await;
+            let _ = sock.flush().await;
+            let _ = tx.send((head, body));
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        (addr, rx)
+    }
+
+    /// Reproduce-first (the reported incident): a `docker push` to a Gitea-fronted registry
+    /// 400-loops on the blob-upload finalize `PUT …/blobs/…?digest=sha256:…`. That PUT carries
+    /// an **empty body with an explicit `Content-Length: 0`**, and the registry REQUIRES the
+    /// header's presence — it answers `missing content-length header for request` if it is
+    /// absent. The forwarder stripped the inbound `Content-Length` and, on the zero-length arm,
+    /// never re-emitted it, so Gitea saw no length and rejected the push. This drives a
+    /// Gitea-shaped upstream that returns `400` unless the forwarded head carries a
+    /// `Content-Length`; the forwarded PUT must therefore arrive with `Content-Length: 0` and
+    /// the client must see the `201`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_preserves_zero_content_length_on_blob_put() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const MISSING_CL: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 44\r\nConnection: close\r\n\r\nmissing content-length header for request: x";
+
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = raw.accept().await else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            let mut buf = Vec::new();
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                let mut tmp = [0u8; 2048];
+                match sock.read(&mut tmp).await {
+                    Ok(0) => break buf.len(),
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => return,
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            // Gitea's registry contract: the blob PUT must carry a Content-Length header.
+            let resp = if head.to_ascii_lowercase().contains("content-length:") {
+                OK
+            } else {
+                MISSING_CL
+            };
+            let _ = sock.write_all(resp).await;
+            let _ = sock.flush().await;
+            let _ = head_tx.send(head);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/abc?digest=sha256:deadbeef",
+            addr.port()
+        );
+        // The finalize PUT exactly as docker/containerd sends it: empty body, explicit CL: 0.
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "the Gitea-shaped registry rejected the blob PUT — the forwarder dropped Content-Length: 0"
+        );
+
+        let head = head_rx.await.unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("content-length: 0"),
+            "the forwarded blob PUT must preserve the client's explicit Content-Length: 0; got head:\n{head}"
+        );
+        // Anti-smuggling invariant: exactly one framing header, and never a chunked body.
+        assert_eq!(
+            head.to_ascii_lowercase().matches("content-length:").count(),
+            1,
+            "exactly one Content-Length must be emitted; got head:\n{head}"
+        );
+        assert!(
+            !head.to_ascii_lowercase().contains("transfer-encoding"),
+            "a zero-length body must not be re-framed as chunked (no CL×TE); got head:\n{head}"
+        );
+    }
+
+    /// A non-empty `Content-Length` PUT body (a monolithic blob upload) forwards fixed-length:
+    /// the upstream receives the exact bytes under a single `Content-Length: N` framing, never
+    /// re-chunked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_forwards_content_length_put_body_intact() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u1",
+            addr.port()
+        );
+        let blob = vec![0xABu8; 9000];
+
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .header(header::CONTENT_LENGTH, blob.len())
+            .body(Body::from(blob.clone()))
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        // Drain the response so the exchange completes before we read the capture.
+        let _ = axum::body::to_bytes(Body::from_stream(resp.into_body()), 1 << 20)
+            .await
+            .unwrap();
+
+        let (head, body) = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert_eq!(
+            body, blob,
+            "the upstream must receive the blob bytes intact"
+        );
+        assert!(
+            lower.contains(&format!("content-length: {}", blob.len())),
+            "a fixed-length body must forward its Content-Length; got head:\n{head}"
+        );
+        assert!(
+            !lower.contains("transfer-encoding"),
+            "a Content-Length body must not be re-chunked (no CL×TE); got head:\n{head}"
+        );
+    }
+
+    /// A chunked PUT body (a streamed layer upload with no declared length) forwards as
+    /// `Transfer-Encoding: chunked`: the upstream reassembles the exact bytes, and the head
+    /// carries chunked framing with no spurious `Content-Length` (no CL×TE ambiguity).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_forwards_chunked_put_body_intact() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u2",
+            addr.port()
+        );
+
+        // No Content-Length + a streamed body ⇒ the client frames it chunked.
+        let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"layer-")),
+            Ok(Bytes::from_static(b"segment-")),
+            Ok(Bytes::from_static(b"payload")),
+        ];
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(futures::stream::iter(parts)))
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let _ = axum::body::to_bytes(Body::from_stream(resp.into_body()), 1 << 20)
+            .await
+            .unwrap();
+
+        let (head, body) = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert_eq!(
+            body, b"layer-segment-payload",
+            "the upstream must reassemble the chunked body intact"
+        );
+        assert!(
+            lower.contains("transfer-encoding: chunked"),
+            "a length-unknown streamed body must forward chunked; got head:\n{head}"
+        );
+        assert!(
+            !lower.contains("content-length"),
+            "a chunked body must not also carry a Content-Length (no CL×TE); got head:\n{head}"
+        );
+    }
+
+    // --- request buffering (buffer_requests): registry-fronting over HTTP/2 ----------------
+    //
+    // The v0.73.0 fix. A `docker push` over the edge's HTTP/2 arrives END_STREAM-delimited with
+    // no Content-Length, so the h2→h1 forward leg would frame it `Transfer-Encoding: chunked` —
+    // which a Gitea/OCI registry rejects on a blob PUT ("missing content-length header"). With
+    // `buffer_requests` the forward leg buffers the body to a bounded temp file, computes its
+    // length, and forwards it fixed-length. Default-off leaves the chunked path unchanged (see
+    // `native_client_forwards_chunked_put_body_intact`, above).
+
+    /// With `buffer_requests` ON, a length-unknown streamed body (no `Content-Length`) is buffered
+    /// and forwarded FIXED-LENGTH: the upstream receives the exact bytes under a single
+    /// `Content-Length: N` and NO `Transfer-Encoding`, which is what the registry blob PUT needs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_buffers_length_unknown_body_to_fixed_length() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(16 * 1024 * 1024), None, None, None, None);
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u4",
+            addr.port()
+        );
+
+        // No Content-Length + a streamed body ⇒ WITHOUT buffering this would forward chunked.
+        let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"layer-")),
+            Ok(Bytes::from_static(b"segment-")),
+            Ok(Bytes::from_static(b"payload")),
+        ];
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(futures::stream::iter(parts)))
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let _ = axum::body::to_bytes(Body::from_stream(resp.into_body()), 1 << 20)
+            .await
+            .unwrap();
+
+        let (head, body) = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert_eq!(
+            body, b"layer-segment-payload",
+            "the upstream must receive the buffered body intact"
+        );
+        assert!(
+            lower.contains(&format!(
+                "content-length: {}",
+                "layer-segment-payload".len()
+            )),
+            "a buffered body must forward a computed Content-Length; got head:\n{head}"
+        );
+        assert!(
+            !lower.contains("transfer-encoding"),
+            "a buffered body must NOT be chunked (that is the bug being fixed); got head:\n{head}"
+        );
+    }
+
+    /// DoS guard: with `buffer_requests` ON, a length-unknown body that exceeds `max_buffer_bytes`
+    /// is REJECTED (`PayloadTooLarge` → `413`) rather than buffered without bound — so an untrusted
+    /// upload can neither exhaust memory nor fill the disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_buffer_requests_rejects_body_over_cap() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        // Bind an upstream so a (buggy) forward would succeed loudly rather than hang; the guard
+        // must trip before any dial, so the upstream is never actually contacted.
+        let (addr, _rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(8), None, None, None, None); // 8-byte cap
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u5",
+            addr.port()
+        );
+
+        // 15 bytes with no declared length — over the 8-byte cap.
+        let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"aaaaa")),
+            Ok(Bytes::from_static(b"bbbbb")),
+            Ok(Bytes::from_static(b"ccccc")),
+        ];
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(futures::stream::iter(parts)))
+            .unwrap();
+        match client.send(req).await {
+            Err(UpstreamError::PayloadTooLarge) => {}
+            Ok(_) => panic!("a body over the buffer cap must be rejected, not forwarded"),
+            Err(e) => panic!("expected PayloadTooLarge, got {e:?}"),
+        }
+    }
+
+    /// Unit on the bounded-buffer helper: it spills to an UNNAMED temp file and leaves nothing
+    /// behind on ANY exit path. Success path — the body replays intact and the dir stays empty
+    /// (the file is unlinked at creation, so no directory entry ever appears). Over-cap path —
+    /// `TooLarge`, and still nothing is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_body_to_length_in_is_bounded_and_leaves_no_tempfile() {
+        fn dir_entry_count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).unwrap().count()
+        }
+
+        // --- success: an under-cap body round-trips and leaves no file ---
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(dir_entry_count(tmp.path()), 0);
+        let first = Bytes::from_static(b"hello ");
+        let rest: Vec<Result<Bytes, axum::Error>> = vec![
+            Ok(Bytes::from_static(b"brave ")),
+            Ok(Bytes::from_static(b"world")),
+        ];
+        let mut data: BodyData = Box::pin(futures::stream::iter(rest));
+        let (len, replay) =
+            buffer_body_to_length_in(first, &mut data, 1024, permissive_guards(), tmp.path())
+                .await
+                .expect("an under-cap body buffers");
+        assert_eq!(len, b"hello brave world".len() as u64);
+        // Unlinked at creation — the dir shows no entry even while the handle is live.
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "no named temp file is ever created (crash-safe: unlinked at creation)"
+        );
+        let buffered = axum::body::to_bytes(Body::from_stream(replay), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            buffered.as_ref(),
+            b"hello brave world",
+            "the buffered body replays intact"
+        );
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "nothing is left behind after the replay stream drops"
+        );
+
+        // --- over-cap: rejected, still nothing left behind ---
+        let first = Bytes::from_static(b"0123456789");
+        let rest: Vec<Result<Bytes, axum::Error>> = vec![Ok(Bytes::from_static(b"abcdef"))];
+        let mut data: BodyData = Box::pin(futures::stream::iter(rest));
+        let err = buffer_body_to_length_in(first, &mut data, 12, permissive_guards(), tmp.path())
+            .await
+            .err();
+        assert!(
+            matches!(err, Some(BufferError::TooLarge)),
+            "an over-cap body is rejected with TooLarge"
+        );
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "the over-cap error path leaves no temp file"
+        );
+    }
+
+    // --- request-buffering slow-client guards: read-idle + throughput floor + optional ceiling ----
+    //
+    // The `buffer_requests` loop reads an untrusted body to a temp file BEFORE the upstream
+    // write, so it is bounded by neither `request_timeout_ms` (which wraps only `attempt`, after
+    // buffering) nor the connection idle timeout (which never fires on an actively-trickling
+    // stream). A 1-byte-per-few-seconds trickle therefore held a connection slot + a growing temp
+    // file indefinitely (live-gate: >160 s, no timeout). The guard is three-part: a per-read idle
+    // timeout (a fully-stalled client), a MINIMUM-THROUGHPUT floor over a trailing window (a
+    // drip-feed that never idles — AND, unlike the flat wall-clock cap it replaces, one that does
+    // NOT false-`408` a slow-but-steadily-progressing large upload), and an OPTIONAL absolute
+    // ceiling (blunt defense-in-depth, off by default). Any of the three aborts with
+    // `BufferError::Timeout` → `UpstreamError::RequestBodyTimeout` → `408` (a 4xx, so passive health
+    // never ejects the healthy backend for a client-side stall), dropping the temp file.
+
+    /// Permissive guards for the direct-helper unit tests: a long read-idle, throughput floor OFF,
+    /// no absolute ceiling — so a test that is not about timing never trips one, and a test that IS
+    /// overrides only the single guard it exercises.
+    fn permissive_guards() -> BufferGuards {
+        BufferGuards {
+            read_idle: Duration::from_secs(30),
+            min_rate_bytes_per_sec: 0,
+            rate_window: Duration::from_secs(30),
+            abs_ceiling: None,
+        }
+    }
+
+    /// A single inbound read that STALLS (never yields the next chunk) past the read-idle timeout
+    /// aborts buffering with `Timeout` — and, because the temp inode is unlinked at creation, the
+    /// spill dir is left empty (no leak). Throughput floor off + no ceiling, so it is provably the
+    /// per-read idle timeout that fires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_body_to_length_in_aborts_on_read_idle_stall() {
+        fn dir_entry_count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).unwrap().count()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // First chunk arrives, then the body stalls forever (the slow-loris "hold").
+        let first = Bytes::from_static(b"trickle-start");
+        let mut data: BodyData = Box::pin(futures::stream::pending::<Result<Bytes, axum::Error>>());
+        let started = std::time::Instant::now();
+        let err = buffer_body_to_length_in(
+            first,
+            &mut data,
+            1 << 30, // 1 GiB cap — not the bound under test
+            BufferGuards {
+                read_idle: Duration::from_millis(60), // the bound under test
+                min_rate_bytes_per_sec: 0,            // floor off — isolate read-idle
+                rate_window: Duration::from_secs(30),
+                abs_ceiling: None,
+            },
+            tmp.path(),
+        )
+        .await
+        .err();
+        assert!(
+            matches!(err, Some(BufferError::Timeout)),
+            "a stalled inbound read must abort buffering with Timeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the read-idle timeout (60ms) must have fired promptly"
+        );
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "the timeout path drops the temp file (unlinked at creation) — no leak"
+        );
+    }
+
+    /// A body that trickles steadily BELOW the throughput floor — each read well within the
+    /// read-idle timeout (it never idles), but its sustained rate under the floor — aborts with
+    /// `Timeout`. This is the slow-loris the per-read timeout alone cannot stop; the throughput
+    /// floor catches it, with NO flat wall-clock cap in play. The temp file is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_body_to_length_in_aborts_on_sub_floor_drip() {
+        fn dir_entry_count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).unwrap().count()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // ~1 byte / 20ms ≈ 50 B/s — never idles (20ms ≪ the 5s read-idle), but far below the
+        // 10 KiB/s floor: exactly the trickle that evades a per-read timeout.
+        let trickle = futures::stream::unfold(0u32, |i| async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some((Ok::<Bytes, axum::Error>(Bytes::from_static(b"x")), i + 1))
+        });
+        let first = Bytes::from_static(b"start");
+        let mut data: BodyData = Box::pin(trickle);
+        let started = std::time::Instant::now();
+        let err = buffer_body_to_length_in(
+            first,
+            &mut data,
+            1 << 30, // 1 GiB cap — never reached at this trickle
+            BufferGuards {
+                read_idle: Duration::from_secs(5), // never fires (each read ~20ms)
+                min_rate_bytes_per_sec: 10_000,    // 10 KiB/s floor — the bound under test
+                rate_window: Duration::from_millis(100), // short window so the test is quick
+                abs_ceiling: None,                 // no flat cap — the floor alone must cut it
+            },
+            tmp.path(),
+        )
+        .await
+        .err();
+        assert!(
+            matches!(err, Some(BufferError::Timeout)),
+            "a sub-floor drip must abort via the throughput floor, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the throughput floor (one ~100ms window), not a long wall-clock cap, must have fired"
+        );
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "the throughput-floor abort path drops the temp file — no leak"
+        );
+    }
+
+    /// REGRESSION (the v0.73.0 false-positive this fix closes): a slow-but-STEADILY-PROGRESSING
+    /// upload that stays ABOVE the throughput floor COMPLETES, even though it spans many rate
+    /// windows — where the old flat whole-phase wall-clock cap would have `408`'d it the moment
+    /// total buffering time crossed the cap, regardless of its steady progress. The body buffers
+    /// intact and the computed length is exact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_body_to_length_in_completes_slow_but_steady_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 8 chunks of 2 KiB, one every 50ms ≈ 40 KiB/s — comfortably above the 2 KiB/s floor, but
+        // running ~400ms across ~4 of the 100ms rate windows, so the throughput guard is actually
+        // exercised (and passes) on each window boundary rather than never firing.
+        const CHUNK: usize = 2000;
+        const N: usize = 8;
+        let steady = futures::stream::unfold(0usize, |i| async move {
+            if i >= N {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Some((
+                Ok::<Bytes, axum::Error>(Bytes::from(vec![b'y'; CHUNK])),
+                i + 1,
+            ))
+        });
+        let first = Bytes::from(vec![b's'; CHUNK]);
+        let mut data: BodyData = Box::pin(steady);
+        let (len, replay) = buffer_body_to_length_in(
+            first,
+            &mut data,
+            1 << 30, // generous cap — not the point
+            BufferGuards {
+                read_idle: Duration::from_secs(2), // never fires (each read ~50ms)
+                min_rate_bytes_per_sec: 2000,      // 2 KiB/s floor — the body clears it
+                rate_window: Duration::from_millis(100), // multiple windows elapse over the upload
+                abs_ceiling: None,                 // no flat cap (that was the bug)
+            },
+            tmp.path(),
+        )
+        .await
+        .expect("a steady above-floor upload must complete, not 408");
+        let expected = (CHUNK * (N + 1)) as u64;
+        assert_eq!(
+            len, expected,
+            "the computed Content-Length covers the whole body"
+        );
+        let buffered = axum::body::to_bytes(Body::from_stream(replay), 1 << 24)
+            .await
+            .unwrap();
+        assert_eq!(
+            buffered.len() as u64,
+            expected,
+            "the slow-but-steady body replays intact"
+        );
+    }
+
+    /// The OPTIONAL absolute ceiling (defense-in-depth): when an operator sets it, it caps total
+    /// buffering time regardless of throughput — even a fast, non-idling upload is cut once the
+    /// ceiling elapses. Throughput floor off here, so it is provably the ceiling that fires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffer_body_to_length_in_absolute_ceiling_aborts() {
+        fn dir_entry_count(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).unwrap().count()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // A brisk stream (a chunk every 40ms, forever) that never idles and would clear any floor —
+        // only the absolute ceiling can stop it.
+        let brisk = futures::stream::unfold(0u32, |i| async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Some((
+                Ok::<Bytes, axum::Error>(Bytes::from_static(b"chunk")),
+                i + 1,
+            ))
+        });
+        let first = Bytes::from_static(b"start");
+        let mut data: BodyData = Box::pin(brisk);
+        let started = std::time::Instant::now();
+        let err = buffer_body_to_length_in(
+            first,
+            &mut data,
+            1 << 30,
+            BufferGuards {
+                read_idle: Duration::from_secs(5), // never fires (each read ~40ms)
+                min_rate_bytes_per_sec: 0,         // floor off — isolate the ceiling
+                rate_window: Duration::from_secs(30),
+                abs_ceiling: Some(Duration::from_millis(100)), // the bound under test
+            },
+            tmp.path(),
+        )
+        .await
+        .err();
+        assert!(
+            matches!(err, Some(BufferError::Timeout)),
+            "the absolute ceiling must abort even a brisk upload, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the 100ms ceiling, not the 5s read-idle, must have fired"
+        );
+        assert_eq!(
+            dir_entry_count(tmp.path()),
+            0,
+            "the ceiling abort path drops the temp file — no leak"
+        );
+    }
+
+    /// End to end through `UpstreamClient::send`: a `buffer_requests` upstream whose client stalls
+    /// mid-body (first chunk then silence) is rejected with `UpstreamError::RequestBodyTimeout`
+    /// (→ `408`), NOT forwarded and NOT a `504`/`5xx` (so passive health never faults the backend).
+    /// The guard trips during buffering, before any pool checkout or dial, so no upstream slot is
+    /// taken — the upstream bound here is never contacted. Contrast
+    /// `native_client_buffers_length_unknown_body_to_fixed_length`, which runs with the DEFAULT
+    /// timeouts and shows a normal fast body is unaffected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_buffer_requests_aborts_on_stalled_body() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, _rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            // Short read-idle so the fully-stalled body trips quickly; throughput floor disabled
+            // (`Some(0)`) and no absolute ceiling, so this isolates the read-idle guard.
+            .with_buffering(true, Some(16 * 1024 * 1024), Some(60), Some(0), None, None);
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u6",
+            addr.port()
+        );
+
+        // A streamed body with no Content-Length that yields one chunk then stalls forever.
+        let body_stream = futures::stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"trickle-start"))
+        })
+        .chain(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(body_stream))
+            .unwrap();
+        match client.send(req).await {
+            Err(UpstreamError::RequestBodyTimeout) => {}
+            Ok(_) => panic!("a stalled buffered body must be rejected, not forwarded"),
+            Err(e) => panic!("expected RequestBodyTimeout, got {e:?}"),
+        }
+    }
+
+    // --- node-wide buffering-concurrency semaphore (HIGH-2) --------------------------------
+    //
+    // The gateway buffering path does NOT go through `max_concurrent_uploads` (that gates only the
+    // blob/storage path), so without a node aggregate cap the only bound on concurrent buffering was
+    // the listener `max_conns` — worst-case spill = `max_conns × max_buffer_bytes`. A process-wide
+    // semaphore ([`BUFFER_SLOTS`]) now bounds concurrent buffering: a request acquires an OWNED permit
+    // BEFORE spilling (before any dial) and holds it for the whole buffering + forward phase; when
+    // saturated, buffering fails fast with `503` (`BufferingOverloaded`). The permit MUST be released
+    // on EVERY exit (success, 413, 408, dial failure, disconnect, panic) via RAII drop — these tests
+    // drive a small injected semaphore to prove saturation → 503 and no-leak on each abort path.
+
+    /// Build a length-unknown (no `Content-Length`) streamed `PUT` request — the body shape that
+    /// takes the `buffer_requests` spill path.
+    fn streamed_put(uri: &str, chunks: Vec<&'static [u8]>) -> Request<Body> {
+        let parts: Vec<Result<Bytes, std::io::Error>> = chunks
+            .into_iter()
+            .map(|c| Ok(Bytes::from_static(c)))
+            .collect();
+        Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .body(Body::from_stream(futures::stream::iter(parts)))
+            .unwrap()
+    }
+
+    /// When the node-wide buffering semaphore is saturated, a further buffering request fails fast
+    /// with `BufferingOverloaded` (→ `503`) BEFORE any dial — and once a slot frees, the next request
+    /// is admitted and forwarded normally (the permit is reusable).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_buffering_cap_503_when_saturated_then_reusable() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, _rx) = capture_upstream(OK).await;
+        // A single-slot semaphore, with its only permit held — simulating a concurrent buffering op.
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = sem.clone().try_acquire_owned().expect("the one slot");
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(16 * 1024 * 1024), None, None, None, None)
+            .with_buffer_slots(sem.clone());
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/sat",
+            addr.port()
+        );
+
+        // Saturated → fail fast with 503, before the body is spilled or any dial happens.
+        match client.send(streamed_put(&uri, vec![b"layer"])).await {
+            Err(UpstreamError::BufferingOverloaded) => {}
+            Ok(_) => panic!("a saturated buffering path must 503, not forward"),
+            Err(e) => panic!("expected BufferingOverloaded, got {e:?}"),
+        }
+
+        // Free the slot; the next buffering request is admitted and forwarded (the capture upstream
+        // accepts exactly this one connection and answers 201).
+        drop(held);
+        assert_eq!(sem.available_permits(), 1, "the freed slot is back");
+        let resp = client
+            .send(streamed_put(&uri, vec![b"layer-", b"payload"]))
+            .await
+            .expect("an admitted buffering request forwards");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let _ = axum::body::to_bytes(Body::from_stream(resp.into_body()), 1 << 20)
+            .await
+            .unwrap();
+        // The permit was released after the forward completed — the slot is free again.
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the buffering permit is released on the success path"
+        );
+    }
+
+    /// The buffering permit is released on EVERY abort path — `413` (over-cap), `408` (read-idle),
+    /// and the success path — so a slot is never leaked. After each, the single-slot semaphore is
+    /// back to one permit and the slot is reusable (a held permit then forces the next request to
+    /// `503`, proving the count is genuinely restored).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_buffering_permit_released_on_every_abort_path() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        // One bound upstream; the 413/408 abort paths never dial it, so the one-accept limit is fine.
+        let (addr, _rx) = capture_upstream(OK).await;
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+
+        // --- 413 over-cap: aborts BEFORE dial; the permit drops on the early return ---
+        let over_cap = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(8), None, None, None, None) // 8-byte cap
+            .with_buffer_slots(sem.clone());
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/big",
+            addr.port()
+        );
+        match over_cap
+            .send(streamed_put(&uri, vec![b"aaaaa", b"bbbbb", b"ccccc"]))
+            .await
+        {
+            Err(UpstreamError::PayloadTooLarge) => {}
+            Ok(_) => panic!("an over-cap buffered body must 413, not forward"),
+            Err(e) => panic!("expected PayloadTooLarge, got {e:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the permit is released on the 413 over-cap abort path"
+        );
+
+        // --- 408 read-idle: a stalled body aborts; the permit drops on the early return ---
+        let stalls = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            // 60ms read-idle; floor off + ceiling default — isolate the read-idle abort.
+            .with_buffering(
+                true,
+                Some(16 * 1024 * 1024),
+                Some(60),
+                Some(0),
+                None,
+                Some(0),
+            )
+            .with_buffer_slots(sem.clone());
+        let stalled_body = futures::stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"trickle-start"))
+        })
+        .chain(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(stalled_body))
+            .unwrap();
+        match stalls.send(req).await {
+            Err(UpstreamError::RequestBodyTimeout) => {}
+            Ok(_) => panic!("a stalled buffered body must 408, not forward"),
+            Err(e) => panic!("expected RequestBodyTimeout, got {e:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the permit is released on the 408 read-idle abort path"
+        );
+
+        // --- reusable: the restored permit really is a working slot. Hold it, and the next buffering
+        // request must 503 (saturated); release it and the count returns. ---
+        let held = sem.clone().try_acquire_owned().expect("the restored slot");
+        let saturated = cached_client("127.0.0.1", addr, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(16 * 1024 * 1024), None, None, None, None)
+            .with_buffer_slots(sem.clone());
+        match saturated.send(streamed_put(&uri, vec![b"x"])).await {
+            Err(UpstreamError::BufferingOverloaded) => {}
+            Ok(_) => panic!("a saturated buffering path must 503 once the slot is held"),
+            Err(e) => panic!("expected BufferingOverloaded once the slot is held, got {e:?}"),
+        }
+        drop(held);
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the slot frees again after release"
+        );
+    }
+
+    /// The buffering permit is released on the DIAL-FAILURE exit path (INFO-2): the body buffers
+    /// fully (permit held), then the upstream dial fails — the permit MUST drop on that early return,
+    /// not leak. A dead address (bound, then dropped) refuses the connect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_buffering_permit_released_on_dial_failure() {
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            drop(l); // nothing listens on `a` now → connect is refused
+            a
+        };
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let client = cached_client("127.0.0.1", dead, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(16 * 1024 * 1024), None, None, None, None)
+            .with_buffer_slots(sem.clone());
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/dial",
+            dead.port()
+        );
+        match client
+            .send(streamed_put(&uri, vec![b"layer-", b"bytes"]))
+            .await
+        {
+            Err(UpstreamError::Failed) => {}
+            Ok(_) => panic!("a dial to a dead upstream must fail, not forward"),
+            Err(e) => panic!("expected Failed (dial failure after buffering), got {e:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the permit is released on the dial-failure path (body buffered, then dial failed)"
+        );
+    }
+
+    /// The buffering permit is released on the CLIENT-DISCONNECT exit path (INFO-2): the inbound body
+    /// errors mid-stream (the downstream client dropped) while buffering — `buffer_body_to_length_in`
+    /// returns an I/O error (→ `UpstreamError::Failed`) and the held permit MUST drop on that return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_buffering_permit_released_on_client_disconnect() {
+        // The abort happens DURING buffering, before any dial, so a dead address is never contacted.
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            drop(l);
+            a
+        };
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let client = cached_client("127.0.0.1", dead, None, None, false, None, false)
+            .unwrap()
+            .with_buffering(true, Some(16 * 1024 * 1024), None, None, None, None)
+            .with_buffer_slots(sem.clone());
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/disc",
+            dead.port()
+        );
+        // A body that yields one chunk, then ERRORS — the client went away mid-upload.
+        let body = futures::stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"partial-chunk"))
+        })
+        .chain(futures::stream::once(async {
+            Err::<Bytes, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client disconnected mid-body",
+            ))
+        }));
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .body(Body::from_stream(body))
+            .unwrap();
+        match client.send(req).await {
+            Err(UpstreamError::Failed) => {}
+            Ok(_) => panic!("a client disconnect mid-buffering must fail, not forward"),
+            Err(e) => panic!("expected Failed (client disconnect), got {e:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "the permit is released on the client-disconnect (mid-body I/O error) path"
+        );
+    }
+
+    // --- dispatch-level passive-health recording vs. a LOCAL pre-dial overload (INFO-2) ----------
+    //
+    // `dispatch_gateway` records every proxy outcome against the selected backend's passive health —
+    // EXCEPT a node-wide buffering-overload `503`, a LOCAL pre-dial refusal (no backend was contacted)
+    // tagged `LocalPreDialOverload`, which it must SKIP so the overload never ejects a healthy backend.
+    //
+    // This test exercises the recorded side: a backend-origin `503` DID come from the backend and MUST
+    // be recorded (and, with `max_fails: 1`, ejects it). A two-backend pool makes the ejection
+    // observable — a single ejected backend is kept by the all-ejected fallback, masking the
+    // difference, so we eject one of two and watch it drop out of the healthy candidate set. The
+    // `ProjectOwnWorkload` policy admits the loopback/dead backend addresses without a custom posture
+    // (it is posture-independent by design).
+    //
+    // The complementary case — an overload-tagged `503` must NOT be recorded — is deliberately NOT
+    // asserted here at the dispatch level: the only way to make `proxy_upstream` emit the
+    // `LocalPreDialOverload` tag is to saturate the PROCESS-WIDE `BUFFER_SLOTS`, which the sibling
+    // `native_client_buffer_requests_*` tests also draw from (via `cached_client`'s default handle), so
+    // starving it flakes them under the harness's parallel execution, and `dispatch_gateway` offers no
+    // seam to inject a private semaphore without a refactor outside this hardening's scope. The
+    // tag-producing path itself is covered by `gateway_buffering_cap_503_when_saturated_then_reusable`
+    // (an injected semaphore → `BufferingOverloaded`, which `proxy_upstream` maps to the tagged `503`),
+    // and the skip is a single `extensions().get::<LocalPreDialOverload>().is_none()` guard on that tag.
+
+    /// Bind a socket to grab a free port, then drop it: the address is resolvable + pinnable but has
+    /// no listener, so a connect is refused (and this path only dials the 503 stub anyway).
+    async fn free_dead_addr() -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        drop(l);
+        a
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dispatch_gateway_records_backend_origin_503_against_passive_health() {
+        use boatramp_core::gateway::{LbPolicy, PassiveHealth, Upstream};
+
+        let client_ip: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let (site_b, proj_b, name_b) = ("dispatch-backend503-site", "proj-b", "up-b");
+        const RESP_503: &[u8] =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (stub_addr, _rx) = capture_upstream(RESP_503).await;
+        let sb0 = format!("http://127.0.0.1:{}", stub_addr.port());
+        let sb1 = format!("http://127.0.0.1:{}", free_dead_addr().await.port());
+        let up_dispatch = Upstream {
+            targets: vec![sb0.clone(), sb1.clone()],
+            lb: LbPolicy::RoundRobin,
+            max_retries: 0, // single-backend path → candidates[0] = sb0 (the 503 stub)
+            passive_health: Some(PassiveHealth {
+                max_fails: 1,
+                fail_timeout_ms: 60_000,
+            }),
+            ..Default::default()
+        };
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("http://edge.test/v2/x/blobs/sb")
+            .body(Body::empty())
+            .unwrap();
+        let resp = dispatch_gateway(
+            get,
+            site_b,
+            Some(proj_b),
+            name_b,
+            &up_dispatch,
+            GatewayTargetPolicy::ProjectOwnWorkload,
+            "/v2/x/blobs/sb",
+            client_ip,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the backend-origin 503 propagates to the client"
+        );
+        // The backend-origin 503 WAS recorded (it is NOT tagged `LocalPreDialOverload`): with
+        // `max_fails: 1` the hit backend (sb0) is ejected, so it drops out of the healthy candidate set
+        // when the full set (high retry budget) is requested.
+        let state = gateway::upstream_state(site_b, &format!("p\u{1}{proj_b}\u{1}{name_b}"));
+        let up_observe = Upstream {
+            targets: vec![sb0.clone(), sb1.clone()],
+            lb: LbPolicy::RoundRobin,
+            max_retries: 5,
+            ..Default::default()
+        };
+        let now = std::time::Instant::now();
+        let cands = state.candidates(&[sb0.clone(), sb1.clone()], &up_observe, now, None);
+        assert!(
+            !cands.contains(&sb0),
+            "a backend-origin 503 must be recorded and eject the backend; candidates: {cands:?}"
+        );
+    }
+
+    // --- interim 1xx / Expect double-negotiation (response-desync class) -------------------
+
+    /// PRIMARY fix: the gateway terminates the downstream `Expect: 100-continue` handshake
+    /// itself, so the forwarded upstream request must NOT carry `Expect` — otherwise a
+    /// spec-compliant upstream emits its own interim `100 Continue` that the single-shot
+    /// native client would read as the final response. The forwarded head must have no
+    /// `Expect` (and must still preserve the explicit `Content-Length: 0`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_strips_expect_before_forwarding() {
+        const OK: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (addr, rx) = capture_upstream(OK).await;
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let uri = format!(
+            "http://127.0.0.1:{}/v2/team/repo/blobs/uploads/u3",
+            addr.port()
+        );
+
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(&uri)
+            .header(header::EXPECT, "100-continue")
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .unwrap();
+        let resp = client.send(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let (head, _body) = rx.await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            !lower.contains("expect"),
+            "the forwarded request must not carry Expect (the gateway owns the 100-continue handshake); got head:\n{head}"
+        );
+        assert!(
+            lower.contains("content-length: 0"),
+            "the zero-length PUT must still preserve Content-Length: 0; got head:\n{head}"
+        );
+    }
+
+    /// Reproduce-first (response-desync, defense-in-depth): an upstream that emits an interim
+    /// `100 Continue` before the real response (Go/nginx/Gitea do, and `103 Early Hints` is
+    /// unsolicited) must not corrupt the native client. `read_response_head` must SKIP the
+    /// interim and return the real response, keeping the pooled connection byte-aligned so the
+    /// NEXT request reused on that SAME keep-alive connection gets ITS own response — not a
+    /// desynced one. The stub accepts exactly ONE connection and serves both requests on it,
+    /// so request #2 succeeding proves the connection was reused clean (no fresh dial, no
+    /// desync). Without the 1xx-skip the client returns the `100` as request #1's response and
+    /// this fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_client_skips_interim_1xx_and_reuses_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Exactly ONE connection is ever accepted: request #2 must reuse it.
+            let Ok((mut sock, _)) = raw.accept().await else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            // Read one request head (CRLFCRLF), discarding it.
+            async fn read_head(sock: &mut tokio::net::TcpStream) -> bool {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return true;
+                    }
+                    let mut tmp = [0u8; 1024];
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => return false,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => return false,
+                    }
+                }
+            }
+            // Request #1: an interim 100, THEN the real keep-alive 201 (so the connection pools).
+            if !read_head(&mut sock).await {
+                return;
+            }
+            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 5\r\n\r\nfirst")
+                .await;
+            let _ = sock.flush().await;
+            // Request #2 on the SAME connection: a distinct response (then close).
+            if !read_head(&mut sock).await {
+                return;
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond",
+                )
+                .await;
+            let _ = sock.flush().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        // Request #1 — the interim 100 must be skipped; the real 201/"first" is the response.
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/one"))
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = client.send(req1).await.unwrap();
+        assert_eq!(
+            resp1.status(),
+            StatusCode::CREATED,
+            "the interim 100 Continue leaked out as the response instead of the real 201"
+        );
+        let body1 = axum::body::to_bytes(Body::from_stream(resp1.into_body()), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(body1.as_ref(), b"first");
+
+        // Request #2 — reuses the (clean) pooled connection; must get ITS own response.
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/two"))
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = client.send(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = axum::body::to_bytes(Body::from_stream(resp2.into_body()), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            body2.as_ref(),
+            b"second",
+            "request #2 got a desynced response — the pooled connection was left misaligned by the interim 1xx"
+        );
     }
 }

@@ -37,6 +37,42 @@ items:
 (dry-run preflight — nothing moved; re-run with `--apply -y` to execute this plan)
 ```
 
+### The preflight classifies each carried DB's restore feasibility
+
+When the selection carries managed-DB contents (`--include-pg`, or a carve that keeps `pg`), the
+preflight also classifies **whether each carried database can actually be restored** — so an
+unrestorable selection fails in the **plan** (in seconds) rather than part-way through an apply:
+
+- a **managed Postgres** binding — **either tenancy** — carries: it lands via provision + the
+  non-superuser atomic **shadow+swap** (a dedicated/single server via the chunked shadow, a
+  Shared-tenant server via the sidecar shadow+swap);
+- a **managed MySQL** binding — **either tenancy** — carries too: a dedicated/single server via the
+  chunked shadow, a Shared-tenant server via the sidecar shadow+swap (mirroring Postgres);
+- an **external / bring-your-own-URL** binding is **skipped with a reason** — its data lives on
+  *your* server, so boatramp cannot shadow+swap it; replicate it out of band.
+
+A skipped (infeasible) database shows in the plan with its reason and counts toward the **skipped
+count** `--strict` refuses on, and a site that binds a skipped database is itself reported
+incoherent (its binding would dangle) — all before a byte moves.
+
+A managed **MySQL** database carries its **triggers, stored routines (procedures + functions),
+scheduled events, and views** along with its tables, restored safely as a non-privileged user: each
+object's `DEFINER` is re-pointed to the destination tenant's own database-scoped role (so a carried
+object runs with that tenant's own grants — never a server superuser or another tenant). An object
+that would require a privilege the tenant role lacks fails the import fail-closed rather than
+escalating. (On a binary-logging managed server this carry needs `log_bin_trust_function_creators=ON`
+for the non-superuser `CREATE TRIGGER`/`CREATE FUNCTION`; boatramp's managed-MySQL spec sets it on
+automatically — benign under row-format binlog — so a server launched before this release must
+relaunch to adopt it.)
+
+> **Why sync can land a managed DB when a plain `--clone-data-only` import cannot.** A data-plane
+> clone used to drive the managed-DB restore through the schema-less `--data-only` *overlay*, which
+> the import categorically **refuses** for a managed binding (overlaying an untrusted dump onto a
+> live schema would run as the bootstrap superuser — an RCE risk). `project sync` instead requests
+> a **full dump restored via the non-superuser shadow+swap** — the same safe path a `--force` full
+> clone uses — so a managed DB's data lands **without** dragging in the control-plane KV slice. See
+> [Managed-database restore is atomic](./clone-project.md#managed-database-restore-is-atomic).
+
 ## Choose what to sync
 
 A sync needs an **explicit selection** (naming neither an include nor an exclude is an error —
@@ -57,14 +93,11 @@ The selectable pieces:
 | content-addressed blobs | `blobs` | carried (integrity/delta) |
 | site configs | `sites` | carried; the `domains` field is **rewritten** (see below) |
 | domain layer (domains field + verification/alias records) | `domains` | carried if included, else the target's are preserved |
-| imperative project settings | `settings` | carried¹ |
+| imperative project settings | `settings` | carried |
 | declarative managed-database bindings | `databases` | carried |
-| GraphQL registry + APQ safelist | `graphql` | carried¹ |
-| runtime deploy history / current pointers | `history` | carried¹ |
+| GraphQL registry + APQ safelist | `graphql` | carried |
+| runtime deploy history / current pointers | `history` | carried |
 | KEK-sealed secrets | `secrets` | dropped under `--identity fresh`; the target re-provisions its own |
-
-¹ `settings`, `graphql`, and `history` are **not carried over the CLI yet** — see
-[Known limitations](#known-limitations).
 
 **Excluded pieces are preserved verbatim.** `sync` never reads, writes, or prunes an excluded
 piece on the target. This is what makes the staging pattern safe: `--exclude-domains` carries
@@ -107,6 +140,14 @@ target's name; override it with `--from-project`. A cross-node **`--apply`** nee
 **source node's** `Project·Admin` token — via `--clone-source-token-file <path>` or
 `BOATRAMP_CLONE_SOURCE_TOKEN` (sent in a header over TLS, never on argv).
 
+A cross-node `--apply` rides the same long-held, near-idle clone transport, so it inherits its
+**automatic resume**: if the transfer is severed mid-stream (an edge reset, a transient
+`502`/`503`/`504`), the client re-issues the idempotent request and converges rather than failing
+the whole run — see [How it resumes](./clone-project.md#how-it-resumes-without-staging-a-bundle).
+An auto-resume may briefly overlap the server's still-finishing first import (safe, converges); for
+a managed-DB member a populated `<live>__old_<suffix>` aside may linger until the next sync
+self-heal (below) or a manual `boatramp db drop database <name> --orphan -y`.
+
 Worked example — clone production app data into a fresh/absent A/B environment on a separate
 machine, keeping the target's own front door and identity:
 
@@ -145,18 +186,37 @@ By default `sync` converges every coherent item and *reports* the incoherent one
 skipped count CI can gate on). Pass **`--strict`** to flip skip → refuse-the-whole-run for
 automation that wants all-or-nothing.
 
+## Self-heal a prior-failed managed-DB sync
+
+If a previous `project sync --apply` into a Shared-Postgres tenant failed partway, it can leave a
+role "tangle" — the tenant's derived roles still owning a stray orphan database, grace tombstones,
+and non-DB objects. A subsequent `--apply` now **self-heals** that tangle with zero operator
+intervention (no `db drop --orphan`, no manual SQL): it reconciles the derived roles, clears the
+orphan data-loss-safely, and reprovisions the tenant fresh so the restore lands clean. A healthy
+re-sync is unaffected — the heal fires only on a detected tangle.
+
+By default the heal **preserves** any `__deleted_` grace tombstone: it reassigns the tombstone to
+the stable superuser so its grace-recoverable data survives while the derived roles drop cleanly,
+and the tombstone is reclaimed on the normal grace schedule (`deprovision_grace_secs`, floored to
+the 7-day default for a crash-recovery tombstone so a failed restore stays recoverable). Pass
+**`--drop-soft-deleted`** to instead **destroy** those tombstones — a deliberate data-loss opt-in
+that has no effect on a healthy sync.
+
 ## Known limitations
 
 - **`pg` and `blobs` travel together.** The data-only transport carries managed-DB contents
   and blobs as one unit, so a `pg`-only or `blobs`-only selection is **refused** (it would
   carry the excluded half) — include or exclude **both**.
-- **`settings`, `graphql`, and `history` cannot be carried over the CLI yet.** There is no
-  per-key admin KV API and the whole-slice clone is not piece-selective. A dry-run shows these
-  pieces honestly as "NOT carried"; an `--apply` that includes one is **refused up front**
-  (fail-fast — never a half-sync). Carry them with a full
-  [`project import --clone-from`](./clone-project.md#streaming-clone-pull-from-a-live-source-node),
-  or exclude them and let the target's own `apply` bring them. A node-side selective-sync
-  endpoint is the planned follow-up.
+- **`settings`, `graphql`, and `history` carry over the CLI (since v0.58.0).** The node-side
+  selective-sync KV endpoint (`GET`/`POST /api/project-kv-stratum`) lands each slice
+  record-by-record, reporting any entries it skips; a dry-run shows them as "carried". (By
+  contrast `pg`/`blobs` travel as the single data unit above, and `secrets` re-provision on the
+  target — those three are not individually CLI-carryable.)
+- **A cross-node managed-DB sync needs v0.59.1+ at both ends.** The `managed_restore` wire field
+  that selects the safe shadow+swap restore is **silently ignored by a pre-0.59.1 node**, which
+  falls back to the old coupling and refuses the managed member as before. The degradation is
+  graceful (never a silent wrong restore), but a managed DB's data only lands when **both** the
+  source and target run v0.59.1 or newer — relevant only while a fleet straddles the upgrade.
 
 ## See also
 

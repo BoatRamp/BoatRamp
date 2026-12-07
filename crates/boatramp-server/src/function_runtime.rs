@@ -1725,6 +1725,14 @@ pub(super) async fn build_function_bindings(
     if granted("wasi:sockets") && !config.egress_allowlist.is_empty() {
         bindings = bindings.with_egress_allowlist(config.egress_allowlist.clone());
     }
+    // DYNAMIC egress host allowlist (BR-REQ-2): attach the function's `dynamic_egress_hosts` under the
+    // SAME host-mediated `tcp-egress` grant (the `wasi:sockets` grant — "no new grant kind"). Deny-by-
+    // default — ungranted or empty leaves the runtime-host path deny-all; even granted + non-empty
+    // reaches nothing unless the node posture `allow_guest_dynamic_egress` is on (the engine enforces
+    // it HTTPS-only + SSRF-floored + DNS-rebind-choked, identical to the site-handler lane).
+    if granted("wasi:sockets") && !config.dynamic_egress_hosts.is_empty() {
+        bindings = bindings.with_dynamic_egress_hosts(config.dynamic_egress_hosts.clone());
+    }
     // Host-side DNS resolver (mailroom cap-req #20, the resolver half of the egress story): attach the
     // shared hickory resolver ONLY when the component is granted `dns-resolve`. Deny-by-default — the
     // binding is absent otherwise; and even when granted it reaches nothing unless the node posture
@@ -1747,7 +1755,12 @@ pub(super) async fn build_function_bindings(
             granted("dns-publish"),
             project.as_str(),
             sql_site,
+            // THIS invocation's host-resolved OWN tenant (cap-req #31): the key for the runtime
+            // per-tenant credential store (`None` ⇒ the runtime path is inert — fail-closed).
+            resolved_tenant_string(&caller_tenant).as_deref(),
             &config.dns_publish_zones,
+            // The function's runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
+            &config.dynamic_dns_zones,
             // The function's NS-target allowlist for a sub-zone NS delegation (MEDIUM-3): empty ⇒
             // deny-all under the `allowlist` NS posture.
             &config.dns_publish_ns_targets,
@@ -1798,6 +1811,16 @@ fn prepare_invoke_request(mut request: Request) -> Request {
     request
         .headers_mut()
         .insert(header::HOST, HeaderValue::from_static(INVOKE_AUTHORITY));
+    // The host is the SOLE writer of the verified-caller header
+    // ([`crate::handler_dispatch::VERIFIED_CLAIMS_HEADER`], PLAN-handler-verified-caller): a
+    // caller/guest-supplied value on an invoke request must NEVER reach the function guest, so strip
+    // it here — the invoke-path analog of the dispatch-entry strip, keeping the sole-writer invariant
+    // true platform-wide (external `/api/functions/<name>/invoke` AND every internal invoke, since
+    // the internal path funnels through here too). The invoke lane never SETS the trusted value, so
+    // this is strip-only (unlike the dispatch lane, which verifies and sets it).
+    request
+        .headers_mut()
+        .remove(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER);
     request
 }
 
@@ -1838,6 +1861,14 @@ pub(crate) struct FunctionInvoker {
 
 #[cfg(feature = "handlers")]
 impl FunctionInvoker {
+    /// The deploy store this invoker wraps — the per-runtime handle the `egress-register` capability's
+    /// host writer uses to persist a workload's `handlers.egress_allow` overlay (#12 Surface 2). Lives
+    /// on the invoker because it is the one runtime-scoped `DeployStore` set once at startup.
+    #[cfg(feature = "handlers")]
+    pub(crate) fn deploy_store(&self) -> &DeployStore {
+        &self.deploy
+    }
+
     pub(crate) fn new(deploy: DeployStore, runtime: std::sync::Weak<HandlerRuntimeInner>) -> Self {
         Self {
             deploy,
@@ -2137,8 +2168,12 @@ fn build_internal_request(request: boatramp_handlers::InvokeRequest) -> Result<R
         .uri(format!("http://{INVOKE_AUTHORITY}{path}"));
     for (name, value) in &request.headers {
         // The host is set by `prepare_invoke_request`; a guest-supplied one is
-        // dropped so it can't spoof the authority.
-        if name.eq_ignore_ascii_case("host") {
+        // dropped so it can't spoof the authority. The verified-caller header is the host's to
+        // set, never the guest's — drop any guest-supplied one so it can't spoof the caller identity
+        // (defense-in-depth with `prepare_invoke_request`'s strip; the sole-writer invariant).
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER)
+        {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_slice());
@@ -3625,10 +3660,7 @@ mod blob_upload_function_tests {
                     ProjectRef::new(project),
                     site,
                     &SiteConfig {
-                        handlers: Some(HandlersSiteConfig {
-                            enabled: true,
-                            ..Default::default()
-                        }),
+                        handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                         ..Default::default()
                     },
                 )
@@ -3876,10 +3908,7 @@ mod blobstore_dimension0_tests {
                 ProjectRef::new(project),
                 site,
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        ..Default::default()
-                    }),
+                    handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                     ..Default::default()
                 },
             )
@@ -3984,6 +4013,104 @@ mod blobstore_dimension0_tests {
             bindings.egress_allowlist().is_empty(),
             "an ungranted standalone function must carry NO socket allowlist (deny-all)"
         );
+    }
+
+    /// BR-REQ-2 SESSION egress PARITY gate (marker `SESSION EGRESS PARITY OK`). A session component
+    /// now gets the SAME gated egress a handler does: its synthesized `FunctionConfig` carries BOTH the
+    /// static `egress_allowlist` and the runtime-host `dynamic_egress_hosts` through the REAL
+    /// `session_serve::session_egress_fields` synthesis + the REAL `build_function_bindings`, so the
+    /// engine's `TcpEgressHost` runs the IDENTICAL `resolve_and_gate_tcp_egress` gate (static IP path +
+    /// `is_global_ip` SSRF floor + the `allow_guest_tcp_egress`/`allow_guest_dynamic_egress` postures +
+    /// the `dynamic_egress_hosts` runtime-host validation) a handler's dial gets — the dial-DECISION is
+    /// proven lane-agnostically by the handlers-crate `TCP-EGRESS ALLOWLIST OK` / `DYNAMIC EGRESS GATE OK`
+    /// gates (the session feeds the same Bindings into the same host); THIS proves the SERVER-side
+    /// threading that feeds them. MUTATION-VERIFIED: re-run under `BOATRAMP_TCPEGRESS_MUTATION=
+    /// drop_session_egress`, which reverts `session_egress_fields` to the old `..Default::default()`
+    /// deny-all, and the granted assertions below go RED — proving the session's allowlist is
+    /// load-bearing, not a silent no-op.
+    #[cfg(feature = "session")]
+    #[tokio::test]
+    async fn session_egress_parity_gate() {
+        let rt = runtime_with_site("shop", "blog").await;
+        let inner = rt.inner.as_ref().unwrap();
+
+        // Synthesize the session's FunctionConfig egress fields EXACTLY as `dispatch_session` does.
+        let (egress, dynamic) = crate::session_serve::session_egress_fields(
+            &[
+                "imap.example.com:993".to_string(),
+                "10.0.0.5:5432".to_string(),
+            ],
+            &["*.okta.com:443".to_string()],
+        );
+        let granted = FunctionConfig {
+            imports: vec!["wasi:sockets".into()],
+            egress_allowlist: egress,
+            dynamic_egress_hosts: dynamic,
+            ..Default::default()
+        };
+        let bindings = build_function_bindings(
+            inner,
+            ProjectRef::new("shop"),
+            "shop/session/ws",
+            "session/ws",
+            &granted,
+            0,
+            &FnTenant::Background,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a wasi:sockets-granted session builds its bindings");
+
+        // PARITY: the session's static + dynamic allowlists thread verbatim into the Bindings the
+        // `TcpEgressHost` consumes. Under `drop_session_egress` these are empty → these go RED.
+        assert_eq!(
+            &*bindings.egress_allowlist(),
+            &[
+                "imap.example.com:993".to_string(),
+                "10.0.0.5:5432".to_string()
+            ],
+            "a session must carry its static egress_allowlist (handler parity)"
+        );
+        assert_eq!(
+            &*bindings.dynamic_egress_hosts(),
+            &["*.okta.com:443".to_string()],
+            "a session must carry its dynamic_egress_hosts (handler parity)"
+        );
+
+        // Deny-by-default: a session WITHOUT the `wasi:sockets` grant carries NO allowlist — the engine
+        // keeps the socket host deny-all, exactly like an ungranted handler/function.
+        let (e2, d2) = crate::session_serve::session_egress_fields(
+            &["imap.example.com:993".to_string()],
+            &["*.okta.com:443".to_string()],
+        );
+        let ungranted = FunctionConfig {
+            imports: vec![],
+            egress_allowlist: e2,
+            dynamic_egress_hosts: d2,
+            ..Default::default()
+        };
+        let b2 = build_function_bindings(
+            inner,
+            ProjectRef::new("shop"),
+            "shop/session/x",
+            "session/x",
+            &ungranted,
+            0,
+            &FnTenant::Background,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("an import-less session builds");
+        assert!(
+            b2.egress_allowlist().is_empty() && b2.dynamic_egress_hosts().is_empty(),
+            "an ungranted session must carry NO egress allowlist (deny-all)"
+        );
+
+        println!("SESSION EGRESS PARITY OK");
     }
 
     /// Item 1 — EDGE plumbing. Drives the REAL `make_scoped` (behind `scoped`/`scoped_with_pass`) →
@@ -4164,11 +4291,10 @@ mod blobstore_dimension0_tests {
         // grants a capability only when BOTH the component imports it AND the site allows it (the same
         // least-privilege ceiling that gates `sql`/`wasi:messaging`). This is the one config addition
         // a site needs so its consumer may bind the shared blob container.
-        let site_cfg = HandlersSiteConfig {
-            enabled: true,
-            allow_imports: vec!["wasi:blobstore".to_string()],
-            ..Default::default()
-        };
+        let site_cfg = HandlersSiteConfig::builder()
+            .enabled(true)
+            .allow_imports(vec!["wasi:blobstore".to_string()])
+            .build();
 
         // The edge / `compute bind-blob --site mailroom --container mail` producer wrote the body
         // here — the exact key a JMAP/IMAP handler reads it back from.
@@ -4204,6 +4330,7 @@ mod blobstore_dimension0_tests {
             blobstore_containers: &containers,
             egress_allowlist: &[],
             dns_publish_zones: &[],
+            dynamic_dns_zones: &[],
             dns_publish_ns_targets: &[],
             secret_allowlist: &[],
         };
@@ -4270,11 +4397,12 @@ mod blobstore_dimension0_tests {
                 project,
                 site,
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:blobstore".to_string()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:blobstore".to_string()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -4504,5 +4632,58 @@ mod blobstore_dimension0_tests {
              (undeclared refused under strict posture; Disabled binds permissive; scoped+allowlist \
              binds)"
         );
+    }
+}
+
+/// F2 gate: the host is the SOLE writer of `x-boatramp-verified-claims` platform-wide — the
+/// invoke-request builders must STRIP any caller/guest-supplied value so it can never reach a
+/// function guest (external `/api/functions/<name>/invoke` via [`prepare_invoke_request`], and every
+/// internal / federation / graphql::run invoke via [`build_internal_request`]). Deleting either
+/// strip turns this RED. Marker `VERIFY-CALLER INVOKE-STRIP OK`.
+#[cfg(all(test, feature = "handlers"))]
+mod verify_caller_invoke_strip_tests {
+    use super::*;
+
+    const VC: &str = crate::handler_dispatch::VERIFIED_CLAIMS_HEADER;
+
+    #[test]
+    fn prepare_invoke_request_strips_a_client_supplied_verified_claims_header() {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/functions/f/invoke")
+            .header(VC, r#"{"sub":"attacker"}"#)
+            .header(header::AUTHORIZATION, "Bearer app-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let prepared = prepare_invoke_request(request);
+        assert!(
+            prepared.headers().get(VC).is_none(),
+            "a client-supplied verified-claims header must be stripped on the invoke path"
+        );
+        // The raw bearer is untouched (the function still verifies it itself if it wants to).
+        assert!(prepared.headers().get(header::AUTHORIZATION).is_some());
+    }
+
+    #[test]
+    fn build_internal_request_drops_a_guest_supplied_verified_claims_header() {
+        let invoke = boatramp_handlers::InvokeRequest {
+            method: "GET".to_string(),
+            path: "/x".to_string(),
+            headers: vec![
+                (VC.to_string(), br#"{"sub":"attacker"}"#.to_vec()),
+                ("authorization".to_string(), b"Bearer app-token".to_vec()),
+            ],
+            body: Vec::new(),
+        };
+        let request = build_internal_request(invoke).expect("builds");
+        assert!(
+            request.headers().get(VC).is_none(),
+            "a guest-supplied verified-claims header must be dropped building the internal request"
+        );
+        assert!(
+            request.headers().get(header::AUTHORIZATION).is_some(),
+            "the forwarded bearer is preserved"
+        );
+        println!("VERIFY-CALLER INVOKE-STRIP OK");
     }
 }

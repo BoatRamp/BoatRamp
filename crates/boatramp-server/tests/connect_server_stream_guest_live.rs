@@ -89,6 +89,7 @@ async fn live_app() -> axum::Router {
     );
     let config = DeployConfig {
         handlers: vec![HandlerConfig {
+            verify_caller: None,
             route: RPC_PATH.to_string(),
             methods: vec!["POST".to_string()],
             component: "connect/ticker.wasm".to_string(),
@@ -105,7 +106,9 @@ async fn live_app() -> axum::Router {
             upload_containers: vec![],
             blobstore_containers: vec![],
             egress_allowlist: vec![],
+            dynamic_egress_hosts: vec![],
             dns_publish_zones: vec![],
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: vec![],
             tenancy: None,
             token_claims: None,
@@ -127,11 +130,12 @@ async fn live_app() -> axum::Router {
             ProjectRef::DEFAULT,
             SITE,
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec![],
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec![])
+                        .build(),
+                ),
                 // Compression ON so the gRPC-web case actively exercises the host residual's
                 // never-compress-a-framed-body guard on the guest-streaming path.
                 compression: CompressionConfig {

@@ -257,6 +257,13 @@ struct ManagedDbSpec {
     /// extension NOT on the allowlist is skipped (owner-gated — the operator must permit
     /// it), never silently created.
     extensions: Vec<String>,
+    /// The binding's `rls_session` opt-in. For a `Single`/dedicated managed **Postgres** DB this
+    /// drives the post-ready provisioning of a STABLE non-superuser app login role
+    /// ([`rls_app_role_name`](boatramp_storage::tenant_provision::rls_app_role_name)) the
+    /// runtime is served as instead of the bootstrap superuser, so the app's own
+    /// `FORCE ROW LEVEL SECURITY` actually binds (capability parity with the `Shared` non-owner
+    /// posture). `false` (the default) ⇒ no role, serve-as-superuser — byte-identical to today.
+    rls_session: bool,
 }
 
 /// The node's [`ManagedDbEnvResolver`]: the set of managed databases (from the
@@ -348,6 +355,7 @@ impl ManagedDbEnv {
                     // A node-static `[databases]` binding has no `extensions` field; only an
                     // applied declaration declares extensions (populated in `resolve_applied`).
                     extensions: Vec::new(),
+                    rls_session: db.rls_session,
                 },
             );
         }
@@ -478,6 +486,145 @@ impl ManagedDbEnv {
         Ok(())
     }
 
+    /// OPT-IN **RLS app-role** provisioning (Postgres only) for a **superuser-owned cell**: create the
+    /// STABLE non-superuser app login role for a managed DB that set `rls_session`, so the runtime
+    /// serves as a role SUBJECT to the app's row-level security instead of the bootstrap superuser
+    /// (`POSTGRES_USER`, which bypasses RLS). Called from BOTH the `Single`/dedicated arm (the
+    /// container's own DB) AND the `Shared` arm (the shared server's OWN init database — the reserved
+    /// default-tenant cell); per-tenant NON-default Shared databases are NOT provisioned here (they get
+    /// a per-tenant non-owner runtime role via `provision_shared`). A no-op (returns `Ok(())`) unless
+    /// the binding opts in AND the engine is Postgres — so an un-opted cell, and every MySQL cell,
+    /// provisions exactly as before.
+    ///
+    /// # The role OWNS NOTHING (the stable-role design)
+    ///
+    /// The bootstrap **superuser owns the schema** (initdb / migrations run as it); this role gets
+    /// only `grant_app_role_ddl` (`GRANT` + `ALTER DEFAULT PRIVILEGES`) — no `CREATE` on schema
+    /// `public`, so it can never own an object. Owning nothing is what lets it be a single STABLE
+    /// role (not a per-replica dynamic one): it sidesteps the PG object-ownership-orphaning
+    /// constraint entirely, and because it is a NON-OWNER a plain `ENABLE ROW LEVEL SECURITY` table
+    /// already binds it (FORCE is defense-in-depth, installed to match the `Shared` machinery). On a
+    /// shared server the role is a cluster role confined to its own (default-tenant) database by the
+    /// `CONNECT` grant + the non-superuser attribute — other tenants' databases `REVOKE CONNECT FROM
+    /// PUBLIC`, so it cannot reach them.
+    ///
+    /// Its sealed credential is keyed under a **distinct** key
+    /// (`rls_app_credential_workload_key`), never the superuser's; `password()` get-or-mints it,
+    /// and the serving path reads the SAME key, so the role is created with exactly the password the
+    /// runtime later connects with regardless of which side touches the key first. All DDL runs on the
+    /// DB's superuser connection (role create is cluster-level; the schema grants + the per-database
+    /// FORCE event trigger are database-local and belong there). Idempotent: this pass re-runs every
+    /// reconcile, refreshing the grants so a table a later migration creates is covered.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    async fn provision_rls_app_role(
+        &self,
+        project: &str,
+        workload: &str,
+        db: &ManagedDbSpec,
+        superuser_password: String,
+    ) -> Result<(), String> {
+        use boatramp_storage::tenant_provision::rls_app_role_name;
+        // Opt-in + Postgres-only. MySQL single-mode has no RLS (and no owner/runtime split); an
+        // un-opted single-mode DB keeps serving as the superuser exactly as today.
+        if !db.rls_session || !matches!(db.kind, ExternalSqlKind::Postgres) {
+            return Ok(());
+        }
+        let app_role = rls_app_role_name(&db.database);
+        // The app-role password under its OWN sealed key (distinct from the superuser's). The
+        // reconcile's `(project, workload)` IS the credential project + workload the serving path
+        // derives: a `Single` workload keys under `single_credential_project` + `names.workload`
+        // (the per-tenant `pg-<ident>` or the bare `pg` for the default install); the `Shared` server
+        // keys under the reserved default project + the bare `<compute>`. Either way this `/rlsapp`
+        // key matches `build_backend` / `connection_parts`.
+        let app_cred_workload = crate::tenant_sql::rls_app_credential_workload_key(workload);
+        let app_password = self
+            .creds
+            .password(project, &app_cred_workload)
+            .await
+            .map_err(|e| format!("rls app-role credential ({app_role}): {e}"))?;
+
+        // Connect to the TENANT database as the bootstrap SUPERUSER: the role create is cluster-wide,
+        // and the schema grants + the per-database FORCE-on-ENABLE event trigger are database-local,
+        // so running them all on the tenant-DB superuser connection is correct and one round-trip.
+        let admin = self.admin_backend(
+            project,
+            workload,
+            db.kind,
+            &db.database,
+            &db.user,
+            superuser_password,
+        );
+        // ONE source of truth for the app-role DDL — the SAME helper the serve-path
+        // provision-then-serve ensure runs, so the role created here (reconcile) and there (first
+        // serve) is byte-identical.
+        crate::tenant_sql::run_rls_app_role_provision_ddl(
+            &admin,
+            db.kind,
+            &app_role,
+            &app_password,
+            &db.database,
+            &db.user,
+        )
+        .await?;
+        tracing::info!(
+            database = %db.database,
+            app_role = %app_role,
+            "rls_session: provisioned a STABLE non-superuser app role (serve-as-non-superuser)"
+        );
+        Ok(())
+    }
+
+    /// INFO-1 lockdown (Postgres only): strip the shared server's OWN default database of its
+    /// `initdb`-left everyone-in-`PUBLIC`-can-connect grant and re-admit only the principals that
+    /// legitimately reach it — the bootstrap superuser, and (when the cell opts into `rls_session`)
+    /// the STABLE non-superuser app role. Called ONLY from the `Shared` arm of
+    /// [`provision_managed`](ManagedDbEnvResolver::provision_managed), AFTER
+    /// [`provision_rls_app_role`](Self::provision_rls_app_role) so the app role exists before it is
+    /// granted. Every per-tenant NON-default Shared database is already locked down by
+    /// [`provision_shared`](crate::tenant_sql); this closes the one database that path never touches
+    /// (the server's own init DB). A no-op on MySQL (no cluster-wide `PUBLIC` CONNECT default to
+    /// strip). Idempotent — the DDL re-asserts the same grants + revoke every reconcile.
+    ///
+    /// The grants/revoke run on the init SUPERUSER's connection to the server's OWN (default)
+    /// database. `GRANT`/`REVOKE … ON DATABASE` are database-level objects (cluster-visible), and the
+    /// superuser both owns the cell and — being a `rolsuper` — is unaffected by the revoke, so this
+    /// never locks out the connection it runs on.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    async fn lock_down_shared_default_connect(
+        &self,
+        project: &str,
+        workload: &str,
+        db: &ManagedDbSpec,
+        superuser_password: String,
+    ) -> Result<(), String> {
+        use boatramp_storage::tenant_provision::shared_default_db_connect_lockdown_ddl;
+        let stmts =
+            shared_default_db_connect_lockdown_ddl(db.kind, &db.database, &db.user, db.rls_session);
+        // MySQL (and any future engine without a PUBLIC-connect default) emits nothing.
+        if stmts.is_empty() {
+            return Ok(());
+        }
+        let admin = self.admin_backend(
+            project,
+            workload,
+            db.kind,
+            &db.database,
+            &db.user,
+            superuser_password,
+        );
+        for stmt in stmts {
+            admin.run_script(&stmt).await.map_err(|e| {
+                format!("shared default-db connect lockdown on {}: {e}", db.database)
+            })?;
+        }
+        tracing::info!(
+            database = %db.database,
+            rls_session = db.rls_session,
+            "shared+default: locked CONNECT down to the superuser + rls app role (REVOKE … FROM PUBLIC)"
+        );
+        Ok(())
+    }
+
     /// Resolve the launched `(project, workload)` to the [`ManagedDbSpec`] whose
     /// server-init env it needs, consulting BOTH the node-static config and — for an
     /// APPLIED (deploy-store) managed db — the per-project declaration store.
@@ -602,9 +749,71 @@ impl ManagedDbEnv {
                 // Carry the DECLARED extensions through so the post-ready provisioning pass
                 // can create the allowlisted ones (cap-req #28 B3).
                 extensions: apply_db.extensions.clone(),
+                rls_session: lowered.rls_session,
             });
         }
         None
+    }
+
+    /// The OPERATOR-FACING serving binding name(s) this `(project, workload)` backs — the keys the
+    /// serve-process's epoch-stamped SQL caches (the composite per-tenant cache + the declared-DB
+    /// resolver cache) stamp under, so [`invalidate_serving_backend`](ManagedDbEnvResolver::invalidate_serving_backend)
+    /// knows which `sql_binding_epochs` entries to bump.
+    ///
+    /// A managed workload is addressed on the serve path by the operator-chosen BINDING name (the
+    /// `[databases]` config key / the `apply` database name), NOT by the backing compute workload,
+    /// and the caches key their credential epoch by `(project, binding-name)` — exactly what the
+    /// drop/deprovision paths bump. This maps a `(project, workload)` back to those names:
+    /// - **node-static** `[databases]`: every binding whose `compute` equals `workload` (the base
+    ///   server / default-Single install) or is a `-`-separated prefix of it (a `Single` per-tenant
+    ///   `<base>-<ident>` workload), mirroring [`resolve_static`](Self::resolve_static);
+    /// - **applied** (`bramp-db-…` derived workload): the declared database whose derived workload
+    ///   matches, mirroring [`resolve_applied`](Self::resolve_applied) — the declared NAME is the
+    ///   cache key.
+    ///
+    /// Returns every match (over-bumping a sibling binding is harmless — a bump only ever forces a
+    /// re-resolve). Empty only for a workload no serving binding maps to (then there is nothing
+    /// cached to invalidate).
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    async fn serving_cache_names(&self, project: &str, workload: &str) -> Vec<String> {
+        use boatramp_storage::tenant_provision::DERIVED_MANAGED_DB_PREFIX;
+        let mut names: Vec<String> = Vec::new();
+        // Node-static bindings (the composite per-tenant cache's keys).
+        for (name, cfg) in &self.databases {
+            let Some(compute) = cfg.compute.as_deref().filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            let exact = compute == workload;
+            let per_tenant_single = matches!(cfg.tenant, crate::config::TenantIsolation::Single)
+                && workload
+                    .strip_prefix(compute)
+                    .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1);
+            if exact || per_tenant_single {
+                names.push(name.clone());
+            }
+        }
+        // Applied (declared) databases (the declared-DB resolver cache's keys). Only a derived
+        // `bramp-db-…` workload can be one, so a node-static workload pays no store read.
+        if workload.starts_with(DERIVED_MANAGED_DB_PREFIX)
+            && let Ok(declarations) = self
+                .deploy
+                .list_project_databases(ProjectRef::new(project))
+                .await
+        {
+            for apply_db in &declarations {
+                let derived = crate::managed_db_declare::derived_workload(project, &apply_db.name);
+                let lowered = crate::managed_db_declare::lower(project, apply_db);
+                let is_match = workload == derived
+                    || (matches!(lowered.tenant, crate::config::TenantIsolation::Single)
+                        && workload
+                            .strip_prefix(derived.as_str())
+                            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1));
+                if is_match && !names.contains(&apply_db.name) {
+                    names.push(apply_db.name.clone());
+                }
+            }
+        }
+        names
     }
 }
 
@@ -711,7 +920,29 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
             // here, but a declared extension on the server's OWN (default) database is still
             // created (cap-req #28 B3).
             crate::config::TenantIsolation::Shared => {
-                self.create_declared_extensions(project, workload, &db, password)
+                self.create_declared_extensions(project, workload, &db, password.clone())
+                    .await?;
+                // OPT-IN RLS for the Shared server's OWN (default-tenant) database — the reserved
+                // `default` cell. That DB is the server's init DB, owned by the bootstrap superuser
+                // with NO per-tenant owner/runtime split, so it is the SAME superuser-owned cell as a
+                // `Single` install: when `rls_session` is set, provision the STABLE non-superuser app
+                // role the default tenant's runtime is served as instead of the superuser (which
+                // bypasses RLS). Per-tenant NON-default Shared databases are NOT provisioned here —
+                // they get their own non-owner runtime role via `provision_shared` (lazy, on first
+                // resolve), and `rls_session` there is already load-bearing via that non-owner role.
+                // Default off ⇒ no role, serve-as-superuser (byte-identical to today).
+                self.provision_rls_app_role(project, workload, &db, password.clone())
+                    .await?;
+                // INFO-1 (Shared+default RLS review): the shared server's OWN default database is
+                // created by the image's `initdb`, which leaves Postgres's default
+                // everyone-in-PUBLIC-can-connect grant in place — so a stray per-tenant cluster role
+                // (a member of PUBLIC) can CONNECT to it even though every NON-default Shared database
+                // is already `REVOKE CONNECT … FROM PUBLIC`-locked by `provision_shared`. It reads
+                // nothing today (no table grants, RLS binds the non-superuser app role, PG ≥ 15 has no
+                // PUBLIC CREATE), so this is belt-and-suspenders, not a live leak. Close it by running
+                // the SAME lockdown on the default DB: re-admit the superuser (+ the rls app role when
+                // opted in), then REVOKE CONNECT FROM PUBLIC. Postgres-only; idempotent per reconcile.
+                self.lock_down_shared_default_connect(project, workload, &db, password)
                     .await
             }
             // A dedicated per-tenant (or single-install) container: ensure its declared
@@ -744,9 +975,122 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
                     return Err(format!("provision {}: {e}", db.database));
                 }
                 // The database now exists → create its declared, allowlisted extensions.
-                self.create_declared_extensions(project, workload, &db, password)
+                self.create_declared_extensions(project, workload, &db, password.clone())
+                    .await?;
+                // OPT-IN single-mode RLS (capability parity): when the binding sets
+                // `rls_session` on a dedicated-container managed Postgres, provision the STABLE
+                // non-superuser app login role the runtime is served as instead of the bootstrap
+                // superuser, so the app's own `FORCE ROW LEVEL SECURITY` actually binds. Default
+                // off ⇒ no role, serve-as-superuser (byte-identical to today). Runs HERE (the
+                // post-ready pass that produces `Provisioned`, which the serving resolver gates on),
+                // so the role exists before the serving path ever routes to the replica.
+                self.provision_rls_app_role(project, workload, &db, password)
                     .await
             }
+        }
+    }
+
+    /// Detect, on an already-[`Provisioned`](boatramp_core::compute::Readiness::Provisioned)
+    /// managed-DB replica, whether [`provision_managed`](Self::provision_managed) must be
+    /// RE-RUN — the v0.71.1 `rls_session` existing-DB adoption fix.
+    ///
+    /// Flipping `rls_session` on with a re-`apply` does NOT change the container launch spec,
+    /// so the DB replica is never relaunched and never re-enters `Starting`; the one-shot
+    /// post-ready provisioning pass that would create the STABLE non-superuser app role
+    /// therefore never re-runs, and the serving path (which now resolves the runtime to that
+    /// app role) routes to an ABSENT role and fails closed. This read-only probe recognizes
+    /// exactly that gap: `rls_session` on + Postgres (the only cell that provisions an app
+    /// role post-launch — both the `Single` arm and the `Shared` + default arm of
+    /// `provision_managed` call [`provision_rls_app_role`](Self::provision_rls_app_role)) +
+    /// the STABLE app role not yet present on the live server. When it fires,
+    /// [`advance_readiness`](boatramp_core::compute) re-runs the idempotent
+    /// `provision_managed`, which creates the role IN PLACE (connecting as the bootstrap
+    /// superuser, SAME volume) — never a volume destroy/recreate, never a base-cred rotation.
+    ///
+    /// **Fail-safe to `false`** at every uncertain step (not a managed DB, rls off / MySQL,
+    /// the superuser credential unresolvable yet, or the existence probe errors): the worst
+    /// case is we retry next tick, never a spurious reprovision. Returns `true` ONLY when the
+    /// probe ran and the app role is provably absent, so the common already-adopted DB runs
+    /// one lightweight `pg_roles` lookup per tick and the DDL is never re-run.
+    async fn needs_reprovision(
+        &self,
+        project: &str,
+        workload: &str,
+        _endpoint: &boatramp_core::compute::Endpoint,
+    ) -> bool {
+        // Not a managed database → nothing this resolver provisions.
+        let Some(db) = self.resolve_spec(project, workload).await else {
+            return false;
+        };
+        // Only the `rls_session` + Postgres opt-in provisions a role post-launch. An un-opted
+        // cell (serve-as-superuser) and every MySQL cell have no app role to be missing, so
+        // there is never anything to reconcile here — identical to the pre-fix short-circuit.
+        if !db.rls_session || !matches!(db.kind, ExternalSqlKind::Postgres) {
+            return false;
+        }
+        // The bootstrap superuser's sealed password (same key the server-init env + the
+        // readiness probe use). Unresolvable yet ⇒ not ready to reconcile; retry next tick.
+        let Ok(password) = self.creds.password(project, workload).await else {
+            return false;
+        };
+        // Read-only existence probe for the STABLE non-superuser app role, as the bootstrap
+        // superuser against the DB's OWN database (the role is cluster-scoped; any extant DB
+        // on the server would do, and `db.database` is guaranteed present post-provision).
+        // NO mutation, NO credential mint — a reprovision decision must never itself write.
+        let app_role = boatramp_storage::tenant_provision::rls_app_role_name(&db.database);
+        let admin =
+            self.admin_backend(project, workload, db.kind, &db.database, &db.user, password);
+        // The role name is a sanitized, length-capped identifier (`rls_app_role_name` →
+        // `sanitize_ident_capped`), so it carries no quote/backslash and is safe to embed in
+        // this single-quoted literal; `count(*)::int` comes back as `SqlValue::Integer`.
+        let sql = format!(
+            "SELECT count(*)::int FROM pg_roles WHERE rolname = '{}'",
+            app_role
+        );
+        match admin.run_query(&sql).await {
+            // `0` ⇒ the app role is absent: the rls_session opt-in was adopted AFTER this cell
+            // was first provisioned (rls-off), so the role was never created → reprovision.
+            Ok(rows) => matches!(
+                rows.rows.into_iter().flatten().next(),
+                Some(boatramp_core::sql::SqlValue::Integer(0))
+            ),
+            // Probe error ⇒ fail safe: do not force a reprovision; retry next tick.
+            Err(_) => false,
+        }
+    }
+
+    /// Invalidate the serve-process's cached serving backend for this managed DB (b1 — engage
+    /// `rls_session` live). [`advance_readiness`](boatramp_core::compute) calls this ONLY after a
+    /// successful adoption reprovision (the app role is now present), so the next request rebuilds
+    /// the serving backend onto the restricted non-superuser app role instead of continuing to
+    /// serve on the warm bootstrap-superuser backend built when the cell was rls-off.
+    ///
+    /// Bumps the monotonic `sql_binding_epochs` generation for every operator-facing binding this
+    /// `(project, workload)` backs (see [`serving_cache_names`](Self::serving_cache_names)) — the
+    /// SAME keys the composite per-tenant cache + the declared-DB resolver stamp, and the SAME keys
+    /// the managed-DB drop / tenant deprovision paths bump. A bump can only force a re-resolve (it
+    /// never serves a staler credential), so it is safe + fail-closed: the rebuild resolves the app
+    /// role (an rls-on cell never falls back to the superuser), and this never fails the reconcile.
+    async fn invalidate_serving_backend(&self, project: &str, workload: &str) {
+        let names = self.serving_cache_names(project, workload).await;
+        if names.is_empty() {
+            tracing::debug!(
+                %project,
+                %workload,
+                "rls_session adoption: no serving binding maps to this workload — nothing cached \
+                 to invalidate"
+            );
+            return;
+        }
+        for name in names {
+            boatramp_core::sql::sql_binding_epochs().bump(project, &name);
+            tracing::info!(
+                %project,
+                binding = %name,
+                %workload,
+                "rls_session adopted live: invalidated the cached serving backend — the next \
+                 request rebuilds it as the non-superuser app role (rls engaged, no restart)"
+            );
         }
     }
 
@@ -1284,6 +1628,7 @@ async fn register_shared_server(
         active: spec_id,
         replicas: 1,
         placement: PlacementConstraints::default(),
+        priority: Default::default(),
     };
     match deploy.set_compute_workload(ProjectRef::DEFAULT, &wl).await {
         Ok(()) => tracing::info!(
@@ -3385,6 +3730,7 @@ mod tests {
             active: "0".repeat(64),
             replicas: 1,
             placement: Default::default(),
+            priority: Default::default(),
         };
         deploy
             .set_compute_workload(boatramp_core::project::ProjectRef::new(project), &wl)
@@ -3730,30 +4076,10 @@ mod tests {
     /// Build a minimal `Single`/`Project` managed-pg [`ApplyDatabase`] (what `boatramp
     /// apply`'s `databases:` block lowers to) for the applied-db resolve tests.
     fn applied_pg(name: &str) -> boatramp_core::compute::ApplyDatabase {
-        use boatramp_core::compute::{
-            ApplyDatabase, ApplyDatabaseKind, ApplyDatabaseScope, ApplyDatabaseSize,
-            ApplyDatabaseTenant,
-        };
-        ApplyDatabase {
-            name: name.to_string(),
-            kind: ApplyDatabaseKind::Postgres,
-            version: None,
-            extensions: vec![],
-            size: ApplyDatabaseSize::Small,
-            tenant: ApplyDatabaseTenant::Single,
-            tenant_scope: ApplyDatabaseScope::Project,
-            read_only: false,
-            rls_session: false,
-            tenant_guc: None,
-            session_guc: None,
-            tenant_all_marker: None,
-            pool_max: None,
-            connect_timeout_secs: None,
-            startup_grace_secs: None,
-            readiness_gate: Default::default(),
-            delta_capture: false,
-            restart_policy: Default::default(),
-        }
+        use boatramp_core::compute::{ApplyDatabase, ApplyDatabaseKind};
+        // A minimal `Single`/`Project` managed-pg DB — every optional knob at its default,
+        // so this is exactly `new(name, kind)`.
+        ApplyDatabase::new(name.to_string(), ApplyDatabaseKind::Postgres)
     }
 
     /// THE TURNKEY RECOVERY GATE — `APPLIED-DB SERVER-INIT ENV RESOLVED`.
@@ -3932,6 +4258,60 @@ mod tests {
         );
     }
 
+    /// b1 (engage rls live): `serving_cache_names` maps a `(project, workload)` back to the
+    /// OPERATOR-FACING binding name(s) the serve-process's SQL caches stamp their epoch under — the
+    /// keys `invalidate_serving_backend` bumps. A node-static binding's compute matched EXACTLY (the
+    /// base server / default-Single install) OR as a `-`-prefix base (a `Single` per-tenant
+    /// `<base>-<ident>` workload); a workload no binding maps to yields nothing (nothing cached).
+    #[tokio::test]
+    async fn serving_cache_names_maps_workload_to_static_binding_names() {
+        use crate::config::TenantIsolation;
+
+        let mut analytics = db("postgres", Some("pg"), "", None);
+        analytics.tenant = TenantIsolation::Single;
+        let mut metrics = db("postgres", Some("pgx"), "", None);
+        metrics.tenant = TenantIsolation::Single;
+
+        let mut dbs = BTreeMap::new();
+        dbs.insert("analytics".to_string(), analytics);
+        dbs.insert("metrics".to_string(), metrics);
+
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let creds = ManagedSqlCredentials::new(kv, Arc::new(ReverseEnvelope));
+        let env = ManagedDbEnv::from_config(
+            &dbs,
+            creds,
+            ManagedDbPrivilege::default(),
+            DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new())),
+            std::collections::BTreeSet::new(),
+        );
+
+        // Exact compute match (the base server / default-Single install) → the binding name.
+        assert_eq!(
+            env.serving_cache_names("acme", "pg").await,
+            vec!["analytics".to_string()],
+            "the base workload maps to exactly its binding name"
+        );
+        // A `Single` per-tenant `<base>-<ident>` workload maps back to the base binding — and NOT to
+        // the unrelated `pgx`/`metrics` binding.
+        let per_tenant = env.serving_cache_names("acme", "pg-acme").await;
+        assert!(
+            per_tenant.contains(&"analytics".to_string()),
+            "a Single per-tenant `<base>-<ident>` workload maps to its base binding: {per_tenant:?}"
+        );
+        assert!(
+            !per_tenant.contains(&"metrics".to_string()),
+            "an unrelated binding must NOT be bumped: {per_tenant:?}"
+        );
+        // A workload no static binding maps to (and not a `bramp-db-…` applied one) → nothing.
+        assert!(
+            env.serving_cache_names("acme", "unrelated")
+                .await
+                .is_empty(),
+            "a workload no serving binding maps to has nothing cached to invalidate"
+        );
+    }
+
     // --- cap-req #28 B3: declared-extension auto-creation (owner-gated) ---
 
     fn env_with_allowlist(trusted: &[&str]) -> ManagedDbEnv {
@@ -3953,6 +4333,7 @@ mod tests {
             user: "app".into(),
             tenant: crate::config::TenantIsolation::Single,
             extensions: extensions.iter().map(|s| (*s).to_string()).collect(),
+            rls_session: false,
         }
     }
 
@@ -3996,6 +4377,7 @@ mod tests {
             user: "app".into(),
             tenant: crate::config::TenantIsolation::Single,
             extensions: vec!["vector".to_string()],
+            rls_session: false,
         };
         assert!(
             env.create_declared_extensions("default", "bramp-db-x", &spec, "pw".into())
@@ -4050,19 +4432,10 @@ mod tests {
     ) -> boatramp_core::compute::ObservedInstance {
         use boatramp_core::compute::{Endpoint, InstanceHandle, Scheme};
         boatramp_core::compute::ObservedInstance {
-            handle: InstanceHandle {
-                project: "default".into(),
-                workload: workload.into(),
-                replica,
-                backend_ref: String::new(),
-            },
+            handle: InstanceHandle::new("default".into(), workload.into(), replica, String::new()),
             node: 0,
             backend: "fake".into(),
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: host.into(),
-                port,
-            },
+            endpoint: Endpoint::new(Scheme::Http, host.into(), port),
             region: None,
             healthy,
             started_at: None,
@@ -4254,6 +4627,7 @@ mod tests {
             active: "operatorspec".to_string(),
             replicas: 3,
             placement: PlacementConstraints::default(),
+            priority: Default::default(),
         };
         deploy.set_compute_workload(p, &operator).await.unwrap();
         auto_register_managed_db_workloads(&deploy, &dbs).await;

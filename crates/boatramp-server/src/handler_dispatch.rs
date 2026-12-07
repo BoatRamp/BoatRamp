@@ -7,6 +7,18 @@
 
 use super::*;
 
+/// The host-set request header carrying a plain handler's VERIFIED caller identity for the opt-in
+/// [`HandlerConfig::verify_caller`](boatramp_core::config::HandlerConfig::verify_caller) path: the
+/// verified JWT claims (every claim from the verified token, incl. `sub`) as compact JSON. The host
+/// is the SOLE writer platform-wide — any client/guest-supplied value is stripped at the
+/// dispatch entry (for EVERY handler, opting in or not) AND at the invoke-request builders
+/// ([`crate::function_runtime`] `prepare_invoke_request` / `build_internal_request`), so a guest can
+/// trust it iff its route declared `verify_caller`. Lowercase + valid, so
+/// [`HeaderName::from_static`] never panics on it. Mirrors the stream lane's
+/// `x-boatramp-stream-principal` precedent.
+#[cfg(feature = "handlers")]
+pub(crate) const VERIFIED_CLAIMS_HEADER: &str = "x-boatramp-verified-claims";
+
 /// Dispatch a matched handler: load its component blob, build the site's
 /// granted bindings, run it on the engine, and adapt the response back to axum.
 #[cfg(feature = "handlers")]
@@ -50,6 +62,12 @@ pub(super) async fn dispatch_handler(
     // *before* the URI rewrite drops the public host context. This is the only
     // request mutation the host makes beyond the URI; no application semantics.
     set_forwarded_headers(&mut request, client_ip);
+    // Strip any client-supplied spoof of the host-verified-claims header BEFORE anything downstream
+    // can observe it. The host is the sole writer of `x-boatramp-verified-claims` (the opt-in
+    // `verify_caller` path below sets it only after FULL verification); removing it unconditionally
+    // here — for every handler, opting in or not — guarantees a plain handler that does NOT opt in
+    // can never be handed a forged caller identity, and that the opt-in set below always wins.
+    request.headers_mut().remove(VERIFIED_CLAIMS_HEADER);
     // The guest sees the *site-relative* path via a well-formed absolute URI
     // (wasi:http needs scheme + authority); the public `/_sites/<site>/…` prefix
     // and host routing are the server's concern, not the handler's.
@@ -117,6 +135,26 @@ pub(super) async fn dispatch_handler(
         .as_ref()
         .filter(|g| g.enabled && is_graphql_endpoint(g))
     {
+        // CORS preflight for the graphql endpoint: the subscription path below is served by the
+        // HOST (graphql-sse), with no guest in the loop to emit `Access-Control-*`, so a browser
+        // preflight to a cross-origin `/graphql` would otherwise fall through to the handler
+        // component (and typically 404/405). Answer it HERE when the site declares a
+        // `cors_allowed_origins` allowlist (empty ⇒ not short-circuited, so the same-origin
+        // default stays byte-for-byte unchanged) — reusing the exact control-plane allowlist
+        // machinery the native-stream preflight uses (`cors_preflight_response`).
+        if request.method() == Method::OPTIONS
+            && !gql.cors_allowed_origins.is_empty()
+            && request
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+        {
+            return cors_preflight_response(
+                &gql.cors_allowed_origins,
+                request.headers(),
+                CORS_STREAM_ALLOW_METHODS,
+                gql.cors_allow_credentials,
+            );
+        }
         // GraphiQL explorer: a browser GET (Accept: text/html) gets the IDE, which posts
         // queries back to the same URL.
         if gql.graphiql && request.method() == Method::GET {
@@ -145,6 +183,12 @@ pub(super) async fn dispatch_handler(
             });
             if !is_upload {
                 let (parts, body) = request.into_parts();
+                // Capture the CORS-allowlisted origin (if any) BEFORE the body is consumed below,
+                // mirroring the native-stream serving path: a subscription opened by this request
+                // is served by the host as a long-lived graphql-sse response, which (below) echoes
+                // `Access-Control-Allow-Origin` for it. `None` (empty allowlist, or a
+                // non-allowlisted/absent origin) ⇒ no CORS headers (unchanged).
+                let cors_origin = cors_matched_origin(&gql.cors_allowed_origins, &parts.headers);
                 // Buffer up to the cap regardless of Content-Length; a body over the cap
                 // is refused (a GraphQL request is small, and an unbounded body must not
                 // slip past the guard). `to_bytes` also enforces the cap, so this can
@@ -231,6 +275,84 @@ pub(super) async fn dispatch_handler(
                         .query()
                         .and_then(|q| query_value(q, "handle"))
                         .map(str::to_string);
+                    // PLAN-run-streaming P3 (D2 Option A) — GraphQL run-attach subscription: when the
+                    // subscription's root field is one of the site's declared `run_subscriptions`
+                    // fields, ATTACH to a durable RUN by id (the guest resolver minted + handed out the
+                    // id; boatramp carries the run's events) instead of fanning out a messaging topic.
+                    // Checked BEFORE the topic path so a run field never falls through to a topic named
+                    // after it. OFF-by-default (the `run-streaming` feature + the node posture
+                    // `allow_guest_run_streaming`). boatramp stays GraphQL-AWARE, not an engine: it
+                    // never executes the resolver — it only carries the run's events for the presented
+                    // id, confined by the subscriber's resolved tenant scope.
+                    #[cfg(feature = "run-streaming")]
+                    if let Some(binding) = graphql_subscription::subscription_run_binding(
+                        query,
+                        &gql.run_subscriptions,
+                        &variables,
+                    ) {
+                        use graphql_subscription::RunSubscription;
+                        // Posture gate FIRST (cheap, before any tenant resolution): a run-attach field
+                        // is REFUSED when the node posture is off — never served, never a topic fallthrough.
+                        if !inner.engine.allow_run_streaming() {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                "run streaming is not enabled on this node \
+                                 (allow_guest_run_streaming is off)\n",
+                            )
+                                .into_response();
+                        }
+                        let run_id = match binding {
+                            RunSubscription::Attach(id) => id,
+                            // A declared run field with no usable run id is a malformed subscription.
+                            RunSubscription::MissingRunId => {
+                                return graphql_guard::error_response(
+                                    "a run-attach subscription requires an `id` (or `runId`) run-id \
+                                     argument (a string literal or a bound $variable)",
+                                );
+                            }
+                        };
+                        // The subscriber's tenancy scope, fail-closed EXACTLY like the guest `run.create`
+                        // door (`run_grant_scope`): a subscription can NEVER attach a run outside its own
+                        // tenant, and an untenanted subscription under a multi-tenant posture is refused.
+                        let run_scope = match resolve_run_subscription_scope(
+                            inner,
+                            project,
+                            handler,
+                            site_handlers,
+                            bearer.as_deref(),
+                            domain_context.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(Some(s)) => s,
+                            Ok(None) => {
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    "run refused: no resolved tenant under a multi-tenant posture (an \
+                                     untenanted run would share the per-project scope across tenants)\n",
+                                )
+                                    .into_response();
+                            }
+                            Err(resp) => return resp,
+                        };
+                        // Resume cursor: the `Last-Event-ID` header (the SSE `id:` = the run `seq` a
+                        // reconnecting EventSource echoes back) parsed as the engine's `after_seq`.
+                        let after_seq = parts
+                            .headers
+                            .get("last-event-id")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        let mut response = crate::stream::serve_graphql_run_subscription(
+                            inner, project, &run_scope, &run_id, after_seq, client_ip,
+                        )
+                        .await;
+                        cors_apply_actual(
+                            &mut response,
+                            cors_origin.as_deref(),
+                            gql.cors_allow_credentials,
+                        );
+                        return response;
+                    }
                     // GraphQL subscription: serve it as a graphql-sse event stream,
                     // deriving the messaging topic from the subscription's root field. A
                     // producer (a mutation, a function) publishes each execution result to
@@ -262,7 +384,7 @@ pub(super) async fn dispatch_handler(
                                 .get("last-event-id")
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_string);
-                            return crate::stream::serve_graphql_subscription(
+                            let mut response = crate::stream::serve_graphql_subscription(
                                 inner,
                                 project,
                                 site,
@@ -273,6 +395,12 @@ pub(super) async fn dispatch_handler(
                                 preview,
                             )
                             .await;
+                            cors_apply_actual(
+                                &mut response,
+                                cors_origin.as_deref(),
+                                gql.cors_allow_credentials,
+                            );
+                            return response;
                         }
                     }
                     // Both server-side GraphQL paths (the federation gateway and the data
@@ -488,6 +616,19 @@ pub(super) async fn dispatch_handler(
         .query()
         .and_then(|q| query_value(q, "handle"))
         .map(str::to_string);
+    // Opt-in host-verified caller (`verify_caller`): when this route declares a verifier, the host
+    // verifies the inbound bearer (the SAME app-bearer verifier the data connector + scoped streams
+    // use) and FORWARDS the verified claims (`sub` + scalars) to the guest as the host-set
+    // `x-boatramp-verified-claims` header — rejecting a missing/invalid/expired/wrong-issuer/forged
+    // token with 401 BEFORE the guest runs (fail-closed, matching the stream lane), and before the
+    // expensive bindings build below. A route that does NOT opt in is unchanged: the guest still
+    // receives the raw bearer (the unconditional spoof-strip above is then the only mutation).
+    if let Some(verify_cfg) = handler.verify_caller.as_ref()
+        && let Err(resp) =
+            verify_and_forward_caller(inner.env_source(), verify_cfg, &mut request).await
+    {
+        return resp;
+    }
     // Ask B: per-COMPONENT serve-admission. Acquire a permit (keyed by component hash) BEFORE the
     // expensive `build_bindings` + instantiate + serve-to-head region and hold it until this function
     // returns the head (the body then streams on its own task, not holding the permit). So at most
@@ -580,6 +721,14 @@ pub(super) async fn dispatch_handler(
         headers: request.headers().clone(),
         path: Some(request.uri().path().to_owned()),
     };
+    // PLAN-egress-runtime-authz (#12): UNION this handler's runtime-editable egress overlay (keyed by
+    // its `route`, set via the authenticated `put_site_config` PUT — host-authoritative, never
+    // guest-supplied) onto its DEPLOY-time static allowlist BEFORE it feeds the UNCHANGED dial-time
+    // gate. Additive-only — widens WHICH global host:ports are reachable; it does NOT grant
+    // `wasi:sockets`, flip posture, or relax the `is_global_ip` SSRF floor. Empty overlay ⇒
+    // byte-identical to `handler.egress_allowlist`.
+    let effective_egress =
+        site_handlers.effective_egress_allowlist(&handler.route, &handler.egress_allowlist);
     let bindings = match build_bindings(
         inner,
         boatramp_core::project::ProjectRef::new(project),
@@ -597,10 +746,15 @@ pub(super) async fn dispatch_handler(
         &handler.upload_containers,
         // Per-component plain-`wasi:blobstore` container allowlist (host-enforced tenant confinement).
         &handler.blobstore_containers,
-        // Per-handler outbound-TCP allowlist for the gated `wasi:sockets` capability: empty ⇒ deny-all.
-        &handler.egress_allowlist,
+        // Per-handler outbound-TCP allowlist (gated `wasi:sockets`): the DEPLOY slice unioned with the
+        // runtime egress overlay for this route (#12); empty ⇒ deny-all.
+        &effective_egress,
+        // Per-handler DYNAMIC egress host allowlist for the runtime-resolved-host dial (BR-REQ-2).
+        &handler.dynamic_egress_hosts,
         // Per-handler `dns-publish` writable-zone allowlist (cap-req #24 WS3): empty ⇒ deny-all.
         &handler.dns_publish_zones,
+        // Per-handler runtime-registerable zone-root allowlist (cap-req #31): empty ⇒ deny-all.
+        &handler.dynamic_dns_zones,
         // Per-handler `dns-publish` NS-target allowlist (MEDIUM-3): empty ⇒ deny-all under `allowlist`.
         &handler.dns_publish_ns_targets,
         // Per-guest secret allowlist (task #492): empty ⇒ the whole site pool, else only these keys.
@@ -654,6 +808,20 @@ pub(super) async fn dispatch_handler(
             return handler_unavailable();
         }
     };
+    // PLAN-egress-runtime-authz (#12, Surface 2): attach the guest `egress-register` self-register
+    // binding when granted, BAKED to `handler.route` — the SAME per-workload key `effective_egress`
+    // above unioned (one source ⇒ the self-register write and the dial read cannot drift). The host
+    // supplies the key; the guest sets only its own workload's overlay.
+    #[cfg(feature = "egress-register")]
+    let bindings = crate::egress_register::maybe_attach(
+        bindings,
+        inner,
+        boatramp_core::project::ProjectRef::new(project),
+        site,
+        &handler.route,
+        &handler.imports,
+        &site_handlers.allow_imports,
+    );
     // `bindings_us` = auth (JWKS/bearer verify) + tenancy-resolve + binding construction — there is no
     // standalone auth phase on the plain path; it all happens inside `build_bindings`.
     let bindings_us = t_bindings.elapsed().as_micros() as u64;
@@ -1008,6 +1176,56 @@ async fn resolve_gateway_caller_facts(
         .is_some_and(boatramp_handlers::HostTenancy::pass_unresolved);
     let facts = resolved.map(|h| h.facts().to_vec()).unwrap_or_default();
     Ok((facts, caller_pass))
+}
+
+/// Resolve the tenancy SCOPE a GraphQL run-attach subscription (PLAN-run-streaming P3) attaches
+/// under, fail-closed EXACTLY like the guest `run.create` door — so the subscription addresses the
+/// IDENTICAL keyspace the guest created the run in, and can NEVER attach a run outside its own tenant.
+///
+/// Resolves the subscriber's OWN-tenant from the request bearer under the effective `/graphql` tenancy
+/// declaration (the SAME [`resolve_gateway_caller_facts`] path the gateway/data-connector use, and the
+/// SAME [`resolved_tenant_string`](super::function_runtime::resolved_tenant_string) the guest-door run
+/// grant reads), then applies [`run_grant_scope`](boatramp_core::run::run_grant_scope) with the SAME
+/// `multi_tenant` notion `build_bindings` uses for the run grant (a scoping tenancy on the handler/site,
+/// or any resolved own-tenant). Returns `Ok(Some(scope))` to attach, `Ok(None)` to REFUSE (an
+/// untenanted subscription under a multi-tenant posture would collapse into the shared per-project
+/// scope), or `Err(response)` on a tenancy-declaration error.
+#[cfg(feature = "run-streaming")]
+async fn resolve_run_subscription_scope(
+    inner: &HandlerRuntimeInner,
+    project: &str,
+    handler: &boatramp_core::config::HandlerConfig,
+    site_handlers: &boatramp_core::config::HandlersSiteConfig,
+    bearer: Option<&str>,
+    domain_context: Option<&str>,
+) -> std::result::Result<Option<String>, Response> {
+    let (facts, _pass) = resolve_gateway_caller_facts(
+        inner,
+        project,
+        handler,
+        site_handlers,
+        bearer,
+        domain_context,
+    )
+    .await?;
+    let resolved_tenant = super::function_runtime::resolved_tenant_string(&facts);
+    // The SAME `multi_tenant` notion `build_bindings` uses for the run grant: a SCOPING tenancy on the
+    // handler or site (`Scoped`/`Target`) OR any resolved own-tenant makes the site multi-tenant (so an
+    // untenanted run is refused rather than collapsed into `u`). A plain single-tenant/dev site with no
+    // scoping declaration keeps the safe `u` scope.
+    let multi_tenant = {
+        use boatramp_core::tenancy::Tenancy;
+        let scoping = |t: Option<&Tenancy>| {
+            matches!(t, Some(Tenancy::Scoped { .. } | Tenancy::Target { .. }))
+        };
+        scoping(handler.tenancy.as_ref())
+            || scoping(site_handlers.tenancy.as_ref())
+            || !facts.is_empty()
+    };
+    Ok(boatramp_core::run::run_grant_scope(
+        multi_tenant,
+        resolved_tenant.as_deref(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)] // host-trusted inputs threaded from dispatch; grouping them into a struct would only obscure the plumbing
@@ -1580,6 +1798,95 @@ pub(super) fn set_forwarded_headers(request: &mut Request, client_ip: IpAddr) {
             HeaderValue::from_static("http"),
         );
     }
+}
+
+/// Opt-in host-verified caller: verify the request's `Authorization` bearer against `cfg` (the SAME
+/// app-bearer verifier the GraphQL data connector + scoped streams use —
+/// [`crate::graphql_data::token::verified_claims`]) and, on success, FORWARD the verified claims
+/// (every claim from the verified token, incl. `sub`) to the guest as the host-set
+/// `x-boatramp-verified-claims` request header (compact JSON). Fail-closed, matching the stream lane
+/// ([`verify_stream_bearer`]): a MISSING /
+/// INVALID / EXPIRED / WRONG-ISSUER / FORGED bearer → `Err(401)` so the dispatcher rejects the
+/// request BEFORE the guest runs. The host is the sole writer of the header — this re-strips any
+/// client-supplied value first (defense-in-depth over the unconditional strip at dispatch entry), so
+/// it can never be spoofed. Needs the `oidc` feature (for `jsonwebtoken`, like the data connector
+/// and the stream path); without it a declared verifier fails CLOSED (`503`) rather than forwarding
+/// an unverified identity.
+#[cfg(all(feature = "handlers", feature = "oidc"))]
+async fn verify_and_forward_caller(
+    env_source: &dyn boatramp_core::env::EnvSource,
+    cfg: &boatramp_core::config::HandlerGraphqlTokenClaims,
+    request: &mut Request,
+) -> Result<(), Response> {
+    // Never trust a client-supplied value, even though dispatch entry already stripped it.
+    request.headers_mut().remove(VERIFIED_CLAIMS_HEADER);
+    let bearer = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::to_string);
+    // A declared verifier with no bearer fails closed (the route opted into REQUIRING a verified
+    // caller) — the stream lane's `stream requires a bearer token` 401 analog.
+    let Some(bearer) = bearer else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "this route requires a verified caller bearer token\n",
+        )
+            .into_response());
+    };
+    let Some(claims) = crate::graphql_data::token::verified_claims(cfg, &bearer, env_source).await
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "caller bearer token did not verify\n",
+        )
+            .into_response());
+    };
+    // Compact JSON of the verified claims (`sub` + scalars). Built via `from_bytes` so a UTF-8 claim
+    // value (bytes 0x80–0xFF) survives; serde escapes every control char, so the only reject path is
+    // a pathological raw DEL (0x7F) in a claim — which fails CLOSED here (500, guest never runs)
+    // rather than forwarding a malformed header.
+    let json = match serde_json::to_vec(&claims) {
+        Ok(j) => j,
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not encode verified caller claims\n",
+            )
+                .into_response());
+        }
+    };
+    let Ok(value) = HeaderValue::from_bytes(&json) else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "verified caller claims are not a valid header value\n",
+        )
+            .into_response());
+    };
+    request
+        .headers_mut()
+        .insert(HeaderName::from_static(VERIFIED_CLAIMS_HEADER), value);
+    Ok(())
+}
+
+/// Without the `oidc` feature there is no bearer verifier, so a declared `verify_caller` fails CLOSED
+/// (`503`) rather than forwarding an unverified identity — mirroring the stream lane's
+/// `verify_stream_bearer` non-`oidc` arm.
+#[cfg(all(feature = "handlers", not(feature = "oidc")))]
+async fn verify_and_forward_caller(
+    _env_source: &dyn boatramp_core::env::EnvSource,
+    _cfg: &boatramp_core::config::HandlerGraphqlTokenClaims,
+    _request: &mut Request,
+) -> Result<(), Response> {
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "verify_caller requires the `oidc` feature for bearer verification\n",
+    )
+        .into_response())
 }
 
 /// Rewrite a request's URI to an absolute `http://{authority}{site-relative
@@ -2308,6 +2615,13 @@ pub(super) async fn build_bindings(
     // `wasi:sockets` is granted (declared import + site allow); the engine's `socket_addr_check` then
     // enforces it connect-only + SSRF-floored, and ONLY when the node posture allows TCP egress.
     egress_allowlist: &[String],
+    // Per-component DYNAMIC egress host allowlist for the host-mediated `tcp-egress` runtime-resolved-
+    // host dial (BR-REQ-2): `host-glob:port` entries whose NAME a guest-supplied `connect-tls` host is
+    // matched against at runtime. Empty ⇒ deny-all (the runtime-host path is unavailable). Attached to
+    // the bindings ONLY when the host-mediated `tcp-egress` capability (the `wasi:sockets` grant) is
+    // granted; the engine then enforces it HTTPS-only + SSRF-floored + DNS-rebind-choked, and ONLY when
+    // the node posture `allow_guest_dynamic_egress` is on. Host config on the deploy record.
+    dynamic_egress_hosts: &[String],
     // Per-component writable-zone allowlist for the gated `dns-publish` capability (cap-req #24 WS3):
     // the authorized zone-suffix globs this component may WRITE DNS records under (own name only,
     // never the rdata target). Empty ⇒ deny-all (least-privilege). The binding is attached ONLY when
@@ -2317,6 +2631,11 @@ pub(super) async fn build_bindings(
     // `handlers`-on/`dns-publish`-off build.
     #[cfg_attr(not(feature = "dns-publish"), allow(unused_variables))]
     dns_publish_zones: &[String],
+    // Per-component runtime-registerable zone-root allowlist for the RUNTIME per-tenant `dns-publish`
+    // credential path (cap-req #31): the zone-root globs a guest may register its OWN sealed credential
+    // for. Empty ⇒ deny-all. Consumed only under the `dns-publish` feature (the attach below).
+    #[cfg_attr(not(feature = "dns-publish"), allow(unused_variables))]
+    dynamic_dns_zones: &[String],
     // Per-component approved NS-target allowlist for a sub-zone `NS` delegation (Security review
     // MEDIUM-3, cap-req #24): the authorized nameserver targets this component's sub-zone NS may
     // delegate to, consulted by the host ONLY under the `allowlist` NS posture (`guest_dns_publish_ns`).
@@ -2757,19 +3076,24 @@ pub(super) async fn build_bindings(
     // (`handler_caller_tenant` non-empty). The resolved own tenant is
     // `resolved_tenant_string(&handler_caller_tenant)` (the OWN-`Tenant` axis only; `None` for a
     // target/anon/unscoped invocation ⇒ `{tenant}` entries fail closed).
-    if granted("wasi:blobstore") {
+    // Multi-tenant posture (Security MEDIUM-1), computed ONCE here and shared by the `wasi:blobstore`
+    // and `run` grants below (both deny-default when the site is multi-tenant but no own-tenant
+    // resolved). Only a SCOPING tenancy (`Scoped`/`Target`) makes the site multi-tenant; an explicit
+    // `Tenancy::Disabled` is deliberate single-tenant — `Some(..)` but NOT multi-tenant (so the
+    // deny-default must not fire for a Disabled guest) — and `!handler_caller_tenant.is_empty()` stays
+    // false under Disabled (it resolves to no facts). A confining `HostTenancy`
+    // (`handler_caller_tenant` non-empty) also makes it multi-tenant.
+    let multi_tenant = {
         use boatramp_core::tenancy::Tenancy;
-        let max_blob = inner.max_blob_bytes.get().copied().unwrap_or(0);
-        // Security MEDIUM-1: only a SCOPING tenancy (`Scoped`/`Target`) makes the site multi-tenant.
-        // An explicit `Tenancy::Disabled` is deliberate single-tenant — `Some(..)` but NOT multi-tenant
-        // (so the deny-default must not fire for a Disabled blob guest). `!handler_caller_tenant`
-        // -`.is_empty()` stays false under Disabled (it resolves to no facts).
         let scoping = |t: Option<&Tenancy>| {
             matches!(t, Some(Tenancy::Scoped { .. } | Tenancy::Target { .. }))
         };
-        let multi_tenant = scoping(handler_tenancy)
+        scoping(handler_tenancy)
             || scoping(site_handlers.tenancy.as_ref())
-            || !handler_caller_tenant.is_empty();
+            || !handler_caller_tenant.is_empty()
+    };
+    if granted("wasi:blobstore") {
+        let max_blob = inner.max_blob_bytes.get().copied().unwrap_or(0);
         // UX (C4): a multi-tenant site that grants `wasi:blobstore` without declaring an allowlist
         // will DENY every container op — surface it loudly at bind so operators find affected
         // handlers, naming the one-line remedy.
@@ -2876,6 +3200,48 @@ pub(super) async fn build_bindings(
             stats_topics.to_vec(),
             resolved_tenant,
         );
+    }
+    // The durable RUN capability (PLAN-run-streaming P1): a granted guest creates / emits-to /
+    // attaches-to / cancels a correlation-scoped, resumable run on the v0.74 consumer-delivery core.
+    // The engine is BAKED with this invocation's project + resolved-OWN-tenant scope (the guest names
+    // neither — it supplies only a `run-id`), so a run is reachable ONLY by its own tenant: a `run-id`
+    // from tenant A composes a DIFFERENT (B-scoped) key that does not exist. Deny-by-default: needs the
+    // `run` import ∩ the site allowlist AND the messaging substrate; the node posture
+    // `allow_guest_run_streaming` is the final gate (applied at link). The `seq` allocator + per-run
+    // state live in the control-plane KV (`inner.kv`); the retained event log lives in the messaging
+    // substrate.
+    //
+    // Security #2 + #5 (fail-closed tenancy): `run_grant_scope` screens the resolved own-tenant as a
+    // clean key segment (an unscreenable tenant ⇒ no-resolved-tenant) and, under a MULTI-TENANT
+    // posture, REFUSES an untenanted run (`None` scope) — otherwise every untenanted class (anonymous,
+    // a capability FUNNEL with a `TargetTenant` but no own `Tenant`, cron/system, empty-tenant) would
+    // collapse into the SHARED per-project `u` scope, a cross-tenant reach. On a refusal we do NOT bake
+    // the run binding, so every run op fails `access-denied`. Single-tenant / dev keeps `u` (safe).
+    #[cfg(feature = "run-streaming")]
+    if granted("run")
+        && let Some(messaging) = &inner.messaging
+    {
+        let resolved_tenant =
+            super::function_runtime::resolved_tenant_string(&handler_caller_tenant);
+        match boatramp_core::run::run_grant_scope(multi_tenant, resolved_tenant.as_deref()) {
+            Some(run_scope) => {
+                let engine = crate::RunEngine::new(
+                    messaging.clone(),
+                    inner.kv.clone(),
+                    project.as_str(),
+                    run_scope,
+                );
+                bindings = bindings.with_run(std::sync::Arc::new(crate::RunStoreImpl::new(engine)));
+            }
+            None => {
+                tracing::warn!(
+                    project = %project.as_str(),
+                    site,
+                    "refusing the run capability for an untenanted invocation under a multi-tenant \
+                     posture (an untenanted run would share the per-project `u` scope across tenants)"
+                );
+            }
+        }
     }
     // The per-tenant sealed-secret capability (task #493): read/write secrets sealed to THIS
     // invocation's resolved OWN-tenant. Two INDEPENDENT rights — `tenant-secrets:read` (get/list)
@@ -3170,10 +3536,11 @@ pub(super) async fn build_bindings(
     // store zero times per serve.
     let no_secret_cfg;
     let effective_site_handlers = if no_secrets {
-        no_secret_cfg = boatramp_core::config::HandlersSiteConfig {
-            secrets: std::collections::BTreeMap::new(),
-            ..site_handlers.clone()
-        };
+        // `HandlersSiteConfig` is `#[non_exhaustive]` (v0.75.0 seal): a cross-crate functional-update
+        // literal is forbidden, so clone the site config and clear its secret pool by assignment.
+        let mut c = site_handlers.clone();
+        c.secrets = std::collections::BTreeMap::new();
+        no_secret_cfg = c;
         &no_secret_cfg
     } else {
         site_handlers
@@ -3199,6 +3566,13 @@ pub(super) async fn build_bindings(
     // reaches nothing unless the node posture `allow_guest_tcp_egress` is on (enforced in the engine).
     if granted("wasi:sockets") && !egress_allowlist.is_empty() {
         bindings = bindings.with_egress_allowlist(egress_allowlist.to_vec());
+    }
+    // Attach the DYNAMIC egress host allowlist (BR-REQ-2) under the SAME host-mediated `tcp-egress`
+    // grant (the `wasi:sockets` grant — "no new grant kind"). Deny-by-default: ungranted or empty ⇒
+    // the runtime-host path stays deny-all; even granted + non-empty reaches nothing unless the node
+    // posture `allow_guest_dynamic_egress` is on (enforced HTTPS-only + SSRF-floored in the engine).
+    if granted("wasi:sockets") && !dynamic_egress_hosts.is_empty() {
+        bindings = bindings.with_dynamic_egress_hosts(dynamic_egress_hosts.to_vec());
     }
     // Host-side DNS resolver (mailroom cap-req #20/#21, the resolver half of the egress story): attach
     // the shared hickory resolver ONLY when the component is granted `dns-resolve`. This is the SAME
@@ -3227,7 +3601,12 @@ pub(super) async fn build_bindings(
             granted("dns-publish"),
             project.as_str(),
             site,
+            // THIS invocation's host-resolved OWN tenant (cap-req #31): the runtime credential store key
+            // (`None` ⇒ the runtime path is inert — fail-closed), the SAME value the SQL scope injector /
+            // blob confinement / `tenant-secrets` use.
+            super::function_runtime::resolved_tenant_string(&handler_caller_tenant).as_deref(),
             dns_publish_zones,
+            dynamic_dns_zones,
             dns_publish_ns_targets,
         );
     }
@@ -3676,6 +4055,10 @@ pub(super) struct ConsumerRebuild<'a> {
     /// The consumer's per-component `dns-publish` writable-zone allowlist (cap-req #24 WS3). Empty ⇒
     /// deny-all. Threaded so a per-message rebuild gates DNS writes identically to the once-per-tick build.
     pub dns_publish_zones: &'a [String],
+    /// The consumer's per-component runtime-registerable zone-root allowlist (cap-req #31). Empty ⇒
+    /// deny-all. Threaded so a per-message rebuild gates runtime DNS-credential registration identically
+    /// to the once-per-tick build.
+    pub dynamic_dns_zones: &'a [String],
     /// The consumer's per-component `dns-publish` NS-target allowlist (Security review MEDIUM-3). Empty
     /// ⇒ deny-all under the `allowlist` NS posture. Threaded so a per-message rebuild gates a sub-zone
     /// NS delegation identically to the once-per-tick build.
@@ -3711,7 +4094,10 @@ impl ConsumerRebuild<'_> {
             self.upload_containers,
             self.blobstore_containers,
             self.egress_allowlist,
+            // DYNAMIC egress host allowlist (BR-REQ-2): empty for this test harness.
+            &[],
             self.dns_publish_zones,
+            self.dynamic_dns_zones,
             self.dns_publish_ns_targets,
             self.secret_allowlist,
             // Consumers resolve their secrets as before (no `no_secrets` opt-out on the async lane).
@@ -4024,6 +4410,17 @@ where
     out
 }
 
+/// Wall-clock BACKSTOP for a consumer's per-message binding rebuild (consumer-drain isolation). The
+/// rebuild is host code with no epoch/fuel bound; the Topics drain runs it INLINE on a single loop,
+/// so a hang (a wedged signed-context verify or capability build) would starve ALL delivery. Capped
+/// here so a timed-out rebuild redelivers instead of wedging the lane. Generous — a real rebuild is
+/// sub-second; this only fires on a true hang. (The guest invoke has its own backstop in the engine.)
+/// Defined at the use site (not with the other `CONSUMER_*` consts in `scheduler`): those are consumed
+/// in `scheduler`, whereas this one is used HERE, and a cross-module `pub(super)` const is not reliably
+/// in scope via `use super::*` across every feature config.
+#[cfg(feature = "handlers")]
+const CONSUMER_REBUILD_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[cfg(feature = "handlers")]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_consumer_batch(
@@ -4231,13 +4628,35 @@ pub(super) async fn dispatch_consumer_batch(
         // reset to bind-time first (Gap 3: a `present-token` earlier in the batch must not carry to a
         // later message that doesn't present — a cross-tenant misattribution on the async lane).
         let per_msg_bindings = match rebuild {
-            Some(rb) => match rb.bindings_for(msg.signed_context.as_deref()).await {
-                Ok(b) => b,
-                Err(err) => {
+            // Wall-clock BACKSTOP (consumer-drain isolation): the per-message binding rebuild is host
+            // code with no epoch/fuel bound, so a hang here (a wedged signed-context verify or
+            // capability build) would block the single inline drain loop and starve ALL delivery,
+            // exactly like a hung invoke. Cap it; building bindings opens no transaction, so a
+            // timed-out rebuild drops cleanly and the message redelivers (dead-letters after
+            // `max_attempts`).
+            Some(rb) => match tokio::time::timeout(
+                CONSUMER_REBUILD_BACKSTOP,
+                rb.bindings_for(msg.signed_context.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(err)) => {
                     tracing::warn!(
                         id = msg.id,
                         %err,
                         "consumer per-message bindings refused; redelivering"
+                    );
+                    let _ = messaging
+                        .nack_after(&msg, backoff_ms.saturating_mul(u64::from(msg.attempts)))
+                        .await;
+                    continue;
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        id = msg.id,
+                        topic = namespaced_topic,
+                        "consumer per-message rebuild timed out; redelivering"
                     );
                     let _ = messaging
                         .nack_after(&msg, backoff_ms.saturating_mul(u64::from(msg.attempts)))
@@ -4986,12 +5405,11 @@ mod consumer_dns_resolve_tests {
         let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
         let rt = crate::HandlerRuntime::new(engine, kv, storage, None, None);
         let inner = rt.inner.as_ref().unwrap();
-        let site = HandlersSiteConfig {
-            enabled: true,
-            allow_imports: imports.iter().map(|s| (*s).to_string()).collect(),
-            tenancy: Some(boatramp_core::tenancy::Tenancy::Disabled),
-            ..Default::default()
-        };
+        let site = HandlersSiteConfig::builder()
+            .enabled(true)
+            .allow_imports(imports.iter().map(|s| (*s).to_string()).collect())
+            .tenancy(Some(boatramp_core::tenancy::Tenancy::Disabled))
+            .build();
         let imports: Vec<String> = imports.iter().map(|s| (*s).to_string()).collect();
         let allow: Vec<String> = egress_allowlist.iter().map(|s| (*s).to_string()).collect();
         let env = std::collections::BTreeMap::new();
@@ -5010,7 +5428,11 @@ mod consumer_dns_resolve_tests {
             &[],
             &[],
             &allow,
+            // dynamic_egress_hosts (BR-REQ-2): empty ⇒ the runtime-host path is deny-all here.
+            &[],
             // dns_publish_zones (cap-req #24 WS3): empty ⇒ deny-all (this test exercises egress only).
+            &[],
+            // dynamic_dns_zones (cap-req #31): empty ⇒ the runtime per-tenant credential path is deny-all here.
             &[],
             // dns_publish_ns_targets (MEDIUM-3): empty ⇒ deny-all under the `allowlist` NS posture.
             &[],
@@ -5065,5 +5487,163 @@ mod consumer_dns_resolve_tests {
             !bindings.egress_allowlist().is_empty(),
             "but it still carries the outbound-TCP allowlist it WAS granted"
         );
+    }
+}
+
+/// Host-seam gate for the opt-in `verify_caller` path: the seam that verifies the inbound app
+/// bearer and FORWARDS the verified claims to the guest as `x-boatramp-verified-claims`. Proves the
+/// SYNC/HTTP-lane host logic directly (there is no guest in this seam — the wasm bridge forwards
+/// every request header to the guest exactly as it already does for `X-Forwarded-*`), with the REAL
+/// [`crate::graphql_data::token`] verifier over an Ed25519 JWKS. (1) A valid token forwards the
+/// verified identity (every claim from the verified token, incl. `sub`) as compact JSON, and a client-supplied SPOOF of the
+/// header is overwritten by the verified value (never trusted). (2) A tampered-sig / expired /
+/// wrong-issuer / missing bearer is REJECTED 401 and NO verified header is left on the request
+/// (fail-closed — the guest, downstream, never runs).
+///
+/// Marker `VERIFY-CALLER HOST-SEAM OK`. The companion end-to-end gate
+/// (`conformance::verify_caller_forwards_verified_sub_and_fails_closed_before_guest`) proves the
+/// same fail-closed-BEFORE-the-guest property through the real `router()` with an observable guest.
+#[cfg(all(test, feature = "handlers", feature = "oidc"))]
+mod verify_caller_tests {
+    use super::*;
+    use base64::Engine;
+    use boatramp_core::config::HandlerGraphqlTokenClaims;
+    use boatramp_core::env::{EnvSource, MapEnv};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const ISS: &str = "https://idp.test";
+
+    fn b64url(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// Sign an Ed25519 JWT by hand (the real `TokenVerifier` checks it via the JWKS).
+    fn sign(key: &SigningKey, kid: &str, claims: serde_json::Value) -> String {
+        let header = b64url(
+            serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid })
+                .to_string()
+                .as_bytes(),
+        );
+        let payload = b64url(claims.to_string().as_bytes());
+        let signing_input = format!("{header}.{payload}");
+        format!(
+            "{signing_input}.{}",
+            b64url(&key.sign(signing_input.as_bytes()).to_bytes())
+        )
+    }
+
+    /// The app IdP: a deterministic Ed25519 key, its JWKS in a `MapEnv` (as an operator maps it),
+    /// and the opt-in verifier config naming that env var.
+    fn fixture() -> (SigningKey, MapEnv, HandlerGraphqlTokenClaims) {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let jwks = serde_json::json!({ "keys": [ {
+            "kty": "OKP", "crv": "Ed25519", "kid": "app",
+            "x": b64url(key.verifying_key().as_bytes()),
+        } ] })
+        .to_string();
+        let env = MapEnv::new().with("VC_JWKS", jwks);
+        let cfg = HandlerGraphqlTokenClaims {
+            issuer: ISS.to_string(),
+            jwks_env: Some("VC_JWKS".to_string()),
+            ..Default::default()
+        };
+        (key, env, cfg)
+    }
+
+    fn req_with(bearer: Option<&str>, spoof: Option<&str>) -> Request {
+        let mut b = Request::builder().method("GET").uri("http://site.test/me");
+        if let Some(t) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(s) = spoof {
+            b = b.header(VERIFIED_CLAIMS_HEADER, s);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    }
+
+    fn far_future() -> i64 {
+        4_102_444_800 // 2100-01-01
+    }
+
+    #[tokio::test]
+    async fn valid_token_forwards_verified_sub_and_overwrites_a_client_spoof() {
+        let (key, env, cfg) = fixture();
+        let token = sign(
+            &key,
+            "app",
+            serde_json::json!({ "iss": ISS, "exp": far_future(), "sub": "u42", "tid": "acme" }),
+        );
+        // The client tries to spoof the trusted header; the host must overwrite it with the VERIFIED
+        // claims, never pass the attacker's value through.
+        let mut request = req_with(Some(&token), Some(r#"{"sub":"attacker","tid":"evil"}"#));
+        verify_and_forward_caller(&env as &dyn EnvSource, &cfg, &mut request)
+            .await
+            .expect("a valid token verifies and forwards");
+
+        let fwd = request
+            .headers()
+            .get(VERIFIED_CLAIMS_HEADER)
+            .expect("the host set the verified-claims header");
+        let claims: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(fwd.as_bytes()).expect("header is compact JSON");
+        assert_eq!(
+            claims.get("sub").and_then(|v| v.as_str()),
+            Some("u42"),
+            "the VERIFIED sub is forwarded (the client spoof `attacker` is overwritten)"
+        );
+        assert_eq!(
+            claims.get("tid").and_then(|v| v.as_str()),
+            Some("acme"),
+            "scalar claims ride along with sub"
+        );
+        // The raw bearer is left intact (apps that still read it keep working).
+        assert!(
+            request.headers().get(header::AUTHORIZATION).is_some(),
+            "the Authorization header is preserved"
+        );
+        println!("VERIFY-CALLER HOST-SEAM OK");
+    }
+
+    #[tokio::test]
+    async fn bad_tokens_are_rejected_401_before_any_forward() {
+        let (key, env, cfg) = fixture();
+        let good = sign(
+            &key,
+            "app",
+            serde_json::json!({ "iss": ISS, "exp": far_future(), "sub": "u42" }),
+        );
+        let expired = sign(
+            &key,
+            "app",
+            serde_json::json!({ "iss": ISS, "exp": 1_000_000_000, "sub": "u42" }),
+        );
+        let wrong_iss = sign(
+            &key,
+            "app",
+            serde_json::json!({ "iss": "https://evil.test", "exp": far_future(), "sub": "u42" }),
+        );
+        let tampered = format!("{good}x"); // mangled signature
+
+        for (label, bearer) in [
+            ("missing bearer", None),
+            ("tampered signature", Some(tampered.as_str())),
+            ("expired", Some(expired.as_str())),
+            ("wrong issuer", Some(wrong_iss.as_str())),
+        ] {
+            // Even a REJECTED request carries a client spoof on entry — it must never survive.
+            let mut request = req_with(bearer, Some(r#"{"sub":"attacker"}"#));
+            let err = verify_and_forward_caller(&env as &dyn EnvSource, &cfg, &mut request)
+                .await
+                .expect_err(&format!("{label} must be rejected"));
+            assert_eq!(
+                err.status(),
+                StatusCode::UNAUTHORIZED,
+                "{label} fails closed with 401"
+            );
+            assert!(
+                request.headers().get(VERIFIED_CLAIMS_HEADER).is_none(),
+                "{label}: no verified-claims header is forwarded (client spoof stripped, none set)"
+            );
+        }
     }
 }

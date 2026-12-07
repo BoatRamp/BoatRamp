@@ -58,6 +58,24 @@ pub struct DeployConfig {
     /// Message-consumer components, invoked per message on a topic.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<ConsumerConfig>,
+    /// **Webhook sinks** (PLAN-messaging-consumer-delivery, increment d): host-run pseudo-consumers
+    /// that drain a project-bus topic and deliver each message as an outbound signed POST to a
+    /// sealed, SSRF-confined destination. The config-declared half of a sink's two registration
+    /// paths — activated on deploy, folded into the manifest (atomic with the content) — sharing the
+    /// SAME [`WebhookSink`] record + [`WebhookSink::validate`] as the runtime
+    /// `PUT /api/projects/{proj}/bus/sinks/{name}` surface.
+    ///
+    /// **SSRF floor at apply (N1).** The static [`WebhookSink::validate`] (name / topic / group /
+    /// secret-ref / egress-glob syntax) runs at `validate`/`sync`. The *destination* SSRF floor
+    /// (resolve the sealed URL → `is_global_ip` + the per-sink allowlist, the register-time floor the
+    /// runtime `PUT` runs) needs the secret store, so it runs at **activation** when a node secret
+    /// store is wired — a config sink pointed at an internal/metadata/loopback address is refused
+    /// there, LOUDLY, not silently dead-lettered at delivery. On a node with NO secret store wired at
+    /// the apply phase the sink keeps ONLY its delivery-time flooring (the POST still floors on every
+    /// attempt), so the asymmetry is: a bad-destination config sink is caught at activation where the
+    /// store exists, else at first delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhook_sinks: Vec<WebhookSink>,
     /// Scheduled handler invocations (cron).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crons: Vec<CronConfig>,
@@ -78,6 +96,22 @@ pub struct DeployConfig {
         skip_serializing_if = "crate::gateway::GatewayConfig::is_empty"
     )]
     pub gateway: crate::gateway::GatewayConfig,
+    /// **Opt-in sub-path mount.** When set (e.g. `"/myapp"`), the deploy is served
+    /// under that base path instead of at the site root: an incoming request to
+    /// `/myapp/foo` is routed to the app as `/foo` (the base is stripped before any
+    /// redirect/rewrite/handler/static lookup sees it), and the base is re-added to
+    /// the `Location` of every *server-generated* redirect so app-internal links
+    /// resolve behind the mount. A request **not** under the base (`/other`, the
+    /// prefix-only `/myappX`, or a `..`-traversal that climbs out) is **not served**
+    /// — `404`, fail-closed. Default empty (served at root, unchanged).
+    ///
+    /// This is for a site **built with a matching** framework `base`/`basePath` (so
+    /// its own asset/URL references already carry the prefix). It is **not** a rescue
+    /// for hand-authored absolute URLs, `fetch('/…')`, or service-worker scope — the
+    /// server cannot rewrite those. Mirrored on the Cloudflare edge path so the mount
+    /// behaves identically on every topology. See the addressing explanation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_path: String,
 }
 
 impl Default for DeployConfig {
@@ -97,10 +131,12 @@ impl Default for DeployConfig {
             proxy_allow: Vec::new(),
             handlers: Vec::new(),
             consumers: Vec::new(),
+            webhook_sinks: Vec::new(),
             crons: Vec::new(),
             streams: Vec::new(),
             sessions: Vec::new(),
             gateway: crate::gateway::GatewayConfig::default(),
+            base_path: String::new(),
         }
     }
 }
@@ -139,6 +175,7 @@ impl DeployConfig {
     /// Verify every route/header pattern compiles. Used by `from_ron` and the
     /// `validate` subcommand so bad patterns fail fast at deploy time.
     pub fn compile_check(&self) -> Result<(), ConfigError> {
+        validate_base_path(&self.base_path)?;
         for redirect in &self.redirects {
             Pattern::compile(&redirect.from)?;
             if let Some(when) = &redirect.when {
@@ -195,6 +232,9 @@ impl DeployConfig {
             for import in &handler.imports {
                 check_import(import)?;
             }
+            // BR-REQ-2: lint each dynamic egress host entry's `host-glob:port` syntax so a typo fails
+            // loud here (the handler lane HONORS the field), not as a silent never-match at runtime.
+            validate_dynamic_egress_hosts(&handler.dynamic_egress_hosts)?;
             // `env` is for static, non-secret strings; a secret belongs in
             // `[handlers].secrets` as a *reference* to a host env var, so it
             // never lands in the (content-addressed, stored) manifest.
@@ -209,6 +249,20 @@ impl DeployConfig {
                     )));
                 }
             }
+            // Opt-in host-verified caller: the verifier config must be well-formed AND carry a usable
+            // JWKS source — without one, verification could never succeed and every request would 401
+            // at runtime, so catch it here (a loud deploy error, not a silent per-request deny — the
+            // scoped-stream `token_claims` LOW-3 precedent).
+            if let Some(vc) = &handler.verify_caller {
+                vc.validate()?;
+                if !token_claims_has_jwks_source(vc) {
+                    return Err(ConfigError::parse(format!(
+                        "handler {} verify_caller has no JWKS source (set `jwks_env` or `jwks_url`, \
+                         or the multi-issuer `issuer_trust` + `jwks`)",
+                        handler.route
+                    )));
+                }
+            }
         }
         for consumer in &self.consumers {
             if consumer.topic.is_empty() || consumer.component.is_empty() {
@@ -218,6 +272,35 @@ impl DeployConfig {
             }
             for import in &consumer.imports {
                 check_import(import)?;
+            }
+            // BR-REQ-2: lint the consumer lane's dynamic egress host syntax (the consumer lane HONORS
+            // the field, same as a handler).
+            validate_dynamic_egress_hosts(&consumer.dynamic_egress_hosts)?;
+            // M-A (N6): a non-empty consumer group keys the per-topic group state
+            // (`mqgstate/{topic}/{group}`), so refuse a `/`-bearing (or otherwise non-segment) group
+            // LOUDLY at apply/validate — never as a silent cross-topic keyspace collision at claim.
+            if !consumer.group.is_empty()
+                && let Err(reason) = crate::project::validate_consumer_group(&consumer.group)
+            {
+                return Err(ConfigError::parse(format!(
+                    "consumer group {:?} is invalid — {reason}",
+                    consumer.group
+                )));
+            }
+        }
+        // Webhook sinks (PLAN-messaging-consumer-delivery, increment d): the config-declared half of a
+        // sink's two registration paths runs the SAME `WebhookSink::validate` the runtime
+        // `PUT .../bus/sinks/{name}` surface runs (one record, one validation) — fail LOUD at
+        // apply/validate on a bad name/topic/secret-ref/egress-glob, never a silent dead sink. A
+        // duplicate sink name is refused (the drainer would otherwise drain one of two colliding keys).
+        let mut seen_sinks: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for sink in &self.webhook_sinks {
+            sink.validate()?;
+            if !seen_sinks.insert(sink.name.as_str()) {
+                return Err(ConfigError::parse(format!(
+                    "duplicate webhook sink name {:?} — each sink name must be unique",
+                    sink.name
+                )));
             }
         }
         for cron in &self.crons {
@@ -319,14 +402,63 @@ impl DeployConfig {
                     StreamAuthz::GuestMediated {
                         token_claims,
                         handler,
+                        max_topics_per_connection,
                     } => {
                         if let Some(tc) = token_claims {
                             tc.validate()?;
                         }
+                        // A per-connection topic cap of 0 would refuse every connection — reject it
+                        // at validate (clearer than a silent deny-all). `None` = unlimited.
+                        if *max_topics_per_connection == Some(0) {
+                            return Err(ConfigError::parse(format!(
+                                "stream {} guest_mediated max_topics_per_connection is 0 — a 0 cap \
+                                 refuses every connection; omit it for unlimited, or set a positive \
+                                 cap",
+                                stream.route
+                            )));
+                        }
                         if handler.trim().is_empty() {
                             return Err(ConfigError::parse(format!(
-                                "stream {} authz is `guest_mediated` but the handler route is empty",
+                                "stream {} authz is `guest_mediated` but the handler function name \
+                                 is empty — set it to the BARE NAME of a deployed top-level function",
                                 stream.route
+                            )));
+                        }
+                        // The serve path resolves `handler` as an EXACT KV key
+                        // (`get_function(project, handler)` — no trimming), so a leading/trailing-
+                        // whitespace value would pass a trimmed check yet 503 at serve. Reject it
+                        // here so offline validation, the activation resolve-gate, and serve all
+                        // agree on the exact stored name (the alternative — normalize-at-store —
+                        // doesn't fit: `compile_check` is read-only validation with no mutation seam
+                        // in the config flow).
+                        if handler != handler.trim() {
+                            return Err(ConfigError::parse(format!(
+                                "stream {} guest_mediated handler {handler:?} has leading or trailing \
+                                 whitespace — `handler` is the EXACT bare name of a deployed \
+                                 top-level function (resolved as an exact key at serve), so the \
+                                 stored value must match the deployed name byte-for-byte; remove the \
+                                 surrounding whitespace",
+                                stream.route
+                            )));
+                        }
+                        // Early, offline shape-check (stream-authz hardening): `handler` is the BARE
+                        // NAME of a deployed top-level function — the per-subscribe invoke target —
+                        // NOT a route path and NOT `<site>/<name>`. Catch the common confusion (a
+                        // `/`-bearing route path like `/authz/stream`) here at `apply`/`validate`
+                        // time with a speaking message, instead of letting it reach the activation
+                        // resolve-gate (or, pre-hardening, a silent per-subscribe 503). A bare name
+                        // that is not yet deployed is NOT an offline error — the authorizer may be
+                        // pre-deployed; the server-side activation gate (which sees the deploy store)
+                        // is the authority on existence. `handler` is already whitespace-trimmed here
+                        // (rejected just above), so the slug check runs on the exact stored value.
+                        if !crate::project::is_valid_resource_slug(handler) {
+                            return Err(ConfigError::parse(format!(
+                                "stream {} guest_mediated handler {handler:?} is not a valid function \
+                                 name — `handler` is the BARE NAME of a deployed top-level function \
+                                 (the per-subscribe invoke target), not a route path and not \
+                                 `<site>/<name>`. {}",
+                                stream.route,
+                                crate::project::INVALID_NAME_REASON
                             )));
                         }
                         // Sec MEDIUM-2: the host can't gate a route-param scope for a guest-mediated
@@ -359,6 +491,11 @@ impl DeployConfig {
             for import in &session.imports {
                 check_import(import)?;
             }
+            // BR-REQ-2: a session component HONORS `dynamic_egress_hosts` with full handler parity
+            // (the session's synthesized `FunctionConfig` carries the field through the SAME gated
+            // `build_function_bindings` → `TcpEgressHost` path), so lint its `host-glob:port` syntax
+            // the same as a handler/consumer/function lane — a typo fails loud, not a silent never-match.
+            validate_dynamic_egress_hosts(&session.dynamic_egress_hosts)?;
         }
         Ok(())
     }
@@ -407,6 +544,25 @@ const KNOWN_IMPORTS: &[&str] = &[
     // `allow_guest_dns_publish` (OFF by default) AND a non-empty per-handler `dns_publish_zones`
     // writable-zone allowlist — deny-by-default at every layer. Advertised Experimental.
     "dns-publish",
+    // Host-mediated egress SELF-REGISTER capability (PLAN-egress-runtime-authz #12, Surface 2). A
+    // granted guest REPLACE-SETs the `host:port`s its OWN workload may dial, written to the SAME
+    // `handlers.egress_allow` overlay the control-plane `HandlerPolicy·Write` PUT edits; granting it
+    // here only lets a component DECLARE it. Reaching anything additionally needs the node posture
+    // `allow_guest_egress_register` (OFF by default); the host scopes every write to the guest's OWN
+    // per-workload key (it supplies only the host set, never a key), validates grammar + the SSRF floor
+    // at register, and the dial-time floor stays authoritative — deny-by-default at every layer.
+    // Advertised Experimental.
+    "egress-register",
+    // The durable RUN capability (PLAN-run-streaming P1). A granted guest creates / emits-to /
+    // attaches-to / cancels a correlation-scoped, DURABLE, resumable run event stream built on the
+    // v0.74 consumer-delivery core; granting it here only lets a component DECLARE it. Reaching
+    // anything additionally needs the node posture `allow_guest_run_streaming` (OFF by default); the
+    // host fences every run to the guest's OWN resolved tenant + project (it supplies only a `run-id`,
+    // never a tenant/project) — deny-by-default at every layer. Advertised Experimental, and ALSO
+    // cargo-gated (advertised iff the `run-streaming` feature is on), so a lean host that cannot serve
+    // it does not advertise it and a `requires = ["run"]` deploy fails loud. Filtered out of the Stable
+    // base set below.
+    "run",
 ];
 
 /// The import names a deploy may declare in a handler's `imports` (baseline WASI
@@ -587,6 +743,120 @@ fn check_import(import: &str) -> Result<(), ConfigError> {
     }
 }
 
+/// Validate ONE `dynamic_egress_hosts` entry's `host-glob:port` syntax (BR-REQ-2) at deploy/apply, so
+/// a typo fails LOUD at `apply`/`validate` instead of silently never-matching at runtime. This is the
+/// deploy-time lint half of the runtime matcher in `boatramp-handlers`
+/// (`engine::dynamic_egress_host_allowed` / `dynamic_egress_host_matches`): it reuses the SAME parse
+/// shape — a REQUIRED trailing `:<port>` split on the LAST colon, a numeric port, a non-empty
+/// host-glob, and a non-empty suffix after a `*.`/`**.` wildcard — and rejects EXACTLY the shapes that
+/// matcher would never usefully match, so the lint and the matcher agree. (Re-stated here rather than
+/// shared as one fn because `boatramp-handlers` does not depend on `boatramp-types`; a divergence would
+/// show up as a lint that accepts an entry the matcher silently drops.) `**` (match-anything on a port)
+/// is valid syntax (an operator footgun — see the operator docs — but not a typo, so not rejected).
+pub fn validate_dynamic_egress_entry(entry: &str) -> Result<(), ConfigError> {
+    let bad = |why: &str| {
+        ConfigError::parse(format!(
+            "dynamic_egress_hosts entry {entry:?} is malformed ({why}); each entry is \
+             `<host-glob>:<port>`, e.g. `oauth2.googleapis.com:443`, `*.okta.com:443`, or \
+             `**.entra.example:443`"
+        ))
+    };
+    // Split the REQUIRED trailing `:<port>` on the LAST colon (same as the matcher, so an IPv6-ish
+    // glob keeps its inner colons).
+    let Some((glob, port_s)) = entry.rsplit_once(':') else {
+        return Err(bad("missing the required `:<port>`"));
+    };
+    match port_s.trim().parse::<u16>() {
+        Ok(p) if p != 0 => {}
+        _ => return Err(bad("the port must be a number in 1..=65535")),
+    }
+    let glob = glob.trim();
+    if glob.is_empty() {
+        return Err(bad("the host-glob is empty"));
+    }
+    // A `*.`/`**.` wildcard must carry a non-empty suffix — `*.` / `**.` alone matches nothing.
+    if let Some(suffix) = glob.strip_prefix("**.").or_else(|| glob.strip_prefix("*."))
+        && suffix.is_empty()
+    {
+        return Err(bad("a `*.`/`**.` wildcard needs a non-empty suffix"));
+    }
+    Ok(())
+}
+
+/// Validate every entry of a component's `dynamic_egress_hosts` list (BR-REQ-2) — the deploy-time
+/// syntax lint applied on the lanes that HONOR the field (handler / consumer / standalone function).
+pub fn validate_dynamic_egress_hosts(entries: &[String]) -> Result<(), ConfigError> {
+    for entry in entries {
+        validate_dynamic_egress_entry(entry)?;
+    }
+    Ok(())
+}
+
+/// A conservative hostname lint for a STATIC egress target: non-empty, ≤253 bytes, a trailing FQDN
+/// dot tolerated, each label 1..=63 bytes of `[A-Za-z0-9_-]` (underscore tolerated for internal
+/// SRV-style hosts), no leading/trailing hyphen. It is the "not an IP and not a CIDR" branch of
+/// [`validate_static_egress_entry`]; its purpose is to reject an obvious typo (whitespace, a stray
+/// `/`, an empty label) that would silently never-match at dial — the dial-time gate's SSRF floor +
+/// resolve-then-compare remain the security authority either way.
+fn is_hostlike(target: &str) -> bool {
+    let target = target.strip_suffix('.').unwrap_or(target); // tolerate a trailing FQDN dot
+    if target.is_empty() || target.len() > 253 {
+        return false;
+    }
+    target.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && label.as_bytes().first() != Some(&b'-')
+            && label.as_bytes().last() != Some(&b'-')
+    })
+}
+
+/// Validate ONE runtime egress-overlay (and static `egress_allowlist`-grammar) entry's
+/// `host:port` / `ip:port` / `CIDR:port` syntax (PLAN-egress-runtime-authz #12), so a typo fails
+/// LOUD at the control-plane PUT instead of silently never-matching at dial. The grammar is the SAME
+/// one the static matcher `boatramp-handlers::engine::tcp_egress_allowed` consumes: split the
+/// REQUIRED trailing `:<port>` on the LAST colon (so an IPv6 literal/CIDR keeps its inner colons),
+/// require a numeric 1..=65535 port, and accept a target that is an IP literal, a CIDR, or a
+/// syntactically plausible hostname. (Re-stated here rather than shared with the engine because
+/// `boatramp-handlers` does not depend on `boatramp-types`; the two agree on the parse — a divergence
+/// would show as a lint accepting an entry the matcher silently drops.) This is a SYNTAX lint only —
+/// it never decides reachability: a globally-unroutable/internal target (`169.254.169.254:80`,
+/// `10.0.0.0/8:5432`, `127.0.0.1:993`) is valid SYNTAX yet is still REFUSED at dial by the unchanged
+/// `is_global_ip` SSRF floor (unless the separate node private-egress posture is on).
+pub fn validate_static_egress_entry(entry: &str) -> Result<(), ConfigError> {
+    let bad = |why: &str| {
+        ConfigError::parse(format!(
+            "egress entry {entry:?} is malformed ({why}); each entry is `<host|ip|cidr>:<port>`, \
+             e.g. `imap.example.com:993`, `93.184.216.34:443`, or `10.0.0.0/8:5432`"
+        ))
+    };
+    // Split the REQUIRED trailing `:<port>` on the LAST colon (same as the matcher).
+    let Some((target, port_s)) = entry.rsplit_once(':') else {
+        return Err(bad("missing the required `:<port>`"));
+    };
+    match port_s.trim().parse::<u16>() {
+        Ok(p) if p != 0 => {}
+        _ => return Err(bad("the port must be a number in 1..=65535")),
+    }
+    // Tolerate brackets on an IPv6 literal target (`[2001:db8::1]`), exactly as the matcher does.
+    let target = target.trim().trim_start_matches('[').trim_end_matches(']');
+    if target.is_empty() {
+        return Err(bad("the host/ip/cidr target is empty"));
+    }
+    // An IP literal or a CIDR block is accepted verbatim (the matcher compares the resolved peer IP /
+    // CIDR membership); otherwise it must be a plausible hostname (resolve-then-compare at dial).
+    if target.parse::<std::net::IpAddr>().is_ok()
+        || target.parse::<ipnet::IpNet>().is_ok()
+        || is_hostlike(target)
+    {
+        return Ok(());
+    }
+    Err(bad("the target is not a valid IP, CIDR, or hostname"))
+}
+
 /// The canonical standard HTTP verbs. Each is also a valid RFC 7230 `token`; they are
 /// named explicitly so routing can treat these (and only these) case-insensitively — a
 /// wire `post` still answers a declared `POST` — while an extension verb is matched
@@ -654,6 +924,54 @@ fn check_http_method(method: &str) -> Result<(), ConfigError> {
              valid RFC 7230 token (an extension verb such as PROPFIND)"
         )))
     }
+}
+
+/// Validate an opt-in `base_path` sub-path mount at `validate`/`sync`, so a
+/// malformed mount fails loud at deploy time rather than silently never-matching
+/// (or, worse, letting a prefix-confusion value through) at request time. An empty
+/// value is the default (serve at root) and always valid.
+///
+/// A non-empty mount must be a clean, literal, absolute path: it starts with `/`,
+/// is not the bare root `/`, has no empty (`//`) / `.` / `..` segments, and
+/// carries no query (`?`), fragment (`#`), glob (`*`) — it is a *literal* prefix,
+/// not a pattern — whitespace, control, or backslash characters. A single trailing
+/// slash is tolerated (the serving path canonicalizes it away via
+/// [`crate::route::normalize_base_path`]).
+fn validate_base_path(base_path: &str) -> Result<(), ConfigError> {
+    if base_path.is_empty() {
+        return Ok(());
+    }
+    let bad = |why: &str| {
+        Err(ConfigError::parse(format!(
+            "invalid base_path {base_path:?}: {why} (expected a clean absolute sub-path like \
+             \"/myapp\", or empty to serve at the site root)"
+        )))
+    };
+    if !base_path.starts_with('/') {
+        return bad("must start with '/'");
+    }
+    if base_path == "/" {
+        return bad("the bare root \"/\" is the site root — omit base_path to serve at root");
+    }
+    if base_path
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '*' | '\\'))
+    {
+        return bad("must not contain whitespace, control, or any of `?` `#` `*` `\\` characters");
+    }
+    // Segment hygiene: no empty segment (`//` or a trailing `//`), no `.`/`..`
+    // segment that could climb or alias the mount. A single trailing slash yields
+    // one trailing empty segment, which is allowed.
+    let core = base_path.strip_suffix('/').unwrap_or(base_path);
+    for segment in core.trim_start_matches('/').split('/') {
+        if segment.is_empty() {
+            return bad("must not contain an empty path segment (`//`)");
+        }
+        if segment == "." || segment == ".." {
+            return bad("must not contain a `.` or `..` path segment");
+        }
+    }
+    Ok(())
 }
 
 // Defense-in-depth: the ext-method routing anti-hollow seam is for `cargo test` only. Fail the build
@@ -893,6 +1211,29 @@ pub struct HandlerConfig {
     /// guest-supplied at runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_allowlist: Vec<String>,
+    /// Per-handler **dynamic egress host allowlist** for the host-mediated `tcp-egress` capability's
+    /// runtime-resolved-host dial (BR-REQ-2, the dynamic-allowlisted-egress capability). Each entry is
+    /// a `host-glob:port` target (`oauth2.googleapis.com:443`, `www.googleapis.com:443`,
+    /// `login.microsoftonline.com:443`, `*.okta.com:443`, `**.okta.com:443`): the HOSTNAME the guest
+    /// supplies at `connect-tls` time (resolved at RUNTIME from the guest's own per-tenant config, e.g.
+    /// a per-tenant OIDC issuer) is matched against these globs, case-insensitively, trailing dot
+    /// ignored (same globbing as [`crate::gateway::gateway_host_matches`]: exact, `*.suffix` one label,
+    /// `**.suffix` any depth). This is the RUNTIME-host counterpart to the static deploy-time
+    /// [`egress_allowlist`](Self::egress_allowlist) (which matches a resolved peer IP/CIDR/domain): it
+    /// matches the guest-NAMED host instead, so a per-tenant host not known at deploy (an Okta org)
+    /// can be reached without widening the IP list. **Host-authoritative** — the allowlist is this
+    /// deploy record's config, NEVER guest-supplied at runtime; the guest only names the host to reach.
+    /// **Empty ⇒ deny-all** (fail-closed). The dynamic dial keeps every egress guard: it is
+    /// **HTTPS-only** (consulted ONLY on the implicit-TLS `connect-tls` dial — a `connect-plaintext`
+    /// dial never uses it), SSRF-floored (every resolved address must be globally routable unless the
+    /// posture allows private egress), and DNS-rebind-choked (resolve once, gate each pinned
+    /// candidate, connect only to a pinned address). Only consulted when the component is granted the
+    /// host-mediated `tcp-egress` capability (the `wasi:sockets` grant) AND the node posture
+    /// [`allow_guest_dynamic_egress`](crate::security::SecurityPosture::allow_guest_dynamic_egress) is
+    /// on — with the posture off the runtime denies all (fail-closed). Host config on the deploy
+    /// record, never guest-supplied at runtime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_egress_hosts: Vec<String>,
     /// Per-handler **writable-zone allowlist** for the gated `dns-publish` capability (cap-req #24 WS3):
     /// the authorized zone suffixes (globs) this handler may WRITE DNS records under. The DNS analog of
     /// [`egress_allowlist`](Self::egress_allowlist) and least-privilege the same way: **empty ⇒
@@ -906,6 +1247,21 @@ pub struct HandlerConfig {
     /// record, never guest-supplied at runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_publish_zones: Vec<String>,
+    /// Per-handler **runtime-registerable zone-root allowlist** for the RUNTIME per-tenant
+    /// `dns-publish` credential path (cap-req #31). Each entry is a zone-root glob (`acme.com`,
+    /// `**.acme.com`): a guest may `register-zone-credential(zone-root)` ONLY if `zone-root` matches an
+    /// entry (same globbing as [`dns_publish_zones`](Self::dns_publish_zones): exact, `*.suffix` one
+    /// label, `**.suffix` any depth). DISTINCT from `dns_publish_zones`, which fences OPERATOR-credential
+    /// writes by the record's OWN name; this fences which zones a TENANT may register its OWN sealed
+    /// credential for (the registration then authorizes writes under that zone-root). **Empty ⇒
+    /// deny-all** (fail-closed — a handler that names no zones can register nothing). Only consulted when
+    /// `imports` contains `dns-publish` AND the node posture
+    /// [`allow_guest_dynamic_dns_publish`](crate::security::SecurityPosture::allow_guest_dynamic_dns_publish)
+    /// is on AND the host resolved a single tenant AND a `[secrets]` envelope is configured — otherwise
+    /// the runtime path is fail-closed. Host config on the deploy record, never guest-supplied at
+    /// runtime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_dns_zones: Vec<String>,
     /// Per-handler **approved NS-target allowlist** for the gated `dns-publish` capability (Security
     /// review MEDIUM-3, cap-req #24): the authorized nameserver targets (globs) a **sub-zone `NS`**
     /// record this handler writes may delegate to. This is the DNS analog of
@@ -943,6 +1299,27 @@ pub struct HandlerConfig {
     /// this handler's `tenancy` (or the inherited site tenancy) names a `token` source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_claims: Option<HandlerGraphqlTokenClaims>,
+    /// **Opt-in host-verified caller** (`PLAN-handler-verified-caller`): when set, the host verifies
+    /// the inbound `Authorization` bearer against this JWKS/issuer config — the SAME app-bearer
+    /// verifier the GraphQL data connector ([`HandlerGraphqlDataConfig::claims_from_token`]) and
+    /// scoped streams use, JWKS-sourced, algorithm pinned to the key type (incl. OKP→EdDSA),
+    /// `iss`/`exp`/`nbf`/`aud`-checked, fail-closed — BEFORE the guest runs, and forwards the
+    /// VERIFIED claims (every claim from the verified token — `sub` and all the rest) to the guest as the host-set
+    /// `x-boatramp-verified-claims` request header (compact JSON). This lets a plain routed
+    /// `wasi:http` handler receive a trustworthy caller identity instead of hand-rolling JWT crypto.
+    ///
+    /// **Fail-closed**, matching the stream lane: a declared verifier with a MISSING / INVALID /
+    /// EXPIRED / WRONG-ISSUER / FORGED bearer → `401` before the guest runs (the guest NEVER sees an
+    /// unverified caller). The host is the **sole writer** of `x-boatramp-verified-claims`: any
+    /// client-supplied value is stripped first (for every handler, opt-in or not), so a guest can
+    /// never be handed a spoofed one. **Absent ⇒ UNCHANGED, fully non-breaking**: the guest receives
+    /// the raw bearer untouched and verifies it itself (the app bearer stays opaque to boatramp).
+    ///
+    /// Distinct from [`token_claims`](Self::token_claims), which sources a `row_filter`/tenancy
+    /// claim from the token; `verify_caller` forwards the whole verified identity to a plain handler.
+    /// (Set it next to — or instead of — `token_claims`; they verify independently.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_caller: Option<HandlerGraphqlTokenClaims>,
 }
 
 /// Per-handler resource limits.
@@ -1098,12 +1475,25 @@ pub struct ConsumerConfig {
     /// (`allow_guest_tcp_egress`), SSRF-floored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_allowlist: Vec<String>,
+    /// Per-component **dynamic egress host allowlist** for this consumer's host-mediated `tcp-egress`
+    /// runtime-resolved-host dial (same contract as [`HandlerConfig::dynamic_egress_hosts`]): the
+    /// `host-glob:port` targets whose NAME the guest may dial via `connect-tls` at runtime,
+    /// host-authoritative, **empty ⇒ deny-all**, HTTPS-only + SSRF-floored + DNS-rebind-choked,
+    /// posture-gated by `allow_guest_dynamic_egress`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_egress_hosts: Vec<String>,
     /// Per-component **writable-zone allowlist** for the gated `dns-publish` capability (same contract
     /// as [`HandlerConfig::dns_publish_zones`]): the authorized zone-suffix globs this consumer may
     /// WRITE DNS records under (own name only, never the rdata target). **Empty ⇒ deny-all.**
     /// Posture-gated (`allow_guest_dns_publish`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_publish_zones: Vec<String>,
+    /// Per-component **runtime-registerable zone-root allowlist** for the RUNTIME per-tenant
+    /// `dns-publish` credential path (same contract as [`HandlerConfig::dynamic_dns_zones`], cap-req
+    /// #31): the zone-root globs a guest may register its OWN sealed provider credential for. **Empty ⇒
+    /// deny-all.** Posture-gated (`allow_guest_dynamic_dns_publish`); DISTINCT from `dns_publish_zones`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_dns_zones: Vec<String>,
     /// Per-consumer approved **NS-target allowlist** for a sub-zone `NS` delegation (same contract as
     /// [`HandlerConfig::dns_publish_ns_targets`]): the authorized nameserver targets a sub-zone NS may
     /// point to, consulted only under the `allowlist` NS posture. **Empty ⇒ deny-all.** Does not affect
@@ -1115,6 +1505,344 @@ pub struct ConsumerConfig {
 /// serde `skip_serializing_if` helper: a `Latest` start is the default and elided.
 pub fn is_default_start(s: &StartPosition) -> bool {
     *s == StartPosition::default()
+}
+
+/// The shared, host-internal per-consumer **subscription knobs** — the delivery-transport-agnostic
+/// parameter set every non-wasm bus-consumer transport consumes (PLAN-messaging-consumer-delivery §2):
+/// long-poll claim (a), durable stream (b), and webhook sink (d). Factored out of the per-consumer
+/// fields [`ConsumerConfig`] already carries (`lease_ms` / `max_attempts` / `max_batch` /
+/// `max_ack_pending` / `backoff_ms` / `group` / `start` / `retention_ms`) so every transport clamps
+/// and defaults IDENTICALLY — that is what makes the external consumer surface consumer-type-agnostic.
+/// Every field is request-/config-supplied and OPTIONAL; [`resolve`](Self::resolve) applies the
+/// server caps + defaults (the SAME `MAX`/`DEFAULT_*` the messaging-shim's claim handler applies) to
+/// produce a concrete [`ResolvedSubscription`]. The wasm PUSH consumer keeps its existing
+/// `ConsumerConfig`-driven dispatch untouched; this type is additive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionParams {
+    /// Consumer **group**: empty = the competing-consumer work-queue; a non-empty name = a durable
+    /// fan-out subscriber (own cursor / lease / DLQ). Same meaning as [`ConsumerConfig::group`].
+    pub group: String,
+    /// Where a non-empty `group` starts on first subscription. Ignored for the default work-queue.
+    pub start: StartPosition,
+    /// Visibility lease (ms) a claimed-but-unacked message stays invisible before redelivery.
+    /// `None` ⇒ [`Self::DEFAULT_LEASE_MS`].
+    pub lease_ms: Option<u64>,
+    /// Max delivery attempts before a message is dead-lettered. `None` ⇒ [`Self::DEFAULT_MAX_ATTEMPTS`].
+    pub max_attempts: Option<u32>,
+    /// Max messages leased per claim (the pull batch). `None` ⇒ the transport's default, clamped to
+    /// `[1, `[`Self::MAX_BATCH`]`]`.
+    pub max_batch: Option<usize>,
+    /// Most leased-but-unacked messages a connection may hold at once (back-pressure for a slow
+    /// consumer — used by (b)/(d)). `None` ⇒ unbounded (only `max_batch` per claim bounds it).
+    pub max_ack_pending: Option<usize>,
+    /// Redelivery backoff (ms) held between explicit-nack retries (`backoff_ms × attempts`). `None`/`0`
+    /// ⇒ immediate redelivery.
+    pub backoff_ms: Option<u64>,
+    /// Retention (ms) a grouped topic's fan-out log is kept for slow/absent groups. `None` ⇒
+    /// [`Self::DEFAULT_RETENTION_MS`]. Only meaningful for a grouped consumer.
+    pub retention_ms: Option<u64>,
+}
+
+impl SubscriptionParams {
+    /// Default visibility lease (ms) — mirrors the messaging-shim's `DEFAULT_LEASE_MS`.
+    pub const DEFAULT_LEASE_MS: u64 = 30_000;
+    /// Default dead-letter threshold — mirrors the messaging-shim's `DEFAULT_MAX_ATTEMPTS`.
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
+    /// Default per-claim batch for a STREAM/SINK (per-tick) transport — mirrors [`ConsumerConfig`]'s
+    /// `max_batch` default.
+    pub const DEFAULT_MAX_BATCH: usize = 16;
+    /// Default per-claim batch for a PULL transport (long-poll claim / the shim's claim): lease ONE —
+    /// mirrors the messaging-shim's `DEFAULT_CLAIM_MAX`.
+    pub const DEFAULT_CLAIM_BATCH: usize = 1;
+    /// Hard cap on a single claim's batch size — mirrors the messaging-shim's `MAX_CLAIM_MAX`, so a
+    /// greedy/buggy consumer cannot pull an unbounded response body in one call.
+    pub const MAX_BATCH: usize = 1024;
+    /// Default fan-out retention (ms): 24 h — mirrors [`ConsumerConfig`]'s `retention_ms` default.
+    pub const DEFAULT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+    /// L-4: hard cap on a request-/config-supplied **visibility lease** (1 h). A client-chosen lease
+    /// holds a claimed message invisible until it expires, so an unbounded `lease_ms` would let a
+    /// consumer (long-poll / stream / webhook) strand its own messages from redelivery for arbitrarily
+    /// long. Clamped to `[1, MAX_LEASE_MS]` at the one shared [`resolve`](Self::resolve) site, so every
+    /// transport inherits the bound.
+    pub const MAX_LEASE_MS: u64 = 60 * 60 * 1000;
+    /// L-4: hard cap on the request-/config-supplied **dead-letter threshold**. Bounds the redelivery
+    /// amplification of one poison message — an unbounded `max_attempts` would effectively defeat the
+    /// DLQ (a message redelivered billions of times before it is ever quarantined). Also the N2 clamp
+    /// for a webhook sink (which resolves through this same site).
+    pub const MAX_MAX_ATTEMPTS: u32 = 100;
+    /// L-4: hard cap on a request-/config-supplied **`max_ack_pending`** (outstanding-unacked per
+    /// connection). Bounds a slow consumer's leased-but-unacked set; `None` stays unbounded-by-this
+    /// (the per-claim batch — itself clamped to [`MAX_BATCH`] — bounds a single claim regardless).
+    pub const MAX_ACK_PENDING: usize = 100_000;
+
+    /// Resolve with the STREAM/SINK batch default ([`Self::DEFAULT_MAX_BATCH`]).
+    pub fn resolve(&self) -> ResolvedSubscription {
+        self.resolve_with_default_batch(Self::DEFAULT_MAX_BATCH)
+    }
+
+    /// Resolve the raw, optional knobs into concrete values, applying the server caps + defaults.
+    /// `default_batch` is the batch used when `max_batch` is absent (a PULL transport passes
+    /// [`Self::DEFAULT_CLAIM_BATCH`]; a per-tick transport passes [`Self::DEFAULT_MAX_BATCH`]); the
+    /// resolved batch is ALWAYS clamped to `[1, `[`Self::MAX_BATCH`]`]`, exactly as the shim clamps.
+    pub fn resolve_with_default_batch(&self, default_batch: usize) -> ResolvedSubscription {
+        ResolvedSubscription {
+            group: self.group.clone(),
+            start: self.start,
+            // L-4: clamp the client-supplied lease to `[1, MAX_LEASE_MS]` (no 0-lease churn, no
+            // arbitrarily-long self-stranding).
+            lease_ms: self
+                .lease_ms
+                .unwrap_or(Self::DEFAULT_LEASE_MS)
+                .clamp(1, Self::MAX_LEASE_MS),
+            max_batch: self
+                .max_batch
+                .unwrap_or(default_batch)
+                .clamp(1, Self::MAX_BATCH),
+            // L-4 / N2: clamp the dead-letter threshold so one poison message can't be redelivered an
+            // unbounded number of times before it quarantines.
+            max_attempts: self
+                .max_attempts
+                .unwrap_or(Self::DEFAULT_MAX_ATTEMPTS)
+                .min(Self::MAX_MAX_ATTEMPTS),
+            // L-4: a request-set outstanding-unacked cap is clamped to a sane max; `None` stays
+            // unbounded-by-this (the per-claim batch still bounds a single claim).
+            max_ack_pending: self.max_ack_pending.map(|c| c.min(Self::MAX_ACK_PENDING)),
+            backoff_ms: self.backoff_ms.unwrap_or(0),
+            retention_ms: self.retention_ms.unwrap_or(Self::DEFAULT_RETENTION_MS),
+        }
+    }
+}
+
+/// The concrete, server-clamped subscription knobs [`SubscriptionParams::resolve`] produces — every
+/// field is a definite value (no `Option`), ready to drive `Messaging::claim_grouped` / `ack` /
+/// `nack_after`. `lease_ms` is milliseconds (the transport converts to a `Duration` at the call).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSubscription {
+    /// The consumer group (`""` = the default work-queue).
+    pub group: String,
+    /// New-group start cursor.
+    pub start: StartPosition,
+    /// Visibility lease, milliseconds.
+    pub lease_ms: u64,
+    /// Messages leased per claim (clamped to `[1, MAX_BATCH]`).
+    pub max_batch: usize,
+    /// Dead-letter threshold.
+    pub max_attempts: u32,
+    /// Outstanding-unacked cap per connection (`None` = unbounded), for (b)/(d) back-pressure.
+    pub max_ack_pending: Option<usize>,
+    /// Explicit-nack redelivery backoff, milliseconds (`0` = immediate).
+    pub backoff_ms: u64,
+    /// Fan-out retention, milliseconds.
+    pub retention_ms: u64,
+}
+
+/// A **webhook sink** (PLAN-messaging-consumer-delivery, increment d): a host-run pseudo-consumer
+/// that drains a project-bus topic and delivers each message as an outbound **signed POST** to a
+/// sealed, SSRF-confined destination. The POST IS the delivery — an HTTP `2xx` acks the message
+/// (deleted for good), a non-`2xx` / timeout nacks it (held `backoff_ms × attempts` before
+/// redelivery), and `max_attempts` dead-letters it: the SAME durable claim / lease / ack / nack / DLQ
+/// core every consumer rides ([`crate::messaging`-less here, but the server's `Messaging` trait]),
+/// with no new durability primitive.
+///
+/// **ONE record type, TWO registration paths** (owner decision): a runtime
+/// `PUT`/`DELETE /api/projects/{proj}/bus/sinks/{name}` (`Messaging·Admin`-gated) persisted in the
+/// control-plane KV, AND a config-declared [`DeployConfig::webhook_sinks`] block activated on deploy.
+/// Both deserialize into THIS type and run the SAME [`Self::validate`] — the logic is never
+/// duplicated.
+///
+/// **Secrets never inline.** `url_secret` / `sign_secret` are sealed `boatramp:<name>` references into
+/// the sink's PROJECT secret store, resolved host-side at delivery time; the raw URL never rides a
+/// request body and is never logged. There is deliberately **no `allow_private`** field — relaxing
+/// the SSRF floor is an operator-only posture (as on the node-health webhook), never consumer-settable,
+/// so a sink can NEVER be pointed at a private / loopback / cloud-metadata address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookSink {
+    /// The sink name — a valid resource slug, unique within the project. Authoritative from the URL
+    /// path on the runtime surface; the record key on the config surface.
+    pub name: String,
+    /// The project-bus topic to drain (`"<topic>"`, or a slashed `"orders/created"`). Namespaced to
+    /// `{project}/bus/<topic>` host-side from the TRUSTED project, never a client-supplied project.
+    pub topic: String,
+    /// Durable fan-out lane (own cursor / lease / DLQ). Empty ⇒ the default competing-consumer
+    /// work-queue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// Sealed `boatramp:<name>` reference resolving to the destination URL in the project secret
+    /// store. NEVER a plaintext URL (the raw URL never lands in config or a request body, and is
+    /// never logged).
+    pub url_secret: String,
+    /// Per-sink egress allowlist: `host-glob:port` entries the RESOLVED destination MUST match
+    /// (register-time AND delivery-time). Modeled on `ConsumerConfig.dynamic_egress_hosts` — HTTPS
+    /// only, SSRF-floored, **empty ⇒ deny-all**. An IP-literal destination never matches (names only),
+    /// so `169.254.169.254` / RFC1918 / loopback fail the allowlist AND the `is_global_ip` floor.
+    pub egress_allow: Vec<String>,
+    /// Sealed `boatramp:<name>` reference to the HMAC key the POST body is signed with (per-sink).
+    pub sign_secret: String,
+    /// Visibility lease (ms) per claimed message. `None` ⇒ the server default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ms: Option<u64>,
+    /// Dead-letter threshold. `None` ⇒ the server default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// Linear redelivery backoff base (ms): a failed delivery is held `backoff_ms × attempts` before
+    /// it is claimable again — the SAME backoff the wasm consumer uses. `None`/`0` ⇒ immediate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<u64>,
+    /// Max leased-but-unacked messages outstanding at once (back-pressure, reusing the dispatcher's
+    /// `in_flight_count` gate). `None` ⇒ bounded only by the per-claim batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ack_pending: Option<usize>,
+}
+
+impl WebhookSink {
+    /// The sealed-secret reference scheme a sink's `url_secret` / `sign_secret` must use (a project
+    /// secret, sealed at rest — never a plaintext URL or a host-env ref).
+    pub const SEALED_REF_PREFIX: &'static str = "boatramp:";
+
+    /// Validate the record — the SINGLE validation both registration paths run (one record, one
+    /// check). Fail-closed on a bad name / topic / secret ref / egress glob, so a misconfigured sink
+    /// is a LOUD error at register / apply, never a silent dead or over-broad sink.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !crate::project::is_valid_resource_slug(&self.name) {
+            return Err(ConfigError::parse(format!(
+                "webhook sink name {:?} is invalid — {}",
+                self.name,
+                crate::project::INVALID_NAME_REASON
+            )));
+        }
+        let topic = self.topic.trim();
+        if topic.is_empty() {
+            return Err(ConfigError::parse(format!(
+                "webhook sink {:?} has an empty topic",
+                self.name
+            )));
+        }
+        // The bus key is `{project}/bus/<topic>`; a `..`-traversal or absolute topic must never escape
+        // that prefix (the server re-screens with `validate_object_key`, but catch it loud at apply).
+        if topic.starts_with('/') || topic.split('/').any(|seg| seg == ".." || seg == ".") {
+            return Err(ConfigError::parse(format!(
+                "webhook sink {:?} topic {topic:?} must be a relative bus topic (no leading '/', no \
+                 '.'/'..' segments)",
+                self.name
+            )));
+        }
+        // N3 (belt-and-suspenders): the topic is echoed into the `X-Boatramp-Topic` delivery header. A
+        // control character (e.g. `\n`) cannot currently be injected — the header is set from this
+        // already-validated value — but reject it here for cleanliness so a malformed topic never
+        // reaches the wire.
+        if let Some(bad) = topic.chars().find(|c| c.is_control()) {
+            return Err(ConfigError::parse(format!(
+                "webhook sink {:?} topic {topic:?} must not contain control characters (found {bad:?})",
+                self.name
+            )));
+        }
+        // M-A (N6): the fan-out group (empty ⇒ the default work-queue) keys the per-topic group state,
+        // so validate it as a single clean key segment here — refused LOUDLY at register/apply, never
+        // a silent cross-topic keyspace collision at drain.
+        if !self.group.is_empty()
+            && let Err(reason) = crate::project::validate_consumer_group(&self.group)
+        {
+            return Err(ConfigError::parse(format!(
+                "webhook sink {:?} group {:?} is invalid — {reason}",
+                self.name, self.group
+            )));
+        }
+        for (field, value) in [
+            ("url_secret", &self.url_secret),
+            ("sign_secret", &self.sign_secret),
+        ] {
+            let v = value.trim();
+            if v.is_empty() {
+                return Err(ConfigError::parse(format!(
+                    "webhook sink {:?} needs a non-empty {field} (a sealed `{}<name>` project secret \
+                     reference)",
+                    self.name,
+                    Self::SEALED_REF_PREFIX
+                )));
+            }
+            match v.strip_prefix(Self::SEALED_REF_PREFIX) {
+                Some(name) if !name.trim().is_empty() => {}
+                _ => {
+                    return Err(ConfigError::parse(format!(
+                        "webhook sink {:?} {field} {v:?} must be a sealed `{}<name>` project-secret \
+                         reference (never a plaintext URL/secret)",
+                        self.name,
+                        Self::SEALED_REF_PREFIX
+                    )));
+                }
+            }
+        }
+        // Empty `egress_allow` ⇒ deny-all, which would make the sink deliver NOTHING — a silent dead
+        // sink. Require at least one `host-glob:port` destination so the operator declares reach
+        // explicitly, then lint each entry's syntax (the SAME lint the consumer `dynamic_egress_hosts`
+        // lane runs, so a typo fails loud here, not as a silent never-match at delivery).
+        if self.egress_allow.is_empty() {
+            return Err(ConfigError::parse(format!(
+                "webhook sink {:?} egress_allow is empty (deny-all) — declare at least one \
+                 `host-glob:port` destination the sink may POST to",
+                self.name
+            )));
+        }
+        validate_dynamic_egress_hosts(&self.egress_allow)?;
+        Ok(())
+    }
+
+    /// The shared, delivery-transport-agnostic subscription knobs this sink drains with — the SAME
+    /// [`SubscriptionParams`] the wasm consumer, long-poll (a), and stream (b) consume, so the sink is
+    /// consumer-type-agnostic over the one durable core.
+    pub fn subscription(&self) -> SubscriptionParams {
+        SubscriptionParams {
+            group: self.group.clone(),
+            start: StartPosition::default(),
+            lease_ms: self.lease_ms,
+            max_attempts: self.max_attempts,
+            max_batch: None,
+            max_ack_pending: self.max_ack_pending,
+            backoff_ms: self.backoff_ms,
+            retention_ms: None,
+        }
+    }
+}
+
+/// Whether a RESOLVED webhook destination `host:port` is permitted by a `host-glob:port` allowlist —
+/// the register-time AND delivery-time allowlist leg of the webhook-sink SSRF confinement (increment
+/// d). **Empty ⇒ deny-all** (fail-closed). An IP-literal host NEVER matches (names only — the list can
+/// never widen reach to a raw IP; a raw internal IP is refused here AND by the `is_global_ip` floor).
+///
+/// Mirrors the runtime semantics of the consumer `dynamic_egress_hosts` matcher
+/// (`boatramp_handlers::engine::dynamic_egress_host_allowed`) — the SAME `host-glob:port` parse the
+/// co-located [`validate_dynamic_egress_entry`] lints — reusing [`crate::gateway::gateway_host_matches`]
+/// for the glob (case-insensitive exact / `*.suffix` single-label / `**.suffix` or bare `**`
+/// any-suffix). Re-stated at this layer (rather than shared as one fn with the handler engine) because
+/// `boatramp-handlers` does not depend on `boatramp-types`.
+pub fn egress_host_allowed(entries: &[String], host: &str, port: u16) -> bool {
+    // An IP literal never name-matches (names only; brackets tolerated on an IPv6 literal).
+    let host_raw = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host_raw.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let host_norm = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_norm.is_empty() {
+        return false;
+    }
+    for entry in entries {
+        // Split the REQUIRED trailing `:<port>` on the LAST colon; a missing / non-numeric port is
+        // malformed ⇒ never matches (and is rejected at deploy by `validate_dynamic_egress_entry`).
+        let Some((glob, port_s)) = entry.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(entry_port) = port_s.trim().parse::<u16>() else {
+            continue;
+        };
+        if entry_port != port {
+            continue;
+        }
+        if crate::gateway::gateway_host_matches(glob, &host_norm) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A scheduled invocation of a declared handler route.
@@ -1174,8 +1902,13 @@ impl CronRunAs {
 }
 
 /// A host-level SSE (or WebSocket) endpoint fanning out messaging topics.
+///
+/// `#[non_exhaustive]`: construct via [`StreamConfig::builder`] + the builder's setters (or
+/// `StreamConfig::default()` + field assignment) so a future field add stays non-breaking for
+/// downstream crates (the sibling [`crate::compute::ComputeSpec`] follows the same contract).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct StreamConfig {
     /// Route the SSE (or WebSocket) endpoint is served at.
     pub route: String,
@@ -1206,6 +1939,123 @@ pub struct StreamConfig {
     /// topics that match a declared template (a compromised guest can't invent a new topic namespace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authz: Option<StreamAuthz>,
+    /// **Operator-declared CORS origin allowlist for this (host-served) stream.** A native stream has
+    /// no guest to emit `Access-Control-*`, so a cross-origin browser `EventSource`/`fetch` to this
+    /// route is blocked unless the operator lists the calling origins here. Each entry is an exact
+    /// `scheme://host[:port]` origin; a single `"*"` entry permits any origin (still echoed back
+    /// specifically, never literal `*`, and always `Vary: Origin` — so it stays cache-safe). Empty
+    /// (the default) ⇒ **no CORS headers at all** (same-origin only), so an existing deploy is
+    /// byte-for-byte unchanged. The host answers the preflight `OPTIONS` itself and echoes
+    /// `Access-Control-Allow-Origin` for a matched origin ONLY — a non-allowlisted origin gets
+    /// nothing. By default `Access-Control-Allow-Credentials` is never set (bearer-token auth, not
+    /// cookies); see [`Self::cors_allow_credentials`] to opt in for a cookie-auth client. The
+    /// allowlist is config, never request-derived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cors_allowed_origins: Vec<String>,
+    /// **Opt-in: also emit `Access-Control-Allow-Credentials: true`** alongside the echoed origin
+    /// above, for a cookie-auth (`credentials: "include"`) browser client. A browser requires
+    /// `Access-Control-Allow-Credentials: true` on BOTH the preflight and the actual response before
+    /// it will let a credentialed cross-origin request through — without it, the browser blocks even
+    /// the `OPTIONS` preflight. This is safe to set `true` precisely because `cors_allowed_origins`
+    /// never echoes literal `*` alongside it: the matched-origin machinery always echoes the
+    /// specific caller origin (even for a `"*"` allowlist entry), and `Access-Control-Allow-Credentials`
+    /// is only ever emitted alongside that specific echoed origin — the one combination the Fetch spec
+    /// permits for a credentialed request. **Default `false`** (today's behavior, byte-for-byte
+    /// unchanged) — credentialed cross-origin is a materially bigger trust grant than a bearer-only
+    /// allowlist (a matched origin's cookies ride along), so it is opt-in even when
+    /// `cors_allowed_origins` is already set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cors_allow_credentials: bool,
+}
+
+impl StreamConfig {
+    /// Start building a stream config from its required core — the route it is served at.
+    /// Every other field defaults (no topics, SSE not WebSocket, no `publish_topic`, no
+    /// `authz`, no CORS allowlist, no credentialed CORS) and is set with the returned
+    /// [`StreamConfigBuilder`]'s methods. This is the supported construction path: `StreamConfig` is
+    /// `#[non_exhaustive]`, so a downstream crate cannot (and need not) use a struct literal,
+    /// and a field added in a later release stays a non-breaking change.
+    ///
+    /// ```
+    /// use boatramp_types::config::StreamConfig;
+    ///
+    /// // A downstream crate builds a stream with NO struct literal (so a future field add is
+    /// // non-breaking). Only the deviations from the defaults are set.
+    /// let stream = StreamConfig::builder("/events/:room")
+    ///     .topics(vec!["room/{room}/events".into()])
+    ///     .build();
+    /// assert_eq!(stream.route, "/events/:room");
+    /// assert!(!stream.websocket);
+    /// assert!(stream.authz.is_none());
+    /// ```
+    #[must_use]
+    pub fn builder(route: impl Into<String>) -> StreamConfigBuilder {
+        StreamConfigBuilder {
+            inner: Self {
+                route: route.into(),
+                topics: Vec::new(),
+                websocket: false,
+                publish_topic: None,
+                authz: None,
+                cors_allowed_origins: Vec::new(),
+                cors_allow_credentials: false,
+            },
+        }
+    }
+}
+
+/// Fluent builder for a [`StreamConfig`] (`StreamConfig::builder(route)`). The route is taken
+/// at construction; every other field has a setter and otherwise keeps its documented default.
+/// `build()` yields the config. The ergonomic construction path for downstream crates now that
+/// [`StreamConfig`] is `#[non_exhaustive]`.
+#[derive(Debug, Clone)]
+pub struct StreamConfigBuilder {
+    inner: StreamConfig,
+}
+
+impl StreamConfigBuilder {
+    /// Set the topics broadcast to connected clients (server→client).
+    #[must_use]
+    pub fn topics(mut self, topics: Vec<String>) -> Self {
+        self.inner.topics = topics;
+        self
+    }
+    /// Serve this route as a WebSocket instead of SSE.
+    #[must_use]
+    pub fn websocket(mut self, websocket: bool) -> Self {
+        self.inner.websocket = websocket;
+        self
+    }
+    /// Set the client→server publish topic (WebSocket only). `None` ⇒ receive-only.
+    #[must_use]
+    pub fn publish_topic(mut self, publish_topic: Option<String>) -> Self {
+        self.inner.publish_topic = publish_topic;
+        self
+    }
+    /// Set the per-connection authorization strategy. `None` ⇒ unauthenticated broadcast.
+    #[must_use]
+    pub fn authz(mut self, authz: Option<StreamAuthz>) -> Self {
+        self.inner.authz = authz;
+        self
+    }
+    /// Set the operator-declared CORS origin allowlist.
+    #[must_use]
+    pub fn cors_allowed_origins(mut self, cors_allowed_origins: Vec<String>) -> Self {
+        self.inner.cors_allowed_origins = cors_allowed_origins;
+        self
+    }
+    /// Opt in to `Access-Control-Allow-Credentials: true` for a cookie-auth cross-origin client.
+    /// Default `false`; see [`StreamConfig::cors_allow_credentials`].
+    #[must_use]
+    pub fn cors_allow_credentials(mut self, cors_allow_credentials: bool) -> Self {
+        self.inner.cors_allow_credentials = cors_allow_credentials;
+        self
+    }
+    /// Finish building the [`StreamConfig`].
+    #[must_use]
+    pub fn build(self) -> StreamConfig {
+        self.inner
+    }
 }
 
 /// Per-connection authorization strategy for a host [`StreamConfig`] (#11).
@@ -1237,8 +2087,25 @@ pub enum StreamAuthz {
         /// from the raw request alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_claims: Option<HandlerGraphqlTokenClaims>,
-        /// The guest handler route that authorizes the connection and returns its topic set.
+        /// The **bare name of a deployed TOP-LEVEL function** — the invoke target the host calls once
+        /// per subscribe to authorize the connection and return its topic set. This is NOT a route
+        /// path and NOT `<site>/<name>`: it is resolved through the invoke runtime (the same name
+        /// space `boatramp function deploy <name> <component.wasm>` and a top-level `functions:` block
+        /// write), never a site `routing.handlers` route (a routed handler has no invocable function
+        /// record). Deploy the authorizer function BEFORE activating the stream — activation refuses a
+        /// stream whose `handler` names no resolvable function (else every subscribe would 503).
         handler: String,
+        /// **Opt-in per-connection cap** on how many distinct topics the guest authorizer may grant
+        /// one connection, enforced AFTER the returned set is confined to the declared `topics`
+        /// templates. `None` ⇒ **unlimited** (the default — existing deploys are unchanged). `Some(n)`
+        /// refuses the connection (fail-closed, before any subscribe) if the confined set exceeds `n`
+        /// — a defense-in-depth resource guard within the trusted-guest model, so a bug/compromise in
+        /// the authorizer can't fan one connection out to an unbounded number of hub subscriptions.
+        /// The host never silently truncates — an over-returning authorizer is loud. `Some(0)` is
+        /// nonsensical (it would refuse every connection) and is rejected at validate. Only meaningful
+        /// here: a `Scoped` stream's topic set is already host-bounded by its membership checks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_topics_per_connection: Option<u32>,
     },
 }
 
@@ -1357,12 +2224,24 @@ pub struct SessionConfig {
     /// posture-gated (`allow_guest_tcp_egress`), SSRF-floored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_allowlist: Vec<String>,
+    /// Per-component **dynamic egress host allowlist** for this session component's host-mediated
+    /// `tcp-egress` runtime-resolved-host dial (same contract as
+    /// [`HandlerConfig::dynamic_egress_hosts`]): the `host-glob:port` targets whose NAME the guest may
+    /// dial via `connect-tls` at runtime, host-authoritative, **empty ⇒ deny-all**, HTTPS-only +
+    /// SSRF-floored + DNS-rebind-choked, posture-gated by `allow_guest_dynamic_egress`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_egress_hosts: Vec<String>,
     /// Per-component **writable-zone allowlist** for the gated `dns-publish` capability (same contract
     /// as [`HandlerConfig::dns_publish_zones`]): the authorized zone-suffix globs this session's
     /// component may WRITE DNS records under (own name only). **Empty ⇒ deny-all.** Posture-gated
     /// (`allow_guest_dns_publish`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_publish_zones: Vec<String>,
+    /// Per-component **runtime-registerable zone-root allowlist** for the RUNTIME per-tenant
+    /// `dns-publish` credential path (same contract as [`HandlerConfig::dynamic_dns_zones`], cap-req
+    /// #31). **Empty ⇒ deny-all.** Posture-gated (`allow_guest_dynamic_dns_publish`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_dns_zones: Vec<String>,
     /// Per-session approved **NS-target allowlist** for a sub-zone `NS` delegation (same contract as
     /// [`HandlerConfig::dns_publish_ns_targets`]): the authorized nameserver targets a sub-zone NS this
     /// session writes may point to, consulted only under the `allowlist` NS posture. **Empty ⇒
@@ -1471,8 +2350,16 @@ impl CompressionConfig {
 /// Site-scoped handler policy: the capability allowlist and resource caps that
 /// a deployment's requested handler config is intersected against at
 /// activation (deny by default).
+///
+/// `#[non_exhaustive]`: construct via [`HandlersSiteConfig::builder`] + the builder's setters (or,
+/// in-crate, `HandlersSiteConfig::default()` + field assignment) so a future field add stays
+/// non-breaking for downstream crates (the sibling [`StreamConfig`] / [`crate::compute::ComputeSpec`]
+/// follow the same contract). v0.75.0 added the runtime egress overlay (`egress_allow`); sealing this
+/// long-published struct is itself breaking (forbids cross-crate struct literals even with
+/// `..Default`), landed with the builder + the construction-site migration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct HandlersSiteConfig {
     /// Whether handlers run for this site at all.
     pub enabled: bool,
@@ -1566,6 +2453,216 @@ pub struct HandlersSiteConfig {
     /// site-level decision rather than route-by-route sprinkling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_ceiling_exceptions: bool,
+    /// **Runtime-editable, operator-managed per-workload egress overlay** (PLAN-egress-runtime-authz,
+    /// roadmap #12). The `handlers.secrets` analog for outbound TCP: a per-workload set of ADDITIONAL
+    /// static `host:port` / `ip:port` / `CIDR:port` targets — the SAME grammar as
+    /// [`HandlerConfig::egress_allowlist`] — that are **unioned** onto that workload's deploy-time
+    /// `egress_allowlist` at dispatch, so a per-customer host known only at RUNTIME
+    /// (`imap.gstruct.com:993`) can be reached without a redeploy. The map key is the workload's
+    /// dispatch identity: a handler's (or cron-routed handler's) `route`, or a consumer's `topic`;
+    /// only the named workload gets the extra hosts (least-privilege parity with the per-handler
+    /// deploy field). Set via the authenticated control-plane `PUT /api/sites/{site}/config` — the
+    /// SAME path that edits `secrets` — so it is **host-authoritative, NEVER guest-supplied at dial**.
+    ///
+    /// **Additive-only / reach-not-authority.** The overlay only widens WHICH global `host:port`s an
+    /// already-granted, posture-ON workload may reach. It does NOT grant `wasi:sockets`, does NOT flip
+    /// the node posture, and does NOT relax the dial-time gate: every entry still passes the UNCHANGED
+    /// [`crate::access::is_global_ip`] SSRF floor + the resolve-then-compare-peer static matcher +
+    /// the DNS-rebind pin at dial, so an internal/metadata/RFC1918/loopback entry is still refused.
+    /// **Empty ⇒ no overlay** (byte-identical to the deploy allowlists alone; deny-all if those are
+    /// also empty — the union of two empty allowlists is empty). The matched entries feed only the
+    /// STATIC matcher, consulted on BOTH `connect-tls` AND `connect-plaintext` (so plaintext POP3 and
+    /// IMAPS are both covered); the dynamic/glob runtime-host path is unchanged (TLS-only, deploy-set).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub egress_allow: BTreeMap<String, Vec<String>>,
+}
+
+impl HandlersSiteConfig {
+    /// Start building a site handler policy. Every field defaults (handlers off, no caps, empty
+    /// allowlists/overlays) and is set with the returned [`HandlersSiteConfigBuilder`]'s methods.
+    /// This is the supported construction path now that `HandlersSiteConfig` is `#[non_exhaustive]`:
+    /// a downstream crate cannot use a struct literal (so a later field add stays non-breaking), and
+    /// in-crate code may still use `Default::default()` + field assignment.
+    ///
+    /// ```
+    /// use boatramp_types::config::HandlersSiteConfig;
+    ///
+    /// let cfg = HandlersSiteConfig::builder()
+    ///     .enabled(true)
+    ///     .allow_imports(vec!["wasi:keyvalue".into()])
+    ///     .build();
+    /// assert!(cfg.enabled);
+    /// assert!(cfg.egress_allow.is_empty());
+    /// ```
+    #[must_use]
+    pub fn builder() -> HandlersSiteConfigBuilder {
+        HandlersSiteConfigBuilder {
+            inner: Self::default(),
+        }
+    }
+
+    /// The EFFECTIVE static outbound-TCP allowlist for one workload: the deploy-time slice
+    /// (`deploy`) unioned with the runtime-editable overlay registered for `workload`
+    /// ([`Self::egress_allow`], PLAN-egress-runtime-authz #12). The union is the ONLY sound merge of
+    /// two allowlists — it preserves `empty ⇒ deny-all` (the union of two empties is empty) and is
+    /// strictly additive: it widens WHICH `host:port`s are reachable, never relaxes the dial-time gate
+    /// or the SSRF floor (the caller feeds the result to the UNCHANGED `resolve_and_gate_tcp_egress`).
+    ///
+    /// Host-authoritative: both inputs are control-plane config (the deploy manifest and the
+    /// authenticated site-config PUT) — never guest-supplied. **Absent or empty overlay ⇒ the deploy
+    /// slice verbatim** (byte-identical to pre-overlay behavior; the dispatch attach guard
+    /// `!allowlist.is_empty()` is unchanged). Deploy entries are preserved in order; overlay entries
+    /// not already present are appended (a duplicate is a harmless no-op the matcher dedups anyway).
+    #[must_use]
+    pub fn effective_egress_allowlist(&self, workload: &str, deploy: &[String]) -> Vec<String> {
+        let Some(extra) = self.egress_allow.get(workload).filter(|e| !e.is_empty()) else {
+            // No overlay for this workload ⇒ no change (byte-identical to the deploy slice).
+            return deploy.to_vec();
+        };
+        let mut effective = deploy.to_vec();
+        for host in extra {
+            if !effective.iter().any(|e| e == host) {
+                effective.push(host.clone());
+            }
+        }
+        effective
+    }
+
+    /// Validate every entry of the runtime egress overlay ([`Self::egress_allow`]) at the PUT
+    /// chokepoint, fail-closed-loud (PLAN-egress-runtime-authz #12, the `WebhookSink::validate`
+    /// discipline): a malformed `host:port` is a loud rejection, never a silently-stored
+    /// never-match. Each entry uses the SAME `host|ip|cidr:port` grammar the static matcher
+    /// (`boatramp-handlers::engine::tcp_egress_allowed`) consumes.
+    pub fn validate_egress_overlay(&self) -> Result<(), ConfigError> {
+        for (workload, hosts) in &self.egress_allow {
+            for entry in hosts {
+                if let Err(e) = validate_static_egress_entry(entry) {
+                    return Err(ConfigError::parse(format!(
+                        "handlers.egress_allow[{workload:?}]: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fluent builder for a [`HandlersSiteConfig`] (`HandlersSiteConfig::builder()`). Every field has a
+/// setter and otherwise keeps its documented default; `build()` yields the config. The ergonomic
+/// construction path for downstream crates now that [`HandlersSiteConfig`] is `#[non_exhaustive]`.
+#[derive(Debug, Clone)]
+pub struct HandlersSiteConfigBuilder {
+    inner: HandlersSiteConfig,
+}
+
+impl HandlersSiteConfigBuilder {
+    /// Whether handlers run for this site at all.
+    #[must_use]
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.inner.enabled = enabled;
+        self
+    }
+    /// Interfaces handlers on this site may import (subset of `KNOWN_IMPORTS`).
+    #[must_use]
+    pub fn allow_imports(mut self, allow_imports: Vec<String>) -> Self {
+        self.inner.allow_imports = allow_imports;
+        self
+    }
+    /// Cap on per-handler memory (MiB).
+    #[must_use]
+    pub fn max_memory_mb(mut self, max_memory_mb: Option<u32>) -> Self {
+        self.inner.max_memory_mb = max_memory_mb;
+        self
+    }
+    /// Cap on per-handler timeout (ms).
+    #[must_use]
+    pub fn max_timeout_ms(mut self, max_timeout_ms: Option<u32>) -> Self {
+        self.inner.max_timeout_ms = max_timeout_ms;
+        self
+    }
+    /// Cap on concurrent invocations for the site.
+    #[must_use]
+    pub fn max_concurrency(mut self, max_concurrency: Option<u32>) -> Self {
+        self.inner.max_concurrency = max_concurrency;
+        self
+    }
+    /// Cap on per-handler CPU fuel.
+    #[must_use]
+    pub fn max_fuel(mut self, max_fuel: Option<u64>) -> Self {
+        self.inner.max_fuel = max_fuel;
+        self
+    }
+    /// Env-var name → secret reference, injected at instantiation.
+    #[must_use]
+    pub fn secrets(mut self, secrets: BTreeMap<String, String>) -> Self {
+        self.inner.secrets = secrets;
+        self
+    }
+    /// Named aliases (besides the live deployment) that also run background work.
+    #[must_use]
+    pub fn background_aliases(mut self, background_aliases: Vec<String>) -> Self {
+        self.inner.background_aliases = background_aliases;
+        self
+    }
+    /// Cap on concurrent SSE stream connections for the site.
+    #[must_use]
+    pub fn max_stream_connections(mut self, max_stream_connections: Option<u32>) -> Self {
+        self.inner.max_stream_connections = max_stream_connections;
+        self
+    }
+    /// Cap on captured guest log lines per second for the site.
+    #[must_use]
+    pub fn max_log_rate(mut self, max_log_rate: Option<u32>) -> Self {
+        self.inner.max_log_rate = max_log_rate;
+        self
+    }
+    /// Opt OUT of capturing the site's guest `stdout`/`stderr` + `wasi:logging`.
+    #[must_use]
+    pub fn disable_log_capture(mut self, disable_log_capture: bool) -> Self {
+        self.inner.disable_log_capture = disable_log_capture;
+        self
+    }
+    /// Edge response cache config.
+    #[must_use]
+    pub fn cache(mut self, cache: Option<HandlerCacheConfig>) -> Self {
+        self.inner.cache = cache;
+        self
+    }
+    /// GraphQL edge query-guard config.
+    #[must_use]
+    pub fn graphql(mut self, graphql: Option<HandlerGraphqlConfig>) -> Self {
+        self.inner.graphql = graphql;
+        self
+    }
+    /// Browser cookie session auth config.
+    #[must_use]
+    pub fn cookie_auth(mut self, cookie_auth: Option<CookieAuthConfig>) -> Self {
+        self.inner.cookie_auth = cookie_auth;
+        self
+    }
+    /// Site-level in-site tenancy ceiling (Dimension 0).
+    #[must_use]
+    pub fn tenancy(mut self, tenancy: Option<crate::tenancy::Tenancy>) -> Self {
+        self.inner.tenancy = tenancy;
+        self
+    }
+    /// Site-level enablement of per-route ceiling exceptions (task #470).
+    #[must_use]
+    pub fn allow_ceiling_exceptions(mut self, allow_ceiling_exceptions: bool) -> Self {
+        self.inner.allow_ceiling_exceptions = allow_ceiling_exceptions;
+        self
+    }
+    /// Runtime-editable per-workload egress overlay (PLAN-egress-runtime-authz #12).
+    #[must_use]
+    pub fn egress_allow(mut self, egress_allow: BTreeMap<String, Vec<String>>) -> Self {
+        self.inner.egress_allow = egress_allow;
+        self
+    }
+    /// Finish building the [`HandlersSiteConfig`].
+    #[must_use]
+    pub fn build(self) -> HandlersSiteConfig {
+        self.inner
+    }
 }
 
 /// Browser cookie session auth for a site (see [`HandlersSiteConfig::cookie_auth`]). boatramp
@@ -1716,6 +2813,56 @@ pub struct HandlerGraphqlConfig {
     /// gateways; not to `data:` connector sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subgraphs: Option<Vec<String>>,
+    /// **Run-attach subscriptions** (PLAN-run-streaming P3): the subscription ROOT FIELD NAMES on this
+    /// site that ATTACH to a durable RUN by id instead of fanning out a messaging topic.
+    /// When a GraphQL subscription's single root field is one of these AND carries a run-id argument
+    /// (named `id` or `runId` — a string literal or a `$variable`), the host attaches to that run via
+    /// the P1 run engine (fenced to the SUBSCRIBER's resolved tenant scope — a subscription can never
+    /// attach a run outside its own tenant) and frames each run envelope as a graphql-sse `next` event,
+    /// resumable by `Last-Event-ID` (the `seq`), ending with a graphql-sse `complete` on the run's
+    /// terminal event. boatramp stays **GraphQL-AWARE, not an engine**: the guest's own `async-graphql`
+    /// resolver is the AUTHORITY for which client gets which run (its START mutation mints + hands out
+    /// the unguessable run id via the `run` capability); the subscription merely presents that id, and
+    /// the host attaches — it never executes the resolver. Requires the OFF-by-default node posture
+    /// `allow_guest_run_streaming` (a subscription on a listed field is REFUSED when it is off) + the
+    /// `run-streaming` build feature. **Default empty ⇒ no run-attach fields** (every subscription takes
+    /// the ordinary topic-fan-out path, byte-identical — opt-in only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_subscriptions: Vec<String>,
+    /// **Operator-declared CORS origin allowlist for the host-served GraphQL subscription
+    /// stream** (`run_subscriptions` and the topic-fan-out graphql-sse path both go through the
+    /// host, not the guest — see [`StreamConfig::cors_allowed_origins`], whose semantics this
+    /// mirrors). A host-served subscription has no guest in the loop to emit
+    /// `Access-Control-*`, so a cross-origin browser `EventSource`/`fetch` to `/graphql` is
+    /// blocked unless the operator lists the calling origins here. Each entry is an exact
+    /// `scheme://host[:port]` origin; a single `"*"` entry permits any origin (still echoed
+    /// back specifically, never literal `*`, and always `Vary: Origin` — so it stays
+    /// cache-safe). Empty (the default) ⇒ **no CORS headers at all** (same-origin only), so an
+    /// existing deploy is byte-for-byte unchanged. The host answers the preflight `OPTIONS`
+    /// itself and echoes `Access-Control-Allow-Origin` for a matched origin ONLY — a
+    /// non-allowlisted origin gets nothing. By default `Access-Control-Allow-Credentials` is
+    /// never set (bearer-token auth, not cookies); see [`Self::cors_allow_credentials`] to opt in
+    /// for a cookie-auth client. The allowlist is config, never request-derived. Does not affect
+    /// ordinary (non-subscription) GraphQL query/mutation requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cors_allowed_origins: Vec<String>,
+    /// **Opt-in: also emit `Access-Control-Allow-Credentials: true`** alongside the echoed origin
+    /// above, for a cookie-auth (`credentials: "include"`) browser client subscribing to the
+    /// host-served GraphQL stream. A browser requires `Access-Control-Allow-Credentials: true` on
+    /// BOTH the preflight and the actual (graphql-sse) response before it will let a credentialed
+    /// cross-origin subscription through — without it, the browser blocks even the `OPTIONS`
+    /// preflight, and setting `cors_allowed_origins` alone on a cookie-auth SPA breaks its
+    /// credentialed queries once the host preflight takes over `/graphql`. This is safe to set
+    /// `true` precisely because `cors_allowed_origins` never echoes literal `*` alongside it: the
+    /// matched-origin machinery always echoes the specific caller origin (even for a `"*"`
+    /// allowlist entry), and `Access-Control-Allow-Credentials` is only ever emitted alongside
+    /// that specific echoed origin — the one combination the Fetch spec permits for a
+    /// credentialed request. **Default `false`** (today's behavior, byte-for-byte unchanged) —
+    /// credentialed cross-origin is a materially bigger trust grant than a bearer-only allowlist
+    /// (a matched origin's cookies ride along), so it is opt-in even when `cors_allowed_origins`
+    /// is already set. Mirrors [`StreamConfig::cors_allow_credentials`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cors_allow_credentials: bool,
 }
 
 /// The declarative GraphQL data connector's configuration (see
@@ -1941,6 +3088,19 @@ impl HandlerGraphqlTokenClaims {
                     sw.issuer
                 )));
             }
+        }
+        // A single-issuer form that names a JWKS source MUST also set a non-empty `issuer`. Without
+        // it the verifier pins `set_issuer(&[""])` and EVERY token fails the `iss` check at runtime —
+        // a config that deploys clean then silently 401s ALL traffic (the loud-deploy-vs-silent-deny
+        // anti-pattern). Scoped to the single-issuer form (the multi-issuer form legitimately leaves
+        // `issuer` empty and pins per-verified-`iss`); also hardens the pre-existing `token_claims`.
+        if !multi && (self.jwks_env.is_some() || self.jwks_url.is_some()) && self.issuer.is_empty()
+        {
+            return Err(ConfigError::parse(
+                "token_claims: a single-issuer JWKS source (jwks_env/jwks_url) is set but `issuer` \
+                 is empty — set a non-empty `issuer` (the expected token `iss`), else every token \
+                 is rejected at runtime",
+            ));
         }
         if !multi {
             return Ok(());
@@ -2461,6 +3621,7 @@ mod tests {
         use std::collections::BTreeMap;
         let config = DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 tenancy: None,
                 token_claims: None,
                 no_secrets: false,
@@ -2478,7 +3639,9 @@ mod tests {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -2650,6 +3813,452 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_egress_hosts_syntax_lint_and_session_parity() {
+        // BR-REQ-2 INFO-2 — the deploy-time `host-glob:port` syntax lint, both the standalone
+        // predicate and via `compile_check` on the honoring lanes.
+        // Well-formed shapes (exact / `*.` / `**.` / `**`) accept.
+        for ok in [
+            "oauth2.googleapis.com:443",
+            "*.okta.com:443",
+            "**.entra.example:443",
+            "**:443",
+            "login.microsoftonline.com:8443",
+        ] {
+            validate_dynamic_egress_entry(ok).unwrap_or_else(|e| panic!("{ok:?} must accept: {e}"));
+        }
+        // Malformed shapes reject (missing/non-numeric/zero port, empty glob, empty wildcard suffix).
+        for bad in [
+            "oauth2.googleapis.com",   // no :port
+            "oauth2.googleapis.com:0", // port 0
+            "oauth2.googleapis.com:https",
+            "oauth2.googleapis.com:99999", // > u16
+            ":443",                        // empty host-glob
+            "*.:443",                      // empty suffix
+            "**.:443",                     // empty suffix
+        ] {
+            assert!(
+                validate_dynamic_egress_entry(bad).is_err(),
+                "{bad:?} must be rejected by the lint"
+            );
+        }
+
+        // A HANDLER carrying a well-formed entry validates (from_ron runs compile_check); a malformed
+        // one fails loudly at load.
+        let good = DeployConfig::from_ron(
+            r#"( handlers: [ ( route: "/sso", methods: ["POST"], component: "sso.wasm",
+                 imports: ["wasi:sockets"], dynamic_egress_hosts: ["*.okta.com:443"] ) ] )"#,
+        )
+        .expect("a well-formed dynamic_egress_hosts handler validates");
+        good.compile_check().expect("idempotent re-validate");
+        assert_eq!(
+            good.handlers[0].dynamic_egress_hosts,
+            vec!["*.okta.com:443".to_string()]
+        );
+        assert!(
+            DeployConfig::from_ron(
+                r#"( handlers: [ ( route: "/sso", methods: ["POST"], component: "sso.wasm",
+                     imports: ["wasi:sockets"], dynamic_egress_hosts: ["*.okta.com"] ) ] )"#,
+            )
+            .is_err(),
+            "a malformed dynamic_egress_hosts entry must fail loudly at load (compile_check)"
+        );
+
+        // BR-REQ-2 session egress PARITY — a SESSION component HONORS `dynamic_egress_hosts` (same as
+        // a handler), so a well-formed value validates and round-trips…
+        let sess = DeployConfig::from_ron(
+            r#"( sessions: [ ( route: "/ws", component: "ws.wasm", imports: ["wasi:sockets"],
+                 egress_allowlist: ["db.internal:5432"], dynamic_egress_hosts: ["*.okta.com:443"] ) ] )"#,
+        )
+        .expect("a session with well-formed egress allowlists validates (handler parity)");
+        assert_eq!(
+            sess.sessions[0].egress_allowlist,
+            vec!["db.internal:5432".to_string()]
+        );
+        assert_eq!(
+            sess.sessions[0].dynamic_egress_hosts,
+            vec!["*.okta.com:443".to_string()]
+        );
+        // …and a MALFORMED session entry fails the SAME syntax lint (not a silent never-match).
+        assert!(
+            DeployConfig::from_ron(
+                r#"( sessions: [ ( route: "/ws", component: "ws.wasm", imports: ["wasi:sockets"],
+                     dynamic_egress_hosts: ["*.okta.com"] ) ] )"#,
+            )
+            .is_err(),
+            "a malformed session dynamic_egress_hosts entry must fail the lint"
+        );
+    }
+
+    #[test]
+    fn runtime_egress_overlay_union_validation_and_lifecycle() {
+        // PLAN-egress-runtime-authz (#12): the runtime-editable per-workload egress overlay on
+        // `HandlersSiteConfig` — union semantics, grammar validation, per-workload + cross-site
+        // isolation, and the mailroom replace-set register/de-register lifecycle.
+        use std::collections::BTreeMap;
+        let deploy = vec!["db.internal:5432".to_string()];
+
+        // (d) EMPTY overlay ⇒ byte-identical to the deploy slice (no change — invariant d).
+        let bare = HandlersSiteConfig::default();
+        assert_eq!(
+            bare.effective_egress_allowlist("fetch", &deploy),
+            deploy,
+            "an absent overlay must leave the deploy allowlist byte-identical"
+        );
+        assert!(
+            bare.effective_egress_allowlist("fetch", &[]).is_empty(),
+            "empty deploy + empty overlay ⇒ empty (deny-all preserved)"
+        );
+
+        // (1) REGISTER: add a runtime host:port for the `fetch` workload ⇒ unioned onto the deploy
+        // slice; a DIFFERENT workload on the SAME site is unaffected (per-workload isolation, inv e).
+        let mut site_a = HandlersSiteConfig::default();
+        site_a.egress_allow.insert(
+            "fetch".to_string(),
+            vec!["imap.gstruct.com:993".to_string()],
+        );
+        let eff = site_a.effective_egress_allowlist("fetch", &deploy);
+        assert!(
+            eff.contains(&"db.internal:5432".to_string()),
+            "deploy entry preserved"
+        );
+        assert!(
+            eff.contains(&"imap.gstruct.com:993".to_string()),
+            "overlay host unioned in"
+        );
+        assert_eq!(
+            site_a.effective_egress_allowlist("other", &deploy),
+            deploy,
+            "a workload with no overlay key is unaffected (per-workload least-privilege)"
+        );
+
+        // Idempotent register: re-registering a host already present ⇒ no duplicate (dedup).
+        let eff2 =
+            site_a.effective_egress_allowlist("fetch", &["imap.gstruct.com:993".to_string()]);
+        assert_eq!(
+            eff2.iter().filter(|e| *e == "imap.gstruct.com:993").count(),
+            1,
+            "a host present in BOTH deploy and overlay appears once (dedup, idempotent)"
+        );
+
+        // (e) CROSS-SITE isolation: a SEPARATE site's config holds no overlay for `fetch`, so site
+        // A's overlay never leaks into site B's effective egress.
+        let site_b = HandlersSiteConfig::default();
+        assert!(
+            !site_b
+                .effective_egress_allowlist("fetch", &deploy)
+                .contains(&"imap.gstruct.com:993".to_string()),
+            "one site's overlay must not leak into another site's egress"
+        );
+
+        // (7) DE-REGISTER via REPLACE-SET: a PUT that omits the host (the overlay IS the registered
+        // set) ⇒ it is gone from the effective list; a PUT removing the whole key likewise.
+        let mut narrowed = site_a.clone();
+        narrowed
+            .egress_allow
+            .insert("fetch".to_string(), Vec::new());
+        assert!(
+            !narrowed
+                .effective_egress_allowlist("fetch", &deploy)
+                .contains(&"imap.gstruct.com:993".to_string()),
+            "a replace-set to the empty set de-registers the host"
+        );
+        narrowed.egress_allow.remove("fetch");
+        assert_eq!(
+            narrowed.effective_egress_allowlist("fetch", &deploy),
+            deploy,
+            "removing the whole key self-heals to the deploy slice"
+        );
+
+        // VALIDATION: valid host/ip/cidr entries accepted; an internal/metadata entry is valid
+        // SYNTAX (the SSRF floor refuses it at dial, not here); malformed shapes are a LOUD error.
+        for good in [
+            "imap.gstruct.com:993",
+            "93.184.216.34:443",
+            "10.0.0.0/8:5432",
+            "[2001:db8::1]:993",
+            "169.254.169.254:80", // valid syntax; refused at dial by the SSRF floor
+            "pop.example.com.:110",
+        ] {
+            validate_static_egress_entry(good)
+                .unwrap_or_else(|e| panic!("{good:?} must be valid syntax: {e}"));
+        }
+        for bad in [
+            "no-port-here",
+            "host:0",
+            "host:70000",
+            ":443",
+            "has space:443",
+            "/8:5432",
+        ] {
+            assert!(
+                validate_static_egress_entry(bad).is_err(),
+                "{bad:?} must be rejected as malformed"
+            );
+        }
+        // The whole-overlay validator surfaces the offending workload + reason, fail-closed.
+        let mut malformed = HandlersSiteConfig::default();
+        malformed
+            .egress_allow
+            .insert("fetch".to_string(), vec!["no-port".to_string()]);
+        assert!(
+            malformed.validate_egress_overlay().is_err(),
+            "a malformed overlay entry must fail validation (not silently stored)"
+        );
+        let mut clean = HandlersSiteConfig::default();
+        clean.egress_allow.insert(
+            "fetch".to_string(),
+            vec!["imap.gstruct.com:993".to_string()],
+        );
+        clean
+            .validate_egress_overlay()
+            .expect("a well-formed overlay validates");
+
+        // SERDE: the overlay round-trips; an empty overlay is omitted (non-breaking default).
+        let json = serde_json::to_string(&clean).unwrap();
+        assert!(
+            json.contains("egress_allow"),
+            "non-empty overlay serializes"
+        );
+        let back: HandlersSiteConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.egress_allow, clean.egress_allow);
+        let empty_json = serde_json::to_string(&HandlersSiteConfig::default()).unwrap();
+        assert!(
+            !empty_json.contains("egress_allow"),
+            "an empty overlay is skipped (byte-identical to pre-overlay configs)"
+        );
+        let _ = BTreeMap::<String, Vec<String>>::new();
+    }
+
+    #[test]
+    fn webhook_sink_validate_and_both_registration_paths_share_one_record() {
+        // PLAN-messaging-consumer-delivery (d): the ONE record + ONE validation both the runtime
+        // `PUT .../bus/sinks/{name}` surface and the config-declared `routing.webhook_sinks` block run.
+        let ok = WebhookSink {
+            name: "orders-fulfillment".into(),
+            topic: "orders/created".into(),
+            group: "fulfillment".into(),
+            url_secret: "boatramp:webhook/fulfillment-url".into(),
+            egress_allow: vec!["*.fulfillment.example.com:443".into()],
+            sign_secret: "boatramp:webhook/fulfillment-hmac".into(),
+            lease_ms: Some(30000),
+            max_attempts: Some(5),
+            backoff_ms: Some(2000),
+            max_ack_pending: Some(64),
+        };
+        ok.validate().expect("a well-formed sink validates");
+
+        // Each fail-closed check fires.
+        let bad = |mutate: &dyn Fn(&mut WebhookSink)| {
+            let mut s = ok.clone();
+            mutate(&mut s);
+            s.validate()
+        };
+        assert!(
+            bad(&|s| s.name = "bad name!".into()).is_err(),
+            "invalid name"
+        );
+        assert!(bad(&|s| s.topic = "/abs".into()).is_err(), "absolute topic");
+        assert!(
+            bad(&|s| s.topic = "a/../b".into()).is_err(),
+            "traversal topic"
+        );
+        assert!(bad(&|s| s.topic = String::new()).is_err(), "empty topic");
+        assert!(
+            bad(&|s| s.topic = "orders\ncreated".into()).is_err(),
+            "N3: a control character (e.g. a newline bound for the X-Boatramp-Topic header) is refused"
+        );
+        assert!(
+            bad(&|s| s.url_secret = "https://evil.example/x".into()).is_err(),
+            "a plaintext URL (non-sealed ref) is refused — secrets must be sealed"
+        );
+        assert!(
+            bad(&|s| s.sign_secret = String::new()).is_err(),
+            "empty sign secret"
+        );
+        assert!(
+            bad(&|s| s.egress_allow = vec![]).is_err(),
+            "empty egress_allow (deny-all) is a loud error, not a silent dead sink"
+        );
+        assert!(
+            bad(&|s| s.egress_allow = vec!["no-port-here".into()]).is_err(),
+            "a malformed host-glob:port entry fails the shared lint"
+        );
+
+        // Both registration paths converge: the config block runs the SAME validate via compile_check,
+        // and a duplicate name is refused.
+        let cfg = DeployConfig::from_ron(
+            r#"( webhook_sinks: [ ( name: "s1", topic: "orders/created",
+                 url_secret: "boatramp:u", egress_allow: ["*.example.com:443"], sign_secret: "boatramp:k" ) ] )"#,
+        )
+        .expect("a well-formed config-declared webhook sink validates");
+        assert_eq!(cfg.webhook_sinks.len(), 1);
+        cfg.compile_check().expect("idempotent re-validate");
+        assert!(
+            DeployConfig::from_ron(
+                r#"( webhook_sinks: [ ( name: "dup", topic: "t", url_secret: "boatramp:u",
+                     egress_allow: ["*.example.com:443"], sign_secret: "boatramp:k" ),
+                   ( name: "dup", topic: "t2", url_secret: "boatramp:u",
+                     egress_allow: ["*.example.com:443"], sign_secret: "boatramp:k" ) ] )"#,
+            )
+            .is_err(),
+            "a duplicate webhook sink name must fail compile_check"
+        );
+        assert!(
+            DeployConfig::from_ron(
+                r#"( webhook_sinks: [ ( name: "bad", topic: "t", url_secret: "plain-not-sealed",
+                     egress_allow: ["*.example.com:443"], sign_secret: "boatramp:k" ) ] )"#,
+            )
+            .is_err(),
+            "a non-sealed url_secret must fail compile_check (secrets must be sealed)"
+        );
+    }
+
+    // M-A (N6): a `/`-bearing (or otherwise non-segment) consumer/sink group is refused loudly at the
+    // config surface — never a silent cross-topic keyspace collision at claim.
+    #[test]
+    fn config_surfaces_reject_a_slash_bearing_group() {
+        // A webhook sink with a bad group fails validate (and so compile_check).
+        let mut sink = WebhookSink {
+            name: "s".into(),
+            topic: "orders/created".into(),
+            group: "created/evil".into(),
+            url_secret: "boatramp:u".into(),
+            egress_allow: vec!["*.example.com:443".into()],
+            sign_secret: "boatramp:k".into(),
+            lease_ms: None,
+            max_attempts: None,
+            backoff_ms: None,
+            max_ack_pending: None,
+        };
+        assert!(sink.validate().is_err(), "a '/'-group sink is refused");
+        sink.group = "fulfillment".into();
+        assert!(sink.validate().is_ok(), "a clean group sink validates");
+        sink.group = String::new();
+        assert!(
+            sink.validate().is_ok(),
+            "the default work-queue (empty group) is fine"
+        );
+
+        // A consumer with a bad group fails compile_check.
+        assert!(
+            DeployConfig::from_ron(
+                r#"( handlers: [ ( route: "/x", component: "h.wasm" ) ],
+                     consumers: [ ( topic: "orders", component: "c.wasm", group: "created/evil" ) ] )"#,
+            )
+            .is_err(),
+            "a '/'-group consumer must fail compile_check"
+        );
+        DeployConfig::from_ron(
+            r#"( handlers: [ ( route: "/x", component: "h.wasm" ) ],
+                 consumers: [ ( topic: "orders", component: "c.wasm", group: "created" ) ] )"#,
+        )
+        .expect("a clean consumer group validates");
+    }
+
+    // L-4: `SubscriptionParams::resolve` clamps a request-/config-supplied lease / max_attempts /
+    // max_ack_pending to the server caps (the one shared clamp site every transport inherits). Also the
+    // N2 `max_attempts` clamp for a webhook sink (it resolves through here).
+    #[test]
+    fn subscription_params_resolve_clamps_the_knobs() {
+        let p = SubscriptionParams {
+            group: String::new(),
+            start: StartPosition::default(),
+            lease_ms: Some(u64::MAX),
+            max_attempts: Some(u32::MAX),
+            max_batch: Some(usize::MAX),
+            max_ack_pending: Some(usize::MAX),
+            backoff_ms: None,
+            retention_ms: None,
+        };
+        let r = p.resolve();
+        assert_eq!(
+            r.lease_ms,
+            SubscriptionParams::MAX_LEASE_MS,
+            "lease clamped"
+        );
+        assert_eq!(
+            r.max_attempts,
+            SubscriptionParams::MAX_MAX_ATTEMPTS,
+            "max_attempts clamped"
+        );
+        assert_eq!(r.max_batch, SubscriptionParams::MAX_BATCH, "batch clamped");
+        assert_eq!(
+            r.max_ack_pending,
+            Some(SubscriptionParams::MAX_ACK_PENDING),
+            "max_ack_pending clamped"
+        );
+        // A 0-lease is floored to ≥ 1 (no 0-lease churn); `None` max_ack_pending stays unbounded.
+        let p0 = SubscriptionParams {
+            lease_ms: Some(0),
+            max_ack_pending: None,
+            ..Default::default()
+        };
+        let r0 = p0.resolve();
+        assert!(r0.lease_ms >= 1, "a 0 lease is floored to at least 1ms");
+        assert_eq!(
+            r0.max_ack_pending, None,
+            "None max_ack_pending stays unbounded"
+        );
+        // A webhook sink's resolved max_attempts is clamped too (N2 via the shared site).
+        let sink = WebhookSink {
+            name: "s".into(),
+            topic: "t".into(),
+            group: String::new(),
+            url_secret: "boatramp:u".into(),
+            egress_allow: vec!["*.example.com:443".into()],
+            sign_secret: "boatramp:k".into(),
+            lease_ms: None,
+            max_attempts: Some(u32::MAX),
+            backoff_ms: None,
+            max_ack_pending: None,
+        };
+        assert_eq!(
+            sink.subscription().resolve().max_attempts,
+            SubscriptionParams::MAX_MAX_ATTEMPTS,
+            "a sink's max_attempts is clamped (N2)"
+        );
+    }
+
+    #[test]
+    fn egress_host_allowed_matches_names_floors_ip_literals_and_denies_empty() {
+        // Names match the glob at the declared port; a different port/host does not.
+        let allow = vec![
+            "*.fulfillment.example.com:443".to_string(),
+            "hooks.acme.test:8443".to_string(),
+        ];
+        assert!(egress_host_allowed(
+            &allow,
+            "api.fulfillment.example.com",
+            443
+        ));
+        assert!(egress_host_allowed(&allow, "hooks.acme.test", 8443));
+        assert!(
+            !egress_host_allowed(&allow, "api.fulfillment.example.com", 8443),
+            "wrong port"
+        );
+        assert!(
+            !egress_host_allowed(&allow, "evil.example.com", 443),
+            "off-list host"
+        );
+        assert!(
+            !egress_host_allowed(&allow, "a.b.fulfillment.example.com", 443),
+            "*. is single-label"
+        );
+        // An IP literal NEVER matches (names only — can't widen reach to a raw IP), even if listed.
+        assert!(!egress_host_allowed(
+            &["169.254.169.254:443".to_string()],
+            "169.254.169.254",
+            443
+        ));
+        assert!(
+            !egress_host_allowed(&["**:443".to_string()], "10.0.0.1", 443),
+            "** never matches an IP"
+        );
+        // Empty ⇒ deny-all (fail-closed).
+        assert!(!egress_host_allowed(&[], "anything.example.com", 443));
+    }
+
+    #[test]
     fn accepts_named_blob_upload_imports_and_rejects_malformed_ones() {
         use super::{check_import, is_named_blob_upload_import};
         // The two INDEPENDENT blob-upload mint rights are accepted offline (mirrors the
@@ -2763,7 +4372,29 @@ mod tests {
         // but deserializes under another, or one that silently drops — makes the round-trip
         // fail to parse or fail equality. This is the guard for the "config field doesn't
         // round-trip" class (write a config, can't read it back).
-        let cfg = SiteConfig {
+        let cfg = representative_site_config();
+
+        // JSON is the API wire format (PUT/GET /api/sites/:site/config); `from_json` is the
+        // parser the server uses, so this exercises the exact path.
+        let json = serde_json::to_vec(&cfg).unwrap();
+        let from_json = SiteConfig::from_json(&json)
+            .unwrap_or_else(|e| panic!("SiteConfig JSON round-trip failed to parse: {e}"));
+        assert_eq!(
+            from_json, cfg,
+            "SiteConfig did not survive a JSON round-trip"
+        );
+
+        // And RON (via the derived Deserialize), the on-disk config format.
+        let ron = ron::ser::to_string(&cfg).unwrap();
+        let from_ron: SiteConfig = ron::from_str(&ron)
+            .unwrap_or_else(|e| panic!("SiteConfig RON round-trip failed to parse: {e}\n{ron}"));
+        assert_eq!(from_ron, cfg, "SiteConfig did not survive a RON round-trip");
+    }
+
+    /// A representative `SiteConfig` covering the handler/cache/graphql/cookie_auth sub-configs —
+    /// the fixture both the round-trip and the exact-shape snapshot drive.
+    fn representative_site_config() -> SiteConfig {
+        SiteConfig {
             handlers: Some(HandlersSiteConfig {
                 enabled: true,
                 allow_imports: vec!["sql".into(), "graphql".into()],
@@ -2786,23 +4417,27 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+    }
 
-        // JSON is the API wire format (PUT/GET /api/sites/:site/config); `from_json` is the
-        // parser the server uses, so this exercises the exact path.
-        let json = serde_json::to_vec(&cfg).unwrap();
-        let from_json = SiteConfig::from_json(&json)
-            .unwrap_or_else(|e| panic!("SiteConfig JSON round-trip failed to parse: {e}"));
-        assert_eq!(
-            from_json, cfg,
-            "SiteConfig did not survive a JSON round-trip"
-        );
-
-        // And RON (via the derived Deserialize), the on-disk config format.
-        let ron = ron::ser::to_string(&cfg).unwrap();
-        let from_ron: SiteConfig = ron::from_str(&ron)
-            .unwrap_or_else(|e| panic!("SiteConfig RON round-trip failed to parse: {e}\n{ron}"));
-        assert_eq!(from_ron, cfg, "SiteConfig did not survive a RON round-trip");
+    /// Exact-snapshot drift guard (B10) for the serialized `SiteConfig` **wire shape**. The
+    /// round-trip test above proves the config survives serialize→deserialize (symmetry); it does
+    /// NOT pin the *exact* bytes, so a field rename, a reordered struct field, a flipped default, or
+    /// a `skip_serializing_if` change passes it silently as long as it stays symmetric. This pins
+    /// the JSON (the `/api/sites/:site/config` wire format) AND the RON (the on-disk config file
+    /// format) so any such change diffs loudly. On an intended change, review with
+    /// `cargo insta review` (or `INSTA_UPDATE=always`) and commit the updated `.snap`.
+    #[test]
+    fn site_config_serialized_shape_snapshot() {
+        let cfg = representative_site_config();
+        // Serialize into locals first so the snapshot's recorded `expression` metadata is the
+        // variable name, not the serializer call (whose `ron::ser` path otherwise trips the typos
+        // gate on the `ser` token inside the generated `.snap`).
+        let json = serde_json::to_string_pretty(&cfg).expect("SiteConfig serializes to JSON");
+        insta::assert_snapshot!("site_config_json", json);
+        let ron_pretty = ron::ser::to_string_pretty(&cfg, ron::ser::PrettyConfig::default())
+            .expect("SiteConfig serializes to RON");
+        insta::assert_snapshot!("site_config_ron", ron_pretty);
     }
 
     #[test]
@@ -2929,6 +4564,50 @@ mod tests {
     }
 
     #[test]
+    fn base_path_defaults_empty_and_is_omitted_when_empty() {
+        // Default is "no mount" (serve at root), and an empty base_path is not
+        // serialized (so existing manifests are byte-for-byte unchanged).
+        let cfg = DeployConfig::from_ron("()").unwrap();
+        assert_eq!(cfg.base_path, "");
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("base_path"));
+        // A configured mount round-trips.
+        let cfg = DeployConfig::from_ron(r#"(base_path: "/myapp")"#).unwrap();
+        assert_eq!(cfg.base_path, "/myapp");
+        assert!(serde_json::to_string(&cfg).unwrap().contains("base_path"));
+    }
+
+    #[test]
+    fn base_path_validation_accepts_clean_mounts_and_rejects_malformed() {
+        // Clean absolute sub-paths validate (a single trailing slash is tolerated).
+        for ok in ["/myapp", "/myapp/", "/a/b", "/team-1/app"] {
+            assert!(
+                DeployConfig::from_ron(&format!("(base_path: {ok:?})")).is_ok(),
+                "base_path {ok:?} should validate"
+            );
+        }
+        // Malformed mounts fail loud at validate/sync — a prefix-confusion or
+        // traversal-shaped value must never reach request time.
+        for bad in [
+            "myapp",     // no leading slash
+            "/",         // bare root — omit base_path instead
+            "/a//b",     // empty segment
+            "/a/../b",   // dot-segment
+            "/a/./b",    // dot-segment
+            "/app*",     // glob — base_path is a literal prefix, not a pattern
+            "/app?x=1",  // query
+            "/app#frag", // fragment
+            "/ap p",     // whitespace
+            "/app\\x",   // backslash
+        ] {
+            assert!(
+                DeployConfig::from_ron(&format!("(base_path: {bad:?})")).is_err(),
+                "base_path {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn system_when_requires_an_exact_trusted_issuer_s0() {
         // PLAN-system-principal S0: `system_when` may confer the node-wide system class ONLY for an
         // EXACT, operator-named issuer. Prove every acceptance/refusal fork of the apply-time guard.
@@ -2996,6 +4675,31 @@ mod tests {
     }
 
     #[test]
+    fn single_issuer_jwks_source_requires_a_non_empty_issuer_f3() {
+        // verify_caller Security review F3: a single-issuer JWKS source (jwks_env/jwks_url) with an
+        // EMPTY `issuer` pins `set_issuer(&[""])`, so EVERY token fails the `iss` check at runtime —
+        // a config that deploys clean then silently 401s all traffic. `validate()` must reject it at
+        // apply, and accept the same source once `issuer` is set.
+        let empty_issuer = HandlerGraphqlTokenClaims {
+            issuer: String::new(),
+            jwks_env: Some("APP_JWKS".into()),
+            ..Default::default()
+        };
+        assert!(
+            empty_issuer.validate().is_err(),
+            "a single-issuer JWKS source with an empty `issuer` must be rejected at validate (F3)"
+        );
+        let with_issuer = HandlerGraphqlTokenClaims {
+            issuer: "https://app.acme.example".into(),
+            jwks_env: Some("APP_JWKS".into()),
+            ..Default::default()
+        };
+        with_issuer
+            .validate()
+            .expect("the same JWKS source is accepted once `issuer` is set");
+    }
+
+    #[test]
     fn system_when_round_trips_and_defaults_the_claim_to_role() {
         // The `claim` defaults to `role`; absent system_when round-trips to None (byte-identical).
         let bare: HandlerGraphqlTokenClaims =
@@ -3031,15 +4735,51 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&scoped).unwrap()).unwrap();
         assert_eq!(reparsed, scoped, "scoped authz round-trips");
 
+        // `handler` is the BARE NAME of a deployed top-level function (the invoke target), never a
+        // route path — see `StreamAuthz::GuestMediated::handler`.
         let guest: StreamConfig = serde_json::from_str(
             r#"{"route":"/events/shared/:mailbox","topics":["shared/{mailbox}/events"],
-                "authz":{"guest_mediated":{"handler":"/authz/stream"}}}"#,
+                "authz":{"guest_mediated":{"handler":"stream-authz"}}}"#,
+        )
+        .unwrap();
+        // An omitted `max_topics_per_connection` ⇒ None (unlimited — back-compat for existing
+        // deploys, which carry no such field).
+        assert!(matches!(
+            &guest.authz,
+            Some(StreamAuthz::GuestMediated {
+                handler,
+                max_topics_per_connection: None,
+                ..
+            }) if handler == "stream-authz"
+        ));
+        let reparsed: StreamConfig =
+            serde_json::from_str(&serde_json::to_string(&guest).unwrap()).unwrap();
+        assert_eq!(reparsed, guest, "guest-mediated authz round-trips");
+
+        // A present `max_topics_per_connection` round-trips (and `None` serializes away, so a capped
+        // config does not spuriously differ from an uncapped one).
+        let capped: StreamConfig = serde_json::from_str(
+            r#"{"route":"/events/shared/:mailbox","topics":["shared/{mailbox}/events"],
+                "authz":{"guest_mediated":{"handler":"stream-authz","max_topics_per_connection":4}}}"#,
         )
         .unwrap();
         assert!(matches!(
-            guest.authz,
-            Some(StreamAuthz::GuestMediated { .. })
+            &capped.authz,
+            Some(StreamAuthz::GuestMediated {
+                max_topics_per_connection: Some(4),
+                ..
+            })
         ));
+        let reparsed_cap: StreamConfig =
+            serde_json::from_str(&serde_json::to_string(&capped).unwrap()).unwrap();
+        assert_eq!(
+            reparsed_cap, capped,
+            "a capped guest-mediated authz round-trips"
+        );
+        assert_ne!(
+            capped, guest,
+            "a capped config differs from the uncapped one"
+        );
 
         // Absent authz ⇒ None (backward-compatible broadcast).
         let plain: StreamConfig =
@@ -3068,6 +4808,7 @@ mod tests {
             websocket: false,
             publish_topic: None,
             authz: Some(authz),
+            ..Default::default()
         };
 
         // Valid: scoped with claim + sql membership, param declared in the route.
@@ -3114,10 +4855,69 @@ mod tests {
             mk(stream(StreamAuthz::GuestMediated {
                 token_claims: None,
                 handler: String::new(),
+                max_topics_per_connection: None,
             }))
             .is_err(),
             "empty guest handler rejected"
         );
+
+        // stream-authz hardening: `handler` is the BARE NAME of a top-level function, not a route
+        // path — a `/`-bearing value (the tokenfield "treated it as a route" mistake) is rejected
+        // offline at apply/validate time, before it reaches the activation resolve-gate.
+        assert!(
+            mk(stream(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: "/authz/stream".into(),
+                max_topics_per_connection: None,
+            }))
+            .is_err(),
+            "a route-path guest handler is rejected (must be a bare function name)"
+        );
+        assert!(
+            mk(stream(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: "console/stream-authz".into(),
+                max_topics_per_connection: None,
+            }))
+            .is_err(),
+            "a `<site>/<name>` guest handler is rejected (must be a bare function name)"
+        );
+        // A leading/trailing-whitespace handler is rejected at validate — serve resolves the EXACT
+        // key, so a trimmed-passes-but-serve-503 value must never store.
+        assert!(
+            mk(stream(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: " stream-authz ".into(),
+                max_topics_per_connection: None,
+            }))
+            .is_err(),
+            "a whitespace-padded guest handler is rejected (serve uses the exact stored key)"
+        );
+        // A valid bare function name passes the offline shape-check (existence is the activation
+        // gate's job — the authorizer may be pre-deployed).
+        mk(stream(StreamAuthz::GuestMediated {
+            token_claims: None,
+            handler: "stream-authz".into(),
+            max_topics_per_connection: None,
+        }))
+        .expect("a bare function-name guest handler passes the offline shape-check");
+        // A `Some(0)` cap is nonsensical (refuses every connection) and is rejected at validate; a
+        // positive cap passes.
+        assert!(
+            mk(stream(StreamAuthz::GuestMediated {
+                token_claims: None,
+                handler: "stream-authz".into(),
+                max_topics_per_connection: Some(0),
+            }))
+            .is_err(),
+            "max_topics_per_connection: Some(0) is rejected (would refuse every connection)"
+        );
+        mk(stream(StreamAuthz::GuestMediated {
+            token_claims: None,
+            handler: "stream-authz".into(),
+            max_topics_per_connection: Some(4),
+        }))
+        .expect("a positive per-connection topic cap is accepted");
     }
 
     // Security-review MEDIUM-1 / MEDIUM-2 / LOW-3 — the apply-time coverage + JWKS-source gates.
@@ -3151,6 +4951,7 @@ mod tests {
                         claim: "mailboxes".into(),
                     }],
                 }),
+                ..Default::default()
             })
             .is_err(),
             "an ungated topic-template route param is rejected"
@@ -3175,6 +4976,7 @@ mod tests {
                     },
                 ],
             }),
+            ..Default::default()
         })
         .expect("gating every topic param passes");
 
@@ -3192,6 +4994,7 @@ mod tests {
                         claim: "mailboxes".into(),
                     }],
                 }),
+                ..Default::default()
             })
             .is_err(),
             "an ungated publish_topic route param is rejected"
@@ -3208,7 +5011,9 @@ mod tests {
                 authz: Some(StreamAuthz::GuestMediated {
                     token_claims: None,
                     handler: "authz".into(),
+                    max_topics_per_connection: None,
                 }),
+                ..Default::default()
             })
             .is_err(),
             "a guest-mediated templated publish_topic is rejected"
@@ -3229,6 +5034,7 @@ mod tests {
                         claim: "mailboxes".into(),
                     }],
                 }),
+                ..Default::default()
             })
             .is_err(),
             "scoped token_claims with no JWKS source is rejected"

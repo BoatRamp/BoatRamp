@@ -63,36 +63,17 @@ fn ip(args: &[&str]) -> bool {
 }
 
 fn sample_spec() -> ComputeSpec {
-    use boatramp_types::compute::{IsolationRequirement, RestartPolicy, RootSource};
-    ComputeSpec {
-        version: 1,
-        root: RootSource::Rootfs("r".repeat(64)),
-        kernel: "k".repeat(64),
-        // Deterministic cmdline: the guest gets `.2` (first pool IP) + a `/bin/sh`
-        // init so the read-only squashfs stays alive for the probe. The backend
-        // appends the virtio-MMIO `device=` fragments.
-        kernel_cmdline: Some(format!(
+    use boatramp_types::compute::RootSource;
+    // Deterministic cmdline: the guest gets `.2` (first pool IP) + a `/bin/sh` init so the
+    // read-only squashfs stays alive for the probe. The backend appends the virtio-MMIO
+    // `device=` fragments.
+    ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 512, 8080)
+        .kernel("k".repeat(64))
+        .kernel_cmdline(Some(format!(
             "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/bin/sh \
              ip={GUEST_IP}::{GATEWAY}:255.255.255.0::eth0:off"
-        )),
-        vcpus: 1,
-        mem_mib: 512,
-        entrypoint: vec![],
-        env: std::collections::BTreeMap::new(),
-        port: 8080,
-        restart: RestartPolicy::Always,
-        startup_grace_secs: 30,
-        scale_to_zero: false,
-        volumes: vec![],
-        writable_root: false,
-        cap_add: Vec::new(),
-        user: None,
-        isolation: IsolationRequirement::Trusted,
-        prefer_backend: None,
-        pull_secret: None,
-        bindings: vec![],
-        post_launch: vec![],
-    }
+        )))
+        .build()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -144,16 +125,18 @@ async fn launches_pings_and_stops_a_microvm() {
     )
     .expect("build backend");
 
-    let req = LaunchRequest {
-        project: "default".into(),
-        workload: "web".to_string(),
-        replica: 0,
-        spec: sample_spec(),
-        artifact: Artifact::VmImages {
+    let req = LaunchRequest::new(
+        "default".into(),
+        "web".to_string(),
+        0,
+        sample_spec(),
+        Artifact::VmImages {
             rootfs_path: rootfs,
             kernel_path: kernel,
         },
-    };
+    )
+    .with_redaction(Default::default())
+    .with_priority_class(None);
 
     let instance = backend.launch(&req).await.expect("launch replica");
     assert_eq!(
@@ -284,16 +267,18 @@ async fn serves_an_oci_workload_end_to_end() {
     let mut spec = sample_spec();
     spec.kernel_cmdline = None;
     spec.port = APP_PORT;
-    let req = LaunchRequest {
-        project: "default".into(),
-        workload: "srv".to_string(),
-        replica: 0,
+    let req = LaunchRequest::new(
+        "default".into(),
+        "srv".to_string(),
+        0,
         spec,
-        artifact: Artifact::VmImages {
+        Artifact::VmImages {
             rootfs_path: rootfs_path.display().to_string(),
             kernel_path: kernel,
         },
-    };
+    )
+    .with_redaction(Default::default())
+    .with_priority_class(None);
 
     let instance = backend.launch(&req).await.expect("launch replica");
     assert_eq!(instance.endpoint.host, GUEST2);
@@ -401,16 +386,18 @@ async fn serves_a_shell_less_scratch_image() {
     let mut spec = sample_spec();
     spec.kernel_cmdline = None;
     spec.port = APP_PORT;
-    let req = LaunchRequest {
-        project: "default".into(),
-        workload: "echo".to_string(),
-        replica: 0,
+    let req = LaunchRequest::new(
+        "default".into(),
+        "echo".to_string(),
+        0,
         spec,
-        artifact: Artifact::VmImages {
+        Artifact::VmImages {
             rootfs_path: rootfs_path.display().to_string(),
             kernel_path: kernel,
         },
-    };
+    )
+    .with_redaction(Default::default())
+    .with_priority_class(None);
 
     let instance = backend.launch(&req).await.expect("launch replica");
     assert_eq!(instance.endpoint.host, GUEST3);
@@ -520,16 +507,18 @@ async fn snapshots_and_restores_a_serving_workload() {
     spec.kernel_cmdline = None;
     spec.port = APP_PORT;
     spec.mem_mib = 256;
-    let req = LaunchRequest {
-        project: "default".into(),
-        workload: "snap".to_string(),
-        replica: 0,
+    let req = LaunchRequest::new(
+        "default".into(),
+        "snap".to_string(),
+        0,
         spec,
-        artifact: Artifact::VmImages {
+        Artifact::VmImages {
             rootfs_path: rootfs_path.display().to_string(),
             kernel_path: kernel,
         },
-    };
+    )
+    .with_redaction(Default::default())
+    .with_priority_class(None);
 
     let cleanup = || {
         let _ = ip(&["link", "del", BRIDGE4]);
@@ -680,21 +669,19 @@ async fn persistent_volume_survives_a_restart() {
     spec.kernel_cmdline = None;
     spec.port = APP_PORT;
     spec.mem_mib = 256;
-    spec.volumes = vec![VolumeRef {
-        mount: "/data".to_string(),
-        name: "persist".to_string(),
-        size_mib: 16,
-    }];
-    let req = LaunchRequest {
-        project: "default".into(),
-        workload: "vol".to_string(),
-        replica: 0,
+    spec.volumes = vec![VolumeRef::new("/data", "persist", 16)];
+    let req = LaunchRequest::new(
+        "default".into(),
+        "vol".to_string(),
+        0,
         spec,
-        artifact: Artifact::VmImages {
+        Artifact::VmImages {
             rootfs_path: rootfs_path.display().to_string(),
             kernel_path: kernel,
         },
-    };
+    )
+    .with_redaction(Default::default())
+    .with_priority_class(None);
 
     let cleanup = || {
         let _ = ip(&["link", "del", BRIDGE5]);

@@ -31,6 +31,22 @@ name: CI
 #                       REAL router() pipeline — access-denied with no provider source installed, then
 #                       applied + captured once serve's boot wiring installs it — so the serve seam
 #                       can't regress to inert again),
+#                       live-gate-dns-publish-tenant-creds (cap-req #31: the RUNTIME per-tenant
+#                       credential path — register seals a tenant token, a routed upsert reaches it,
+#                       unregister falls through, disallowed-zone/posture-off are access-denied, a
+#                       second tenant has zero cross-tenant access — mutation-proven on the posture,
+#                       allowlist, and tenancy-key checks),
+#                       live-gate-dns-oauth-exchange (cap-req #31: the gcp/azure long-lived-credential
+#                       token exchange + caching against a local mock endpoint — no real egress),
+#                       live-gate-kv-stratum-sync (PLAN-project-sync: the node-side selective-sync KV
+#                       endpoint carrying settings/graphql/history between two in-process router()
+#                       nodes — round-trip + coherence, the history→siteconfig dependency skip, an
+#                       idempotent resync, and the ≥2-tenant cross-tenant zero-leak that is mandatory
+#                       for a KV transport),
+#                       live-gate-compute-status-project-scope (the project-scoped `compute status`
+#                       token-tightening: a project_admin reads its OWN project's compute readiness
+#                       through the real router()+auth, sees ZERO of another tenant's replicas, and is
+#                       403 on another tenant's + on the node-global path — a node admin still spans all),
 #                       live-gate-connect-unary (a real Connect/gRPC-web UNARY round trip over the
 #                       hand-rolled HTTP stack — PLAN-connect-grpc IU-1, incl. the host residual
 #                       that must never compression-mangle a framed body),
@@ -61,9 +77,11 @@ on:
   # Fire on EVERY branch push — merges land both as PRs and as client-side pushes
   # straight to a branch / to main, so the gate can't assume the PR flow. A maintainer
   # sees Tier 1 before a client-side merge, and again when it lands on main. Release
-  # tags don't match `branches`, so they stay owned by release.yml.
+  # tags don't match `branches`, so they stay owned by release.yml. `stable` is excluded:
+  # release.yml moves it to an already-tagged, already-tested commit, so re-running the
+  # full gate on it is pure waste.
   push:
-    branches: ['**']
+    branches: ['**', '!stable']
   # Fork / contributor code (which can't push to the repo) is gated here instead.
   pull_request:
 
@@ -687,6 +705,158 @@ jobs:
             fi
           done
 
+      # BR-REQ-2 DYNAMIC (runtime-resolved-host) EGRESS GATE (marker `DYNAMIC EGRESS GATE OK`). The
+      # dynamic-allowlisted-egress capability lets a guest's host-mediated `tcp-egress` `connect-tls`
+      # reach a RUNTIME-resolved host validated BY NAME against an operator-authored, host-authoritative
+      # per-component `dynamic_egress_hosts` glob allowlist — HTTPS-only (the implicit-TLS dial only),
+      # SSRF-floored (`is_global_ip` unless `allow_guest_private_egress`), DNS-rebind-choked (resolve
+      # once, pin, connect to the pinned addr via `resolve_and_gate_tcp_egress`), and fail-closed (empty
+      # allowlist / posture off ⇒ deny-all). This step drives the per-candidate dynamic decision
+      # `dynamic_connect_decision` (the runtime-host leg of the gate) and asserts the marker + pass
+      # count catch a silent skip/rename. MUTATION-VERIFIED: the SAME test re-run under each
+      # `BOATRAMP_TCPEGRESS_MUTATION` dynamic value neuters ONE check — `drop_dynamic_posture` (ignore
+      # the `allow_guest_dynamic_egress` posture), `admit_unallowlisted_dynamic` (bypass the hostname
+      # allowlist) — and MUST FAIL; a PASS-under-mutation (a hollow gate) fails the merge.
+      - name: "dynamic egress gate (runtime-host, hostname-allowlisted, posture-gated, SSRF-floored)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers \
+            --features engine dynamic_connect_decision_gates_posture_ssrf_and_name -- --nocapture 2>&1 | tee dyn-egress.log
+          grep -qE 'test result: ok\. 1 passed' dyn-egress.log \
+            || { echo "::error::dynamic-egress gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'DYNAMIC EGRESS GATE OK' dyn-egress.log \
+            || { echo "::error::dynamic-egress gate never reached its marker (a runtime-host egress gate regression)" >&2; exit 1; }
+          # Mutation guard: each dynamic mutation MUST fail the gate (proving each check is load-bearing).
+          for mut in drop_dynamic_posture admit_unallowlisted_dynamic; do
+            if BOATRAMP_TCPEGRESS_MUTATION="$mut" cargo-zigbuild test --target x86_64-unknown-linux-musl \
+              -p boatramp-handlers --features engine dynamic_connect_decision_gates_posture_ssrf_and_name \
+              -- --nocapture > "dyn-egress-mutation-$mut.log" 2>&1; then
+              echo "::error::dynamic-egress gate is HOLLOW — it passed under mutation '$mut' (a runtime-host egress security property is not actually enforced)" >&2
+              exit 1
+            else
+              echo "dynamic-egress mutation verified: '$mut' fails the gate as expected."
+            fi
+          done
+
+      # BR-REQ-3 HOST-MEDIATED HTTP-TO-RUNTIME-HOST GATE (marker `HTTP-EGRESS DYNAMIC GATE OK`). The
+      # `http-egress` capability lets a guest name a host + a request (method/path/headers/body) and the
+      # HOST owns the HTTP/1 framing + strict TLS, returning a buffered response — the ergonomic sibling
+      # of BR-REQ-2's `connect-tls` runtime-host dial. It REUSES the SAME `resolve_and_gate_tcp_egress`
+      # gate (the `allow_guest_dynamic_egress` posture + the `dynamic_egress_hosts` NAME allowlist +
+      # the `is_global_ip` SSRF floor + the one-shot DNS-rebind choke), is HTTPS-only, and adds a
+      # response-size cap + a per-call timeout so a hostile host can neither hang nor OOM the host. This
+      # step drives the REAL `emit-http-dynamic` host path end-to-end (a loopback-TLS mock server), NOT a
+      # unit shim of the gate. MUTATION-VERIFIED across BOTH seams: the SHARED gate
+      # (`BOATRAMP_TCPEGRESS_MUTATION`: `admit_unallowlisted_dynamic` bypasses the hostname allowlist,
+      # `drop_dynamic_posture` ignores the posture) AND the HTTP-specific seam
+      # (`BOATRAMP_HTTPEGRESS_MUTATION`: `skip_tls_wrap` hands the raw TCP stream to the HTTP framer so a
+      # real HTTPS round trip breaks, `skip_response_cap` lifts the body byte cap so the oversized-BODY
+      # refusal is lost, `skip_head_bound` raises the explicit `max_headers`/`max_buf_size` response-HEAD
+      # bounds (N1) so the oversized-HEAD refusal is lost) — EACH must FAIL the gate; a PASS-under-mutation
+      # (a hollow gate) fails the merge.
+      - name: "http-egress dynamic gate (host-mediated HTTP to a runtime host, same gate as BR-REQ-2)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers \
+            --features tcp-egress http_egress_dynamic_gate -- --nocapture 2>&1 | tee http-egress.log
+          grep -qE 'test result: ok\. 1 passed' http-egress.log \
+            || { echo "::error::http-egress gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'HTTP-EGRESS DYNAMIC GATE OK' http-egress.log \
+            || { echo "::error::http-egress gate never reached its marker (a host-mediated HTTP egress regression)" >&2; exit 1; }
+          # Mutation guard: each mutation (shared gate + http-specific seam) MUST fail the gate.
+          for mut in TCPEGRESS:admit_unallowlisted_dynamic TCPEGRESS:drop_dynamic_posture HTTPEGRESS:skip_tls_wrap HTTPEGRESS:skip_response_cap HTTPEGRESS:skip_head_bound; do
+            var="BOATRAMP_${mut%%:*}_MUTATION"; val="${mut##*:}"
+            if env "$var=$val" cargo-zigbuild test --target x86_64-unknown-linux-musl \
+              -p boatramp-handlers --features tcp-egress http_egress_dynamic_gate \
+              -- --nocapture > "http-egress-mutation-$val.log" 2>&1; then
+              echo "::error::http-egress gate is HOLLOW — it passed under mutation '$var=$val' (a host-mediated HTTP egress security property is not actually enforced)" >&2
+              exit 1
+            else
+              echo "http-egress mutation verified: '$var=$val' fails the gate as expected."
+            fi
+          done
+
+      # BR-REQ-2 SESSION egress PARITY GATE (marker `SESSION EGRESS PARITY OK`). A SESSION component now
+      # gets the SAME gated outbound egress a handler does: the session's synthesized `FunctionConfig`
+      # carries BOTH the static `egress_allowlist` and the runtime-host `dynamic_egress_hosts` through the
+      # REAL `session_serve::session_egress_fields` synthesis + the REAL `build_function_bindings`, so the
+      # engine's `TcpEgressHost` runs the IDENTICAL `resolve_and_gate_tcp_egress` gate a handler's dial
+      # gets. The dial-DECISION (allowlisted OK / non-allowlisted refused / SSRF floor / posture / dynamic
+      # HTTPS-only) is proven lane-agnostically by the `TCP-EGRESS ALLOWLIST OK` + `DYNAMIC EGRESS GATE OK`
+      # gates above (the session feeds the same Bindings into the same host); THIS step drives the real
+      # SERVER-side session binding-build and asserts the session's allowlist threads through — the wiring
+      # that feeds them. MUTATION-VERIFIED: re-run under `BOATRAMP_TCPEGRESS_MUTATION=drop_session_egress`,
+      # which reverts the synthesis to the old `..Default::default()` deny-all, and the gate MUST FAIL —
+      # proving the session's allowlist is load-bearing, not a silent no-op.
+      - name: "session egress parity gate (session gets the same gated egress as a handler)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+            --features handlers,tcp-egress,session session_egress_parity_gate -- --nocapture 2>&1 | tee session-egress.log
+          grep -qE 'test result: ok\. 1 passed' session-egress.log \
+            || { echo "::error::session-egress parity gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'SESSION EGRESS PARITY OK' session-egress.log \
+            || { echo "::error::session-egress parity gate never reached its marker (a session-egress wiring regression)" >&2; exit 1; }
+          # Mutation guard: dropping the session allowlist MUST fail the gate (the threading is load-bearing).
+          if BOATRAMP_TCPEGRESS_MUTATION=drop_session_egress cargo-zigbuild test \
+            --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,tcp-egress,session \
+            session_egress_parity_gate -- --nocapture > session-egress-mutation.log 2>&1; then
+            echo "::error::session-egress parity gate is HOLLOW — it passed under 'drop_session_egress' (the session's egress allowlist is not actually threaded into its bindings; a silent no-op)" >&2
+            exit 1
+          else
+            echo "session-egress mutation verified: 'drop_session_egress' fails the gate as expected."
+          fi
+
+      # PLAN-egress-runtime-authz #12 OVERLAY-UNION GATE (markers `EGRESS-OVERLAY STATIC GATE OK` /
+      # `EGRESS-OVERLAY PLAINTEXT GATE OK`). The runtime-editable per-workload egress overlay
+      # (`HandlersSiteConfig.egress_allow` — BOTH the control-plane `HandlerPolicy·Write` PUT and the
+      # guest `egress-register` capability write it) is unioned onto the deploy allowlist at dispatch and
+      # fed to the UNCHANGED `resolve_and_gate_tcp_egress` gate: a runtime-added global host is reachable,
+      # a removed host is `RefusedByGate`, an internal/metadata overlay entry is STILL floored by
+      # `is_global_ip` (the overlay adds reach, never relaxes the floor), a plaintext POP3 host is
+      # reachable on `connect-plaintext`, and one site's overlay never leaks into another. Asserts BOTH
+      # markers + the pass count to catch a silent skip/rename.
+      - name: "egress overlay union gate (runtime overlay feeds the UNCHANGED dial gate + SSRF floor)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers \
+            --features tcp-egress runtime_egress_overlay -- --nocapture 2>&1 | tee egress-overlay.log
+          grep -qE 'test result: ok\. 2 passed' egress-overlay.log \
+            || { echo "::error::egress-overlay union gate did not run both tests (silent skip or a failure)" >&2; exit 1; }
+          for marker in 'EGRESS-OVERLAY STATIC GATE OK' 'EGRESS-OVERLAY PLAINTEXT GATE OK'; do
+            grep -q "$marker" egress-overlay.log \
+              || { echo "::error::egress-overlay union gate never reached its marker: $marker" >&2; exit 1; }
+          done
+
+      # PLAN-egress-runtime-authz #12 Surface 2 EGRESS-REGISTER PER-WORKLOAD-SCOPE GATE (marker
+      # `EGRESS-REGISTER SCOPE GATE OK`). The host-mediated guest `egress-register` capability writes the
+      # SAME overlay but SELF-SCOPED: the host bakes THIS invocation's OWN per-workload key (the dial's
+      # own overlay key), so a guest's `set-egress` persists ONLY its own workload's `egress_allow` entry
+      # and can never reach another workload's. This step drives the writer's baked-key persist and
+      # asserts the write targets EXACTLY the baked key (+ marker + pass count catch a silent skip/rename).
+      # MUTATION-VERIFIED: re-run under `BOATRAMP_EGRESSREG_MUTATION=cross_workload`, which neuters the
+      # baked key so the write targets a DIFFERENT workload, and the gate MUST FAIL — proving the
+      # per-workload scope is load-bearing (a PASS-under-mutation = a hollow gate, fails the merge).
+      - name: "egress-register per-workload-scope gate (a guest sets ONLY its own workload's egress)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+            --features egress-register per_workload_scope_write_targets_only_the_baked_key \
+            -- --nocapture 2>&1 | tee egress-register-scope.log
+          grep -qE 'test result: ok\. 1 passed' egress-register-scope.log \
+            || { echo "::error::egress-register scope gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'EGRESS-REGISTER SCOPE GATE OK' egress-register-scope.log \
+            || { echo "::error::egress-register scope gate never reached its marker (a per-workload-scope regression)" >&2; exit 1; }
+          # Mutation guard: neutering the baked key MUST fail the gate (the self-scope is load-bearing).
+          if BOATRAMP_EGRESSREG_MUTATION=cross_workload cargo-zigbuild test \
+            --target x86_64-unknown-linux-musl -p boatramp-server --features egress-register \
+            per_workload_scope_write_targets_only_the_baked_key -- --nocapture > egress-register-scope-mutation.log 2>&1; then
+            echo "::error::egress-register scope gate is HOLLOW — it passed under 'cross_workload' (a guest could set ANOTHER workload's egress; the per-workload scope is not enforced)" >&2
+            exit 1
+          else
+            echo "egress-register scope mutation verified: 'cross_workload' fails the gate as expected."
+          fi
+
       # PLAN-handler-tcp-egress TCP-EGRESS TLS-WRAP GATE (markers `TCP-EGRESS TLS WRAP OK` /
       # `TCP-EGRESS GATE REUSE OK` / `TCP-EGRESS GATE REUSE PLAINTEXT OK` / `TCP-EGRESS STARTTLS OK`
       # / `TCP-EGRESS STARTTLS OPPORTUNISTIC OK` / `TCP-EGRESS STARTTLS INJECTION SAFE`, mailroom
@@ -945,8 +1115,8 @@ jobs:
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp \
             --features acme-dns,cluster acme_dns::tests::listener_composite \
             -- --nocapture 2>&1 | tee listener-composite.log
-          grep -qE 'test result: ok\. 1 passed' listener-composite.log \
-            || { echo "::error::listener on-demand composite gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -qE 'test result: ok\. 8 passed' listener-composite.log \
+            || { echo "::error::listener on-demand composite gate did not run all 8 cases (silent skip/rename, or the cap-req #29 / v0.59.0 concept-decouple use_node_cert + control-plane-TLS-ALPN-01 + the v0.77.0 explicit-then-fallback cert-source cases regressed)" >&2; exit 1; }
           grep -q 'LISTENER ON-DEMAND TLS COMPOSITE OK' listener-composite.log \
             || { echo "::error::listener on-demand composite gate never reached its marker (a per-SNI listener cert-dispatch regression)" >&2; exit 1; }
 
@@ -981,12 +1151,15 @@ jobs:
       # drives the SINGLE enforced decision `blob_shim::authorize` + `BlobShim::authenticate` (the same
       # code every HTTP method handler calls, so tested == enforced) across the three security dimensions,
       # AND proves the shared-namespace property by reading a shim PUT back THROUGH the real
-      # `wasi:blobstore` host binding (and a guest-landed object back through the shim GET). Asserts the
-      # marker + pass count catch a silent skip/rename. MUTATION-VERIFIED: the SAME test re-run under each
-      # `BOATRAMP_COMPUTEBLOB_MUTATION` neuters ONE check and MUST FAIL — `allow_cross_container` (a token
-      # scoped to site A / container X reaches a DIFFERENT container), `allow_traversal` (a `../` key
-      # escapes the container prefix), `admit_unmatched` (an unauthenticated/mismatched token is admitted).
-      # A pass-under-mutation (a hollow gate) fails the merge.
+      # `wasi:blobstore` host binding (and a guest-landed object back through the shim GET), INCLUDING
+      # that a shim PUT makes the container FIRST-CLASS (ensures its `.boatramp-container` MARKER) so the
+      # full guest `get-container` → `has-object` → `get-data` handoff reads a worker-written object.
+      # Asserts the marker + pass count catch a silent skip/rename. MUTATION-VERIFIED: the SAME test re-run
+      # under each `BOATRAMP_COMPUTEBLOB_MUTATION` neuters ONE check and MUST FAIL — `allow_cross_container`
+      # (a token scoped to site A / container X reaches a DIFFERENT container), `allow_traversal` (a `../`
+      # key escapes the container prefix), `admit_unmatched` (an unauthenticated/mismatched token is
+      # admitted), `skip_marker` (a PUT skips the container-marker ensure, so a guest `get-container` of a
+      # worker-written container fails). A pass-under-mutation (a hollow gate) fails the merge.
       - name: "compute blob-shim scoped gate (site/container-bound, traversal-safe, authed; shared namespace)"
         run: |
           set -eo pipefail
@@ -997,7 +1170,7 @@ jobs:
           grep -q 'COMPUTE BLOB-SHIM SCOPED OK' compute-blob-shim.log \
             || { echo "::error::compute blob-shim gate never reached its marker (a token-scope / traversal / auth / shared-namespace regression)" >&2; exit 1; }
           # Mutation guard: each mutation MUST fail the gate (proving each check is load-bearing).
-          for mut in allow_cross_container allow_traversal admit_unmatched; do
+          for mut in allow_cross_container allow_traversal admit_unmatched skip_marker; do
             if BOATRAMP_COMPUTEBLOB_MUTATION="$mut" cargo-zigbuild test --target x86_64-unknown-linux-musl \
               -p boatramp-server --features handlers compute_blob_shim_scoped_gate \
               -- --nocapture > "compute-blob-shim-mutation-$mut.log" 2>&1; then
@@ -1005,6 +1178,41 @@ jobs:
               exit 1
             else
               echo "compute blob-shim mutation verified: '$mut' fails the gate as expected."
+            fi
+          done
+
+      # PLAN-compute-bindings COMPUTE BLOB-SHIM LIST GATE (marker `COMPUTE BLOB-SHIM LIST SCOPED OK`).
+      # The blob-shim's LIST endpoint (`GET /{container}[?prefix=…]`) gives an opaque workload the SAME
+      # per-container key enumeration a `wasi:blobstore` `blob-list` handler has — over the SAME backend,
+      # scoped by the SAME bearer token. This gate drives the enforced LIST decision `authorize_list` +
+      # `confine_list_names` + `BlobShim::authenticate` through the REAL `GET /{container}` route and
+      # proves the positive behavior (keys returned container-relative; the reserved namespace, a foreign
+      # site, and another container never surface; a prefix filter narrows). MUTATION-VERIFIED: the SAME
+      # test re-run under each `BOATRAMP_COMPUTEBLOB_MUTATION` neuters ONE check and MUST FAIL —
+      # `allow_cross_container` (an `assets`-bound token LISTs a DIFFERENT container), `allow_traversal`
+      # (a `../` list prefix escapes the container), `admit_unmatched` (an unauthenticated LIST is
+      # admitted), `list_no_strip` (the raw internal `hblob/{site}/{container}/…` key leaks instead of the
+      # container-relative name), `escape_prefix` (the guest list prefix joins RAW so the listing escapes
+      # the container), `show_marker` (the reserved `.boatramp*` namespace leaks). A pass-under-mutation
+      # (a hollow gate) fails the merge.
+      - name: "compute blob-shim LIST gate (container-bound enumeration, traversal-safe, authed, relativized)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+            --features handlers compute_blob_shim_list_scoped_gate -- --nocapture 2>&1 | tee compute-blob-shim-list.log
+          grep -qE 'test result: ok\. 1 passed' compute-blob-shim-list.log \
+            || { echo "::error::compute blob-shim LIST gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'COMPUTE BLOB-SHIM LIST SCOPED OK' compute-blob-shim-list.log \
+            || { echo "::error::compute blob-shim LIST gate never reached its marker (a token-scope / traversal / auth / relativization regression)" >&2; exit 1; }
+          # Mutation guard: each mutation MUST fail the gate (proving each check is load-bearing).
+          for mut in allow_cross_container allow_traversal admit_unmatched list_no_strip escape_prefix show_marker; do
+            if BOATRAMP_COMPUTEBLOB_MUTATION="$mut" cargo-zigbuild test --target x86_64-unknown-linux-musl \
+              -p boatramp-server --features handlers compute_blob_shim_list_scoped_gate \
+              -- --nocapture > "compute-blob-shim-list-mutation-$mut.log" 2>&1; then
+              echo "::error::compute blob-shim LIST gate is HOLLOW — it passed under mutation '$mut' (a LIST scope/auth/relativization property is not actually enforced)" >&2
+              exit 1
+            else
+              echo "compute blob-shim LIST mutation verified: '$mut' fails the gate as expected."
             fi
           done
 
@@ -1818,6 +2026,62 @@ jobs:
             || { echo "::error::privsep node-self-host CROSS-INSTANCE AUTHORIZE gate never reached its marker (Phase-5 P5-4: under node_serve=node-self-host with control.admin-api SPLIT onto a separate instance, a core holding backend.kv (NOT control.admin-api) must SERVE an AUTHORIZED client mutation by RELAYING the authorize sub-op over a control-authorize-serve link to the control instance, which re-validates the end-principal context + per-call PoP AT THE DESTINATION and answers the rights_for decision (never a key); the authorized write then LANDS under core's backend.kv Landlock profile (a follow-up read-plane GET resolves). AND a FORGED principal (destination re-validation), a MISSING-PoP mutation (default-deny), and a verbatim REPLAY (destination anti-replay) must ALL be refused fail-closed 503. A regression that serves an unauthenticated/unauthorized/replayed cross-instance mutation, trusts a relay-forwarded assertion, lets a key cross the link, or relays to a non-grammar endpoint — or a silent skip/compile-out — fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §2 P5-4)" >&2; exit 1; }
           grep -q 'PRIVSEP NODE SELF-HOST EXEC-ENGINE OK' privsep-live.log \
             || { echo "::error::privsep node-self-host EXEC-ENGINE gate never reached its marker (Phase-5 P5-4-proper: under node_serve=node-self-host an instance holding exec.wasmtime — the node OWNS its wasm execution engine — must STAND UP + serve, which it can only do after its boot engine self-validation BUILT the wasm engine + COMPILED a component — the cranelift codegen → executable-mmap(PROT_EXEC) path a read/write/stub serve never touches — under the instance's derived per-capability Enforced Landlock/seccomp profile with NO fail-closed EACCES / killed syscall; a killed JIT syscall or a Landlock wall FailNodeCloses the node (the gate's exited-early panic), and the gate ALSO asserts the engine self-validation SUCCESS log appeared (a silent skip/compile-out fails that) — or a silent skip/compile-out of the whole test fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §2 P5-4)" >&2; exit 1; }
+
+  # cap-req #31 RUNTIME per-tenant DNS-credential gate (marker `DNS-PUBLISH TENANT-CREDS LIVE OK`). One
+  # end-to-end run over the REAL `TenantDnsCredStore` (sealing envelope) + a FAKE provider factory (no
+  # real DNS provider): a posture-gated guest registers a sealed credential for an allowlisted zone-root,
+  # a subsequent upsert ROUTES to it, the token is sealed at rest + never returned, unregister falls the
+  # zone through, a disallowed-zone + posture-off are both access-denied, and a second tenant has ZERO
+  # cross-tenant access. Structured so dropping the posture check, the allowlist check, or the tenancy
+  # key turns it RED (mutation-proven).
+  live-gate-dns-publish-tenant-creds:
+    name: live gate (dns-publish tenant-creds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: live-gate-dns-publish-tenant-creds-musl
+
+      - name: "dns-publish runtime per-tenant credential gate (register / seal / route / unregister / disallowed / posture-off / cross-tenant)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-handlers \
+            --features dns-publish --lib bindings::dns_publish::tests::tenant_creds_live_gate \
+            -- --nocapture 2>&1 | tee dns-publish-tenant-creds.log
+          grep -qE 'test result: ok\. 1 passed' dns-publish-tenant-creds.log \
+            || { echo "::error::dns-publish tenant-creds gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'DNS-PUBLISH TENANT-CREDS LIVE OK' dns-publish-tenant-creds.log \
+            || { echo "::error::dns-publish tenant-creds gate never reached its marker (a runtime per-tenant credential seal/route/tenancy/posture regression — cap-req #31)" >&2; exit 1; }
+
+  # cap-req #31 GCP/Azure OAuth token-exchange gate: the gcp (service-account JWT-bearer) + azure
+  # (service-principal client-credentials) adapters mint a short-lived token at a LOCAL MOCK token
+  # endpoint (never real Google/Azure), parse it, and CACHE it (the second call does not re-exchange).
+  # Proves the long-lived-credential exchange + cache without any network egress.
+  live-gate-dns-oauth-exchange:
+    name: live gate (dns oauth exchange)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: live-gate-dns-oauth-exchange-musl
+
+      - name: "gcp/azure long-lived-credential token exchange + caching (mock endpoint, no real egress)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-acme \
+            --features gcp-dns,azure-dns --lib oauth_gate \
+            -- --nocapture 2>&1 | tee dns-oauth-exchange.log
+          grep -qE 'test result: ok\. 4 passed' dns-oauth-exchange.log \
+            || { echo "::error::dns oauth-exchange gate did not run all 4 exchange/cache tests (a GCP JWT-bearer / Azure client-credentials / token-cache regression — cap-req #31)" >&2; exit 1; }
+
   # cap-req #25 DNS-PUBLISH SERVE-WIRING GATE (marker `DNS-PUBLISH SERVE-WIRING OK`). The gate above
   # proves the host GATE is correct, but it built `Bindings::with_dns_publish` DIRECTLY — exactly the
   # bypass that let v0.51.0 ship the capability INERT (nothing ever installed a provider source into
@@ -1875,6 +2139,80 @@ jobs:
             || { echo "::error::dns-publish serve-install boot smoke did not run (silent skip or a failure)" >&2; exit 1; }
           grep -q 'DNS-PUBLISH SERVE-INSTALL-BOOT OK' dns-publish-install-boot.log \
             || { echo "::error::serve did NOT call install_dns_publish_source at boot — the #24 inert-ship call-site regressed (cap-req #25)" >&2; exit 1; }
+
+  # PLAN-project-sync KV-STRATUM SYNC LIVE GATE (marker `KV STRATUM SYNC GATE OK`). The node-side
+  # selective-sync KV endpoint (`GET`/`POST /api/project-kv-stratum`) `project sync` carries the
+  # NON-SECRET control-plane strata over (settings / graphql / history). Stands up TWO in-process
+  # nodes (two `router()`s over two DeployStores) and drives the REAL endpoints end-to-end via
+  # `tower::oneshot` — no Docker, no managed DB (the transport is pure control-plane KV). It asserts
+  # the round-trip + coherence, the history→siteconfig dependency skip-and-report (PLAN rule 3), an
+  # idempotent resync, AND — mandatory for a KV transport — the ≥2-tenant cross-tenant isolation:
+  # with the source holding BOTH `acme` and `globex`, a sync of `acme` reads ZERO globex keys and a
+  # crafted globex/global/sealed write under an `acme`-scoped request is REFUSED fail-closed,
+  # leaving `globex` with ZERO bytes on the dest. `#[ignore]`d + greped here (marker + pass count),
+  # so a silent skip or a scoping regression fails the merge (ignore-gated-tests-not-evidence).
+  live-gate-kv-stratum-sync:
+    name: live gate (project-sync KV strata)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Compile + run on the SHIPPED musl target (matches the other merge-gate test lanes).
+      - uses: ./.github/actions/setup-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: live-gate-kv-stratum-sync-musl
+
+      - name: "project-sync KV-stratum gate (settings/graphql/history carry coherent+idempotent; history→siteconfig dependency; ≥2-tenant zero-leak, through router())"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+            --test project_kv_stratum_sync_live \
+            -- --ignored --nocapture 2>&1 | tee kv-stratum-sync.log
+          grep -qE 'test result: ok\. 1 passed' kv-stratum-sync.log \
+            || { echo "::error::project-sync KV-stratum gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'KV STRATUM SYNC GATE OK' kv-stratum-sync.log \
+            || { echo "::error::KV-stratum sync gate never reached its marker (a carry/coherence regression, a history→siteconfig dependency break, or a CROSS-TENANT leak in the selective-sync KV endpoint)" >&2; exit 1; }
+
+  # PROJECT-SCOPED COMPUTE-STATUS LIVE GATE (marker `COMPUTE STATUS PROJECT-SCOPE GATE OK`). The
+  # multi-tenant CLI fix: `boatramp compute status --project <p>` polls the project-scoped
+  # `/api/projects/<p>/compute/status` so a tenant can read its OWN compute workload's readiness
+  # WITHOUT a node-global `admin` token (the `project_admin` token-tightening). Stands up ONE
+  # in-process node — the REAL full `router()` over a `DeployStore` with a REAL token `Auth`, so the
+  # authz layer actually runs — seeds TWO tenants (`acme`, `globex`) each with a healthy+running
+  # replica, and drives the endpoint end-to-end via `tower::oneshot`. It asserts the whole point of
+  # the fix: (1) a `project_admin:acme` token reads `/api/projects/acme/compute/status` → 200 with the
+  # healthy+running readiness signal present; (2) that response leaks ZERO of `globex`'s replicas
+  # (store-scoped to the one tenant's keyspace); (3) the SAME token is 403 on `globex`'s project-scoped
+  # status (cross-tenant, authz before any existence check); (4) and 403 on the node-global
+  # `/api/compute/status` (the fix does NOT weaken that surface); (5) a node `admin` token still reads
+  # the node-global status across BOTH tenants (the operator X-ray still works). `#[ignore]`d + greped
+  # here (marker + pass count), so a silent skip or an authz regression fails the merge
+  # (ignore-gated-tests-not-evidence).
+  live-gate-compute-status-project-scope:
+    name: live gate (compute-status project-scope)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Compile + run on the SHIPPED musl target (matches the other merge-gate test lanes).
+      - uses: ./.github/actions/setup-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: live-gate-compute-status-project-scope-musl
+
+      - name: "compute-status project-scope gate (project_admin reads its OWN compute readiness; zero cross-tenant leak; 403 on another tenant's + the node-global path; node admin still spans all)"
+        run: |
+          set -eo pipefail
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
+            --test compute_status_project_scope_live \
+            -- --ignored --nocapture 2>&1 | tee compute-status-project-scope.log
+          grep -qE 'test result: ok\. 1 passed' compute-status-project-scope.log \
+            || { echo "::error::compute-status project-scope gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -q 'COMPUTE STATUS PROJECT-SCOPE GATE OK' compute-status-project-scope.log \
+            || { echo "::error::compute-status project-scope gate never reached its marker (a routing/authz regression: the project-scoped status leaked another tenant, was wrongly gated System·Admin, or the node-global path was weakened)" >&2; exit 1; }
 
   # PLAN-connect-grpc §9 IU-1 CONNECT-UNARY LIVE GATE (marker `CONNECT UNARY LIVE OK`). The
   # Connect / gRPC-web transport's milestone-1 end-to-end proof: a REAL compiled guest component
@@ -2816,6 +3154,24 @@ jobs:
             || { echo "::error::scoped-stream SQL-membership gate did not pass (silent skip or failure?)" >&2; exit 1; }
           grep -q 'STREAM SQL-MEMBERSHIP OK' streammember.log \
             || { echo "::error::scoped-stream SQL-membership never reached its marker (a placeholder-bind regression, a cross-mailbox leak, or a skipped test)" >&2; exit 1; }
+      - name: Guest-mediated stream-authz resolve/confine + deploy-order gate (stream-authz hardening)
+        run: |
+          set -eo pipefail
+          # stream-authz hardening: a `guest_mediated` stream's `handler` is the BARE NAME of a
+          # TOP-LEVEL function resolved through the invoke runtime. Over a REAL compiled guest
+          # (`stream-authz.wasm`) the host (1) runs the authorizer and CONFINES its returned topic set
+          # to the declared template (an over-broad topic is clamped, never widened), (2) maps a guest
+          # refusal to the SAME 403 a non-member gets (no oracle) + a no-bearer token_claims stream to
+          # 401, and (3) REFUSES to activate a stream whose authorizer is not deployed (loud error, not
+          # a silent per-subscribe 503). Not ignored (runs on the merge gate too); this explicit step
+          # greps the marker so a confinement regression / a FIX-B revert / a silent skip fails here.
+          cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,oidc --lib \
+            guest_mediated_stream_authz_resolves_confines_and_gates \
+            -- --nocapture 2>&1 | tee streamauthz.log
+          grep -qE 'test result: ok\. 1 passed' streamauthz.log \
+            || { echo "::error::guest-mediated stream-authz gate did not pass (silent skip or failure?)" >&2; exit 1; }
+          grep -q 'GUEST-MEDIATED STREAM-AUTHZ OK' streamauthz.log \
+            || { echo "::error::guest-mediated stream-authz never reached its marker (a confinement regression, a dropped deploy-order check, or a skipped test)" >&2; exit 1; }
       - name: Live present-token verify/seal/resolve chain + batch isolation (v0.4.7 Gap 3)
         run: |
           set -eo pipefail
@@ -3045,6 +3401,117 @@ jobs:
           # unset GUC stay fail-closed. A leak (marker over-opening) fails the assertion.
           grep -q 'RLS ALL-READ MARKER OK \[postgres\]' rls-guc.log \
             || { echo "::error::RLS all-read marker never reached its marker (the marker didn't open an opted-in all-read, or it leaked to a non-opted table / a write)" >&2; exit 1; }
+      - name: rls_session NON-OWNER runtime tenancy invariant on a real Postgres (fix/rls-tenancy-contract)
+        env:
+          BOATRAMP_TEST_PG_URL: postgres://boatramp:boatramp@localhost:5432/boatramp
+        run: |
+          set -eo pipefail
+          # The `rls_session` two-posture soundness contract. The handler/FaaS serving path connects
+          # as the per-tenant NON-OWNER runtime `_role`, and PostgreSQL binds a plain ENABLE ROW LEVEL
+          # SECURITY table against a non-owner — so RLS holds with NO FORCE (the construens shape:
+          # ENABLE-not-FORCE + an owner-authority migrator). On a real PG, with TWO tenants' rows in
+          # one shared table, the REAL provision_ddl+grant_app_role_ddl model proves: (1) the NON-OWNER
+          # runtime sees ONLY its own tenant's row (ZERO foreign bytes, no FORCE); (2) FAILURE MODE —
+          # the OWNER posture sees BOTH rows under ENABLE-not-FORCE (why an owner-posture serving role
+          # must NOT serve rls_session without FORCE); (3) FORCE closes the owner leak. A regression on
+          # any arm (the invariant not holding, or the leak not exhibited) fails the assertion.
+          # The file now carries BOTH the non-owner invariant gate AND the serve_as serving-posture
+          # gate ("Option C"): posture drives FORCE install + the serving role, and owner-serving ⟺
+          # FORCE (the MUTATION arm exhibits the FORCE-absent owner leak the node guard refuses). Both
+          # must run (2 passed) and BOTH markers must appear, else a silent skip / failure fails CI.
+          cargo test -p boatramp-storage --features sql-postgres \
+            --test managed_rls_nonowner_runtime_sqlx_live -- --ignored --nocapture 2>&1 | tee rls-nonowner.log
+          grep -qE 'test result: ok\. 2 passed' rls-nonowner.log \
+            || { echo "::error::rls_session non-owner + serve_as posture gates did not both run (a silent skip — BOATRAMP_TEST_PG_URL unset — or a failure)" >&2; exit 1; }
+          grep -q 'MANAGED RLS NON-OWNER RUNTIME OK \[postgres\]' rls-nonowner.log \
+            || { echo "::error::rls_session non-owner invariant never reached its marker (the non-owner runtime leaked cross-tenant under ENABLE, the owner-posture leak was not exhibited, or FORCE did not bind the owner)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SERVE-AS POSTURE OK \[postgres\]' rls-nonowner.log \
+            || { echo "::error::serve_as posture gate never reached its marker (posture did not drive FORCE install / serving role, or the FORCE-absent owner-serving mutation did not leak)" >&2; exit 1; }
+      - name: rls_session non-superuser app-role tenancy invariant on a real Postgres (single-mode + Shared+default)
+        env:
+          BOATRAMP_TEST_PG_URL: postgres://boatramp:boatramp@localhost:5432/boatramp
+        run: |
+          set -eo pipefail
+          # The non-superuser-app-role RLS gate for the two SUPERUSER-OWNED cells (a `tenant = single`
+          # dedicated container, AND the reserved `Shared` + default tenant — the shared server's own
+          # init DB). Both init a bootstrap SUPERUSER (rolsuper/rolbypassrls) that silently bypasses
+          # RLS; the `rls_session` opt-in provisions a STABLE non-superuser app role
+          # (ensure_login_role_ddl + grant_app_role_ddl + force_rls_event_trigger_ddl) that OWNS
+          # NOTHING and serves the runtime AS it. On a real PG this file's THREE tests prove, each
+          # with an invariant + a MUTATION:
+          #   (single) 2 app accounts in one ENABLE-RLS table keyed on app.account_id;
+          #   (Shared+default) 2 tenants × 2 accounts keyed on BOTH the injected tenant GUC AND the
+          #   app's own account GUC — proving the structural tenant scoping and the app's own RLS
+          #   COEXIST under the non-superuser role;
+          #   (Shared+default CONNECT lockdown / INFO-1) a stray PUBLIC member can connect to the
+          #   server's own init DB BEFORE the lockdown but CANNOT after, while the superuser + rls app
+          #   role keep connecting (idempotent). A regression on any arm fails the assertion.
+          cargo test -p boatramp-storage --features sql-postgres \
+            --test managed_rls_single_mode_sqlx_live -- --ignored --nocapture 2>&1 | tee rls-single.log
+          grep -qE 'test result: ok\. 3 passed' rls-single.log \
+            || { echo "::error::rls_session superuser-owned-cell gates did not all run (a silent skip — BOATRAMP_TEST_PG_URL unset — or a failure)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SINGLE-MODE OK \[postgres\]' rls-single.log \
+            || { echo "::error::single-mode rls_session invariant never reached its marker (the non-superuser app role leaked cross-account under ENABLE, or the superuser-serving mutation did not leak / the probe did not classify the roles)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SHARED-DEFAULT OK \[postgres\]' rls-single.log \
+            || { echo "::error::Shared+default rls_session invariant never reached its marker (the tenant+account RLS did not coexist under the non-superuser app role, or the superuser-serving mutation did not leak / the probe did not classify the roles)" >&2; exit 1; }
+          grep -q 'MANAGED RLS SHARED-DEFAULT CONNECT-LOCKDOWN OK \[postgres\]' rls-single.log \
+            || { echo "::error::Shared+default CONNECT lockdown (INFO-1) never reached its marker (the stray role was not blocked by REVOKE CONNECT … FROM PUBLIC, or a legitimate role — superuser / rls app role — lost CONNECT, or the idempotent re-run regressed)" >&2; exit 1; }
+      - name: rls_session ADOPTION on an already-provisioned managed Postgres on a real Postgres (v0.71.1)
+        env:
+          BOATRAMP_TEST_PG_URL: postgres://boatramp:boatramp@localhost:5432/boatramp
+        run: |
+          set -eo pipefail
+          # v0.71.1 — the `rls_session` existing-DB adoption fix (a prod incident). A managed DB
+          # first provisioned WITHOUT rls_session, then re-applied with rls_session: true, must adopt
+          # the non-superuser app role on the NEXT reconcile WITHOUT a relaunch — flipping the flag
+          # does not change the launch spec, so the replica never re-enters Starting, and the one-shot
+          # provisioning pass never re-ran (the serving path then routed to an absent app role and
+          # failed closed). This node gate drives the REAL adoption path — ManagedDbEnv::needs_reprovision
+          # (the detection) + provision_managed (idempotent create-in-place), the two calls
+          # advance_readiness makes in its fixed Provisioned branch — against a real PG: provision rls-OFF
+          # + seed 2 accounts in an ENABLE-RLS table, prove serving-as-the-app-role FAILS CLOSED before
+          # adoption, reconcile, then assert the app role is created on the EXISTING DB, the seeded rows
+          # + both accounts SURVIVE (same volume), serving switches to the non-superuser app role with
+          # 2-account isolation (zero foreign bytes), and the base superuser credential is UNCHANGED.
+          # The BOATRAMP_TEST_PG_URL user is a superuser (CREATE DATABASE / ROLE / EVENT TRIGGER). A
+          # silent skip (URL unset) still prints `test result: ok`, so gate on the marker, which prints
+          # ONLY after every data-safety + isolation assertion held.
+          cargo test -p boatramp-node --features sql-postgres \
+            --test rls_adopt_existing_db_live -- --ignored --nocapture 2>&1 | tee rls-adopt.log
+          grep -qE 'test result: ok\. 1 passed' rls-adopt.log \
+            || { echo "::error::rls_session adoption gate did not run (a silent skip — BOATRAMP_TEST_PG_URL unset — or a failure)" >&2; exit 1; }
+          grep -q 'RLS ADOPT EXISTING DB OK \[postgres\]' rls-adopt.log \
+            || { echo "::error::rls_session adoption invariant never reached its marker (the app role was not reconciled onto the existing DB, data did not survive, serving did not switch to the non-superuser app role / isolation broke, or the base credential was rotated)" >&2; exit 1; }
+      - name: rls_session ENGAGE on the SERVE path on a real Postgres (v0.72.1)
+        env:
+          BOATRAMP_TEST_PG_URL: postgres://boatramp:boatramp@localhost:5432/boatramp
+        run: |
+          set -eo pipefail
+          # v0.72.1 — the `rls_session` ENGAGE-on-serve fix (the lighthouse repro follow-up to the
+          # v0.71.1 adoption fix). Adopting the app role on an already-provisioned cell was not enough
+          # to actually SERVE under it, so two serve-path gaps stayed live: (A) a cold-boot ordering
+          # window where the serve listener binds before the detached reconcile provisions the app
+          # role — the serve path must PROVISION-THEN-SERVE (create the app role in place, fail-closed,
+          # BEFORE binding to it); and (b1) a live `apply` flip of rls_session -> on left the running
+          # node serving on its WARM cached bootstrap-SUPERUSER backend (RLS silently OFF until the
+          # pods cycled) — the adoption success path must INVALIDATE the serving-backend cache
+          # (`invalidate_serving_backend` -> a `sql_binding_epochs` bump) so the next request REBUILDS
+          # as the restricted app role, engaging RLS live with NO restart. This node gate drives BOTH
+          # through the REAL serving resolvers (NodeTenantSqlResolver + NodeDeclaredDbResolver) against
+          # a real PG, each with an invariant + a MUTATION witness (the stale-warm-cache hit), asserting
+          # never-serve-as-superuser-while-rls-on throughout (current_user is the non-superuser app role,
+          # the non-privilege probe reads 0, RLS binds with ZERO foreign rows). The BOATRAMP_TEST_PG_URL
+          # user is a superuser (CREATE DATABASE / ROLE / EVENT TRIGGER). A silent skip (URL unset) still
+          # prints `test result: ok`, so gate on BOTH markers, each of which prints ONLY after every
+          # engage + isolation assertion for its arm held.
+          cargo test -p boatramp-node --features sql-postgres \
+            --test rls_engage_live -- --ignored --test-threads=1 --nocapture 2>&1 | tee rls-engage.log
+          grep -qE 'test result: ok\. 2 passed' rls-engage.log \
+            || { echo "::error::rls_session engage-on-serve gates did not both run (a silent skip — BOATRAMP_TEST_PG_URL unset — or a failure)" >&2; exit 1; }
+          grep -q 'RLS ENGAGE LIVE OK \[provision-then-serve\]' rls-engage.log \
+            || { echo "::error::rls_session provision-then-serve (A) invariant never reached its marker (the cold-boot serve path did not create+bind the non-superuser app role before serving, the first query failed closed, or RLS/isolation broke)" >&2; exit 1; }
+          grep -q 'RLS ENGAGE LIVE OK \[live-apply\]' rls-engage.log \
+            || { echo "::error::rls_session live-apply (b1) engage invariant never reached its marker (the serving-backend cache was not invalidated on the rls-on flip, so RLS stayed silently off on the warm superuser backend without a restart)" >&2; exit 1; }
       - name: Owner-gated schema-migration owner-role confinement on a real Postgres (v0.4.25)
         env:
           BOATRAMP_TEST_PG_URL: postgres://boatramp:boatramp@localhost:5432/boatramp
@@ -3214,6 +3681,38 @@ jobs:
             || { echo "::error::MySQL executable-comment guard test did not pass (a /*! */ evasion regression)" >&2; exit 1; }
           grep -q 'postgres_treats_executable_comment_syntax_as_inert ... ok' migrate-guard-unit.log \
             || { echo "::error::Postgres executable-comment inertness test did not pass (a PG guard regression)" >&2; exit 1; }
+      - name: Typed DDL builder tenant-scoped vector is correct on a real pgvector (roadmap #13)
+        run: |
+          set -o pipefail
+          # The runtime half of the typed `boatramp-core::ddl` builder (#13): the compile-time
+          # byte-for-byte equality to the hand-written DDL is the pure unit battery, this proves the
+          # builder's OUTPUT on a REAL engine. The job's `postgres:16-alpine` service has NO pgvector,
+          # so bring up a stock `pgvector/pgvector:pg16` on a distinct host port (5456) and drive the
+          # REAL three-identity owner-role model (provision_ddl + grant_app_role_ddl) against it as
+          # the SUPERUSER. It proves: (1) the builder's tenant-scoped CreateTable emits an RLS policy
+          # + FORCE RLS such that a kNN over a SHARED two-tenant vector keyspace (the other tenant's
+          # rows placed NEAREST the probe) run as the NON-superuser runtime role returns ZERO foreign
+          # rows (and an unset tenant GUC fails closed); (2) the builder's hnsw `vector_cosine_ops`
+          # index is USED (EXPLAIN shows an Index Scan, never a Seq Scan — a metric/opclass mismatch
+          # would be unusable). A silent skip (pg/docker absent) still prints `test result: ok`, so
+          # gate on BOTH markers, which print ONLY after every isolation + index-use assertion held.
+          docker rm -f ddl-pgvector >/dev/null 2>&1 || true
+          docker run -d --name ddl-pgvector -e POSTGRES_PASSWORD=postgres \
+            -p 5456:5432 pgvector/pgvector:pg16 >/dev/null
+          for i in $(seq 1 60); do
+            docker exec ddl-pgvector pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 2
+          done
+          BOATRAMP_TEST_PG_URL="postgres://postgres:postgres@localhost:5456/postgres" \
+            cargo test -p boatramp-storage --features sql-postgres \
+            --test ddl_builder_sqlx_live -- --nocapture --test-threads=1 2>&1 | tee ddl-builder.log
+          docker rm -f ddl-pgvector >/dev/null 2>&1 || true
+          grep -qE 'test result: ok\. 1 passed' ddl-builder.log \
+            || { echo "::error::DDL builder pgvector gate did not run (a silent skip — pg/docker absent — or a failure)" >&2; exit 1; }
+          grep -q 'DDL BUILDER TENANT-SCOPED KNN OK \[postgres\]' ddl-builder.log \
+            || { echo "::error::DDL builder tenant-scoped kNN never reached its marker (silent skip, or the emitted RLS policy leaked a foreign row across the shared vector keyspace / an unset GUC did not fail closed)" >&2; exit 1; }
+          grep -q 'DDL BUILDER HNSW INDEX SCAN OK \[postgres\]' ddl-builder.log \
+            || { echo "::error::DDL builder hnsw index never reached its marker (silent skip, or the emitted hnsw vector_cosine_ops index was not used — a metric/opclass coupling regression — and the kNN seq-scanned)" >&2; exit 1; }
 
   # ============================================================================================
   # kv-sql backend family (v0.12.0): the SQL-backed control-plane KvStore + multi-writer `shared`

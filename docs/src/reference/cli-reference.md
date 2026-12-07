@@ -80,6 +80,7 @@ Run the HTTP server and publishing API
 | `--max-upload-bytes <MAX_UPLOAD_BYTES>` | `BOATRAMP_MAX_UPLOAD_BYTES` | — | — | Reject blob uploads larger than this many bytes (default: unlimited). Flag/env > `serve.max_upload_bytes` |
 | `--upload-idle-timeout-secs <UPLOAD_IDLE_TIMEOUT_SECS>` | `BOATRAMP_UPLOAD_IDLE_TIMEOUT` | — | — | Abort an upload whose body stalls (no bytes received) for longer than this many seconds — slowloris protection. Flag/env > `serve.upload_idle_timeout_secs` |
 | `--max-concurrent-uploads <MAX_CONCURRENT_UPLOADS>` | `BOATRAMP_MAX_CONCURRENT_UPLOADS` | — | — | Cap simultaneous blob uploads; further uploads get 503 until a slot frees. Flag/env > `serve.max_concurrent_uploads` |
+| `--max-concurrent-buffering <MAX_CONCURRENT_BUFFERING>` | `BOATRAMP_MAX_CONCURRENT_BUFFERING` | — | — | Node-wide cap on simultaneous gateway request-BUFFERING operations (the `buffer_requests` spill path, distinct from `--max-concurrent-uploads`); further buffering gets 503 until a slot frees (default 128). Each in-flight buffered body holds up to its upstream's `--max-buffer-bytes` of temp spill, so this bounds worst-case node spill at `limit × max-buffer-bytes`. Must be > 0 (the cap is a DoS bound and cannot be disabled; `0` is rejected — omit it for the default). Flag/env > `serve.max_concurrent_buffering` |
 | `--http-redirect-addr <HTTP_REDIRECT_ADDR>` | `BOATRAMP_HTTP_REDIRECT_ADDR` | — | — | In a TLS mode, also bind this plain-HTTP address (e.g. `0.0.0.0:80`) on a second listener that 308-redirects every request to HTTPS. Flag/env > `serve.http_redirect_addr`. Ignored when `--tls off` |
 | `--default-site <DEFAULT_SITE>` | `BOATRAMP_DEFAULT_SITE` | — | — | Site to serve for a `Host` that matches no domain, instead of 404 (catch-all). Flag/env > `serve.default_site` |
 | `--pop-origin <POP_ORIGIN>` | `BOATRAMP_POP_ORIGIN` | — | — | The fleet's canonical public origin (e.g. `https://cp.example.com`) that a per-request proof-of-possession must bind to. Required for holder-bound (`cnf`/PoP) tokens; compared against a proof's origin, never a request header. Flag/env > `serve.pop_origin` |
@@ -89,7 +90,10 @@ Run the HTTP server and publishing API
 | `--cluster-join <CLUSTER_JOIN>` | `BOATRAMP_CLUSTER_JOIN` | — | — | **Join an existing cluster** using a one-paste ticket from `cluster add` (bundles the seeds + root anchor + single-use token). Overrides `[cluster].seeds`/`root_pubkeys`/`join_token`. Mutually exclusive with `--cluster-init` |
 | `--shared-cache-coherence` | `BOATRAMP_SHARED_CACHE_COHERENCE` | — | — | Keep the local config cache coherent across processes sharing one KV (Cloudflare KV / shared SlateDB): publish each control-plane write to a changelog and poll it to invalidate just the keys peers changed. Turn on when running multiple stateless frontends over one shared store; unnecessary single-node or in a Raft cluster. Flag/env > `serve.shared_cache_coherence` |
 | `--protect-previews` | `BOATRAMP_PROTECT_PREVIEWS` | — | — | Require a valid control-plane token to view deployment previews (`/_deploy/<id>` and `<id>.deploy.<host>`). Flag/env > `serve.protect_previews` |
+| `--drain-delay <DRAIN_DELAY_SECS>` | `BOATRAMP_DRAIN_DELAY` | — | — | Graceful-drain hold (seconds) on SIGTERM/Ctrl-C before listeners close: the node flips `/readyz` to 503 (not `/healthz`), then keeps accepting for this long so an Anycast/ECMP load balancer health-gated on `/readyz` withdraws this node BEFORE it stops accepting connections — removing the rolling-restart connection blip. Flag/env > `[serve] drain_delay_secs` > default 5s. `0` disables the hold (close immediately on signal) |
 | `--http3` | — | — | — | Also serve HTTP/3 (QUIC) on the same UDP port (with `--tls custom`). Requires the `http3` build feature |
+| `--anycast-node-id <ANYCAST_NODE_ID>` | `BOATRAMP_ANYCAST_NODE_ID` | — | — | (HTTP/3 behind Anycast) Encode this node id (0-255) in the first byte of every QUIC Connection ID, so an Anycast-aware L4 load balancer can steer each H3 connection's packets back to the node that owns it (QUIC otherwise rehashes mid-connection onto another node under ECMP). The operator MUST configure the LB to route QUIC short-header packets by the first CID byte — see the Anycast how-to. Unset ⇒ quinn's default random CIDs (correct for a single / non-Anycast node). Flag/env > `[serve] anycast_node_id`. Requires the `http3` feature |
+| `--http3-advertise <HTTP3_ADVERTISE>` | `BOATRAMP_HTTP3_ADVERTISE` | — | true \| false | (HTTP/3) Advertise HTTP/3 to clients via the `Alt-Svc` header (default true). Set `false` behind a plain Anycast VIP that has NO QUIC-aware CID steering, so clients stay on HTTP/2 over TCP (ECMP-pinned, unaffected by rehash) instead of discovering an h3 endpoint that could break mid-connection. Flag/env > `[serve] http3_advertise`. Requires the `http3` feature |
 | `--oidc-issuer <OIDC_ISSUER>` | `BOATRAMP_OIDC_ISSUER` | — | — | OIDC issuer URL for control-plane bearer-JWT auth (its JWKS is fetched at startup; tokens' scope claim must carry boatramp scopes). Requires the `oidc` build feature |
 | `--oidc-audience <OIDC_AUDIENCE>` | `BOATRAMP_OIDC_AUDIENCE` | — | — | Expected JWT `aud` for OIDC auth (audience validation is skipped if unset) |
 | `--oidc-scope-claim <OIDC_SCOPE_CLAIM>` | `BOATRAMP_OIDC_SCOPE_CLAIM` | — | — | JWT claim carrying boatramp scopes for OIDC auth (default `scope`) |
@@ -1120,6 +1124,38 @@ Turn off cookie session auth
 
 **Usage:** `boatramp handlers cookie-auth clear`
 
+### `boatramp handlers secrets`
+
+Manage the site's handler↔secret bindings (`[handlers].secrets`: ENV name → secret-ref) — config-only, no content redeploy
+
+**Usage:** `boatramp handlers secrets <COMMAND>`
+
+#### `boatramp handlers secrets list`
+
+Show the site's current ENV name → secret-ref bindings
+
+**Usage:** `boatramp handlers secrets list`
+
+#### `boatramp handlers secrets set`
+
+Set (insert or update) one or more `ENV_NAME=secret-ref` bindings
+
+**Usage:** `boatramp handlers secrets set <ENV=REF>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<ENV=REF>` | — | — | — | `ENV_NAME=secret-ref` pair, e.g. `API_KEY=boatramp:api-key`; repeatable |
+
+#### `boatramp handlers secrets unset`
+
+Remove one or more ENV name(s) from the bindings
+
+**Usage:** `boatramp handlers secrets unset <ENV>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<ENV>` | — | — | — | ENV name(s) to remove |
+
 ## `boatramp graphql`
 
 Manage a project's GraphQL admin (persisted-op safelist + federation subgraphs)
@@ -1368,6 +1404,7 @@ Mint a new token (printed once — not recoverable)
 | `--ttl-secs <TTL_SECS>` | — | — | — | Optional time-to-live in seconds (omit for no expiry) |
 | `--holder-pub <HOLDER_PUB>` | — | — | — | Make the token **delegatable**: embed this holder public key (`"<alg>:<hex>"`, from `boatramp auth init`) as the `cnf`, so the holder of the matching private key can `token attenuate` it offline |
 | `--pop` | — | — | — | Make the token **PoP-bound** (DPoP): generate a fresh holder keypair, mint the token against its public half (`cnf`), and print the holder **private** key as `BOATRAMP_TOKEN_HOLDER_KEY` so the client can sign a per-request proof. A leaked token alone is then inert without this key. Also set `BOATRAMP_POP_ORIGIN` to the server's `[serve] pop_origin` |
+| `--channel-bind` | — | — | — | Mint the `--pop` holder keypair as **Ed25519** instead of the default ES256, so the printed `BOATRAMP_TOKEN_HOLDER_KEY` can also be presented as the RFC 7250 TLS **client** identity for **channel binding** (Stage 5): the CLI offers it on an `--tls rpk` channel, and a server with `require_channel_bound_tokens` on binds the token to that channel. Requires `--pop` |
 
 ### `boatramp token bootstrap`
 
@@ -1785,11 +1822,18 @@ Declare or replace an upstream. Give a single positional `target`, a pool of `--
 | `--discover-scheme <DISCOVER_SCHEME>` | — | `http` | — | Scheme for DNS-discovered backends |
 | `--discover-refresh-secs <DISCOVER_REFRESH_SECS>` | — | `30` | — | Re-resolve the discovered pool at most this often (seconds) |
 | `--host-header <HOST_HEADER>` | — | — | — | Override the `Host` header sent upstream |
+| `--preserve-host` | — | — | — | Forward the client's ORIGINAL `Host` to the upstream unchanged, for a backend that virtual-host-routes by the real request domain (e.g. one loopback origin fronting many published domains). Mutually exclusive with `--host-header`; the default (neither) rewrites `Host` to the upstream's own authority |
 | `--strip-prefix <STRIP_PREFIX>` | — | — | — | Strip this path prefix before forwarding (`/app` → upstream `/`) |
 | `--connect-timeout-ms <CONNECT_TIMEOUT_MS>` | — | — | — | Connect timeout (milliseconds) |
 | `--request-timeout-ms <REQUEST_TIMEOUT_MS>` | — | — | — | Overall request timeout (milliseconds) |
 | `--tls-insecure` | — | — | — | Accept a self-signed / invalid upstream TLS certificate |
 | `--read-buffer-bytes <READ_BUFFER_BYTES>` | — | — | — | Cap the per-connection upstream read buffer (bytes); default 32768. Higher trades memory for fewer read syscalls (throughput on large responses); lower trades syscalls for less memory. Matters most at high proxy concurrency |
+| `--buffer-requests` | — | — | — | Buffer a length-unknown request body (an HTTP/2 or inbound-chunked body with no Content-Length) to a bounded temp file and forward it with a Content-Length, instead of chunked. OFF by default. Enable it ONLY for a backend that rejects chunked uploads — notably a Docker/OCI container registry (Gitea, Harbor) whose blob PUT answers `400 missing content-length header`. The buffered body is capped by `--max-buffer-bytes` (a body over the cap is rejected 413 Payload Too Large) |
+| `--max-buffer-bytes <MAX_BUFFER_BYTES>` | — | — | — | With `--buffer-requests`: the maximum buffered request-body size in bytes before a 413 (default 1073741824 = 1 GiB). Size it to your largest length-unknown upload (a registry layer) and the spill store's free space × expected concurrency |
+| `--buffer-read-timeout-ms <BUFFER_READ_TIMEOUT_MS>` | — | — | — | With `--buffer-requests`: read-idle timeout (ms) while buffering — the longest a single inbound body read may stall before the upload is aborted with 408 (default 30000). Bounds the body read (which `--request-timeout-ms` does not), so a fully-stalled client cannot pin a connection slot + its temp file. A real upload streams continuously and never idles this long |
+| `--buffer-min-rate-bytes-per-sec <BUFFER_MIN_RATE_BYTES_PER_SEC>` | — | — | — | With `--buffer-requests`: minimum sustained inbound throughput (bytes/sec) a buffered body must hold — if its average rate over the trailing `--buffer-min-rate-window-ms` window drops below this, it is aborted with 408 (default 1024 = 1 KiB/s). This is the throughput backstop the read-idle timeout cannot provide: it cuts a drip-feed that never idles, while letting a steadily-progressing upload of ANY size finish (a flat time cap wrongly 408s a slow-but-large upload). Set `0` to disable it — permitted ONLY alongside an explicit positive `--buffer-total-timeout-ms` (disabling both the floor and the ceiling is refused at declare: it would leave buffering bounded only by the read-idle timeout) |
+| `--buffer-min-rate-window-ms <BUFFER_MIN_RATE_WINDOW_MS>` | — | — | — | With `--buffer-requests`: the trailing window (ms) over which `--buffer-min-rate-bytes-per-sec` is averaged (default 30000). A longer window tolerates burstier uploads; a shorter one reacts to a rate drop sooner |
+| `--buffer-total-timeout-ms <BUFFER_TOTAL_TIMEOUT_MS>` | — | — | — | With `--buffer-requests`: the absolute whole-phase wall-clock ceiling (ms) — a hard cap on total buffering time regardless of throughput, as defense-in-depth (default 3600000 = 1 h, ON). Restores a per-connection time bound the throughput floor alone cannot (a client dripping just over the floor never idles, so with no ceiling it could hold a slot + its spill for days). Set `0` to DISABLE it (opt-out for a rare genuinely-huge/slow-link upstream) — permitted only while the throughput floor stays on. Set HIGH enough never to cut a legitimate upload (at the floor rate a body up to `--max-buffer-bytes` can legitimately take a long time) |
 | `--client-region-header <CLIENT_REGION_HEADER>` | — | — | — | For `--lb nearest`: the request header carrying the client's region (set by the CDN/edge, e.g. `fly-region`, `cf-ipcountry`) |
 | `--region <URL=REGION>` | — | — | — | For `--lb nearest`: tag a backend with a region as `URL=REGION` (repeatable). Untagged backends are region-neutral |
 
@@ -1894,7 +1938,7 @@ Create or update a workload from a rootfs + kernel (blob hash, file, or URL)
 | `--kernel <KERNEL>` | — | — | — | vmlinux kernel: a blob hash, a local file, or a URL (file/URL is uploaded). Omit to use the node's configured default kernel. Applies only to a `--rootfs` (micro-VM) workload |
 | `--vcpus <VCPUS>` | — | `1` | — | Virtual CPUs |
 | `--mem-mib <MEM_MIB>` | — | `256` | — | Guest memory (MiB) |
-| `--port <PORT>` | — | — | — | In-guest TCP port the app listens on |
+| `--port <PORT>` | — | — | — | In-guest TCP port the app listens on, which the gateway routes to. Use **`--port 0`** for a workload with **no ingress** — a pure bus consumer / worker that listens on no port: boatramp publishes no host port and the gateway never routes to it. (There is no separate `--worker`/`--no-ingress` flag; `0` is the no-ingress value.) The docker health probe is container-run-state, not a port check, so a no-port consumer still reports healthy while its process is up |
 | `--replicas <REPLICAS>` | — | `1` | — | Desired replica count |
 | `--entrypoint <ENTRYPOINT>` | — | — | — | In-guest entrypoint argv (repeatable) |
 | `--env <ENV>` | — | — | — | Environment variable `K=V` (repeatable) |
@@ -1904,10 +1948,18 @@ Create or update a workload from a rootfs + kernel (blob hash, file, or URL)
 | `--writable-root` | — | — | — | Allow a writable root filesystem (honored only under the single-tenant posture; the hardened read-only root is the default). Prefer a persistent volume for app writes |
 | `--cap-add <CAP_ADD>` | — | — | — | Add back a Linux capability on the shared-kernel backends (docker / native container), without the `CAP_` prefix, e.g. `CHOWN` (repeatable). Honored only under the single-tenant posture. For an image whose entrypoint needs a capability (a stock database that `chown`s its data dir and drops privileges). Prefer `--user` + a persistent volume where the image allows |
 | `--user <USER>` | — | — | — | Run the entrypoint as this user (`uid` or `uid:gid`, numeric) instead of the backend default, so a stock image can run rootless against a pre-owned volume — no added capabilities. Honored under any posture |
+| `--mount <MOUNT>` | — | — | — | Declare an **ephemeral writable mount** (repeatable): `<path>[:<size_mib>]`, e.g. `--mount /cache` or `--mount /cache:256`. A per-workload, size-capped `tmpfs` at `<path>`, set up fresh per replica and reclaimed on stop (never persisted — the cheap scratch/cache counterpart to a persistent volume). This is the multi-tenant-SAFE way to get a writable path on the hardened read-only root (unlike `--writable-root`, which is honored only single-tenant). Size defaults to 64 MiB and is capped at 8 GiB; the path must be absolute, distinct, and not a reserved mount (`/`, `/proc`, `/sys`, `/dev`, `/tmp`, `/run`). Container backends honor any path; on a micro-VM the mount point must already exist in the image (best-effort) |
 | `--isolation <ISOLATION>` | — | `trusted` | trusted \| untrusted | Isolation the workload requires (`trusted` allows containers; `untrusted` forces a microVM / managed platform) |
 | `--region <REGIONS>` | — | — | — | Allowed region (repeatable; empty = any) |
-| `--bind <BIND>` | — | — | — | Managed binding the workload depends on, `<kind>[:<name>]` (repeatable): `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds the site key/value store, `kv:cache` one named bucket; `blob` binds the site blob store, `blob:assets` one named container; `messaging` binds the project bus — BOTH halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one topic. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). NOTE: a bare `kv`/`blob` (no `:<name>`) is SITE-WIDE — the workload can read/write EVERY bucket/container in its site's `hkv{,blob}/{site}/` space; use `kv:<name>` / `blob:<name>` to confine it. Likewise a bare `messaging` is PROJECT-BUS-WIDE (any topic under `{project}/bus/`, for both publish and claim); use `messaging:<topic>` to confine it to one topic. `invoke` (compute→function) is declared only — no shim resolver yet, so it parses but injects no env (Phase 3) |
+| `--bind <BIND>` | — | — | — | Managed binding the workload depends on, `<kind>[:<name>][@<site>]` (repeatable): `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds the site key/value store, `kv:cache` one named bucket; `blob` binds the workload's private blob store, `blob:assets` one named container; `messaging` binds the project bus — BOTH halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one topic. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). NOTE: a bare `kv`/`blob` (no `:<name>`) is NAMESPACE-WIDE — the workload can read/write EVERY bucket/container in that namespace; use `kv:<name>` / `blob:<name>` to confine it. Likewise a bare `messaging` is PROJECT-BUS-WIDE (any topic under `{project}/bus/`, for both publish and claim); use `messaging:<topic>` to confine it to one topic. `invoke` (compute→function) is declared only — no shim resolver yet, so it parses but injects no env (Phase 3). BLOB NAMESPACE: by default a `blob` binding resolves to the workload's OWN PRIVATE namespace `hblob/{project}/_compute/{workload}/…`, disjoint from every site's blob tape (a workload named like a site NO LONGER shares that site's blobs — the pre-v0.73.0 name-match convention is dropped). To deliberately SHARE a site's blob tape, append `@<site>`: `blob@blog` (whole site tape) or `blob:assets@blog` (one container), which resolves to `hblob/{project}/blog/…` — the EXACT objects a `wasi:blobstore` handler for that site sees. The site must exist in THIS workload's project and you must hold its blob-write right; `@<site>` is valid only on a `blob` binding |
 | `--pull-secret <PULL_SECRET>` | — | — | — | Name of a **sealed registry pull credential** in THIS project's secret store for a private `--image` pull (set it first with `boatramp compute registry-auth set <name> --username … --password-stdin`). The host unseals it and authenticates the image pull at launch; a missing/unauthorized credential fails the pull CLOSED (never an anonymous fallback). Only meaningful with `--image`. Omit for a public image (or when an operator node-wide credential covers the registry host) |
+| `--pull-policy <PULL_POLICY>` | — | `always` | always \| if-not-present \| never | How the backend obtains the `--image` before launch (the opaque-compute analogue of Kubernetes' `imagePullPolicy`). `always` (the default) RE-PULLS from the registry every launch — the safe posture, since a node's local image store is SHARED across tenants, so a mutable `name:tag` there is ambient, poisonable state. `if-not-present` reuses a locally-present image (a `docker load`'d / `k3d image import`'d image, or a cached pull) and pulls only when it is absent; `never` requires it present already (a fully air-gapped node) and fails if absent. Reuse is SOUND only for a digest-pinned reference (`repo@sha256:…`, an immutable manifest); with a mutable `name:tag`, `if-not-present`/`never` are accepted but WARN, because the shared store could hold another tenant's (or a stale) image under that tag — pin by digest. Ignored for a `--tar`/`--rootfs` source (staged from the blob store, never pulled) |
+| `--prefer-backend <PREFER_BACKEND>` | — | — | — | SOFT backend preference (`vmm`/`container`/`docker`/`cloudflare`/`kubernetes`): among the operator-permitted + isolation-sufficient backends, prefer this one; if it is not eligible, placement falls back to the next preference tier. Never widens the operator bounds. Mutually exclusive with `--require-backend` |
+| `--require-backend <REQUIRE_BACKEND>` | — | — | — | HARD backend requirement: the workload must run on exactly this backend. If it is not in the operator-permitted + isolation-sufficient eligible set, the workload gets a LEGIBLE no-placement (it is never an escape out of the operator bounds or the isolation posture). Mutually exclusive with `--prefer-backend` |
+| `--priority-class <PRIORITY_CLASS>` | — | — | — | PRIORITY CLASS (`system`/`standard`/`spot`) — the operator-owned cross-tenant TIER. Omit for the operator default (`standard`). A project may only request a class at or below its ceiling (default `standard`, so `system` is operator-reserved); a higher request is REFUSED, naming the allowed max. Stored on the mutable workload (a cheap pointer update — NEVER reminted into the content-addressed spec), so re-prioritizing never stops/relaunches a replica |
+| `--priority-rank <PRIORITY_RANK>` | — | — | — | PRIORITY RANK (signed) — the tenant-owned axis that orders your OWN workloads only (higher wins). It can NEVER leapfrog another project (the global order is tier → project → rank), so it is safe for a tenant to set freely. Default 0. Omitting ALL of `--priority-class`/`--priority-rank`/`--min-available` PRESERVES the workload's current priority (a spec/replica change never resets it); passing any one sets the priority (an unset axis among them takes its default) |
+| `--min-available <MIN_AVAILABLE>` | — | — | — | MIN-AVAILABLE floor — the minimum running replicas preemption must leave this workload (the PodDisruptionBudget-equivalent). Omit for the class default (`spot`→0, `standard`/`system`→protected at the full replica count). A HARD floor to a same-tier preemptor; ADVISORY to a strictly-higher operator tier |
+| `--dry-run` | — | — | — | DRY-RUN: preview the preemption BLAST RADIUS of this priority (which replicas it would evict, and the capacity it would free) WITHOUT applying anything. Your OWN project's replicas are named; cross-project impact is ALWAYS reported as aggregate counts + freed capacity, never naming another tenant's workloads (the server redacts it the same way for every viewer). Combine with the priority flags to preview a bump before committing it |
 
 ### `boatramp compute build`
 
@@ -1921,7 +1973,7 @@ Build an ext4 rootfs from an OCI image, upload it, and set the workload. Needs t
 | `--image <IMAGE>` | — | — | — | OCI image reference, e.g. `nginx:1.27` or `ghcr.io/owner/app:tag` |
 | `--kernel <KERNEL>` | — | — | — | vmlinux kernel: a blob hash, a local file, or a URL (provision once, shared). Omit to use the node's configured default kernel |
 | `--size-mib <SIZE_MIB>` | — | `1024` | — | Size of the ext4 rootfs image (MiB) |
-| `--port <PORT>` | — | — | — | In-guest TCP port the app listens on |
+| `--port <PORT>` | — | — | — | In-guest TCP port the app listens on, which the gateway routes to. Use `--port 0` for a no-ingress worker (a pure bus consumer with no listener): no host port is published and the gateway never routes to it |
 | `--vcpus <VCPUS>` | — | `1` | — | Virtual CPUs |
 | `--mem-mib <MEM_MIB>` | — | `256` | — | Guest memory (MiB) |
 | `--replicas <REPLICAS>` | — | `1` | — | Desired replica count |
@@ -1935,7 +1987,7 @@ Build an ext4 rootfs from an OCI image, upload it, and set the workload. Needs t
 | `--user <USER>` | — | — | — | Run the entrypoint as this user (`uid` or `uid:gid`, numeric) instead of the backend default. Lets a stock image run rootless against a pre-owned volume |
 | `--isolation <ISOLATION>` | — | `trusted` | trusted \| untrusted | Isolation the workload requires (`trusted` allows containers; `untrusted` forces a microVM / managed platform) |
 | `--region <REGIONS>` | — | — | — | Allowed region (repeatable) |
-| `--bind <BIND>` | — | — | — | Managed binding, `<kind>[:<name>]` (repeatable) — see `compute set --bind` |
+| `--bind <BIND>` | — | — | — | Managed binding, `<kind>[:<name>][@<site>]` (repeatable) — see `compute set --bind` |
 
 ### `boatramp compute rm`
 
@@ -2009,13 +2061,23 @@ Remove a persistent volume by name. Refused if a registered workload still refer
 
 ### `boatramp compute status`
 
-Show observed per-replica runtime state — the reconcile plane's X-ray: stored health, lifecycle phase, assigned IP:port, age vs startup grace, backend. This is the record the endpoint resolver reads, so `HEALTHY=false` on a `running`, endpoint-bearing replica is the "reachable but not served" signature. Node-global (every tenant on the node); admin-scoped
+Show observed per-replica runtime state — the reconcile plane's X-ray: stored health, lifecycle phase, assigned IP:port, age vs startup grace, backend. This is the record the endpoint resolver reads, so `HEALTHY=false` on a `running`, endpoint-bearing replica is the "reachable but not served" signature. Project-scoped under `--project` (polls the tenant's OWN workloads; project_admin); node-global across every tenant without it (System·Admin)
 
 **Usage:** `boatramp compute status [WORKLOAD]`
 
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
 | `[WORKLOAD]` | — | — | — | Show only this workload's replicas (default: every workload) |
+
+### `boatramp compute events`
+
+Show one workload's PREEMPTION events — the durable, attributed eviction timeline (which replicas were evicted, and by whom). A tenant view aggregates a cross-tenant preemptor's identity ("a higher-priority workload"); the operator (node-global) view names it
+
+**Usage:** `boatramp compute events <WORKLOAD>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<WORKLOAD>` | — | — | — | Workload name |
 
 ### `boatramp compute set-health`
 
@@ -2131,6 +2193,46 @@ Remove a registry credential by name
 | `<NAME>` | — | — | — | The credential name |
 | `--operator` | — | — | — | Remove an OPERATOR node-wide credential instead of this project's |
 
+### `boatramp compute policy`
+
+Manage the **per-project operator backend policy** (v0.67.0): the allow/forbid/prefer backend triple composed (operator-first) with the node `[compute.policy]` at placement. NODE-GLOBAL operator authority (System·Admin) — a tenant cannot set its own backend policy. The policy only ever NARROWS placement within the node bound; it can never re-admit a node-forbidden backend nor relax the isolation posture
+
+**Usage:** `boatramp compute policy <COMMAND>`
+
+#### `boatramp compute policy set`
+
+Set (replace) the project's backend policy. Omitting all of `--allow`/`--forbid`/ `--prefer` stores the empty policy (equivalent to `clear`)
+
+**Usage:** `boatramp compute policy set [OPTIONS]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `--project <PROJECT>` | — | — | — | Project to set the policy on (default: the resolved `--project`) |
+| `--allow <ALLOW>` | — | — | — | Allowlist backend id (repeatable): ONLY these backends may run compute in this project (intersected with the node allowlist). Omit for no project allowlist |
+| `--forbid <FORBID>` | — | — | — | Forbid backend id (repeatable): these never run in this project (unioned with the node denylist) |
+| `--prefer <PREFER>` | — | — | — | Soft preferred backend among eligible ones (overrides the node `prefer`) |
+| `--priority-ceiling <PRIORITY_CEILING>` | — | — | — | The PRIORITY-CLASS ceiling this project may request (`system`/`standard`/`spot`) — the operator cap on `compute set --priority-class`. Omit to leave it at the node default (`standard`, so `system` is reserved). Raise it (e.g. to `system`) to let a trusted project request a higher class; a request above the ceiling is refused |
+
+#### `boatramp compute policy get`
+
+Show the project's current backend policy (the empty triple if none is set)
+
+**Usage:** `boatramp compute policy get [OPTIONS]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `--project <PROJECT>` | — | — | — | Project to read (default: the resolved `--project`) |
+
+#### `boatramp compute policy rm`
+
+Clear the project's backend policy, reverting to the node bound alone
+
+**Usage:** `boatramp compute policy rm [OPTIONS]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `--project <PROJECT>` | — | — | — | Project to clear (default: the resolved `--project`) |
+
 ### `boatramp compute reap`
 
 Reap stuck ORPHANED compute replicas — a replica with NO desired workload AND no live container that the reconcile plane ignores (it converges only against desired workloads). DESTRUCTIVE + node-global; admin-scoped. **Dry-run by default**: it reports what it WOULD reap and changes nothing unless `--execute` is passed. Fail- closed — it never reaps a replica that is live or part of a desired spec, even one you name explicitly. Name a `<workload>` + `--replica` to target one; omit both to scan every project
@@ -2147,7 +2249,7 @@ Reap stuck ORPHANED compute replicas — a replica with NO desired workload AND 
 
 ## `boatramp sql`
 
-Operator SQL to a managed database: apply a migration script or run a query
+Operator SQL to a managed database: run a single ad-hoc script (the escape hatch — use `project migrate` for an ordered migration set) or one query
 
 **Usage:** `boatramp sql [OPTIONS] <COMMAND>`
 
@@ -2157,7 +2259,7 @@ Operator SQL to a managed database: apply a migration script or run a query
 
 ### `boatramp sql exec`
 
-Apply a migration **script** (multiple statements — `CREATE EXTENSION`, tables, RLS, chained DDL/DML) to a managed database. Reads from `--file` or standard input
+Run a single ad-hoc SQL **script** (multiple statements — `CREATE EXTENSION`, tables, RLS, chained DDL/DML) against a managed database, from `--file` or standard input. This is the one-off **escape hatch** — for an ordered, ledger-tracked schema-migration set use `boatramp project migrate --dir migrations/ --db <db> apply` (applies in filename order, stops on the first failure, and records each step in `schema_migrations` so a re-run is a no-op). A still-provisioning managed backend is waited for (see `--wait-ready-secs`)
 
 **Usage:** `boatramp sql exec [OPTIONS]`
 
@@ -2165,6 +2267,8 @@ Apply a migration **script** (multiple statements — `CREATE EXTENSION`, tables
 | --- | --- | --- | --- | --- |
 | `--db <DB>` | — | `default` | — | The database binding name (`default` = the project's default database) |
 | `--file <FILE>` | — | — | — | Read the script from this file instead of standard input |
+| `--wait-ready-secs <SECS>` | — | `120` | — | Max seconds to wait for a still-provisioning managed database to become ready before failing (`0` = don't wait — fail immediately if the backend isn't ready). The default covers a managed backend's first cold start (image pull + init). While waiting, the command honours the server's retryable `503` + `Retry-After` |
+| `--no-wait` | — | — | — | Don't wait for a provisioning managed database — fail immediately if it isn't ready yet (for scripting / CI). Equivalent to `--wait-ready-secs 0` |
 
 ### `boatramp sql query`
 
@@ -2176,6 +2280,8 @@ Run one row-returning query against a managed database and print the result
 | --- | --- | --- | --- | --- |
 | `<SQL>` | — | — | — | The SQL query (a single statement) |
 | `--db <DB>` | — | `default` | — | The database binding name (`default` = the project's default database) |
+| `--wait-ready-secs <SECS>` | — | `120` | — | Max seconds to wait for a still-provisioning managed database to become ready before failing (`0` = don't wait — fail immediately if the backend isn't ready). The default covers a managed backend's first cold start (image pull + init). While waiting, the command honours the server's retryable `503` + `Retry-After` |
+| `--no-wait` | — | — | — | Don't wait for a provisioning managed database — fail immediately if it isn't ready yet (for scripting / CI). Equivalent to `--wait-ready-secs 0` |
 
 ### `boatramp sql ping`
 
@@ -2293,6 +2399,18 @@ Drop a login role from a managed database (the role + its sealed credential)
 | --- | --- | --- | --- | --- |
 | `<NAME>` | — | — | — | The login role name (as given to `db ensure user`) |
 | `--database <DATABASE>` | — | — | — | The managed database whose server the role lives on |
+
+#### `boatramp db drop database`
+
+HARD-DROP a managed database — the database + its role + sealed credential (Shared), or the dedicated server workload + credential (Single). IRREVERSIBLE (no soft-delete grace window): the explicit operator teardown, and the recovery path for a managed database ORPHANED by a failed `project sync` or an older `project rm` (which could leave it with no CLI path to reach it). Idempotent on an already-absent database. Requires `-y/--yes` — there is no interactive prompt, and the server independently re-confirms the name
+
+**Usage:** `boatramp db drop database [OPTIONS] [NAME]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `[NAME]` | — | `default` | — | The database binding name (defaults to the project's `default` database) |
+| `-y, --yes` | — | — | — | Confirm the IRREVERSIBLE drop (required — there is no interactive prompt) |
+| `--orphan` | — | — | — | Clear an UNDECLARED ORPHAN: hard-drop the derived managed database even when NO binding is declared (a prior failed `project sync` / `project rm` left it orphaned, so the normal drop reports it is not declared). The physical database + its `_owner`/login roles + credentials are derived from `(project, name)` server-side (never a raw name) and dropped. Shared-Postgres only. Idempotent on an already-absent orphan |
 
 ### `boatramp db restart`
 
@@ -2662,6 +2780,33 @@ Resolve the STATIC daemon config (`boatramp.cfg` + `BOATRAMP_*` env, via the lay
 | `--file <FILE>` | — | `boatramp.cfg` | — | The daemon config file to resolve (default `boatramp.cfg`). Env overlays it |
 | `--explain` | — | — | — | Also print the resolution-order legend to stderr |
 
+### `boatramp config convert`
+
+Convert a local config FILE between RON and JSON. Reuses the one config parser (RON ⇒ ron, JSON ⇒ serde_json, into the SAME typed structs) and re-serializes the parsed value in the target format. Works for BOTH kinds (node `boatramp.cfg` / project `project.cfg`). Lossless at the TYPED level (round-trips RON↔JSON), but it converts the config VALUE — source comments and formatting are dropped. Purely client-side; the converted document is printed to stdout (redirect it to a file)
+
+**Usage:** `boatramp config convert [OPTIONS] <FILE>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<FILE>` | — | — | — | The config file to convert (RON or JSON). The source format is auto-detected by extension (`.json` ⇒ JSON, else RON); override with `--from` |
+| `--to <TO>` | — | — | ron \| json | Target format to render |
+| `--from <FROM>` | — | — | ron \| json | Force the SOURCE format instead of detecting it from the file extension |
+| `--kind <KIND>` | — | — | node \| project | Force the config KIND when the filename/content can't disambiguate it |
+
+### `boatramp config diff`
+
+Diff two local config FILES and report the SEMANTIC differences (values, not text): both are parsed into the same typed config and the typed values compared, so a pure RON-vs-JSON format difference shows NO diff — only real value/topology changes do. Each file may be in either format. Purely client-side
+
+**Usage:** `boatramp config diff [OPTIONS] <A> <B>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<A>` | — | — | — | First config file (node or project; RON or JSON) |
+| `<B>` | — | — | — | Second config file (must be the same kind as the first) |
+| `--exit-code` | — | — | — | CI drift-lint: exit non-zero when the two configs differ (after printing the diff) |
+| `--topology` | — | — | — | Restrict the comparison to deployment TOPOLOGY (routes / handler↔component bindings / functions / consumer topics / capability grants), dropping the expected-to-differ set (per-route tenancy/token_claims, domains, and the project publish target) — the dev/prod-overlay drift-lint subset |
+| `--kind <KIND>` | — | — | node \| project | Force the config KIND for both files when it can't be inferred |
+
 ## `boatramp migrate`
 
 Migrate a pre-0.2.0 control-plane store to the project-scoped layout (`--dry-run` to preview; `--stage`/`--finalize` for a soak window)
@@ -2767,6 +2912,8 @@ Apply every pending step, in order (`Project·Admin`). Already-recorded steps ar
 | `-f, --file <FILE>` | — | — | — | A pre-authored canonical bundle: a JSON `{ "steps": [ { "id": "…", … } ] }` document |
 | `-d, --dir <DIR>` | — | — | — | A migrations directory the CLI assembles into the bundle (see the naming convention in the command help). One file per step; applied in lexicographic filename order |
 | `--json` | — | — | — | Emit the raw `MigrationReport` JSON instead of a human summary |
+| `--wait-ready-secs <SECS>` | — | `120` | — | Max seconds to wait for a still-provisioning managed database to become ready before failing (`0` = don't wait — fail immediately if the backend isn't ready). The default covers a managed backend's first cold start (image pull + init). While waiting, the command honours the server's retryable `503` + `Retry-After` |
+| `--no-wait` | — | — | — | Don't wait for a provisioning managed database — fail immediately if it isn't ready yet (for scripting / CI). Equivalent to `--wait-ready-secs 0` |
 
 #### `boatramp project migrate dry-run`
 
@@ -2780,6 +2927,8 @@ Preview which steps WOULD apply, running nothing (`Project·Admin`)
 | `-f, --file <FILE>` | — | — | — | A pre-authored canonical bundle: a JSON `{ "steps": [ { "id": "…", … } ] }` document |
 | `-d, --dir <DIR>` | — | — | — | A migrations directory the CLI assembles into the bundle (see the naming convention in the command help). One file per step; applied in lexicographic filename order |
 | `--json` | — | — | — | Emit the raw `MigrationReport` JSON instead of a human summary |
+| `--wait-ready-secs <SECS>` | — | `120` | — | Max seconds to wait for a still-provisioning managed database to become ready before failing (`0` = don't wait — fail immediately if the backend isn't ready). The default covers a managed backend's first cold start (image pull + init). While waiting, the command honours the server's retryable `503` + `Retry-After` |
+| `--no-wait` | — | — | — | Don't wait for a provisioning managed database — fail immediately if it isn't ready yet (for scripting / CI). Equivalent to `--wait-ready-secs 0` |
 
 #### `boatramp project migrate baseline`
 
@@ -2794,6 +2943,8 @@ Record a prefix as already-applied WITHOUT running it — adopt a pre-existing /
 | `-d, --dir <DIR>` | — | — | — | A migrations directory the CLI assembles into the bundle (see the naming convention in the command help). One file per step; applied in lexicographic filename order |
 | `--up-to <UP_TO>` | — | — | — | Baseline the prefix through (and including) this step id; omit for the whole set |
 | `--json` | — | — | — | Emit the raw `MigrationReport` JSON instead of a human summary |
+| `--wait-ready-secs <SECS>` | — | `120` | — | Max seconds to wait for a still-provisioning managed database to become ready before failing (`0` = don't wait — fail immediately if the backend isn't ready). The default covers a managed backend's first cold start (image pull + init). While waiting, the command honours the server's retryable `503` + `Retry-After` |
+| `--no-wait` | — | — | — | Don't wait for a provisioning managed database — fail immediately if it isn't ready yet (for scripting / CI). Equivalent to `--wait-ready-secs 0` |
 
 #### `boatramp project migrate status`
 
@@ -2957,6 +3108,9 @@ Idempotent, selective, coherence-preserving project SYNC (the successor to `impo
 | `-y, --yes` | — | — | — | Confirm a mutating `--apply`. Required for `--apply` (there is no interactive prompt) |
 | `--clone-source-token-file <PATH>` | — | — | — | Path to a file holding the SOURCE node's Project-Admin token — required for a cross-node (URL `--from`) `--apply` (reads + streams the source). Falls back to `BOATRAMP_CLONE_SOURCE_TOKEN`. Never passed as a bare CLI argument |
 | `--allow-domain-cutover` | — | — | — | Intend a cross-node DOMAIN CUTOVER. Carrying `--include-domains` from a URL (cross-node) source is refused without this flag: the dest node's host-uniqueness guard is same-node only and cannot see whether the remote source still LIVE-owns the host, so a carry could create a second simultaneously-live owner. Pass this only when the operator has taken the source down (DR) or is deliberately yielding the host (blue-green cutover) |
+| `--continue-on-error <KINDS>` | — | — | — | Blob-transfer robustness — GET THE TRANSFER THROUGH past a per-blob FAILURE instead of aborting the whole multi-GB run: forgive the listed error kinds (warn, record, skip that one blob, then continue). The operative kind for a big blob move is `backend` (a blob target-write that survived the S3 backend's own bounded retries — e.g. a sustained Tigris `503 SlowDown` under a write storm); bare `--continue-on-error` forgives every kind, `--continue-on-error=backend` only that one. Each skipped blob lands in a skip MANIFEST the run reports, for an `--only-blobs` repair. PARITY with `project import --clone-from`'s flag; the value is forwarded verbatim to the data-plane clone the node runs. Default off (a transient S3 fault aborts the whole run — the pre-fix behaviour) |
+| `--only-blobs <MANIFEST>` | — | — | — | Blob-transfer robustness — REPAIR: re-stream ONLY the blob keys named in this skip MANIFEST (the file a prior `--continue-on-error` run's report named), restoring nothing else from the data plane. The blobs are pulled again from the source over the SAME streaming clone path (no local copy, no spool); the rest of the sync plan is idempotent, so a repair re-run is a no-op except for the named blobs. PARITY with `project import --clone-from --only-blobs` |
+| `--drop-soft-deleted` | — | — | — | Managed-DB self-heal (DATA-LOSS opt-in): when a `project sync --apply` SELF-HEALS a prior-failed managed-DB sync TANGLE (a Shared-Postgres tenant whose derived roles still own stray orphan/tombstone/non-DB objects), additionally DESTROY the `__deleted_` grace TOMBSTONE(s) the heal would otherwise PRESERVE. By default the heal PRESERVES each tombstone (reassigns it to the stable superuser so its grace-recoverable data survives while the derived roles drop cleanly); pass this only to deliberately discard that soft-deleted data. Has NO effect on a healthy sync (the heal does not fire) — it only sharpens the recovery of an already-broken tenant |
 
 ## `boatramp dns`
 
@@ -2972,7 +3126,7 @@ Create the `*.deploy.<host>` record so by-id preview subdomains resolve to this 
 
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
-| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai | DNS provider (`manual` prints the record to create by hand) |
+| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai \| gandi \| rfc2136 | DNS provider (`manual` prints the record to create by hand) |
 | `--host <HOST>` | — | — | — | The site host, e.g. `example.com` (the record is `*.deploy.<host>`) |
 | `--target <TARGET>` | — | — | — | Where the wildcard points: an IPv4/IPv6 address (→ A/AAAA) or another hostname (→ CNAME) |
 | `--ttl <TTL>` | — | `120` | — | Record TTL (seconds) |
@@ -2986,7 +3140,7 @@ Point a **verified** custom domain (apex or sub-domain) at this server by upsert
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
 | `<HOST>` | — | — | — | The custom hostname, e.g. `www.example.com` or the apex `example.com` |
-| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai | DNS provider (`manual` prints the record to create by hand) |
+| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai \| gandi \| rfc2136 | DNS provider (`manual` prints the record to create by hand) |
 | `--target <TARGET>` | — | — | — | Where it points: an IPv4/IPv6 address (→ A/AAAA) or another hostname (→ CNAME; invalid at a true apex — use an address there) |
 | `--ttl <TTL>` | — | `300` | — | Record TTL (seconds) |
 | `--proxied` | — | — | — | Proxy the record through Cloudflare (orange-cloud: cache/WAF/edge TLS). Cloudflare-only; ignored by other providers, and forces automatic TTL |
@@ -3000,7 +3154,7 @@ Issue (or renew) the `*.deploy.<host>` wildcard certificate via ACME DNS-01, int
 
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
-| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai | — |
+| `--provider <PROVIDER>` | — | — | manual \| cloudflare \| route53 \| oci \| digitalocean \| hetzner \| ns1 \| dnsimple \| gcp-dns \| azure-dns \| akamai \| gandi \| rfc2136 | — |
 | `--host <HOST>` | — | — | — | The site host; the cert covers `*.deploy.<host>` |
 | `--acme-directory <ACME_DIRECTORY>` | — | `https://acme-v02.api.letsencrypt.org/directory` | — | ACME directory URL (defaults to Let's Encrypt production) |
 | `--acme-contact <ACME_CONTACT>` | — | — | — | Contact email for the ACME account |
@@ -3230,6 +3384,19 @@ Set a per-topic operator flow-control policy (v0.4.24). Omit a flag to leave tha
 | `--max-depth <MAX_DEPTH>` | — | — | — | Reject a publish once the backlog is at/above this (fail-closed). Omit = unbounded |
 | `--max-rate <MAX_RATE>` | — | — | — | Per-node publish rate cap (messages/sec, best-effort token bucket). Omit = unlimited |
 | `--max-unflushed <MAX_UNFLUSHED>` | — | — | — | Per-topic relaxed-durability budget override (single-node only). Omit = node default |
+| `--retention-ms <RETENTION_MS>` | — | — | — | Per-topic work-queue RETENTION window, time axis (v0.77.0): a never-claimed record on a no-consumer (orphan) topic older than this many ms is dead-lettered (recoverable). Omit = node default (7d); `0` disables the time axis for this topic |
+| `--retention-bytes <RETENTION_BYTES>` | — | — | — | Per-topic work-queue RETENTION cap, size axis (v0.77.0): once an orphan topic's footprint exceeds this many bytes, its OLDEST records are hard-dropped. Omit = node default (256 MiB); `0` disables the size axis for this topic |
+| `--alias <ALIAS>` | — | — | — | Background-alias scope (`{site}/{alias}`); omit for the live site |
+
+### `boatramp queue purge`
+
+DESTRUCTIVELY purge an ungrouped work-queue topic — drop every live record + its payloads + the ready marker. The recovery primitive for a work-queue topic with NO consumer (records accumulate forever otherwise — there is no age-GC). Does NOT touch the dead-letter store (use `dlq`) nor any consumer group's retained state. Needs `Site·Write` (site) / `Project·Admin` (`--bus`)
+
+**Usage:** `boatramp queue purge [OPTIONS] <TOPIC>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<TOPIC>` | — | — | — | Consumer topic |
 | `--alias <ALIAS>` | — | — | — | Background-alias scope (`{site}/{alias}`); omit for the live site |
 
 ## `boatramp prune`

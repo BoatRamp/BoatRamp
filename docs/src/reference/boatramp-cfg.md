@@ -46,6 +46,9 @@ Top-level sections, all optional:
 | `max_upload_bytes` | integer | unlimited | Reject blob uploads larger than this. |
 | `default_site` | string | — | Site served for a `Host` matching no domain, instead of `404`. |
 | `protect_previews` | bool | `false` | Require a control-plane token to view `/_deploy` previews. |
+| `drain_delay_secs` | int | `5` | Graceful-drain hold (seconds) on `SIGTERM`/Ctrl-C before listeners close: `/readyz` flips to `503` (not `/healthz`), then the node keeps accepting for this long so an Anycast/ECMP load balancer health-gated on `/readyz` withdraws it before it stops accepting — no rolling-restart connection blip. `0` disables the hold. Flag/env `--drain-delay` / `BOATRAMP_DRAIN_DELAY`. See [Anycast VIP](../how-to/anycast-vip.md). |
+| `anycast_node_id` | int (0–255) | — | Per-node QUIC Connection-ID node id, encoded in byte 0 of every CID so an Anycast-aware L4 load balancer can steer each HTTP/3 connection back to its owning node. Absent ⇒ quinn's default random CIDs (correct for a single / non-Anycast node). `http3` feature. Flag/env `--anycast-node-id` / `BOATRAMP_ANYCAST_NODE_ID`. See [Anycast VIP](../how-to/anycast-vip.md#http3-over-anycast-quic). |
+| `http3_advertise` | bool | `true` | Advertise HTTP/3 to clients via `Alt-Svc`. Set `false` behind a plain Anycast VIP with no QUIC-aware CID steering so clients stay on HTTP/2 over TCP. `http3` feature. Flag/env `--http3-advertise` / `BOATRAMP_HTTP3_ADVERTISE`. |
 | `pop_origin` | string | — | The fleet's canonical public origin (e.g. `https://cp.example.com`) a per-request proof-of-possession must bind (`aud`). Required for holder-bound (`cnf`/PoP) tokens; compared against the proof, never a `Host`/`X-Forwarded-*` header. Env `BOATRAMP_POP_ORIGIN`. See [PoP-bind a token](../how-to/pop-tokens.md). |
 | `blob_notify_tier` | `dry-run` \| `provision` \| `verify-only` \| `refuse` | — | Cloud blob-change notification provisioning tier for `blob` triggers on a cloud object store (S3→SQS / GCS→Pub/Sub / Azure→Event Grid). Absent ⇒ no provisioning (blob triggers work only on a self-watching backend like `fs`). See [Cloud blob triggers](../how-to/functions.md#cloud-blob-triggers-auto-provisioning). |
 | `blob_notify_account_id` | string | — | Scopes the provisioned notification pipeline: the **AWS account id** (S3 queue policy) or **GCP project id** (GCS topic + notificationConfig). Unused by Azure (the queue shares the account's shared-key auth). |
@@ -62,7 +65,8 @@ Top-level sections, all optional:
 | `console` | table | — | The embedded web management console's static baseline (`console` feature). See [`serve.console`](#serveconsole). |
 | `kv` | table | — | Control-plane SlateDB KV durability cadence + shutdown budget. See [`serve.kv`](#servekv). |
 | `listeners` | map | — | Host-owned inbound-TCP listeners (`[serve.listeners.<name>]`; `tcp-listener` feature). See [`serve.listeners`](#servelisteners). |
-| `on_demand_tls` | table | — | Per-SNI on-demand ACME certificate issuance. See [`serve.on_demand_tls`](#serveon_demand_tls). |
+| `on_demand_tls` | table | — | Per-SNI on-demand ACME certificate issuance for **other** (tenant) domains — **Concept 2**, distinct from how the node gets its own cert. See [`serve.on_demand_tls`](#serveon_demand_tls). |
+| `control_plane_tls` | list | `[]` | Per-control-plane-domain ACME **challenge override** (**Concept 1**): a `{ domain, challenge }` list letting each `--acme-domain` be obtained via `dns-01` or `tls-alpn-01`, overriding the node-wide `--tls` default. Empty ⇒ every domain uses the `--tls` default. `acme-dns` feature. See [`serve.control_plane_tls`](#servecontrol_plane_tls). |
 | `dns_publish` | table | — (off) | Host-held DNS provider backing the guest **`dns-publish` WRITE** capability (cap-req #24/#25). **Absent ⇒ no provider is wired ⇒ every guest `dns-publish` call is `access-denied`** (fail-closed). See [`serve.dns_publish`](#servedns_publish). |
 | `dns_providers` | list | `[]` | A per-zone DNS provider **list** (cap-req #27): N providers, each a `type:value`-pointer-sourced identity + credential, routed by longest-suffix `zone_root` for BOTH ACME DNS-01 and guest `dns-publish`. Empty ⇒ the single env-seeded provider path, unchanged. `acme-dns` feature. See [`serve.dns_providers`](#servedns_providers). |
 | `alerts` | table | — | Node/system-health alerting (leader-gated evaluation loop + sealed webhook/email channels + orphan reaper). See [`serve.alerts`](#servealerts). |
@@ -348,11 +352,25 @@ refuse credentials over plaintext and advertise STARTTLS only before the upgrade
 | `max_conn_duration_ms` | int | `3600000` | Absolute cap on a single connection's lifetime regardless of activity. `0` is refused. |
 | `max_promoted_splices` | int | `256` | **Per-listener** cap on concurrently-live **promoted** persistent splices (cap-req 22; see the escalation note below), atop the node-global `[handlers].max_promoted_splices` ceiling. A multi-tenant fairness bound so one session listener can't exhaust the whole node-global splice budget; a `promote-connection` past **either** cap is refused `capacity` (retryable). Only meaningful for a `mode = "session"` listener whose guest is granted egress. `0` is refused; absent ⇒ a small fraction of the node-global ceiling. |
 | `mode` | `connection` \| `session` | `connection` | How the accepted connection is driven. `connection` pins one wasm instance per connection for its whole life (exports `tcp-connection-handler`). `session` drives it through the re-entrant session model — the host owns the socket, holds no instance between batches, and a protocol-idle-but-alive peer (IMAP IDLE) is never reaped for inactivity (exports `session-handler`). |
-| `tls` | table | — | Host-side TLS termination (cap-req 06): the host terminates TLS and hands the guest a decrypted plaintext stream. Requires `cert_file` + `key_file` (PEM). Add a `starttls` sub-table (`trigger` / `response` / `tag_capture`) for in-band STARTTLS upgrade (SMTP/IMAP/POP3). Omit for a plaintext listener. |
+| `tls` | table | — | Host-side TLS termination (cap-req 06): the host terminates TLS and hands the guest a decrypted plaintext stream. Needs a cert **source** — either a static `cert_file` + `key_file` (PEM) pair **or** `use_node_cert = true` (serve the node's control-plane cert; cap-req #29); a block with neither is refused at load (fail-closed). Add a `starttls` sub-table (`trigger` / `response` / `tag_capture`) for in-band STARTTLS upgrade (SMTP/IMAP/POP3). Omit for a plaintext listener. See the `tls` sub-fields below. |
 
-A listener's optional `tls` block may set `on_demand = true` to share the
-`[serve.on_demand_tls]` engine for per-SNI issuance on a verified custom domain in
-its own project.
+The listener's optional `tls` block takes these sub-fields:
+
+| `tls` sub-field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cert_file` / `key_file` | path | — | Static PEM certificate chain + private key (a **pair** — both or neither). Serves `server_names` and SNI-less handshakes; under `use_node_cert` it demotes to the **fallback** for an SNI the node holds no control-plane cert for. Optional since cap-req #29 (omit both for a pure node-cert listener). |
+| `starttls` | table | — | In-band STARTTLS grammar (`trigger` / `response` / `tag_capture`) for SMTP/IMAP/POP3. Absent ⇒ implicit TLS (handshake at accept). |
+| `on_demand` | bool | `false` | Share the `[serve.on_demand_tls]` engine (**Concept 2**) to issue per-SNI for **this project's** other verified custom domains (the catch-all). Requires `[serve.on_demand_tls] enabled = true`. |
+| `use_node_cert` | bool | `false` | Serve the node's **control-plane** cert (**Concept 1**) — the same `--acme-domain` cert the `:443` edge serves — for the domains in `server_names`, resolved straight from the node's shared, hot-swappable cert source (a renewal reaches the listener live) and **not** through the on-demand engine, so no tenant verify/attach gate applies: a **pure control-plane FQDN serves**. Requires a non-empty `server_names` and the node actually running `--tls acme-dns` (enforced fail-closed at serve time — a listener with no node cert source refuses to bind); it does **not** require `[serve.on_demand_tls] enabled`. Composes with `on_demand` (set both to also catch-all per-SNI for the project's other domains). |
+| `server_names` | list | — | Under `use_node_cert = true`, the **allowlist** of domains this listener serves the node cert for (**required non-empty** then; an SNI outside it is never served the node cert). Under `on_demand`, the SNI names the static `cert_file` serves directly (an SNI match wins before on-demand). |
+
+> **`use_node_cert` is Concept 1, not the on-demand engine.** Before the ACME
+> concept decouple a `use_node_cert` listener was routed through the Concept-2
+> on-demand engine and so required `[serve.on_demand_tls] enabled = true`. It now
+> serves the node's control-plane cert **directly** and requires only the node
+> running `--tls acme-dns` plus a non-empty `server_names` — see
+> [`serve.control_plane_tls`](#servecontrol_plane_tls) for Concept 1 and
+> [`serve.on_demand_tls`](#serveon_demand_tls) for Concept 2.
 
 #### Session→connection escalation (`promote-connection`, cap-req 22)
 
@@ -405,10 +423,20 @@ an ACME storm. The ACME account + issued certs persist in the control-plane cert
 store and replicate across the cluster (the leader issues; followers serve the
 replicated cert).
 
+This is **Concept 2** — how the on-demand engine proves control of **other**
+(tenant) domains. It is **separate** from how the node obtains + serves its *own*
+`--acme-domain` control-plane cert (**Concept 1**, driven by `--tls` /
+`--acme-domain` and the per-domain
+[`serve.control_plane_tls`](#servecontrol_plane_tls) override); a `use_node_cert`
+listener *serves* the Concept-1 cert and never runs this challenge. Env parity:
+`BOATRAMP_ON_DEMAND_TLS_*` (the `serve` segment dropped, like `alerts`) — every
+scalar below, including `challenge`, is env-settable; see
+[env reference](env.md#on-demand-tls-serveon_demand_tls).
+
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | Master toggle; `false` ⇒ the whole feature is off (the static `--tls acme-dns` resolver is unchanged). |
-| `challenge` | `tls-alpn-01` \| `dns-01` | `tls-alpn-01` | How to prove control of a name to the CA. `tls-alpn-01` validates on the 443 edge (no extra port); `dns-01` uses the node's configured ACME DNS provider. |
+| `challenge` | `"tls-alpn-01"` \| `"dns-01"` | `"tls-alpn-01"` | How to prove control of a name to the CA. Set as a **quoted string** in both RON (`challenge: "dns-01"`) and JSON (`"challenge": "dns-01"`), or via `BOATRAMP_ON_DEMAND_TLS_CHALLENGE`. `tls-alpn-01` validates on the 443 edge (no extra port); `dns-01` uses the node's configured ACME DNS provider. |
 | `directory_url` | string | ACME client default | ACME directory URL. Absent ⇒ Let's Encrypt production. |
 | `contact_email` | string | — | ACME account contact email (optional). |
 | `max_inflight` | int | `4` | Max concurrent in-flight issuances (global). |
@@ -416,6 +444,87 @@ replicated cert).
 | `rate_limit_per_hour` | int | `50` | Max CA orders per rolling hour (the account rate-limit floor). `0` ⇒ unlimited. |
 | `propagation_wait_secs` | int | `45` | DNS-01 only: **max** seconds to wait for the `_acme-challenge` TXT to become visible before telling the CA to validate — a real readiness poll against the zone's **authoritative** nameservers (resolve the record, confirm the value), not a blind sleep. Issuance proceeds as soon as the record resolves; if this elapses first it proceeds anyway (the CA retries). Ignored for `tls-alpn-01`. |
 | `propagation_poll_interval_secs` | int | `2` | DNS-01 only: how often to re-check DNS while waiting for the TXT to propagate. |
+
+### `serve.control_plane_tls`
+
+A **list** of per-control-plane-domain ACME **challenge overrides** (**Concept 1** —
+how the NODE obtains + serves its OWN `--acme-domain` cert). Each entry pins how ONE
+control-plane domain's cert is obtained — `dns-01` or `tls-alpn-01` — overriding the
+node-wide `--tls` default (`acme-dns` ⇒ DNS-01). So one `--acme-domain` can be issued
+via DNS-01 and another via TLS-ALPN-01 from the same `serve`. **Empty (the default) ⇒
+every domain uses the `--tls` default**, so an existing flat `--acme-domain` config is
+unchanged (full backward-compat). File-only (like [`dns_providers`](#servedns_providers)).
+
+This is **deliberately separate** from
+[`serve.on_demand_tls`](#serveon_demand_tls)`.challenge` (**Concept 2**, the on-demand
+engine's challenge for issuing OTHER/tenant domains' certs): an override here changes
+only how the node's OWN cert is obtained.
+
+Each entry:
+
+- **`domain`** — the control-plane domain this override applies to; must be one of the
+  node's `--acme-domain` values (an entry for a domain the node does not serve is inert).
+- **`challenge`** — a quoted string, `"dns-01"` or `"tls-alpn-01"`.
+
+Validation (fail-closed, boot-loud): an unsupported challenge token is rejected at parse,
+a blank `domain` is refused, and a `"tls-alpn-01"` override on a **wildcard** domain
+(`*.…`) is refused at config load — TLS-ALPN-01 proves control of one concrete name on
+the `:443` edge and cannot satisfy a wildcard (only DNS-01 can). A TLS-ALPN-01
+control-plane domain is validated against the node's own `:443` edge (the edge answers
+the CA's `acme-tls/1` handshake), so it needs no DNS write; DNS-01 uses the node's
+configured ACME DNS provider. Only usable on a build with the `acme-dns` feature.
+
+```ron
+// Node default is DNS-01 (`--tls acme-dns`); serve one control-plane host via
+// TLS-ALPN-01 instead (no DNS write for it), and leave the wildcard on DNS-01.
+serve: (
+    control_plane_tls: [
+        ( domain: "cp.example.com", challenge: "tls-alpn-01" ),
+        ( domain: "*.example.com",  challenge: "dns-01" ),
+    ],
+)
+```
+
+### `serve.cert_sources` (v0.77.0)
+
+A **map** of `name → cert source` that backs a served name with its OWN certificate source,
+resolved **ahead of** the node's `--acme-domain` batch and independent of every other name
+and of the node-wide `--tls` mode. Unlike [`control_plane_tls`](#servecontrol_plane_tls)
+(which only changes HOW a `--acme-domain` name is challenged), a `cert_sources` entry is a
+**first-class, isolated source** for that one name: one source failing never affects any
+other name's certificate. A name with no entry keeps the node default. **Empty/absent (the
+default) ⇒ behaviour byte-for-byte unchanged.** File-only (like
+[`dns_providers`](#servedns_providers)). Only on a build with the `acme-dns` feature.
+
+Two methods:
+
+- **`byocert( cert_file, key_file )`** — serve a provided static PEM certificate + key.
+  Reloaded each refresh pass; the last-good cert keeps serving across a transient read
+  failure, so an atomic operator swap never drops the name. Both paths required.
+- **`dns01`** — obtain an independent ACME **DNS-01** certificate for the name via the
+  configured [`serve.dns_providers`](#servedns_providers) (zone-routed; fail-closed if the
+  name's zone is not configured). Reuses the node's per-domain cooldown + obtain budget.
+
+This is the mechanism for a mesh-only / control-plane name that must be served
+independently of the public `--acme-domain` batch — one failing name can no longer poison
+the whole batch's renewal.
+
+```ron
+serve: (
+    cert_sources: {
+        // a mesh-only control-plane name, obtained via DNS-01 independent of the batch
+        "node7.internal.example.net": dns01,
+        // a legacy host served from a provided static cert
+        "legacy.example.com": byocert(
+            cert_file: "/etc/boatramp/certs/legacy.pem",
+            key_file:  "/etc/boatramp/certs/legacy.key",
+        ),
+    },
+)
+```
+
+Validation (fail-closed, boot-loud): a blank name is refused, and a `byocert` entry missing
+either `cert_file` or `key_file` is refused at config load.
 
 ### `serve.alerts`
 
@@ -536,9 +645,12 @@ Override knobs (byte caps: `0` = unlimited):
 | `allow_guest_private_egress` | Let a handler guest's outbound `wasi:http` reach private/loopback IPs. Off under `multi-tenant` (the SSRF default — guests reach only public hosts); on under `single-tenant`/`dev`. A guest calling its own site or a sibling function uses the capability-gated `invoke` binding instead, which is unaffected by this knob. |
 | `allow_guest_self_egress` | Let a handler guest's outbound `wasi:http` reach **this instance's own serve socket** (loopback on the serve port) even when `allow_guest_private_egress` is off — a much tighter grant, exposing only boatramp's own front door (which re-applies host routing + auth + rate-limit). Self-recursion is depth-capped. On by default in every posture. |
 | `allow_guest_tcp_egress` | Permit a guest's gated `wasi:sockets` capability to open a host-mediated outbound TCP `connect` (`tcp-egress`), and a guest's `dns-resolve` capability to resolve MX/addresses. **Off under `multi-tenant`**, on under `single-tenant`/`dev`. Also needs a non-empty per-handler `egress_allowlist` (connect) — `dns-resolve` needs only this posture. |
+| `allow_guest_dynamic_egress` | Permit a guest's host-mediated egress to a **runtime-resolved host** (resolved at runtime from the guest's own per-tenant config, e.g. a per-tenant OIDC issuer) validated by NAME against a per-component `dynamic_egress_hosts` glob allowlist. Gates BOTH host-mediated runtime-host verbs under the one `wasi:sockets` grant: the raw-TLS `tcp-egress` `connect-tls` dial (BR-REQ-2) and the host-framed `http-egress` `emit-http-dynamic` HTTP request (BR-REQ-3, host owns the HTTP/1 framing + a buffered response, response-size/time-bounded, redirects not followed). **HTTPS-only**, SSRF-floored, DNS-rebind-choked, deny-by-default (empty allowlist ⇒ reach nothing). **Off under `multi-tenant`** (a new egress surface — opt in explicitly), on under `single-tenant`/`dev`. Independent of `allow_guest_tcp_egress` (the static IP/CIDR/domain path). **Caveats:** a `**` entry allows *any* global host on that port (footgun — scope tightly); a suffix like `*.okta.com` makes **every** org under that multi-tenant IdP reachable (name-family, not a single IP). |
 | `allow_guest_tcp_listener` | Permit a host-owned inbound-TCP **listener** (`[serve.listeners.<name>]`) to dispatch an accepted connection to a guest. **Off under `multi-tenant`**, on under `single-tenant`/`dev`. Independent of `allow_guest_tcp_egress` (inbound ≠ outbound). |
 | `allow_guest_dns_publish` | Permit a guest's `dns-publish` capability to WRITE DNS records through a host-held provider credential (cap-req #24). **Off in every built-in profile** — a new, security-sensitive zone-write surface; an operator opts in explicitly. Also needs a non-empty per-handler `dns_publish_zones` writable-zone allowlist. Independent of the egress knobs (DNS write is a distinct authority). |
+| `allow_guest_dynamic_dns_publish` | Permit a guest to register a RUNTIME, host-sealed, per-tenant DNS-write credential and route `dns-publish` writes through it (cap-req #31) — the dynamic analogue of the operator serve-static `dns_providers` registry (a tenant connects its OWN zone with its OWN sealed provider token). **Off under `multi-tenant`**, on under `single-tenant`/`dev`. Still fenced by a non-empty per-component `dynamic_dns_zones` allowlist, the resolved tenant, and a `[secrets]` envelope. Independent of `allow_guest_dns_publish`. See [Runtime per-tenant zone credentials](dns-providers.md#runtime-per-tenant-zone-credentials-cap-req-31). |
 | `guest_dns_publish_ns` | Posture for a guest's **sub-zone `NS` delegation** via `dns-publish` (Security review MEDIUM-3): `none` (refuse all sub-zone NS, the `multi-tenant` default), `allowlist` (only an NS target on the per-handler `dns_publish_ns_targets` allowlist, the `single-tenant` default), or `any` (today's behavior, the `dev` default). |
+| `allow_guest_run_streaming` | Permit the durable run-streaming surface — a granted guest's `run` capability (create/emit/attach) AND the external run front door (`POST /api/projects/{project}/runs` + `GET …/runs/{id}/events`, resumable). OFF in every built-in profile; an operator opts in. Needs the `run-streaming` build feature; a non-issuing node (no fleet signer) returns 501 at START. |
 | `max_handler_blob_bytes` | Per-handler blobstore write cap. |
 | `max_component_bytes` | Wasm component size cap. |
 | `oidc_require_audience` | Require an `aud` claim on OIDC exchange. |
@@ -548,6 +660,7 @@ Override knobs (byte caps: `0` = unlimited):
 | `ratelimit_fail_open` | Serve rather than reject if the rate-limit store is unavailable. |
 | `allow_implicit_routing` | Resolve an unmatched host to a site without a registered domain (first-label `<site>.host` / sole site). Off under `multi-tenant`; a loopback bind enables it regardless. See [addressing](../explanation/addressing.md). |
 | `require_pop` | Require **every** control-plane token to be holder-bound (`cnf`) and present a valid per-request proof-of-possession. Off by default (a `cnf` token always requires a proof regardless; this knob additionally bans plain bearer tokens fleet-wide). Needs `pop_origin` set. See [PoP-bind a token](../how-to/pop-tokens.md). |
+| `require_channel_bound_tokens` | Require **every** control-plane token to be **channel-bound**: presented over a mutual-RPK TLS channel whose client key equals the token's holder (`cnf`), so a captured token is inert off-channel. Off by default (bearer semantics preserved). When on, a plain (non-`cnf`) token and a token presented without a matching channel key are both refused — no downgrade to an unbound bearer. Needs `--tls rpk` (the listener then requires RPK-capable clients) and an Ed25519 `cnf` key. Additive to `require_pop`. See [bootstrap TLS](../how-to/bootstrap-tls.md). |
 | `require_domain_verification` | Refuse to serve a **non-local** `Host` that isn't a verified, attached virtualhost — the request gets the "verification pending" holding page instead of any `default_site`/implicit fallback. **On under `multi-tenant`/`single-tenant`, off under `dev`** (which serves arbitrary local test hosts). Local hosts (`localhost`/`*.localhost`/`*.local`/IP literals) always serve. Disable it fleet-wide here, or exclude one host with `domain add <host> --unverified`. |
 | `allow_compute_exec` | Permit `boatramp compute exec` — running a command inside a running workload (docker-exec style), i.e. arbitrary code execution in the workload. **Off in every profile but `dev`**; opt in for migrations/backups/debug. Container + docker backends only. |
 | `allow_dev_blob_bind` | Permit `boatramp compute bind-blob` — minting a blob-shim `BOATRAMP_BLOB_URL` + token for a **non-managed** local process (a dev/CI test-harness affordance). Hands a site-scoped credential to a process outside the sandboxed-workload model, so **off in every profile but `dev`**. |
@@ -720,7 +833,8 @@ capability in grants no one by itself). This is the config-file form of the
 
 - **`provider`** — which provider adapter writes guest DNS: the same grammar as
   `--acme-dns-provider` (`manual` | `cloudflare` | `route53` | `oci` | `digitalocean` |
-  `hetzner` | `ns1` | `dnsimple` | `gcp-dns` | `azure-dns` | `akamai`). `manual` installs
+  `hetzner` | `ns1` | `dnsimple` | `gcp-dns` | `azure-dns` | `akamai` | `gandi` | `rfc2136`).
+  `manual` installs
   the credential-free Manual provider (records/echoes the intended writes — an offline
   proof). Absent ⇒ fail-closed.
 - **`zone_root`** — the authoritative zone apex the credential writes (e.g.
@@ -765,13 +879,14 @@ Each entry:
 - **`kind`** — a quoted string, the SAME grammar + aliases as `--acme-dns-provider`
   (`"manual"` | `"cloudflare"` | `"route53"` | `"oci"` | `"digitalocean"`/`"do"` |
   `"hetzner"` | `"ns1"` | `"dnsimple"` | `"gcp-dns"`/`"gcp"` | `"azure-dns"`/`"azure"` |
-  `"akamai"`). It is a string (not a bare enum) so a hyphenated kind is expressible.
+  `"akamai"` | `"gandi"` | `"rfc2136"`). It is a string (not a bare enum) so a hyphenated
+  kind is expressible.
 - **`zone_root`** — the authoritative zone apex (e.g. `mailroom.pro`): the routing key AND
   the apex passed to the `validate_writable` guardrail (so an apex `NS` is refused).
 - **per-kind fields** — each a `type:value` pointer (literal, `env:VAR`, `boatramp:NAME`),
   resolved independently at startup against the control-plane KV + `[secrets]` envelope. A
-  **secret** field (`token`/`api_key`/`access_token`/`client_token`/`client_secret`) MUST
-  be a `env:`/`boatramp:` ref — a plaintext literal is refused (no secrets in config). A
+  **secret** field (`token`/`api_key`/`access_token`/`client_token`/`client_secret`/`tsig_secret`)
+  MUST be a `env:`/`boatramp:` ref — a plaintext literal is refused (no secrets in config). A
   `boatramp:` ref with no `[secrets]` envelope is a fail-closed startup error. The full
   per-kind field table is in [DNS providers & credentials](dns-providers.md#per-kind-config-fields).
 
@@ -988,9 +1103,12 @@ differs by backend — the environment difference lives behind the backend.
 | `bridge` | string | `br-boatramp` | Bridge the guest veths / VM taps attach to. |
 | `subnet` | string | `10.0.0.0/24` | Guest IP subnet. |
 | `vcpus` | integer | detect | vCPUs this node advertises as schedulable (`0` = detect). |
-| `mem_mib` | integer | `1024` | Memory (MiB) advertised as schedulable (`0` = 1 GiB). |
-| `sql_shim_url` | url | — | Guest-reachable base URL of the compute **sql-shim** — set ⇒ a workload's `--bind sql` reaches the managed database through a listener bound on `0.0.0.0:<port>`. Use the address the *guest* reaches the host at: the compute bridge gateway for the native container backend (`http://10.0.0.1:8081`), the docker bridge gateway for rootful docker (`http://172.17.0.1:8081`), or `http://host.containers.internal:8081` for rootless podman. `None` ⇒ compute sql bindings off. |
-| `blob_shim_url` | url | — | Guest-reachable base URL of the compute **blob-shim** — set ⇒ a workload's `--bind blob` reaches the SAME per-site `hblob/{site}/…` blob namespace a `wasi:blobstore` handler sees, through a listener bound on the host:port this URL names (the bridge gateway / loopback, not all interfaces). Same address convention as `sql_shim_url` (e.g. `http://10.0.0.1:8082`). `None` ⇒ compute blob bindings off. |
+| `mem_mib` | integer | detect | Memory (MiB) advertised as schedulable. `0` (default) = **auto-detect** the host/cgroup total (smaller of `/proc/meminfo` and the cgroup limit) minus `mem_reserve_mib`; a non-zero value pins it verbatim. |
+| `mem_reserve_mib` | integer | `0` | OS + boatramp memory headroom (MiB) held back when `mem_mib` auto-detects. `0` = the built-in policy (larger of 1 GiB or 6.25% of total); non-zero reserves exactly that. |
+| `unresolved_reservation_vcpus` | integer | `1` | Operator override for the bin-packing **unresolved-reservation floor** (vCPU dimension) — the conservative amount the cumulative scheduler pre-pass charges a still-RUNNING replica whose own launched spec AND its workload's active spec are both unresolvable (a genuinely orphaned replica). Counting it as zero would overstate the node's free capacity and re-open over-subscription, so this non-trivial floor is charged instead. Unset ⇒ the built-in **1 vCPU**. Raise it when your genuinely-orphaned replicas legitimately run larger; a `0` is honored but defeats the floor. Operator-only (System·Admin), never tenant-settable. |
+| `unresolved_reservation_mib` | integer | `1024` | Memory (MiB) counterpart of `unresolved_reservation_vcpus` — the memory dimension of the unresolved-reservation floor. Unset ⇒ the built-in **1024 MiB (1 GiB)**. Each dimension overrides independently (an unset one keeps its built-in default). Operator-only, never tenant-settable. |
+| `sql_shim_url` | url | — | Guest-reachable base URL of the compute **sql-shim** — set ⇒ a workload's `--bind sql` reaches the managed database through a listener bound on the **host:port this URL names** (the bridge gateway / loopback, never all interfaces unless you name `0.0.0.0`). Use the address the *guest* reaches the host at: the compute bridge gateway for the native container backend (`http://10.0.0.1:8081`), or the docker host-gateway IP for rootful docker (`http://172.17.0.1:8081`). For the **docker** backend you may also bind on `0.0.0.0`/loopback and boatramp rewrites the guest URL to `http://host.docker.internal:<port>` automatically (see [Shim reachability from a docker workload](../how-to/compute.md#shim-reachability-from-a-docker-workload)); the node firewall still scopes it off-node. `None` ⇒ compute sql bindings off. |
+| `blob_shim_url` | url | — | Guest-reachable base URL of the compute **blob-shim** — set ⇒ a workload's `--bind blob` reaches its PRIVATE `hblob/{project}/_compute/{workload}/…` namespace (or, with `--bind blob@<site>`, the SAME per-site `hblob/{project}/{site}/…` blob tape a `wasi:blobstore` handler sees), through a listener bound on the host:port this URL names (the bridge gateway / loopback, not all interfaces). Same address convention as `sql_shim_url` (e.g. `http://10.0.0.1:8082`). `None` ⇒ compute blob bindings off. |
 | `messaging_shim_url` | url | — | Guest-reachable base URL of the compute **messaging-shim** — set ⇒ a workload's `--bind messaging` reaches BOTH halves of the SAME `{project}/bus/<topic>` project bus a `wasi:messaging` handler sees: `POST /publish/{topic}` to publish, and `POST /claim/{topic}` + `POST /ack` + `POST /nack` to consume (lease a batch, delete on success, redeliver — immediately or after a `delay_ms` backoff — on failure), through a listener bound on the host:port this URL names (the bridge gateway / loopback, not all interfaces). Same address convention as `sql_shim_url` (e.g. `http://10.0.0.1:8083`). `None` ⇒ compute messaging bindings off. |
 | `kv_shim_url` | url | — | Guest-reachable base URL of the compute **kv-shim** — set ⇒ a workload's `--bind kv` reaches the SAME per-site `hkv/{site}/…` key/value namespace a `wasi:keyvalue` handler sees: `GET`/`PUT`/`DELETE` on `/{key}` (the default bucket) or `/b/{bucket}/{key}` (a named one), through a listener bound on the host:port this URL names (the bridge gateway / loopback, not all interfaces). Same address convention as `sql_shim_url` (e.g. `http://10.0.0.1:8084`). `None` ⇒ compute kv bindings off. |
 | `blob_shim_max_object_bytes` | integer | — | Per-object `PUT` ceiling (bytes) for the compute blob-shim — a compromised/buggy workload gets `413` on an oversize `PUT` instead of exhausting node/bucket storage. `None` (default) ⇒ the shim's built-in default (5 GiB, S3's single-PUT limit); `0` ⇒ unlimited. |
@@ -1001,9 +1119,14 @@ differs by backend — the environment difference lives behind the backend.
 | `kernel_signing_pubkeys` | list | boatramp's built-in key | **Static** trust anchors (`"<alg>:<hex>"`) for the strict-posture kernel bar; a signed default kernel must verify against one. |
 | `kernel_allowed_hashes` | list | the released `boatramp-vmlinux` hash | **Static** allow-list of kernel content hashes a dynamic default may select under `multi-tenant`. Ships pre-seeded with the first-party signed release so it verifies out of the box; replace it to allow only your own kernels. |
 | `internal_dns` | bool | `true` | Run the per-project **internal DNS** resolver on the bridge gateway so a container resolves a sibling workload — or its managed DB — by name within its project. Every container's `/etc/resolv.conf` is pointed at the gateway; resolution is source-IP-scoped (a tenant sees only its own project's names). Linux + container backend only. See [Reach a sibling workload by name](../how-to/compute.md#reach-a-sibling-workload-by-name-internal-dns). |
+| `redact_guest_log_secrets` | bool | `true` | **Guest-log secret redaction**: redact the exact VALUES of a workload's secret-sourced env (the resolved `{{sql.*}}` managed-DB DSN/password, an unsealed `{{secret.<NAME>}}` / `boatramp:<name>` ref, an external-vault value, a managed-service generated key) out of the forwarded guest-log stream — both the per-container file `<data_dir>/compute/logs/<id>.log` and the `boatramp::guest` tracing target — so a guest that prints its own environment doesn't leak an injected credential into observability. Scoped by provenance, not name: a hardcoded/literal env value is never redacted. Exact-value, best-effort (encoded/split/transformed/substring leaks are out of scope, as with any CI masker — including a guest that prints the bare password split out of a DSN it was handed whole). Only values **≥ 8 characters** are redacted, so a short `{{secret.<NAME>}}` value (a PIN, a 6-char key) is not masked, matching GitLab's 8-char floor. This is the node-global **System·Admin opt-out** — never tenant-reachable; `false` forwards guest logs unredacted. See [Guest-log secret redaction](../how-to/compute.md#guest-log-secret-redaction). |
+| `allow_per_project_redaction_override` | bool | `false` | **Admission gate** for a per-project guest-log redaction opt-out (tier 2 of the two-tier opt-out). Default off: a project's stored opt-out (`PUT /api/compute/log-redaction/<project>`, System·Admin) is **ignored** unless this is on — so an operator can't opt a project out of redaction unless the node globally permits per-project overrides first. When on (and `redact_guest_log_secrets` is on), a project that opted out has its guest logs forwarded unredacted — **that project only**, never another tenant's. A per-project opt-out can only ever DISABLE redaction, never re-enable it past a node-global `redact_guest_log_secrets = false`. System·Admin node config, never tenant-reachable. See [Guest-log secret redaction](../how-to/compute.md#guest-log-secret-redaction). |
 | `dns_upstream` | string | `1.1.1.1:53` | Upstream resolver (`host:port`) the internal DNS forwards external names (and anything outside a project's namespace) to. |
 | `dns_domain` | string | `boatramp.internal` | The internal DNS suffix names live under: a workload `web` in project `acme` answers to both bare `web` and `web.acme.boatramp.internal`. |
 | `registry_auth` | map\<string, OperatorRegistryAuth\> | `{}` | **Operator node-wide registry pull credentials**: `registry-host → credential binding`. When a workload's `image(…)` registry host matches a key here (and the workload names no project `pull_secret` of its own), the referenced credential authenticates the pull. Each value is EITHER a bare string `"<secret-ref>"` (host-wide) OR a struct `( secret: "<ref>", repos: ["<prefix>", …] )` — see below. The ref names a sealed `{username,password}` secret set with System·Admin authority via `boatramp compute registry-auth set <ref> --operator` — this map holds only the **non-secret ref**, never a credential. The host key matches the registry host boatramp parses from the image (`"ghcr.io"`, `"registry.internal:5000"`, or `"docker.io"` for Hub). A configured+applicable host whose secret is unset fails the pull **closed** (never anonymous). Empty ⇒ operator scope off; project-scoped `pull_secret` still works regardless. Hot-swappable like the rest of `[compute]`. See [Private registry pull credentials](project-cfg.md#private-registry-pull-credentials). |
+| `allow_private_registries` | struct `( hosts: [string], cidrs: [string] )` | `( hosts: [], cidrs: [] )` | **Allow-list exempting NAMED private/internal registries from the image-pull SSRF screen.** By default every non-globally-routable registry address (loopback / RFC-1918 / link-local / CGNAT / ULA) is refused. `hosts` exempts exact registry hostnames (precise — that name only); `cidrs` exempts any pull-target address inside the range (coarse — any name resolving into it becomes reachable, so prefer `hosts` or the narrowest CIDR). Operator config only (System·Admin, node-side — never influenced by a tenant's image reference). The screen stays **block-by-default** (empty ⇒ every non-global address refused, as before) and cloud instance-metadata endpoints (`169.254.169.254` + the whole link-local range, Alibaba `100.100.100.200`, AWS IMDSv6 `fd00:ec2::254`) stay **always blocked** even if a broad CIDR would contain them. A malformed CIDR fails config load closed. See [Pull from a private registry](../how-to/compute.md#pull-from-a-private-registry). |
+| `registry_pull_timeouts` | struct `( connect_secs: int, read_secs: int, response_secs: int, overall_pull_secs: int )` | `( connect_secs: 10, read_secs: 30, response_secs: 120, overall_pull_secs: 600 )` | **Timeouts bounding the OCI image pull** so a registry that accepts the connection and then never answers fails the pull in bounded time instead of hanging every launch behind it. `connect_secs` bounds the TCP+TLS handshake; `read_secs` is the idle/read timeout — the max no-bytes-flowing gap on a response (catches "accepts then never answers" and, resetting per chunk, bounds a stall **without** capping a legitimately large blob); `response_secs` is an overall cap for the small token + manifest requests only (never the blob stream); `overall_pull_secs` is an overall **wall-clock deadline** for the whole image pull (manifest + config + every layer) — it bounds a registry that drip-feeds bytes just under the idle gap forever, which the per-chunk `read_secs` cannot catch and which would otherwise freeze the node's serial reconcile loop (a cross-tenant DoS); it is generous so a legitimately large/slow pull still completes. Any field `0` disables that one bound. Operator config only (System·Admin, node-side — never guest-influenced). Hot-swappable like the rest of `[compute]`. |
+| `registry_pull_limits` | struct `( max_layer_bytes: int, max_image_bytes: int, max_manifest_bytes: int, max_decompressed_layer_bytes: int, max_rootfs_bytes: int, max_tar_entries: int )` | `( max_layer_bytes: 10737418240, max_image_bytes: 21474836480, max_manifest_bytes: 33554432, max_decompressed_layer_bytes: 34359738368, max_rootfs_bytes: 68719476736, max_tar_entries: 500000 )` | **Byte ceilings bounding the OCI image pull's download size** so a malicious registry cannot exhaust node memory/disk by streaming an oversize body. Each layer blob is streamed to disk as it downloads and **aborted the moment** its running byte count exceeds `min(its manifest-declared size, max_layer_bytes)` — the cap, not the after-the-fact digest check, is what bounds the allocation. `max_image_bytes` caps the running total across all layers (the whole image). `max_manifest_bytes` is a much tighter ceiling for the **manifest + config** reads (KB-scale JSON documents held in memory, not streamed to disk): a manifest declares no size of its own, so without it the manifest read would be bounded only by the generous 10 GiB `max_layer_bytes`. The three ceilings above bound the **compressed download**; `max_decompressed_layer_bytes` + `max_rootfs_bytes` bound how large a layer **inflates** to as it is overlaid onto the rootfs: gzip is unbounded-ratio, so a layer under the compressed caps can still expand to terabytes (a zip-bomb) and fill the node disk. The overlay tracks the running **decompressed** byte count and aborts mid-inflation (over-cap bytes are never written to disk), per layer (`max_decompressed_layer_bytes`) and across the whole rootfs (`max_rootfs_bytes`, running total over all layers) — so the bomb is never fully expanded; the partial rootfs is cleaned up on abort. The same decompressed budget also charges the **hard-link `fs::copy` fallback** (which reads its target from disk, invisible to the gunzip stream — a copy-amplification disk-fill past ext4's per-inode link ceiling). `max_tar_entries` caps the **number of tar entries** across all layers, bounding an **inode-exhaustion** bomb (millions of tiny entries that sit under every byte cap yet exhaust the staging filesystem's inodes). Any field `0` disables that ceiling. **Caveat:** with `max_manifest_bytes = 0` the config's own declared size still caps it, but a size-undeclared manifest/config read is then **uncapped in memory** (time-bounded only — by `read_secs`/`overall_pull_secs`). Defaults (10 GiB per blob / 20 GiB per image / 32 MiB per manifest-or-config / 32 GiB decompressed per layer / 64 GiB decompressed per rootfs / 500 000 tar entries per image) are generous enough that no real image is refused. Operator config only (System·Admin, node-side — never guest-influenced). Hot-swappable like the rest of `[compute]`. |
 
 The `registry_auth` value — host-wide shorthand or a repository-scoped binding:
 

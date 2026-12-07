@@ -217,6 +217,37 @@ pub(super) async fn activate_deployment(
                 )
                     .into_response();
             }
+            // N1: a config-declared `routing.webhook_sinks` sink gets the register-time SSRF floor
+            // HERE, at apply (activate) — the same floor the runtime `PUT .../bus/sinks/{name}` surface
+            // runs — so a sink pointed at an internal/metadata/loopback address fails LOUD at activation
+            // instead of silently dead-lettering at delivery. Needs the secret store (to unseal the
+            // destination); when it is unwired the sink keeps only its delivery-time floor (the
+            // asymmetry is documented on `DeployConfig::webhook_sinks`). DNS resolution here mirrors the
+            // runtime PUT, so an unresolvable destination fails activation the same way.
+            #[cfg(feature = "handlers")]
+            if !manifest.config.webhook_sinks.is_empty()
+                && let Some(secret_store) = handlers.secret_store()
+            {
+                for sink in &manifest.config.webhook_sinks {
+                    if let Err(reason) = crate::bus_webhook::validate_sink_destination(
+                        secret_store.as_ref(),
+                        &project.0,
+                        sink,
+                    )
+                    .await
+                    {
+                        tracing::warn!(site, id, sink = %sink.name, reason, "activation refused: webhook sink destination");
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            format!(
+                                "webhook sink {:?} destination refused: {reason}\n",
+                                sink.name
+                            ),
+                        )
+                            .into_response();
+                    }
+                }
+            }
         }
         // A missing manifest falls through; `activate` returns the NotFound error.
         Ok(None) => {}
@@ -393,14 +424,48 @@ pub(super) async fn check_added_domains_verified(
     Ok(DomainGuard::Ok)
 }
 
+/// Query options for [`put_site_config`]. `dry_run=true` runs every pre-store validation — the
+/// hoisted handler-secrets admission, the added-domain verify gate, the egress-overlay grammar +
+/// facet authz, and the `graphql.subgraphs` check — and returns the SAME 4xx a real PUT would, but
+/// stores NOTHING and mutates ZERO live state. It is the server half of `boatramp apply --dry-run`'s
+/// pre-deploy gate, so a tenant's dry-run catches a rejectable config (e.g. a `handlers.secrets`
+/// literal where a `boatramp:`/`env:` reference belongs) BEFORE any live change, instead of only at
+/// activation after the config has already been applied.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PutSiteConfigQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+// Axum extractors: the `dry_run` Query is the 8th, one past clippy's default — a handler signature,
+// not a refactor target.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_site_config(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    Extension(handlers): Extension<Arc<HandlerRuntime>>,
+    principal: Option<Extension<crate::auth::VerifiedPrincipal>>,
     Path(site): Path<String>,
+    Query(opts): Query<PutSiteConfigQuery>,
     Json(config): Json<SiteConfig>,
 ) -> Response {
     if let Some(resp) = reject_invalid_name("site", &site) {
         return resp;
+    }
+    // Invariant: a rejectable config must fail at VALIDATE, before any live mutation. The
+    // handler-secrets admission `activate` enforces (`precheck_activation`) is hoisted HERE, ahead of
+    // the store, so a `secrets` map the control plane will reject — a plain literal where a
+    // `boatramp:`/`env:` reference belongs (the incident shape), a bare/`env:` ref under the
+    // multi-tenant posture, or an unsupported scheme — fails with a 400 and ZERO live-state change.
+    // Previously such a config was stored and SERVED, then refused only at `activate` (a 422), after
+    // the PUT had already dropped the site's verified-attached live domain from routing.
+    if let Err(reason) = handlers.validate_site_secret_refs(&config) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("site \"{site}\": {reason}\n"),
+        )
+            .into_response();
     }
     match check_added_domains_verified(&deploy, project.as_ref(), &site, &config).await {
         Ok(DomainGuard::Ok) => {}
@@ -409,6 +474,65 @@ pub(super) async fn put_site_config(
         }
         Err(err) => return deploy_error_response(err),
     }
+    // PLAN-egress-runtime-authz (#12): the runtime-editable per-workload egress overlay
+    // (`handlers.egress_allow`) rides THIS PUT (the `handlers.secrets` transport). Two fail-closed
+    // gates, both BEFORE the config is stored:
+    //   (1) VALIDATE every overlay entry's `host|ip|cidr:port` grammar — a malformed entry is a loud
+    //       400, never a silently-stored never-match (the `is_global_ip` SSRF floor remains the
+    //       dial-time authority; a syntactically-valid internal target is still refused at dial).
+    //   (2) FACET AUTHZ — EDITING the overlay (adding OR removing a host) changes an outbound network
+    //       surface: capability-grade authority a pure `Site·Write` holder (a console config editor)
+    //       must NOT wield. ANY change to `egress_allow` vs the stored config requires
+    //       `HandlerPolicy·Write` on the MANDATORY-FACET target `<project>/<site>/egress` (see
+    //       `Resource::HandlerPolicy`): a facet-less grant authorizes nothing, only a facet-specific
+    //       grant (or a deliberate project/global wildcard = admin) satisfies it. A PUT that leaves the
+    //       overlay BYTE-IDENTICAL to the stored one needs only the base `Site·Write` the route already
+    //       maps to — so a declarative re-apply by a non-policy principal still works. The required
+    //       right is built by one helper (`egress_overlay_edit_right`) + checked by one seam
+    //       (`require_egress_overlay_edit_right`).
+    // `expected_egress` = the stored overlay this request's change-detect + facet-authz decision was
+    // made against. It is passed as a PRECONDITION to the write below (LOW-3): the write lands only if
+    // the stored overlay is STILL this, re-checked under the deploy lock — closing the read→write TOCTOU
+    // (a stale authz decision, or clobbering a concurrent egress edit).
+    let expected_egress: std::collections::BTreeMap<String, Vec<String>> = {
+        let empty_overlay = std::collections::BTreeMap::new();
+        let next_overlay = config
+            .handlers
+            .as_ref()
+            .map_or(&empty_overlay, |h| &h.egress_allow);
+        if !next_overlay.is_empty()
+            && let Some(h) = config.handlers.as_ref()
+            && let Err(reason) = h.validate_egress_overlay()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("site \"{site}\": {reason}\n"),
+            )
+                .into_response();
+        }
+        // Compare against the CURRENT stored overlay to detect an EDIT (add OR remove); fail-closed on
+        // a read error. One cache-backed read of the fresh pointer.
+        let current = match deploy.get_site_config(project.as_ref(), &site).await {
+            Ok(c) => c.unwrap_or_default(),
+            Err(err) => return deploy_error_response(err),
+        };
+        let current_overlay = current
+            .handlers
+            .as_ref()
+            .map_or(&empty_overlay, |h| &h.egress_allow);
+        if next_overlay != current_overlay
+            && let Some(resp) = require_egress_overlay_edit_right(
+                &auth,
+                principal.as_ref(),
+                project.as_ref().as_str(),
+                &site,
+            )
+            .await
+        {
+            return resp;
+        }
+        current_overlay.clone()
+    };
     // Per-site subgraph composition (S2b): a site's `graphql.subgraphs` include list is validated
     // fail-closed HERE, at the config-write chokepoint, against the live registry — an empty set, an
     // unregistered include, or an invalid Federation subset is a `400` and the config is NOT stored.
@@ -439,15 +563,100 @@ pub(super) async fn put_site_config(
                 .into_response();
         }
     }
+    // Validate-only (`apply --dry-run`): every pre-store gate above has passed and the next step is
+    // the live write — stop HERE, reporting success WITHOUT storing, so the dry-run is a true
+    // zero-mutation preview. This is what makes the hoisted validation (and the domain-verify /
+    // egress / graphql gates) reachable from a tenant's pre-deploy `apply --dry-run`, catching a
+    // rejectable config BEFORE any live change rather than only at activation.
+    if opts.dry_run {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     // Cooperative (apply-merge-contexts): a whole-config PUT preserves imperatively-written
     // `domains.contexts`/`aliases` the incoming config doesn't mention — so a declarative `apply`
     // (which calls this) can't wipe a tenant's runtime host routing. Removal stays via `domain rm`.
     match deploy
-        .set_site_config_cooperative(project.as_ref(), &site, &config)
+        .set_site_config_cooperative_if_egress_unchanged(
+            project.as_ref(),
+            &site,
+            &config,
+            &expected_egress,
+        )
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // LOW-3: a `Conflict` here is a concurrent egress-overlay edit in the read→write window; it
+        // maps to 409 (the client re-reads + retries) rather than clobbering under a stale authz view.
         Err(err) => deploy_error_response(err),
+    }
+}
+
+/// The capability-grade right required to EDIT a site's runtime egress overlay
+/// (PLAN-egress-runtime-authz #12): `HandlerPolicy·Write` on the **MANDATORY-FACET** target
+/// `"<project>/<site>/egress"`. The facet segment is required (see [`Resource::HandlerPolicy`]): a
+/// facet-less `HandlerPolicy` grant exact-matches this target nowhere, so it authorizes nothing; only
+/// a facet-specific grant — or a deliberate project (`"<project>/*"`) / global (`None`) wildcard, i.e.
+/// `admin` — satisfies it. The single construction point for the required right (so the facet is
+/// never dropped).
+fn egress_overlay_edit_right(proj: &str, site: &str) -> boatramp_core::authz::Right {
+    boatramp_core::authz::Right::new(
+        boatramp_core::authz::Resource::HandlerPolicy,
+        Some(format!("{proj}/{site}/egress")),
+        boatramp_core::authz::Action::Write,
+    )
+}
+
+/// PLAN-egress-runtime-authz (#12) — the authz seam for EDITING a site's runtime egress overlay.
+/// Returns `Some(response)` to REFUSE (403 / 503), `None` to allow. Editing the overlay (adding OR
+/// removing a host) changes an outbound network surface — capability-grade authority, parity with the
+/// deploy manifest's `egress_allowlist` — so it requires [`egress_overlay_edit_right`]
+/// (`HandlerPolicy·Write` on `"<project>/<site>/egress"`), re-checked against the caller's verified,
+/// normalized roles under the LIVE policy, fail-closed (the `put_compute` blob-site-share precedent).
+/// The base `Site·Write` the route maps to is deliberately NOT sufficient — a pure config-edit
+/// principal (a console editor) must never open a network path. Dev mode (`auth.is_disabled()`) is
+/// open, matching every other control-plane gate; auth enabled but no verified principal ⇒ fail
+/// CLOSED (should never happen behind `require_auth`). The dial-time `is_global_ip` SSRF floor is
+/// unchanged and authoritative regardless.
+async fn require_egress_overlay_edit_right(
+    auth: &crate::auth::Auth,
+    principal: Option<&Extension<crate::auth::VerifiedPrincipal>>,
+    proj: &str,
+    site: &str,
+) -> Option<Response> {
+    if auth.is_disabled() {
+        return None;
+    }
+    let required = egress_overlay_edit_right(proj, site);
+    let authorized = match principal {
+        Some(Extension(p)) => match auth.authorize_roles(&p.roles, &required, true).await {
+            Ok(v) => v,
+            // Policy store unreachable → shed (503), never a silent allow.
+            Err(_) => {
+                return Some(
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authz policy store unreachable; retry shortly\n",
+                    )
+                        .into_response(),
+                );
+            }
+        },
+        None => false,
+    };
+    if authorized {
+        None
+    } else {
+        Some(
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "not authorized to edit site `{proj}/{site}`'s runtime egress overlay — adding or \
+                     removing a host:port changes an outbound network surface (capability-grade; \
+                     requires HandlerPolicy·Write on `{proj}/{site}/egress`). A pure Site·Write \
+                     (config-edit) right is not sufficient.\n"
+                ),
+            )
+                .into_response(),
+        )
     }
 }
 
@@ -984,6 +1193,24 @@ pub(super) async fn get_graphql_supergraph(
     }
 }
 
+/// `GET /api/projects/{proj}/graphql/subgraphs` — the NAMES of the project's currently-registered
+/// federation subgraphs, as a JSON array. **Empty-safe**: an unregistered/empty registry returns
+/// `[]`, never an error (unlike the composed [`get_graphql_supergraph`] read, which fails closed
+/// when the registry is empty or does not compose). Read-only (`Project·Read`, via the
+/// `/api/graphql/*` prefix rule in `authz::Right::required`). This is the destination-side
+/// enumeration `project sync`'s sites-rewrite coherence check reads to decide whether a carried
+/// site config's `handlers.graphql.subgraphs` include list names a subgraph NOT yet registered on
+/// the destination — if so it DEFERS the config to a `deploy:apply` (which owns subgraph
+/// registration) rather than failing the run after the data plane landed.
+#[cfg(feature = "handlers")]
+pub(super) async fn list_graphql_subgraphs(
+    State(deploy): State<DeployStore>,
+    Extension(project): axum::extract::Extension<ProjectContext>,
+) -> Response {
+    let names = crate::graphql_registry::subgraph_names(deploy.kv().as_ref(), &project.0).await;
+    axum::Json(names).into_response()
+}
+
 /// GET the active dynamic daemon config + its generation hash.
 pub(super) async fn get_daemon_config(
     State(deploy): State<DeployStore>,
@@ -993,6 +1220,11 @@ pub(super) async fn get_daemon_config(
         Ok(cfg) => Json(serde_json::json!({
             "generation": daemon.generation(),
             "config": cfg.unwrap_or_default(),
+            // Advertise the validate-relevant static ceilings (the posture-derived
+            // upload cap + the concurrency ceiling) so the CLI can run the SAME
+            // `validate_limits` at set time and refuse a loosening/over-ceiling write
+            // cleanly and early instead of via a late apply-time 400.
+            "limits": daemon.baseline().limits(),
         }))
         .into_response(),
         Err(err) => deploy_error_response(err),
@@ -1060,14 +1292,88 @@ pub(super) async fn list_compute(
     }
 }
 
-/// Get one workload's desired state.
+/// A compact view of the workload's ACTIVE spec, surfaced alongside `compute get` so an
+/// operator can see WHAT a replica pulls (the image reference / source) and WITH WHICH
+/// credential (the project `pull_secret` NAME — never a value) without a separate
+/// spec-by-hash fetch. Additive: it rides as an `active_spec` key next to the workload's own
+/// fields, so an existing reader that ignores unknown keys is unaffected.
+#[derive(Serialize)]
+struct ActiveSpecView {
+    /// The active spec's content hash (`computever/<hash>`).
+    hash: String,
+    /// The root-source kind: `image`, `tar`, or `rootfs`.
+    source: &'static str,
+    /// The source reference — the OCI image reference for an `image` source, else the blob
+    /// hash for a staged `tar`/`rootfs`.
+    reference: String,
+    /// The project `pull_secret` NAME that authenticates an image pull, if the spec names one
+    /// (an image source only; absent otherwise). Never a credential value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_secret: Option<String>,
+}
+
+impl ActiveSpecView {
+    fn of(hash: &str, spec: &boatramp_core::compute::ComputeSpec) -> Self {
+        use boatramp_core::compute::RootSource;
+        let (source, reference) = match &spec.root {
+            RootSource::Image(r) => ("image", r.clone()),
+            RootSource::Tar(r) => ("tar", r.clone()),
+            RootSource::Rootfs(r) => ("rootfs", r.clone()),
+        };
+        Self {
+            hash: hash.to_string(),
+            source,
+            reference,
+            // `pull_secret` only authenticates an image pull; omit it for a non-image source.
+            pull_secret: matches!(spec.root, RootSource::Image(_))
+                .then(|| spec.pull_secret.clone())
+                .flatten(),
+        }
+    }
+}
+
+/// Get one workload's desired state, augmented with a compact [`ActiveSpecView`] of its
+/// ACTIVE spec (image reference / source + pull-secret name) so an operator reading `compute
+/// get` sees what is pulled and with which credential — the spec that a bare workload record
+/// only pointed at by hash.
 pub(super) async fn get_compute(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
     Path(name): Path<String>,
 ) -> Response {
     match deploy.get_compute_workload(project.as_ref(), &name).await {
-        Ok(Some(workload)) => Json(workload).into_response(),
+        Ok(Some(workload)) => {
+            // Serialize the workload's own fields, then ride an additive `active_spec` key
+            // next to them. A failed/absent spec lookup degrades gracefully — the workload
+            // still returns, just without the spec summary (never a 500 for a status read).
+            let mut body = match serde_json::to_value(&workload) {
+                Ok(v) => v,
+                Err(_) => return Json(workload).into_response(),
+            };
+            if let Ok(Some(spec)) = deploy.get_compute_spec(&workload.active).await
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert(
+                    "active_spec".to_string(),
+                    serde_json::to_value(ActiveSpecView::of(&workload.active, &spec))
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            // v0.67.0 placement-explain: ride the latest per-workload backend-selection
+            // explanation (per-candidate eligibility + the chosen backend) the reconcile
+            // persisted, so an operator reading `compute get` sees WHY each backend was or
+            // wasn't chosen — including the legible reason a stuck workload got no placement.
+            // Absent (not yet reconciled / no compute plane) ⇒ simply omitted.
+            if let Ok(Some(explain)) = deploy.get_placement_explain(project.as_ref(), &name).await
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert(
+                    "placement".to_string(),
+                    serde_json::to_value(&explain).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            Json(body).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, "no such workload\n").into_response(),
         Err(err) => deploy_error_response(err),
     }
@@ -1077,19 +1383,85 @@ pub(super) async fn get_compute(
 /// is the shared [`boatramp_core::compute::PutComputeRequest`] (re-exported from
 /// `boatramp-types`), so the `apply` manifest client parses the SAME type: no
 /// duplicated schema between the server and the CLI.
+/// Query params on `PUT /api/compute/:name`. `dry_run=true` computes + returns the priority
+/// PREEMPTION PREVIEW (the tenant-redacted potential blast radius) WITHOUT storing anything.
+#[derive(Deserialize, Default)]
+pub(super) struct PutComputeParams {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// The tenant-facing PREEMPTION PREVIEW returned for `compute set --dry-run`: the resolved
+/// priority, the SAME-project replicas this priority could evict (named — the tenant owns them),
+/// and an AGGREGATE of the cross-project impact (counts + freed capacity, NEVER another tenant's
+/// identity). Computed from PERSISTED state; the note explains that the live eviction set depends
+/// on the leader's current capacity ledger (preemption only triggers under real contention).
+#[derive(Serialize)]
+struct PreemptionPreview {
+    resolved_class: String,
+    resolved_tier: i32,
+    ceiling: String,
+    /// Same-project replicas this priority could preempt (named).
+    same_project_evicts: Vec<PreviewVictim>,
+    /// Aggregate cross-project impact (no identities).
+    cross_project: CrossProjectImpact,
+    note: String,
+}
+
+#[derive(Serialize)]
+struct PreviewVictim {
+    workload: String,
+    replica: u32,
+    node: u64,
+    vcpus: u32,
+    mem_mib: u32,
+}
+
+#[derive(Serialize, Default)]
+struct CrossProjectImpact {
+    candidate_replicas: usize,
+    projects: usize,
+    freed_vcpus: u32,
+    freed_mem_mib: u32,
+}
+
 #[derive(Serialize)]
 struct PutComputeResponse {
     /// The content hash of the stored spec (`computever/<hash>`).
     spec: String,
+    /// Non-fatal set-time advisories (F2) a `Project·Admin` can't read from node logs —
+    /// the blob-bind-site-mismatch nudge and the mutable-tag pull-reuse nudge. Returned so
+    /// the CLI can surface them on stderr. Omitted (not `[]`) when empty, for back-compat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+/// The EFFECTIVE priority a `put_compute` stores under the PRESERVE-ON-OMIT rule (v0.70.0 fold):
+/// an explicit `requested` (`Some`) wins; otherwise the `stored` workload's current priority is
+/// PRESERVED (so a spec/replica-only put never silently demotes a previously-set class/rank);
+/// otherwise — a brand-NEW workload with nothing stored — the default (`standard`/rank 0). Pure, so
+/// the read-modify-write decision is unit-tested without the HTTP/daemon machinery. The handler
+/// CEILING-CHECKS a `Some` BEFORE calling this; the preserve path deliberately does NOT re-check a
+/// stored value (it already passed the gate when set — the reconcile-time clamp handles a
+/// now-over-ceiling stored class).
+fn effective_put_priority(
+    requested: Option<boatramp_core::compute::Priority>,
+    stored: Option<boatramp_core::compute::Priority>,
+) -> boatramp_core::compute::Priority {
+    requested.or(stored).unwrap_or_default()
 }
 
 /// Create/update a workload: content-address its spec, then flip the desired
 /// state (replicas/placement) — the atomic activation pointer.
+#[allow(clippy::too_many_arguments)] // axum extractors: +Auth/+VerifiedPrincipal for the site gate
 pub(super) async fn put_compute(
     State(deploy): State<DeployStore>,
     Extension(daemon): Extension<Arc<DaemonRuntime>>,
     Extension(project): axum::extract::Extension<ProjectContext>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    principal: Option<Extension<crate::auth::VerifiedPrincipal>>,
     Path(name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<PutComputeParams>,
     Json(mut request): Json<PutComputeRequest>,
 ) -> Response {
     if let Some(resp) = reject_invalid_name("compute", &name) {
@@ -1112,6 +1484,16 @@ pub(super) async fn put_compute(
              pulls from a registry)\n",
         )
             .into_response();
+    }
+    // Ephemeral (tmpfs) mounts: validate the declared set fail-closed at this single choke
+    // point (CLI, apply manifest, direct API all share it) — a bounded size
+    // (1..=MAX_EPHEMERAL_MOUNT_MIB, the memory-exhaustion guard), a clean absolute path that
+    // is not a reserved sandbox mount, no duplicate, and no collision with a persistent
+    // volume. A per-workload, size-capped tmpfs in the workload's own mount namespace is
+    // multi-tenant-SAFE, so (unlike writable_root/cap_add) it is NOT posture-gated — it is
+    // simply validated here and honored on every backend.
+    if let Err(reason) = request.spec.validate_ephemeral_mounts() {
+        return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
     }
     // A kernel applies only to the micro-VM source (`RootSource::Rootfs` boots
     // `vmlinux` + a rootfs image). For an OCI image (docker/cloudflare) or a tar
@@ -1138,6 +1520,172 @@ pub(super) async fn put_compute(
             }
         }
     }
+    // Non-fatal set-time advisories (F2): collected here AND logged, then returned in the
+    // response body so a `Project·Admin` — who cannot read node logs — sees them in the CLI.
+    let mut warnings: Vec<String> = Vec::new();
+    // EXPLICIT blob site-share gate (#12, tenancy-sensitive). A `blob` binding with an explicit
+    // `site` shares that SITE's blob tape (`hblob/{project}/{site}/…`) — the same tape a
+    // `wasi:blobstore` handler for `(project, site)` sees. This REPLACES the pre-v0.73.0 name-match
+    // convention (a workload named after a site silently shared its tape) with a deliberate,
+    // authorized opt-in. Gate each explicit site here, fail-CLOSED, BEFORE storing the spec:
+    //   1. a well-formed site slug (`validate_resource_name`);
+    //   2. a REAL site in the workload's OWN project (`deploy.all_sites(project)`) — the project is
+    //      the request's `ProjectContext` (server-forced from the path), NEVER the binding, so a
+    //      share can only ever name a site WITHIN this tenant (the tenant invariant);
+    //   3. the caller holds the site's blob-WRITE right (`Site·Write` on `<project>/<site>`) —
+    //      the per-site right that governs that tape's data plane, re-checked against the caller's
+    //      verified roles under the live policy. The path gate for compute is `Project·Deploy`;
+    //      this additionally binds the cross-resource coupling to the site's own right, so a
+    //      principal that can ship compute but lacks the site grant cannot cross-wire its blobs.
+    let explicit_sites: Vec<String> = request
+        .spec
+        .bindings
+        .iter()
+        .filter(|b| b.kind == boatramp_core::compute::BindingKind::Blob)
+        .filter_map(|b| b.site.clone())
+        .collect();
+    if !explicit_sites.is_empty() {
+        let proj = project.as_ref().as_str().to_string();
+        // Load this project's sites once (the tenant boundary — never the binding's).
+        let sites = match deploy.all_sites(project.as_ref()).await {
+            Ok(s) => s,
+            Err(err) => return deploy_error_response(err),
+        };
+        for site in &explicit_sites {
+            // (1) structural: a well-formed site slug (homoglyph-safe), else a clear 400.
+            if let Err(e) = boatramp_core::project::validate_resource_name("site", site) {
+                return (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response();
+            }
+            // (2) tenancy: the site must EXIST in the workload's OWN project.
+            if !sites.iter().any(|s| s == site) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "blob binding targets site `{site}`, which does not exist in project \
+                         `{proj}`; a compute workload can only share a site in its OWN project \
+                         (create the site, or fix the `--bind blob:<container>@<site>` target)\n"
+                    ),
+                )
+                    .into_response();
+            }
+            // (3) authz: the caller must hold the site's blob-write right. Re-checked against the
+            // caller's verified, normalized roles under the LIVE policy, fail-closed.
+            let required = boatramp_core::authz::Right::new(
+                boatramp_core::authz::Resource::Site,
+                Some(format!("{proj}/{site}")),
+                boatramp_core::authz::Action::Write,
+            );
+            let authorized = if auth.is_disabled() {
+                true // dev: the control plane is open, no RBAC principal exists
+            } else {
+                match principal.as_ref() {
+                    Some(Extension(p)) => {
+                        match auth.authorize_roles(&p.roles, &required, true).await {
+                            Ok(v) => v,
+                            // Policy store unreachable → shed (503), never a silent allow.
+                            Err(_) => {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "authz policy store unreachable; retry shortly\n",
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                    // Auth enabled but no verified principal (should never happen behind
+                    // `require_auth`) → fail CLOSED.
+                    None => false,
+                }
+            };
+            if !authorized {
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "not authorized to bind a compute workload to site `{site}`'s blob tape \
+                         in project `{proj}` (requires the site's blob-write right, \
+                         Site·Write on `{proj}/{site}`)\n"
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    }
+    // Tenancy advisory (PLAN-compute-dx #3): opting into local-image reuse (a `pull_policy`
+    // other than `always`) with a MUTABLE `name:tag` is unsound even single-tenant — the tag
+    // could resolve to a stale/poisoned locally-cached image. A digest-pinned reference
+    // (`repo@sha256:…`) is sound and silent; `always` (the default) is always sound. (Under
+    // the multi-tenant posture a reuse policy is REFUSED outright at launch by the backend —
+    // F1; this nudge is the single-tenant "prefer a digest" reminder.) Warn, never block.
+    if let boatramp_core::compute::RootSource::Image(reference) = &request.spec.root
+        && boatramp_core::compute::pull_reuse_is_unsound(request.spec.pull_policy, reference)
+    {
+        let msg = format!(
+            "workload `{name}` opts into local-image reuse (pull_policy != always) with the \
+             mutable image tag `{reference}`; the node's image store is shared across tenants, \
+             so this tag could resolve to a stale or poisoned cached image — pin the image by \
+             digest (repo@sha256:…) for a sound reuse, or use pull_policy=always"
+        );
+        tracing::warn!(workload = %name, image = %reference, pull_policy = ?request.spec.pull_policy, "{msg}");
+        warnings.push(msg);
+    }
+    // PRIORITY-CLASS CEILING gate (v0.70.0). A tenant may only request a class at or below its
+    // project ceiling — the operator-gated cap (default `standard`, so `system` is reserved).
+    // Fail CLOSED: refuse a class above the ceiling (or an unknown class) with a message naming
+    // the allowed maximum, BEFORE storing anything. The ceiling lives on the SAME per-project
+    // operator record as the backend policy (`priority_ceiling`); an unreadable record fails
+    // closed to the node default ceiling (never a silent grant of a higher class). The catalog
+    // is the built-in owner-set `system`/`standard`/`spot` tiers.
+    let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+    let ceiling: Option<String> = match deploy.get_project_backend_policy(project.as_ref()).await {
+        Ok(p) => p.and_then(|pp| pp.priority_ceiling),
+        // Policy read failed → fall back to the node default ceiling (fail-closed: the default
+        // is `standard`, so this never widens what a project may request).
+        Err(_) => None,
+    };
+    // PRESERVE-ON-OMIT (v0.70.0 fold). A request that OMITS priority (`None`) must never silently
+    // demote a previously-set `class`/`rank` — a `compute set` that only changes the spec/replicas,
+    // or a manifest `apply`, no longer resets the priority. Resolve the EFFECTIVE priority
+    // read-modify-write:
+    //   * `Some(p)` ⇒ an EXPLICIT set — CEILING-CHECK it fail-closed (a tenant can never
+    //     self-assign a class above its project ceiling), then store it.
+    //   * `None` ⇒ PRESERVE the stored workload's existing priority; for a brand-NEW workload
+    //     (nothing stored) default to `standard`/rank 0. No ceiling re-check on this path — the
+    //     stored value already passed the gate when it was set, and the reconcile-time ceiling
+    //     CLAMP (not the write path) is what neutralizes a now-over-ceiling stored class at
+    //     placement/preemption time.
+    let effective_priority = match request.priority.take() {
+        Some(p) => {
+            if let Err(msg) = catalog.check_request(p.class(), ceiling.as_deref()) {
+                return (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response();
+            }
+            effective_put_priority(Some(p), None)
+        }
+        None => {
+            // PRESERVE: read-modify-write the stored workload's priority (default for a new one).
+            let stored = match deploy.get_compute_workload(project.as_ref(), &name).await {
+                Ok(w) => w.map(|w| w.priority),
+                Err(err) => return deploy_error_response(err),
+            };
+            effective_put_priority(None, stored)
+        }
+    };
+    // DRY-RUN: preview the preemption blast radius without storing. Computed from persisted
+    // state — the SET of replicas the EFFECTIVE priority COULD preempt under the tenancy boundary.
+    // Same-project victims are named (the tenant owns them); cross-project impact is ALWAYS an
+    // aggregate (counts + freed capacity, never another tenant's identity). The LIVE eviction set
+    // depends on the leader's capacity ledger (preemption only triggers under real contention); the
+    // note says so.
+    if params.dry_run {
+        return compute_priority_dry_run(
+            &deploy,
+            &catalog,
+            project.as_ref().as_str(),
+            &name,
+            &effective_priority,
+            ceiling.as_deref(),
+        )
+        .await;
+    }
     let spec_hash = match deploy.put_compute_spec(&request.spec).await {
         Ok(hash) => hash,
         Err(err) => return deploy_error_response(err),
@@ -1148,6 +1696,7 @@ pub(super) async fn put_compute(
         active: spec_hash.clone(),
         replicas: request.replicas,
         placement: request.placement,
+        priority: effective_priority,
     };
     match deploy
         .set_compute_workload(project.as_ref(), &workload)
@@ -1155,11 +1704,131 @@ pub(super) async fn put_compute(
     {
         Ok(()) => (
             StatusCode::CREATED,
-            Json(PutComputeResponse { spec: spec_hash }),
+            Json(PutComputeResponse {
+                spec: spec_hash,
+                warnings,
+            }),
         )
             .into_response(),
         Err(err) => deploy_error_response(err),
     }
+}
+
+/// Whether a backend id is one boatramp directly schedules against the node ledger (so its
+/// replicas are preemption participants). A server-side APPROXIMATION of `Capabilities::preemptible`
+/// for the dry-run preview (the handler has no live backend-capability view): the DELEGATED
+/// backends (`cloudflare` / `kubernetes`) are not preemptible; everything else is.
+fn preview_backend_preemptible(backend: &str) -> bool {
+    !matches!(backend, "cloudflare" | "kubernetes")
+}
+
+/// Compute the tenant-facing [`PreemptionPreview`] for `compute set --dry-run` from PERSISTED
+/// state: the SET of replicas the proposed priority COULD preempt under the tenancy boundary.
+/// Same-project victims are named; cross-project impact is aggregated (no other-tenant identity).
+async fn compute_priority_dry_run(
+    deploy: &DeployStore,
+    catalog: &boatramp_core::compute::PriorityClassCatalog,
+    viewer_project: &str,
+    name: &str,
+    priority: &boatramp_core::compute::Priority,
+    ceiling: Option<&str>,
+) -> Response {
+    use boatramp_core::compute::{Readiness, ReplicaPhase};
+    let (class_name, class) = catalog.resolve(priority);
+    let all = match deploy.list_compute_workloads_all().await {
+        Ok(w) => w,
+        Err(err) => return deploy_error_response(err),
+    };
+    let mut same: Vec<PreviewVictim> = Vec::new();
+    let mut cross = CrossProjectImpact::default();
+    let mut cross_projects: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Per-project ceiling cache so the VICTIM resolve clamps exactly as reconcile's
+    // `plan_preemptions` does: a victim whose stored class now exceeds its project ceiling is
+    // weighed at the ceiling tier (= more preemptible). Without this the preview under-counts.
+    // Seeded with the viewer's own ceiling (already resolved by the handler).
+    let mut ceiling_cache: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    ceiling_cache.insert(viewer_project.to_string(), ceiling.map(str::to_string));
+    for (vproj, vwl) in &all {
+        // Skip the proposed workload itself.
+        if vproj == viewer_project && vwl.name == name {
+            continue;
+        }
+        // The victim project's CURRENT ceiling (cached), fail-closed to the node default ceiling
+        // on an unreadable record — the same fetch reconcile's `project_ceilings` map uses.
+        let victim_ceiling = if let Some(c) = ceiling_cache.get(vproj) {
+            c.clone()
+        } else {
+            let c = match deploy
+                .get_project_backend_policy(boatramp_core::project::ProjectRef::new(vproj))
+                .await
+            {
+                Ok(p) => p.and_then(|pp| pp.priority_ceiling),
+                Err(_) => None,
+            };
+            ceiling_cache.insert(vproj.clone(), c.clone());
+            c
+        };
+        if !catalog.may_preempt_clamped(
+            priority,
+            viewer_project,
+            ceiling,
+            &vwl.priority,
+            vproj,
+            victim_ceiling.as_deref(),
+        ) {
+            continue;
+        }
+        // The victim's per-replica sizing (for the freed-capacity aggregate).
+        let (vcpus, mem_mib) = match deploy.get_compute_spec(&vwl.active).await {
+            Ok(Some(s)) => (s.vcpus.max(1), s.mem_mib.max(1)),
+            _ => (1, 1024),
+        };
+        let pref = boatramp_core::project::ProjectRef::new(vproj);
+        let states = match deploy.list_replica_states(pref, &vwl.name).await {
+            Ok(s) => s,
+            Err(_) => continue, // best-effort preview
+        };
+        for st in states.iter().filter(|s| {
+            s.phase == ReplicaPhase::Running
+                && !matches!(
+                    s.readiness,
+                    Readiness::LaunchFailed { .. } | Readiness::Preempted { .. }
+                )
+                && preview_backend_preemptible(&s.backend)
+        }) {
+            if vproj == viewer_project {
+                same.push(PreviewVictim {
+                    workload: vwl.name.clone(),
+                    replica: st.handle.replica,
+                    node: st.node,
+                    vcpus,
+                    mem_mib,
+                });
+            } else {
+                cross.candidate_replicas += 1;
+                cross.freed_vcpus = cross.freed_vcpus.saturating_add(vcpus);
+                cross.freed_mem_mib = cross.freed_mem_mib.saturating_add(mem_mib);
+                cross_projects.insert(vproj.clone());
+            }
+        }
+    }
+    cross.projects = cross_projects.len();
+    let preview = PreemptionPreview {
+        resolved_class: class_name.to_string(),
+        resolved_tier: class.tier,
+        ceiling: ceiling
+            .unwrap_or_else(|| catalog.default_ceiling())
+            .to_string(),
+        same_project_evicts: same,
+        cross_project: cross,
+        note: "potential blast radius computed from persisted state; the LIVE eviction set \
+               depends on the leader's current capacity ledger — preemption only triggers under \
+               real contention, and dry-run-before-evict never evicts a replica the preemptor \
+               cannot use"
+            .to_string(),
+    };
+    (StatusCode::OK, Json(preview)).into_response()
 }
 
 /// WS5 drain grace window (PLAN-managed-dependency-readiness): how long `delete_compute`
@@ -1364,7 +2033,7 @@ pub(super) async fn sql_exec(
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, format!("sql exec failed: {e}\n")).into_response(),
+        Err(e) => sql_op_error_response("exec", &e),
     }
 }
 
@@ -1397,7 +2066,7 @@ pub(super) async fn sql_query(
             };
             (StatusCode::OK, Json(out)).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, format!("sql query failed: {e}\n")).into_response(),
+        Err(e) => sql_op_error_response("query", &e),
     }
 }
 
@@ -1489,6 +2158,51 @@ pub(super) async fn sql_status(
 /// `handler_dispatch`/`function_runtime` (which are `handlers`-feature-gated) — so the constant
 /// lives here, un-gated, reachable with or without the `handlers` feature.
 pub(crate) const SQL_NOT_READY_RETRY_AFTER_SECS: u32 = 2;
+
+/// Map an operator-SQL (`exec` / `query`) failure to a response. A **transient** managed-not-ready
+/// ([`SqlError::Unavailable`](boatramp_core::sql::SqlError::Unavailable) — the managed backend is
+/// still starting / has no healthy replica) becomes a **retryable `503` + `Retry-After`** — the
+/// SAME hint the WS4 `sql_status` readiness probe and the serve-time binding gate advertise — so a
+/// still-provisioning backend is WAITED by the client (the CLI's `--wait-ready-secs` loop binds the
+/// 503), never surfaced as a terminal `400`. Every other `SqlError` (a real syntax/constraint/
+/// transport failure) stays a `400`. Shared by [`sql_exec`] and [`sql_query`] so both honour the
+/// same 400-vs-503 split (a transient provisioning state must not masquerade as a terminal error).
+fn sql_op_error_response(verb: &str, err: &boatramp_core::sql::SqlError) -> Response {
+    if err.is_unavailable() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                axum::http::header::RETRY_AFTER,
+                SQL_NOT_READY_RETRY_AFTER_SECS.to_string(),
+            )],
+            format!("sql {verb} failed: managed database not ready: {err}\n"),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("sql {verb} failed: {err}\n"),
+        )
+            .into_response()
+    }
+}
+
+/// A **retryable `503` + `Retry-After`** for a managed database that is still starting — the one
+/// response shape every managed-not-ready surface uses (the migrate `E::Unavailable` /
+/// `E::Sql(unavailable)` arms here, mirroring [`sql_op_error_response`] and `sql_status`), so a
+/// client's bounded readiness wait binds the 503 regardless of which operation hit the not-ready
+/// state. `reason` is the sanitized not-ready detail.
+fn managed_not_ready_response(reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(
+            axum::http::header::RETRY_AFTER,
+            SQL_NOT_READY_RETRY_AFTER_SECS.to_string(),
+        )],
+        format!("managed database not ready: {reason}\n"),
+    )
+        .into_response()
+}
 
 /// Render [`OperatorSql::readiness`](boatramp_core::sql::OperatorSql::readiness)'s result as
 /// `sql_status`'s JSON body: the shared `readiness_to_json` vocabulary (`database_status`
@@ -1708,13 +2422,14 @@ fn migration_error_response(e: boatramp_core::sql::MigrationError) -> Response {
                 .to_string(),
         )
             .into_response(),
-        // A managed DB still starting — retryable, mirrors the v0.4.19 readiness gate.
-        E::Unavailable(m) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(axum::http::header::RETRY_AFTER, "1")],
-            format!("managed database not ready: {m}\n"),
-        )
-            .into_response(),
+        // A managed DB still starting — retryable, mirrors the v0.4.19 readiness gate. Advertises
+        // the SAME `Retry-After` the WS4 `sql_status` probe and the exec/query 503 use, so every
+        // managed-not-ready surface the migrate client can hit speaks one retry hint.
+        E::Unavailable(m) => managed_not_ready_response(&m),
+        // A backend still starting can ALSO surface through `From<SqlError>` (the substrate's
+        // preflight returns `SqlError::Unavailable`, converted into `E::Sql`) — a transient
+        // not-ready, so it is retryable exactly like `E::Unavailable`, never a terminal 400.
+        E::Sql(inner) if inner.is_unavailable() => managed_not_ready_response(&inner.to_string()),
         // The requested set is inconsistent with the recorded ledger — a conflict.
         E::PrefixDivergence(m) => (
             StatusCode::CONFLICT,
@@ -2257,6 +2972,87 @@ pub(super) async fn drop_user(
     }
 }
 
+/// Query for [`drop_database`]: the typed `?confirm=<name>` confirmation guard on the
+/// irreversible managed-DB drop.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct DropDatabaseQuery {
+    /// Must EXACTLY equal the database name for the drop to proceed — a deliberate confirmation a
+    /// stray `DELETE` can never satisfy.
+    #[serde(default)]
+    confirm: Option<String>,
+    /// `?orphan=true` ⇒ the UNDECLARED-ORPHAN recovery path: hard-drop the derived database even when
+    /// NO binding is declared (a prior failed `project sync` / `project rm` left it orphaned, so the
+    /// normal declared drop `NotDeclared`s it). Reconstructs the managed Shared-Postgres derivation
+    /// from `(project, name)` — never a raw name — and drops the DB + its `…_owner` + login roles +
+    /// credentials. Default `false` ⇒ the declared-binding drop.
+    #[serde(default)]
+    orphan: bool,
+}
+
+/// `DELETE /api/projects/{proj}/databases/{name}` — **HARD-DROP** a managed database
+/// (`Project·Admin`). **IRREVERSIBLE**: the explicit operator teardown + the ONLY recovery verb for
+/// a database ORPHANED by a failed `project sync` / pre-fix `project rm`. Guarded by a typed
+/// `?confirm=<name>` that MUST equal the database name — a deliberate confirmation a stray `DELETE`
+/// can never satisfy — on top of the `Project·Admin` gate. Drops the DERIVED per-tenant database +
+/// role + sealed credential (Shared) or the dedicated workload + its credential (Single);
+/// idempotent on an absent DB. The reserved `default` project is refused. Backs
+/// `boatramp db drop database`.
+pub(super) async fn drop_database(
+    Extension(project): Extension<ProjectContext>,
+    Extension(declare): Extension<Option<Arc<dyn boatramp_core::sql::ManagedDbDeclare>>>,
+    Path(name): Path<String>,
+    Query(q): Query<DropDatabaseQuery>,
+) -> Response {
+    if let Some(bad) = reject_invalid_db(&name) {
+        return bad;
+    }
+    if let Some(forbidden) = assert_databases_is_admin(project.as_ref().as_str()) {
+        return forbidden;
+    }
+    // CONFIRMATION (hard guard on an IRREVERSIBLE `DROP DATABASE`): `?confirm=<name>` must exactly
+    // match the database name. A `DELETE` with no / a wrong confirm is a `400`, never a drop.
+    if q.confirm.as_deref() != Some(name.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "dropping managed database {name:?} is IRREVERSIBLE — re-send with \
+                 ?confirm={name} to proceed\n"
+            ),
+        )
+            .into_response();
+    }
+    let Some(declare) = declare else {
+        return declare_unavailable();
+    };
+    // `?orphan=true` routes to the UNDECLARED-ORPHAN hard-drop (reconstructs the derived names from
+    // `(project, name)` so a database with NO declared binding is still reachable); otherwise the
+    // normal declared-binding drop (which `NotDeclared`s an undeclared name).
+    let result = if q.orphan {
+        declare
+            .drop_orphan_database(project.as_ref().as_str(), &name)
+            .await
+    } else {
+        declare
+            .drop_database(project.as_ref().as_str(), &name)
+            .await
+    };
+    match result {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "database": name,
+                "physical": outcome.database,
+                // Per-tenant derived roles the `--orphan` drop deliberately LEFT because they are
+                // shared with a still-live sibling binding (force-clearing them would clobber the
+                // live binding's data). Empty on the clean path — a data-loss-safety fail-safe.
+                "retained_roles": outcome.retained_roles,
+            })),
+        )
+            .into_response(),
+        Err(e) => declare_error_response(e),
+    }
+}
+
 /// `GET /api/projects/{proj}/databases` — list the project's declared managed databases
 /// (read-only; `Project·Read`). Each is the stored typed
 /// [`ApplyDatabase`](boatramp_core::compute::ApplyDatabase).
@@ -2421,6 +3217,12 @@ fn readiness_to_json(readiness: Option<&boatramp_core::compute::Readiness>) -> s
         None => serde_json::json!({ "state": "pending" }),
         Some(Readiness::ProvisionFailed { reason }) => {
             serde_json::json!({ "state": "provision_failed", "reason": reason })
+        }
+        Some(Readiness::LaunchFailed { reason }) => {
+            serde_json::json!({ "state": "launch_failed", "reason": reason })
+        }
+        Some(Readiness::Preempted { by, .. }) => {
+            serde_json::json!({ "state": "preempted", "reason": by })
         }
         Some(Readiness::Provisioned) => serde_json::json!({ "state": "provisioned" }),
         Some(Readiness::ServiceReady) => serde_json::json!({ "state": "service_ready" }),
@@ -2856,12 +3658,15 @@ pub(super) async fn compute_dev_bind_blob(
     {
         return resp;
     }
-    let binding = boatramp_core::compute::ComputeBinding {
-        kind: boatramp_core::compute::BindingKind::Blob,
-        name: req.container.unwrap_or_default(),
-        url_env: None,
-        migration_url_env: None,
-    };
+    // Bind EXPLICITLY to the named site's blob tape (`hblob/{project}/{site}/…`). Post-v0.73.0 the
+    // workload name no longer stands in as the site identity, so the dev-bind affordance names the
+    // site directly via the binding's `site` — reaching the SAME tape a managed `--bind
+    // blob:<c>@<site>` workload (or a `wasi:blobstore` handler) for that site sees. `site` was
+    // already slug-validated above; `scope` re-validates fail-closed.
+    let binding =
+        boatramp_core::compute::ComputeBinding::new(boatramp_core::compute::BindingKind::Blob)
+            .with_name(req.container.unwrap_or_default())
+            .with_site(&req.site);
     let env = resolver
         .resolve(
             project,
@@ -2968,12 +3773,9 @@ pub(super) async fn compute_dev_bind_messaging(
     if let Some(resp) = reject_invalid_name("project", project) {
         return resp;
     }
-    let binding = boatramp_core::compute::ComputeBinding {
-        kind: boatramp_core::compute::BindingKind::Messaging,
-        name: req.topic.unwrap_or_default(),
-        url_env: None,
-        migration_url_env: None,
-    };
+    let binding =
+        boatramp_core::compute::ComputeBinding::new(boatramp_core::compute::BindingKind::Messaging)
+            .with_name(req.topic.unwrap_or_default());
     let env = resolver
         .resolve(
             project,
@@ -3124,6 +3926,165 @@ pub(super) async fn delete_operator_registry_auth(
         )
             .into_response(),
         Err(e) => registry_auth_store_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-project operator BACKEND POLICY
+// (`/api/compute/policy/{project}`, System·Admin — v0.67.0 PLAN-backend-policy-dx)
+// ---------------------------------------------------------------------------
+
+/// `PUT /api/compute/policy/{project}` — set (replace) a project's operator backend policy
+/// (allow/forbid/prefer over backend ids). NODE-GLOBAL operator authority: `System·Admin`,
+/// re-asserted defense-in-depth here. The policy only ever NARROWS placement within the node
+/// bound (intersect allow / union forbid) and is composed operator-first in the reconcile —
+/// a tenant can never set its OWN backend policy. `200` with the stored policy.
+pub(super) async fn set_project_backend_policy(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+    Json(policy): Json<boatramp_core::compute::ProjectBackendPolicy>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "PUT",
+        "/api/compute/policy/_",
+        "compute backend policy",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.set_project_backend_policy(pref, &policy).await {
+        Ok(()) => Json(policy).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `GET /api/compute/policy/{project}` — read a project's operator backend policy (the empty
+/// triple when none is set). `System·Admin`.
+pub(super) async fn get_project_backend_policy(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "GET",
+        "/api/compute/policy/_",
+        "compute backend policy",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.get_project_backend_policy(pref).await {
+        Ok(policy) => Json(policy.unwrap_or_default()).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `DELETE /api/compute/policy/{project}` — clear a project's operator backend policy,
+/// reverting to the node bound alone. Idempotent (`204`). `System·Admin`.
+pub(super) async fn delete_project_backend_policy(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "DELETE",
+        "/api/compute/policy/_",
+        "compute backend policy",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.clear_project_backend_policy(pref).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-project guest-log REDACTION opt-out
+// (`/api/compute/log-redaction/{project}`, System·Admin — v0.70.0 two-tier opt-out)
+// ---------------------------------------------------------------------------
+
+/// `PUT /api/compute/log-redaction/{project}` — set (replace) a project's guest-log redaction
+/// setting (currently just `{"opt_out": bool}`). NODE-GLOBAL operator authority:
+/// `System·Admin`, re-asserted defense-in-depth here (never the per-project right the general
+/// `/api/compute/*` mapping gives). The opt-out only ever DISABLES redaction, is honored ONLY
+/// when the node globally admits per-project overrides
+/// (`[compute].allow_per_project_redaction_override`), and never affects another tenant. `200`
+/// with the stored setting.
+pub(super) async fn set_project_log_redaction(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+    Json(setting): Json<boatramp_core::compute::ProjectLogRedaction>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "PUT",
+        "/api/compute/log-redaction/_",
+        "compute log redaction",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.set_project_log_redaction(pref, &setting).await {
+        Ok(()) => Json(setting).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `GET /api/compute/log-redaction/{project}` — read a project's guest-log redaction setting
+/// (the default `{"opt_out": false}` when none is set). `System·Admin`.
+pub(super) async fn get_project_log_redaction(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "GET",
+        "/api/compute/log-redaction/_",
+        "compute log redaction",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.get_project_log_redaction(pref).await {
+        Ok(setting) => Json(setting.unwrap_or_default()).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `DELETE /api/compute/log-redaction/{project}` — clear a project's redaction setting,
+/// reverting to the node default (redaction follows `[compute].redact_guest_log_secrets`).
+/// Idempotent (`204`). `System·Admin`.
+pub(super) async fn delete_project_log_redaction(
+    State(deploy): State<DeployStore>,
+    axum::extract::Path(project): axum::extract::Path<String>,
+) -> Response {
+    if let Some(forbidden) = assert_project_export_is_system_admin(
+        "DELETE",
+        "/api/compute/log-redaction/_",
+        "compute log redaction",
+    ) {
+        return forbidden;
+    }
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return resp;
+    }
+    let pref = boatramp_core::project::ProjectRef::new(&project);
+    match deploy.clear_project_log_redaction(pref).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => deploy_error_response(err),
     }
 }
 
@@ -3342,8 +4303,14 @@ pub(super) async fn project_export(
             Ok(d) => d,
             Err(m) => return (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
         };
+    // The direct export endpoint takes only the `data_only` SCOPE on the wire; the managed-restore
+    // MODE follows the legacy coupling (`data_only → Overlay`, full → ShadowSwap) via `BundleHead`,
+    // so the console + `project export` surfaces are unchanged. (The cross-node CLONE path, which
+    // `project sync` drives, carries an explicit `managed_restore` — see `CloneSourceQuery`.)
+    let head = boatramp_core::project_export::BundleHead::from(q.data_only);
     let export_opts = boatramp_core::project_export::ExportOptions {
-        data_only: q.data_only,
+        scope: head.scope,
+        managed_restore: head.managed_restore,
         include_identity: q.include_identity,
         transport_key,
         delta,
@@ -3437,6 +4404,22 @@ pub(super) struct ProjectImportQuery {
     /// transport-key header).
     #[serde(default = "default_identity")]
     identity: String,
+    /// The managed-restore MODE the caller EXPECTED the bundle to carry (`shadow-swap` / `overlay`).
+    /// Used ONLY to sharpen the error when a managed member arrives as a LEGACY Overlay head despite
+    /// a `shadow-swap` expectation — a SOURCE VERSION SKEW (a pre-v0.59.1 source dropped the signal),
+    /// reported distinctly from the generic data-only-overlay RCE refusal. Unknown token ⇒ `400`.
+    #[serde(default)]
+    managed_restore: Option<String>,
+    /// DATA-PLANE-ONLY CLAMP: apply the managed-DB (+ blob/libsql) members of a FULL bundle but SKIP
+    /// its control-plane KV slice entirely (so the source's domain layer never lands). The absent-dest
+    /// `project sync` clone sets it; the control plane is carried by sync's selective KV-stratum path.
+    #[serde(default)]
+    skip_control_plane_kv: bool,
+    /// Managed-DB self-heal (`--drop-soft-deleted`): on a self-heal of a prior-failed managed-DB sync
+    /// tangle, additionally DESTROY the `__deleted_` grace tombstone(s) rather than preserving them.
+    /// DATA-LOSS opt-in; default `false` ⇒ the heal preserves each tombstone.
+    #[serde(default)]
+    drop_soft_deleted: bool,
     /// RESUMABLE mode (T3): a relative directory NAME under the node's configured
     /// `[serve] resumable_export_dir` base to import from (the output of a resumable
     /// export), instead of a streamed request body. Host-confined under the base.
@@ -3573,6 +4556,21 @@ pub(super) async fn project_import(
                     .into_response();
             }
         };
+    let expected_managed_restore = match q.managed_restore.as_deref() {
+        None => None,
+        Some(tok) => match boatramp_core::project_export::ManagedRestore::parse(tok) {
+            Some(mr) => Some(mr),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "project import: unknown managed_restore {tok:?} (want overlay / shadow-swap)\n"
+                    ),
+                )
+                    .into_response();
+            }
+        },
+    };
     let opts = boatramp_core::project_export::ImportOptions {
         apply: q.apply,
         force: q.force,
@@ -3584,6 +4582,9 @@ pub(super) async fn project_import(
         skip_any_blob_mismatch: q.skip_any_blob_mismatch,
         continue_on_error,
         only_blobs: parse_only_blobs(q.only_blobs.as_deref()),
+        expected_managed_restore,
+        skip_control_plane_kv: q.skip_control_plane_kv,
+        drop_soft_deleted: q.drop_soft_deleted,
     };
     // RESUMABLE mode (T3): import from a node-local member-object directory (the output of a
     // resumable export) named relative to the configured base — no request body. The host
@@ -3652,13 +4653,39 @@ const SOURCE_TOKEN_HEADER: &str = "x-boatramp-source-token";
 /// `manifest.blobs.len()`; the driver also caps the count explicitly before the HEAD fan-out.
 const CLONE_MANIFEST_CAP: usize = 64 * 1024 * 1024;
 
-/// Query for the SOURCE clone surfaces (`/api/clone/manifest`, `/api/clone/stream`): whether the
-/// clone stream is `--data-only` (no control-plane KV / identity). Default `false` ⇒ a FULL clone
-/// (carries the project's control-plane KV slice); the target mints a FRESH identity on restore.
+/// Query for the SOURCE clone surfaces (`/api/clone/manifest`, `/api/clone/stream`): the two
+/// orthogonal bundle-head descriptors. `data_only` is the control-plane SCOPE (`false` ⇒ a FULL
+/// clone carrying the project's KV slice; the target mints a FRESH identity on restore).
+/// `managed_restore` is HOW managed engine members are dumped+restored (`overlay` vs `shadow-swap`);
+/// ABSENT ⇒ the legacy coupling (`data_only → overlay`, full → shadow-swap). `project sync` sets
+/// `data_only=true` + `managed_restore=shadow-swap` to land a managed DB's data via the safe
+/// shadow+swap WITHOUT the control-plane slice.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct CloneSourceQuery {
     #[serde(default)]
     data_only: bool,
+    #[serde(default)]
+    managed_restore: Option<String>,
+}
+
+impl CloneSourceQuery {
+    /// Build the [`ExportOptions`](boatramp_core::project_export::ExportOptions) for this clone
+    /// source, resolving the two orthogonal concepts. An unknown `managed_restore` token is a 400.
+    fn export_opts(&self) -> Result<boatramp_core::project_export::ExportOptions, String> {
+        use boatramp_core::project_export::{BundleHead, BundleScope, ManagedRestore};
+        let scope = BundleScope::from_data_only(self.data_only);
+        let managed_restore = match self.managed_restore.as_deref() {
+            None => BundleHead::from(self.data_only).managed_restore,
+            Some(tok) => ManagedRestore::parse(tok).ok_or_else(|| {
+                format!("unknown managed_restore {tok:?} (want overlay / shadow-swap)")
+            })?,
+        };
+        Ok(boatramp_core::project_export::ExportOptions {
+            scope,
+            managed_restore,
+            ..Default::default()
+        })
+    }
 }
 
 /// SOURCE — produce the cheap clone MANIFEST (`GET /api/projects/<proj>/clone/manifest`,
@@ -3681,9 +4708,9 @@ pub(super) async fn clone_manifest(
     if let Some(resp) = reject_invalid_name("project", &project) {
         return resp;
     }
-    let opts = boatramp_core::project_export::ExportOptions {
-        data_only: q.data_only,
-        ..Default::default()
+    let opts = match q.export_opts() {
+        Ok(o) => o,
+        Err(m) => return (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
     };
     match cap.clone_manifest(&project, &opts).await {
         Ok(manifest) => (StatusCode::OK, Json(manifest)).into_response(),
@@ -3739,9 +4766,9 @@ pub(super) async fn clone_stream(
             }
         }
     };
-    let opts = boatramp_core::project_export::ExportOptions {
-        data_only: q.data_only,
-        ..Default::default()
+    let opts = match q.export_opts() {
+        Ok(o) => o,
+        Err(m) => return (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
     };
     // Same bounded-pipe streaming as `project_export`: the driver writes the filtered bundle into
     // the duplex write half (a detached task), the response body drains the read half.
@@ -3797,9 +4824,14 @@ pub(super) struct CloneFromRequest {
     /// Overlay a non-empty control-plane KV destination on the target.
     #[serde(default)]
     force: bool,
-    /// Pull a `--data-only` clone (no control-plane KV / identity).
+    /// Pull a `--data-only` clone (no control-plane KV / identity) — the control-plane SCOPE.
     #[serde(default)]
     data_only: bool,
+    /// How MANAGED engine members are dumped+restored (`overlay` / `shadow-swap`) — orthogonal to
+    /// `data_only`. ABSENT ⇒ the legacy coupling (`data_only → overlay`). `project sync` sets
+    /// `shadow-swap` so a `data_only` clone still lands a managed DB's data via the safe shadow+swap.
+    #[serde(default)]
+    managed_restore: Option<String>,
     /// Clone-robustness (PLAN-clone-robustness #1): with `verify` (or `apply`), scan ALL members
     /// and report EVERY declared≠streamed integrity mismatch in one pass, failing at the end — the
     /// assess-scope pass (applies nothing that mismatches). Default `false`.
@@ -3823,6 +4855,17 @@ pub(super) struct CloneFromRequest {
     /// EXCLUSIVELY (re-streamed from the source). Empty ⇒ restore everything.
     #[serde(default)]
     only_blobs: Vec<String>,
+    /// DATA-PLANE-ONLY CLAMP: apply the managed-DB (+ blob/libsql) members of a FULL bundle but SKIP
+    /// its control-plane KV slice entirely (so the source's domain layer never lands). `project sync`
+    /// sets this on the ABSENT-dest FULL-bundle path; the control plane is then carried by sync's
+    /// selective KV-stratum path. Default `false` ⇒ a full bundle imports its control-plane slice.
+    #[serde(default)]
+    skip_control_plane_kv: bool,
+    /// Managed-DB self-heal (`project sync --drop-soft-deleted`): on a self-heal of a prior-failed
+    /// managed-DB sync tangle, additionally DESTROY the `__deleted_` grace tombstone(s) rather than
+    /// preserving them. DATA-LOSS opt-in; default `false` ⇒ the heal preserves each tombstone.
+    #[serde(default)]
+    drop_soft_deleted: bool,
 }
 
 /// TARGET — the clone ORCHESTRATOR (`POST /api/projects/<target>/clone/from`, `Project·Admin`):
@@ -3906,6 +4949,23 @@ pub(super) async fn clone_from(
         )
             .into_response();
     };
+    // The managed-restore MODE to request of the source (orthogonal to `data_only`). An unknown
+    // token is a caller-facing 400; absent ⇒ `None` (the source applies the legacy coupling).
+    let managed_restore = match req.managed_restore.as_deref() {
+        None => None,
+        Some(tok) => match boatramp_core::project_export::ManagedRestore::parse(tok) {
+            Some(mr) => Some(mr),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "clone: unknown managed_restore {tok:?} (want overlay / shadow-swap)\n"
+                    ),
+                )
+                    .into_response();
+            }
+        },
+    };
     // The SSRF-pinned transport to the source's `clone/manifest` + `clone/stream` surfaces. The
     // orchestration (manifest → diff → PLAN → optional stream+restore) is driven by
     // `orchestrate_clone` over this transport seam, so the plan/apply control flow is unit-testable
@@ -3917,6 +4977,7 @@ pub(super) async fn clone_from(
         source_token,
         source_base,
         data_only: req.data_only,
+        managed_restore,
     }) as Arc<dyn CloneSourceTransport>;
 
     let continue_on_error = match boatramp_core::project_export::ContinueOnError::parse(
@@ -3952,6 +5013,17 @@ pub(super) async fn clone_from(
         req.verify,
         req.overwrite,
         req.force,
+        // The requested managed-restore mode (orthogonal to `data_only`) — carried into the import so
+        // a LEGACY Overlay head from an old source is reported as a VERSION SKEW, not a generic RCE
+        // refusal. `ManagedRestore` is `Copy`, so this reuse of the value sent to the source is fine.
+        managed_restore,
+        // DATA-PLANE-ONLY CLAMP: skip the full bundle's control-plane KV slice on import (managed-DB
+        // DATA still lands). `project sync` sets it on an absent-dest clone so the source's domain
+        // layer never carries onto the fresh target.
+        req.skip_control_plane_kv,
+        // Managed-DB self-heal (`--drop-soft-deleted`): forward the DATA-LOSS opt-in to the sidecar
+        // restore reconcile (default false ⇒ grace tombstones preserved).
+        req.drop_soft_deleted,
         CloneMismatchPolicy {
             enumerate: req.enumerate_mismatches,
             skip: req.skip_member_mismatch,
@@ -4028,6 +5100,24 @@ struct HttpCloneSource {
     source_token: String,
     source_base: String,
     data_only: bool,
+    /// The managed-restore MODE to request of the source, orthogonal to `data_only`. `None` ⇒ let
+    /// the source default to the legacy coupling; `Some` ⇒ send an explicit `managed_restore` query
+    /// param (what `project sync` does with `ShadowSwap`).
+    managed_restore: Option<boatramp_core::project_export::ManagedRestore>,
+}
+
+impl HttpCloneSource {
+    /// The clone-source query params: always `data_only`, plus `managed_restore` when explicitly set.
+    fn query_params(&self) -> Vec<(&'static str, String)> {
+        let mut q: Vec<(&'static str, String)> = vec![(
+            "data_only",
+            if self.data_only { "true" } else { "false" }.to_string(),
+        )];
+        if let Some(mr) = self.managed_restore {
+            q.push(("managed_restore", mr.as_str().to_string()));
+        }
+        q
+    }
 }
 
 #[async_trait::async_trait]
@@ -4035,14 +5125,13 @@ impl CloneSourceTransport for HttpCloneSource {
     async fn fetch_manifest(
         &self,
     ) -> Result<boatramp_core::project_export::CloneManifest, CloneTransportError> {
-        let data_only = if self.data_only { "true" } else { "false" };
         // Fetch the SOURCE manifest (cheap LIST), BOUNDED to `CLONE_MANIFEST_CAP` (OOM guard) with a
         // short per-request total timeout. A 3xx is a failure (the no-redirect client refuses to
         // follow off the pinned host). The source's error body is NEVER reflected to the caller.
         let manifest_resp = match self
             .client
             .get(&self.manifest_url)
-            .query(&[("data_only", data_only)])
+            .query(&self.query_params())
             .bearer_auth(&self.source_token)
             .timeout(std::time::Duration::from_secs(30))
             .send()
@@ -4108,14 +5197,13 @@ impl CloneSourceTransport for HttpCloneSource {
         &self,
         skip: &boatramp_core::project_export::CloneSkip,
     ) -> Result<Box<dyn futures::io::AsyncRead + Send + Unpin>, CloneTransportError> {
-        let data_only = if self.data_only { "true" } else { "false" };
         // Pull ONLY the missing members over the live stream. No total timeout (a legitimate large
         // clone is long) — the pinned client's idle `read_timeout` bounds a stalled peer and the
         // import driver caps the total bytes. 3xx ⇒ failure; the source body is NEVER reflected.
         let stream_resp = match self
             .client
             .post(&self.stream_url)
-            .query(&[("data_only", data_only)])
+            .query(&self.query_params())
             .bearer_auth(&self.source_token)
             .json(skip)
             .send()
@@ -4163,6 +5251,16 @@ async fn orchestrate_clone(
     verify: bool,
     overwrite: bool,
     force: bool,
+    // The managed-restore mode the caller requested of the source (`project sync` sets `ShadowSwap`).
+    // Carried into the import ONLY to sharpen the error when the source returns a LEGACY Overlay head
+    // for a managed member despite the request — a SOURCE VERSION SKEW (see `restore_member`).
+    expected_managed_restore: Option<boatramp_core::project_export::ManagedRestore>,
+    // DATA-PLANE-ONLY CLAMP: apply the managed-DB members of a full bundle but skip its control-plane
+    // KV slice (the absent-dest sync path — keeps the source domain layer off the fresh target).
+    skip_control_plane_kv: bool,
+    // Managed-DB self-heal (`--drop-soft-deleted`): on a self-heal of a prior-failed sync tangle,
+    // additionally DESTROY the `__deleted_` grace tombstone(s) rather than preserving them. DATA-LOSS.
+    drop_soft_deleted: bool,
     mismatch: CloneMismatchPolicy,
 ) -> Response {
     // 1. Manifest (cheap LIST).
@@ -4220,6 +5318,9 @@ async fn orchestrate_clone(
         skip_any_blob_mismatch: mismatch.skip_any_blob,
         continue_on_error: mismatch.continue_on_error.clone(),
         only_blobs: mismatch.only_blobs.clone(),
+        expected_managed_restore,
+        skip_control_plane_kv,
+        drop_soft_deleted,
     };
     clone_progress_response(cap, target, plan, reader, opts)
 }
@@ -4436,6 +5537,23 @@ struct ReplicaStatusView {
     healthy: bool,
     /// `running` or `zero` (scaled-to-zero).
     phase: String,
+    /// Service-level readiness as the reconcile last persisted it: `starting`,
+    /// `service_ready`, `provisioned`, `provision_failed`, or `launch_failed`. Distinct
+    /// from `healthy` (runner/TCP-level) — a `launch_failed` replica never started at all,
+    /// so this is the signal that turns a once-silent launch failure into a visible one.
+    readiness: String,
+    /// The short failure reason for a `provision_failed` / `launch_failed` / `preempted`
+    /// replica (the backend error for a launch failure; the preemptor attribution, tenant-
+    /// redacted, for a preemption); absent otherwise. Carries no credential material.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// The workload's priority CLASS name (`system`/`standard`/`spot`); `None` when the
+    /// workload is unknown to the join (best-effort). Powers the `compute status` PRI column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_class: Option<String>,
+    /// The workload's resolved priority TIER (higher = stronger); `None` when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_tier: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
     /// Seconds since launch (`now - started_at`); `None` for older/restored records.
@@ -4444,8 +5562,27 @@ struct ReplicaStatusView {
 }
 
 impl ReplicaStatusView {
-    fn of(o: &boatramp_core::compute::ObservedInstance, now: u64) -> Self {
+    /// Build a view, redacting a cross-tenant `preempted` reason for `viewer_project` (a tenant
+    /// scope; `None` = operator) and joining the owning workload's `priority` (class + tier) via
+    /// `priority`, resolved against the built-in class `catalog`.
+    fn of(
+        o: &boatramp_core::compute::ObservedInstance,
+        now: u64,
+        viewer_project: Option<&str>,
+        priority: Option<&boatramp_core::compute::Priority>,
+        catalog: &boatramp_core::compute::PriorityClassCatalog,
+    ) -> Self {
+        let (readiness, reason) = readiness_label(&o.readiness, viewer_project);
+        let (priority_class, priority_tier) = match priority {
+            Some(p) => {
+                let (name, class) = catalog.resolve(p);
+                (Some(name.to_string()), Some(class.tier))
+            }
+            None => (None, None),
+        };
         Self {
+            priority_class,
+            priority_tier,
             project: o.handle.project.clone(),
             workload: o.handle.workload.clone(),
             replica: o.handle.replica,
@@ -4462,17 +5599,83 @@ impl ReplicaStatusView {
                 boatramp_core::compute::ReplicaPhase::Zero => "zero",
             }
             .to_string(),
+            readiness,
+            reason,
             started_at: o.started_at,
             age_secs: o.started_at.map(|s| now.saturating_sub(s)),
         }
     }
 }
 
-/// Node-global observed replica state across every tenant — the reconcile plane's
-/// X-ray. Read-only; `system·admin`. Sorted by (project, workload, replica) for a
-/// stable operator view.
-pub(super) async fn compute_status(State(deploy): State<DeployStore>) -> Response {
-    match deploy.list_all_replica_states().await {
+/// Map a replica's [`Readiness`](boatramp_core::compute::Readiness) to the `(state, reason)`
+/// pair `compute status` renders per replica. The `state` token matches the one
+/// [`readiness_to_json`] uses for `db status`, so the two surfaces speak the same vocabulary;
+/// `reason` is set only for the failure/preempted states.
+///
+/// `viewer_project` drives TENANT REDACTION of a `preempted` reason: `None` is the operator
+/// (node-global) view — it NAMES the preemptor; `Some(p)` is a project-scoped (tenant) view —
+/// a CROSS-tenant preemptor (its project != `p`) is redacted to a non-identifying aggregate, so
+/// a tenant never learns which other tenant's workload outbid it. A same-project preemptor is
+/// named (the tenant owns both sides).
+fn readiness_label(
+    r: &boatramp_core::compute::Readiness,
+    viewer_project: Option<&str>,
+) -> (String, Option<String>) {
+    use boatramp_core::compute::Readiness;
+    match r {
+        Readiness::Starting => ("starting".to_string(), None),
+        Readiness::ServiceReady => ("service_ready".to_string(), None),
+        Readiness::Provisioned => ("provisioned".to_string(), None),
+        Readiness::ProvisionFailed { reason } => {
+            ("provision_failed".to_string(), Some(reason.clone()))
+        }
+        Readiness::LaunchFailed { reason } => ("launch_failed".to_string(), Some(reason.clone())),
+        Readiness::Preempted {
+            by,
+            preemptor_project,
+            ..
+        } => {
+            let reason = match viewer_project {
+                // Tenant view + a cross-tenant preemptor → redact to an aggregate.
+                Some(vp) if vp != preemptor_project => {
+                    "preempted by a higher-priority workload".to_string()
+                }
+                // Operator view, or a same-project preemptor → name it.
+                _ => format!("preempted by {by}"),
+            };
+            ("preempted".to_string(), Some(reason))
+        }
+    }
+}
+
+/// Observed replica state — the reconcile plane's X-ray: stored health, lifecycle
+/// phase, assigned endpoint, age. Read-only, sorted by (project, workload, replica)
+/// for a stable view. The route has TWO forms with distinct authority:
+///
+///   - **Node-global** (`GET /api/compute/status`, no rewrite): every tenant's
+///     replicas, the operator X-ray. `system·admin`.
+///   - **Project-scoped** (`GET /api/projects/<p>/compute/status`, rewritten here — the
+///     `project_scope` middleware stashes an [`OriginalPath`]): ONLY that project's
+///     replicas — a tenant's read of its OWN workloads' serving health so a
+///     `project_admin` can poll `healthy+running` readiness WITHOUT a node-global
+///     token. Gated at the per-project `Project·Read` (see `authz::Right::required`)
+///     and scoped at the store to that project's keyspace, so it can never surface —
+///     nor even read — another tenant's replica state.
+///
+/// The presence of [`OriginalPath`] is the one discriminator between the two forms
+/// (it is stashed iff the path was rewritten, i.e. the project-scoped form); the
+/// injected [`ProjectContext`] carries the tenant.
+pub(super) async fn compute_status(
+    State(deploy): State<DeployStore>,
+    Extension(project): axum::extract::Extension<ProjectContext>,
+    project_scoped: Option<axum::extract::Extension<OriginalPath>>,
+) -> Response {
+    let listed = if project_scoped.is_some() {
+        deploy.list_project_replica_states(project.as_ref()).await
+    } else {
+        deploy.list_all_replica_states().await
+    };
+    match listed {
         Ok(mut states) => {
             states.sort_by(|a, b| {
                 (&a.handle.project, &a.handle.workload, a.handle.replica).cmp(&(
@@ -4482,9 +5685,32 @@ pub(super) async fn compute_status(State(deploy): State<DeployStore>) -> Respons
                 ))
             });
             let now = boatramp_core::time::now_unix();
+            let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+            // Join each replica to its workload's priority (class + tier) for the PRI column.
+            // Best-effort: a failed/absent listing just leaves the join empty (no PRI shown).
+            let priorities: std::collections::BTreeMap<
+                (String, String),
+                boatramp_core::compute::Priority,
+            > = deploy
+                .list_compute_workloads_all()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(proj, wl)| ((proj, wl.name.clone()), wl.priority))
+                .collect();
+            // Tenant view (project-scoped) redacts a cross-tenant preemptor; operator view names it.
+            let viewer: Option<&str> = if project_scoped.is_some() {
+                Some(project.as_ref().as_str())
+            } else {
+                None
+            };
             let views: Vec<ReplicaStatusView> = states
                 .iter()
-                .map(|o| ReplicaStatusView::of(o, now))
+                .map(|o| {
+                    let pri =
+                        priorities.get(&(o.handle.project.clone(), o.handle.workload.clone()));
+                    ReplicaStatusView::of(o, now, viewer, pri, &catalog)
+                })
                 .collect();
             Json(views).into_response()
         }
@@ -4533,7 +5759,13 @@ pub(super) async fn compute_set_health(
         return deploy_error_response(err);
     }
     let now = boatramp_core::time::now_unix();
-    (StatusCode::OK, Json(ReplicaStatusView::of(&target, now))).into_response()
+    // Operator-only escape hatch (System·Admin): no tenant redaction, no priority join.
+    let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+    (
+        StatusCode::OK,
+        Json(ReplicaStatusView::of(&target, now, None, None, &catalog)),
+    )
+        .into_response()
 }
 
 /// One IP → the replica(s) that claim it, drawn from the persisted observed state.
@@ -5172,6 +6404,368 @@ pub(super) async fn project_prune_apply(
     project_prune_run(&deploy, prune_target_from_raw_query(raw.as_deref()), true).await
 }
 
+// ---------------------------------------------------------------------------
+// Node-side SELECTIVE-SYNC KV endpoint (`GET`/`POST /api/project-kv-stratum`)
+// ---------------------------------------------------------------------------
+//
+// The per-stratum, project-scoped admin KV transport that lets `project sync` carry the
+// NON-SECRET control-plane KV strata it could not before — `settings` (`project/<p>/config/`),
+// `graphql` (`graphql/<p>/` + `hapq/<p>/`), `history` (`project/<p>/current/`,
+// `current-principal/`, `history/`) — one named project, one piece at a time, between nodes.
+//
+// `GET`  = the SOURCE read: scan + return the named piece's slice for `?project=`.
+// `POST` = the DEST write: re-key the slice to the authenticated target, STRUCTURALLY enforce the
+//          target's own piece prefixes (fail-closed), honour the engine's coherence excludes + the
+//          history→siteconfig dependency (skip-and-report), then write it atomically.
+//
+// SECURITY (mirrors the export/import/clone family + the tenancy lessons):
+//   - `Project·Admin` on the `?project=` target, re-checked defence-in-depth in-handler.
+//   - The read/write key prefixes are built ONLY from the AUTHENTICATED project binding and the
+//     compile-time piece taxonomy ([`piece_kv_strata`]), NEVER from a client-supplied key path —
+//     scope is enforced structurally or refused.
+//   - The endpoint can never read or write a KEK-sealed family (`secret/`/`tenant-secret/`/
+//     `email/`/`managed-sql-cred/`): the carryable-piece gate refuses the `secrets` piece, and a
+//     sealed-prefix assertion backstops both ends.
+//   - Fail-closed on a degraded/partial source scan; the dest write is a single atomic batch (never
+//     a half-written stratum), and idempotent (same source ⇒ same bytes).
+
+/// One KV record on the selective-sync wire: the key verbatim + the value base64-encoded (KV values
+/// are arbitrary bytes — sealed envelopes elsewhere, UTF-8 hashes here — so never assume UTF-8).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct KvStratumEntryWire {
+    /// The control-plane KV key, exactly as stored on the source.
+    pub key: String,
+    /// The value bytes, base64 (standard alphabet).
+    pub value_b64: String,
+}
+
+/// `GET /api/project-kv-stratum` response: the named piece's project-scoped KV slice.
+#[derive(Debug, Serialize)]
+pub(super) struct KvStratumReadResponse {
+    /// The source project the slice was read from.
+    pub project: String,
+    /// The piece token (`settings` / `graphql` / `history` / …).
+    pub piece: String,
+    /// The slice entries (every key lies under the piece's own `project`-scoped prefixes).
+    pub entries: Vec<KvStratumEntryWire>,
+}
+
+/// `POST /api/project-kv-stratum` request body: a source slice to land on the `?project=` TARGET.
+#[derive(Debug, Deserialize)]
+pub(super) struct KvStratumWriteBody {
+    /// The SOURCE project the slice was read from — used ONLY to re-key the leading project segment
+    /// to the authenticated target; the write is then re-validated against the target's own piece
+    /// prefixes, so a wrong/crafted `source_project` can only make keys FAIL the scope check, never
+    /// escape it.
+    #[serde(default)]
+    pub source_project: String,
+    /// Target KEY PREFIXES the carry must NOT write (the engine's coherence excludes — e.g. an
+    /// uncarried/skipped site's `current/`/`alias/` dependants). Applied after re-key, in the
+    /// target's key space.
+    #[serde(default)]
+    pub exclude_prefixes: Vec<String>,
+    /// The slice entries to land.
+    #[serde(default)]
+    pub entries: Vec<KvStratumEntryWire>,
+}
+
+/// One entry the DEST write SKIPPED (did not land), with its reason — PLAN rule 3 (skip-and-report,
+/// never half-applied). The destination's prior state for the entry is left intact.
+#[derive(Debug, Serialize)]
+pub(super) struct KvStratumSkip {
+    /// The target key that was not written.
+    pub key: String,
+    /// Why (an incoherent history→siteconfig dependency, or an engine coherence exclude).
+    pub reason: String,
+}
+
+/// `POST /api/project-kv-stratum` response: how many records landed, what was skipped, and which
+/// system-principal markers were neutralized.
+#[derive(Debug, Serialize)]
+pub(super) struct KvStratumWriteResponse {
+    /// Records written (idempotent: re-writing the same bytes still counts them, but changes
+    /// nothing on the store).
+    pub written: usize,
+    /// Entries skipped (incoherent / excluded) — a non-zero count a human/CI can gate on; drives
+    /// the CLI's `--strict` refuse.
+    pub skipped: Vec<KvStratumSkip>,
+    /// System-principal activation markers (`current-principal/<site>`) the dest refused to write
+    /// (always, fail-closed): a `Project·Admin` carry can never grant a site the System principal —
+    /// re-grant only via a dest-side System·Admin activation. Distinct from `skipped` so it is
+    /// purely informational and NEVER triggers a `--strict` refuse (a benign sync of a
+    /// system-activated source site legitimately reports these).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neutralized: Vec<String>,
+}
+
+/// The target `?project=` of a kv-stratum request, derived through the EXACT same
+/// [`project_from_query`](boatramp_core::authz::project_from_query) the authorizer used (the FIRST
+/// raw `project=` value), so the two extractors can never desync on a duplicated key (the prune
+/// Finding-F hardening). An absent/garbled target yields `""`, rejected `400` by the handler.
+fn kv_stratum_target_from_raw_query(raw: Option<&str>) -> &str {
+    boatramp_core::authz::project_from_query(raw).unwrap_or("")
+}
+
+/// The FIRST raw `piece=` value from the request query (un-decoded; a conforming piece token is
+/// ASCII, so no decode is needed), paralleling [`project_from_query`]. `""` when absent.
+fn kv_stratum_piece_from_raw_query(raw: Option<&str>) -> &str {
+    raw.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("piece=")))
+        .unwrap_or("")
+}
+
+/// Shared preamble for BOTH kv-stratum verbs: validate the `?project=` + `?piece=`, re-check
+/// `Project·Admin` on the target defence-in-depth, and resolve the carryable [`Piece`]. Returns the
+/// `(project, piece)` on success, or the ready [`Response`] to return on refusal.
+fn kv_stratum_preamble(
+    method: &str,
+    raw: Option<&str>,
+) -> Result<(String, boatramp_core::project_sync::Piece), Response> {
+    use boatramp_core::project_sync::{Piece, kv_stratum_is_endpoint_carryable};
+    let project = kv_stratum_target_from_raw_query(raw).to_string();
+    if project.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "project is required\n").into_response());
+    }
+    // Slug-validate before the name flows into `ProjectRef`/KV prefixes (a `..`/`/` would traverse
+    // or over-capture) — mirrors every project-scoped sibling.
+    if let Some(resp) = reject_invalid_name("project", &project) {
+        return Err(resp);
+    }
+    if let Some(forbidden) = assert_project_export_is_project_admin(
+        method,
+        "/api/project-kv-stratum",
+        &project,
+        "project kv-stratum",
+    ) {
+        return Err(forbidden);
+    }
+    let piece_tok = kv_stratum_piece_from_raw_query(raw);
+    let Some(piece) = Piece::parse(piece_tok) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown or missing ?piece= {piece_tok:?} (expected one of: settings, graphql, \
+                 history, sites, domains, databases)\n"
+            ),
+        )
+            .into_response());
+    };
+    if !kv_stratum_is_endpoint_carryable(piece) {
+        // pg/blobs (no KV stratum) and secrets (sealed under the source KEK) never cross here.
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the `{}` piece is not carryable over the selective-sync KV endpoint (pg/blobs \
+                 have no KV stratum; secrets are sealed under the source KEK and never cross this \
+                 seam)\n",
+                piece.as_str()
+            ),
+        )
+            .into_response());
+    }
+    Ok((project, piece))
+}
+
+/// SOURCE — read the named NON-SECRET control-plane KV stratum for `?project=` (`Project·Admin` on
+/// the target, re-checked in-handler). Scans ONLY the prefixes [`piece_kv_strata`] derives for the
+/// AUTHENTICATED project (never a client key path) and returns them base64-wrapped. Fail-closed:
+/// a scan error refuses the whole read (never a partial slice), and a sealed-prefix key anywhere in
+/// the result aborts loud (it can't happen structurally — this is the defence-in-depth backstop).
+pub(super) async fn kv_stratum_read(
+    State(deploy): State<DeployStore>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    use base64::Engine;
+    use boatramp_core::project::ProjectRef;
+    use boatramp_core::project_sync::piece_kv_strata;
+    let (project, piece) = match kv_stratum_preamble("GET", raw.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let pr = ProjectRef::new(&project);
+    let sealed = boatramp_core::project_export::sealed_secret_prefixes(pr);
+    let mut entries: Vec<KvStratumEntryWire> = Vec::new();
+    for prefix in piece_kv_strata(piece, pr) {
+        // Fail-closed on a degraded/partial read: a scan error aborts the whole read.
+        let slice = match deploy.kv().scan_prefix(&prefix).await {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("kv-stratum read of {prefix:?} failed (fail-closed, no partial slice): {e}\n"),
+                )
+                    .into_response();
+            }
+        };
+        for (key, value) in slice {
+            // Backstop: a sealed-family key must never leave this endpoint.
+            if sealed.iter().any(|s| key.starts_with(s.as_str())) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "kv-stratum read refused: key {key:?} lies under a sealed-secret prefix \
+                         (the endpoint must never expose KEK-sealed material)\n"
+                    ),
+                )
+                    .into_response();
+            }
+            entries.push(KvStratumEntryWire {
+                key,
+                value_b64: base64::engine::general_purpose::STANDARD.encode(value),
+            });
+        }
+    }
+    Json(KvStratumReadResponse {
+        project,
+        piece: piece.as_str().to_string(),
+        entries,
+    })
+    .into_response()
+}
+
+/// DEST — land a source stratum slice on `?project=` (`Project·Admin` on the target, re-checked
+/// in-handler). Re-keys the slice to the authenticated target, STRUCTURALLY enforces the target's
+/// OWN piece prefixes ([`enforce_stratum_scoped_kv`], fail-closed — refuses a sealed / cross-tenant
+/// / global / wrong-piece key), honours the engine's coherence `exclude_prefixes` + the
+/// history→siteconfig dependency (skip-and-report, PLAN rule 3), then writes the survivors in one
+/// atomic batch (never a half-written stratum; idempotent). Returns the written count + skips.
+pub(super) async fn kv_stratum_write(
+    State(deploy): State<DeployStore>,
+    RawQuery(raw): RawQuery,
+    Json(body): Json<KvStratumWriteBody>,
+) -> Response {
+    use base64::Engine;
+    use boatramp_core::kv::{KvDumpEntry, WriteOp};
+    use boatramp_core::project::ProjectRef;
+    use boatramp_core::project_export::rekey_entries_to_target;
+    use boatramp_core::project_sync::{Piece, enforce_stratum_scoped_kv, history_key_site};
+
+    let (target, piece) = match kv_stratum_preamble("POST", raw.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // The source project only re-keys the leading segment; validate it so a `..`/`/` can't reshape
+    // a key before the (authoritative) target-scope check runs.
+    if !body.source_project.is_empty()
+        && let Some(resp) = reject_invalid_name("source_project", &body.source_project)
+    {
+        return resp;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut entries: Vec<KvDumpEntry> = Vec::with_capacity(body.entries.len());
+    for e in &body.entries {
+        let value = match b64.decode(e.value_b64.as_bytes()) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "kv-stratum write: entry {:?} has invalid base64 value: {err}\n",
+                        e.key
+                    ),
+                )
+                    .into_response();
+            }
+        };
+        entries.push(KvDumpEntry {
+            key: e.key.clone(),
+            value,
+            version: 1,
+        });
+    }
+    // Re-key the SOURCE project segment to the authenticated TARGET (a no-op for a same-name sync),
+    // then STRUCTURALLY enforce the target's own piece prefixes — the fail-closed tenancy gate.
+    let src = if body.source_project.is_empty() {
+        target.clone()
+    } else {
+        body.source_project.clone()
+    };
+    rekey_entries_to_target(&mut entries, &src, &target);
+    let pr = ProjectRef::new(&target);
+    if let Err(msg) = enforce_stratum_scoped_kv(&entries, piece, pr) {
+        return (StatusCode::FORBIDDEN, format!("{msg}\n")).into_response();
+    }
+
+    // SYSTEM-PRINCIPAL NEUTRALIZATION (Security F1, release-gating): a `current-principal/<site>`
+    // marker (`system:<id>`) is NEVER written over this `Project·Admin`-gated seam — else a tenant
+    // Project·Admin could GRANT a site the node-global System principal by forging the POST body
+    // (or by inheriting a source site's marker) without holding `System·Admin`. Strip them
+    // unconditionally here (the authoritative, fail-closed dest-side drop); the marker can only be
+    // (re)granted by a dest-side System·Admin activation. `current/`/`history/` still carry.
+    let neutralized = boatramp_core::project_export::strip_system_principal_markers(&mut entries);
+
+    // Coherence: drop any entry under an engine-supplied exclude prefix (uncarried-site dependants),
+    // and — for the HISTORY piece — any per-site pointer whose site has no config body on the dest
+    // (the `current/`/`history/` → `siteconfig/<hash>` dependency, PLAN rule 3). Skipped, reported,
+    // never written; the dest's prior state for the entry stays intact.
+    let mut skipped: Vec<KvStratumSkip> = Vec::new();
+    let mut ops: Vec<WriteOp> = Vec::with_capacity(entries.len());
+    for e in entries {
+        // Engine coherence excludes (uncarried-site dependants): drop + report.
+        if let Some(pre) = body
+            .exclude_prefixes
+            .iter()
+            .find(|p| e.key.starts_with(p.as_str()))
+        {
+            let reason = format!("excluded by the sync's coherence rule (prefix {pre:?})");
+            skipped.push(KvStratumSkip { key: e.key, reason });
+            continue;
+        }
+        // History→siteconfig dependency (PLAN rule 3): a per-site pointer whose site has no config
+        // body on the dest is incoherent — skip + report, leaving the dest's prior state intact.
+        if piece == Piece::History {
+            let site = history_key_site(&e.key, pr).map(str::to_string);
+            if let Some(site) = site
+                && !dest_has_site_config(&deploy, pr, &site).await
+            {
+                let reason = format!(
+                    "history→siteconfig dependency: the destination has no config body for site \
+                     `{site}`; carry the site (or resync after it exists), leaving the dest's prior \
+                     state intact"
+                );
+                skipped.push(KvStratumSkip { key: e.key, reason });
+                continue;
+            }
+        }
+        ops.push(WriteOp::Put(e.key, e.value));
+    }
+
+    // Submit the survivors as ONE `write_batch` — atomic where the backend supports it (SlateDB /
+    // SQL), and ALWAYS idempotent (same source ⇒ same bytes), so a resync completes any partial a
+    // non-transactional backend might leave. Each individual record write is atomic regardless.
+    let written = ops.len();
+    if !ops.is_empty()
+        && let Err(e) = deploy.kv().write_batch(ops).await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "kv-stratum write failed (resync to complete; each record write is atomic): {e}\n"
+            ),
+        )
+            .into_response();
+    }
+    Json(KvStratumWriteResponse {
+        written,
+        skipped,
+        neutralized,
+    })
+    .into_response()
+}
+
+/// Whether the destination already holds `site`'s content-addressed config body — i.e. the
+/// `site/<site>` pointer resolves to a `siteconfig/<hash>` body that is present on the dest. The
+/// coherence predicate the history carry's `current/`/`history/` → `siteconfig/<hash>` dependency
+/// gates on (PLAN dependency model). Uses the public [`DeployStore::get_site_config`], which returns
+/// `Ok(Some(_))` ONLY when BOTH the pointer and its body are present (a dangling pointer yields
+/// `Ok(None)`), so it is exactly the "config body present" test.
+async fn dest_has_site_config(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    site: &str,
+) -> bool {
+    matches!(deploy.get_site_config(project, site).await, Ok(Some(_)))
+}
+
 /// Verify every stored blob still hashes to its key (integrity scrub).
 /// Read-only; the JSON report lists any corrupted or unreadable blobs.
 pub(super) async fn scrub_blobs(State(deploy): State<DeployStore>) -> Response {
@@ -5287,6 +6881,304 @@ mod tests {
     use super::*;
 
     #[test]
+    fn egress_overlay_edit_requires_facet_qualified_handler_policy_right() {
+        // PLAN-egress-runtime-authz (#12): editing the overlay requires `HandlerPolicy·Write` on the
+        // MANDATORY-FACET target `<project>/<site>/egress` — the single required-right construction
+        // point. The facet segment must always be present (a facet-less requirement would let a
+        // facet-less grant catch-all).
+        use boatramp_core::authz::{Action, Resource, Right};
+        let required = egress_overlay_edit_right("acme", "web");
+        assert_eq!(required.resource, Resource::HandlerPolicy);
+        assert_eq!(required.action, Action::Write);
+        assert_eq!(required.target.as_deref(), Some("acme/web/egress"));
+
+        // Mandatory-facet / no-catch-all at the ORACLE match layer (the Cedar differential oracle):
+        // a facet-SPECIFIC grant satisfies its facet; a facet-LESS grant satisfies NOTHING; a
+        // DIFFERENT facet does not (no retroactive widening); only a project/global wildcard spans.
+        let facet_grant = Right::new(
+            Resource::HandlerPolicy,
+            Some("acme/web/egress".into()),
+            Action::Write,
+        );
+        assert!(
+            facet_grant.satisfies(&required),
+            "facet-specific grant authorizes its facet"
+        );
+
+        let facetless = Right::new(
+            Resource::HandlerPolicy,
+            Some("acme/web".into()),
+            Action::Write,
+        );
+        assert!(
+            !facetless.satisfies(&required),
+            "a facet-LESS HandlerPolicy grant authorizes NO facet edit (no catch-all)"
+        );
+
+        let other_facet = Right::new(
+            Resource::HandlerPolicy,
+            Some("acme/web/secrets".into()),
+            Action::Write,
+        );
+        assert!(
+            !other_facet.satisfies(&required),
+            "a DIFFERENT facet's grant never widens to egress (future-facet isolation)"
+        );
+
+        // Facet-spanning is the GLOBAL admin grant (target `None`, Admin action) — the one grant that
+        // deliberately spans facets. (A project-wildcard `acme/*` HandlerPolicy grant is NOT a
+        // supported v1 path: `/*` grant targets with `RoleTarget` scope diverge oracle-vs-Cedar for
+        // every resource, so it is never relied on — admin-global is the facet-spanning mechanism.)
+        let global = Right::new(Resource::HandlerPolicy, None, Action::Admin);
+        assert!(
+            global.satisfies(&required),
+            "a global admin grant spans facets"
+        );
+
+        // A HandlerPolicy grant on ANOTHER site never reaches this one (cross-site isolation).
+        let other_site = Right::new(
+            Resource::HandlerPolicy,
+            Some("acme/other/egress".into()),
+            Action::Write,
+        );
+        assert!(
+            !other_site.satisfies(&required),
+            "another site's facet grant does not match"
+        );
+    }
+
+    #[test]
+    fn egress_overlay_change_detection_gates_only_real_edits() {
+        // PLAN-egress-runtime-authz (#12): the facet authz fires on ANY overlay change (add OR
+        // remove) but NOT on a byte-identical re-PUT (so a declarative re-apply by a non-policy
+        // principal still works). Change detection is plain map inequality.
+        use std::collections::BTreeMap;
+        let m = |pairs: &[(&str, &[&str])]| -> BTreeMap<String, Vec<String>> {
+            pairs
+                .iter()
+                .map(|(k, hs)| (k.to_string(), hs.iter().map(ToString::to_string).collect()))
+                .collect()
+        };
+        let a = m(&[("fetch", &["imap.x:993"])]);
+        let a2 = m(&[("fetch", &["imap.x:993"])]);
+        let added = m(&[("fetch", &["imap.x:993", "pop.x:110"])]);
+        let removed = BTreeMap::new();
+        assert!(
+            a == a2,
+            "a byte-identical overlay is NOT a change (no extra authz)"
+        );
+        assert!(
+            a != added,
+            "adding a host IS a change (requires HandlerPolicy·Write)"
+        );
+        assert!(
+            a != removed,
+            "removing all hosts IS a change (requires HandlerPolicy·Write)"
+        );
+    }
+
+    /// REGRESSION (control-plane apply outage): a site with a VERIFIED, ATTACHED live domain + an
+    /// `apply` of a config whose `handlers.secrets` carries a plain LITERAL where a `boatramp:`/`env:`
+    /// reference is required (the tokenfield shape) must (1) FAIL at VALIDATE — a 400 at the PUT, not
+    /// a store-then-422-at-activate — and (2) leave the verified domain STILL attached + serving.
+    /// Pre-fix the PUT returned 204 (storing + serving the bad config, which dropped the primary from
+    /// routing) and only `activate` 422'd — the live API went down. This test fails against that code.
+    #[cfg(feature = "handlers")]
+    #[tokio::test]
+    async fn put_site_config_rejects_literal_secret_at_validate_and_keeps_verified_domain() {
+        use boatramp_core::domain_verify::VerificationMethod;
+
+        let deploy = store();
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let site = boatramp_core::site::SiteName::new("web");
+        // A live, ownership-verified domain, attached out of band (becomes the site primary).
+        deploy
+            .start_domain_verification(
+                project,
+                &site,
+                "api.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            deploy
+                .resolve_site_by_host("api.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("web"),
+            "precondition: the verified domain serves the site"
+        );
+
+        // The tenant's `apply` config: handlers ON, with a `secrets` LITERAL (the exact incident
+        // shape — a value belonging in `handlers.env`, not a `boatramp:`/`env:` reference) and NO
+        // domains (the apply file never lists the out-of-band-attached host).
+        let bad = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "tokenfield-dev".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+
+        // A `disabled()` runtime resolves `allow_env_secret_refs = false` — the multi-tenant posture
+        // under which a bare host-env ref (a colon-free literal) is refused, exactly as at activate.
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: false }),
+            Json(bad),
+        )
+        .await;
+
+        // (1) Rejected at VALIDATE with a 4xx — never stored, never a 422-at-activate.
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // (2) The verified/attached live domain is STILL serving (the bad config never landed).
+        assert_eq!(
+            deploy
+                .resolve_site_by_host("api.example.com")
+                .await
+                .unwrap()
+                .map(|o| o.site)
+                .as_deref(),
+            Some("web"),
+            "the verified/attached live domain must keep serving after a rejected apply"
+        );
+        // Zero live-state change: nothing from the rejected config was stored.
+        assert!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .and_then(|c| c.handlers)
+                .is_none(),
+            "a rejected config must not be stored (zero live-state change)"
+        );
+    }
+
+    /// The hoisted validation is reachable from `apply --dry-run`: a validate-only PUT
+    /// (`?dry_run=true`) runs the SAME secret-ref admission and returns the SAME 400 for a rejectable
+    /// config — while a VALID config's dry-run stores NOTHING (zero mutation). This is what lets a
+    /// tenant's pre-deploy `apply --dry-run` catch the literal-in-secrets class before any live change.
+    #[cfg(feature = "handlers")]
+    #[tokio::test]
+    async fn put_site_config_dry_run_validates_without_storing() {
+        use boatramp_core::domain_verify::VerificationMethod;
+
+        let deploy = store();
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let site = boatramp_core::site::SiteName::new("web");
+        deploy
+            .start_domain_verification(
+                project,
+                &site,
+                "api.example.com",
+                VerificationMethod::Http,
+                0,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(project, &site, "api.example.com")
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(project, &site, "api.example.com")
+            .await
+            .unwrap();
+
+        // A DRY-RUN of the bad config fails validation exactly as a real PUT would.
+        let bad = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "tokenfield-dev".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: true }),
+            Json(bad),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "a dry-run must catch the rejectable config (the pre-deploy gate)"
+        );
+
+        // A DRY-RUN of a VALID config succeeds but mutates NOTHING.
+        let good = SiteConfig {
+            handlers: Some(
+                boatramp_core::config::HandlersSiteConfig::builder()
+                    .enabled(true)
+                    .secrets(std::collections::BTreeMap::from([(
+                        "TF_AUTH__ISSUER".to_string(),
+                        "boatramp:tf-issuer".to_string(),
+                    )]))
+                    .build(),
+            ),
+            ..Default::default()
+        };
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery { dry_run: true }),
+            Json(good),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NO_CONTENT,
+            "a dry-run of a valid config reports success"
+        );
+        // Zero mutation: the dry-run of the valid config did NOT store its handlers block.
+        assert!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .and_then(|c| c.handlers)
+                .is_none(),
+            "a dry-run must not store anything (zero mutation)"
+        );
+    }
+
+    #[test]
     fn export_delta_query_parses_and_refuses_bad_combos() {
         use boatramp_core::project_delta::DeltaMode;
 
@@ -5319,6 +7211,31 @@ mod tests {
 
         // A delta REQUIRES resumable (the base is a node-local member-object dir).
         assert!(parse_export_delta(Some("incremental"), Some("base"), None).is_err());
+    }
+
+    #[test]
+    fn effective_put_priority_preserves_on_omit() {
+        use boatramp_core::compute::Priority;
+        // FIND #2 read-modify-write: an explicit `Some` sets the priority (and wins over any stored
+        // value); omitting it PRESERVES the stored priority; a brand-new workload (nothing stored)
+        // defaults to `standard`/rank 0.
+        let sys = Priority::new()
+            .with_class(Some("system".into()))
+            .with_rank(7);
+        // Explicit `Some` wins — even over a stored priority.
+        assert_eq!(
+            effective_put_priority(Some(sys.clone()), Some(Priority::default())),
+            sys
+        );
+        // OMIT + a stored priority ⇒ PRESERVE it (no silent demotion to standard/0).
+        let preserved = effective_put_priority(None, Some(sys.clone()));
+        assert_eq!(preserved.class(), Some("system"));
+        assert_eq!(preserved.rank(), 7);
+        // OMIT + nothing stored (brand-new workload) ⇒ default standard/rank 0.
+        assert!(
+            effective_put_priority(None, None).is_default(),
+            "a new workload with no priority defaults to standard/0"
+        );
     }
 
     #[test]
@@ -5567,19 +7484,15 @@ mod tests {
             Endpoint, InstanceHandle, ObservedInstance, ReplicaPhase, Scheme,
         };
         ObservedInstance {
-            handle: InstanceHandle {
-                project: project.to_string(),
-                workload: workload.to_string(),
+            handle: InstanceHandle::new(
+                project.to_string(),
+                workload.to_string(),
                 replica,
-                backend_ref: format!("pid-{replica}"),
-            },
+                format!("pid-{replica}"),
+            ),
             node: 1,
             backend: "container".to_string(),
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: ip.to_string(),
-                port: 5432,
-            },
+            endpoint: Endpoint::new(Scheme::Http, ip.to_string(), 5432),
             region: None,
             healthy,
             started_at,
@@ -5693,7 +7606,13 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = compute_status(State(deploy)).await;
+        // The node-global form (no `OriginalPath` ⇒ `None`) lists EVERY tenant.
+        let resp = compute_status(
+            State(deploy.clone()),
+            axum::extract::Extension(ProjectContext::default()),
+            None,
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_json(resp).await;
         let arr = body.as_array().expect("array");
@@ -5718,6 +7637,63 @@ mod tests {
             .find(|r| r["project"] == "globex")
             .expect("globex present");
         assert_eq!(globex["healthy"], true);
+    }
+
+    #[tokio::test]
+    async fn compute_status_project_scoped_form_sees_only_its_own_tenant() {
+        let deploy = store();
+        // Same two-tenant fixture: `acme` healthy+running, `globex` present too.
+        deploy
+            .set_replica_state(
+                boatramp_core::project::ProjectRef::new("acme"),
+                &obs(
+                    "acme",
+                    "pg",
+                    0,
+                    "10.0.0.2",
+                    true,
+                    Some(boatramp_core::time::now_unix()),
+                ),
+            )
+            .await
+            .unwrap();
+        deploy
+            .set_replica_state(
+                boatramp_core::project::ProjectRef::new("globex"),
+                &obs(
+                    "globex",
+                    "pg",
+                    0,
+                    "10.0.0.3",
+                    true,
+                    Some(boatramp_core::time::now_unix()),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // The project-scoped form (an `OriginalPath` is present ⇒ rewritten) carries the
+        // tenant in its `ProjectContext` and lists ONLY that tenant's replicas — no
+        // cross-tenant byte is surfaced, and the handler reads only `acme`'s keyspace.
+        let resp = compute_status(
+            State(deploy.clone()),
+            axum::extract::Extension(ProjectContext("acme".to_string())),
+            Some(axum::extract::Extension(OriginalPath(
+                "/api/projects/acme/compute/status".to_string(),
+            ))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let arr = body.as_array().expect("array");
+        assert_eq!(arr.len(), 1, "only acme's own replica is visible");
+        assert_eq!(arr[0]["project"], "acme");
+        assert_eq!(arr[0]["healthy"], true);
+        assert_eq!(arr[0]["phase"], "running");
+        assert!(
+            !arr.iter().any(|r| r["project"] == "globex"),
+            "a project-scoped status must NOT leak another tenant's replica"
+        );
     }
 
     #[test]
@@ -6341,6 +8317,146 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
     }
 
+    /// An `OperatorSql` whose `exec`/`query` return a chosen error — so the handler's
+    /// 400-vs-503 split is testable without a live database.
+    struct FakeErrSql(boatramp_core::sql::SqlError);
+
+    #[async_trait::async_trait]
+    impl boatramp_core::sql::OperatorSql for FakeErrSql {
+        async fn exec_script(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), boatramp_core::sql::SqlError> {
+            Err(self.0.clone())
+        }
+        async fn query(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<boatramp_core::sql::SqlRows, boatramp_core::sql::SqlError> {
+            Err(self.0.clone())
+        }
+        async fn ping(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<boatramp_core::sql::SqlPingReplica>, boatramp_core::sql::SqlError> {
+            Ok(vec![])
+        }
+        async fn readiness(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<boatramp_core::sql::SqlReadiness, boatramp_core::sql::SqlError> {
+            Ok(boatramp_core::sql::SqlReadiness::NotManaged)
+        }
+        async fn dependents_of_workload(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<String>, boatramp_core::sql::SqlError> {
+            Ok(vec![])
+        }
+    }
+
+    /// A still-provisioning managed backend (`SqlError::Unavailable`) hit by `sql exec` / `sql query`
+    /// must surface a **retryable `503` + `Retry-After`** — NOT a terminal `400` — so the CLI's
+    /// bounded readiness wait binds it (the tokenfield "transient not-ready surfaced as a
+    /// non-retryable 400" report). A genuine error (syntax/constraint/transport) stays a `400`.
+    #[tokio::test]
+    async fn sql_exec_query_not_ready_is_a_retryable_503_not_a_terminal_400() {
+        use boatramp_core::sql::SqlError;
+
+        // Not-ready → 503 + Retry-After, for BOTH exec and query.
+        for verb in ["exec", "query"] {
+            let op: Arc<dyn boatramp_core::sql::OperatorSql> =
+                Arc::new(FakeErrSql(SqlError::unavailable("no healthy replica yet")));
+            let resp = if verb == "exec" {
+                sql_exec(
+                    Extension(ProjectContext("exampleorg".into())),
+                    Extension(Some(op)),
+                    Path("default".into()),
+                    Json(SqlExecRequest {
+                        sql: "CREATE TABLE t (id int)".into(),
+                    }),
+                )
+                .await
+            } else {
+                sql_query(
+                    Extension(ProjectContext("exampleorg".into())),
+                    Extension(Some(op)),
+                    Path("default".into()),
+                    Json(SqlQueryRequest {
+                        sql: "SELECT 1".into(),
+                    }),
+                )
+                .await
+            };
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{verb}: a transient not-ready must be a retryable 503"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(SQL_NOT_READY_RETRY_AFTER_SECS.to_string().as_str()),
+                "{verb}: the not-ready 503 advertises Retry-After"
+            );
+        }
+
+        // A genuine error stays a terminal 400 (never waited).
+        let op: Arc<dyn boatramp_core::sql::OperatorSql> =
+            Arc::new(FakeErrSql(SqlError::Syntax("near \"CRATE\"".into())));
+        let resp = sql_exec(
+            Extension(ProjectContext("exampleorg".into())),
+            Extension(Some(op)),
+            Path("default".into()),
+            Json(SqlExecRequest {
+                sql: "CRATE TABLE t".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "a real syntax error stays a terminal 400"
+        );
+    }
+
+    /// The migrate error mapping mirrors the same 400-vs-503 split: a managed backend still
+    /// starting is a retryable `503` whether it arrives as `MigrationError::Unavailable` OR
+    /// via `From<SqlError>` as `MigrationError::Sql(SqlError::Unavailable)` (the substrate's
+    /// preflight path) — and a real SQL failure stays a `400`.
+    #[test]
+    fn migration_error_response_maps_transient_not_ready_to_503() {
+        use boatramp_core::sql::{MigrationError, SqlError};
+
+        for e in [
+            MigrationError::Unavailable("starting".into()),
+            MigrationError::Sql(SqlError::unavailable("no healthy replica")),
+        ] {
+            let resp = migration_error_response(e);
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "a transient not-ready is a retryable 503"
+            );
+            assert!(
+                resp.headers().contains_key(axum::http::header::RETRY_AFTER),
+                "the not-ready 503 advertises Retry-After"
+            );
+        }
+
+        // A real backend error (not a transient) stays a terminal 400.
+        let resp = migration_error_response(MigrationError::Sql(SqlError::Syntax("boom".into())));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     /// cap-req #28 B2: `boatramp db status` (`/api/.../databases/{name}/status`) and
     /// `/api/sql/{db}/status` must report the SAME readiness for the same declared DB. The
     /// bug was a naive `bramp-db-{project}-{name}` workload join in `database_status` that
@@ -6350,34 +8466,13 @@ mod tests {
     #[cfg(feature = "sql-postgres")]
     #[tokio::test]
     async fn database_status_readiness_agrees_with_sql_status() {
-        use boatramp_core::compute::{
-            ApplyDatabase, ApplyDatabaseKind, ApplyDatabaseScope, ApplyDatabaseSize,
-            ApplyDatabaseTenant, Readiness,
-        };
+        use boatramp_core::compute::{ApplyDatabase, ApplyDatabaseKind, Readiness};
         use boatramp_core::project::ProjectRef;
         use boatramp_core::sql::SqlReadiness;
 
         let project = "exampleorg";
-        let declared = ApplyDatabase {
-            name: "default".to_string(),
-            kind: ApplyDatabaseKind::Postgres,
-            version: None,
-            extensions: vec![],
-            size: ApplyDatabaseSize::Small,
-            tenant: ApplyDatabaseTenant::Single,
-            tenant_scope: ApplyDatabaseScope::Project,
-            read_only: false,
-            rls_session: false,
-            tenant_guc: None,
-            session_guc: None,
-            tenant_all_marker: None,
-            pool_max: None,
-            connect_timeout_secs: None,
-            startup_grace_secs: None,
-            readiness_gate: Default::default(),
-            delta_capture: false,
-            restart_policy: Default::default(),
-        };
+        // Every optional knob at its default, so this is exactly `new(name, kind)`.
+        let declared = ApplyDatabase::new("default".to_string(), ApplyDatabaseKind::Postgres);
         let deploy = store();
         deploy
             .set_project_database(ProjectRef::new(project), &declared)
@@ -6584,6 +8679,7 @@ mod tests {
                     active: "0".repeat(64),
                     replicas: 1,
                     placement: Default::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -6635,6 +8731,7 @@ mod tests {
                     active: "0".repeat(64),
                     replicas: 1,
                     placement: Default::default(),
+                    priority: Default::default(),
                 },
             )
             .await
@@ -7075,6 +9172,9 @@ mod tests {
             false, // verify
             false, // overwrite
             false, // force
+            None,  // expected_managed_restore
+            false, // skip_control_plane_kv
+            false, // drop_soft_deleted
             CloneMismatchPolicy::default(),
         )
         .await;
@@ -7128,6 +9228,9 @@ mod tests {
             false, // verify
             false, // overwrite
             false, // force
+            None,  // expected_managed_restore
+            false, // skip_control_plane_kv
+            false, // drop_soft_deleted
             CloneMismatchPolicy::default(),
         )
         .await;
@@ -7192,6 +9295,9 @@ mod tests {
             false,
             false,
             false,
+            None,  // expected_managed_restore
+            false, // skip_control_plane_kv
+            false, // drop_soft_deleted
             CloneMismatchPolicy::default(),
         )
         .await;

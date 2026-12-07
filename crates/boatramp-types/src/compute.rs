@@ -105,6 +105,109 @@ impl RootSource {
             Self::Image(s) | Self::Tar(s) | Self::Rootfs(s) => s,
         }
     }
+
+    /// This source's [`RootSourceKind`] — the artifact kind without the payload. The
+    /// scheduler matches a backend's accepted kinds against a spec's source kind to
+    /// avoid placing a workload on a backend whose `materialize` would reject its
+    /// source (a guaranteed crash).
+    pub fn kind(&self) -> RootSourceKind {
+        match self {
+            Self::Image(_) => RootSourceKind::Image,
+            Self::Tar(_) => RootSourceKind::Tar,
+            Self::Rootfs(_) => RootSourceKind::Rootfs,
+        }
+    }
+}
+
+/// The discriminant of a [`RootSource`] — its concrete artifact *kind* without the
+/// payload. Each backend accepts a fixed set of these (an image runtime pulls an
+/// [`Image`](RootSourceKind::Image); the native container runtime stages a
+/// [`Tar`](RootSourceKind::Tar); a micro-VM boots a [`Rootfs`](RootSourceKind::Rootfs)),
+/// the same 1:1 mapping the CLI's source→substrate derivation applies. The scheduler
+/// gates placement on it so a workload only lands on a backend that can run its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootSourceKind {
+    /// [`RootSource::Image`] — an OCI image reference a runtime pulls (docker,
+    /// cloudflare, kubernetes).
+    Image,
+    /// [`RootSource::Tar`] — a tar rootfs archive the native `container` runtime stages
+    /// and unpacks.
+    Tar,
+    /// [`RootSource::Rootfs`] — a rootfs filesystem image the `firecracker`/VMM micro-VM
+    /// boots as its root block device.
+    Rootfs,
+}
+
+/// How a backend obtains a workload's OCI **image** before launch — the opaque-compute
+/// analogue of Kubernetes' `imagePullPolicy`. Applies only to a [`RootSource::Image`]
+/// workload (a tar/rootfs source is staged from the content-addressed blob store and is
+/// never pulled). The **default is [`Always`](PullPolicy::Always)**: boatramp re-pulls the
+/// reference from its registry on every materialize, so a workload can never silently pick
+/// up a *different* image that merely shares a `name:tag` in the node's **shared,
+/// cross-tenant** local image store. Reusing a locally-present image — an air-gapped node,
+/// a `docker load`'d / `k3d image import`'d image, or just saving a registry round-trip —
+/// is therefore **opt-in**.
+///
+/// ## Tenancy caveat (read before opting in)
+///
+/// A node's Docker/containerd image store is **shared across every tenant** on that node.
+/// Keyed by a **mutable** `name:tag`, a locally-cached image is ambient, poisonable state:
+/// another tenant (or a stale earlier pull) can have populated `name:tag` with *different*
+/// bytes, and [`IfNotPresent`](PullPolicy::IfNotPresent) / [`Never`](PullPolicy::Never) would
+/// then reuse those bytes rather than the registry's. Local reuse is only **sound** for a
+/// **digest-pinned** reference (`repo@sha256:…`), which names an immutable manifest the daemon
+/// verifies. boatramp does not *refuse* a mutable-tag opt-in (the primary use case — a
+/// `docker load`'d image built locally — carries no registry digest), but it **warns** at set
+/// time ([`pull_reuse_is_unsound`]); prefer a digest wherever one exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullPolicy {
+    /// **Default.** Re-pull the image reference from its registry on every materialize; the
+    /// node's shared local image store is never trusted as a source of truth. The safe
+    /// default for a multi-tenant node, and the pre-`pull_policy` behavior.
+    #[default]
+    Always,
+    /// Reuse a locally-present image and pull **only when it is absent** — the equivalent of
+    /// Kubernetes' `IfNotPresent`. Opt-in; sound only for a digest-pinned reference (see the
+    /// type docs' tenancy caveat).
+    IfNotPresent,
+    /// **Never** pull: require the image to be present in the node's local store already and
+    /// fail the launch if it is absent. For a fully air-gapped / pre-loaded node. Opt-in; same
+    /// tenancy caveat as [`IfNotPresent`](PullPolicy::IfNotPresent).
+    Never,
+}
+
+impl PullPolicy {
+    /// Whether this is the default ([`Always`](PullPolicy::Always)) — used to omit it from the
+    /// serialized spec so existing specs keep their content hash (and an older server that does
+    /// not know the field never sees it on the wire).
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Always)
+    }
+
+    /// Whether this policy lets a backend **reuse a locally-present image** instead of always
+    /// pulling (`IfNotPresent` or `Never`). `Always` never reuses.
+    pub fn allows_local_reuse(self) -> bool {
+        matches!(self, Self::IfNotPresent | Self::Never)
+    }
+}
+
+/// Whether an OCI image reference is **digest-pinned** (`…@sha256:…`) — an immutable manifest
+/// reference, as opposed to a mutable `name:tag`. Local-image reuse under a non-`Always`
+/// [`PullPolicy`] is only *sound* for a digest-pinned reference, because a mutable tag in the
+/// node's shared image store is ambient cross-tenant state (see the [`PullPolicy`] tenancy
+/// caveat). The check mirrors the docker backend's own digest-vs-tag split: a `@` marks a
+/// digest reference.
+pub fn image_is_digest_pinned(reference: &str) -> bool {
+    reference.contains('@')
+}
+
+/// Whether reusing a locally-present image under `policy` for `reference` is **tenancy-unsound**
+/// and should be warned about: the policy allows local reuse *and* the reference is a mutable
+/// `name:tag` rather than a digest. Pure, so the set-time advisory and a backend share one rule.
+pub fn pull_reuse_is_unsound(policy: PullPolicy, reference: &str) -> bool {
+    policy.allows_local_reuse() && !image_is_digest_pinned(reference)
 }
 
 /// A persistent volume attached to the guest (a host block image, snapshotted
@@ -112,6 +215,7 @@ impl RootSource {
 /// an ephemeral scratch drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct VolumeRef {
     /// In-guest mount point.
     pub mount: String,
@@ -119,6 +223,149 @@ pub struct VolumeRef {
     pub name: String,
     /// Size in MiB (used when first provisioning).
     pub size_mib: u32,
+}
+
+impl VolumeRef {
+    /// A persistent-volume reference. The supported constructor — `VolumeRef` is
+    /// `#[non_exhaustive]`, so downstream crates construct it here rather than with a struct
+    /// literal (any field added later stays non-breaking). The public fields remain settable.
+    pub fn new(mount: impl Into<String>, name: impl Into<String>, size_mib: u32) -> Self {
+        Self {
+            mount: mount.into(),
+            name: name.into(),
+            size_mib,
+        }
+    }
+}
+
+/// A **per-workload ephemeral writable mount** — a sized `tmpfs` at a declared in-guest
+/// path, reclaimed when the workload stops. The cheap, throwaway counterpart to a
+/// [`VolumeRef`]: where a volume is blob-snapshotted for durability (heavy for a scratch /
+/// cache dir), an ephemeral mount is just RAM-backed scratch space the backend sets up fresh
+/// for each replica and never persists.
+///
+/// ## Why this is a distinct type (not a [`VolumeRef`] flag)
+///
+/// An ephemeral tmpfs shares nothing operationally with a persistent volume — no durable
+/// backing image, no name, no blob snapshot, no cross-restart identity, and (critically) a
+/// DIFFERENT capability/tenancy profile: it needs no `persistent_volumes` backend support and
+/// is safe under the **multi-tenant** posture (a per-workload, size-capped tmpfs inside the
+/// workload's own mount namespace can never reach another tenant). Folding it into
+/// [`ComputeSpec::volumes`] would force every persistent-volume consumer (staging, ownership
+/// derivation, reclaim, the eligibility gate) to special-case "skip if ephemeral", so it lives
+/// on its own [`ComputeSpec::ephemeral_mounts`] list instead — modelled explicitly, exactly
+/// like [`RootSource`]'s typed variants.
+///
+/// ## Isolation + the DoS bound
+///
+/// The tmpfs is mounted in the workload's own mount namespace (container) or guest
+/// (micro-VM), `nosuid,nodev`, and sized: [`size_mib`](Self::size_mib) becomes the tmpfs
+/// `size=` limit, so the mount can never grow without bound. A tmpfs's pages are charged to
+/// the faulting memory cgroup (container) / bounded by guest RAM (micro-VM), so the mount is
+/// doubly bounded — the explicit `size=` AND the workload's memory ceiling. The declarative
+/// surface clamps `size_mib` to [`MAX_EPHEMERAL_MOUNT_MIB`] and rejects `0`, so an uncapped or
+/// absurd tmpfs can never be requested (the memory-exhaustion guard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct EphemeralMount {
+    /// Absolute in-guest mount point for the tmpfs (e.g. `/cache`). Must be absolute with no
+    /// `..` component and must not collide with the backend's standard mounts (see
+    /// [`RESERVED_EPHEMERAL_MOUNTS`]).
+    pub mount: String,
+    /// The tmpfs size cap in MiB — enforced as the tmpfs `size=` option. Must be in
+    /// `1..=`[`MAX_EPHEMERAL_MOUNT_MIB`]; a caller that omits it should default to
+    /// [`DEFAULT_EPHEMERAL_MOUNT_MIB`] before building the spec (the CLI does).
+    pub size_mib: u32,
+}
+
+impl EphemeralMount {
+    /// An ephemeral tmpfs mount of `size_mib` MiB at `mount`. The supported constructor —
+    /// `EphemeralMount` is `#[non_exhaustive]`, so downstream crates construct it here rather
+    /// than with a struct literal (any field added later stays non-breaking). The public
+    /// fields remain settable.
+    pub fn new(mount: impl Into<String>, size_mib: u32) -> Self {
+        Self {
+            mount: mount.into(),
+            size_mib,
+        }
+    }
+}
+
+/// The default size (MiB) for an ephemeral mount whose caller omits an explicit cap — a
+/// modest scratch allowance. The CLI applies this when `--mount <path>` carries no `:<size>`.
+pub const DEFAULT_EPHEMERAL_MOUNT_MIB: u32 = 64;
+
+/// The maximum size (MiB) a single ephemeral mount may request — the memory-exhaustion /
+/// DoS bound on the declarative surface (8 GiB). A tmpfs counts against the workload's memory,
+/// so the surface refuses an absurd `size_mib` fail-closed rather than letting a spec request a
+/// tmpfs larger than any sane scratch dir. (The workload's own memory cgroup / guest RAM is the
+/// hard ceiling regardless; this keeps the *request* legible and bounded.)
+pub const MAX_EPHEMERAL_MOUNT_MIB: u32 = 8192;
+
+/// The maximum number of ephemeral mounts one workload may declare — a modest cap so a spec
+/// cannot enumerate an unbounded mount list (each mount is a separate tmpfs setup).
+pub const MAX_EPHEMERAL_MOUNTS: usize = 16;
+
+/// The maximum length (bytes) of a single ephemeral-mount path. A sanity bound so an absurd
+/// path cannot bloat the micro-VM `boatramp.tmpfs=` kernel cmdline (the hex of the NUL-joined
+/// `target\0size=…` pairs) toward the guest's `COMMAND_LINE_SIZE`: with [`MAX_EPHEMERAL_MOUNTS`]
+/// it keeps the fragment bounded on EVERY backend, so the external-firecracker and macOS-vz
+/// paths (which build the fragment without their own length check) fail-fast at set-time with a
+/// clear 400 rather than at guest boot. (The embedded VMM path additionally caps the whole
+/// fragment fail-closed.)
+pub const MAX_EPHEMERAL_MOUNT_PATH_LEN: usize = 256;
+
+/// The maximum AGGREGATE length (bytes) of all ephemeral-mount paths in one spec. This is the
+/// bound that actually keeps the micro-VM `boatramp.tmpfs=` cmdline fragment within the guest
+/// kernel's budget on EVERY backend: the fragment is the hex (2×) of the NUL-joined
+/// `target\0size=<N>m\0` pairs, so with ≤[`MAX_EPHEMERAL_MOUNTS`] mounts a 300-byte path budget
+/// keeps the WHOLE ` boatramp.tmpfs=<hex>` fragment (16-byte prefix included) ≤1024 bytes — the
+/// same ceiling the embedded VMM path enforces against the full fragment (`MAX_TMPFS_CMDLINE_LEN`),
+/// so a spec that passes `put_compute` always launches on the embedded backend too. Enforcing it
+/// here, at the single `put_compute` validation choke
+/// point, means the external-firecracker and macOS-vz paths (which build the fragment without
+/// their own bound) are bounded by construction — an over-large list is a clean set-time 400,
+/// not a cryptic guest boot failure. A per-mount cap ([`MAX_EPHEMERAL_MOUNT_PATH_LEN`]) still
+/// catches a single absurd path early.
+pub const MAX_EPHEMERAL_MOUNT_PATHS_TOTAL_LEN: usize = 300;
+
+/// Mount points an ephemeral tmpfs may NOT target: the backends' own standard mounts +
+/// pseudo-filesystems. Overlaying one of these with a tenant-sized tmpfs would shadow a mount
+/// the sandbox relies on (`/proc`, `/sys`, `/dev`) or a backend-managed scratch (`/tmp`,
+/// `/run`), so the surface refuses it — an ephemeral mount must name a DISTINCT path.
+pub const RESERVED_EPHEMERAL_MOUNTS: &[&str] = &["/", "/proc", "/sys", "/dev", "/tmp", "/run"];
+
+/// Whether `path` is an acceptable ephemeral/volume mount point: absolute, every component a
+/// plain name (no `.`/`..`/prefix), i.e. the same shape the backends validate before a
+/// `mount(2)`. Shared by the ephemeral-mount validator; pure so the set-time gate and a test
+/// agree on one rule.
+fn is_clean_absolute_mount(path: &str) -> bool {
+    use std::path::{Component, Path};
+    // Reject any ASCII control character (NUL, newline, …): such a byte has no place in a
+    // mount path and would corrupt the micro-VM `boatramp.tmpfs=` NUL-joined cmdline blob
+    // (a NUL desyncs the `target\0size=…` framing in `vminit`).
+    if path.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let p = Path::new(path);
+    let shape_ok = p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        // Reject a bare "/" (only a RootDir component) — it is in the reserved set anyway, but
+        // this keeps the shape check self-contained.
+        && p.components().any(|c| matches!(c, Component::Normal(_)));
+    if !shape_ok {
+        return false;
+    }
+    // Require the CANONICAL spelling: the stored string must equal the path rebuilt from its
+    // components (single separators, no trailing slash, no `.` segment). Otherwise the
+    // reserved-path, volume-collision, and dedup checks — which compare the raw string — are
+    // bypassable by a normalization-equivalent form such as `/proc/`, `//proc`, `/proc/.`, or
+    // `/data/` (vs a `/data` volume). With this check the raw string the guards compare is the
+    // one the kernel resolves, so those string comparisons are sound.
+    let canonical: std::path::PathBuf = p.components().collect();
+    canonical.to_str() == Some(path)
 }
 
 /// The generic default startup grace (seconds) for a compute workload — the window a
@@ -134,6 +381,7 @@ pub fn default_startup_grace_secs() -> u32 {
 /// blob hashes in the shared blob store (deduped, cached forever).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ComputeSpec {
     /// Pinned schema discriminant (`v1`).
     #[serde(default = "crate::schema_version")]
@@ -180,6 +428,15 @@ pub struct ComputeSpec {
     /// Persistent volumes (opt-in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeRef>,
+    /// **Ephemeral writable mounts** (opt-in) — a per-workload, size-capped `tmpfs` at each
+    /// declared path, set up fresh per replica and reclaimed on stop (never blob-snapshotted;
+    /// see [`EphemeralMount`]). The cheap scratch/cache counterpart to a [`VolumeRef`], and
+    /// the multi-tenant-SAFE way to get a writable path on the hardened read-only root
+    /// (unlike [`writable_root`](Self::writable_root), which is stripped under the multi-tenant
+    /// guard). Empty ⇒ omitted from the wire + the content hash (back-compat / schema stays
+    /// v1), exactly like [`volumes`](Self::volumes) / [`cap_add`](Self::cap_add).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemeral_mounts: Vec<EphemeralMount>,
     /// Allow a writable root filesystem instead of the hardened read-only-root
     /// default. Opt-in and honored **only under the single-tenant isolation
     /// posture** (a backend forces read-only root under the multi-tenant guard).
@@ -211,10 +468,27 @@ pub struct ComputeSpec {
     /// spec when default, so existing specs keep their content hash.
     #[serde(default, skip_serializing_if = "IsolationRequirement::is_trusted")]
     pub isolation: IsolationRequirement,
-    /// Optional preferred backend id (`vmm`/`container`/`cloudflare`/`docker`);
-    /// the scheduler honors it when the backend is eligible, else falls back.
+    /// Optional **preferred** backend id (`vmm`/`container`/`cloudflare`/`docker`) — a
+    /// SOFT tenant/workload preference: the scheduler honors it when the backend is in the
+    /// operator-permitted + isolation-sufficient eligible set, else falls back to the next
+    /// preference tier (per-project `prefer`, node `prefer`, then the source tie-break). It
+    /// can never widen the operator bounds — a `prefer_backend` naming a backend the operator
+    /// forbids is simply ignored. Set via `compute set --prefer-backend <id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer_backend: Option<String>,
+    /// Optional **required** backend id — a HARD tenant/workload constraint: the workload
+    /// must run on exactly this backend. If the named backend is NOT in the
+    /// operator-permitted + isolation-sufficient eligible set (operator `allow`/`forbid`,
+    /// the isolation posture, or the capability floor excludes it), the workload gets a
+    /// **legible no-placement** — it is NEVER an escape hatch out of the operator bounds or
+    /// the isolation posture (the authority split: operator policy is the outer bound,
+    /// enforced BEFORE a tenant `require`/`prefer` can select). Distinct from
+    /// [`prefer_backend`](Self::prefer_backend), which softly falls back; a `require_backend`
+    /// that is ineligible fails closed rather than running elsewhere. Set via `compute set
+    /// --require-backend <id>`. Omitted from the wire + the content hash when `None`
+    /// (back-compat: existing specs keep their id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_backend: Option<String>,
     /// Optional **project-scoped registry pull credential reference** for an
     /// [`RootSource::Image`] source: the NAME of a sealed secret in THIS workload's
     /// own project secret store (`project/<proj>/secret/<name>`) whose plaintext is a
@@ -233,6 +507,17 @@ pub struct ComputeSpec {
     /// would).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_secret: Option<String>,
+    /// How a backend obtains the OCI **image** of a [`RootSource::Image`] workload before
+    /// launch (see [`PullPolicy`]). The default [`PullPolicy::Always`] re-pulls from the
+    /// registry every materialize — the safe posture on a node whose local image store is
+    /// shared across tenants. Opting into [`PullPolicy::IfNotPresent`] /
+    /// [`PullPolicy::Never`] lets a backend reuse a locally-present image (an air-gapped /
+    /// `docker load`'d image) and is **sound only for a digest-pinned reference** — see the
+    /// [`PullPolicy`] tenancy caveat. Ignored for a tar/rootfs source (staged from the blob
+    /// store, never pulled). Omitted from the wire + the content hash when `Always`
+    /// (back-compat: existing specs keep their id and an older server never sees the field).
+    #[serde(default, skip_serializing_if = "PullPolicy::is_default")]
+    pub pull_policy: PullPolicy,
     /// Managed resources this workload depends on — the opaque-process analogue of a
     /// handler's `imports`. boatramp resolves each to a **tenant-scoped** endpoint +
     /// credential at launch and injects the address into the guest env, so a workload
@@ -254,9 +539,12 @@ pub struct ComputeSpec {
 
 /// A single [`ComputeSpec::post_launch`] action. Extensible: `Exec` is the canonical
 /// general kind (run a command in the launched container via the backend's `exec`);
-/// future kinds (an HTTP warmup, a SQL script) are additive variants.
+/// future kinds (an HTTP warmup, a SQL script) are additive variants. `#[non_exhaustive]`
+/// so adding one is non-breaking for downstream crates — a consumer matching on it keeps a
+/// `_` arm (the runtime fails an action kind it does not understand, fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PostLaunchAction {
     /// Run a command inside the launched container via the backend's `exec` (needs a
     /// backend that supports exec — docker / native container; a backend without exec
@@ -274,6 +562,7 @@ pub enum PostLaunchAction {
 /// data. boatramp resolves it at launch and injects the endpoint into the guest env.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ComputeBinding {
     /// Which managed resource kind.
     pub kind: BindingKind,
@@ -297,6 +586,21 @@ pub struct ComputeBinding {
     /// referencing `{{sql.migration_dsn}}` injects the migration DSN regardless of this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_url_env: Option<String>,
+    /// For a `blob` binding ONLY: the **site** in this workload's OWN project whose blob tape the
+    /// workload shares. `Some("blog")` resolves the binding to that site's `hblob/{project}/blog/`
+    /// namespace — the SAME tape a `wasi:blobstore` handler for `(project, blog)` sees — so a worker
+    /// can deliberately co-locate on a site's blobs. The project is ALWAYS the workload's own (taken
+    /// from its key), never this field, so a binding can never reach another tenant's data; the
+    /// server gates the share at set time (the named site must exist in the workload's project, and
+    /// the caller must hold the site's blob-write right). `None` (the default) resolves the binding
+    /// to the workload's PRIVATE reserved compute namespace `hblob/{project}/_compute/{workload}/`,
+    /// which is disjoint from every site tape (a site name can never be `_compute`). Dropping this
+    /// field entirely is the v0.73.0 convention-drop: a `blob`-bound workload no longer silently
+    /// shares the same-named site's tape — set `site` to opt into a share. Omitted from the wire +
+    /// the content hash when `None` (back-compat: existing specs keep their id), like
+    /// [`url_env`](Self::url_env) / `migration_url_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// The managed-resource kinds a [`ComputeBinding`] may name. `Sql`/`Kv`/`Blob`/`Messaging` each
@@ -321,6 +625,52 @@ pub enum BindingKind {
 }
 
 impl ComputeBinding {
+    /// A binding to the given managed-resource `kind` — the supported constructor
+    /// (`ComputeBinding` is `#[non_exhaustive]`). Defaults: the kind's default store (`name`
+    /// empty), the kind's default env var (`url_env` `None`), and no separate migration DSN
+    /// (`migration_url_env` `None`). Refine with the chainable `with_*` setters.
+    pub fn new(kind: BindingKind) -> Self {
+        Self {
+            kind,
+            name: String::new(),
+            url_env: None,
+            migration_url_env: None,
+            site: None,
+        }
+    }
+
+    /// Set the named database/store within the kind (`""` = the site default).
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Set the env var the resolved endpoint URL is injected as (`None` ⇒ the kind default).
+    #[must_use]
+    pub fn with_url_env(mut self, url_env: Option<String>) -> Self {
+        self.url_env = url_env;
+        self
+    }
+
+    /// Set the env var the migration/DDL connection URL is injected as — the opt-in to a
+    /// separate owner-login migration DSN (`None` ⇒ not injected by default).
+    #[must_use]
+    pub fn with_migration_url_env(mut self, migration_url_env: Option<String>) -> Self {
+        self.migration_url_env = migration_url_env;
+        self
+    }
+
+    /// For a `blob` binding, EXPLICITLY share the named [`site`](Self::site)'s blob tape (a site in
+    /// this workload's own project). `None` (the default) keeps the workload's private reserved
+    /// compute namespace — see [`site`](Self::site). No effect on a non-`blob` binding's resolution
+    /// (the shim honors it only for `blob`).
+    #[must_use]
+    pub fn with_site(mut self, site: impl Into<String>) -> Self {
+        self.site = Some(site.into());
+        self
+    }
+
     /// The env var the endpoint URL is injected as (explicit `url_env`, else the kind
     /// default). The auth token is injected as this name plus `_AUTH_TOKEN`.
     pub fn url_env(&self) -> String {
@@ -374,11 +724,278 @@ impl ComputeSpec {
         let canonical = serde_json::to_vec(self).expect("ComputeSpec serializes");
         sha256_hex(&canonical)
     }
+
+    /// Validate the [`ephemeral_mounts`](Self::ephemeral_mounts) declared on this spec — the
+    /// single pure rule the set-time choke points (the server's `put_compute`, and the CLI's
+    /// fail-fast) share, so a direct API call, an `apply` manifest, and `compute set` all get
+    /// the same fail-closed verdict. Enforces, per the [`EphemeralMount`] contract:
+    ///
+    /// - a bounded size: `1..=`[`MAX_EPHEMERAL_MOUNT_MIB`] (rejects `0` and an absurd tmpfs —
+    ///   the memory-exhaustion / DoS guard);
+    /// - a clean absolute path with no `..`, not one of the [`RESERVED_EPHEMERAL_MOUNTS`]
+    ///   (never shadow a standard sandbox mount);
+    /// - no duplicate ephemeral mount point, and no collision with a persistent
+    ///   [`volumes`](Self::volumes) mount (two mounts fighting over one path);
+    /// - at most [`MAX_EPHEMERAL_MOUNTS`] mounts.
+    ///
+    /// Returns a human-readable reason on the first violation (surfaced as a `400`), else `Ok`.
+    pub fn validate_ephemeral_mounts(&self) -> Result<(), String> {
+        if self.ephemeral_mounts.len() > MAX_EPHEMERAL_MOUNTS {
+            return Err(format!(
+                "too many ephemeral mounts: {} (max {MAX_EPHEMERAL_MOUNTS})",
+                self.ephemeral_mounts.len()
+            ));
+        }
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let volume_mounts: std::collections::BTreeSet<&str> =
+            self.volumes.iter().map(|v| v.mount.as_str()).collect();
+        for m in &self.ephemeral_mounts {
+            if m.size_mib == 0 || m.size_mib > MAX_EPHEMERAL_MOUNT_MIB {
+                return Err(format!(
+                    "ephemeral mount {:?} has an invalid size {} MiB: must be 1..={MAX_EPHEMERAL_MOUNT_MIB}",
+                    m.mount, m.size_mib
+                ));
+            }
+            if m.mount.len() > MAX_EPHEMERAL_MOUNT_PATH_LEN {
+                return Err(format!(
+                    "ephemeral mount {:?} path is too long: {} bytes (max {MAX_EPHEMERAL_MOUNT_PATH_LEN})",
+                    m.mount,
+                    m.mount.len()
+                ));
+            }
+            if !is_clean_absolute_mount(&m.mount) {
+                return Err(format!(
+                    "ephemeral mount {:?} is not a clean absolute path (must be absolute, canonical, with no `..`)",
+                    m.mount
+                ));
+            }
+            if RESERVED_EPHEMERAL_MOUNTS.contains(&m.mount.as_str()) {
+                return Err(format!(
+                    "ephemeral mount {:?} is a reserved mount point (one of {RESERVED_EPHEMERAL_MOUNTS:?}); choose a distinct path",
+                    m.mount
+                ));
+            }
+            if volume_mounts.contains(m.mount.as_str()) {
+                return Err(format!(
+                    "ephemeral mount {:?} collides with a persistent volume at the same path",
+                    m.mount
+                ));
+            }
+            if !seen.insert(m.mount.as_str()) {
+                return Err(format!("duplicate ephemeral mount point {:?}", m.mount));
+            }
+        }
+        let paths_total: usize = self.ephemeral_mounts.iter().map(|m| m.mount.len()).sum();
+        if paths_total > MAX_EPHEMERAL_MOUNT_PATHS_TOTAL_LEN {
+            return Err(format!(
+                "ephemeral mount paths are too long in aggregate: {paths_total} bytes (max \
+                 {MAX_EPHEMERAL_MOUNT_PATHS_TOTAL_LEN}); the micro-VM kernel cmdline fragment must \
+                 stay bounded"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start building a spec from its required core — the root source + sizing + listen
+    /// port. Every other field defaults (empty / `None` / the policy default) and is set with
+    /// the returned [`ComputeSpecBuilder`]'s `with_*` methods. This is the supported
+    /// construction path: `ComputeSpec` is `#[non_exhaustive]`, so a downstream crate cannot
+    /// (and need not) use a struct literal, and a field added in a later release stays a
+    /// non-breaking change.
+    ///
+    /// ```
+    /// use boatramp_types::compute::{ComputeSpec, RootSource, PullPolicy};
+    ///
+    /// // A downstream crate builds a spec with NO struct literal (so a future field add is
+    /// // non-breaking). Only the deviations from the defaults are set.
+    /// let spec = ComputeSpec::builder(RootSource::Image("pgvector/pgvector:pg16".into()), 2, 1024, 5432)
+    ///     .entrypoint(vec!["postgres".into()])
+    ///     .require_backend(Some("container".into()))
+    ///     .pull_policy(PullPolicy::IfNotPresent)
+    ///     .build();
+    /// assert_eq!(spec.vcpus, 2);
+    /// assert_eq!(spec.port, 5432);
+    /// assert_eq!(spec.require_backend.as_deref(), Some("container"));
+    /// // Unset fields take their documented defaults.
+    /// assert!(spec.env.is_empty());
+    /// assert_eq!(spec.version, boatramp_types::schema_version());
+    /// ```
+    pub fn builder(root: RootSource, vcpus: u32, mem_mib: u32, port: u16) -> ComputeSpecBuilder {
+        ComputeSpecBuilder {
+            inner: Self {
+                version: crate::schema_version(),
+                root,
+                kernel: String::new(),
+                kernel_cmdline: None,
+                vcpus,
+                mem_mib,
+                entrypoint: Vec::new(),
+                env: BTreeMap::new(),
+                port,
+                restart: RestartPolicy::default(),
+                startup_grace_secs: default_startup_grace_secs(),
+                scale_to_zero: false,
+                volumes: Vec::new(),
+                ephemeral_mounts: Vec::new(),
+                writable_root: false,
+                cap_add: Vec::new(),
+                user: None,
+                isolation: IsolationRequirement::default(),
+                prefer_backend: None,
+                require_backend: None,
+                pull_secret: None,
+                pull_policy: PullPolicy::default(),
+                bindings: Vec::new(),
+                post_launch: Vec::new(),
+            },
+        }
+    }
 }
 
-/// Placement constraints: where a workload's replicas may run.
+/// Fluent builder for a [`ComputeSpec`] (`ComputeSpec::builder(...)`). Required fields are
+/// taken at construction; every optional field has a `with_*` setter and otherwise keeps its
+/// documented default. `build()` yields the spec. The ergonomic construction path for
+/// downstream crates now that [`ComputeSpec`] is `#[non_exhaustive]`.
+#[derive(Debug, Clone)]
+pub struct ComputeSpecBuilder {
+    inner: ComputeSpec,
+}
+
+impl ComputeSpecBuilder {
+    /// Override the schema version (defaults to the current [`crate::schema_version`]).
+    #[must_use]
+    pub fn version(mut self, version: u32) -> Self {
+        self.inner.version = version;
+        self
+    }
+    /// Set the kernel blob hash (micro-VM source only; empty ⇒ absent).
+    #[must_use]
+    pub fn kernel(mut self, kernel: impl Into<String>) -> Self {
+        self.inner.kernel = kernel.into();
+        self
+    }
+    /// Set the kernel boot cmdline override.
+    #[must_use]
+    pub fn kernel_cmdline(mut self, cmdline: Option<String>) -> Self {
+        self.inner.kernel_cmdline = cmdline;
+        self
+    }
+    /// Set the in-guest entrypoint (argv).
+    #[must_use]
+    pub fn entrypoint(mut self, entrypoint: Vec<String>) -> Self {
+        self.inner.entrypoint = entrypoint;
+        self
+    }
+    /// Set the entrypoint environment.
+    #[must_use]
+    pub fn env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.inner.env = env;
+        self
+    }
+    /// Set the restart policy.
+    #[must_use]
+    pub fn restart(mut self, restart: RestartPolicy) -> Self {
+        self.inner.restart = restart;
+        self
+    }
+    /// Set the startup grace (seconds).
+    #[must_use]
+    pub fn startup_grace_secs(mut self, secs: u32) -> Self {
+        self.inner.startup_grace_secs = secs;
+        self
+    }
+    /// Enable snapshot-and-stop-when-idle (scale to zero).
+    #[must_use]
+    pub fn scale_to_zero(mut self, scale_to_zero: bool) -> Self {
+        self.inner.scale_to_zero = scale_to_zero;
+        self
+    }
+    /// Set the persistent volumes.
+    #[must_use]
+    pub fn volumes(mut self, volumes: Vec<VolumeRef>) -> Self {
+        self.inner.volumes = volumes;
+        self
+    }
+    /// Set the ephemeral (tmpfs) mounts.
+    #[must_use]
+    pub fn ephemeral_mounts(mut self, ephemeral_mounts: Vec<EphemeralMount>) -> Self {
+        self.inner.ephemeral_mounts = ephemeral_mounts;
+        self
+    }
+    /// Allow a writable root filesystem (single-tenant only).
+    #[must_use]
+    pub fn writable_root(mut self, writable_root: bool) -> Self {
+        self.inner.writable_root = writable_root;
+        self
+    }
+    /// Set the added Linux capabilities (single-tenant only).
+    #[must_use]
+    pub fn cap_add(mut self, cap_add: Vec<String>) -> Self {
+        self.inner.cap_add = cap_add;
+        self
+    }
+    /// Run the entrypoint as this `uid`/`uid:gid`.
+    #[must_use]
+    pub fn user(mut self, user: Option<String>) -> Self {
+        self.inner.user = user;
+        self
+    }
+    /// Set the required isolation.
+    #[must_use]
+    pub fn isolation(mut self, isolation: IsolationRequirement) -> Self {
+        self.inner.isolation = isolation;
+        self
+    }
+    /// Set the soft preferred backend id.
+    #[must_use]
+    pub fn prefer_backend(mut self, prefer_backend: Option<String>) -> Self {
+        self.inner.prefer_backend = prefer_backend;
+        self
+    }
+    /// Set the hard required backend id.
+    #[must_use]
+    pub fn require_backend(mut self, require_backend: Option<String>) -> Self {
+        self.inner.require_backend = require_backend;
+        self
+    }
+    /// Set the project-scoped registry pull-credential secret name.
+    #[must_use]
+    pub fn pull_secret(mut self, pull_secret: Option<String>) -> Self {
+        self.inner.pull_secret = pull_secret;
+        self
+    }
+    /// Set the image pull policy.
+    #[must_use]
+    pub fn pull_policy(mut self, pull_policy: PullPolicy) -> Self {
+        self.inner.pull_policy = pull_policy;
+        self
+    }
+    /// Set the managed-resource bindings.
+    #[must_use]
+    pub fn bindings(mut self, bindings: Vec<ComputeBinding>) -> Self {
+        self.inner.bindings = bindings;
+        self
+    }
+    /// Set the post-launch actions.
+    #[must_use]
+    pub fn post_launch(mut self, post_launch: Vec<PostLaunchAction>) -> Self {
+        self.inner.post_launch = post_launch;
+        self
+    }
+    /// Finish building the [`ComputeSpec`].
+    #[must_use]
+    pub fn build(self) -> ComputeSpec {
+        self.inner
+    }
+}
+
+/// Placement constraints: where a workload's replicas may run. `#[non_exhaustive]`:
+/// construct via [`PlacementConstraints::new`] + the `with_*` setters so a future
+/// placement axis (anti-affinity, spread, taints/tolerations) stays non-breaking for
+/// downstream crates (the sibling [`Priority`] follows the same contract).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct PlacementConstraints {
     /// If non-empty, only nodes in one of these regions are eligible.
     pub regions: Vec<String>,
@@ -387,6 +1004,27 @@ pub struct PlacementConstraints {
 }
 
 impl PlacementConstraints {
+    /// The empty (unconstrained) placement — any node is eligible. The supported
+    /// constructor now that `PlacementConstraints` is `#[non_exhaustive]`; refine with the
+    /// chainable `with_*` setters rather than a struct literal, so a later axis is additive.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restrict placement to nodes in one of these regions (empty ⇒ any region).
+    #[must_use]
+    pub fn with_regions(mut self, regions: Vec<String>) -> Self {
+        self.regions = regions;
+        self
+    }
+
+    /// Require these node labels (all must match a node's advertised labels).
+    #[must_use]
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
     /// Whether a node with `node_region` + `node_labels` satisfies these
     /// constraints.
     pub fn allows(
@@ -403,6 +1041,111 @@ impl PlacementConstraints {
         self.labels
             .iter()
             .all(|(k, v)| node_labels.get(k).is_some_and(|nv| nv == v))
+    }
+}
+
+/// A workload's **scheduling priority** — a two-axis key carried on the MUTABLE
+/// [`ComputeWorkload`] (NEVER on the content-addressed [`ComputeSpec`]). Putting it here is
+/// deliberate: a reprioritize is a cheap pointer update, not a spec remint — if priority lived
+/// on the spec, bumping it would mint a new content hash and force a stop+relaunch of every
+/// replica (catastrophic for a running service), and it would not even BE a priority of the
+/// workload but of a frozen artifact. The two axes have different owners:
+///
+/// - **`class`** — the operator-owned, cross-tenant TIER name (`system` / `standard` / `spot`,
+///   resolved against the node's [`crate` operator catalog]). `None` ⇒ the operator default
+///   class (`standard`). A project can only request a class at or below its per-project
+///   CEILING (default `standard`); the server refuses a request above it fail-closed, so a
+///   tenant can never self-assign `system`. The class decides preemption AUTHORITY across
+///   tenants.
+/// - **`rank`** — a tenant-owned `i32` that orders a tenant's OWN workloads only. Because the
+///   global placement comparator sorts by `operator_tier → project → rank → name`, a tenant's
+///   huge `rank` reshuffles only its own workloads and can NEVER leapfrog another project — the
+///   fairness boundary is the key ORDERING, not a runtime check.
+///
+/// `min_available` is the PodDisruptionBudget-equivalent: preemption refuses to drop a victim
+/// workload below this many running replicas (a HARD floor within its own project/tier; only
+/// ADVISORY to a strictly-higher operator tier, so a `system` workload can still displace a
+/// node-hogging `spot`/`standard` rather than deadlock). `None` ⇒ the class-derived default.
+///
+/// An existing stored workload (written before this field) deserializes to the all-default
+/// `Priority` — class `None` (⇒ operator default `standard`), rank `0`, no `min_available` — so
+/// turning the feature on changes the relative order of NOTHING and evicts NOTHING on upgrade
+/// (the least-surprise invariant). `#[non_exhaustive]`: construct via [`Priority::new`] +
+/// `with_*` so a future axis stays non-breaking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Priority {
+    /// The operator-owned cross-tenant class/tier NAME. `None` ⇒ the operator default class
+    /// (`standard`). A project may only name a class at or below its ceiling; the server
+    /// refuses a higher one fail-closed at `compute set`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// The tenant-owned rank — orders a tenant's OWN workloads only (higher wins). `0` default.
+    /// Because `project` outranks `rank` in the global comparator, it can never leapfrog
+    /// another project.
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    pub rank: i32,
+    /// The minimum running replicas preemption must leave this workload — the PDB-equivalent
+    /// floor. `None` ⇒ the class-derived default (`spot`→0, `standard`/`system`→protected at
+    /// `replicas`). HARD within-project/same-tier; ADVISORY to a strictly-higher operator tier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_available: Option<u32>,
+}
+
+/// Omit a zero `rank` from the serialized workload (back-compat: an existing workload stays
+/// byte-identical, schema v1).
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+impl Priority {
+    /// The all-default priority: operator default class (`None` ⇒ `standard`), rank 0, no
+    /// explicit `min_available`. The value every pre-feature workload deserializes to.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the operator-owned class/tier name (`None` ⇒ the operator default).
+    #[must_use]
+    pub fn with_class(mut self, class: Option<String>) -> Self {
+        self.class = class;
+        self
+    }
+
+    /// Set the tenant-owned rank (orders the tenant's own workloads only).
+    #[must_use]
+    pub fn with_rank(mut self, rank: i32) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// Set the minimum-available floor (`None` ⇒ the class-derived default).
+    #[must_use]
+    pub fn with_min_available(mut self, min_available: Option<u32>) -> Self {
+        self.min_available = min_available;
+        self
+    }
+
+    /// The requested class name, or `None` for the operator default.
+    pub fn class(&self) -> Option<&str> {
+        self.class.as_deref()
+    }
+
+    /// The tenant rank.
+    pub fn rank(&self) -> i32 {
+        self.rank
+    }
+
+    /// The explicit `min_available` floor, if any.
+    pub fn min_available(&self) -> Option<u32> {
+        self.min_available
+    }
+
+    /// Whether this is the all-default priority — used to omit it from the serialized workload
+    /// so an existing record stays byte-identical (schema v1, zero churn on upgrade).
+    pub fn is_default(&self) -> bool {
+        self.class.is_none() && self.rank == 0 && self.min_available.is_none()
     }
 }
 
@@ -424,6 +1167,13 @@ pub struct ComputeWorkload {
     /// Placement constraints.
     #[serde(default)]
     pub placement: PlacementConstraints,
+    /// Scheduling [`Priority`] — the operator class/tier + tenant rank + min-available floor.
+    /// A cheap pointer update (never a spec remint). Omitted from the wire when all-default, so
+    /// an existing stored workload stays byte-identical and deserializes to the default
+    /// (`standard`, rank 0) — zero churn/eviction on upgrade. `#[serde(default)]` keeps older
+    /// records (no field) deserializing — schema stays v1.
+    #[serde(default, skip_serializing_if = "Priority::is_default")]
+    pub priority: Priority,
 }
 
 /// The default replica count for a workload (1) — a service runs one replica
@@ -452,6 +1202,17 @@ pub struct PutComputeRequest {
     /// Placement constraints.
     #[serde(default)]
     pub placement: PlacementConstraints,
+    /// Scheduling [`Priority`] carried onto the stored [`ComputeWorkload`] (NOT the
+    /// content-addressed spec). **`None` ⇒ PRESERVE** the stored workload's existing priority: a
+    /// spec/replica change (or a manifest `apply`) that OMITS priority must never silently demote
+    /// a previously-set `class`/`rank` back to the default. For a brand-NEW workload with no
+    /// stored priority, `None` resolves to [`Priority::default`] (`standard`, rank 0). `Some(p)`
+    /// sets the priority explicitly — the server still validates the requested `class` against
+    /// the project's ceiling fail-closed before storing it. Omitted from the wire when `None`
+    /// (back-compat: an older client that never sends the field deserializes to `None` ⇒
+    /// preserve/default, and an older server that does not know the field never sees it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
 }
 
 // ---------------------------------------------------------------------------
@@ -530,8 +1291,12 @@ pub enum ReadinessLevel {
 /// - `answerability` — gateway/internal-DNS: whether a replica is an answerable upstream.
 /// - `routing` — the handler-runtime SQL connection: whether a request is routed to it.
 /// - `migration` — operator `sql exec` / `migrate` / `ensure`-await (container-backed DBs).
+///
+/// `#[non_exhaustive]`: a new readiness *surface* is an additive field, so downstream crates
+/// construct it via [`ReadinessGate::new`] + the `with_*` setters rather than a struct literal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct ReadinessGate {
     /// Gate for gateway/internal-DNS answerability. The strict default (`Provisioned`) is
     /// honored across all workloads today; per-DB relaxation to `service_ready` for this
@@ -541,6 +1306,36 @@ pub struct ReadinessGate {
     pub routing: ReadinessLevel,
     /// Gate for operator migration/ensure (container-backed DBs).
     pub migration: ReadinessLevel,
+}
+
+impl ReadinessGate {
+    /// The all-strict gate (every surface [`ReadinessLevel::Provisioned`]) — the default.
+    /// The supported constructor now that `ReadinessGate` is `#[non_exhaustive]`; relax a
+    /// surface with the chainable `with_*` setters.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the gateway/internal-DNS answerability gate.
+    #[must_use]
+    pub fn with_answerability(mut self, level: ReadinessLevel) -> Self {
+        self.answerability = level;
+        self
+    }
+
+    /// Set the request-path handler SQL routing gate.
+    #[must_use]
+    pub fn with_routing(mut self, level: ReadinessLevel) -> Self {
+        self.routing = level;
+        self
+    }
+
+    /// Set the operator migration/ensure gate.
+    #[must_use]
+    pub fn with_migration(mut self, level: ReadinessLevel) -> Self {
+        self.migration = level;
+        self
+    }
 }
 
 /// A coarse sizing **preset** for a declared managed database — NOT raw VM knobs.
@@ -659,8 +1454,16 @@ pub mod apply_db_caps {
 ///
 /// The struct uses `deny_unknown_fields` so a manifest that tries to smuggle one of
 /// the excluded keys fails to parse rather than being silently ignored.
+///
+/// `#[non_exhaustive]`: the declarative manifest surface grows new SAFE knobs over time, so
+/// downstream crates build it via [`ApplyDatabase::new`] + the chainable `with_*` setters
+/// rather than a struct literal — a later knob is then an additive, non-breaking field. The
+/// two genuinely-required fields (`name`, `kind` — no serde default) are constructor
+/// arguments; every optional knob defaults to its serde default, so `new(name, kind)` yields
+/// exactly what deserializing a minimal `{name, kind}` manifest would (prior behavior).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ApplyDatabase {
     /// The binding name — how a guest reaches it via `sql.open("<name>")` and the
     /// `{name}` path segment of the `project/{project}/database/{name}` store key.
@@ -737,6 +1540,150 @@ pub struct ApplyDatabase {
     pub restart_policy: DbRestartPolicy,
 }
 
+impl ApplyDatabase {
+    /// A declared database named `name` running engine `kind`, with every optional knob at
+    /// its serde default — identical to deserializing a minimal `{ name, kind }` manifest
+    /// (no version pin, no extensions, `small`, `single`/`project`, read-write, RLS off, no
+    /// pool/timeout/grace overrides, all-`provisioned` readiness, no delta-capture, `manual`
+    /// restart). The supported constructor now that `ApplyDatabase` is `#[non_exhaustive]`;
+    /// refine with the chainable `with_*` setters.
+    #[must_use]
+    pub fn new(name: String, kind: ApplyDatabaseKind) -> Self {
+        Self {
+            name,
+            kind,
+            version: None,
+            extensions: Vec::new(),
+            size: ApplyDatabaseSize::default(),
+            tenant: ApplyDatabaseTenant::default(),
+            tenant_scope: ApplyDatabaseScope::default(),
+            read_only: false,
+            rls_session: false,
+            tenant_guc: None,
+            session_guc: None,
+            tenant_all_marker: None,
+            pool_max: None,
+            connect_timeout_secs: None,
+            startup_grace_secs: None,
+            readiness_gate: ReadinessGate::default(),
+            delta_capture: false,
+            restart_policy: DbRestartPolicy::default(),
+        }
+    }
+
+    /// Pin the engine major version (`None` ⇒ the engine default).
+    #[must_use]
+    pub fn with_version(mut self, version: Option<u32>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Request trusted extensions (still owner-gated at the migration step).
+    #[must_use]
+    pub fn with_extensions(mut self, extensions: Vec<String>) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    /// Set the coarse sizing preset (default `small`).
+    #[must_use]
+    pub fn with_size(mut self, size: ApplyDatabaseSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Set the per-tenant isolation mechanism (default `single`).
+    #[must_use]
+    pub fn with_tenant(mut self, tenant: ApplyDatabaseTenant) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    /// Set the tenant grain (default `project`).
+    #[must_use]
+    pub fn with_tenant_scope(mut self, tenant_scope: ApplyDatabaseScope) -> Self {
+        self.tenant_scope = tenant_scope;
+        self
+    }
+
+    /// Open every transaction `READ ONLY` (default `false`).
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Opt in to native-RLS session injection (default `false`).
+    #[must_use]
+    pub fn with_rls_session(mut self, rls_session: bool) -> Self {
+        self.rls_session = rls_session;
+        self
+    }
+
+    /// Set the Postgres session GUC for the host-resolved tenant (`None` ⇒ unset).
+    #[must_use]
+    pub fn with_tenant_guc(mut self, tenant_guc: Option<String>) -> Self {
+        self.tenant_guc = tenant_guc;
+        self
+    }
+
+    /// Set the session GUC for the anonymous session axis (`None` ⇒ unset).
+    #[must_use]
+    pub fn with_session_guc(mut self, session_guc: Option<String>) -> Self {
+        self.session_guc = session_guc;
+        self
+    }
+
+    /// Set the reserved sentinel written to `tenant_guc` on an `all`-scoped read.
+    #[must_use]
+    pub fn with_tenant_all_marker(mut self, tenant_all_marker: Option<String>) -> Self {
+        self.tenant_all_marker = tenant_all_marker;
+        self
+    }
+
+    /// Set the maximum pooled connections (capped at lowering; `None` ⇒ the default).
+    #[must_use]
+    pub fn with_pool_max(mut self, pool_max: Option<u32>) -> Self {
+        self.pool_max = pool_max;
+        self
+    }
+
+    /// Set the connection/acquire timeout seconds (capped at lowering; `None` ⇒ default).
+    #[must_use]
+    pub fn with_connect_timeout_secs(mut self, connect_timeout_secs: Option<u64>) -> Self {
+        self.connect_timeout_secs = connect_timeout_secs;
+        self
+    }
+
+    /// Set the first-`initdb` startup grace seconds (capped at lowering; `None` ⇒ default).
+    #[must_use]
+    pub fn with_startup_grace_secs(mut self, startup_grace_secs: Option<u32>) -> Self {
+        self.startup_grace_secs = startup_grace_secs;
+        self
+    }
+
+    /// Set the per-surface readiness gate (default: every surface `provisioned`).
+    #[must_use]
+    pub fn with_readiness_gate(mut self, readiness_gate: ReadinessGate) -> Self {
+        self.readiness_gate = readiness_gate;
+        self
+    }
+
+    /// Opt in to row-level change capture for delta exports (default `false`).
+    #[must_use]
+    pub fn with_delta_capture(mut self, delta_capture: bool) -> Self {
+        self.delta_capture = delta_capture;
+        self
+    }
+
+    /// Set how a restart-requiring config change is applied (default `manual`).
+    #[must_use]
+    pub fn with_restart_policy(mut self, restart_policy: DbRestartPolicy) -> Self {
+        self.restart_policy = restart_policy;
+        self
+    }
+}
+
 /// Omit `restart_policy` from a serialized manifest when it is the `manual` default.
 fn restart_policy_is_default(p: &DbRestartPolicy) -> bool {
     *p == DbRestartPolicy::default()
@@ -773,6 +1720,114 @@ impl ApplyDatabase {
 mod tests {
     use super::*;
 
+    #[test]
+    fn workload_without_priority_deserializes_to_default_and_omits_it_on_the_wire() {
+        // An existing stored workload (pre-priority) has no `priority` field — it must
+        // deserialize to the all-default Priority (class None ⇒ standard, rank 0), so turning
+        // the feature on reorders/evicts nothing.
+        let json = r#"{"version":1,"name":"w","active":"h","replicas":2}"#;
+        let wl: ComputeWorkload = serde_json::from_str(json).expect("back-compat deserialize");
+        assert!(wl.priority.is_default());
+        assert_eq!(wl.priority.class(), None);
+        assert_eq!(wl.priority.rank(), 0);
+        // A default-priority workload re-serializes WITHOUT a `priority` field (schema stays v1,
+        // byte-identical to the pre-feature record).
+        let out = serde_json::to_string(&wl).unwrap();
+        assert!(
+            !out.contains("priority"),
+            "default priority is omitted: {out}"
+        );
+
+        // A non-default priority round-trips.
+        let mut wl2 = wl.clone();
+        wl2.priority = Priority::new()
+            .with_class(Some("spot".into()))
+            .with_rank(-5)
+            .with_min_available(Some(1));
+        let s = serde_json::to_string(&wl2).unwrap();
+        assert!(s.contains("spot") && s.contains("-5"));
+        let back: ComputeWorkload = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.priority.class(), Some("spot"));
+        assert_eq!(back.priority.rank(), -5);
+        assert_eq!(back.priority.min_available(), Some(1));
+    }
+
+    #[test]
+    fn put_request_priority_is_option_with_preserve_on_omit_back_compat() {
+        // FIND #2 wire contract. `PutComputeRequest.priority` is `Option<Priority>`: `None` is the
+        // PRESERVE sentinel (the server keeps the stored workload's priority), `Some` an explicit
+        // set. The distinction must survive serde.
+
+        // An older client that never sends the field ⇒ `None` (preserve) — not a forced default,
+        // so a spec/replica-only put never silently demotes a stored class.
+        let old_client = r#"{"spec":{"version":1,"root":{"image":"nginx:1"},"vcpus":1,"mem_mib":256,"port":80},"replicas":3}"#;
+        let req: PutComputeRequest =
+            serde_json::from_str(old_client).expect("omitted priority ⇒ None");
+        assert!(
+            req.priority.is_none(),
+            "an omitted priority deserializes to None (preserve)"
+        );
+
+        // `None` serializes WITHOUT the field (an older server never sees it).
+        let omit = PutComputeRequest {
+            spec: req.spec.clone(),
+            replicas: 3,
+            placement: PlacementConstraints::default(),
+            priority: None,
+        };
+        let s_omit = serde_json::to_string(&omit).unwrap();
+        assert!(
+            !s_omit.contains("priority"),
+            "None omits the field: {s_omit}"
+        );
+        assert!(
+            serde_json::from_str::<PutComputeRequest>(&s_omit)
+                .unwrap()
+                .priority
+                .is_none()
+        );
+
+        // An explicit priority ⇒ `Some(p)`, round-tripping class + rank.
+        let set = PutComputeRequest {
+            spec: req.spec.clone(),
+            replicas: 1,
+            placement: PlacementConstraints::default(),
+            priority: Some(
+                Priority::new()
+                    .with_class(Some("system".into()))
+                    .with_rank(3),
+            ),
+        };
+        let s_set = serde_json::to_string(&set).unwrap();
+        assert!(s_set.contains("system") && s_set.contains("\"rank\":3"));
+        let back: PutComputeRequest = serde_json::from_str(&s_set).unwrap();
+        assert_eq!(
+            back.priority.as_ref().and_then(|p| p.class()),
+            Some("system")
+        );
+        assert_eq!(back.priority.as_ref().map(Priority::rank), Some(3));
+
+        // `Some(default)` is DISTINCT from `None` on the wire: an explicit "set to standard/0"
+        // serializes to an empty object and round-trips to `Some(default)` — not preserve.
+        let set_default = PutComputeRequest {
+            spec: req.spec,
+            replicas: 1,
+            placement: PlacementConstraints::default(),
+            priority: Some(Priority::default()),
+        };
+        let s_def = serde_json::to_string(&set_default).unwrap();
+        assert!(
+            s_def.contains("\"priority\":{}"),
+            "an explicit default priority is an empty object (distinct from omitted): {s_def}"
+        );
+        assert_eq!(
+            serde_json::from_str::<PutComputeRequest>(&s_def)
+                .unwrap()
+                .priority,
+            Some(Priority::default())
+        );
+    }
+
     fn spec() -> ComputeSpec {
         ComputeSpec {
             version: crate::SCHEMA_VERSION,
@@ -788,15 +1843,191 @@ mod tests {
             startup_grace_secs: 30,
             scale_to_zero: true,
             volumes: vec![],
+            ephemeral_mounts: vec![],
             writable_root: false,
             cap_add: Vec::new(),
             user: None,
             isolation: IsolationRequirement::Trusted,
             prefer_backend: None,
+            require_backend: None,
             pull_secret: None,
             bindings: vec![],
             post_launch: vec![],
+            pull_policy: Default::default(),
         }
+    }
+
+    #[test]
+    fn empty_ephemeral_mounts_do_not_change_the_spec_hash() {
+        // A spec that declares no ephemeral mounts serializes without the field, so it hashes
+        // identically to a pre-ephemeral spec (back-compat / schema stays v1) — the same
+        // zero-churn pattern as volumes / writable_root / post_launch.
+        let a = spec();
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(
+            !json.contains("ephemeral_mounts"),
+            "empty ephemeral_mounts are omitted: {json}"
+        );
+
+        // Declaring one is recorded, round-trips, and CHANGES the content hash (it is part of
+        // the workload's identity — it changes the materialized sandbox).
+        let mut b = spec();
+        b.ephemeral_mounts = vec![EphemeralMount::new("/cache", 128)];
+        assert_ne!(a.id(), b.id(), "a declared ephemeral mount changes the id");
+        let json_b = serde_json::to_string(&b).unwrap();
+        assert!(json_b.contains("ephemeral_mounts"));
+        let round: ComputeSpec = serde_json::from_str(&json_b).unwrap();
+        assert_eq!(
+            round.ephemeral_mounts,
+            vec![EphemeralMount::new("/cache", 128)]
+        );
+    }
+
+    #[test]
+    fn ephemeral_mount_validation_enforces_size_path_and_uniqueness() {
+        // A clean, sized, distinct set validates.
+        let mut ok = spec();
+        ok.ephemeral_mounts = vec![
+            EphemeralMount::new("/cache", 128),
+            EphemeralMount::new("/var/scratch", DEFAULT_EPHEMERAL_MOUNT_MIB),
+        ];
+        assert!(ok.validate_ephemeral_mounts().is_ok());
+
+        // Size 0 (unbounded tmpfs request) is refused — the DoS guard.
+        let mut zero = spec();
+        zero.ephemeral_mounts = vec![EphemeralMount::new("/cache", 0)];
+        assert!(zero.validate_ephemeral_mounts().is_err());
+
+        // A size over the hard cap is refused.
+        let mut huge = spec();
+        huge.ephemeral_mounts = vec![EphemeralMount::new("/cache", MAX_EPHEMERAL_MOUNT_MIB + 1)];
+        assert!(huge.validate_ephemeral_mounts().is_err());
+
+        // A relative path / `..` escape is refused.
+        for bad in ["relative/path", "/var/../etc", "/", ".."] {
+            let mut s = spec();
+            s.ephemeral_mounts = vec![EphemeralMount::new(bad, 64)];
+            assert!(
+                s.validate_ephemeral_mounts().is_err(),
+                "path {bad:?} must be refused"
+            );
+        }
+
+        // A reserved mount point (would shadow a standard sandbox mount) is refused.
+        for reserved in RESERVED_EPHEMERAL_MOUNTS {
+            let mut s = spec();
+            s.ephemeral_mounts = vec![EphemeralMount::new(*reserved, 64)];
+            assert!(
+                s.validate_ephemeral_mounts().is_err(),
+                "reserved {reserved:?} must be refused"
+            );
+        }
+
+        // A duplicate ephemeral mount point is refused.
+        let mut dup = spec();
+        dup.ephemeral_mounts = vec![
+            EphemeralMount::new("/cache", 64),
+            EphemeralMount::new("/cache", 128),
+        ];
+        assert!(dup.validate_ephemeral_mounts().is_err());
+
+        // A collision with a persistent volume at the same path is refused.
+        let mut clash = spec();
+        clash.volumes = vec![VolumeRef::new("/data", "db", 512)];
+        clash.ephemeral_mounts = vec![EphemeralMount::new("/data", 64)];
+        assert!(clash.validate_ephemeral_mounts().is_err());
+
+        // Too many mounts is refused.
+        let mut many = spec();
+        many.ephemeral_mounts = (0..=MAX_EPHEMERAL_MOUNTS)
+            .map(|i| EphemeralMount::new(format!("/scratch{i}"), 8))
+            .collect();
+        assert!(many.validate_ephemeral_mounts().is_err());
+
+        // A NON-CANONICAL spelling of a reserved mount must NOT slip past the reserved-path
+        // guard (the raw string is compared, so `/proc/`, `//proc`, `/proc/.` must be rejected
+        // at the shape check before they ever reach the `== "/proc"` test).
+        for bypass in [
+            "/proc/", "//proc", "/proc/.", "/proc//", "/./proc", "/dev/", "/sys/", "/tmp/", "/run/",
+        ] {
+            let mut s = spec();
+            s.ephemeral_mounts = vec![EphemeralMount::new(bypass, 64)];
+            assert!(
+                s.validate_ephemeral_mounts().is_err(),
+                "non-canonical reserved bypass {bypass:?} must be refused"
+            );
+        }
+
+        // A non-canonical spelling must NOT bypass the persistent-volume collision guard.
+        let mut clash2 = spec();
+        clash2.volumes = vec![VolumeRef::new("/data", "db", 512)];
+        clash2.ephemeral_mounts = vec![EphemeralMount::new("/data/", 64)];
+        assert!(
+            clash2.validate_ephemeral_mounts().is_err(),
+            "`/data/` must collide with the `/data` volume"
+        );
+
+        // A non-canonical spelling must NOT bypass the dedup guard.
+        let mut dup2 = spec();
+        dup2.ephemeral_mounts = vec![
+            EphemeralMount::new("/cache", 64),
+            EphemeralMount::new("/cache/", 128),
+        ];
+        assert!(
+            dup2.validate_ephemeral_mounts().is_err(),
+            "`/cache` and `/cache/` are the same mount"
+        );
+
+        // A control character (NUL, newline) in the path is refused.
+        for bad in ["/cache\0evil", "/ca\nche", "/cache\t"] {
+            let mut s = spec();
+            s.ephemeral_mounts = vec![EphemeralMount::new(bad, 64)];
+            assert!(
+                s.validate_ephemeral_mounts().is_err(),
+                "control-char path {bad:?} must be refused"
+            );
+        }
+
+        // An over-long path is refused; one at the cap is accepted.
+        let mut long = spec();
+        long.ephemeral_mounts = vec![EphemeralMount::new(
+            format!("/{}", "a".repeat(MAX_EPHEMERAL_MOUNT_PATH_LEN)),
+            64,
+        )];
+        assert!(
+            long.validate_ephemeral_mounts().is_err(),
+            "a path over the length cap must be refused"
+        );
+        let mut at_cap = spec();
+        at_cap.ephemeral_mounts = vec![EphemeralMount::new(
+            format!("/{}", "a".repeat(MAX_EPHEMERAL_MOUNT_PATH_LEN - 1)),
+            64,
+        )];
+        assert!(
+            at_cap.validate_ephemeral_mounts().is_ok(),
+            "a path at the length cap is fine"
+        );
+
+        // Several individually-fine paths whose AGGREGATE length exceeds the total cap are
+        // refused — this is the bound that keeps the micro-VM cmdline fragment bounded on the
+        // external-firecracker / vz paths.
+        let mut aggregate = spec();
+        aggregate.ephemeral_mounts = vec![
+            EphemeralMount::new(format!("/{}", "a".repeat(200)), 64),
+            EphemeralMount::new(format!("/{}", "b".repeat(200)), 64),
+        ];
+        assert!(
+            aggregate.validate_ephemeral_mounts().is_err(),
+            "paths over the aggregate length cap must be refused"
+        );
+
+        // A dot WITHIN a path component (a real name, not a `.` segment) is still accepted.
+        let mut dotted = spec();
+        dotted.ephemeral_mounts = vec![EphemeralMount::new("/var/sc.ratch", 64)];
+        assert!(
+            dotted.validate_ephemeral_mounts().is_ok(),
+            "a dot inside a component name is a valid path"
+        );
     }
 
     #[test]
@@ -824,6 +2055,48 @@ mod tests {
     }
 
     #[test]
+    fn absent_require_backend_is_omitted_and_does_not_change_the_spec_hash() {
+        // v0.67.0: `require_backend` (like `prefer_backend`) is omitted from the wire when
+        // `None`, so an existing spec keeps its content hash (back-compat; an older server
+        // never sees the field).
+        let a = spec();
+        assert_eq!(a.require_backend, None);
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(
+            !json.contains("require_backend"),
+            "an absent require_backend is omitted from the wire"
+        );
+        // Setting it IS recorded, round-trips, and changes the content hash (it is part of
+        // the workload's placement identity).
+        let mut b = spec();
+        b.require_backend = Some("firecracker".into());
+        assert_ne!(a.id(), b.id(), "a require_backend changes the id");
+        let round: ComputeSpec = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(round.require_backend.as_deref(), Some("firecracker"));
+    }
+
+    #[test]
+    fn default_pull_policy_is_omitted_and_does_not_change_the_spec_hash() {
+        // The default `Always` pull_policy serializes without the field, so a spec hashes
+        // identically to a pre-`pull_policy` spec (back-compat; an older server never sees
+        // the field). Mirrors the `isolation`/`pull_secret` omit-from-wire siblings.
+        let a = spec();
+        assert_eq!(a.pull_policy, PullPolicy::Always, "default is Always");
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(
+            !json.contains("pull_policy"),
+            "the default pull_policy is omitted from the wire"
+        );
+
+        // A non-default policy IS recorded and changes the content hash (it is part of the
+        // workload's identity — it changes how the backend obtains the image).
+        let mut b = spec();
+        b.pull_policy = PullPolicy::IfNotPresent;
+        assert_ne!(a.id(), b.id(), "a non-default pull_policy changes the id");
+        assert!(serde_json::to_string(&b).unwrap().contains("pull_policy"));
+    }
+
+    #[test]
     fn empty_bindings_do_not_change_the_spec_hash() {
         // A spec that declares no bindings serializes without the field, so it hashes
         // identically to a pre-bindings spec (back-compat).
@@ -838,9 +2111,42 @@ mod tests {
             name: String::new(),
             url_env: None,
             migration_url_env: None,
+            site: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("bindings"));
+    }
+
+    #[test]
+    fn blob_binding_site_is_content_hash_neutral_when_unset() {
+        // A blob binding with NO explicit site omits the `site` field entirely, so a spec
+        // declaring it serializes byte-identically to a pre-`site` spec and keeps its content
+        // hash (the same zero-churn pattern as writable_root / priority / url_env). This is the
+        // invariant the v0.73.0 convention-drop rides on: adding the field re-homes nothing.
+        let mut a = spec();
+        a.bindings = vec![ComputeBinding::new(BindingKind::Blob).with_name("assets")];
+        let json_a = serde_json::to_string(&a).unwrap();
+        assert!(
+            !json_a.contains("\"site\""),
+            "an unset binding site is omitted from the wire: {json_a}"
+        );
+
+        // Opting into an explicit site is recorded, round-trips, and CHANGES the content hash
+        // (the site-share is part of the workload's identity — it changes which tape it reaches).
+        let mut b = spec();
+        b.bindings = vec![
+            ComputeBinding::new(BindingKind::Blob)
+                .with_name("assets")
+                .with_site("blog"),
+        ];
+        assert_ne!(a.id(), b.id(), "an explicit binding site changes the id");
+        let json_b = serde_json::to_string(&b).unwrap();
+        assert!(
+            json_b.contains("\"site\":\"blog\""),
+            "an explicit site is on the wire: {json_b}"
+        );
+        let round: ComputeSpec = serde_json::from_str(&json_b).unwrap();
+        assert_eq!(round.bindings[0].site.as_deref(), Some("blog"));
     }
 
     #[test]
@@ -854,6 +2160,7 @@ mod tests {
             name: String::new(),
             url_env: None,
             migration_url_env: None,
+            site: None,
         };
         assert_eq!(sql.url_env(), "BOATRAMP_SQL_URL");
         let custom = ComputeBinding {
@@ -861,6 +2168,7 @@ mod tests {
             name: "analytics".into(),
             url_env: Some("ANALYTICS_URL".into()),
             migration_url_env: None,
+            site: None,
         };
         assert_eq!(custom.url_env(), "ANALYTICS_URL");
         // The migration/DDL env var defaults to `<url_env>_MIGRATION`, or an explicit override.
@@ -871,6 +2179,7 @@ mod tests {
             name: "analytics".into(),
             url_env: Some("ANALYTICS_URL".into()),
             migration_url_env: Some("ANALYTICS_DDL_URL".into()),
+            site: None,
         };
         assert_eq!(explicit.migration_url_env(), "ANALYTICS_DDL_URL");
     }
@@ -893,6 +2202,7 @@ mod tests {
             name: String::new(),
             url_env: None,
             migration_url_env: None,
+            site: None,
         };
         assert_eq!(invoke.url_env(), "BOATRAMP_INVOKE_URL");
         // Every kind's stable tag is distinct (the shim token HMAC relies on this).
@@ -925,6 +2235,7 @@ mod tests {
             name: String::new(),
             url_env: None,
             migration_url_env: None,
+            site: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared invoke binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("invoke"));
@@ -1023,5 +2334,146 @@ mod tests {
         assert!(!c.allows(Some("eu"), &BTreeMap::new()), "missing label");
         // No constraints → any node.
         assert!(PlacementConstraints::default().allows(None, &BTreeMap::new()));
+    }
+
+    // ---- U26: constructors/builders for the now-`#[non_exhaustive]` public types ----
+
+    #[test]
+    fn spec_builder_matches_the_equivalent_literal() {
+        // The builder, with a setter for each field the literal `spec()` helper sets to a
+        // non-default, produces a byte-identical spec — so the construction path is complete
+        // and downstreams never need a struct literal.
+        let built = ComputeSpec::builder(RootSource::Rootfs("a".repeat(64)), 2, 512, 8080)
+            .kernel("b".repeat(64))
+            .entrypoint(vec!["/app".into(), "--serve".into()])
+            .env(BTreeMap::from([("PORT".to_string(), "8080".to_string())]))
+            .scale_to_zero(true)
+            .build();
+        assert_eq!(built, spec());
+        assert_eq!(built.id(), spec().id(), "same content hash");
+    }
+
+    #[test]
+    fn spec_builder_defaults_match_the_documented_defaults() {
+        let s = ComputeSpec::builder(RootSource::Tar("c".repeat(64)), 1, 128, 80).build();
+        assert_eq!(s.version, crate::schema_version());
+        assert!(s.kernel.is_empty() && s.kernel_cmdline.is_none());
+        assert!(s.entrypoint.is_empty() && s.env.is_empty());
+        assert_eq!(s.restart, RestartPolicy::Always);
+        assert_eq!(s.startup_grace_secs, default_startup_grace_secs());
+        assert!(!s.scale_to_zero && !s.writable_root);
+        assert!(s.volumes.is_empty() && s.cap_add.is_empty());
+        assert!(s.user.is_none() && s.prefer_backend.is_none() && s.require_backend.is_none());
+        assert_eq!(s.isolation, IsolationRequirement::Trusted);
+        assert!(s.pull_secret.is_none());
+        assert_eq!(s.pull_policy, PullPolicy::default());
+        assert!(s.bindings.is_empty() && s.post_launch.is_empty());
+        // A default-built spec omits every optional field from the wire (schema stays v1).
+        let json = serde_json::to_string(&s).unwrap();
+        for omitted in [
+            "kernel",
+            "scale_to_zero",
+            "require_backend",
+            "bindings",
+            "pull_policy",
+        ] {
+            assert!(
+                !json.contains(omitted),
+                "{omitted} is omitted at its default: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_binding_constructor_and_setters() {
+        // `new` defaults to the site default store + the kind's default env + no migration DSN.
+        let def = ComputeBinding::new(BindingKind::Sql);
+        assert!(def.name.is_empty() && def.url_env.is_none() && def.migration_url_env.is_none());
+        assert_eq!(def.url_env(), "BOATRAMP_SQL_URL");
+
+        let b = ComputeBinding::new(BindingKind::Sql)
+            .with_name("app")
+            .with_url_env(Some("SIMERTEC_DATABASE_URL".into()))
+            .with_migration_url_env(Some("APP_MIGRATE".into()));
+        assert_eq!(b.name, "app");
+        assert_eq!(b.url_env(), "SIMERTEC_DATABASE_URL");
+        assert_eq!(b.migration_url_env(), "APP_MIGRATE");
+        // Equivalent to a binding set through the spec builder's `.bindings(..)`.
+        let spec = ComputeSpec::builder(RootSource::Tar("h".repeat(64)), 1, 64, 80)
+            .bindings(vec![b.clone()])
+            .build();
+        assert_eq!(spec.bindings, vec![b]);
+    }
+
+    #[test]
+    fn volume_ref_constructor() {
+        let v = VolumeRef::new("/data", "db", 128);
+        assert_eq!(
+            (v.mount.as_str(), v.name.as_str(), v.size_mib),
+            ("/data", "db", 128)
+        );
+    }
+
+    #[test]
+    fn placement_constraints_builder_matches_the_literal() {
+        // The builder produces the same value a struct literal would (the literal is still
+        // legal inside the defining crate; `#[non_exhaustive]` only blocks it downstream).
+        let built = PlacementConstraints::new()
+            .with_regions(vec!["eu".into(), "us".into()])
+            .with_labels(BTreeMap::from([("gpu".to_string(), "yes".to_string())]));
+        let literal = PlacementConstraints {
+            regions: vec!["eu".into(), "us".into()],
+            labels: BTreeMap::from([("gpu".to_string(), "yes".to_string())]),
+        };
+        assert_eq!(built, literal);
+        // An empty builder is the unconstrained default (any node eligible).
+        let any = PlacementConstraints::new();
+        assert_eq!(any, PlacementConstraints::default());
+        assert!(any.allows(None, &BTreeMap::new()));
+    }
+
+    #[test]
+    fn readiness_gate_builder_and_defaults() {
+        // Default: every surface strict (`Provisioned`).
+        let def = ReadinessGate::new();
+        assert_eq!(def, ReadinessGate::default());
+        assert_eq!(def.answerability, ReadinessLevel::Provisioned);
+        // Relax only `routing`; the other surfaces keep the strict default.
+        let g = ReadinessGate::new().with_routing(ReadinessLevel::ServiceReady);
+        assert_eq!(g.routing, ReadinessLevel::ServiceReady);
+        assert_eq!(g.answerability, ReadinessLevel::Provisioned);
+        assert_eq!(g.migration, ReadinessLevel::Provisioned);
+    }
+
+    #[test]
+    fn apply_database_new_equals_minimal_manifest_and_builder_is_additive() {
+        // `new(name, kind)` yields exactly what deserializing a minimal `{name, kind}`
+        // manifest would — every optional knob at its serde default (prior behavior).
+        let built = ApplyDatabase::new("app".to_string(), ApplyDatabaseKind::Postgres);
+        let deserialized: ApplyDatabase =
+            serde_json::from_value(serde_json::json!({ "name": "app", "kind": "postgres" }))
+                .expect("minimal ApplyDatabase");
+        assert_eq!(built, deserialized);
+        // Spot-check the defaults are the documented prior behavior.
+        assert_eq!(built.version, None);
+        assert!(built.extensions.is_empty());
+        assert_eq!(built.size, ApplyDatabaseSize::Small);
+        assert_eq!(built.tenant, ApplyDatabaseTenant::Single);
+        assert_eq!(built.tenant_scope, ApplyDatabaseScope::Project);
+        assert!(!built.read_only);
+        assert!(!built.rls_session);
+        assert_eq!(built.pool_max, None);
+        assert!(!built.delta_capture);
+        assert_eq!(built.restart_policy, DbRestartPolicy::Manual);
+        // A `with_*` setter refines one knob and nothing else — additive, non-breaking.
+        let refined = ApplyDatabase::new("app".to_string(), ApplyDatabaseKind::Mysql)
+            .with_tenant(ApplyDatabaseTenant::Shared)
+            .with_pool_max(Some(32));
+        assert_eq!(refined.kind, ApplyDatabaseKind::Mysql);
+        assert_eq!(refined.tenant, ApplyDatabaseTenant::Shared);
+        assert_eq!(refined.pool_max, Some(32));
+        // Unset knobs keep their defaults.
+        assert_eq!(refined.size, ApplyDatabaseSize::Small);
+        assert_eq!(refined.tenant_scope, ApplyDatabaseScope::Project);
     }
 }

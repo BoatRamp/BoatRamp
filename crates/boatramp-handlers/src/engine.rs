@@ -1,6 +1,7 @@
 //! The wasmtime component engine: compile (cached by blob hash), instantiate
 //! per request, drive `wasi:http/incoming-handler`, and enforce limits.
 
+use std::any::Any;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -16,7 +17,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body as HttpBody, Frame};
 use lru::LruCache;
 use tokio::sync::Semaphore;
-use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::component::{Component, InstancePre, Linker, ResourceTable, Val};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -371,6 +372,20 @@ pub struct ServeTiming {
 /// `timeout_ms / EPOCH_TICK_MS` ticks.
 const EPOCH_TICK_MS: u64 = 10;
 
+/// Wall-clock BACKSTOP floor (ms) for a consumer invocation (consumer-drain isolation). The epoch
+/// deadline bounds wasm execution but cannot interrupt a guest hung in a never-returning host call;
+/// `dispatch_message` caps the whole invocation at `max(2 × timeout_ms, this)` so a host-call hang
+/// can't wedge the single inline drain loop. A floor (not just `2 × timeout_ms`) keeps the backstop
+/// comfortably clear of a short default budget — it only ever fires on a true hang, never a
+/// within-budget invocation (the epoch kills an ordinary wasm overrun first).
+const CONSUMER_INVOKE_BACKSTOP_FLOOR_MS: u64 = 60_000;
+
+/// Budget (ms) for the best-effort transaction rollback on the invoke-backstop timeout path. The
+/// rollback is itself bounded so that a hang which happened to be mid-SQL (a wedged connection) can't
+/// re-wedge the drain loop inside cleanup — on elapse the store is dropped and the backend rolls the
+/// transaction back on connection close.
+const CONSUMER_TIMEOUT_ROLLBACK_BUDGET_MS: u64 = 5_000;
+
 /// Default streaming-lane idle cap (ms) — a streaming response that emits no body frame for this
 /// long is torn down and its slot reclaimed (PLAN-handler-stream-lifecycle GAP2). 600 s matches the
 /// `[stream]` SSE fan-out's idle window, so a well-behaved heartbeat-sending stream is never killed
@@ -410,7 +425,14 @@ pub const DEFAULT_DNS_PUBLISH_BUDGET: u32 = 64;
 pub const MAX_CONSUMER_ERROR_LEN: usize = 512;
 
 /// Outcome of a failed invocation.
+///
+/// Sealed `#[non_exhaustive]`: `boatramp-handlers` is a published crate and this enum is re-exported
+/// from its root, so a new variant would otherwise be a breaking change for every downstream match.
+/// Adding `CommitFailed` was already the one such break, so the seal lands with it — every future
+/// variant is now additive. Downstream (cross-crate) exhaustive matches must carry a wildcard `_ =>`
+/// arm mapping an unknown variant to a SAFE 500-class / generic-error outcome (never a silent success).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum HandlerError {
     /// The component could not be compiled/instantiated.
     #[error("component compile error: {0}")]
@@ -445,6 +467,16 @@ pub enum HandlerError {
     /// The guest returned without producing a response.
     #[error("handler produced no response")]
     NoResponse,
+    /// A per-invocation SQL transaction that we intended to COMMIT (the guest handled the invocation
+    /// cleanly) **failed at commit** — the invocation's writes were LOST. A distinct data-integrity
+    /// terminal outcome, never folded into the opaque [`Trap`](Self::Trap) / [`Internal`](Self::Internal)
+    /// 500-class, so an operator can tell a lost write apart from a crash: on the consumer / session /
+    /// tcp lanes this fails the invocation (the message / inbound work redelivers), and on every lane
+    /// the per-component `commit_failed` stat + an `ERROR` log fire. The carried string is the
+    /// host-formatted commit error (never guest text). (The `wasi:http` lane cannot surface this as a
+    /// status — its response head is already produced via the out-param — so it logs + meters only.)
+    #[error("sql commit failed after a clean handler return (writes were not persisted): {0}")]
+    CommitFailed(String),
     /// An internal engine error.
     #[error("handler engine error: {0}")]
     Internal(String),
@@ -460,9 +492,38 @@ impl From<wasmtime::Error> for HandlerError {
     }
 }
 
+/// Embedder-supplied host interfaces for the **host-world lane** (U7). An embedder that runs a
+/// component of a world boatramp does not itself define — e.g. uchron's cells, which import
+/// `uchron:engine/engine` and export `run` — registers its own host interfaces on the lane's linker
+/// through this trait, set once on the engine via
+/// [`HandlerEngine::with_host_interfaces`](HandlerEngine::with_host_interfaces).
+///
+/// [`add_to_linker`](Self::add_to_linker) runs **host-side**, on the lane's own linker — a fresh
+/// linker that offers `wasi:io` and boatramp's grantable capability bindings and **nothing else of
+/// WASI** (no clocks / random / sockets / cli / filesystem / http; see
+/// [`build_world_linker`](HandlerEngine::build_world_linker)). The embedder reaches its own
+/// per-invocation state through [`HostState::embedder_state`]: `call_export` moves a
+/// `Box<dyn Any + Send>` into a fresh store per call, and the host functions the embedder registers
+/// downcast it. The slot is per-store, so no embedder state is shared or reused across invocations.
+///
+/// Generic plumbing: the trait carries no uchron (or any embedder) semantics; it is purely "the
+/// embedder names the extra host imports its world needs".
+pub trait HostInterfaces: Send + Sync {
+    /// Register the embedder's host interfaces on the world lane's `linker`. Called once per
+    /// compiled world component (at `instantiate_pre` time), exactly as boatramp's own
+    /// `bindings::*::add_to_linker` are. Inside a registered host function, reach per-invocation
+    /// embedder state with [`HostState::embedder_state`].
+    fn add_to_linker(&self, linker: &mut Linker<HostState>) -> wasmtime::Result<()>;
+}
+
 /// Per-store host state: the WASI + WASI-HTTP contexts, the resource table, the
 /// memory limiter, and the per-site capability bindings (kv/blob/sql) this
 /// invocation was granted.
+///
+/// `pub` for the **host-world lane** (U7): an embedder's [`HostInterfaces::add_to_linker`] names
+/// `Linker<HostState>` to register its host interfaces, and its host functions call
+/// [`embedder_state`](Self::embedder_state) to reach the per-invocation slot. All fields stay
+/// private — the embedder touches only the slot, never boatramp's internal state.
 /// Wraps [`StoreLimits`] to *observe* a denied linear-memory growth, so a guest that traps after
 /// exhausting its (lane ∧ component) memory budget is classified as [`HandlerError::OutOfMemory`]
 /// rather than an opaque `trap`. It changes NO policy: every decision is forwarded to the inner
@@ -522,12 +583,20 @@ impl wasmtime::ResourceLimiter for MemLimiter {
     }
 }
 
-struct HostState {
+pub struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     limits: MemLimiter,
     bindings: Bindings,
+    /// The **host-world lane**'s per-invocation embedder slot (U7): the `Box<dyn Any + Send>` that
+    /// [`HandlerEngine::call_export`] moves into this store for one call. The embedder's host
+    /// functions (registered via [`HostInterfaces::add_to_linker`]) downcast it through
+    /// [`embedder_state`](Self::embedder_state). `None` on every non-world store (request / consumer /
+    /// session / tcp-connection), which never reaches it — only the world linker links the embedder's
+    /// interfaces. Lives and dies with the store, so it is isolated per invocation: a fresh store per
+    /// `call_export` means no cross-invocation leak or reuse of embedder state.
+    embedder: Option<Box<dyn Any + Send>>,
     /// This invocation's guest-egress policy, carried as the `wasi:http` [`WasiHttpHooks`] so the
     /// SSRF guard + self-egress-depth cap + dev-posture extra-CA send run on every guest outbound
     /// request. (wasmtime 49 moved the outbound-send override off `WasiHttpView::send_request` onto
@@ -539,6 +608,12 @@ struct HostState {
     /// new posture knob; `false` is the deny-by-default.
     #[cfg(feature = "tcp-egress")]
     tcp_egress_enabled: bool,
+    /// Whether this invocation's guest may dial a **runtime-resolved host** validated against its
+    /// per-component `dynamic_egress_hosts` allowlist via `tcp-egress` `connect-tls` (BR-REQ-2, copied
+    /// from the engine's `allow_dynamic_egress` posture — the `allow_guest_dynamic_egress` flag).
+    /// `false` is the deny-by-default. INDEPENDENT of `tcp_egress_enabled` (the static IP path).
+    #[cfg(feature = "tcp-egress")]
+    dynamic_egress_enabled: bool,
     /// Per-dial CONNECT timeout for `tcp-egress` (copied from the engine).
     #[cfg(feature = "tcp-egress")]
     tcp_egress_connect_timeout: Duration,
@@ -565,6 +640,25 @@ struct HostState {
     /// under its egress posture (cap-req #24 WS3).
     #[cfg(feature = "dns-publish")]
     dns_publish_enabled: bool,
+    /// Whether this invocation's guest may SELF-REGISTER its OWN workload's egress overlay through the
+    /// `egress-register` capability (copied from the engine's `allow_egress_register` posture — the
+    /// `allow_guest_egress_register` flag, PLAN-egress-runtime-authz #12 Surface 2). `false` is the
+    /// deny-by-default; the binding fail-closes every `set-egress` to `access-denied` when off.
+    #[cfg(feature = "egress-register")]
+    egress_register_enabled: bool,
+    /// Whether this invocation's guest may create / emit-to / attach-to / cancel a durable RUN through
+    /// the `run` capability (copied from the engine's `allow_run_streaming` posture — the
+    /// `allow_guest_run_streaming` flag, PLAN-run-streaming P1). `false` is the deny-by-default; the
+    /// binding fail-closes every run op to `access-denied` when off.
+    #[cfg(feature = "run-streaming")]
+    run_streaming_enabled: bool,
+    /// Whether this invocation's guest may register/route a RUNTIME, host-sealed, per-tenant DNS-write
+    /// credential (copied from the engine's `allow_dynamic_dns_publish` posture — the
+    /// `allow_guest_dynamic_dns_publish` flag, cap-req #31). `false` is the deny-by-default; the binding
+    /// fail-closes every `register`/`unregister` to `access-denied` and routes no record to a runtime
+    /// credential when off. INDEPENDENT of `dns_publish_enabled`.
+    #[cfg(feature = "dns-publish")]
+    dynamic_dns_publish_enabled: bool,
     /// The sub-zone `NS` delegation posture for this invocation (Security review MEDIUM-3), copied from
     /// the engine's `dns_publish_ns` — the `guest_dns_publish_ns` knob. Gates a (non-apex) `NS` write
     /// only: `None` refuses it, `Allowlist` holds the NS target to the per-grant `dns_publish_ns_targets`
@@ -603,6 +697,32 @@ impl HostState {
     /// drive task and so cannot be read back directly after the trap.
     fn oom_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.limits.oom)
+    }
+
+    /// The **host-world lane**'s per-invocation embedder slot (U7), for an embedder's host function
+    /// to downcast to its own per-call state. [`HandlerEngine::call_export`] always sets it on a
+    /// world store before the guest runs, so it is `Some` wherever the embedder's interfaces are
+    /// reachable; the `expect` is an engine invariant (the embedder's interfaces are linked **only**
+    /// on the world lane, whose store this method is reached through), never guest-triggerable.
+    ///
+    /// The infallible `&mut (dyn Any + Send)` is deliberate (Security review F5): returning a
+    /// `Result`/`Option` here would push an impossible-case branch into every embedder host function
+    /// for a condition that cannot occur, so the invariant is enforced by construction, not the type.
+    pub fn embedder_state(&mut self) -> &mut (dyn Any + Send) {
+        self.embedder
+            .as_deref_mut()
+            .expect("embedder slot is set by call_export on every host-world-lane store")
+    }
+}
+
+impl wasmtime_wasi_io::IoView for HostState {
+    /// The resource table backing `wasi:io` on the host-world lane. This is the **same** table
+    /// `wasmtime_wasi`'s `WasiView` exposes (`ctx().table`), so the `input-stream` / `output-stream`
+    /// resources the boatramp bindings (blob/invoke) push are the exact type the lane's `wasi:io`
+    /// host expects. Lets [`wasmtime_wasi_io::add_to_linker_async`] add `wasi:io` **alone**, without
+    /// `wasmtime_wasi`'s clocks / random / sockets / cli / filesystem.
+    fn table(&mut self) -> &mut ResourceTable {
+        &mut self.table
     }
 }
 
@@ -1136,6 +1256,127 @@ async fn tcp_egress_allowed(allowlist: &[String], addr: SocketAddr) -> bool {
     false
 }
 
+/// Whether the guest-SUPPLIED hostname `host` (+ `port`) is authorized by the per-component **dynamic
+/// egress host allowlist** (`dynamic_egress_hosts`, BR-REQ-2 — the dynamic-allowlisted-egress
+/// capability). Unlike [`tcp_egress_allowed`] — which matches a RESOLVED peer IP against the static
+/// deploy-time `egress_allowlist` — this matches the NAME the guest asked to reach against
+/// operator-authored `host-glob:port` entries, so a per-tenant host NOT known at deploy (e.g. an Okta
+/// org subdomain resolved at runtime from the guest's own per-tenant config) can be reached without
+/// widening the IP list.
+///
+/// Each entry is `<host-glob>:<port>`; the port must agree and the host-glob is matched
+/// case-insensitively with the SAME semantics as `boatramp_types::gateway::gateway_host_matches` / the
+/// `dns-publish` zone matcher (exact, `*.suffix` = one label, `**.suffix` = any depth, bare `**` =
+/// anything — the last is an operator footgun, as broad as plain `wasi:http` egress). Re-implemented
+/// here because `boatramp-handlers` does not depend on `boatramp-types`.
+///
+/// **Empty allowlist ⇒ `false`** (deny-all, fail-closed). A malformed entry (no `:port`, non-numeric
+/// port) simply never matches here — nothing default-opens; such an entry is ALSO rejected loudly at
+/// deploy by the matching lint `boatramp_types::config::validate_dynamic_egress_entry` (the two MUST
+/// agree on `host-glob:port` syntax — that lint rejects exactly the shapes this matcher silently
+/// drops). This answers ONLY the name-membership question; the caller ([`resolve_and_gate_tcp_egress`])
+/// still applies the `is_global_ip` SSRF floor
+/// to every RESOLVED address and the one-shot DNS-rebind choke (resolve once, connect to a pinned
+/// address). An IP-literal `host` is deliberately NOT matched here (it has no name to glob — that is
+/// the static [`tcp_egress_allowed`] path's concern), so the dynamic list can never widen reach to a
+/// raw IP.
+fn dynamic_egress_host_allowed(dynamic_hosts: &[String], host: &str, port: u16) -> bool {
+    // An IP literal never name-matches (names only; brackets tolerated on an IPv6 literal).
+    let host_raw = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host_raw.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let host_norm = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_norm.is_empty() {
+        return false;
+    }
+    for entry in dynamic_hosts {
+        // Split the REQUIRED trailing `:<port>` on the LAST colon. A host-glob carries no colon, but
+        // split-on-last is robust; a missing / non-numeric port is malformed ⇒ never matches.
+        let Some((glob, port_s)) = entry.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(entry_port) = port_s.trim().parse::<u16>() else {
+            continue;
+        };
+        if entry_port != port {
+            continue;
+        }
+        if dynamic_egress_host_matches(glob, &host_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Host-glob match for [`dynamic_egress_host_allowed`]. Semantics match
+/// `boatramp_types::gateway::gateway_host_matches` (case-insensitive; `*.sfx` is a single label,
+/// `**.sfx` any depth incl. the apex, bare `**` anything). `host` MUST already be normalized
+/// (lowercased, no trailing dot, no brackets) by the caller — the matcher does NOT re-normalize it,
+/// so the string authorized here is byte-identical to the name the caller resolves + dials (it never
+/// authorizes a normalized *copy* of a different raw name); only the operator-configured `glob` is
+/// normalized (case + surrounding whitespace).
+fn dynamic_egress_host_matches(glob: &str, host: &str) -> bool {
+    let glob = glob.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if glob == "**" {
+        return true;
+    }
+    if let Some(suffix) = glob.strip_prefix("**.") {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    if let Some(suffix) = glob.strip_prefix("*.") {
+        return match host.strip_suffix(&format!(".{suffix}")) {
+            Some(label) => !label.is_empty() && !label.contains('.'),
+            None => false,
+        };
+    }
+    glob == host
+}
+
+/// The RUNTIME-host leg of the `tcp-egress` gate (BR-REQ-2): whether a resolved candidate `addr`,
+/// reached via a `connect-tls` dial to a guest-supplied hostname that already matched the
+/// per-component `dynamic_egress_hosts` allowlist (`name_allowlisted`), is permitted. Mirrors
+/// [`tcp_connect_decision`]'s structure for the STATIC IP path, but keyed on the DYNAMIC posture +
+/// the pre-computed name match rather than the IP-allowlist:
+/// 1. **posture** — `dynamic_posture` is on (`allow_guest_dynamic_egress`).
+/// 2. **SSRF floor** — the peer is globally routable unless `allow_private` is separately on (the
+///    SAME `is_global_ip` predicate the static path + `wasi:http` egress use — one SSRF source of
+///    truth, never forked).
+/// 3. **name-allowlist** — the guest-supplied hostname matched a `dynamic_egress_hosts` glob.
+///
+/// connect-only is implicit: this is only ever evaluated for a `connect-tls` candidate (the dynamic
+/// path is NEVER consulted on the `connect-plaintext` dial, so the capability is HTTPS-only). The
+/// `tcpegress_mutation()` seam (test/`tcpegress-gate-mutation` only) neuters exactly one check so the
+/// CI gate proves each is load-bearing: `drop_dynamic_posture` ignores (1), `admit_unallowlisted_dynamic`
+/// bypasses (3); a shipped build evaluates all three (the SSRF floor is gate-proven by `is_global_ip`'s
+/// own tests, so it carries no mutation here).
+fn dynamic_connect_decision(
+    addr: SocketAddr,
+    allow_private: bool,
+    dynamic_posture: bool,
+    name_allowlisted: bool,
+) -> bool {
+    let mutation = tcpegress_mutation();
+    let mutating = |m: &str| mutation.as_deref() == Some(m);
+
+    // (1) Dynamic posture gate.
+    if !dynamic_posture && !mutating("drop_dynamic_posture") {
+        return false;
+    }
+    // (2) SSRF floor (shared predicate — same `is_global_ip` as the static path + `wasi:http` egress).
+    if !allow_private && !boatramp_core::access::is_global_ip(addr.ip()) {
+        return false;
+    }
+    // (3) Dynamic name-allowlist membership.
+    if mutating("admit_unallowlisted_dynamic") {
+        return true;
+    }
+    name_allowlisted
+}
+
 /// The full outbound-TCP connect authorization decision (`PLAN-handler-tcp-egress`): the single pure
 /// predicate the installed `socket_addr_check` closure ([`HandlerEngine::new_store`]) calls, so the
 /// TESTED code is the ENFORCED code. Returns `true` (permit) only when ALL hold:
@@ -1165,7 +1406,8 @@ fn installs_guest_socket_check(
 }
 
 /// The `tcpegress_mutation()` seam (test/`tcpegress-gate-mutation` only) neuters exactly one check at
-/// a time so the CI gate proves each is load-bearing; a shipped build evaluates all four.
+/// a time so the CI gate proves each is load-bearing; a shipped build evaluates all four. This is the
+/// STATIC IP-allowlist leg; the runtime-host leg is [`dynamic_connect_decision`] (BR-REQ-2).
 async fn tcp_connect_decision(
     use_: SocketAddrUse,
     addr: SocketAddr,
@@ -1247,6 +1489,8 @@ pub(crate) async fn resolve_and_gate_tcp_egress(
     allowlist: &[String],
     allow_private: bool,
     posture_tcp_egress: bool,
+    dynamic_hosts: &[String],
+    dynamic_posture: bool,
 ) -> Result<Vec<SocketAddr>, TcpEgressResolveError> {
     // ONE resolution. An IP-literal `host` "resolves" to itself synchronously (no network lookup);
     // everything else does a real DNS query. Either way, `addrs` is the FINAL, fixed candidate set —
@@ -1258,17 +1502,28 @@ pub(crate) async fn resolve_and_gate_tcp_egress(
     if addrs.is_empty() {
         return Err(TcpEgressResolveError::DnsFailure);
     }
+    // The runtime-host NAME authorization (BR-REQ-2) is decided ONCE on the guest-supplied hostname —
+    // the SSRF floor + the rebind choke below still apply per RESOLVED candidate, so this only ever
+    // widens WHICH names are eligible, never which IPs bypass the floor. An IP-literal host never
+    // name-matches (see `dynamic_egress_host_allowed`).
+    let name_allowlisted = dynamic_egress_host_allowed(dynamic_hosts, host, port);
     let mut checked = Vec::with_capacity(addrs.len());
     for addr in addrs {
-        if tcp_connect_decision(
+        // A candidate is admitted by EITHER the STATIC IP path (posture + IP-allowlist) OR the DYNAMIC
+        // runtime-host path (dynamic posture + the name match) — both independently connect-only (only
+        // `TcpConnect` candidates reach here) and SSRF-floored by the SAME `is_global_ip`. Fail-closed:
+        // with both postures off / both allowlists empty, neither admits ⇒ deny-all.
+        let static_ok = tcp_connect_decision(
             SocketAddrUse::TcpConnect,
             addr,
             allowlist,
             allow_private,
             posture_tcp_egress,
         )
-        .await
-        {
+        .await;
+        let dynamic_ok =
+            dynamic_connect_decision(addr, allow_private, dynamic_posture, name_allowlisted);
+        if static_ok || dynamic_ok {
             checked.push(addr);
         }
     }
@@ -1295,10 +1550,13 @@ fn lane_gate_mutation() -> Option<String> {
 
 /// The active TCP-egress gate mutation (`PLAN-handler-tcp-egress` TE-3 anti-hollow gate), or `None`.
 /// Present ONLY under `cfg(test)` (the in-crate gate) or the `tcpegress-gate-mutation` feature; a
-/// shipped build has neither, so [`tcp_connect_decision`]'s three security checks are unconditional
-/// and this is a dead `None`. Each recognized value neuters ONE check so the CI gate can prove it
-/// goes RED: `admit_unallowlisted` (bypass the allowlist), `admit_bind_listen` (drop connect-only),
-/// `drop_posture` (ignore the posture gate). NOT a backdoor — it only reads a test env var.
+/// shipped build has neither, so [`tcp_connect_decision`]'s AND [`dynamic_connect_decision`]'s
+/// security checks are unconditional and this is a dead `None`. Each recognized value neuters ONE
+/// check so the CI gate can prove it goes RED: STATIC IP path — `admit_unallowlisted` (bypass the
+/// allowlist), `admit_bind_listen` (drop connect-only), `drop_posture` (ignore the posture gate);
+/// DYNAMIC runtime-host path (BR-REQ-2) — `drop_dynamic_posture` (ignore the dynamic posture),
+/// `admit_unallowlisted_dynamic` (bypass the hostname allowlist). NOT a backdoor — it only reads a
+/// test env var.
 #[cfg(any(test, feature = "tcpegress-gate-mutation"))]
 fn tcpegress_mutation() -> Option<String> {
     std::env::var("BOATRAMP_TCPEGRESS_MUTATION").ok()
@@ -1714,6 +1972,14 @@ pub struct HandlerEngine {
     /// with no `max_concurrency` never enters it and shares the async lane budget exactly as before.
     #[cfg(feature = "messaging")]
     consumer_gates: ConsumerGates,
+    /// Wall-clock BACKSTOP floor (ms) for a consumer invocation (consumer-drain isolation). Seeds the
+    /// `max(2 × timeout_ms, this)` cap `dispatch_message` wraps the guest invoke in, so a guest hung
+    /// in a never-returning host call (which neither the epoch nor fuel can interrupt) can't wedge the
+    /// single inline drain loop. Defaults to [`CONSUMER_INVOKE_BACKSTOP_FLOOR_MS`]; overridable per
+    /// node via [`with_consumer_invoke_backstop_floor_ms`](Self::with_consumer_invoke_backstop_floor_ms)
+    /// so a test can drive the backstop to fire in well under a second.
+    #[cfg(feature = "messaging")]
+    consumer_invoke_backstop_floor_ms: u64,
     /// Per-component serve-path ADMISSION gates (image-serve-latency Ask B), keyed by component blob
     /// hash. Resolved by [`serve_admission`](Self::serve_admission) and acquired by the request
     /// dispatch BEFORE `build_bindings`, so a burst to one component (a gallery firing ~48 `/img`
@@ -1759,6 +2025,15 @@ pub struct HandlerEngine {
     /// refused regardless of the per-handler allowlist. `true` installs the connect-only,
     /// allowlist-gated, SSRF-floored check. Never affects `wasi:http` egress (its own gate).
     allow_tcp_egress: bool,
+    /// Whether a guest's host-mediated `tcp-egress` dial may reach a **runtime-resolved host**
+    /// validated against its per-component `dynamic_egress_hosts` allowlist (BR-REQ-2, the operator
+    /// posture's `allow_guest_dynamic_egress`). `false` (the default) makes the runtime-host path
+    /// deny-all (a `connect-tls` whose host is NOT in the static `egress_allowlist` is refused). `true`
+    /// lets a `connect-tls` dial whose guest-supplied HOSTNAME matches a `dynamic_egress_hosts` glob
+    /// through — still HTTPS-only (the implicit-TLS dial only), SSRF-floored, and DNS-rebind-choked.
+    /// INDEPENDENT of [`allow_tcp_egress`](Self::allow_tcp_egress) (a fleet may enable the
+    /// hostname-allowlisted dynamic path while keeping the raw-IP static path off).
+    allow_dynamic_egress: bool,
     /// Whether the node posture allows host-owned inbound-TCP **listeners** to dispatch to a guest
     /// (`allow_guest_tcp_listener`, off under multi-tenant) — PLAN-handler-tcp-inbound. `false` (the
     /// default) makes [`dispatch_tcp_connection`](Self::dispatch_tcp_connection) refuse before it ever
@@ -1799,6 +2074,31 @@ pub struct HandlerEngine {
     /// knobs — DNS write is a distinct authority gated separately.
     #[cfg_attr(not(feature = "dns-publish"), allow(dead_code))]
     allow_dns_publish: bool,
+    /// Whether the node posture allows a guest to SELF-REGISTER its OWN workload's egress overlay via
+    /// the `egress-register` capability (`allow_guest_egress_register`, OFF by default in every profile)
+    /// — PLAN-egress-runtime-authz #12 Surface 2. `false` (the default) fail-closes every `set-egress`
+    /// to `access-denied` regardless of grant; `true` lets a granted component replace-set its OWN
+    /// workload's overlay (still host-scoped to its baked key + register-time validated). Any single
+    /// wiring omission fails CLOSED.
+    #[cfg_attr(not(feature = "egress-register"), allow(dead_code))]
+    allow_egress_register: bool,
+    /// Whether the node posture allows a guest to use the `run` capability — create / emit-to /
+    /// attach-to / cancel a durable RUN (`allow_guest_run_streaming`, OFF by default in every profile)
+    /// — PLAN-run-streaming P1. `false` (the default) fail-closes every run op to `access-denied`
+    /// regardless of grant; `true` lets a granted component drive runs (still tenancy-fenced by the
+    /// host-baked `(project, tenant)` scope). Any single wiring omission fails CLOSED.
+    #[cfg_attr(not(feature = "run-streaming"), allow(dead_code))]
+    allow_run_streaming: bool,
+    /// Whether the node posture allows a guest to register a RUNTIME, host-sealed, per-tenant DNS-write
+    /// credential and route writes through it (`allow_guest_dynamic_dns_publish`, cap-req #31) — the
+    /// dynamic analogue of the operator serve-static `dns_providers` registry. OFF under multi-tenant
+    /// (operator opts in), ON under single-tenant/dev. INDEPENDENT of
+    /// [`allow_dns_publish`](Self::allow_dns_publish) (which gates the operator serve-static path): with
+    /// this off, every `register`/`unregister` is `access-denied` and no record routes to a runtime
+    /// credential (records fall through to the operator path). Seeded into each new store and read by the
+    /// `DnsPublishHost` gate.
+    #[cfg_attr(not(feature = "dns-publish"), allow(dead_code))]
+    allow_dynamic_dns_publish: bool,
     /// The node posture governing a guest's **sub-zone `NS` delegation** via `dns-publish` (Security
     /// review MEDIUM-3, cap-req #24): `None` (refuse all sub-zone NS — the fail-closed default),
     /// `Allowlist` (only an NS target on the per-grant `dns_publish_ns_targets` allowlist, empty ⇒
@@ -1812,6 +2112,21 @@ pub struct HandlerEngine {
     /// [`DEFAULT_DNS_PUBLISH_BUDGET`].
     #[cfg_attr(not(feature = "dns-publish"), allow(dead_code))]
     dns_publish_budget_default: u32,
+    /// Compile cache for the **host-world lane** (U7) — components of an embedder-named world
+    /// (`run` export + embedder imports), a different world than the request `ProxyPre` / consumer /
+    /// session caches. Keyed by component blob hash, holds the generic
+    /// [`InstancePre`](wasmtime::component::InstancePre) (no typed `bindgen!` wrapper, since the world
+    /// is the embedder's). [`call_export`](Self::call_export) looks an entry up here, so a component
+    /// must first be made resident via
+    /// [`precompile_and_serialize_world`](Self::precompile_and_serialize_world) or
+    /// [`hydrate_world_artifact`](Self::hydrate_world_artifact).
+    world_cache: Mutex<LruCache<String, InstancePre<HostState>>>,
+    /// The embedder's host interfaces for the world lane (U7), or `None`. Set once via
+    /// [`with_host_interfaces`](Self::with_host_interfaces); linked onto the world linker **only**
+    /// (never the request/consumer/session linkers), so the request lane is byte-for-byte unchanged.
+    /// `None` ⇒ the world linker offers only `wasi:io` + boatramp's bindings, so a component importing
+    /// an embedder interface fails to link (a clear missing-import compile error).
+    host_interfaces: Option<Arc<dyn HostInterfaces>>,
     epoch_ticker: tokio::task::JoinHandle<()>,
 }
 
@@ -2012,6 +2327,8 @@ impl HandlerEngine {
             consumer_cache: Mutex::new(LruCache::new(capacity)),
             #[cfg(feature = "messaging")]
             consumer_gates: ConsumerGates::default(),
+            #[cfg(feature = "messaging")]
+            consumer_invoke_backstop_floor_ms: CONSUMER_INVOKE_BACKSTOP_FLOOR_MS,
             request_gates: KeyedSemaphores::default(),
             #[cfg(feature = "session")]
             session_cache: Mutex::new(LruCache::new(capacity)),
@@ -2066,6 +2383,9 @@ impl HandlerEngine {
             // Deny-by-default: the socket host stays deny-all until an operator opts the posture in
             // via `with_tcp_egress`. A node that never calls it can never grant outbound TCP.
             allow_tcp_egress: false,
+            // Deny-by-default (BR-REQ-2): the runtime-resolved-host dial path stays deny-all until an
+            // operator opts the posture in via `with_dynamic_egress`.
+            allow_dynamic_egress: false,
             // Deny-by-default: inbound listeners dispatch only once an operator opts the posture in via
             // `with_tcp_listener`. A node that never calls it can never dispatch a listener connection.
             allow_tcp_listener: false,
@@ -2077,10 +2397,23 @@ impl HandlerEngine {
             // Deny-by-default: DNS write is off until an operator opts the posture in via
             // `with_dns_publish`. A node that never calls it can never let a guest mutate DNS.
             allow_dns_publish: false,
+            allow_egress_register: false,
+            // Deny-by-default: the `run` capability is off until an operator opts the posture in via
+            // `with_run_streaming`. A node that never calls it can never let a guest drive a run.
+            allow_run_streaming: false,
+            // Deny-by-default: the runtime per-tenant DNS-credential path (cap-req #31) is off until an
+            // operator opts the posture in via `with_dynamic_dns_publish`.
+            allow_dynamic_dns_publish: false,
             // Fail-closed default: no sub-zone NS delegation until an operator sets the posture via
             // `with_dns_publish_ns` (MEDIUM-3).
             dns_publish_ns: GuestDnsPublishNs::None,
             dns_publish_budget_default: DEFAULT_DNS_PUBLISH_BUDGET,
+            // The host-world lane (U7) shares the same cache sizing as the request/consumer/session
+            // caches; empty + inert until an embedder precompiles/hydrates a world component.
+            world_cache: Mutex::new(LruCache::new(capacity)),
+            // No embedder by default — the world lane offers only wasi:io + boatramp bindings until a
+            // caller opts in via `with_host_interfaces`. An engine built without it behaves as before.
+            host_interfaces: None,
             limits,
             epoch_ticker,
         })
@@ -2120,6 +2453,20 @@ impl HandlerEngine {
     #[must_use]
     pub fn with_streaming_idle_ms(mut self, idle_ms: u64) -> Self {
         self.streaming_idle_ms = idle_ms.max(1_000);
+        self
+    }
+
+    /// Set the consumer-invoke **backstop floor** (ms) — the `this` in the `max(2 × timeout_ms, this)`
+    /// wall-clock cap [`dispatch_message`](Self::dispatch_message) wraps the guest invoke in
+    /// (consumer-drain isolation). The floor keeps the backstop clear of a short default budget so it
+    /// only ever fires on a true host-call hang, never a within-budget invocation (the epoch kills an
+    /// ordinary wasm overrun first). Defaults to [`CONSUMER_INVOKE_BACKSTOP_FLOOR_MS`] (60 s); a test
+    /// drops it to a few hundred ms (paired with a short `timeout_ms`) so a hung consumer is backstopped
+    /// in well under a second. Floored at 100 ms so a fat-fingered `0` can't collapse the headroom.
+    #[cfg(feature = "messaging")]
+    #[must_use]
+    pub fn with_consumer_invoke_backstop_floor_ms(mut self, floor_ms: u64) -> Self {
+        self.consumer_invoke_backstop_floor_ms = floor_ms.max(100);
         self
     }
 
@@ -2251,6 +2598,257 @@ impl HandlerEngine {
         fp
     }
 
+    // ---- Host-world lane (U7) ---------------------------------------------------------------
+    //
+    // A generic lane for running a component of a world boatramp does not itself define: the
+    // embedder names the extra host imports its world needs (via `with_host_interfaces`), the lane
+    // links `wasi:io` + boatramp's grantable capabilities and nothing else of WASI
+    // (`build_world_linker`), and the embedder calls an export by name (`call_export`) under the
+    // engine's Limits/epoch/fuel with the per-invocation SQL session finalized commit-on-Ok /
+    // rollback-on-trap, exactly as the request lane. The compiled artifact serializes/hydrates and is
+    // partitioned by the SAME `artifact_fingerprint` as the request lane (one durable cache serves
+    // both), because `Component::serialize` is world-independent — it is the compiled component, and
+    // the engine fingerprint (codegen config) is what governs cross-node deserialize compatibility.
+
+    /// Set the embedder's host interfaces for the **host-world lane** (U7). Linked onto the world
+    /// linker ONLY (never the request/consumer/session linkers), so this cannot change the request
+    /// lane's behavior. Called once at engine build. Without it, the world lane still works for a
+    /// component that imports no embedder interface (it offers `wasi:io` + boatramp's capabilities),
+    /// but a component importing one fails to link with a clear missing-import error.
+    ///
+    /// # Security — the component's declared world is NOT the security boundary
+    /// The world lane offers boatramp's FULL grantable capability set (the same set as the request
+    /// lane), each gated by the per-invocation grant it was given and the node posture. boatramp does
+    /// **no** validation that a component only imports the capabilities its honest WIT world declares,
+    /// so a crafted component can import ANY offered capability regardless of its advertised world. The
+    /// only thing that bounds the authority a world component can actually exercise is therefore (a)
+    /// the per-invocation [`Bindings`] the embedder passes to [`call_export`](Self::call_export), and
+    /// (b) the engine's node posture. **The embedder MUST pass a MINIMAL `Bindings` per invocation** —
+    /// grant only the capabilities that invocation legitimately needs — because an ungranted capability
+    /// fails `access-denied` but a granted one is reachable whether or not the component's world
+    /// mentions it.
+    #[must_use]
+    pub fn with_host_interfaces(mut self, host_interfaces: Arc<dyn HostInterfaces>) -> Self {
+        self.host_interfaces = Some(host_interfaces);
+        self
+    }
+
+    /// Compile a **world-lane** component (`hash`) into a reusable generic
+    /// [`InstancePre`](wasmtime::component::InstancePre) through [`build_world_linker`], caching it in
+    /// the world cache. The world-lane analog of [`compile`](Self::compile)/[`proxy_pre`](Self::proxy_pre),
+    /// but there is no typed `bindgen!` wrapper (the world is the embedder's) — the pre is instantiated
+    /// and the export looked up by name in [`call_export`](Self::call_export).
+    fn compile_world(&self, wasm: &[u8]) -> Result<InstancePre<HostState>, HandlerError> {
+        let component = Component::from_binary(&self.engine, wasm)
+            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+        self.build_world_linker()?
+            .instantiate_pre(&component)
+            .map_err(|err| HandlerError::Compile(err.to_string()))
+    }
+
+    /// Compile a world-lane component (`hash`) and warm the world cache, WITHOUT producing a
+    /// serialized artifact — the world-lane analog of [`precompile`](Self::precompile), for an
+    /// embedder that compiles from source locally and does not need the portable AOT bytes. A
+    /// subsequent [`call_export`](Self::call_export) then hits the warm cache. The deterministic world
+    /// posture is applied here, so a nondeterministic-import component is refused at this step.
+    pub fn precompile_world(&self, hash: &str, wasm: &[u8]) -> Result<(), HandlerError> {
+        let pre = self.compile_world(wasm)?;
+        cache_insert_evicted(&self.world_cache, hash, pre);
+        Ok(())
+    }
+
+    /// Compile a world-lane component once, warm the world cache, AND return the portable
+    /// **serialized artifact** for cross-node upload — the world-lane analog of
+    /// [`precompile_and_serialize_request`](Self::precompile_and_serialize_request). The returned
+    /// bytes are the wasmtime-serialized `Component` (the caller frames + MACs them before storing;
+    /// they are NOT self-authenticating), and they are partitioned by the SAME
+    /// [`artifact_fingerprint`](Self::artifact_fingerprint) as a request artifact (serialize is
+    /// world-independent). The link step applies the deterministic world posture, so a component that
+    /// imports a nondeterministic WASI interface (clocks/random/sockets/filesystem/http) fails HERE
+    /// with a clear missing-import compile error, never at call time.
+    pub fn precompile_and_serialize_world(
+        &self,
+        hash: &str,
+        wasm: &[u8],
+    ) -> Result<Vec<u8>, HandlerError> {
+        let component = Component::from_binary(&self.engine, wasm)
+            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+        let artifact = component
+            .serialize()
+            .map_err(|err| HandlerError::Compile(format!("serialize component: {err}")))?;
+        let pre = self
+            .build_world_linker()?
+            .instantiate_pre(&component)
+            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+        cache_insert_evicted(&self.world_cache, hash, pre);
+        Ok(artifact)
+    }
+
+    /// Hydrate a **MAC-verified** serialized world-lane artifact into the world cache, skipping
+    /// cranelift — the world-lane analog of [`hydrate_request_artifact`](Self::hydrate_request_artifact).
+    ///
+    /// # Security
+    /// `artifact` MUST already have been integrity-verified by the caller (the same cluster-keyed AOT
+    /// MAC the request lane uses). `Component::deserialize` loads EXECUTABLE native code and is only
+    /// lightly validated — passing unverified bytes here is arbitrary code execution. A deserialize
+    /// error returns `Err` so the caller falls back to compile-from-source. The posture is applied at
+    /// the link step below exactly as for a from-source compile.
+    pub fn hydrate_world_artifact(&self, hash: &str, artifact: &[u8]) -> Result<(), HandlerError> {
+        // SAFETY: the caller has verified the cluster AOT MAC over exactly these bytes (the same
+        // contract as `hydrate_request_artifact`); a tampered/foreign blob never reaches here.
+        let component = unsafe { Component::deserialize(&self.engine, artifact) }
+            .map_err(|err| HandlerError::Compile(format!("deserialize AOT artifact: {err}")))?;
+        let pre = self
+            .build_world_linker()?
+            .instantiate_pre(&component)
+            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+        cache_insert_evicted(&self.world_cache, hash, pre);
+        Ok(())
+    }
+
+    /// Whether a world-lane component (`hash`) is compiled + resident in the world cache (a
+    /// non-promoting peek). The caller can use this to decide whether a
+    /// [`call_export`](Self::call_export) will hit the cache.
+    pub fn world_component_warm(&self, hash: &str) -> bool {
+        self.world_cache.lock().unwrap().contains(hash)
+    }
+
+    /// Fold a per-invocation SQL `finalize(commit = true)` outcome into a **commit-on-success**
+    /// lane's result. A COMMIT that failed after a clean guest return means the invocation's writes
+    /// were LOST, so the invocation MUST fail — a consumer NACKs / redelivers, a session / tcp
+    /// handler fails — never be reported as done. `finalized` is exactly what
+    /// [`SqlSession::finalize`](crate::bindings::sql::SqlSession::finalize) returned (it has ALREADY
+    /// logged every commit/rollback error at `ERROR` with context); this only decides the invocation
+    /// OUTCOME and bumps the per-component `commit_failed` data-integrity metric. Shared by every
+    /// commit-on-success lane so a lost write is handled identically on all of them (the `wasi:http`
+    /// lane is the one exception — its response is already produced via the out-param, so it meters
+    /// the failure inline instead of returning it). A rollback outcome is never passed here: a failed
+    /// rollback is logged inside `finalize` and cannot change an already-failing invocation.
+    #[cfg(feature = "sql")]
+    fn commit_outcome(
+        &self,
+        hash: &str,
+        finalized: Result<(), boatramp_core::sql::SqlError>,
+    ) -> Result<(), HandlerError> {
+        match finalized {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.stats.record_commit_failed(hash);
+                Err(HandlerError::CommitFailed(err.to_string()))
+            }
+        }
+    }
+
+    /// Call a named export of a resident **world-lane** component (U7), under the engine's
+    /// `Limits` (linear-memory ceiling, epoch wall-clock timeout, CPU fuel) with the per-invocation
+    /// SQL session finalized the same way as the request lane: **commit on `Ok`, roll back on `Err`
+    /// or trap**. The component must already be resident (via
+    /// [`precompile_and_serialize_world`](Self::precompile_and_serialize_world) or
+    /// [`hydrate_world_artifact`](Self::hydrate_world_artifact)); an absent one is a clear error.
+    ///
+    /// `host_state` is moved into a FRESH store for this one call and exposed to the embedder's host
+    /// functions through [`HostState::embedder_state`]; it lives and dies with the store, so it is
+    /// isolated per invocation (no cross-call leak or reuse). `params` must match the export's
+    /// signature; the returned [`Val`](wasmtime::component::Val)s are the export's results.
+    ///
+    /// No lane concurrency permit is taken — the embedder decides when a world component fires (it
+    /// may already be inside an enclosing transaction), so acquiring a request/async permit here could
+    /// deadlock or wrongly bound it. The memory/epoch/fuel bounds still apply through `new_store`.
+    ///
+    /// # Per-call limits (`limits`)
+    /// `None` runs under the engine's sync `Limits` — the historical behavior. `Some(over)` is an
+    /// opt-in per-call override that may **tighten** below the engine default *or* **raise up to the
+    /// sync-lane ceiling**, but never beyond it: each field is floored to a sane minimum and then
+    /// clamped to the lane ceiling (`min(requested, lane_max)`), which is authoritative — a world
+    /// component can therefore never claim *more* memory/CPU/time than the operator's budget, only
+    /// the same or less. See [`world_call_limits`](Self::world_call_limits).
+    ///
+    /// # Security — `bindings` is the authority boundary
+    /// `bindings` is the ONLY per-invocation bound on the host authority this component can exercise
+    /// (together with the node posture): the lane offers boatramp's full capability set and does NOT
+    /// check that the component only imports what its declared world advertises, so pass a MINIMAL
+    /// `Bindings` granting only what this invocation legitimately needs. See
+    /// [`with_host_interfaces`](Self::with_host_interfaces) for the full rationale.
+    pub async fn call_export(
+        &self,
+        hash: &str,
+        bindings: Bindings,
+        host_state: Box<dyn Any + Send>,
+        export: &str,
+        params: &[Val],
+        limits: Option<Limits>,
+    ) -> Result<Vec<Val>, HandlerError> {
+        let pre = self
+            .world_cache
+            .lock()
+            .unwrap()
+            .get(hash)
+            .cloned()
+            .ok_or_else(|| {
+                HandlerError::Compile(format!(
+                    "world component `{hash}` not resident (precompile_and_serialize_world or \
+                     hydrate_world_artifact it first)"
+                ))
+            })?;
+        // The world lane runs under the request (`Sync`) ceiling for memory/epoch/fuel — "the same
+        // Limits as the request lane". `new_store` applies the linear-memory limiter, the epoch
+        // deadline, and the fuel budget; the SQL session is built from `bindings` exactly as a
+        // request's. A per-call `limits` override may tighten this (or raise it up to — never past —
+        // the lane ceiling); `None` is exactly the historical default.
+        let effective = self.world_call_limits(limits);
+        let mut store = self.new_store(bindings, effective);
+        // Move the embedder slot into THIS store so the embedder's host functions can downcast it.
+        // Per-store ⇒ per-invocation isolation (dropped with the store when the call returns).
+        store.data_mut().embedder = Some(host_state);
+        let instance = match pre.instantiate_async(&mut store).await {
+            Ok(instance) => instance,
+            Err(e) => {
+                // A component may call a host import (e.g. a `sql-query`) from a core `start` during
+                // instantiation and then trap. Finalize (roll back) the SQL session on this early
+                // return too, so such a transaction is EXPLICITLY rolled back — symmetric with the
+                // missing-export and post-call paths, never left to backend drop semantics.
+                let err = classify(&e, store.data().oom());
+                // A rollback failure here is logged inside `finalize`; the call already fails with
+                // `err`, so there is nothing more to decide (hence the explicit discard).
+                #[cfg(feature = "sql")]
+                let _ = store.data_mut().sql.finalize(false).await;
+                return Err(err);
+            }
+        };
+        let func = match instance.get_func(&mut store, export) {
+            Some(f) => f,
+            None => {
+                // Finalize (roll back) the SQL session even on a pre-call shape error, so a lazily
+                // begun transaction never dangles. A rollback failure is logged inside `finalize`;
+                // the call already fails, so the outcome is explicitly discarded here.
+                #[cfg(feature = "sql")]
+                let _ = store.data_mut().sql.finalize(false).await;
+                return Err(HandlerError::Compile(format!(
+                    "world component does not export `{export}`"
+                )));
+            }
+        };
+        // Size the results slice to the export's result arity (`call_async` requires an exact match);
+        // the placeholder values are overwritten by the call.
+        let result_arity = func.ty(&store).results().len();
+        let mut results = vec![Val::Bool(false); result_arity];
+        let call = func.call_async(&mut store, params, &mut results).await;
+        // Close the per-invocation SQL transaction: commit only on a clean return, roll back on a
+        // trap/timeout/fuel/oom — identical to the request and consumer lanes. The commit/rollback
+        // outcome is NEVER swallowed: `finalize` logs every failure, and a failed COMMIT on a clean
+        // return turns the call into `CommitFailed` (the writes were lost — don't report success).
+        #[cfg(feature = "sql")]
+        let finalized = store.data_mut().sql.finalize(call.is_ok()).await;
+        match call {
+            Ok(()) => {
+                #[cfg(feature = "sql")]
+                self.commit_outcome(hash, finalized)?;
+                Ok(results)
+            }
+            Err(trap) => Err(classify(&trap, store.data().oom())),
+        }
+    }
+
     /// Resolve the **per-consumer** concurrency gate (P2 resource isolation): the `Arc<Semaphore>`
     /// sized `min(cap, async-lane)` for consumer `key` (its stable identity site∥topic∥group), so a
     /// per-consumer cap can only narrow, never exceed the operator lane budget. Created on first use,
@@ -2338,6 +2936,20 @@ impl HandlerEngine {
         self
     }
 
+    /// Permit (or refuse) a guest's host-mediated `tcp-egress` dial to a **runtime-resolved host**
+    /// validated against its per-component `dynamic_egress_hosts` allowlist (BR-REQ-2, the operator
+    /// posture's `allow_guest_dynamic_egress`). Default (`false`, off under multi-tenant) keeps the
+    /// runtime-host path deny-all. When on, a `connect-tls` dial whose guest-supplied HOSTNAME matches
+    /// a `dynamic_egress_hosts` glob is admitted — HTTPS-only (the implicit-TLS dial only), still held
+    /// to the `is_global_ip` SSRF floor (unless `with_private_egress` is also on) and the one-shot
+    /// DNS-rebind choke. INDEPENDENT of [`with_tcp_egress`](Self::with_tcp_egress): this gates ONLY the
+    /// hostname-allowlisted runtime path, never the static IP `egress_allowlist` / raw `wasi:sockets`.
+    #[must_use]
+    pub fn with_dynamic_egress(mut self, allow: bool) -> Self {
+        self.allow_dynamic_egress = allow;
+        self
+    }
+
     /// Permit (or refuse) host-owned inbound-TCP **listeners** to dispatch an accepted connection to a
     /// guest — the operator posture's `allow_guest_tcp_listener` (PLAN-handler-tcp-inbound). Default
     /// (`false`, off under multi-tenant) makes [`dispatch_tcp_connection`](Self::dispatch_tcp_connection)
@@ -2409,6 +3021,51 @@ impl HandlerEngine {
     #[must_use]
     pub fn with_dns_publish(mut self, allow: bool) -> Self {
         self.allow_dns_publish = allow;
+        self
+    }
+
+    /// Permit (or refuse) a guest to SELF-REGISTER its OWN workload's egress overlay through the
+    /// `egress-register` capability — the operator posture's `allow_guest_egress_register`
+    /// (PLAN-egress-runtime-authz #12 Surface 2). Default (`false`, off in every profile) fail-closes
+    /// every `set-egress` to `access-denied` regardless of grant; `true` lets a granted component
+    /// replace-set its OWN workload's overlay (host-scoped to its baked key, register-time validated).
+    /// Writes the SAME overlay the control-plane `HandlerPolicy·Write` PUT edits. Any single wiring
+    /// omission fails CLOSED.
+    #[must_use]
+    pub fn with_egress_register(mut self, allow: bool) -> Self {
+        self.allow_egress_register = allow;
+        self
+    }
+
+    /// Permit (or refuse) a guest to use the `run` capability — create / emit-to / attach-to / cancel
+    /// a durable RUN — the operator posture's `allow_guest_run_streaming` (PLAN-run-streaming P1).
+    /// Default (`false`, off in every profile) fail-closes every run op to `access-denied` regardless
+    /// of grant; `true` lets a granted component drive runs (still tenancy-fenced by the host-baked
+    /// `(project, tenant)` scope). Any single wiring omission fails CLOSED.
+    #[must_use]
+    pub fn with_run_streaming(mut self, allow: bool) -> Self {
+        self.allow_run_streaming = allow;
+        self
+    }
+
+    /// Whether this engine's posture permits the `run` capability (the node's
+    /// `allow_guest_run_streaming` flag). Read by the HOST-side GraphQL run-attach subscription face
+    /// (PLAN-run-streaming P3), which attaches to a run by id WITHOUT linking a guest component, so it
+    /// cannot rely on the engine's per-invocation link gate and must consult the posture itself —
+    /// the SAME OFF-by-default gate the guest `run` binding fail-closes on.
+    #[must_use]
+    pub fn allow_run_streaming(&self) -> bool {
+        self.allow_run_streaming
+    }
+
+    /// Permit (or refuse) a guest to register a RUNTIME, host-sealed, per-tenant DNS-write credential
+    /// and route writes through it — the operator posture's `allow_guest_dynamic_dns_publish` (cap-req
+    /// #31). Default (`false`) makes every `register`/`unregister` `access-denied` and keeps every
+    /// record on the operator serve-static path. INDEPENDENT of
+    /// [`with_dns_publish`](Self::with_dns_publish). Any single wiring omission fails CLOSED.
+    #[must_use]
+    pub fn with_dynamic_dns_publish(mut self, allow: bool) -> Self {
+        self.allow_dynamic_dns_publish = allow;
         self
     }
 
@@ -2844,12 +3501,22 @@ impl HandlerEngine {
         // on drop, so a trap/early-return can't leak the count).
         let _cguard = self.stats.enter_component(hash);
         let consumer_pre = self.consumer_pre(hash, wasm)?;
-        let mut store = self.new_store(bindings, self.effective_limits(Lane::Async, limits));
+        let eff = self.effective_limits(Lane::Async, limits);
+        let mut store = self.new_store(bindings, eff);
         let instantiated_at = std::time::Instant::now();
-        let consumer = consumer_pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|e| classify(&e, store.data().oom()))?;
+        let consumer = match consumer_pre.instantiate_async(&mut store).await {
+            Ok(consumer) => consumer,
+            Err(e) => {
+                // A consumer may open a SQL transaction from a core `start` during instantiation and
+                // then trap. EXPLICITLY roll it back on this early return too (commit == false) —
+                // symmetric with `call_export` and the post-call path, never left to backend drop.
+                // `finalize` logs any rollback failure; the invocation already fails with `e`.
+                let err = classify(&e, store.data().oom());
+                #[cfg(feature = "sql")]
+                let _ = store.data_mut().sql.finalize(false).await;
+                return Err(err);
+            }
+        };
         self.stats
             .consumer
             .record_instantiation(instantiated_at.elapsed().as_nanos() as u64);
@@ -2857,18 +3524,72 @@ impl HandlerEngine {
             topic: topic.to_string(),
             data: data.to_vec(),
         };
-        let result = consumer
-            .boatramp_handlers_messaging_handler()
-            .call_handle(&mut store, &message)
-            .await;
-        // Close any per-invocation SQL transaction: commit only if the consumer
-        // handled the message cleanly.
+        // Wall-clock BACKSTOP (consumer-drain isolation). The per-invocation epoch deadline + fuel
+        // bound GUEST execution, but neither can interrupt a guest SUSPENDED in a host call that never
+        // returns (a wedged downstream, a blocking `run::emit`) — the epoch trap fires only when wasm
+        // RESUMES, which it never does. The consumer drain dispatches this invocation INLINE on a
+        // single loop, so such a hang wedges ALL steady-state delivery on the node until a restart
+        // (observed: a stalled consumer silently starved the lane for hours). Cap the whole invocation
+        // at a generous multiple of its wall-clock budget (the epoch still fires FIRST for an ordinary
+        // wasm overrun, so this only ever catches a host-call hang); on elapse, ROLL BACK any open SQL
+        // transaction (never leave it dangling — symmetric with the trap path above) and fail the
+        // invocation `Timeout`, so the drain loop nacks/redelivers and the message dead-letters after
+        // `max_attempts` — a persistently-hung consumer can no longer wedge the lane.
+        let backstop = std::time::Duration::from_millis(
+            eff.timeout_ms
+                .saturating_mul(2)
+                .max(self.consumer_invoke_backstop_floor_ms),
+        );
+        let result = match tokio::time::timeout(
+            backstop,
+            consumer
+                .boatramp_handlers_messaging_handler()
+                .call_handle(&mut store, &message),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                // The guest is cancelled (the call future is dropped), but the store — and its SQL
+                // session — are intact, so roll back any open transaction before returning. Bound the
+                // rollback too: if the hang was mid-SQL the connection may itself be wedged, so on
+                // elapse we ABANDON it and return anyway, never re-wedging the drain loop in cleanup.
+                // Abandoning is safe on every SQL backend: for libsql the transaction OWNS its
+                // connection, so the store dropping here closes it and SQLite rolls the open
+                // transaction back; for the sqlx-POOLED Postgres/MySQL backends the dropped connection
+                // returns to the pool, but the ROLLBACK we issued leaves a mid-flight one
+                // protocol-desynced, so sqlx pings-and-discards it on the next acquire instead of
+                // handing it back dirty/in-transaction — which RELIES on the pool's
+                // `test_before_acquire` staying enabled (pinned explicit at the pool build). RLS GUCs
+                // are transaction-LOCAL, so they can't ride a reused connection regardless.
+                #[cfg(feature = "sql")]
+                {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(CONSUMER_TIMEOUT_ROLLBACK_BUDGET_MS),
+                        store.data_mut().sql.finalize(false),
+                    )
+                    .await;
+                }
+                return Err(HandlerError::Timeout);
+            }
+        };
+        // Close any per-invocation SQL transaction: commit only if the consumer handled the message
+        // cleanly. The outcome is NEVER swallowed — a COMMIT that fails after a clean `handle` means
+        // the writes were LOST, so the invocation becomes `CommitFailed` and the drain loop
+        // NACKs/redelivers it (eventually dead-letters), never acks it as done.
         #[cfg(feature = "sql")]
-        store
+        let finalized = store
             .data_mut()
             .sql
             .finalize(matches!(result, Ok(Ok(()))))
             .await;
+        // A clean `handle` whose COMMIT then fails is a LOST write: fail the invocation so the drain
+        // loop NACKs / redelivers it (eventually dead-letters, `last_error = commit-failed`) rather
+        // than ack it as done. `finalize` has already logged the failure at ERROR.
+        #[cfg(feature = "sql")]
+        if matches!(result, Ok(Ok(()))) {
+            self.commit_outcome(hash, finalized)?;
+        }
         match result {
             Ok(Ok(())) => Ok(()),
             // A CLEAN guest `Err` (the consumer's `handle` returned an error value) — distinct from a
@@ -3149,13 +3870,21 @@ impl HandlerEngine {
             .boatramp_handlers_session_handler()
             .call_handle(&mut store, &input)
             .await;
-        // Close any per-invocation SQL transaction: commit only on a clean re-entry.
+        // Close any per-invocation SQL transaction: commit only on a clean re-entry. NEVER swallowed
+        // — a COMMIT that fails after a clean re-entry means the writes were LOST, so the re-entry
+        // becomes `CommitFailed` (its inbound frames redeliver), never reported as committed.
         #[cfg(feature = "sql")]
-        store
+        let finalized = store
             .data_mut()
             .sql
             .finalize(matches!(result, Ok(Ok(()))))
             .await;
+        // A clean re-entry whose COMMIT then fails is a LOST write: fail it (its inbound frames
+        // redeliver) rather than report it committed. `finalize` has already logged the failure.
+        #[cfg(feature = "sql")]
+        if matches!(result, Ok(Ok(()))) {
+            self.commit_outcome(hash, finalized)?;
+        }
         match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(HandlerError::Trap(format!(
@@ -3348,13 +4077,21 @@ impl HandlerEngine {
                 kind = &mut watchdog => Err(kind),
             }
         };
-        // Close any per-invocation SQL transaction: commit only on a clean guest return.
+        // Close any per-invocation SQL transaction: commit only on a clean guest return. NEVER
+        // swallowed — a COMMIT that fails after a clean return means the writes were LOST, so the
+        // connection fails with `CommitFailed` rather than being reported as a clean close.
         #[cfg(feature = "sql")]
-        store
+        let finalized = store
             .data_mut()
             .sql
             .finalize(matches!(&outcome, Ok(Ok(Ok(())))))
             .await;
+        // A clean connection whose COMMIT then fails is a LOST write: fail the connection rather than
+        // report a clean close. `finalize` has already logged the failure at ERROR.
+        #[cfg(feature = "sql")]
+        if matches!(&outcome, Ok(Ok(Ok(())))) {
+            self.commit_outcome(hash, finalized)?;
+        }
         match outcome {
             Ok(Ok(Ok(()))) => Ok(()),
             // The guest-returned `connection-error.message` is UNTRUSTED (guest-controlled length) and
@@ -3401,86 +4138,134 @@ impl HandlerEngine {
         let mut linker = Linker::<HostState>::new(&self.engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
+        self.add_capability_bindings(&mut linker)?;
+        Ok(linker)
+    }
+
+    /// Build the **host-world lane** linker (U7): a FRESH linker whose WASI posture is exactly
+    /// `wasi:io` — nothing of `wasi:clocks`, `wasi:random`, `wasi:sockets`, `wasi:cli`,
+    /// `wasi:filesystem` or `wasi:http` is offered, so a component of an embedder-named world runs
+    /// deterministically (it cannot reach a clock, an RNG, the filesystem, or a raw socket). It then
+    /// links boatramp's grantable capability bindings — the EXACT same set as the request lane, via
+    /// the shared [`add_capability_bindings`](Self::add_capability_bindings) — each gated per-invocation
+    /// by the grant it was given (ungranted ⇒ `access-denied`) and by the engine posture (every egress
+    /// posture is off by default), so the world lane grants no authority the request lane doesn't. The
+    /// embedder's own host interfaces (e.g. `uchron:engine/engine`) are registered LAST, through
+    /// [`HostInterfaces::add_to_linker`]; without an embedder, a component importing one fails to link.
+    ///
+    /// This is a SEPARATE linker from [`build_linker`](Self::build_linker) on purpose: reusing the
+    /// request linker would smuggle `wasmtime_wasi`'s full WASI (clocks/random/fs/sockets) onto the
+    /// world lane. `wasmtime_wasi_io::add_to_linker_async` adds `wasi:io` ALONE.
+    fn build_world_linker(&self) -> Result<Linker<HostState>, HandlerError> {
+        let mut linker = Linker::<HostState>::new(&self.engine);
+        // `wasi:io` ONLY — streams/poll/error, which move bytes and are deterministic. Deliberately
+        // NOT `wasmtime_wasi::p2::add_to_linker_async` (which would also add clocks/random/sockets/
+        // cli/filesystem) and NOT `add_only_http_to_linker_async` (wasi:http). This is the determinism
+        // boundary: the lane physically cannot serve a nondeterministic WASI import.
+        wasmtime_wasi_io::add_to_linker_async(&mut linker)?;
+        // boatramp's grantable capabilities — the same gated set as the request lane. A cell world
+        // (`uchron:engine/cell`) imports a subset of these (sql-query/orm/invoke/messaging-producer/
+        // tenant-secrets/email-sender/keyvalue/blobstore); offering the full set keeps the lane generic
+        // (no embedder-specific policy) while authority stays per-grant + posture-gated exactly as on
+        // the request lane.
+        self.add_capability_bindings(&mut linker)?;
+        // The embedder's extra host imports (U7), registered host-side on THIS linker only. Mapped to
+        // a compile error so a bad registration fails like any other link failure.
+        if let Some(host_interfaces) = &self.host_interfaces {
+            host_interfaces
+                .add_to_linker(&mut linker)
+                .map_err(|e| HandlerError::Compile(format!("embedder host interfaces: {e}")))?;
+        }
+        Ok(linker)
+    }
+
+    /// Register boatramp's grantable capability bindings (kv/blob/sql/orm/messaging/invoke/secrets/…)
+    /// on `linker`. Shared verbatim by [`build_linker`](Self::build_linker) (request/consumer/session
+    /// lanes) and [`build_world_linker`](Self::build_world_linker) (U7), so the capability surface — and
+    /// its per-grant / per-posture gating — is identical on every lane and the request lane's behavior
+    /// is unchanged. The WASI posture itself is NOT added here (each lane adds its own: full WASI + http
+    /// for the request lane, `wasi:io` alone for the world lane).
+    fn add_capability_bindings(&self, linker: &mut Linker<HostState>) -> Result<(), HandlerError> {
         // `wasi:logging` is host-side observability (captured like stdout/stderr), always linked
         // — not a grantable capability. A guest that imports it emits into the same log sink.
-        bindings::wasi_logging::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::wasi_logging::add_to_linker(linker, |state: &mut HostState| {
             bindings::wasi_logging::WasiLoggingHost::new(state.bindings.logging())
         })?;
-        bindings::keyvalue::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::keyvalue::add_to_linker(linker, |state: &mut HostState| {
             bindings::keyvalue::KvHost::new(&mut state.table, state.bindings.keyvalue())
         })?;
-        bindings::blobstore::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::blobstore::add_to_linker(linker, |state: &mut HostState| {
             bindings::blobstore::BlobHost::new(&mut state.table, state.bindings.blobstore())
         })?;
         #[cfg(feature = "sql")]
-        bindings::sql::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::sql::add_to_linker(linker, |state: &mut HostState| {
             bindings::sql::SqlHost::new(&mut state.table, &mut state.sql)
         })?;
         // The typed `orm` binding shares the same per-invocation SQL session (backends +
         // transactions) as the raw `sql` binding above.
         #[cfg(feature = "sql")]
-        bindings::orm::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::orm::add_to_linker(linker, |state: &mut HostState| {
             bindings::orm::OrmHost::new(&mut state.table, &mut state.sql)
         })?;
         #[cfg(feature = "messaging")]
-        bindings::messaging::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::messaging::add_to_linker(linker, |state: &mut HostState| {
             bindings::messaging::MessagingHost::new(state.bindings.messaging())
         })?;
         #[cfg(feature = "messaging")]
-        bindings::tenancy::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::tenancy::add_to_linker(linker, |state: &mut HostState| {
             bindings::tenancy::TenancyHost::new(
                 state.bindings.tenancy_present(),
                 state.bindings.sealed_principal(),
             )
         })?;
         #[cfg(feature = "messaging")]
-        bindings::messaging_stats::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::messaging_stats::add_to_linker(linker, |state: &mut HostState| {
             bindings::messaging_stats::StatsHost::new(state.bindings.messaging_stats())
         })?;
         #[cfg(feature = "tenant-secrets")]
-        bindings::tenant_secrets::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::tenant_secrets::add_to_linker(linker, |state: &mut HostState| {
             bindings::tenant_secrets::TenantSecretsHost::new(state.bindings.tenant_secrets())
         })?;
         #[cfg(feature = "sealed-state")]
-        bindings::sealed_state::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::sealed_state::add_to_linker(linker, |state: &mut HostState| {
             bindings::sealed_state::SealedStateMintHost::new(state.bindings.sealed_state_mint())
         })?;
         #[cfg(feature = "invoke")]
-        bindings::invoke::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::invoke::add_to_linker(linker, |state: &mut HostState| {
             bindings::invoke::InvokeHost::new(&mut state.table, state.bindings.invoke())
         })?;
         #[cfg(feature = "graphql")]
-        bindings::graphql::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::graphql::add_to_linker(linker, |state: &mut HostState| {
             bindings::graphql::GraphqlHost::new(state.bindings.graphql())
         })?;
         #[cfg(feature = "email")]
-        bindings::email::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::email::add_to_linker(linker, |state: &mut HostState| {
             bindings::email::EmailHost::new(state.bindings.email())
         })?;
         #[cfg(feature = "admin")]
-        bindings::admin::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::admin::add_to_linker(linker, |state: &mut HostState| {
             bindings::admin::AdminHost::new(state.bindings.admin())
         })?;
         #[cfg(feature = "migrate")]
-        bindings::migrate::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::migrate::add_to_linker(linker, |state: &mut HostState| {
             bindings::migrate::MigrateHost::new(state.bindings.migrate())
         })?;
         #[cfg(feature = "capability")]
-        bindings::capability::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::capability::add_to_linker(linker, |state: &mut HostState| {
             bindings::capability::CapabilityHost::new(state.bindings.capability())
         })?;
         #[cfg(feature = "blob-upload")]
-        bindings::blob_upload::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::blob_upload::add_to_linker(linker, |state: &mut HostState| {
             bindings::blob_upload::BlobUploadHost::new(state.bindings.blob_upload())
         })?;
         #[cfg(feature = "sql")]
-        bindings::target_context::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::target_context::add_to_linker(linker, |state: &mut HostState| {
             bindings::target_context::TargetContextHost::new(
                 state.bindings.tenancy_target_context(),
             )
         })?;
         #[cfg(feature = "session")]
-        bindings::session::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::session::add_to_linker(linker, |state: &mut HostState| {
             bindings::session::SessionHost::new(state.bindings.session())
         })?;
         // Host-terminated outbound-TLS egress (`PLAN-handler-tcp-egress` Build A, mailroom #15):
@@ -3489,7 +4274,7 @@ impl HandlerEngine {
         // posture + its guest-egress extra-CA roots, so the dial is gated identically to a guest's
         // own `wasi:sockets` connect.
         #[cfg(feature = "tcp-egress")]
-        bindings::tcp_egress::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::tcp_egress::add_to_linker(linker, |state: &mut HostState| {
             bindings::tcp_egress::TcpEgressHost::new(
                 &mut state.table,
                 state.tcp_egress_enabled,
@@ -3499,12 +4284,44 @@ impl HandlerEngine {
                 state.tcp_egress_connect_timeout,
                 state.tcp_egress_idle_timeout,
             )
+            // Layer the BR-REQ-2 runtime-resolved-host config: the `allow_guest_dynamic_egress`
+            // posture + the per-component `dynamic_egress_hosts` allowlist. Off/empty ⇒ deny-all.
+            .with_dynamic(
+                state.dynamic_egress_enabled,
+                state.bindings.dynamic_egress_hosts(),
+            )
+        })?;
+        // Host-mediated HTTP request to a runtime-resolved host (BR-REQ-3): the ergonomic sibling of
+        // `tcp-egress`'s `connect-tls` dynamic path — the host owns the HTTP framing and returns a
+        // buffered response. Reuses the EXACT SAME egress config: the `allow_tcp_egress`/
+        // `allow_private_egress` posture, the static `egress_allowlist`, the `allow_dynamic_egress`
+        // posture + the per-component `dynamic_egress_hosts` allowlist, and the guest-egress extra-CA
+        // roots — all threaded through the IDENTICAL `resolve_and_gate_tcp_egress` gate. No new grant
+        // kind, no new posture, no new allowlist (one operator config drives both verbs).
+        #[cfg(feature = "tcp-egress")]
+        bindings::http_egress::add_to_linker(linker, |state: &mut HostState| {
+            bindings::http_egress::HttpEgressHost::new(
+                state.tcp_egress_enabled,
+                state.http_hooks.allow_private_egress,
+                state.bindings.egress_allowlist(),
+                state.http_hooks.guest_egress_extra_roots.clone(),
+                // Connect/handshake bound by the per-dial connect timeout; the send + capped response
+                // read bound by the (longer) idle timeout — the same two engine knobs `tcp-egress`
+                // uses, no new config surface.
+                state.tcp_egress_connect_timeout,
+                state.tcp_egress_idle_timeout,
+                bindings::http_egress::DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+            )
+            .with_dynamic(
+                state.dynamic_egress_enabled,
+                state.bindings.dynamic_egress_hosts(),
+            )
         })?;
         // Host-owned-listener connection-context (mailroom cap-req #16): a listener guest reads the
         // CURRENT wire security of its connection. Always linked under `tcp-listener`; a non-listener
         // invocation has `conn_security == None`, which the binding fail-closes to `plaintext`.
         #[cfg(feature = "tcp-listener")]
-        bindings::tcp_connection_context::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::tcp_connection_context::add_to_linker(linker, |state: &mut HostState| {
             bindings::tcp_connection_context::ConnContextHost::new(state.conn_security.clone())
         })?;
         // Host-side DNS resolver (mailroom cap-req #20): the resolver half of the egress story. Gated
@@ -3512,7 +4329,7 @@ impl HandlerEngine {
         // `tcp-egress` (`tcp_egress_enabled`); the SSRF floor on resolved addresses uses the same
         // `allow_private_egress` flag as a `tcp-egress` dial.
         #[cfg(feature = "tcp-egress")]
-        bindings::dns_resolve::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::dns_resolve::add_to_linker(linker, |state: &mut HostState| {
             bindings::dns_resolve::DnsResolveHost::new(
                 state.bindings.dns_resolve(),
                 state.tcp_egress_enabled,
@@ -3531,15 +4348,44 @@ impl HandlerEngine {
         // `validate_writable` guardrail. The budget is BORROWED from the store-resident `HostState`
         // field (the per-call view-rebuild footgun — see `DnsPublishHost`'s STORE-RESIDENT note).
         #[cfg(feature = "dns-publish")]
-        bindings::dns_publish::add_to_linker(&mut linker, |state: &mut HostState| {
+        bindings::dns_publish::add_to_linker(linker, |state: &mut HostState| {
             bindings::dns_publish::DnsPublishHost::new(
                 state.bindings.dns_publish(),
                 state.dns_publish_enabled,
                 state.dns_publish_ns,
                 state.dns_publish_budget.as_ref(),
             )
+            // cap-req #31: the RUNTIME per-tenant posture (`allow_guest_dynamic_dns_publish`), carried
+            // from the store-resident `HostState` exactly like `dns_publish_enabled`.
+            .with_dynamic_posture(state.dynamic_dns_publish_enabled)
         })?;
-        Ok(linker)
+        // Host-mediated egress SELF-REGISTER (PLAN-egress-runtime-authz #12, Surface 2): the guest
+        // companion to the control-plane `HandlerPolicy·Write` overlay edit. Gated deny-by-default
+        // (binding `None` ⇒ `access-denied`) AND by the node posture `allow_egress_register`
+        // (`egress_register_enabled`, OFF by default); the host-held writer is baked to THIS
+        // invocation's OWN per-workload key, so a guest can set ONLY its own workload's overlay. The
+        // writer validates grammar + the SSRF floor at register; the dial-time floor stays authoritative.
+        #[cfg(feature = "egress-register")]
+        bindings::egress_register::add_to_linker(linker, |state: &mut HostState| {
+            bindings::egress_register::EgressRegisterHost::new(
+                state.bindings.egress_register(),
+                state.egress_register_enabled,
+            )
+        })?;
+        // The durable RUN capability (PLAN-run-streaming P1): create/emit/attach/cancel a
+        // correlation-scoped, resumable run. Gated deny-by-default (binding `None` ⇒ `access-denied`)
+        // AND by the node posture `allow_guest_run_streaming` (`run_streaming_enabled`, OFF by
+        // default); the store is baked to THIS invocation's `(project, tenant)`, so a guest reaches
+        // only its own tenant's runs.
+        #[cfg(feature = "run-streaming")]
+        bindings::run::add_to_linker(linker, |state: &mut HostState| {
+            bindings::run::RunHost::new(
+                &mut state.table,
+                state.bindings.run(),
+                state.run_streaming_enabled,
+            )
+        })?;
+        Ok(())
     }
 
     /// The configured ceiling for `lane`.
@@ -3586,6 +4432,26 @@ impl HandlerEngine {
             // effective fuel is the smaller of any present budgets.
             fuel: min_opt(requested.fuel, ceiling.fuel),
             max_body_bytes: min_opt(requested.max_body_bytes, ceiling.max_body_bytes),
+        }
+    }
+
+    /// Resolve the effective [`Limits`] for a world-lane [`call_export`](Self::call_export)
+    /// from its optional per-call override (authz follow-up 1a).
+    ///
+    /// - `None` ⇒ **exactly today's behavior**: the engine's sync default
+    ///   (`effective_limits(Sync, self.limits)`), unchanged for back-compat.
+    /// - `Some(requested)` ⇒ an opt-in override that may **tighten** below the engine
+    ///   default *or* **raise up to the lane max**, but never beyond it: each field is
+    ///   first floored to a sane minimum ([`floor_world_limits`], so a tighten can't
+    ///   produce a degenerate, call-breaking value) and then clamped to the sync-lane
+    ///   ceiling ([`effective_limits`](Self::effective_limits), the **authoritative**
+    ///   upper bound — `min(requested, lane_max)` per field). Net: every field lands in
+    ///   `[floor, lane_max]`, and exactly `lane_max` should a floor ever exceed it (the
+    ///   ceiling wins, so the operator budget is never breached).
+    fn world_call_limits(&self, requested: Option<Limits>) -> Limits {
+        match requested {
+            None => self.effective_limits(Lane::Sync, self.limits),
+            Some(requested) => self.effective_limits(Lane::Sync, floor_world_limits(requested)),
         }
     }
 
@@ -3674,6 +4540,8 @@ impl HandlerEngine {
             #[cfg(feature = "tcp-egress")]
             tcp_egress_enabled: self.allow_tcp_egress,
             #[cfg(feature = "tcp-egress")]
+            dynamic_egress_enabled: self.allow_dynamic_egress,
+            #[cfg(feature = "tcp-egress")]
             tcp_egress_connect_timeout: self.tcp_egress_connect_timeout,
             #[cfg(feature = "tcp-egress")]
             tcp_egress_idle_timeout: self.tcp_egress_idle_timeout,
@@ -3683,6 +4551,12 @@ impl HandlerEngine {
             )),
             #[cfg(feature = "dns-publish")]
             dns_publish_enabled: self.allow_dns_publish,
+            #[cfg(feature = "egress-register")]
+            egress_register_enabled: self.allow_egress_register,
+            #[cfg(feature = "run-streaming")]
+            run_streaming_enabled: self.allow_run_streaming,
+            #[cfg(feature = "dns-publish")]
+            dynamic_dns_publish_enabled: self.allow_dynamic_dns_publish,
             #[cfg(feature = "dns-publish")]
             dns_publish_ns: self.dns_publish_ns,
             #[cfg(feature = "dns-publish")]
@@ -3695,6 +4569,9 @@ impl HandlerEngine {
             // `None` (the `tcp-connection-context` import fail-closes to `plaintext`).
             #[cfg(feature = "tcp-listener")]
             conn_security: None,
+            // The host-world lane (U7) sets this per call in `call_export`; every other lane leaves
+            // it `None` and never links the embedder interfaces that would read it.
+            embedder: None,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
@@ -3886,6 +4763,13 @@ impl HandlerEngine {
         // back after a trap (the moved store is otherwise unreachable from here).
         let oom_flag = store.data().oom_flag();
 
+        // A post-response COMMIT failure (below) can't un-send the already-produced response, so it
+        // is metered rather than returned — clone the per-component stat handle + hash INTO the task.
+        #[cfg(feature = "sql")]
+        let commit_stats = self.stats.clone();
+        #[cfg(feature = "sql")]
+        let commit_hash = hash.to_string();
+
         // Drive the guest on its own task: it may stream the body after setting
         // the response outparam, so the task must outlive the head response.
         let task = tokio::spawn(async move {
@@ -3893,10 +4777,24 @@ impl HandlerEngine {
                 .wasi_http_incoming_handler()
                 .call_handle(&mut store, req, out)
                 .await;
-            // Close the per-invocation SQL transaction once the guest is done
-            // (after any streamed body): commit on success, roll back otherwise.
+            // Close the per-invocation SQL transaction once the guest is done (after any streamed
+            // body): commit when the guest did not trap, roll back otherwise. The outcome is NEVER
+            // swallowed — `finalize` logs every commit/rollback failure at ERROR with context.
+            //
+            // KNOWN LIMITATION (documented): unlike the consumer/session/tcp lanes, the `wasi:http`
+            // lane cannot turn a commit failure into a `500`. The response head is produced via the
+            // out-param DURING `call_handle` and has already been handed to the caller (see
+            // `receiver.await` below) — often already on the wire — by the time this runs. So a
+            // commit failure after a successful handler is logged (in `finalize`) AND recorded on the
+            // per-component `commit_failed` data-integrity metric (the alertable signal for a silent
+            // lost write); it is never silently reported as a clean `200`-with-lost-write beyond that.
             #[cfg(feature = "sql")]
-            store.data_mut().sql.finalize(result.is_ok()).await;
+            {
+                let committing = result.is_ok();
+                if store.data_mut().sql.finalize(committing).await.is_err() && committing {
+                    commit_stats.record_commit_failed(&commit_hash);
+                }
+            }
             result
         });
 
@@ -4170,6 +5068,45 @@ fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Sane lower bounds for a per-call world-lane [`Limits`] override (authz follow-up 1a).
+/// A caller-supplied override may *tighten* a world call below the engine default, but
+/// not to a degenerate value that would make **every** such call fail regardless of the
+/// guest. These floor the override from below; [`HandlerEngine::effective_limits`] then
+/// clamps it to the lane ceiling from above and remains authoritative (so the result
+/// can never exceed the operator budget, even if a floor were set above the ceiling).
+mod world_limit_floor {
+    /// Below ~1 MiB of linear memory a component cannot instantiate; `0` certainly
+    /// cannot.
+    pub(super) const MEMORY_BYTES: usize = 1 << 20;
+    /// One full epoch tick ([`super::EPOCH_TICK_MS`]) — a sub-tick wall-clock budget
+    /// collapses to a single tick anyway, so this is the smallest *meaningful*
+    /// non-zero timeout.
+    pub(super) const TIMEOUT_MS: u64 = super::EPOCH_TICK_MS;
+    /// A metered CPU budget below this cannot run a non-trivial call; `Some(0)` traps
+    /// on entry. `None` (unmetered) is the *largest* budget and is never floored.
+    pub(super) const FUEL: u64 = 1 << 16;
+}
+
+/// Raise each field of a per-call world-lane [`Limits`] override to its
+/// [`world_limit_floor`] — the "never below a sane floor" half of the override
+/// semantics. The lane-ceiling clamp (the authoritative upper bound) is applied
+/// separately by [`HandlerEngine::effective_limits`]; this only moves degenerate
+/// (e.g. zero) fields *up* to a viable minimum. `fuel`/`max_body_bytes` keep `None`
+/// (unmetered / unbounded — the largest value, never floored down); a metered `fuel`
+/// is floored, while `max_body_bytes` is inert on the world-call path (no HTTP body)
+/// and passes through to the ceiling clamp unchanged.
+fn floor_world_limits(requested: Limits) -> Limits {
+    Limits {
+        memory_bytes: requested.memory_bytes.max(world_limit_floor::MEMORY_BYTES),
+        timeout_ms: requested.timeout_ms.max(world_limit_floor::TIMEOUT_MS),
+        // `call_export` takes no lane permit, so this field is inert here; keep it
+        // non-zero for sanity.
+        max_concurrency: requested.max_concurrency.max(1),
+        fuel: requested.fuel.map(|f| f.max(world_limit_floor::FUEL)),
+        max_body_bytes: requested.max_body_bytes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4439,6 +5376,321 @@ mod tests {
         );
 
         println!("TCP-EGRESS ALLOWLIST OK");
+    }
+
+    /// PLAN-egress-runtime-authz (#12): the runtime-editable egress overlay, unioned at dispatch via
+    /// [`boatramp_core::config::HandlersSiteConfig::effective_egress_allowlist`], feeds the UNCHANGED
+    /// static dial-time decision ([`tcp_connect_decision`] → [`tcp_egress_allowed`]). Proves the four
+    /// security properties at the REAL gate: (1) a runtime-ADDED global host is admitted; (2) a
+    /// runtime-REMOVED host is refused; (3) an internal/metadata overlay entry is STILL refused by the
+    /// `is_global_ip` SSRF floor (the overlay widens reach, never relaxes the floor); (4) one site's
+    /// overlay never leaks into another site's egress (cross-tenant isolation).
+    #[tokio::test]
+    async fn runtime_egress_overlay_unions_into_static_gate() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        // DENY-ALL deploy slice: the overlay is the ONLY source of reach, so these assertions turn
+        // purely on the overlay union (not a pre-existing deploy entry).
+        let deploy: Vec<String> = Vec::new();
+
+        // Site A registers, for its `fetch` workload, a GLOBAL host (reachable) and an INTERNAL
+        // metadata host (must stay floored).
+        let mut site_a = boatramp_core::config::HandlersSiteConfig::default();
+        site_a.egress_allow.insert(
+            "fetch".to_string(),
+            vec![
+                "93.184.216.34:443".to_string(),  // added global → reachable
+                "169.254.169.254:80".to_string(), // added metadata → still floored
+            ],
+        );
+        let eff = site_a.effective_egress_allowlist("fetch", &deploy);
+
+        // (1) runtime-ADDED global host ⇒ admitted (posture on, not private).
+        assert!(
+            tcp_connect_decision(
+                SocketAddrUse::TcpConnect,
+                sa("93.184.216.34:443"),
+                &eff,
+                false,
+                true
+            )
+            .await,
+            "a runtime-added global host:port must be admitted by the unioned allowlist"
+        );
+        // (3) runtime-added INTERNAL/metadata host ⇒ STILL refused by the SSRF floor, even though it
+        // is in the (unioned) allowlist. The overlay cannot open egress to 169.254.169.254.
+        assert!(
+            !tcp_connect_decision(
+                SocketAddrUse::TcpConnect,
+                sa("169.254.169.254:80"),
+                &eff,
+                false,
+                true
+            )
+            .await,
+            "an internal/metadata overlay entry must still be floored by is_global_ip (SSRF)"
+        );
+        // Direct matcher check: the metadata peer is NOT what the floor-free matcher would reject —
+        // it IS in the allowlist — proving it is the FLOOR (not a missing entry) that denies it.
+        assert!(
+            tcp_egress_allowed(&eff, sa("169.254.169.254:80")).await,
+            "the metadata host IS allowlisted by the union — so only the SSRF floor denies the dial"
+        );
+
+        // (2) runtime-REMOVED host ⇒ refused. A replace-set PUT that drops `fetch`'s overlay leaves
+        // the effective list = the (empty) deploy slice ⇒ deny-all.
+        let removed = boatramp_core::config::HandlersSiteConfig::default();
+        let eff_removed = removed.effective_egress_allowlist("fetch", &deploy);
+        assert!(
+            !tcp_connect_decision(
+                SocketAddrUse::TcpConnect,
+                sa("93.184.216.34:443"),
+                &eff_removed,
+                false,
+                true
+            )
+            .await,
+            "after the overlay host is removed, the next dial must be refused"
+        );
+
+        // (4) cross-site isolation: a SEPARATE site (B) with no overlay for `fetch` gets ZERO of
+        // site A's hosts ⇒ the same global host is refused there.
+        let site_b = boatramp_core::config::HandlersSiteConfig::default();
+        let eff_b = site_b.effective_egress_allowlist("fetch", &deploy);
+        assert!(
+            !tcp_connect_decision(
+                SocketAddrUse::TcpConnect,
+                sa("93.184.216.34:443"),
+                &eff_b,
+                false,
+                true
+            )
+            .await,
+            "one site's overlay must not widen another site's egress (cross-tenant isolation)"
+        );
+        // Marker the CI gate greps for, to catch a silent skip/rename (ignore-gated-tests ≠ evidence).
+        println!("EGRESS-OVERLAY STATIC GATE OK");
+    }
+
+    /// PLAN-egress-runtime-authz (#12): the overlay union feeds the FULL resolve+gate
+    /// ([`resolve_and_gate_tcp_egress`]) both dial legs call — and, crucially, works on the
+    /// `connect-plaintext` leg (POP3 `:110`), which passes an EMPTY dynamic list + dynamic posture
+    /// OFF but consults the SAME static allowlist the overlay extends. So a runtime-added PLAINTEXT
+    /// host is reachable with no new plaintext mechanism, while a runtime-added INTERNAL host is still
+    /// `RefusedByGate`.
+    #[cfg(feature = "tcp-egress")]
+    #[tokio::test]
+    async fn runtime_egress_overlay_resolve_gate_incl_plaintext() {
+        let deploy: Vec<String> = Vec::new();
+        let mut site = boatramp_core::config::HandlersSiteConfig::default();
+        site.egress_allow.insert(
+            "fetch".to_string(),
+            vec![
+                "93.184.216.34:993".to_string(),  // IMAPS (connect-tls)
+                "93.184.216.34:110".to_string(),  // POP3 plaintext (connect-plaintext)
+                "169.254.169.254:80".to_string(), // metadata (must stay floored)
+            ],
+        );
+        let eff = site.effective_egress_allowlist("fetch", &deploy);
+
+        // IMAPS over the TLS leg (dynamic empty/off here too — the overlay is STATIC-only): admitted.
+        assert!(
+            resolve_and_gate_tcp_egress("93.184.216.34", 993, &eff, false, true, &[], false)
+                .await
+                .is_ok(),
+            "a runtime-added IMAPS host must pass the resolve+gate"
+        );
+        // POP3 PLAINTEXT leg semantics: empty dynamic list + dynamic posture OFF (exactly what
+        // `dial_plaintext_pipeline` passes) — the STATIC overlay entry still admits it.
+        assert!(
+            resolve_and_gate_tcp_egress("93.184.216.34", 110, &eff, false, true, &[], false)
+                .await
+                .is_ok(),
+            "a runtime-added plaintext POP3 host must be reachable on the connect-plaintext path"
+        );
+        // Metadata overlay entry: RefusedByGate on BOTH legs (the SSRF floor holds).
+        assert_eq!(
+            resolve_and_gate_tcp_egress("169.254.169.254", 80, &eff, false, true, &[], false).await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "an internal/metadata overlay entry is RefusedByGate (SSRF floor holds for the overlay)"
+        );
+        // A host NOT in the overlay (and not in the empty deploy slice) ⇒ RefusedByGate.
+        assert_eq!(
+            resolve_and_gate_tcp_egress("8.8.4.4", 443, &eff, false, true, &[], false).await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "a non-allowlisted global host is still refused (the overlay is a strict allowlist)"
+        );
+        // Marker the CI gate greps for, to catch a silent skip/rename (ignore-gated-tests ≠ evidence).
+        println!("EGRESS-OVERLAY PLAINTEXT GATE OK");
+    }
+
+    /// BR-REQ-2 — the dynamic (runtime-resolved-host) NAME allowlist matcher: `host-glob:port` with
+    /// the gateway globbing (exact / `*.suffix` / `**.suffix`), case- + trailing-dot-insensitive, port
+    /// must agree, empty ⇒ deny-all, malformed entry never matches, and an IP literal NEVER
+    /// name-matches (so the dynamic list can never widen reach to a raw IP — that stays the static
+    /// path's concern).
+    #[test]
+    fn dynamic_egress_host_allowed_matches_name_glob_port() {
+        let allow = vec![
+            "oauth2.googleapis.com:443".to_string(), // exact
+            "*.okta.com:443".to_string(),            // one label
+            "**.entra.example:443".to_string(),      // any depth
+        ];
+        // Exact host on the right port.
+        assert!(dynamic_egress_host_allowed(
+            &allow,
+            "oauth2.googleapis.com",
+            443
+        ));
+        // Case- + trailing-dot-insensitive (FQDN form the guest may pass).
+        assert!(dynamic_egress_host_allowed(
+            &allow,
+            "OAuth2.GoogleAPIs.com.",
+            443
+        ));
+        // `*.okta.com` matches ONE label (a tenant Okta org) but NOT the apex or a deeper label.
+        assert!(dynamic_egress_host_allowed(&allow, "acme.okta.com", 443));
+        assert!(!dynamic_egress_host_allowed(&allow, "okta.com", 443));
+        assert!(!dynamic_egress_host_allowed(&allow, "a.b.okta.com", 443));
+        // `**.entra.example` matches any depth incl. the apex.
+        assert!(dynamic_egress_host_allowed(&allow, "entra.example", 443));
+        assert!(dynamic_egress_host_allowed(
+            &allow,
+            "a.b.entra.example",
+            443
+        ));
+        // Wrong port ⇒ no match (even a name hit).
+        assert!(!dynamic_egress_host_allowed(
+            &allow,
+            "oauth2.googleapis.com",
+            8443
+        ));
+        // A host OUTSIDE the allowlist ⇒ refused.
+        assert!(!dynamic_egress_host_allowed(&allow, "evil.example", 443));
+        // Empty allowlist ⇒ deny-all (fail-closed).
+        assert!(!dynamic_egress_host_allowed(
+            &[],
+            "oauth2.googleapis.com",
+            443
+        ));
+        // A malformed entry (no `:port`, non-numeric port) never matches.
+        assert!(!dynamic_egress_host_allowed(
+            &["oauth2.googleapis.com".to_string()],
+            "oauth2.googleapis.com",
+            443
+        ));
+        assert!(!dynamic_egress_host_allowed(
+            &["oauth2.googleapis.com:https".to_string()],
+            "oauth2.googleapis.com",
+            443
+        ));
+        // An IP literal NEVER name-matches, even if an entry's glob would textually cover it.
+        assert!(!dynamic_egress_host_allowed(
+            &["**:443".to_string()],
+            "93.184.216.34",
+            443
+        ));
+        assert!(!dynamic_egress_host_allowed(
+            &["127.0.0.1:443".to_string()],
+            "127.0.0.1",
+            443
+        ));
+    }
+
+    /// BR-REQ-2 — the per-candidate DYNAMIC decision (`dynamic_connect_decision`): the runtime-host
+    /// leg admits ONLY when (1) the dynamic posture is on, (2) the candidate clears the `is_global_ip`
+    /// SSRF floor (unless `allow_private`), and (3) the hostname already name-matched. Each check is
+    /// load-bearing; the `tcpegress_mutation()` seam proves it in the CI gate (not set here).
+    #[test]
+    fn dynamic_connect_decision_gates_posture_ssrf_and_name() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let global = sa("93.184.216.34:443");
+        let private = sa("10.0.0.5:443");
+        let metadata = sa("169.254.169.254:443");
+
+        // All three hold ⇒ admit.
+        assert!(dynamic_connect_decision(global, false, true, true));
+        // (1) Posture off ⇒ deny even a name-matched global (fail-closed).
+        assert!(!dynamic_connect_decision(global, false, false, true));
+        // (3) Name not allowlisted ⇒ deny even with posture on + a global peer.
+        assert!(!dynamic_connect_decision(global, false, true, false));
+        // (2) SSRF floor: a name-matched PRIVATE / METADATA peer is refused without allow_private…
+        assert!(!dynamic_connect_decision(private, false, true, true));
+        assert!(!dynamic_connect_decision(metadata, false, true, true));
+        // …and admitted only once allow_private is separately on (parity with the static path).
+        assert!(dynamic_connect_decision(private, true, true, true));
+        assert!(dynamic_connect_decision(metadata, true, true, true));
+
+        // Marker for the CI anti-hollow gate (grep catches a silent skip/rename). Under each dynamic
+        // mutation (`drop_dynamic_posture` / `admit_unallowlisted_dynamic`) one assertion above flips
+        // and this test FAILS — proving the posture + name checks are load-bearing.
+        println!("DYNAMIC EGRESS GATE OK");
+    }
+
+    /// BR-REQ-2 — the gate end to end (`resolve_and_gate_tcp_egress`) on the DYNAMIC path, using
+    /// `localhost` (resolves to loopback locally — no network) to exercise the resolve+gate pipeline:
+    /// the SSRF floor still fires on a name-allowlisted host, the posture is fail-closed, a
+    /// non-allowlisted name is refused, an empty allowlist is deny-all, and an admitted dial returns
+    /// the PINNED resolved address (the DNS-rebind choke — the caller connects to this, never
+    /// re-resolves). HTTPS-only is structural: `dial_plaintext_pipeline` passes `(&[], false)` for the
+    /// dynamic args, so the plaintext dial can never reach a dynamic host — modeled by the posture-off
+    /// / empty-list cases below.
+    #[cfg(feature = "tcp-egress")]
+    #[tokio::test]
+    async fn resolve_and_gate_dynamic_path_https_only_ssrf_floored() {
+        let dyn_allow = vec!["localhost:443".to_string()];
+        // Name-allowlisted, but loopback ⇒ the SSRF floor refuses it (allow_private off) — exactly as
+        // it would a private/metadata IdP host. (static list empty + static posture off throughout.)
+        assert_eq!(
+            resolve_and_gate_tcp_egress("localhost", 443, &[], false, false, &dyn_allow, true)
+                .await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "a name-allowlisted but non-global host must still be refused by the SSRF floor"
+        );
+        // With allow_private on, the SAME name-allowlisted host is admitted AND the returned checked
+        // set is the PINNED resolved loopback address (DNS-rebind choke: the caller dials THIS).
+        let checked =
+            resolve_and_gate_tcp_egress("localhost", 443, &[], true, false, &dyn_allow, true)
+                .await
+                .expect("name-allowlisted host clears the gate once allow_private is on");
+        assert!(
+            !checked.is_empty(),
+            "the gate returns the concrete pinned address(es)"
+        );
+        assert!(
+            checked
+                .iter()
+                .all(|a| a.ip().is_loopback() && a.port() == 443),
+            "every returned candidate is the pinned resolved loopback:443, never re-resolved"
+        );
+        // A host NOT on the dynamic allowlist (static off too) ⇒ refused.
+        assert_eq!(
+            resolve_and_gate_tcp_egress(
+                "localhost",
+                443,
+                &[],
+                true,
+                false,
+                &["*.okta.com:443".to_string()],
+                true
+            )
+            .await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "a non-allowlisted runtime host must be refused"
+        );
+        // Dynamic POSTURE off ⇒ fail-closed even for a name-matched host (this is also the shape the
+        // plaintext dial passes, so HTTPS-only holds structurally).
+        assert_eq!(
+            resolve_and_gate_tcp_egress("localhost", 443, &[], true, false, &dyn_allow, false)
+                .await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "dynamic posture off must deny-all (fail-closed)"
+        );
+        // Empty dynamic allowlist ⇒ deny-all (and the static path is off), i.e. the plaintext-dial args.
+        assert_eq!(
+            resolve_and_gate_tcp_egress("localhost", 443, &[], true, false, &[], true).await,
+            Err(TcpEgressResolveError::RefusedByGate),
+            "empty dynamic allowlist must be deny-all"
+        );
     }
 
     /// The `Bindings` a conn-lane dispatch would carry: an EMPTY outbound-TCP egress allowlist ⇒
@@ -5278,5 +6530,922 @@ mod egress_pin_tests {
              re-resolved the request host — the DNS-rebinding window between the SSRF check and the \
              connect is closed (a non-resolvable `.invalid` URI host still reached the pinned origin)."
         );
+    }
+}
+
+/// Host-world lane (U7) tests. These mirror uchron's
+/// `boatramp-compat/tests/handlers_surface.rs` refusal demonstrations — the two cases that FAIL on
+/// the request (`wasi:http/proxy`) lane — and assert they now SUCCEED on the world lane, plus the
+/// four security foci: the deterministic `wasi:io`-only posture (clocks/random/filesystem are
+/// unreachable), the `Limits`/epoch/fuel enforcement, the per-invocation embedder-slot isolation,
+/// and the commit-on-`Ok` / rollback-on-trap SQL-session finalize.
+#[cfg(test)]
+mod u7_host_world_lane_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use wasmtime::StoreContextMut;
+
+    /// A cell-shaped component (uchron's exact `CELL_COMPONENT`): imports the `uchron:engine/engine`
+    /// interface and exports `run`. The request lane cannot link the import; the world lane can.
+    const CELL_COMPONENT: &str = r#"(component
+        (import "uchron:engine/engine" (instance
+            (export "log" (func (param "level" u8) (param "msg" string)))
+        ))
+        (core module $m
+            (memory (export "memory") 1)
+            (func (export "run") (result i32) i32.const 0)
+        )
+        (core instance $i (instantiate $m))
+        (func $run (result (result (error string)))
+            (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+        (export "run" (func $run))
+    )"#;
+
+    /// uchron's exact `RUN_ONLY_COMPONENT`: only the `run` export, no imports. The request lane
+    /// refuses it ("not a wasi:http/proxy handler"); the world lane runs it.
+    const RUN_ONLY_COMPONENT: &str = r#"(component
+        (core module $m
+            (memory (export "memory") 1)
+            (func (export "run") (result i32) i32.const 0)
+        )
+        (core instance $i (instantiate $m))
+        (func $run (result (result (error string)))
+            (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+        (export "run" (func $run))
+    )"#;
+
+    /// A `run` component whose body loops forever — for the epoch/fuel enforcement tests.
+    const SPIN_COMPONENT: &str = r#"(component
+        (core module $m
+            (memory (export "memory") 1)
+            (func (export "run") (result i32)
+                (loop $l br $l)
+                i32.const 0)
+        )
+        (core instance $i (instantiate $m))
+        (func $run (result (result (error string)))
+            (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+        (export "run" (func $run))
+    )"#;
+
+    fn wasm(src: &str) -> Vec<u8> {
+        wat::parse_str(src).expect("WAT fixture assembles")
+    }
+
+    /// A component that imports interface `iface` with a no-arg func `func`, and whose `run` CALLS it,
+    /// then either returns `Ok` or `unreachable`-traps (`trap_after`). Used for the embedder-slot
+    /// (ping) and SQL-finalize (touch) tests.
+    fn call_host_component(iface: &str, func: &str, trap_after: bool) -> Vec<u8> {
+        let tail = if trap_after {
+            "unreachable"
+        } else {
+            "i32.const 0"
+        };
+        wasm(&format!(
+            r#"(component
+                (import "{iface}" (instance $p (export "{func}" (func))))
+                (alias export $p "{func}" (func $f))
+                (core func $f_core (canon lower (func $f)))
+                (core module $m
+                    (import "host" "{func}" (func $f))
+                    (memory (export "memory") 1)
+                    (func (export "run") (result i32)
+                        call $f
+                        {tail}))
+                (core instance $i (instantiate $m
+                    (with "host" (instance (export "{func}" (func $f_core))))))
+                (func $run (result (result (error string)))
+                    (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+                (export "run" (func $run)))"#
+        ))
+    }
+
+    /// A `run` component that imports interface `iface` exposing exactly `export_decl` (the inner of a
+    /// `(export …)` in an instance type), and never calls it. `export_decl` is a TYPE-CORRECT subset of
+    /// a real WASI interface member (e.g. `"now" (func (result u64))` for `monotonic-clock`, or
+    /// `"error" (type (sub resource))` for `wasi:io/error`), so wasmtime's structural import matching
+    /// RESOLVES it when that interface is linked and REFUSES it (unknown import) when it is not — unlike
+    /// a nullary `(func)` stub, which no real interface structurally matches, so wasmtime would reject
+    /// it whether or not the interface were linked (the hollow-test trap: Security review F1).
+    fn import_component(iface: &str, export_decl: &str) -> Vec<u8> {
+        wasm(&format!(
+            r#"(component
+                (import "{iface}" (instance (export {export_decl})))
+                (core module $m
+                    (memory (export "memory") 1)
+                    (func (export "run") (result i32) i32.const 0))
+                (core instance $i (instantiate $m))
+                (func $run (result (result (error string)))
+                    (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+                (export "run" (func $run)))"#
+        ))
+    }
+
+    /// The test embedder: registers `uchron:engine/engine` (`log`, for the cell-link mirror),
+    /// `test:probe/probe` (`ping`, which records the per-invocation embedder slot), and — under the
+    /// `sql` feature — `test:sql/probe` (`touch`, which opens a transaction so `finalize` acts on it).
+    struct TestHost {
+        /// Every embedder-slot value `ping` observed, in call order — proves per-call isolation.
+        observed_slots: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                observed_slots: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl HostInterfaces for TestHost {
+        fn add_to_linker(&self, linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
+            // `uchron:engine/engine` — a `log` with a string param, matching the cell import. Never
+            // called by the mirror component; present so the component LINKS.
+            linker.instance("uchron:engine/engine")?.func_wrap(
+                "log",
+                |_c: StoreContextMut<'_, HostState>, (_level, _msg): (u8, String)| Ok(()),
+            )?;
+            // `test:probe/probe` `ping` — reads THIS invocation's embedder slot and records it.
+            let observed = self.observed_slots.clone();
+            linker.instance("test:probe/probe")?.func_wrap(
+                "ping",
+                move |mut c: StoreContextMut<'_, HostState>, (): ()| {
+                    let slot = *c
+                        .data_mut()
+                        .embedder_state()
+                        .downcast_ref::<u32>()
+                        .expect("embedder slot is a u32 in these tests");
+                    observed.lock().unwrap().push(slot);
+                    Ok(())
+                },
+            )?;
+            // `test:sql/probe` `touch` — forces a transaction open so the finalize path has work.
+            #[cfg(feature = "sql")]
+            linker.instance("test:sql/probe")?.func_wrap_async(
+                "touch",
+                |mut c: StoreContextMut<'_, HostState>, (): ()| {
+                    Box::new(async move {
+                        c.data_mut()
+                            .sql
+                            .begin_for_test("db")
+                            .await
+                            .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))?;
+                        Ok(())
+                    })
+                },
+            )?;
+            Ok(())
+        }
+    }
+
+    fn engine_with_host(limits: Limits) -> (HandlerEngine, Arc<TestHost>) {
+        let host = Arc::new(TestHost::new());
+        let engine = HandlerEngine::new(limits, 16)
+            .expect("engine builds")
+            .with_host_interfaces(host.clone());
+        (engine, host)
+    }
+
+    // ---- The two uchron refusals, now successes -------------------------------------------------
+
+    #[tokio::test]
+    async fn request_lane_refuses_but_world_lane_links_the_engine_import() {
+        let cell = wasm(CELL_COMPONENT);
+        let (engine, _host) = engine_with_host(Limits::default());
+
+        // REPRODUCE the request-lane refusal uchron pins (handlers_surface.rs): the import is unknown.
+        let request_err = engine
+            .precompile_and_serialize_request("cell", &cell)
+            .expect_err("request lane cannot serve uchron:engine/engine");
+        match request_err {
+            HandlerError::Compile(msg) => assert!(
+                msg.contains("uchron:engine/engine"),
+                "request-lane refusal should name the missing import: {msg}"
+            ),
+            other => panic!("expected a compile refusal, got {other:?}"),
+        }
+
+        // The world lane LINKS it (the embedder supplied the import) and runs `run`.
+        engine
+            .precompile_and_serialize_world("cell", &cell)
+            .expect("world lane links the embedder import");
+        let results = engine
+            .call_export(
+                "cell",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect("run returns");
+        assert_eq!(results.len(), 1, "run returns one result<_, string>");
+    }
+
+    #[tokio::test]
+    async fn request_lane_refuses_but_world_lane_invokes_a_run_export() {
+        let run_only = wasm(RUN_ONLY_COMPONENT);
+        // A fresh engine WITHOUT any embedder — the world lane still serves a no-import `run` cell.
+        let engine = HandlerEngine::new(Limits::default(), 16).expect("engine builds");
+
+        // REPRODUCE the request-lane refusal: a `run` export is not a wasi:http/proxy handler.
+        let request_err = engine
+            .precompile_and_serialize_request("run", &run_only)
+            .expect_err("request lane cannot invoke a run export");
+        match request_err {
+            HandlerError::Compile(msg) => assert!(
+                msg.contains("wasi:http/proxy"),
+                "request-lane refusal should name the proxy world: {msg}"
+            ),
+            other => panic!("expected a compile refusal, got {other:?}"),
+        }
+
+        // The world lane compiles + invokes `run` directly.
+        engine
+            .precompile_and_serialize_world("run", &run_only)
+            .expect("world lane compiles a run-export component");
+        let results = engine
+            .call_export(
+                "run",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect("run returns");
+        assert_eq!(results.len(), 1);
+    }
+
+    // ---- Artifact fingerprint parity (§4): serialize on one engine, hydrate + run on another ----
+
+    #[tokio::test]
+    async fn world_artifact_serializes_and_hydrates_under_one_fingerprint() {
+        let cell = wasm(CELL_COMPONENT);
+        // Producer: compile + serialize the portable artifact.
+        let (producer, _h1) = engine_with_host(Limits::default());
+        let artifact = producer
+            .precompile_and_serialize_world("cell", &cell)
+            .expect("world artifact serializes");
+
+        // Consumer: a SEPARATE engine of the same config hydrates the artifact (no cranelift) and runs
+        // it — proving the world-lane artifact is portable and the deterministic posture is applied on
+        // the hydrate path too (the embedder import still resolves).
+        let (consumer, _h2) = engine_with_host(Limits::default());
+        assert!(
+            !consumer.world_component_warm("cell"),
+            "not resident before hydrate"
+        );
+        consumer
+            .hydrate_world_artifact("cell", &artifact)
+            .expect("world artifact hydrates");
+        assert!(
+            consumer.world_component_warm("cell"),
+            "resident after hydrate"
+        );
+        let results = consumer
+            .call_export(
+                "cell",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect("hydrated world component runs");
+        assert_eq!(results.len(), 1);
+
+        // The fingerprint that PARTITIONS the durable cache is engine-config-derived and
+        // world-independent, so the SAME fingerprint covers request-lane and world-lane artifacts —
+        // one durable partitioning serves both lanes (§4). Equal across two same-config engines.
+        assert_eq!(
+            producer.artifact_fingerprint(),
+            consumer.artifact_fingerprint(),
+            "same engine config ⇒ same artifact fingerprint for both lanes"
+        );
+    }
+
+    // ---- Security focus: deterministic wasi:io-only posture (binding, not vacuous — Sec review F1) --
+
+    /// The world lane links `wasi:io` and NOTHING ELSE of WASI. The fixtures here are TYPE-CORRECT
+    /// subsets of the real WASI 0.2.12 interfaces (the version wasmtime-wasi 50 registers), so each one
+    /// actually binds to wasmtime's structural import matching:
+    /// - a **positive control** — a type-correct `wasi:io` import — MUST resolve, proving the test is
+    ///   not vacuous and the fixture version/type still matches wasmtime-wasi (a bump that breaks the
+    ///   match fails HERE, loudly, instead of letting the negatives pass for the wrong reason);
+    /// - the **negatives** — type-correct `wasi:clocks` / `wasi:random` / `wasi:filesystem` imports —
+    ///   MUST be refused, because the deterministic lane does not link them.
+    ///
+    /// Mutation proof (Security review F1): swapping `build_world_linker`'s
+    /// `wasmtime_wasi_io::add_to_linker_async` for the full `wasmtime_wasi::p2::add_to_linker_async`
+    /// links clocks/random/filesystem too, so every negative below RESOLVES and this test goes RED.
+    /// (The earlier nullary-`(func)` fixtures matched no real interface, so wasmtime refused them with
+    /// the SAME message whether or not WASI was linked — the test passed vacuously under that swap.)
+    #[tokio::test]
+    async fn world_lane_posture_is_wasi_io_only() {
+        let (engine, _host) = engine_with_host(Limits::default());
+
+        // POSITIVE CONTROL + version-drift tripwire: a type-correct `wasi:io/error` import (the `error`
+        // resource, which the lane DOES link) must resolve. If this ever fails, the WASI fixture type or
+        // version drifted from wasmtime-wasi — update the `@0.2.12` fixtures — rather than the negatives
+        // silently passing for the wrong reason.
+        let io_positive =
+            import_component("wasi:io/error@0.2.12", r#""error" (type (sub resource))"#);
+        engine
+            .precompile_and_serialize_world("io-positive", &io_positive)
+            .expect(
+                "positive control: a type-correct wasi:io import MUST resolve on the world lane — if \
+                 this fails, the WASI fixture version/type drifted from wasmtime-wasi 50; update it",
+            );
+
+        // NEGATIVES: type-correct imports of the nondeterministic WASI packages the lane must NOT link.
+        // Because they are type-correct, the full-WASI mutation (see the doc above) makes each resolve
+        // and flips the test — so these assertions genuinely bind to the io-only posture.
+        for (iface, export_decl) in [
+            (
+                "wasi:clocks/monotonic-clock@0.2.12",
+                r#""now" (func (result u64))"#,
+            ),
+            (
+                "wasi:random/random@0.2.12",
+                r#""get-random-u64" (func (result u64))"#,
+            ),
+            (
+                "wasi:filesystem/types@0.2.12",
+                r#""descriptor" (type (sub resource))"#,
+            ),
+        ] {
+            let component = import_component(iface, export_decl);
+            let err = engine
+                .precompile_and_serialize_world(iface, &component)
+                .expect_err(
+                    "the deterministic world lane must not link this nondeterministic import",
+                );
+            match err {
+                HandlerError::Compile(msg) => {
+                    let pkg = iface.split('/').next().unwrap();
+                    assert!(
+                        msg.contains(pkg),
+                        "refusal for {iface} should name the unresolved import: {msg}"
+                    );
+                }
+                other => panic!("expected a compile refusal for {iface}, got {other:?}"),
+            }
+        }
+    }
+
+    // ---- Security focus: Limits (epoch + fuel) enforcement on the lane -------------------------
+
+    // Multi-thread: the spinning guest fiber must not starve the epoch-ticker task (a current-thread
+    // runtime would never advance the epoch, so the deadline could never fire).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn world_lane_enforces_the_epoch_wall_clock_timeout() {
+        let spin = wasm(SPIN_COMPONENT);
+        // A tight wall-clock epoch budget, fuel UNMETERED — so the loop is cut by the epoch, not fuel.
+        let limits = Limits {
+            timeout_ms: 50,
+            fuel: None,
+            ..Limits::default()
+        };
+        let (engine, _host) = engine_with_host(limits);
+        engine
+            .precompile_and_serialize_world("spin", &spin)
+            .expect("compiles");
+        let err = engine
+            .call_export(
+                "spin",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect_err("an infinite loop must hit the epoch deadline");
+        assert!(
+            matches!(err, HandlerError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn world_lane_enforces_the_cpu_fuel_budget() {
+        let spin = wasm(SPIN_COMPONENT);
+        // A small fuel budget, generous wall-clock — so the loop is cut by FUEL, not the epoch.
+        let limits = Limits {
+            timeout_ms: 60_000,
+            fuel: Some(100_000),
+            ..Limits::default()
+        };
+        let (engine, _host) = engine_with_host(limits);
+        engine
+            .precompile_and_serialize_world("spin", &spin)
+            .expect("compiles");
+        let err = engine
+            .call_export(
+                "spin",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect_err("an infinite loop must exhaust the fuel budget");
+        assert!(
+            matches!(err, HandlerError::OutOfFuel),
+            "expected OutOfFuel, got {err:?}"
+        );
+    }
+
+    // ---- Authz follow-up 1a: per-call `Option<Limits>` override on `call_export` ----------------
+
+    /// The override resolver (`world_call_limits`) in isolation: `None` reproduces the
+    /// engine default; a *tightening* override is honored; one that tries to *exceed
+    /// the lane ceiling* is clamped to the max (the ceiling is authoritative); a
+    /// *degenerate* (zero) override is raised to a sane floor. `Limits` is not `PartialEq`,
+    /// so each field is checked individually. (`#[tokio::test]` only because building a
+    /// `HandlerEngine` spawns the epoch ticker, which needs a runtime — nothing is awaited.)
+    #[tokio::test]
+    async fn world_call_limits_override_tightens_raises_and_floors() {
+        // The sync-lane ceiling IS the engine's configured `limits` — use the default.
+        let ceiling = Limits::default();
+        let (engine, _host) = engine_with_host(ceiling);
+
+        // `None` ⇒ exactly today's behavior (`effective_limits(Sync, self.limits)`).
+        let base = engine.world_call_limits(None);
+        assert_eq!(base.memory_bytes, ceiling.memory_bytes);
+        assert_eq!(base.timeout_ms, ceiling.timeout_ms);
+        assert_eq!(base.max_concurrency, ceiling.max_concurrency);
+        assert_eq!(base.fuel, ceiling.fuel);
+        assert_eq!(base.max_body_bytes, ceiling.max_body_bytes);
+
+        // A TIGHTENING override (each field below the ceiling, above the floor) passes
+        // through verbatim.
+        let tight = Limits {
+            memory_bytes: 8 * 1024 * 1024,     // < 64 MiB ceiling, > 1 MiB floor
+            timeout_ms: 500,                   // < 10_000 ceiling, > 10 ms floor
+            max_concurrency: 4,                // < 64
+            fuel: Some(5_000_000),             // metered, > 64 Ki floor; ceiling fuel None ⇒ kept
+            max_body_bytes: Some(1024 * 1024), // < 16 MiB ceiling
+        };
+        let got = engine.world_call_limits(Some(tight));
+        assert_eq!(got.memory_bytes, 8 * 1024 * 1024, "a tighten is honored");
+        assert_eq!(got.timeout_ms, 500);
+        assert_eq!(got.max_concurrency, 4);
+        assert_eq!(got.fuel, Some(5_000_000));
+        assert_eq!(got.max_body_bytes, Some(1024 * 1024));
+
+        // An override that tries to RAISE above the ceiling is clamped to the lane max.
+        let greedy = Limits {
+            memory_bytes: 1 << 30,   // 1 GiB ≫ 64 MiB
+            timeout_ms: 1_000_000,   // ≫ 10_000
+            max_concurrency: 10_000, // ≫ 64
+            fuel: Some(u64::MAX),
+            max_body_bytes: Some(1 << 40), // ≫ 16 MiB
+        };
+        let clamped = engine.world_call_limits(Some(greedy));
+        assert_eq!(
+            clamped.memory_bytes, ceiling.memory_bytes,
+            "memory is clamped to the lane max, never raised past it"
+        );
+        assert_eq!(clamped.timeout_ms, ceiling.timeout_ms);
+        assert_eq!(clamped.max_concurrency, ceiling.max_concurrency);
+        assert_eq!(clamped.max_body_bytes, ceiling.max_body_bytes);
+        // The DEFAULT ceiling does not meter fuel (`None` = unmetered = the largest
+        // budget), so `Some(MAX)` is within it; a metered operator ceiling clamps it —
+        // shown next.
+        assert_eq!(clamped.fuel, Some(u64::MAX));
+
+        // With an operator ceiling that DOES meter fuel, a raising override is clamped
+        // down to the operator's fuel budget — it can never buy more CPU than allowed.
+        let metered = Limits {
+            fuel: Some(1_000_000),
+            ..Limits::default()
+        };
+        let (engine2, _h2) = engine_with_host(metered);
+        let raised = engine2.world_call_limits(Some(Limits {
+            fuel: Some(1 << 40),
+            ..Limits::default()
+        }));
+        assert_eq!(
+            raised.fuel,
+            Some(1_000_000),
+            "fuel is clamped to the operator's metered ceiling"
+        );
+
+        // A DEGENERATE (zero) override is raised to the sane floor, never left in a
+        // call-breaking state — but still never above the ceiling.
+        let degenerate = Limits {
+            memory_bytes: 0,
+            timeout_ms: 0,
+            max_concurrency: 0,
+            fuel: Some(0),
+            max_body_bytes: Some(0),
+        };
+        let floored = engine.world_call_limits(Some(degenerate));
+        assert_eq!(
+            floored.memory_bytes,
+            world_limit_floor::MEMORY_BYTES,
+            "0 memory is floored"
+        );
+        assert_eq!(
+            floored.timeout_ms,
+            world_limit_floor::TIMEOUT_MS,
+            "0 timeout is floored"
+        );
+        assert_eq!(floored.max_concurrency, 1, "0 concurrency is floored to 1");
+        assert_eq!(
+            floored.fuel,
+            Some(world_limit_floor::FUEL),
+            "Some(0) fuel is floored"
+        );
+    }
+
+    /// Representative caller path: a per-call override that TIGHTENS fuel from the
+    /// engine's unmetered default to a small metered budget is honored end-to-end — the
+    /// otherwise-unbounded spin loop is cut by `OutOfFuel` (proving the override reaches
+    /// `new_store`, not just the resolver).
+    #[tokio::test]
+    async fn world_lane_call_honors_a_tightening_fuel_override() {
+        let spin = wasm(SPIN_COMPONENT);
+        // Engine default on this lane: fuel UNMETERED, generous wall clock — nothing here
+        // would stop the loop on its own.
+        let limits = Limits {
+            timeout_ms: 60_000,
+            fuel: None,
+            ..Limits::default()
+        };
+        let (engine, _host) = engine_with_host(limits);
+        engine
+            .precompile_and_serialize_world("spin", &spin)
+            .expect("compiles");
+        // The per-call override meters fuel (finite, well above the floor).
+        let over = Limits {
+            timeout_ms: 60_000,
+            fuel: Some(5_000_000),
+            ..Limits::default()
+        };
+        let err = engine
+            .call_export(
+                "spin",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                Some(over),
+            )
+            .await
+            .expect_err("the tightened fuel budget must cut the infinite loop");
+        assert!(
+            matches!(err, HandlerError::OutOfFuel),
+            "expected OutOfFuel from the tightened budget, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_world_component_is_a_clear_error() {
+        let (engine, _host) = engine_with_host(Limits::default());
+        let err = engine
+            .call_export(
+                "never-compiled",
+                Bindings::new("test"),
+                Box::new(0u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect_err("a non-resident world component cannot be called");
+        assert!(matches!(err, HandlerError::Compile(_)), "got {err:?}");
+    }
+
+    // ---- Security focus: per-invocation embedder-slot isolation --------------------------------
+
+    #[tokio::test]
+    async fn embedder_slot_is_isolated_per_invocation() {
+        let component = call_host_component("test:probe/probe", "ping", false);
+        let (engine, host) = engine_with_host(Limits::default());
+        engine
+            .precompile_and_serialize_world("ping", &component)
+            .expect("compiles");
+
+        // Two calls with DIFFERENT embedder state. Each `ping` must see exactly its own call's slot —
+        // no leak from the first into the second, no reuse of a shared box.
+        engine
+            .call_export(
+                "ping",
+                Bindings::new("test"),
+                Box::new(7u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect("first call");
+        engine
+            .call_export(
+                "ping",
+                Bindings::new("test"),
+                Box::new(42u32),
+                "run",
+                &[],
+                None,
+            )
+            .await
+            .expect("second call");
+
+        let observed = host.observed_slots.lock().unwrap().clone();
+        assert_eq!(
+            observed,
+            vec![7u32, 42u32],
+            "each invocation's host function saw ONLY its own embedder slot"
+        );
+    }
+
+    // ---- Security focus: commit-on-Ok / rollback-on-trap SQL finalize --------------------------
+
+    #[cfg(feature = "sql")]
+    mod sql_finalize {
+        use super::*;
+        use async_trait::async_trait;
+        use boatramp_core::sql::{SqlBackend, SqlError, SqlRows, SqlTransaction, SqlValue};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// A SQL backend double whose single transaction records whether it was committed or rolled
+        /// back, so the world lane's finalize decision is observable.
+        struct RecordingBackend {
+            committed: Arc<AtomicBool>,
+            rolledback: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SqlBackend for RecordingBackend {
+            async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+                Ok(Box::new(RecordingTx {
+                    committed: self.committed.clone(),
+                    rolledback: self.rolledback.clone(),
+                }))
+            }
+        }
+
+        struct RecordingTx {
+            committed: Arc<AtomicBool>,
+            rolledback: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl SqlTransaction for RecordingTx {
+            async fn query(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+                unreachable!("the finalize test never issues a query")
+            }
+            async fn execute(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+                unreachable!("the finalize test never issues a statement")
+            }
+            async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+                self.committed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+                self.rolledback.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        /// Drive `call_export` once against a `touch`-then-`{trap?}` component and report whether the
+        /// enclosing transaction was committed or rolled back.
+        /// A component whose core `start` (run at INSTANTIATION) calls `touch` (opening a transaction)
+        /// then `unreachable`-traps — so the trap surfaces from `instantiate_async`, BEFORE any export
+        /// call. Exercises the F2 finalize-on-instantiation-failure path.
+        fn touch_then_trap_at_instantiation() -> Vec<u8> {
+            wasm(
+                r#"(component
+                    (import "test:sql/probe" (instance $p (export "touch" (func))))
+                    (alias export $p "touch" (func $t))
+                    (core func $t_core (canon lower (func $t)))
+                    (core module $m
+                        (import "host" "touch" (func $touch))
+                        (memory (export "memory") 1)
+                        (func $start call $touch unreachable)
+                        (start $start)
+                        (func (export "run") (result i32) i32.const 0))
+                    (core instance $i (instantiate $m
+                        (with "host" (instance (export "touch" (func $t_core))))))
+                    (func $run (result (result (error string)))
+                        (canon lift (core func $i "run") (memory (core memory $i "memory"))))
+                    (export "run" (func $run)))"#,
+            )
+        }
+
+        async fn run_once(trap_after: bool) -> (bool, bool, Result<Vec<Val>, HandlerError>) {
+            let component = call_host_component("test:sql/probe", "touch", trap_after);
+            let (engine, _host) = engine_with_host(Limits::default());
+            engine
+                .precompile_and_serialize_world("touch", &component)
+                .expect("compiles");
+            let committed = Arc::new(AtomicBool::new(false));
+            let rolledback = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(RecordingBackend {
+                committed: committed.clone(),
+                rolledback: rolledback.clone(),
+            });
+            let bindings = Bindings::new("test").with_sql("db", backend);
+            let result = engine
+                .call_export("touch", bindings, Box::new(0u32), "run", &[], None)
+                .await;
+            (
+                committed.load(Ordering::SeqCst),
+                rolledback.load(Ordering::SeqCst),
+                result,
+            )
+        }
+
+        #[tokio::test]
+        async fn clean_return_commits_the_session() {
+            let (committed, rolledback, result) = run_once(false).await;
+            assert!(result.is_ok(), "run returned cleanly: {result:?}");
+            assert!(
+                committed,
+                "a clean Ok must COMMIT the enclosing transaction"
+            );
+            assert!(!rolledback, "a clean Ok must not roll back");
+        }
+
+        #[tokio::test]
+        async fn a_trap_rolls_back_the_session() {
+            // Reproduce-first: the guest opens a transaction, then traps. The world lane MUST roll the
+            // transaction back, never commit it.
+            let (committed, rolledback, result) = run_once(true).await;
+            assert!(
+                matches!(result, Err(HandlerError::Trap(_))),
+                "the guest trap surfaces as Trap: {result:?}"
+            );
+            assert!(
+                rolledback,
+                "a trap must ROLL BACK the enclosing transaction"
+            );
+            assert!(!committed, "a trap must never commit");
+        }
+
+        #[tokio::test]
+        async fn an_instantiation_trap_rolls_back_the_session() {
+            // Security review F2, reproduce-first: a transaction opened from a core `start` during
+            // instantiation, then a trap BEFORE any export runs. `call_export` must EXPLICITLY roll the
+            // session back on the `instantiate_async` error path — not leave it to backend drop.
+            let component = touch_then_trap_at_instantiation();
+            let (engine, _host) = engine_with_host(Limits::default());
+            engine
+                .precompile_and_serialize_world("inst-trap", &component)
+                .expect("compiles");
+            let committed = Arc::new(AtomicBool::new(false));
+            let rolledback = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(RecordingBackend {
+                committed: committed.clone(),
+                rolledback: rolledback.clone(),
+            });
+            let bindings = Bindings::new("test").with_sql("db", backend);
+            let result = engine
+                .call_export("inst-trap", bindings, Box::new(0u32), "run", &[], None)
+                .await;
+            assert!(
+                matches!(result, Err(HandlerError::Trap(_))),
+                "the instantiation trap surfaces as Trap: {result:?}"
+            );
+            assert!(
+                rolledback.load(Ordering::SeqCst),
+                "an instantiation trap must ROLL BACK a transaction opened during instantiation"
+            );
+            assert!(
+                !committed.load(Ordering::SeqCst),
+                "an instantiation trap must never commit"
+            );
+        }
+
+        // ---- finalize must NOT swallow a failing commit/rollback ------------------------------
+
+        /// A backend whose single transaction FAILS to commit, recording that it was asked — so the
+        /// lane folding a lost commit into `CommitFailed` (rather than reporting success) is visible.
+        struct FailingCommitBackend {
+            attempted: Arc<AtomicBool>,
+        }
+        struct FailingCommitTx {
+            attempted: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl SqlBackend for FailingCommitBackend {
+            async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+                Ok(Box::new(FailingCommitTx {
+                    attempted: self.attempted.clone(),
+                }))
+            }
+        }
+        #[async_trait]
+        impl SqlTransaction for FailingCommitTx {
+            async fn query(&mut self, _s: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+                unreachable!("the finalize test never issues a query")
+            }
+            async fn execute(&mut self, _s: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+                unreachable!("the finalize test never issues a statement")
+            }
+            async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+                self.attempted.store(true, Ordering::SeqCst);
+                Err(SqlError::Other("commit exploded".into()))
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+                Ok(())
+            }
+        }
+
+        /// A backend whose single transaction FAILS to roll back, recording the attempt — so a
+        /// failed rollback is handled (logged), never silently skipped, and never masks the trap.
+        struct FailingRollbackBackend {
+            attempted: Arc<AtomicBool>,
+        }
+        struct FailingRollbackTx {
+            attempted: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl SqlBackend for FailingRollbackBackend {
+            async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+                Ok(Box::new(FailingRollbackTx {
+                    attempted: self.attempted.clone(),
+                }))
+            }
+        }
+        #[async_trait]
+        impl SqlTransaction for FailingRollbackTx {
+            async fn query(&mut self, _s: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+                unreachable!("the finalize test never issues a query")
+            }
+            async fn execute(&mut self, _s: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+                unreachable!("the finalize test never issues a statement")
+            }
+            async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+                Ok(())
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+                self.attempted.store(true, Ordering::SeqCst);
+                Err(SqlError::Other("rollback exploded".into()))
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_commit_on_a_clean_return_surfaces_as_commit_failed() {
+            // Reproduce-first: the guest opens a transaction and returns cleanly, but the COMMIT
+            // fails. The invocation MUST become `CommitFailed` (the writes were lost) — never a
+            // silent success. (Pre-fix: the error was discarded with `let _ =` and the call returned
+            // `Ok`.)
+            let component = call_host_component("test:sql/probe", "touch", false);
+            let (engine, _host) = engine_with_host(Limits::default());
+            engine
+                .precompile_and_serialize_world("commit-fail", &component)
+                .expect("compiles");
+            let attempted = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(FailingCommitBackend {
+                attempted: attempted.clone(),
+            });
+            let bindings = Bindings::new("test").with_sql("db", backend);
+            let result = engine
+                .call_export("commit-fail", bindings, Box::new(0u32), "run", &[], None)
+                .await;
+            assert!(
+                matches!(result, Err(HandlerError::CommitFailed(_))),
+                "a lost commit must surface as CommitFailed, not success: {result:?}"
+            );
+            assert!(
+                attempted.load(Ordering::SeqCst),
+                "the commit was actually attempted (finalize ran)"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_trap_with_a_failing_rollback_still_surfaces_the_trap() {
+            // A guest that traps AND whose rollback then fails: the trap must still be the surfaced
+            // outcome (the rollback failure is logged, never swallowed, and never masks the crash).
+            let component = call_host_component("test:sql/probe", "touch", true);
+            let (engine, _host) = engine_with_host(Limits::default());
+            engine
+                .precompile_and_serialize_world("rollback-fail", &component)
+                .expect("compiles");
+            let attempted = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(FailingRollbackBackend {
+                attempted: attempted.clone(),
+            });
+            let bindings = Bindings::new("test").with_sql("db", backend);
+            let result = engine
+                .call_export("rollback-fail", bindings, Box::new(0u32), "run", &[], None)
+                .await;
+            assert!(
+                matches!(result, Err(HandlerError::Trap(_))),
+                "the trap must not be masked by the rollback failure: {result:?}"
+            );
+            assert!(
+                attempted.load(Ordering::SeqCst),
+                "the rollback was attempted (the failing rollback was handled, not skipped)"
+            );
+        }
     }
 }

@@ -1129,6 +1129,39 @@ async fn serve_resolved(
     // preview-scoped identity; `None` for live serving.
     preview: Option<&str>,
 ) -> Response {
+    // Opt-in sub-path mount (`[routing] base_path`): strip the configured base so
+    // every app-internal routing decision below — redirects, rewrites, handlers,
+    // the PROJECT gateway tier, streams/sessions, static lookup, and header-rule
+    // matching — sees a root-relative path (the app behind `/myapp` is authored for
+    // `/`). A request that is **not** under the mount (an unrelated path, the
+    // prefix-only `/myappX`, or a `..`-traversal that climbs out) is refused here —
+    // `404`, fail-closed — before any content is touched. The base is re-added to
+    // server-generated redirect `Location`s in the match below so app-internal links
+    // resolve behind the mount. This is upstream of the pure `route::resolve` core,
+    // so the Cloudflare edge mirrors it exactly (it strips/re-adds with the same
+    // helpers). An **identity no-op** when no `base_path` is set, so the default
+    // serving path is byte-for-byte unchanged.
+    //
+    // `external_path` keeps the FULL pre-strip path: `base_path` is a tenant-controlled
+    // DeployConfig input, so the OPERATOR gateway tier (`site.routes` + `reserved_paths`,
+    // the higher tier) must be judged in the real root URL space it owns — otherwise a
+    // tenant could set `base_path: "/ops"` to strip an operator-reserved `/ops/**` down to
+    // `/x` and shadow it. Only the project tier + app-internal dispatch use the stripped
+    // path. (Cross-tier routing-integrity fix.)
+    let base_path = manifest.config.base_path.as_str();
+    let external_path = request_path;
+    let stripped_path: String;
+    let request_path: &str = if base_path.is_empty() {
+        request_path
+    } else {
+        match route::strip_base_path(base_path, request_path) {
+            Some(p) => {
+                stripped_path = p;
+                &stripped_path
+            }
+            None => return not_found(),
+        }
+    };
     // Evaluate conditional (`when`) routing against the request. The request
     // context is built only when the deploy has conditional rules, and `vary`
     // carries the request dimensions those conditions read (applied to the
@@ -1175,6 +1208,31 @@ async fn serve_resolved(
                 &vary,
             );
         }
+        // Native (host-served) stream CORS preflight: the method gate below serves only GET/POST, so
+        // an `OPTIONS` preflight for a stream route would fall through to 404 — and a host-served
+        // stream has no guest to emit `Access-Control-*`. Answer the preflight HERE for a stream route
+        // that declares a `cors_allowed_origins` allowlist (empty ⇒ not short-circuited, so the
+        // same-origin default is byte-for-byte unchanged). Reuses the control-plane allowlist
+        // machinery (`cors_preflight_response`): explicit allowlist, never `*`-with-credentials, only a
+        // matched origin echoed, always `Vary: Origin`.
+        if request.method() == Method::OPTIONS
+            && request
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+            && let Some(stream) = manifest.config.streams.iter().find(|s| {
+                !s.cors_allowed_origins.is_empty() && route_matches(&s.route, request_path)
+            })
+        {
+            return apply_vary(
+                cors_preflight_response(
+                    &stream.cors_allowed_origins,
+                    request.headers(),
+                    CORS_STREAM_ALLOW_METHODS,
+                    stream.cors_allow_credentials,
+                ),
+                &vary,
+            );
+        }
         // No handler matched: a configured stream route fans out its messaging topics. A GET is
         // SSE (or a WebSocket on upgrade); a Connect/gRPC-web **server-stream** RPC (PLAN §7 / IU-4)
         // arrives as a POST carrying an enveloped streaming content-type (`application/connect+*`
@@ -1196,6 +1254,11 @@ async fn serve_resolved(
                 .iter()
                 .find(|s| route_matches(&s.route, request_path))
         {
+            // Capture the CORS-allowlisted origin (if any) BEFORE the request is consumed by the serve
+            // path, so the long-lived stream response can echo `Access-Control-Allow-Origin`
+            // (+ `Vary: Origin`) for an allowlisted cross-origin browser client. `None` (empty
+            // allowlist, or a non-allowlisted/absent origin) ⇒ no CORS headers (unchanged).
+            let cors_origin = cors_matched_origin(&stream.cors_allowed_origins, request.headers());
             if let (Some(inner), Some(site_handlers)) = (
                 handlers.inner.as_ref(),
                 site_config
@@ -1216,21 +1279,24 @@ async fn serve_resolved(
                     && request.method() == Method::GET
                     && is_upgrade_request(request.headers())
                 {
-                    return apply_vary(
-                        serve_ws_stream(
-                            inner,
-                            stream_project,
-                            site,
-                            site_handlers,
-                            stream,
-                            request,
-                            request_path,
-                            client_ip,
-                            preview,
-                        )
-                        .await,
-                        &vary,
+                    let mut response = serve_ws_stream(
+                        inner,
+                        stream_project,
+                        site,
+                        site_handlers,
+                        stream,
+                        request,
+                        request_path,
+                        client_ip,
+                        preview,
+                    )
+                    .await;
+                    cors_apply_actual(
+                        &mut response,
+                        cors_origin.as_deref(),
+                        stream.cors_allow_credentials,
                     );
+                    return apply_vary(response, &vary);
                 }
                 // Pull the owned bits the serve + authz need from the request: `&Request` is not
                 // `Send` (the body isn't `Sync`), so nothing borrowed from it is held across the
@@ -1256,23 +1322,26 @@ async fn serve_resolved(
                 if connect_stream_wire.is_some() {
                     let _ = axum::body::to_bytes(request.into_body(), 1 << 20).await;
                 }
-                return apply_vary(
-                    serve_stream(
-                        inner,
-                        stream_project,
-                        site,
-                        site_handlers,
-                        stream,
-                        after,
-                        request_path,
-                        bearer.as_deref(),
-                        client_ip,
-                        preview,
-                        connect_stream_wire,
-                    )
-                    .await,
-                    &vary,
+                let mut response = serve_stream(
+                    inner,
+                    stream_project,
+                    site,
+                    site_handlers,
+                    stream,
+                    after,
+                    request_path,
+                    bearer.as_deref(),
+                    client_ip,
+                    preview,
+                    connect_stream_wire,
+                )
+                .await;
+                cors_apply_actual(
+                    &mut response,
+                    cors_origin.as_deref(),
+                    stream.cors_allow_credentials,
                 );
+                return apply_vary(response, &vary);
             }
             // A stream route on a site with handlers disabled / no runtime
             // is not served (deny by default).
@@ -1346,7 +1415,14 @@ async fn serve_resolved(
         if project_gw.is_enabled()
             || site_gw.is_some_and(boatramp_core::gateway::GatewayConfig::is_enabled)
         {
-            match boatramp_core::gateway::resolve_gateway(Some(project_gw), site_gw, request_path) {
+            // Operator tier judged in the full external frame (`external_path`); project tier in the
+            // base-stripped app frame (`request_path`). Equal when no base_path is set.
+            match boatramp_core::gateway::resolve_gateway(
+                Some(project_gw),
+                site_gw,
+                external_path,
+                request_path,
+            ) {
                 // No gateway route matched — fall through to the rest of the pipeline.
                 GatewayResolution::NoMatch => {}
                 // A route matched but its upstream didn't resolve (unknown name, or an ungranted
@@ -1436,6 +1512,16 @@ async fn serve_resolved(
                         }
                         None => (None, None),
                     };
+                    // Forward the path in the matched tier's frame: a genuine operator route
+                    // (`Operator` and not `via_reference`) owns the full external path and its
+                    // `forward_path`/strip-prefix is written against it; a project route — direct or a
+                    // `shared` reference (`via_reference`) — is authored in the base-stripped app frame.
+                    // Identical when no base_path is set.
+                    let dispatch_path = if m.tier == GatewayTier::Operator && !m.via_reference {
+                        external_path
+                    } else {
+                        request_path
+                    };
                     return apply_vary(
                         dispatch_gateway(
                             request,
@@ -1444,7 +1530,7 @@ async fn serve_resolved(
                             m.upstream_name,
                             upstream,
                             policy,
-                            request_path,
+                            dispatch_path,
                             client_ip,
                             compute_backends,
                             compute_regions,
@@ -1466,7 +1552,13 @@ async fn serve_resolved(
         .map(|s| s.0)
         .unwrap_or(false);
     let response = match outcome {
-        Outcome::Redirect { location, status } => redirect(status, &location),
+        // A server-generated redirect (trailing-slash normalization or a declared
+        // `redirects` rule) carries an app-internal, root-relative `Location`; re-add
+        // the mount base so the browser lands back under `/myapp` (a no-op when no
+        // base_path is set, and absolute/scheme-relative targets are left untouched).
+        Outcome::Redirect { location, status } => {
+            redirect(status, &route::prefix_base_path(base_path, &location))
+        }
         Outcome::Proxy { url } => proxy(request, &url, &manifest.config, client_ip).await,
         Outcome::File {
             path: served,

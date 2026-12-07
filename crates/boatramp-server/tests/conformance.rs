@@ -393,6 +393,229 @@ async fn redirect_and_custom_404() {
     assert_eq!(body, b"<h1>nope</h1>"); // custom error document
 }
 
+/// Seed a second site, "based", whose deploy is mounted at a `base_path` sub-path
+/// (`/myapp`) — for the opt-in sub-path-mount serving tests. Same shape as [`seed`];
+/// a distinct site name so one `DeployStore` carries both the default and based sites.
+async fn seed_based(deploy: &DeployStore) {
+    let put = |bytes: &'static [u8]| {
+        let deploy = deploy.clone();
+        async move {
+            let hash = sha256_hex(bytes);
+            let stream: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+            deploy.put_blob(&hash, stream).await.unwrap();
+            hash
+        }
+    };
+    let (_h, index_entry) = file(b"<h1>mounted-home</h1>", Some("text/html"));
+    let (_h, about_entry) = file(b"<h1>mounted-about</h1>", Some("text/html"));
+    let (_h, nf_entry) = file(b"<h1>mounted-404</h1>", Some("text/html"));
+    put(b"<h1>mounted-home</h1>").await;
+    put(b"<h1>mounted-about</h1>").await;
+    put(b"<h1>mounted-404</h1>").await;
+
+    let mut files = BTreeMap::new();
+    files.insert("index.html".to_string(), index_entry);
+    files.insert("about.html".to_string(), about_entry);
+    files.insert("404.html".to_string(), nf_entry);
+
+    let config = DeployConfig {
+        base_path: "/myapp".to_string(),
+        clean_urls: true,
+        error_documents: BTreeMap::from([(404, "/404.html".to_string())]),
+        redirects: vec![Redirect {
+            from: "/old".to_string(),
+            to: "/new".to_string(),
+            status: 301,
+            when: None,
+        }],
+        ..DeployConfig::default()
+    };
+    let manifest = Manifest {
+        files,
+        config,
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "based", &id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn base_path_mount_strips_and_serves_at_the_mount() {
+    let deploy = seed().await;
+    seed_based(&deploy).await;
+
+    // Under the mount, the base is stripped so the app's root index serves — proving
+    // the app sees a root-relative path, not the external `/myapp/...`.
+    let (status, _, body) = send(&deploy, get("/_sites/based/myapp/")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<h1>mounted-home</h1>");
+    // The bare mount (no trailing slash) also reaches the app root.
+    let (status, _, body) = send(&deploy, get("/_sites/based/myapp")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<h1>mounted-home</h1>");
+    // A clean URL resolves against the STRIPPED path: /myapp/about -> app `/about` -> about.html.
+    let (status, _, body) = send(&deploy, get("/_sites/based/myapp/about")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<h1>mounted-about</h1>");
+}
+
+#[tokio::test]
+async fn base_path_mount_re_adds_base_to_server_redirects() {
+    let deploy = seed().await;
+    seed_based(&deploy).await;
+    // A declared redirect matches the STRIPPED path (`/old`) — proving the strip — and
+    // its `Location` is re-rooted behind the mount (`/myapp/new`) — proving the re-add,
+    // so an app-internal link resolves correctly behind the mount.
+    let (status, headers, _) = send(&deploy, get("/_sites/based/myapp/old")).await;
+    assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(headers[header::LOCATION], "/myapp/new");
+}
+
+#[tokio::test]
+async fn base_path_mount_rejects_prefix_confusion_and_traversal() {
+    let deploy = seed().await;
+    seed_based(&deploy).await;
+
+    // Nothing is served at the mount root or outside the mount (fail-closed).
+    let (status, _, _) = send(&deploy, get("/_sites/based/")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A prefix-only sibling must NOT be served as if it were `/` under the mount.
+    let (status, _, _) = send(&deploy, get("/_sites/based/myappX")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&deploy, get("/_sites/based/myapp-evil/foo")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A `..`-traversal that climbs OUT of the mount collapses first, then 404s — it can
+    // never reach a path outside the mount…
+    let (status, _, _) = send(&deploy, get("/_sites/based/myapp/../secret")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // …while a `..` that stays WITHIN the mount still resolves (so the 404 above is the
+    // mount boundary being enforced, not dot-segments being blanket-rejected).
+    let (status, _, body) = send(&deploy, get("/_sites/based/myapp/sub/../about")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<h1>mounted-about</h1>");
+}
+
+#[tokio::test]
+async fn base_path_mount_serves_custom_404_under_the_mount() {
+    let deploy = seed().await;
+    seed_based(&deploy).await;
+    // A miss *under* the mount serves the app's own (app-relative) custom 404 document.
+    let (status, _, body) = send(&deploy, get("/_sites/based/myapp/no-such-page")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, b"<h1>mounted-404</h1>");
+}
+
+#[tokio::test]
+async fn base_path_default_serving_is_byte_for_byte_unchanged() {
+    // With no base_path configured, serving is identical to before: the redirect
+    // `Location` is NOT prefixed, and a path is served verbatim (identity strip).
+    let deploy = seed().await;
+    let (status, headers, _) = send(&deploy, get("/_sites/test/old")).await;
+    assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(headers[header::LOCATION], "/new"); // not re-rooted
+    let (status, _, body) = send(&deploy, get("/_sites/test/about")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"<h1>about</h1>");
+}
+
+/// Cross-tier routing-integrity (Security review MEDIUM): a tenant `base_path` must not shift the
+/// frame the OPERATOR gateway tier is judged in. The operator owns `/ops/**` in the root URL space;
+/// the tenant mounts its app at `base_path: "/ops"` with its OWN content at the app root (`/x`).
+/// External `/ops/x` must reach the OPERATOR upstream (its route is judged on the FULL external path),
+/// never the tenant's content — which a stripped-frame (`/x`) evaluation would wrongly serve. This is
+/// exactly the shadow the fix closes: without it, the operator route `/ops/**` is matched against the
+/// stripped `/x`, misses, and the tenant's `/x` captures `/ops/x`.
+#[tokio::test]
+async fn base_path_mount_cannot_shadow_an_operator_gateway_route() {
+    let port = spawn_mock_upstream().await;
+    let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+
+    // Tenant deploy: mounted at /ops, serving a static file at the APP root `/x`.
+    let put = |bytes: &'static [u8]| {
+        let deploy = deploy.clone();
+        async move {
+            let hash = sha256_hex(bytes);
+            let stream: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+            deploy.put_blob(&hash, stream).await.unwrap();
+            hash
+        }
+    };
+    let (_h, x_entry) = file(b"TENANT-X", Some("text/plain"));
+    put(b"TENANT-X").await;
+    let mut files = BTreeMap::new();
+    files.insert("x.html".to_string(), x_entry);
+    let config = DeployConfig {
+        base_path: "/ops".to_string(),
+        clean_urls: true,
+        ..DeployConfig::default()
+    };
+    let manifest = Manifest {
+        files,
+        config,
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "xt", &id)
+        .await
+        .unwrap();
+
+    // Operator (site) gateway: owns `/ops/**` in the ROOT URL space.
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "xt",
+            &SiteConfig {
+                domains: DomainConfig {
+                    primary: Some("xt.local".into()),
+                    ..Default::default()
+                },
+                gateway: Some(GatewayConfig {
+                    reserved_paths: vec!["/ops/**".into()],
+                    upstreams: BTreeMap::from([(
+                        "ops".to_string(),
+                        Upstream {
+                            target: format!("http://127.0.0.1:{port}"),
+                            ..Default::default()
+                        },
+                    )]),
+                    routes: vec![GatewayRoute {
+                        matches: "/ops/**".into(),
+                        upstream: "ops".into(),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // External /ops/x → the OPERATOR upstream, which forwarded the FULL external path (`/ops/x`) —
+    // proving the operator tier was judged in the full frame. Without the fix, the tenant static
+    // `TENANT-X` (the app's `/x`, via the stripped frame) would serve instead.
+    let mut req = get("/ops/x");
+    req.headers_mut()
+        .insert(header::HOST, "xt.local".parse().unwrap());
+    let (status, headers, body) = send_gw(&deploy, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["x-upstream"], "mock",
+        "the OPERATOR upstream must serve it, not the tenant's content"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "UP:/ops/x",
+        "the operator tier forwarded the full external path"
+    );
+}
+
 #[tokio::test]
 async fn conditional_304() {
     let deploy = seed().await;
@@ -550,6 +773,166 @@ async fn gateway_proxies_to_declared_upstream() {
     let (status, headers, _) = send(&deploy, req).await;
     assert!(!headers.contains_key("x-upstream"));
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A mock upstream that **virtual-host-routes**: it returns `200` only when the
+/// `Host` it receives equals `expected`, and `404` otherwise — modelling a backend
+/// (tokenfield's loopback origin) that fronts many domains and routes strictly by
+/// `Host`. Every response still echoes `x-saw-host` so a test sees what was forwarded.
+async fn spawn_vhost_upstream(expected: &'static str) -> u16 {
+    let app = axum::Router::new().fallback(move |req: Request<Body>| async move {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("-")
+            .to_string();
+        let status = if host == expected {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let mut resp = axum::response::Response::new(Body::from(format!("VH:{host}")));
+        *resp.status_mut() = status;
+        resp.headers_mut()
+            .insert("x-saw-host", host.parse().unwrap());
+        resp
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+/// Build a gateway site `api-dev` (domain `api-dev.tokenfield.ai`, route `/**` → `rev`) whose single
+/// upstream targets `port`, with the given `host_header` / `preserve_host`. Mirrors tokenfield's
+/// exact topology.
+async fn seed_hostroute_site(
+    deploy: &DeployStore,
+    port: u16,
+    host_header: Option<&str>,
+    preserve_host: bool,
+) {
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "test",
+            &SiteConfig {
+                domains: DomainConfig {
+                    primary: Some("api-dev.tokenfield.ai".into()),
+                    ..Default::default()
+                },
+                gateway: Some(GatewayConfig {
+                    reserved_paths: Vec::new(),
+                    upstreams: BTreeMap::from([(
+                        "rev".to_string(),
+                        Upstream {
+                            target: format!("http://127.0.0.1:{port}"),
+                            host_header: host_header.map(str::to_string),
+                            preserve_host,
+                            ..Default::default()
+                        },
+                    )]),
+                    routes: vec![GatewayRoute {
+                        matches: "/**".into(),
+                        upstream: "rev".into(),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Reproduce-first + fix (tokenfield host-routing): a backend that vhost-routes by the real request
+/// domain. The DEFAULT (`Host` rewritten to the upstream authority) sends `127.0.0.1:<port>` → the
+/// backend 404s (the symptom: a 404 relayed from a backend that never recognised the Host). The fix
+/// — `preserve_host` — forwards the client's real `Host` (`api-dev.tokenfield.ai`) → `200`. A fixed
+/// `host_header` set to that same vhost also forwards it (the pre-existing override, confirmed to
+/// forward its value). Mutation proof: reverting the `PreserveClient` arm in `proxy_upstream` makes
+/// the preserve case forward the authority again → it 404s → this test fails.
+#[tokio::test]
+async fn gateway_preserve_host_lets_a_vhost_backend_route_by_real_domain() {
+    let port = spawn_vhost_upstream("api-dev.tokenfield.ai").await;
+
+    // DEFAULT: Host rewritten to the upstream authority → the vhost backend 404s (the gap).
+    let deploy = seed().await;
+    seed_hostroute_site(&deploy, port, None, false).await;
+    let mut req = get("/anything");
+    req.headers_mut()
+        .insert(header::HOST, "api-dev.tokenfield.ai".parse().unwrap());
+    let (status, headers, _) = send_gw(&deploy, req).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "default rewrites Host to the upstream authority, which a vhost backend 404s"
+    );
+    assert_eq!(headers["x-saw-host"], format!("127.0.0.1:{port}"));
+
+    // FIX — preserve_host: the client's real Host is forwarded → the vhost backend serves it.
+    let deploy = seed().await;
+    seed_hostroute_site(&deploy, port, None, true).await;
+    let mut req = get("/anything");
+    req.headers_mut()
+        .insert(header::HOST, "api-dev.tokenfield.ai".parse().unwrap());
+    let (status, headers, body) = send_gw(&deploy, req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "preserve_host must forward the client's real Host so the vhost backend routes it"
+    );
+    assert_eq!(headers["x-saw-host"], "api-dev.tokenfield.ai");
+    assert_eq!(String::from_utf8_lossy(&body), "VH:api-dev.tokenfield.ai");
+
+    // A FIXED host_header set to the backend's known vhost also forwards that value (the override
+    // already worked; this locks it so a regression in the Host-forward rework is caught).
+    let deploy = seed().await;
+    seed_hostroute_site(&deploy, port, Some("api-dev.tokenfield.ai"), false).await;
+    let mut req = get("/anything");
+    req.headers_mut()
+        .insert(header::HOST, "api-dev.tokenfield.ai".parse().unwrap());
+    let (status, headers, _) = send_gw(&deploy, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-saw-host"], "api-dev.tokenfield.ai");
+}
+
+/// SECURITY (foci #1): the inbound site/route match is keyed on the client's `Host` → verified
+/// domain, NEVER on the upstream's `host_header`. Set `host_header` to a value (`evil.example`) that
+/// is NOT the site's domain: a request whose real Host is the site domain still matches + forwards
+/// (with `Host: evil.example` sent to the backend), while a request whose Host is the `host_header`
+/// value does NOT resolve to this site at all. So no crafted `Host`/`host_header` can steer routing.
+#[tokio::test]
+async fn gateway_inbound_match_ignores_host_header_value() {
+    let port = spawn_mock_upstream().await; // echoes x-saw-host, always 200
+    let deploy = seed().await;
+    seed_hostroute_site(&deploy, port, Some("evil.example"), false).await;
+
+    // Real client Host = the verified domain → matches the site, forwards with the override.
+    let mut req = get("/anything");
+    req.headers_mut()
+        .insert(header::HOST, "api-dev.tokenfield.ai".parse().unwrap());
+    let (status, headers, _) = send_gw(&deploy, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["x-saw-host"], "evil.example",
+        "host_header is forwarded only as the upstream Host"
+    );
+
+    // Client Host = the host_header VALUE (`evil.example`), which is not a domain of this site →
+    // it must NOT resolve to the site's gateway (no upstream hit). It falls through to normal
+    // serving for the default/unmatched host (a 404 with no upstream header).
+    let mut req = get("/anything");
+    req.headers_mut()
+        .insert(header::HOST, "evil.example".parse().unwrap());
+    let (_, headers, _) = send_gw(&deploy, req).await;
+    assert!(
+        !headers.contains_key("x-upstream"),
+        "a request whose Host equals the host_header value must NOT reach the site's upstream — \
+         the inbound match keys on the verified domain, not host_header"
+    );
 }
 
 /// Under the strict `multi-tenant` default, a site-declared upstream
@@ -1560,6 +1943,7 @@ async fn handler_route_dispatches_through_engine() {
     );
     let config = DeployConfig {
         handlers: vec![HandlerConfig {
+            verify_caller: None,
             no_secrets: false,
             secrets: Vec::new(),
             tenancy: None,
@@ -1577,7 +1961,9 @@ async fn handler_route_dispatches_through_engine() {
             upload_containers: Vec::new(),
             blobstore_containers: Vec::new(),
             egress_allowlist: Vec::new(),
+            dynamic_egress_hosts: Vec::new(),
             dns_publish_zones: Vec::new(),
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: Vec::new(),
         }],
         ..Default::default()
@@ -1599,24 +1985,27 @@ async fn handler_route_dispatches_through_engine() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -1725,6 +2114,7 @@ async fn perf_host_await_overlap_repro() {
     );
     let config = DeployConfig {
         handlers: vec![HandlerConfig {
+            verify_caller: None,
             no_secrets: false,
             secrets: Vec::new(),
             tenancy: None,
@@ -1742,7 +2132,9 @@ async fn perf_host_await_overlap_repro() {
             upload_containers: Vec::new(),
             blobstore_containers: Vec::new(),
             egress_allowlist: Vec::new(),
+            dynamic_egress_hosts: Vec::new(),
             dns_publish_zones: Vec::new(),
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: Vec::new(),
         }],
         ..Default::default()
@@ -1762,11 +2154,12 @@ async fn perf_host_await_overlap_repro() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -1951,6 +2344,7 @@ async fn serve_admission_gate_bounds_concurrency() {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     secrets: Vec::new(),
                     tenancy: None,
@@ -1968,7 +2362,9 @@ async fn serve_admission_gate_bounds_concurrency() {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -1985,11 +2381,12 @@ async fn serve_admission_gate_bounds_concurrency() {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        allow_imports: vec!["wasi:keyvalue".to_string()],
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .allow_imports(vec!["wasi:keyvalue".to_string()])
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -2169,6 +2566,7 @@ async fn latency_floor_repro() {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     secrets: Vec::new(),
                     // Schema load at build_bindings is UNCONDITIONAL (runs every serve regardless of
@@ -2189,7 +2587,9 @@ async fn latency_floor_repro() {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -2206,13 +2606,12 @@ async fn latency_floor_repro() {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        // The site secret POOL `resolve_env` resolves on every serve (one store.get
-                        // per entry, serially).
-                        secrets: site_secrets,
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .secrets(site_secrets)
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -2386,6 +2785,7 @@ async fn secret_resolution_floor_gate() {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets,
                     secrets: Vec::new(),
                     tenancy: None,
@@ -2403,7 +2803,9 @@ async fn secret_resolution_floor_gate() {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -2420,11 +2822,12 @@ async fn secret_resolution_floor_gate() {
                 ProjectRef::DEFAULT,
                 "blog",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        secrets: site_secrets,
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .secrets(site_secrets)
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -2540,6 +2943,7 @@ async fn cookie_auth_csrf_gate_fires_in_the_pipeline() {
     );
     let config = DeployConfig {
         handlers: vec![HandlerConfig {
+            verify_caller: None,
             no_secrets: false,
             secrets: Vec::new(),
             tenancy: None,
@@ -2557,7 +2961,9 @@ async fn cookie_auth_csrf_gate_fires_in_the_pipeline() {
             upload_containers: Vec::new(),
             blobstore_containers: Vec::new(),
             egress_allowlist: Vec::new(),
+            dynamic_egress_hosts: Vec::new(),
             dns_publish_zones: Vec::new(),
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: Vec::new(),
         }],
         ..Default::default()
@@ -2578,14 +2984,15 @@ async fn cookie_auth_csrf_gate_fires_in_the_pipeline() {
             ProjectRef::DEFAULT,
             "app",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    cookie_auth: Some(CookieAuthConfig {
-                        cookie_name: "session".to_string(),
-                        allowed_origins: vec!["https://app.example.com".to_string()],
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .cookie_auth(Some(CookieAuthConfig {
+                            cookie_name: "session".to_string(),
+                            allowed_origins: vec!["https://app.example.com".to_string()],
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -2642,14 +3049,15 @@ async fn cookie_auth_csrf_gate_fires_in_the_pipeline() {
             ProjectRef::DEFAULT,
             "app",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    cookie_auth: Some(CookieAuthConfig {
-                        cookie_name: "session".to_string(),
-                        allowed_origins: Vec::new(),
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .cookie_auth(Some(CookieAuthConfig {
+                            cookie_name: "session".to_string(),
+                            allowed_origins: Vec::new(),
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4164,6 +4572,7 @@ async fn activation_during_traffic_drops_no_requests() {
         },
     );
     let handler = HandlerConfig {
+        verify_caller: None,
         no_secrets: false,
         secrets: Vec::new(),
         tenancy: None,
@@ -4181,7 +4590,9 @@ async fn activation_during_traffic_drops_no_requests() {
         upload_containers: Vec::new(),
         blobstore_containers: Vec::new(),
         egress_allowlist: Vec::new(),
+        dynamic_egress_hosts: Vec::new(),
         dns_publish_zones: Vec::new(),
+        dynamic_dns_zones: Vec::new(),
         dns_publish_ns_targets: Vec::new(),
     };
     // Two distinct deployments serving the same handler. B adds a (non-matching)
@@ -4221,24 +4632,27 @@ async fn activation_during_traffic_drops_no_requests() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4336,6 +4750,7 @@ async fn preview_runs_handlers_scoped_off_live_state() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -4353,7 +4768,9 @@ async fn preview_runs_handlers_scoped_off_live_state() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -4373,24 +4790,27 @@ async fn preview_runs_handlers_scoped_off_live_state() {
                     primary: Some("blog.local".into()),
                     ..Default::default()
                 },
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4471,6 +4891,7 @@ async fn activation_refuses_broken_component() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -4488,7 +4909,9 @@ async fn activation_refuses_broken_component() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -4501,24 +4924,27 @@ async fn activation_refuses_broken_component() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: Vec::new(),
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(Vec::new())
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4603,7 +5029,9 @@ async fn activation_refuses_a_non_consumer_component() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
                 topic: "orders/created".to_string(),
                 component: "consumer.wasm".to_string(),
@@ -4625,24 +5053,27 @@ async fn activation_refuses_a_non_consumer_component() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: Vec::new(),
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(Vec::new())
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4718,6 +5149,7 @@ async fn activation_refuses_disallowed_import() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -4735,7 +5167,9 @@ async fn activation_refuses_disallowed_import() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -4749,24 +5183,27 @@ async fn activation_refuses_disallowed_import() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: Vec::new(),
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(Vec::new())
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4829,6 +5266,7 @@ async fn activation_refuses_oversized_component() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -4846,7 +5284,9 @@ async fn activation_refuses_oversized_component() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -4860,24 +5300,27 @@ async fn activation_refuses_oversized_component() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -4943,6 +5386,7 @@ async fn handler_route_with_sql_dispatches_through_engine() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -4960,7 +5404,9 @@ async fn handler_route_with_sql_dispatches_through_engine() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -4973,25 +5419,27 @@ async fn handler_route_with_sql_dispatches_through_engine() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["sql".to_string()],
-                    max_memory_mb: None,
-                    max_timeout_ms: None,
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    // A sql importer declares tenancy (this test isn't about tenancy).
-                    tenancy: Some(boatramp_core::tenancy::Tenancy::Disabled),
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(vec!["sql".to_string()])
+                        .max_memory_mb(None)
+                        .max_timeout_ms(None)
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(Some(boatramp_core::tenancy::Tenancy::Disabled))
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -5081,6 +5529,7 @@ async fn handler_opens_named_sql_databases_with_least_privilege() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -5099,7 +5548,9 @@ async fn handler_opens_named_sql_databases_with_least_privilege() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -5112,19 +5563,17 @@ async fn handler_opens_named_sql_databases_with_least_privilege() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    // The site EXPOSES all three, but the handler only gets the two it requested.
-                    allow_imports: vec![
-                        "sql".into(),
-                        "sql:product".into(),
-                        "sql:privileged".into(),
-                    ],
-                    // A sql importer must declare tenancy under the fail-closed default posture;
-                    // this test is about named-sql least-privilege, not tenancy.
-                    tenancy: Some(boatramp_core::tenancy::Tenancy::Disabled),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec![
+                            "sql".into(),
+                            "sql:product".into(),
+                            "sql:privileged".into(),
+                        ])
+                        .tenancy(Some(boatramp_core::tenancy::Tenancy::Disabled))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -5217,6 +5666,7 @@ async fn per_site_timeout_cap_applies() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -5234,7 +5684,9 @@ async fn per_site_timeout_cap_applies() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -5247,24 +5699,27 @@ async fn per_site_timeout_cap_applies() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: Vec::new(),
-                    max_memory_mb: None,
-                    max_timeout_ms: Some(50), // far below the engine's 10s default
-                    max_concurrency: None,
-                    max_fuel: None,
-                    secrets: BTreeMap::new(),
-                    background_aliases: Vec::new(),
-                    max_stream_connections: None,
-                    max_log_rate: None,
-                    disable_log_capture: false,
-                    cache: None,
-                    graphql: None,
-                    cookie_auth: None,
-                    tenancy: None,
-                    allow_ceiling_exceptions: false,
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .egress_allow(BTreeMap::new())
+                        .enabled(true)
+                        .allow_imports(Vec::new())
+                        .max_memory_mb(None)
+                        .max_timeout_ms(Some(50))
+                        .max_concurrency(None)
+                        .max_fuel(None)
+                        .secrets(BTreeMap::new())
+                        .background_aliases(Vec::new())
+                        .max_stream_connections(None)
+                        .max_log_rate(None)
+                        .disable_log_capture(false)
+                        .cache(None)
+                        .graphql(None)
+                        .cookie_auth(None)
+                        .tenancy(None)
+                        .allow_ceiling_exceptions(false)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -5343,11 +5798,11 @@ async fn stream_route_fans_out_text_and_binary_events() {
     let manifest = Manifest {
         files: BTreeMap::new(),
         config: DeployConfig {
-            streams: vec![StreamConfig {
-                route: "/events".to_string(),
-                topics: vec!["orders/created".to_string()],
-                ..Default::default()
-            }],
+            streams: vec![
+                StreamConfig::builder("/events")
+                    .topics(vec!["orders/created".to_string()])
+                    .build(),
+            ],
             ..Default::default()
         },
         ..Default::default()
@@ -5362,10 +5817,7 @@ async fn stream_route_fans_out_text_and_binary_events() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -5438,6 +5890,807 @@ fn base64_encode_bytes(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+// ---- CORS for native (host-served) SSE streams (StreamConfig::cors_allowed_origins) ----
+//
+// A native stream has no guest to emit `Access-Control-*`, so the host wires CORS onto the serving
+// path itself: it answers the preflight `OPTIONS` and echoes `Access-Control-Allow-Origin` (for an
+// allowlisted origin only) onto the SSE response — reusing the control-plane allowlist machinery.
+
+#[cfg(feature = "handlers")]
+const STREAM_CORS_ORIGIN: &str = "https://app.example.com";
+
+/// Build a router serving an SSE stream at `/_sites/blog/events` over `orders/created`, with the
+/// given per-stream CORS `allowlist` and `allow_credentials` (`StreamConfig::cors_allow_credentials`).
+/// Returns the app (one-shot) plus the `LogMessaging` handle so a test can publish into the fan-out.
+/// Mirrors `stream_route_fans_out_text_and_binary_events`.
+#[cfg(feature = "handlers")]
+async fn stream_cors_app(
+    allowlist: &[&str],
+    allow_credentials: bool,
+) -> (
+    axum::Router,
+    std::sync::Arc<boatramp_core::messaging::LogMessaging>,
+) {
+    use boatramp_core::config::{HandlersSiteConfig, StreamConfig};
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+
+    let manifest = Manifest {
+        files: BTreeMap::new(),
+        config: DeployConfig {
+            streams: vec![
+                StreamConfig::builder("/events")
+                    .topics(vec!["orders/created".to_string()])
+                    .cors_allowed_origins(allowlist.iter().map(|s| (*s).to_string()).collect())
+                    .cors_allow_credentials(allow_credentials)
+                    .build(),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "blog", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "blog",
+            &SiteConfig {
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let messaging: Arc<dyn Messaging> = log.clone();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, Some(messaging));
+    let app = router(deploy, Auth::disabled(), runtime);
+    (app, log)
+}
+
+#[cfg(feature = "handlers")]
+fn stream_cors_conn(mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    req
+}
+
+#[cfg(feature = "handlers")]
+fn stream_cors_vary_has_origin(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(header::VARY)
+        .iter()
+        .any(|v| v.as_bytes().eq_ignore_ascii_case(b"origin"))
+}
+
+/// A preflight `OPTIONS` from an allowed origin is answered by the host (the stream dispatch only
+/// serves GET/POST, so without this it would 404): `204` + echoed origin, the stream allow-methods
+/// (`GET, POST, OPTIONS`), the echoed request headers, `Max-Age`, and `Vary: Origin`.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_preflight_from_allowed_origin() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "last-event-id")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_METHODS],
+        "GET, POST, OPTIONS"
+    );
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "last-event-id"
+    );
+    assert!(headers.contains_key(header::ACCESS_CONTROL_MAX_AGE));
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// A preflight from a NON-allowlisted origin is answered (allowlist is configured) but carries **no**
+/// `Access-Control-*` headers — so the browser blocks the cross-origin stream.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_preflight_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+/// The actual SSE `GET` from an allowed origin echoes `Access-Control-Allow-Origin` + `Vary: Origin`,
+/// and the stream still works (a published event is framed verbatim) — CORS doesn't disturb the SSE
+/// body.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_sse_get_echoes_allowed_origin_and_streams() {
+    use std::time::Duration;
+    let (app, log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+
+    // SSE framing is intact: a publish reaches the connection as a verbatim event.
+    use boatramp_core::messaging::Messaging;
+    let mut body = response.into_body().into_data_stream();
+    log.publish("default/blog/orders/created", b"hello")
+        .await
+        .unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("timed out waiting for event")
+        .expect("stream ended")
+        .expect("body error");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: orders/created"), "got: {text:?}");
+    assert!(text.contains("data: hello"), "got: {text:?}");
+}
+
+/// An SSE `GET` from a NON-allowlisted origin gets no `Access-Control-Allow-Origin` (the browser
+/// blocks it) — the host never reflects an unmatched origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_sse_get_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+/// With NO allowlist configured (the default), the SSE stream is served with no `Access-Control-*`
+/// headers at all — the same-origin default is unchanged — and a preflight `OPTIONS` is NOT
+/// short-circuited (it is not a stream method, so it falls through, unchanged).
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_off_by_default_no_headers() {
+    // GET with an Origin but no allowlist → served, no CORS headers.
+    let (app, _log) = stream_cors_app(&[], false).await;
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+
+    // OPTIONS preflight with no allowlist → not short-circuited (no CORS headers).
+    let (app2, _log2) = stream_cors_app(&[], false).await;
+    let req2 = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp2 = app2.oneshot(req2).await.unwrap();
+    assert!(
+        !resp2
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+// ---- Opt-in credentialed CORS for native streams (StreamConfig::cors_allow_credentials) ----
+//
+// A cookie-auth (`credentials: "include"`) SPA needs `Access-Control-Allow-Credentials: true` on
+// BOTH the preflight and the actual response before the browser lets a credentialed cross-origin
+// request through. Opt-in, default `false` (asserted above by every `stream_cors_app(..., false)`
+// case, none of which ever carries `ACAC`); with the flag `true` it is emitted alongside the
+// SPECIFIC echoed origin only (never `*`).
+
+/// With `cors_allow_credentials: true`, the preflight `OPTIONS` from an allowed origin carries
+/// `Access-Control-Allow-Credentials: true` alongside the specific echoed origin + `Vary: Origin`.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_preflight_from_allowed_origin_sets_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], true).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// With `cors_allow_credentials: true`, the actual SSE `GET` response from an allowed origin also
+/// carries `Access-Control-Allow-Credentials: true` alongside the echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_sse_get_echoes_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], true).await;
+
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        STREAM_CORS_ORIGIN
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+        "true"
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// With the flag at its default `false`, the preflight + actual response for an allowed origin
+/// carry NO `Access-Control-Allow-Credentials` — the v0.77.1 behavior, unchanged.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_default_false_omits_acac() {
+    let (app, _log) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = stream_cors_app(&[STREAM_CORS_ORIGIN], false).await;
+    let req2 = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, STREAM_CORS_ORIGIN)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+}
+
+/// Security hardening: a `["*"]` allowlist + `cors_allow_credentials: true`, hit with a CRAFTED
+/// literal `Origin: *` request header (no real browser ever sends one — a genuine browser origin
+/// is always `scheme://host[:port]` or `null`), must NEVER pair `ACAC: true` with `ACAO: *` — the
+/// one combination the Fetch spec disallows for a credentialed request. `ACAO: *` is still echoed
+/// (that pre-existing echo-the-caller's-literal-origin behavior is unchanged); only the NEW `ACAC`
+/// emission is guarded off when the echoed origin is literal `*`. Covers both the preflight and
+/// the actual response.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cors_credentials_literal_wildcard_origin_never_gets_acac() {
+    let (app, _log) = stream_cors_app(&["*"], true).await;
+    let req = stream_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = stream_cors_app(&["*"], true).await;
+    let req2 = stream_cors_conn(
+        Request::builder()
+            .method("GET")
+            .uri("/_sites/blog/events")
+            .header(header::ORIGIN, "*")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+}
+
+// ---- CORS for the host-served GraphQL subscription SSE stream
+// (HandlerGraphqlConfig::cors_allowed_origins) ----
+//
+// Capability parity with the native-stream CORS above: a GraphQL subscription is ALSO served by
+// the host as a graphql-sse stream (`serve_graphql_subscription` / `serve_graphql_run_subscription`
+// in `stream.rs`), with no guest in the loop to emit `Access-Control-*`, so the same allowlist knob
+// + the same control-plane CORS machinery apply to the `/graphql` endpoint.
+
+#[cfg(feature = "handlers")]
+const GRAPHQL_CORS_ORIGIN: &str = "https://app-dev.example";
+
+/// Build a router serving a `/graphql` handler (topic-fan-out subscriptions, same fixture as
+/// `graphql_subscription_scope_is_project_qualified_and_isolates_foreign_tenants`), with the given
+/// per-endpoint CORS `allowlist` and `allow_credentials`
+/// (`HandlerGraphqlConfig::cors_allow_credentials`). Mirrors `stream_cors_app`.
+#[cfg(feature = "handlers")]
+async fn graphql_cors_app(
+    allowlist: &[&str],
+    allow_credentials: bool,
+) -> (
+    axum::Router,
+    std::sync::Arc<boatramp_core::messaging::LogMessaging>,
+) {
+    use boatramp_core::config::{
+        HandlerConfig, HandlerGraphqlConfig, HandlersSiteConfig, SiteConfig,
+    };
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    // The `/graphql` handler's component is never run for a subscription (the graphql edge frames
+    // the messaging topic as a graphql-sse stream and returns before loading the blob), but the
+    // route must route to the handler and the manifest needs a valid entry — point it at http-200.
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+
+    let gw_hash = sha256_hex(HTTP_200);
+    let gw_stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(HTTP_200)) }).boxed();
+    deploy.put_blob(&gw_hash, gw_stream).await.unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "gw.wasm".to_string(),
+        FileEntry {
+            hash: gw_hash.clone(),
+            size: HTTP_200.len() as u64,
+            content_type: None,
+            variants: BTreeMap::new(),
+        },
+    );
+    let manifest = Manifest {
+        files,
+        config: DeployConfig {
+            handlers: vec![HandlerConfig {
+                verify_caller: None,
+                no_secrets: false,
+                secrets: Vec::new(),
+                tenancy: None,
+                token_claims: None,
+                route: "/graphql".into(),
+                methods: Vec::new(),
+                component: "gw.wasm".into(),
+                imports: Vec::new(),
+                streaming: false,
+                limits: None,
+                env: BTreeMap::new(),
+                invoke_targets: Vec::new(),
+                stats_topics: Vec::new(),
+                tenant_secret_names: Vec::new(),
+                upload_containers: Vec::new(),
+                blobstore_containers: Vec::new(),
+                egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
+                dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
+                dns_publish_ns_targets: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "blog", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "blog",
+            &SiteConfig {
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            cors_allowed_origins: allowlist
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect(),
+                            cors_allow_credentials: allow_credentials,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let messaging: Arc<dyn Messaging> = log.clone();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, Some(messaging));
+    let app = router(deploy, Auth::disabled(), runtime);
+    (app, log)
+}
+
+#[cfg(feature = "handlers")]
+fn graphql_cors_conn(mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40003))));
+    req
+}
+
+/// A preflight `OPTIONS` to `/graphql` from an allowed origin is answered by the host (the
+/// subscription path is served by the host with no guest in the loop, so without this it would
+/// fall through to the handler component): `204` + echoed origin, the stream allow-methods
+/// (`GET, POST, OPTIONS`), and `Vary: Origin`.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_preflight_from_allowed_origin() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_METHODS],
+        "GET, POST, OPTIONS"
+    );
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// A preflight from a NON-allowlisted origin is answered (allowlist is configured) but carries
+/// **no** `Access-Control-*` headers — so the browser blocks the cross-origin subscription.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_preflight_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+/// A subscription POST from an allowed origin echoes `Access-Control-Allow-Origin` +
+/// `Vary: Origin` onto the graphql-sse response, and the stream still opens
+/// (`200 text/event-stream`) — CORS doesn't disturb the subscription.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_subscription_echoes_allowed_origin() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// A subscription POST from a NON-allowlisted origin gets no `Access-Control-Allow-Origin` — the
+/// host never reflects an unmatched origin — though the stream still opens (same-origin clients
+/// are unaffected).
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_subscription_from_disallowed_origin_gets_no_headers() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+// ---- Opt-in credentialed CORS for the GraphQL subscription stream
+// (HandlerGraphqlConfig::cors_allow_credentials) ----
+//
+// Capability parity with the native-stream credentialed CORS above: a cookie-auth SPA
+// subscribing to `/graphql` needs `Access-Control-Allow-Credentials: true` on both the preflight
+// and the subscription response, or the browser blocks even the preflight. Opt-in, default
+// `false` (asserted above by every `graphql_cors_app(..., false)` case, none of which ever
+// carries `ACAC`).
+
+/// With `cors_allow_credentials: true`, the preflight `OPTIONS` to `/graphql` from an allowed
+/// origin carries `Access-Control-Allow-Credentials: true` alongside the specific echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_preflight_from_allowed_origin_sets_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], true).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let headers = resp.headers();
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert!(stream_cors_vary_has_origin(headers));
+}
+
+/// With `cors_allow_credentials: true`, the actual subscription response from an allowed origin
+/// also carries `Access-Control-Allow-Credentials: true` alongside the echoed origin.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_subscription_echoes_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], true).await;
+
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        GRAPHQL_CORS_ORIGIN
+    );
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+        "true"
+    );
+    assert!(stream_cors_vary_has_origin(response.headers()));
+}
+
+/// With the flag at its default `false`, the preflight + subscription response for an allowed
+/// origin carry NO `Access-Control-Allow-Credentials` — the v0.77.1 behavior, unchanged.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graphql_cors_credentials_default_false_omits_acac() {
+    let (app, _log) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+    let req = graphql_cors_conn(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/_sites/blog/graphql")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !resp
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+
+    let (app2, _log2) = graphql_cors_app(&[GRAPHQL_CORS_ORIGIN], false).await;
+    let req2 = graphql_cors_conn(
+        Request::builder()
+            .method("POST")
+            .uri("/_sites/blog/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, GRAPHQL_CORS_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                r#"{"query":"subscription { messageAdded { id body } }"}"#,
+            ))
+            .unwrap(),
+    );
+    let response = app2.oneshot(req2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    );
+}
+
 /// #14 — the host `stream` subscription scope is project-qualified, so (a) a publish at the
 /// PROJECT-QUALIFIED scope `default/blog/<topic>` — exactly where a deployed handler's
 /// `wasi:messaging` binding lands (`ProjectRef::qualified`) — DOES fan out to the subscriber (the
@@ -5460,11 +6713,11 @@ async fn stream_scope_is_project_qualified_and_isolates_foreign_tenants() {
     let manifest = Manifest {
         files: BTreeMap::new(),
         config: DeployConfig {
-            streams: vec![StreamConfig {
-                route: "/events".to_string(),
-                topics: vec!["orders/created".to_string()],
-                ..Default::default()
-            }],
+            streams: vec![
+                StreamConfig::builder("/events")
+                    .topics(vec!["orders/created".to_string()])
+                    .build(),
+            ],
             ..Default::default()
         },
         ..Default::default()
@@ -5479,10 +6732,7 @@ async fn stream_scope_is_project_qualified_and_isolates_foreign_tenants() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -5596,6 +6846,7 @@ async fn graphql_subscription_scope_is_project_qualified_and_isolates_foreign_te
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -5613,7 +6864,9 @@ async fn graphql_subscription_scope_is_project_qualified_and_isolates_foreign_te
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -5630,16 +6883,15 @@ async fn graphql_subscription_scope_is_project_qualified_and_isolates_foreign_te
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    // A plain (non-federated) graphql edge: a subscription op is framed as a
-                    // graphql-sse stream off its root-field topic.
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -5742,11 +6994,11 @@ async fn stream_per_site_connection_cap_returns_503() {
     let manifest = Manifest {
         files: BTreeMap::new(),
         config: DeployConfig {
-            streams: vec![StreamConfig {
-                route: "/events".to_string(),
-                topics: vec!["orders/created".to_string()],
-                ..Default::default()
-            }],
+            streams: vec![
+                StreamConfig::builder("/events")
+                    .topics(vec!["orders/created".to_string()])
+                    .build(),
+            ],
             ..Default::default()
         },
         ..Default::default()
@@ -5761,11 +7013,12 @@ async fn stream_per_site_connection_cap_returns_503() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    max_stream_connections: Some(1),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .max_stream_connections(Some(1))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -5831,13 +7084,13 @@ async fn websocket_stream_fans_out_and_publishes() {
     let manifest = Manifest {
         files: BTreeMap::new(),
         config: DeployConfig {
-            streams: vec![StreamConfig {
-                route: "/ws".to_string(),
-                topics: vec!["events".to_string()],
-                websocket: true,
-                publish_topic: Some("ingest".to_string()),
-                authz: None,
-            }],
+            streams: vec![
+                StreamConfig::builder("/ws")
+                    .topics(vec!["events".to_string()])
+                    .websocket(true)
+                    .publish_topic(Some("ingest".to_string()))
+                    .build(),
+            ],
             ..Default::default()
         },
         ..Default::default()
@@ -5852,10 +7105,7 @@ async fn websocket_stream_fans_out_and_publishes() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -5932,10 +7182,7 @@ async fn operator_dlq_endpoint_redrives_and_purges() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -6071,6 +7318,7 @@ async fn operator_endpoint_reports_invocation_and_consumer_stats() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -6088,7 +7336,9 @@ async fn operator_endpoint_reports_invocation_and_consumer_stats() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             consumers: vec![ConsumerConfig {
@@ -6103,7 +7353,9 @@ async fn operator_endpoint_reports_invocation_and_consumer_stats() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
                 topic: "orders/created".to_string(),
                 component: "consumer.wasm".to_string(),
@@ -6129,11 +7381,12 @@ async fn operator_endpoint_reports_invocation_and_consumer_stats() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports: vec!["wasi:keyvalue".to_string()],
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -6246,6 +7499,7 @@ async fn guest_logs_captured_and_served() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -6263,7 +7517,9 @@ async fn guest_logs_captured_and_served() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -6280,10 +7536,7 @@ async fn guest_logs_captured_and_served() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -6388,6 +7641,7 @@ async fn guest_logs_suppressed_when_capture_disabled() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -6405,7 +7659,9 @@ async fn guest_logs_suppressed_when_capture_disabled() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -6422,11 +7678,12 @@ async fn guest_logs_suppressed_when_capture_disabled() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    disable_log_capture: true, // opt out
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .disable_log_capture(true)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -6592,6 +7849,7 @@ async fn handler_env_injected_host_env_not_inherited() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 tenancy: None,
                 token_claims: None,
@@ -6609,7 +7867,9 @@ async fn handler_env_injected_host_env_not_inherited() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -6626,10 +7886,7 @@ async fn handler_env_injected_host_env_not_inherited() {
             ProjectRef::DEFAULT,
             "blog",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    ..Default::default()
-                }),
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
                 ..Default::default()
             },
         )
@@ -6724,6 +7981,7 @@ async fn handler_secret_allowlist_scopes_the_site_pool_end_to_end() {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     tenancy: None,
                     token_claims: None,
@@ -6741,7 +7999,9 @@ async fn handler_secret_allowlist_scopes_the_site_pool_end_to_end() {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -6774,11 +8034,12 @@ async fn handler_secret_allowlist_scopes_the_site_pool_end_to_end() {
             .set_site_config(
                 ProjectRef::DEFAULT,
                 s,
-                &site(Some(HandlersSiteConfig {
-                    enabled: true,
-                    secrets: pool(),
-                    ..Default::default()
-                })),
+                &site(Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .secrets(pool())
+                        .build(),
+                )),
             )
             .await
             .unwrap();
@@ -7757,6 +9018,46 @@ async fn daemon_config_rejects_ceiling_violation() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn daemon_config_get_advertises_posture_ceilings() {
+    // The GET response carries the static `limits` (the posture-derived upload ceiling)
+    // so the CLI can run the SAME validation at set time and refuse an over-ceiling /
+    // loosening write cleanly and early — instead of surfacing a late apply-time 400.
+    let posture = boatramp_core::security::SecurityProfile::MultiTenant.preset();
+    let deploy = seed().await;
+    let options = ServerOptions {
+        posture,
+        ..Default::default()
+    };
+    let app = router_with(
+        deploy,
+        Auth::disabled(),
+        HandlerRuntime::disabled(),
+        options,
+    );
+    let mut get = Request::builder()
+        .uri("/api/daemon/config")
+        .body(Body::empty())
+        .unwrap();
+    get.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let resp = app.oneshot(get).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // The advertised ceiling equals the file posture's upload cap — the value a client
+    // cannot otherwise know, and the one `validate_limits` checks a write against.
+    assert_eq!(
+        v["limits"]["max_upload_ceiling"].as_u64(),
+        Some(posture.max_upload_bytes),
+        "GET advertises the posture-derived upload ceiling: {v}"
+    );
+    // And it deserializes back into the shared ConfigLimits the CLI validates against.
+    let limits: boatramp_core::daemon_config::ConfigLimits =
+        serde_json::from_value(v["limits"].clone()).unwrap();
+    assert_eq!(limits.max_upload_ceiling, posture.max_upload_bytes);
+}
+
 // ---- configurable WAF ------------------------------------------------------
 
 #[tokio::test]
@@ -8284,6 +9585,7 @@ async fn mesh_dispatch(
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -8301,7 +9603,9 @@ async fn mesh_dispatch(
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -8318,11 +9622,12 @@ async fn mesh_dispatch(
             ProjectRef::DEFAULT,
             "orch",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    allow_imports,
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(allow_imports)
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -8478,6 +9783,7 @@ async fn federation_gateway_stitches_real_subgraph_functions() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -8495,7 +9801,9 @@ async fn federation_gateway_stitches_real_subgraph_functions() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -8512,15 +9820,16 @@ async fn federation_gateway_stitches_real_subgraph_functions() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        federated: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            federated: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -8670,6 +9979,7 @@ async fn gateway_admission_gate_bounds_concurrency() {
             files,
             config: DeployConfig {
                 handlers: vec![HandlerConfig {
+                    verify_caller: None,
                     no_secrets: false,
                     secrets: Vec::new(),
                     tenancy: None,
@@ -8687,7 +9997,9 @@ async fn gateway_admission_gate_bounds_concurrency() {
                     upload_containers: Vec::new(),
                     blobstore_containers: Vec::new(),
                     egress_allowlist: Vec::new(),
+                    dynamic_egress_hosts: Vec::new(),
                     dns_publish_zones: Vec::new(),
+                    dynamic_dns_zones: Vec::new(),
                     dns_publish_ns_targets: Vec::new(),
                 }],
                 ..Default::default()
@@ -8704,15 +10016,16 @@ async fn gateway_admission_gate_bounds_concurrency() {
                 ProjectRef::DEFAULT,
                 "gw",
                 &SiteConfig {
-                    handlers: Some(HandlersSiteConfig {
-                        enabled: true,
-                        graphql: Some(HandlerGraphqlConfig {
-                            enabled: true,
-                            federated: true,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
+                    handlers: Some(
+                        HandlersSiteConfig::builder()
+                            .enabled(true)
+                            .graphql(Some(HandlerGraphqlConfig {
+                                enabled: true,
+                                federated: true,
+                                ..Default::default()
+                            }))
+                            .build(),
+                    ),
                     ..Default::default()
                 },
             )
@@ -8824,6 +10137,7 @@ async fn federation_gateway_executes_a_mutation_forwarding_its_argument() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -8841,7 +10155,9 @@ async fn federation_gateway_executes_a_mutation_forwarding_its_argument() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -8858,15 +10174,16 @@ async fn federation_gateway_executes_a_mutation_forwarding_its_argument() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        federated: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            federated: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -8962,6 +10279,7 @@ async fn graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site() {
         },
     );
     let handler_on = |route: &str| HandlerConfig {
+        verify_caller: None,
         no_secrets: false,
         secrets: Vec::new(),
         tenancy: None,
@@ -8979,7 +10297,9 @@ async fn graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site() {
         upload_containers: Vec::new(),
         blobstore_containers: Vec::new(),
         egress_allowlist: Vec::new(),
+        dynamic_egress_hosts: Vec::new(),
         dns_publish_zones: Vec::new(),
+        dynamic_dns_zones: Vec::new(),
         dns_publish_ns_targets: Vec::new(),
     };
     let manifest = Manifest {
@@ -9001,16 +10321,17 @@ async fn graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        graphiql: true,
-                        // `route` defaults to `/graphql`, so the edge is scoped there.
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            graphiql: true,
+                            // `route` defaults to `/graphql`, so the edge is scoped there.
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -9098,15 +10419,16 @@ async fn graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site() {
             ProjectRef::DEFAULT,
             "gw2",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        graphiql: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            graphiql: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -9204,6 +10526,7 @@ async fn edge_visibility_hides_an_internal_op_from_the_external_edge() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -9221,7 +10544,9 @@ async fn edge_visibility_hides_an_internal_op_from_the_external_edge() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -9238,15 +10563,16 @@ async fn edge_visibility_hides_an_internal_op_from_the_external_edge() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        federated: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            federated: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -9428,6 +10754,7 @@ async fn graphql_data_connector_serves_from_the_database_with_row_isolation() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -9445,7 +10772,9 @@ async fn graphql_data_connector_serves_from_the_database_with_row_isolation() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -9490,15 +10819,16 @@ async fn graphql_data_connector_serves_from_the_database_with_row_isolation() {
             ProjectRef::DEFAULT,
             "shop",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        data: Some(data_cfg),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            data: Some(data_cfg),
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -9684,6 +11014,7 @@ async fn graphql_data_connector_delegates_a_field_to_a_wasm_function() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -9701,7 +11032,9 @@ async fn graphql_data_connector_delegates_a_field_to_a_wasm_function() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -9731,15 +11064,16 @@ async fn graphql_data_connector_delegates_a_field_to_a_wasm_function() {
             ProjectRef::DEFAULT,
             "widgets",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        data: Some(data_cfg),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            data: Some(data_cfg),
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -9839,6 +11173,7 @@ async fn graphql_data_connector_mutations_write_with_row_isolation() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -9856,7 +11191,9 @@ async fn graphql_data_connector_mutations_write_with_row_isolation() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -9889,15 +11226,16 @@ async fn graphql_data_connector_mutations_write_with_row_isolation() {
             ProjectRef::DEFAULT,
             "store",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        data: Some(data_cfg),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            data: Some(data_cfg),
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -10063,6 +11401,7 @@ async fn federation_composes_a_sql_subgraph_with_a_wasm_subgraph() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -10080,7 +11419,9 @@ async fn federation_composes_a_sql_subgraph_with_a_wasm_subgraph() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -10097,15 +11438,16 @@ async fn federation_composes_a_sql_subgraph_with_a_wasm_subgraph() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        federated: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            federated: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -10222,6 +11564,7 @@ async fn registering_a_sql_subgraph_via_the_admin_api_composes_and_serves() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -10239,7 +11582,9 @@ async fn registering_a_sql_subgraph_via_the_admin_api_composes_and_serves() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -10256,15 +11601,16 @@ async fn registering_a_sql_subgraph_via_the_admin_api_composes_and_serves() {
             ProjectRef::DEFAULT,
             "gw",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        federated: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            federated: true,
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -10480,6 +11826,7 @@ async fn graphql_data_connector_isolates_by_a_verified_app_token_claim() {
         files,
         config: DeployConfig {
             handlers: vec![HandlerConfig {
+                verify_caller: None,
                 no_secrets: false,
                 secrets: Vec::new(),
                 tenancy: None,
@@ -10497,7 +11844,9 @@ async fn graphql_data_connector_isolates_by_a_verified_app_token_claim() {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             ..Default::default()
@@ -10553,15 +11902,16 @@ async fn graphql_data_connector_isolates_by_a_verified_app_token_claim() {
             ProjectRef::DEFAULT,
             "app",
             &SiteConfig {
-                handlers: Some(HandlersSiteConfig {
-                    enabled: true,
-                    graphql: Some(HandlerGraphqlConfig {
-                        enabled: true,
-                        data: Some(data_cfg),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .graphql(Some(HandlerGraphqlConfig {
+                            enabled: true,
+                            data: Some(data_cfg),
+                            ..Default::default()
+                        }))
+                        .build(),
+                ),
                 ..Default::default()
             },
         )
@@ -10686,6 +12036,442 @@ async fn graphql_data_connector_isolates_by_a_verified_app_token_claim() {
     );
 
     let _ = std::fs::remove_dir_all(&sql_dir);
+}
+
+/// End-to-end gate for the opt-in **host-verified caller** (`HandlerConfig::verify_caller`), driven
+/// through the real `router()` with an OBSERVABLE guest (`kv-counter`, which increments a per-site
+/// KV counter and echoes `hits=N`). Proves the SYNC/HTTP lane deliverable. (1) An opting-in route
+/// with a VALID app bearer runs the guest (`hits=1`). (2) A tampered-sig / expired / wrong-issuer /
+/// MISSING bearer is rejected `401` and the guest NEVER runs — witnessed by the counter: after the
+/// four rejections the next valid request is only `hits=2` (the guest advanced exactly on the two
+/// valid tokens, not the four bad ones), i.e. fail-closed BEFORE the guest, not merely a 401 wrapper
+/// around a guest that already ran. (3) A route that does NOT opt in still serves a guest handed the
+/// RAW (even non-JWT) bearer untouched (`hits=1`) — the non-breaking, app-bearer-opaque path is
+/// unchanged.
+///
+/// The verified claims (`sub` + scalars) the guest receives on the header are asserted by the
+/// companion host-seam unit test (`handler_dispatch::verify_caller_tests`), since the stock
+/// `kv-counter` fixture does not echo request headers. Marker `VERIFY-CALLER E2E OK`.
+#[cfg(all(feature = "handlers", feature = "oidc"))]
+#[tokio::test]
+async fn verify_caller_forwards_verified_sub_and_fails_closed_before_guest() {
+    use base64::Engine;
+    use boatramp_core::config::{HandlerConfig, HandlerGraphqlTokenClaims, HandlersSiteConfig};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    const KV_COUNTER: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/kv-counter.wasm");
+    const ISS: &str = "https://idp.test";
+
+    // The app IdP: a deterministic Ed25519 key, its JWKS mapped into a host env var, and a signer.
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let b64url = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let jwks = serde_json::json!({ "keys": [ {
+        "kty": "OKP", "crv": "Ed25519", "kid": "app",
+        "x": b64url(key.verifying_key().as_bytes()),
+    } ] })
+    .to_string();
+    let sign = |iss: &str, exp: i64| {
+        use ed25519_dalek::Signer;
+        let header = b64url(
+            serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": "app" })
+                .to_string()
+                .as_bytes(),
+        );
+        let payload = b64url(
+            serde_json::json!({ "iss": iss, "exp": exp, "sub": "u42" })
+                .to_string()
+                .as_bytes(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        format!(
+            "{signing_input}.{}",
+            b64url(&key.sign(signing_input.as_bytes()).to_bytes())
+        )
+    };
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+
+    let hash = sha256_hex(KV_COUNTER);
+    let stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(KV_COUNTER)) }).boxed();
+    deploy.put_blob(&hash, stream).await.unwrap();
+
+    // Deploy `kv-counter` on `/me` for a site, with an optional `verify_caller`.
+    let deploy_site = |site: &'static str, verify: Option<HandlerGraphqlTokenClaims>| {
+        let deploy = deploy.clone();
+        let hash = hash.clone();
+        async move {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "c.wasm".to_string(),
+                FileEntry {
+                    hash: hash.clone(),
+                    size: KV_COUNTER.len() as u64,
+                    content_type: None,
+                    variants: BTreeMap::new(),
+                },
+            );
+            let manifest = Manifest {
+                files,
+                config: DeployConfig {
+                    handlers: vec![HandlerConfig {
+                        verify_caller: verify,
+                        no_secrets: false,
+                        secrets: Vec::new(),
+                        tenancy: None,
+                        token_claims: None,
+                        route: "/me".to_string(),
+                        methods: Vec::new(),
+                        component: "c.wasm".to_string(),
+                        imports: vec!["wasi:keyvalue".to_string()],
+                        streaming: false,
+                        limits: None,
+                        env: BTreeMap::new(),
+                        invoke_targets: Vec::new(),
+                        stats_topics: Vec::new(),
+                        tenant_secret_names: Vec::new(),
+                        upload_containers: Vec::new(),
+                        blobstore_containers: Vec::new(),
+                        egress_allowlist: Vec::new(),
+                        dynamic_egress_hosts: Vec::new(),
+                        dns_publish_zones: Vec::new(),
+                        dynamic_dns_zones: Vec::new(),
+                        dns_publish_ns_targets: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let id = deploy.put_manifest(&manifest).await.unwrap();
+            deploy
+                .activate(ProjectRef::DEFAULT, site, &id)
+                .await
+                .unwrap();
+            deploy
+                .set_site_config(
+                    ProjectRef::DEFAULT,
+                    site,
+                    &SiteConfig {
+                        handlers: Some(
+                            HandlersSiteConfig::builder()
+                                .enabled(true)
+                                .allow_imports(vec!["wasi:keyvalue".to_string()])
+                                .build(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    let verify_cfg = HandlerGraphqlTokenClaims {
+        issuer: ISS.to_string(),
+        jwks_env: Some("VC_JWKS".to_string()),
+        ..Default::default()
+    };
+    // "secured" opts in to verify_caller; "plain" does not (raw-bearer passthrough).
+    deploy_site("secured", Some(verify_cfg)).await;
+    deploy_site("plain", None).await;
+
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, None);
+    // The app IdP's JWKS is injected via a MapEnv (never the process environment).
+    runtime.set_env_source(Arc::new(
+        boatramp_core::env::MapEnv::new().with("VC_JWKS", jwks.clone()),
+    ));
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+
+    // Fire a GET at a site's `/me` with an optional bearer; return (status, body-string).
+    let call = |app: axum::Router, site: &str, bearer: Option<String>| {
+        let uri = format!("/_sites/{site}/me");
+        async move {
+            let mut b = Request::builder().method("GET").uri(uri);
+            if let Some(t) = bearer {
+                b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+
+    let valid = sign(ISS, 4_102_444_800); // 2100-01-01
+    let expired = sign(ISS, 1_000_000_000);
+    let wrong_iss = sign("https://evil.test", 4_102_444_800);
+    let tampered = format!("{valid}x");
+
+    // (1) opt-in + valid → the guest runs (hits=1).
+    let (st, body) = call(app.clone(), "secured", Some(valid.clone())).await;
+    assert_eq!(st, StatusCode::OK, "valid token is served: {body}");
+    assert_eq!(body, "hits=1\n", "the guest ran exactly once");
+
+    // (2) opt-in + each bad token → 401, and the guest must NOT run (counter stays at 1).
+    for (label, bearer) in [
+        ("missing bearer", None),
+        ("tampered signature", Some(tampered)),
+        ("expired", Some(expired)),
+        ("wrong issuer", Some(wrong_iss)),
+    ] {
+        let (st, body) = call(app.clone(), "secured", bearer).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "{label} must be rejected 401 (got body: {body})"
+        );
+    }
+    // The witness: after four rejections, the next valid request is only hits=2 — so the guest
+    // advanced exactly on the two VALID tokens, never on the four rejected ones (fail-closed BEFORE
+    // the guest, not a 401 wrapped around a guest that already ran its side effect).
+    let (st, body) = call(app.clone(), "secured", Some(valid)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body, "hits=2\n",
+        "the guest ran only on the two valid tokens — the four 401s never reached it"
+    );
+
+    // (3) a route that does NOT opt in serves the guest with the RAW (even non-JWT) bearer
+    // untouched — the non-breaking, app-bearer-opaque path is unchanged.
+    let (st, body) = call(app.clone(), "plain", Some("not-a-jwt".to_string())).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a non-opting handler still serves: {body}"
+    );
+    assert_eq!(
+        body, "hits=1\n",
+        "the non-opting guest ran, handed the raw bearer unchanged"
+    );
+
+    println!("VERIFY-CALLER E2E OK");
+}
+
+/// F1 gate (Security review): observe the GUEST-VISIBLE `x-boatramp-verified-claims` header end to
+/// end, via the `http-200` fixture's `/echo-header` branch (which reflects the header the guest
+/// actually received). This is the mutation-resistant proof of the SOLE-WRITER invariant for the
+/// majority (NON-opting) path: the unconditional strip at dispatch entry is the only thing that
+/// makes it safe for a non-opting guest to trust the header, and nothing else observes it (the
+/// host-seam unit test and the kv-counter e2e both re-strip via the helper / can't echo headers).
+///
+/// (1) A NON-opting route: a client-supplied spoof NEVER reaches the guest (body shows
+/// `verified-claims=ABSENT`) — delete the entry strip and this turns RED. The raw bearer is
+/// preserved. (2) An opting route: the guest RECEIVES the host-forwarded VERIFIED claims (sub=u42),
+/// and a client spoof is OVERWRITTEN by the verified value, never passed through. (3) An opting
+/// route with a bad token: 401, and the guest never ran (no echo body). Marker
+/// `VERIFY-CALLER HEADER-VISIBILITY OK`.
+#[cfg(all(feature = "handlers", feature = "oidc"))]
+#[tokio::test]
+async fn verify_caller_strip_and_forward_are_visible_to_the_guest() {
+    use base64::Engine;
+    use boatramp_core::config::{HandlerConfig, HandlerGraphqlTokenClaims, HandlersSiteConfig};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    const ISS: &str = "https://idp.test";
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+    let b64url = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let jwks = serde_json::json!({ "keys": [ {
+        "kty": "OKP", "crv": "Ed25519", "kid": "app",
+        "x": b64url(key.verifying_key().as_bytes()),
+    } ] })
+    .to_string();
+    let sign = |iss: &str, exp: i64| {
+        use ed25519_dalek::Signer;
+        let header = b64url(
+            serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": "app" })
+                .to_string()
+                .as_bytes(),
+        );
+        let payload = b64url(
+            serde_json::json!({ "iss": iss, "exp": exp, "sub": "u42" })
+                .to_string()
+                .as_bytes(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        format!(
+            "{signing_input}.{}",
+            b64url(&key.sign(signing_input.as_bytes()).to_bytes())
+        )
+    };
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let hash = sha256_hex(HTTP_200);
+    let stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(HTTP_200)) }).boxed();
+    deploy.put_blob(&hash, stream).await.unwrap();
+
+    // Deploy http-200 on `/echo-header` for a site, with an optional `verify_caller`.
+    let deploy_site = |site: &'static str, verify: Option<HandlerGraphqlTokenClaims>| {
+        let deploy = deploy.clone();
+        let hash = hash.clone();
+        async move {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "c.wasm".to_string(),
+                FileEntry {
+                    hash: hash.clone(),
+                    size: HTTP_200.len() as u64,
+                    content_type: None,
+                    variants: BTreeMap::new(),
+                },
+            );
+            let manifest = Manifest {
+                files,
+                config: DeployConfig {
+                    handlers: vec![HandlerConfig {
+                        verify_caller: verify,
+                        no_secrets: false,
+                        secrets: Vec::new(),
+                        tenancy: None,
+                        token_claims: None,
+                        route: "/echo-header".to_string(),
+                        methods: Vec::new(),
+                        component: "c.wasm".to_string(),
+                        imports: Vec::new(),
+                        streaming: false,
+                        limits: None,
+                        env: BTreeMap::new(),
+                        invoke_targets: Vec::new(),
+                        stats_topics: Vec::new(),
+                        tenant_secret_names: Vec::new(),
+                        upload_containers: Vec::new(),
+                        blobstore_containers: Vec::new(),
+                        egress_allowlist: Vec::new(),
+                        dynamic_egress_hosts: Vec::new(),
+                        dns_publish_zones: Vec::new(),
+                        dynamic_dns_zones: Vec::new(),
+                        dns_publish_ns_targets: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let id = deploy.put_manifest(&manifest).await.unwrap();
+            deploy
+                .activate(ProjectRef::DEFAULT, site, &id)
+                .await
+                .unwrap();
+            deploy
+                .set_site_config(
+                    ProjectRef::DEFAULT,
+                    site,
+                    &SiteConfig {
+                        handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    let verify_cfg = HandlerGraphqlTokenClaims {
+        issuer: ISS.to_string(),
+        jwks_env: Some("VC_JWKS".to_string()),
+        ..Default::default()
+    };
+    deploy_site("vc-secure", Some(verify_cfg)).await;
+    deploy_site("vc-plain", None).await;
+
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, None);
+    runtime.set_env_source(Arc::new(
+        boatramp_core::env::MapEnv::new().with("VC_JWKS", jwks.clone()),
+    ));
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+
+    // GET /echo-header on a site, with optional bearer + optional client spoof of the trusted header.
+    let call =
+        |app: axum::Router, site: &str, bearer: Option<String>, spoof: Option<&'static str>| {
+            let uri = format!("/_sites/{site}/echo-header");
+            async move {
+                let mut b = Request::builder().method("GET").uri(uri);
+                if let Some(t) = bearer {
+                    b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+                }
+                if let Some(s) = spoof {
+                    b = b.header("x-boatramp-verified-claims", s);
+                }
+                let mut req = b.body(Body::empty()).unwrap();
+                req.extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        };
+
+    let valid = sign(ISS, 4_102_444_800);
+    let tampered = format!("{valid}x");
+
+    // (2)+(overwrite) opting route, valid token, AND a client spoof: the guest must receive the
+    // VERIFIED claims (sub=u42), never the attacker's spoof.
+    let (st, body) = call(
+        app.clone(),
+        "vc-secure",
+        Some(valid.clone()),
+        Some(r#"{"sub":"attacker"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "valid opting request is served: {body}");
+    assert!(
+        body.contains(r#""sub":"u42""#),
+        "the guest received the host-forwarded VERIFIED claims: {body}"
+    );
+    assert!(
+        !body.contains("attacker"),
+        "the client spoof was overwritten by the verified value, not forwarded: {body}"
+    );
+
+    // (3) opting route, bad token: 401 and the guest never ran (no echo body).
+    let (st, body) = call(app.clone(), "vc-secure", Some(tampered), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "a bad token is rejected");
+    assert!(
+        !body.contains("verified-claims="),
+        "the guest never ran on a rejected token (no echo): {body}"
+    );
+
+    // (1) THE F1 MUTATION GATE — a NON-opting route with a client spoof: the guest must see
+    // `verified-claims=ABSENT` (the entry strip removed it). Delete the dispatch-entry strip and the
+    // guest would echo the spoof here, turning this RED. The raw bearer is preserved untouched.
+    let (st, body) = call(
+        app.clone(),
+        "vc-plain",
+        Some("not-a-jwt".to_string()),
+        Some(r#"{"sub":"attacker"}"#),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a non-opting route still serves: {body}"
+    );
+    assert!(
+        body.contains("verified-claims=ABSENT"),
+        "a non-opting guest must NEVER receive a client-supplied verified-claims header: {body}"
+    );
+    assert!(
+        !body.contains("attacker"),
+        "the client spoof must not reach a non-opting guest: {body}"
+    );
+    assert!(
+        body.contains("authorization=Bearer not-a-jwt"),
+        "the raw bearer reaches the non-opting guest unchanged: {body}"
+    );
+
+    println!("VERIFY-CALLER HEADER-VISIBILITY OK");
 }
 
 // ---- 0.2.0 project-scoped API ---------------------------------------------

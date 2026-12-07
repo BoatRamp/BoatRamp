@@ -44,6 +44,9 @@ pub fn router_with_fast(
     // The resolved security posture rides as an extension for the gateway /
     // proxy / domain-verify / upload paths (the hardening knobs).
     let posture = options.posture;
+    // Process readiness/drain flag (PLAN-anycast AC-1): `/readyz` reads it via
+    // `Extension` and returns 503 once draining. Cloned before `options` is consumed.
+    let readiness = options.readiness.clone();
     // Operator capabilities the node wires (managed-DB SQL + workload exec). Cheap
     // `Option<Arc>` clones; they ride as `api` extensions read by the admin handlers.
     // (`_cap` suffix so they don't shadow the `sql_exec`/`compute_exec` handler fns.)
@@ -58,6 +61,9 @@ pub fn router_with_fast(
     let project_export_cap = options.project_export.clone();
     let compute_volumes_cap = options.compute_volumes.clone();
     let compute_control_cap = options.compute_control.clone();
+    // U14: the cross-node snapshot store — the project force-delete cascade uses it to sweep a
+    // purged tenant's parked snapshots (`csnap/<project>/`). `None` ⇒ no sweep (nothing parked).
+    let snapshot_store_cap = options.snapshot_store.clone();
     // The orphaned-replica reaper (node-health-alerting Stage 2) — `None` ⇒ the reap
     // endpoint fails closed with a 501. Backs `POST /api/compute/maintenance/reap`.
     let compute_reaper_cap = options.compute_reaper.clone();
@@ -78,6 +84,13 @@ pub fn router_with_fast(
     // holder-bound (`require_pop`). A holder-bound (`cnf`) token always requires a
     // valid proof regardless of the knob (enforced in `Auth::authorize`).
     let auth = auth.with_pop(options.pop_origin.clone(), posture.require_pop);
+    // Bind the Stage-5 channel-binding posture (`require_channel_bound_tokens`): when
+    // on, a holder-bound token must be presented over a mutual-RPK TLS channel whose
+    // client key equals the token's `cnf`, and a plain bearer is refused (no
+    // downgrade). Additive to `with_pop`; order-independent (it carries the PoP
+    // posture forward). Enforced in `Auth::authorize` against the presented channel
+    // key the serving stack surfaces.
+    let auth = auth.with_channel_binding(posture.require_channel_bound_tokens);
     // The listener's own scheme, for deriving the request scheme when
     // `X-Forwarded-Proto` isn't from a trusted proxy.
     let served_over_tls = ServedOverTls(options.served_over_tls);
@@ -124,6 +137,10 @@ pub fn router_with_fast(
     let record_probe: Arc<dyn boatramp_core::record_verify::RecordProbe> = options
         .record_probe
         .unwrap_or_else(|| Arc::new(domain_verify::ServerRecordProbe::new()));
+    // Apply the node-wide gateway request-buffering concurrency cap (HIGH-2) to the process-wide
+    // buffering semaphore ONCE here at router build, before any request is served (read before
+    // `options.limits` is moved into the upload guard below). `None` keeps the built-in default.
+    crate::proxy::set_buffering_concurrency_limit(options.limits.max_concurrent_buffering);
     let upload_guard = Arc::new(UploadGuard::new(options.limits));
     // Rate-limit backend: a cluster-wide KV fixed-window when configured, else
     // the per-node in-process token buckets.
@@ -175,6 +192,13 @@ pub fn router_with_fast(
             get(domain_verify::get_domain_verification)
                 .post(domain_verify::start_domain_verification)
                 .delete(domain_verify::remove_domain_verification),
+        )
+        // Atomic DETACH (`boatramp domain rm`): clear the host from routing + drop its verification
+        // record under ONE lock, so a still-verified host is never silently re-preserved by the
+        // config write. Site-scoped `Config·Write` via the `domains/*` authz mapping.
+        .route(
+            "/api/sites/{site}/domains/{host}",
+            axum::routing::delete(domain_verify::detach_domain),
         )
         .route(
             "/api/sites/{site}/domains/{host}/verification/check",
@@ -493,6 +517,33 @@ pub fn router_with_fast(
             "/api/compute/registry-auth/{name}",
             axum::routing::delete(delete_operator_registry_auth),
         )
+        // Per-project operator BACKEND POLICY (v0.67.0 PLAN-backend-policy-dx): set/get/clear
+        // a project's allow/forbid/prefer backend triple, composed (operator-first) with the
+        // node `[compute.policy]` at placement. Registered BEFORE `/api/compute/{name}` so the
+        // literal `policy` segment wins over the `{name}` param. NODE-GLOBAL operator
+        // authority: `Right::required` gates it `System·Admin` (`is_compute_maintenance_path`
+        // `policy/` arm) — never the per-project right the general `/api/compute/*` mapping
+        // gives, so a tenant can never set its own backend policy (operator policy is the
+        // outer bound).
+        .route(
+            "/api/compute/policy/{project}",
+            get(get_project_backend_policy)
+                .put(set_project_backend_policy)
+                .delete(delete_project_backend_policy),
+        )
+        // Per-project guest-log REDACTION opt-out (v0.70.0 two-tier opt-out): set/get/clear a
+        // project's `{opt_out}`, honored by a backend only under the node-global admission gate
+        // (`[compute].allow_per_project_redaction_override`). Registered BEFORE
+        // `/api/compute/{name}` so the literal `log-redaction` segment wins over `{name}`.
+        // NODE-GLOBAL operator authority: `Right::required` gates it `System·Admin`
+        // (`is_compute_maintenance_path` `log-redaction/` arm) — never the per-project right the
+        // general `/api/compute/*` mapping gives, so a tenant can never flip its own redaction.
+        .route(
+            "/api/compute/log-redaction/{project}",
+            get(get_project_log_redaction)
+                .put(set_project_log_redaction)
+                .delete(delete_project_log_redaction),
+        )
         // Native project export/import (env-clone): stream a project's BRPROJ bundle out,
         // or import one in. `Project·Admin` on the `?project=` target (scoped via the query in
         // `Right::required_for`, uniform with the `clone` family — NOT node-global System·Admin)
@@ -507,6 +558,18 @@ pub fn router_with_fast(
         .route(
             "/api/project-prune",
             get(project_prune_report).post(project_prune_apply),
+        )
+        // `project sync` selective control-plane KV transport (PLAN-project-sync): carry the
+        // NON-SECRET KV strata (settings / graphql / history) one named project + piece at a time.
+        // `GET` = SOURCE read of the `?project=`+`?piece=` slice; `POST` = DEST write of a slice onto
+        // the `?project=` target. `Project·Admin` on the `?project=` target (scoped THROUGH `query`,
+        // uniform with the export/import/prune/clone family — NEVER node-global `System·Admin`,
+        // NEVER another tenant), re-checked defense-in-depth at the handler. The read/write prefixes
+        // are built from the AUTHENTICATED project binding + the piece taxonomy, never a client key
+        // path; sealed-secret families can never cross (the `secrets` piece is refused).
+        .route(
+            "/api/project-kv-stratum",
+            get(kv_stratum_read).post(kv_stratum_write),
         )
         // Streaming project CLONE (PLAN-project-clone, increment 1): the SOURCE manifest + filtered
         // member stream, and the TARGET orchestrator. Reached as `/api/projects/<proj>/clone/…`
@@ -559,9 +622,15 @@ pub fn router_with_fast(
         // `/api/projects/{proj}/databases/…` form is served here via the `project_scope`
         // layer. The `PUT` body is a small typed record; the ambient body limit is fine.
         .route("/api/databases", get(list_databases))
+        // GET reads the declaration (`Project·Read`); PUT declares+provisions, DELETE HARD-DROPs the
+        // managed database (both `Project·Admin` — the `(&"databases", _)` family gate covers every
+        // method at this prefix). The DELETE (`boatramp db drop database`) is the IRREVERSIBLE
+        // orphan-recovery verb, additionally guarded by a typed `?confirm=<name>` inside the handler.
         .route(
             "/api/databases/{name}",
-            get(get_database).put(declare_database),
+            get(get_database)
+                .put(declare_database)
+                .delete(drop_database),
         )
         .route("/api/databases/{name}/status", get(database_status))
         .route("/api/databases/{name}/ensure", post(ensure_database))
@@ -653,6 +722,12 @@ pub fn router_with_fast(
             "/api/sites/{site}/_boatramp/queue/policy",
             post(operator_queue_policy),
         )
+        // Work-queue RECOVERY purge (destructive): drop every live record on an ungrouped work-queue
+        // topic with no consumer. Gated `Site·Write` (the `_boatramp`+`queue` POST arm), like pause/policy.
+        .route(
+            "/api/sites/{site}/_boatramp/queue/purge",
+            post(operator_queue_purge),
+        )
         // Project-BUS operator surface: the same DLQ/queue ops as the per-site surface
         // above, but for the SHARED project bus (`{project}/bus/{topic}`, the keyspace a
         // `bus:<topic>` publish routes to across every site in the project) rather than a
@@ -692,6 +767,46 @@ pub fn router_with_fast(
         .route(
             "/api/projects/{project}/_boatramp/bus/queue/policy",
             post(operator_bus_queue_policy),
+        )
+        // Project-bus work-queue RECOVERY purge (destructive): gated `Project·Admin` (the `_boatramp`
+        // project arm) — stronger than the per-site `Site·Write`, as the bus is a project-wide resource.
+        .route(
+            "/api/projects/{project}/_boatramp/bus/queue/purge",
+            post(operator_bus_queue_purge),
+        )
+        // The EXTERNAL project-bus CONSUMER surface (PLAN-messaging-consumer-delivery): an
+        // authenticated off-node client consumes its own project's `{project}/bus/<topic>` topics
+        // over THIS control-plane router (never the in-cluster messaging-shim). DISTINCT from the
+        // `_boatramp/bus` OPERATOR surface above — gated by the dedicated `Resource::Messaging` right
+        // (`authz::Right::required`'s `bus` arm): `Messaging·Read` on `<project>/<topic>` for
+        // claim/ack/nack (NOT a project admin), so a routine data-plane consumer stays least-
+        // privilege. Like `_boatramp`, `bus` is NOT a `PROJECT_SCOPED_FAMILIES` member, so
+        // `project_scope` tags the request with its `ProjectContext` but does NOT rewrite the path;
+        // the handlers namespace the bus from that trusted context, and authz sees the original
+        // project-qualified path. Verb-prefixed `{*topic}` tail (mirroring the shim) so a topic with
+        // `/` rides the path without colliding with the `ack`/`nack` verbs.
+        // (a) long-poll claim; (b) durable streaming subscription (SSE by default, WebSocket on
+        // `Upgrade`); the shared ack/nack side-channel is reused by both and by increment d. `subscribe`
+        // carries the topic in the PATH tail, mapped to `Messaging·Read` on the exact `<project>/<topic>`
+        // by `required_for`'s `bus` arm (enforced before the first byte) — same per-topic grain as claim.
+        .route(
+            "/api/projects/{project}/bus/claim/{*topic}",
+            post(bus_claim),
+        )
+        .route(
+            "/api/projects/{project}/bus/subscribe/{*topic}",
+            get(bus_subscribe),
+        )
+        .route("/api/projects/{project}/bus/ack", post(bus_ack))
+        .route("/api/projects/{project}/bus/nack", post(bus_nack))
+        // (d) webhook sink registration (PLAN-messaging-consumer-delivery): register/remove a
+        // host-run pseudo-consumer that delivers a project-bus topic as a signed, SSRF-confined POST.
+        // The `sinks` verb is an EGRESS grant → `Messaging·Admin` on `<project>` (the keystone's authz
+        // arm — strictly higher than the `Messaging·Read` the claim/ack/nack verbs need). The `{name}`
+        // tail names the sink; the record converges with the config-declared `routing.webhook_sinks`.
+        .route(
+            "/api/projects/{project}/bus/sinks/{name}",
+            put(bus_sink_put).delete(bus_sink_delete),
         )
         // Captured guest logs for a function — symmetric to the per-site logs endpoint,
         // reading the same store under the function's project-qualified scope. Project-
@@ -766,7 +881,32 @@ pub fn router_with_fast(
             "/api/graphql/safelist/{hash}",
             axum::routing::delete(delete_graphql_safelist),
         )
+        // Read-only listing of the project's registered subgraph NAMES (empty-safe `[]`, unlike
+        // the composed `supergraph` read). `project sync` reads it to detect a carried site config
+        // whose `graphql.subgraphs` names an unregistered subgraph and DEFER it to `deploy:apply`.
+        .route("/api/graphql/subgraphs", get(list_graphql_subgraphs))
         .route("/api/graphql/supergraph", get(get_graphql_supergraph));
+    // The EXTERNAL run front door (PLAN-run-streaming P2): START (`POST …/runs`, authorized
+    // `Project·Deploy` — invoke rights on the target — by the project-scoped `runs` arm of
+    // `Right::required_for`); ATTACH (`GET …/runs/{id}/events`, SSE/WS/long-poll, resumable) and
+    // CANCEL (`POST …/runs/{id}/cancel`), both authenticated by the RUN-SCOPED capability token the
+    // handler verifies (ungated at the RBAC layer — `required_for` returns `None` for them, exactly
+    // like `/api/cluster/join`). The whole surface is OFF-by-default (the `allow_guest_run_streaming`
+    // posture, checked in the handlers) and registered only with the `run-streaming` feature (which
+    // pulls the engine + the host run binding). The `project_scope` layer tags the request with its
+    // trusted `ProjectContext` but does NOT rewrite these paths (like the `bus` surface), so authz
+    // sees the original project-qualified path.
+    #[cfg(feature = "run-streaming")]
+    let api = api
+        .route("/api/projects/{project}/runs", post(run_start))
+        .route(
+            "/api/projects/{project}/runs/{run_id}/events",
+            get(run_events),
+        )
+        .route(
+            "/api/projects/{project}/runs/{run_id}/cancel",
+            post(run_cancel),
+        );
     // An `Auth` clone for the `/mcp` channel gate (captured before `auth` is moved
     // into the API's `require_auth` layer below) + the node's canonical origin, for
     // scoping the `/mcp` anti-DNS-rebinding host allowlist to the operator's domain.
@@ -825,6 +965,7 @@ pub fn router_with_fast(
         .layer(Extension(project_export_cap))
         .layer(Extension(compute_volumes_cap))
         .layer(Extension(compute_control_cap))
+        .layer(Extension(snapshot_store_cap))
         .layer(Extension(compute_reaper_cap))
         .layer(Extension(secret_store_cap))
         .layer(Extension(tenant_secret_store_cap))
@@ -899,6 +1040,9 @@ pub fn router_with_fast(
         .fallback(serve_by_host)
         .with_state(deploy)
         .layer(Extension(BootstrapAttestation(bootstrap_attestation)))
+        // Readiness/drain flag read by `/readyz` (AC-1); layered on the public `app`
+        // so the probe sees it without going through the authed `api` sub-router.
+        .layer(Extension(readiness))
         .layer(Extension(rate_limiter))
         .merge(api)
         // The handler runtime (engine + per-site binding backends) rides as an
@@ -1288,5 +1432,74 @@ mod secrets_api_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+}
+
+#[cfg(test)]
+mod readyz_drain_tests {
+    //! AC-1 (PLAN-anycast): `/readyz` reflects the drain flag. On graceful
+    //! drain the probe flips to `503` (so an Anycast/ECMP LB withdraws the node)
+    //! while `/healthz` stays `200` (so a liveness probe does NOT restart it).
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::kv::MemoryKv;
+    use tower::ServiceExt as _;
+
+    use crate::{Auth, HandlerRuntime, Readiness, ServerOptions};
+
+    fn router_with_readiness(readiness: Readiness) -> axum::Router {
+        let deploy = DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(std::env::temp_dir())),
+            Arc::new(MemoryKv::new()),
+        );
+        let options = ServerOptions {
+            readiness,
+            ..Default::default()
+        };
+        crate::router_with_fast(
+            deploy,
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            options,
+        )
+        .0
+    }
+
+    async fn status(app: &axum::Router, path: &str) -> StatusCode {
+        app.clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn readyz_flips_to_503_on_drain_while_healthz_stays_200() {
+        let readiness = Readiness::new();
+        let app = router_with_readiness(readiness.clone());
+
+        // Not draining: ready (the KV backend answers) and healthy.
+        assert_eq!(status(&app, "/readyz").await, StatusCode::OK);
+        assert_eq!(status(&app, "/healthz").await, StatusCode::OK);
+
+        // Drain begins (what `drain_aware_shutdown` does on SIGTERM).
+        readiness.begin_drain();
+        assert!(readiness.is_draining());
+
+        // `/readyz` now fails (503) so the LB withdraws the route; `/healthz`
+        // stays 200 so a liveness probe does not restart the draining node.
+        assert_eq!(
+            status(&app, "/readyz").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a draining node must fail readiness (AC-1)"
+        );
+        assert_eq!(
+            status(&app, "/healthz").await,
+            StatusCode::OK,
+            "liveness must stay green while draining (AC-1)"
+        );
     }
 }

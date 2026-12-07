@@ -131,6 +131,30 @@ pub enum ConfigError {
     /// (fail-closed, boot-LOUD) rather than binding a listener that would silently mislead the
     /// operator. (Host-side TLS/STARTTLS and a host-mediated `tcp-egress` `egress_allowlist` are
     /// supported — cap-req 06 / 19.)
+    /// A `[serve.control_plane_tls]` per-control-plane-domain challenge override (Concept 1) is invalid:
+    /// a blank `domain`, or a TLS-ALPN-01 override on a wildcard domain (only DNS-01 can satisfy a
+    /// wildcard). Refused at config load (fail-closed, boot-LOUD).
+    #[error("control-plane TLS override {domain:?}: {reason}{cure}")]
+    InvalidControlPlaneTls {
+        /// The offending `domain` value.
+        domain: String,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
+    /// A `[serve.cert_sources]` per-name cert source (cert-acquisition P2) is invalid: a blank name
+    /// key, or a `byocert` source with a blank `cert_file`/`key_file`. Refused at config load
+    /// (fail-closed, boot-LOUD) rather than serving the wrong/no cert for the name.
+    #[error("cert source {name:?}: {reason}{cure}")]
+    InvalidCertSource {
+        /// The offending `cert_sources` map key (the served name).
+        name: String,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
     #[error("inbound TCP listener {name:?}: {reason}{cure}")]
     InvalidListener {
         /// The offending listener key (the `listeners` map key).
@@ -138,6 +162,20 @@ pub enum ConfigError {
         /// Why it was rejected.
         reason: &'static str,
         /// A trailing remediation hint (empty unless there is a concrete cure to point at).
+        cure: &'static str,
+    },
+    /// A `[serve]` operational limit is nonsensical — e.g. `max_concurrent_buffering: 0`, which would
+    /// mean "no buffering slots" (an operator who writes `0` means "unlimited", not "none"), so it is
+    /// refused at config load (fail-closed, boot-LOUD) rather than silently clamped to 1 and
+    /// near-serializing node buffering. Mirrors the gateway validator's rejection of a `0`
+    /// `max_buffer_bytes`.
+    #[error("serve limit `{field}`: {reason}{cure}")]
+    InvalidServeLimit {
+        /// The offending `[serve]` field name.
+        field: &'static str,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
         cure: &'static str,
     },
     /// The layered config pipeline failed to resolve/extract the merged config (a bad
@@ -152,7 +190,13 @@ pub enum ConfigError {
 ///
 /// Read by the client commands (`sync`, `build`, `bundle`, `validate`).
 /// Everything is optional; a missing file is the default.
-#[derive(Debug, Default, Deserialize)]
+///
+/// `Serialize` is derived (alongside `Deserialize`) so the config-tooling commands
+/// (`config convert` / `config diff`) can **re-serialize** a parsed project config
+/// back out in either format: convert = parse-in-source-format → re-serialize, and
+/// diff canonicalises both inputs to the same typed JSON value. It is a pure
+/// projection of the same typed value, never a second parser.
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProjectConfig {
     /// Where and how to publish this project.
@@ -425,6 +469,9 @@ impl ServerConfig {
         config.validate_sql_db_names()?;
         config.validate_blob_backend_projects()?;
         config.validate_listeners()?;
+        config.validate_control_plane_tls()?;
+        config.validate_cert_sources()?;
+        config.validate_serve_limits()?;
         Ok(config)
     }
 
@@ -677,15 +724,52 @@ impl ServerConfig {
                      is firewalled to the proxy) set `proxy_protocol_trust_any = true`",
                 );
             }
-            // Host-side per-listener TLS termination (cap-req 06): a declared `tls` block is honored,
-            // but it MUST name both a cert and a key (the host loads them + terminates TLS, handing the
-            // guest a decrypted plaintext stream). This holds for BOTH implicit TLS (465/993) and
-            // STARTTLS (25/587/143) — STARTTLS still terminates TLS after the in-band upgrade.
+            // Host-side per-listener TLS termination (cap-req 06 + cap-req #29): a declared `tls` block
+            // is honored, but it MUST name a usable cert SOURCE (the host terminates TLS, handing the
+            // guest a decrypted plaintext stream). The source is EITHER a static `cert_file`/`key_file`
+            // pair OR the node-managed cert (`use_node_cert` — cap-req #29). A block with NEITHER is
+            // refused (fail-closed: never a silent plaintext / unservable listener). This holds for BOTH
+            // implicit TLS (465/993) and STARTTLS (25/587/143) — STARTTLS still terminates TLS after the
+            // in-band upgrade.
             if let Some(tls) = &l.tls {
-                if tls.cert_file.is_none() || tls.key_file.is_none() {
+                // A static cert is a PAIR: a half-declared pair is always a misconfiguration.
+                if tls.cert_file.is_some() != tls.key_file.is_some() {
                     return err(
-                        "listener `tls` requires both `cert_file` and `key_file`",
-                        " — set cert_file/key_file (PEM), or remove the `tls` block for a plaintext listener",
+                        "listener `tls` needs BOTH `cert_file` and `key_file` (a static cert is a pair)",
+                        " — set both, or omit both and set `use_node_cert = true` for the node-managed cert",
+                    );
+                }
+                let has_static_pair = tls.cert_file.is_some() && tls.key_file.is_some();
+                // cap-req #29: the node-managed cert path. It is the OTHER valid cert source, so a block
+                // with a static pair OR `use_node_cert` is accepted; neither is refused.
+                if !has_static_pair && !tls.use_node_cert {
+                    return err(
+                        "listener `tls` has neither a static `cert_file`/`key_file` pair nor \
+                         `use_node_cert = true`",
+                        " — set cert_file/key_file (PEM), or set use_node_cert = true to serve the \
+                         node-managed cert, or remove the `tls` block for a plaintext listener",
+                    );
+                }
+                // `use_node_cert` SERVES the node's control-plane cert source directly (Concept 1 — the
+                // decoupled path; it does NOT route through the Concept-2 on-demand engine). It therefore
+                // needs only a NodeCertSource — i.e. the node serving `--tls acme-dns` — NOT the on-demand
+                // engine. That `--tls` mode is a serve-time CLI choice the config file cannot see, so the
+                // requirement is enforced fail-closed at serve time (`serve.rs`: a `use_node_cert` listener
+                // with no node control-plane source refuses to bind). No `[serve.on_demand_tls]` check here.
+                // `server_names` is the per-listener node-managed ALLOWLIST under `use_node_cert`; an
+                // empty allowlist authorizes no domain, so the listener could serve nothing managed —
+                // refuse it (fail-closed) rather than bind a dead listener.
+                if tls.use_node_cert
+                    && tls
+                        .server_names
+                        .as_ref()
+                        .is_none_or(|s| s.iter().all(|n| n.trim().is_empty()))
+                {
+                    return err(
+                        "listener `tls.use_node_cert` requires a non-empty `server_names` (the \
+                         per-listener allowlist of node-managed domains)",
+                        " — list the verified+attached domain(s) this listener serves, e.g. \
+                         server_names = [\"mail.example.com\"]",
                     );
                 }
                 // Declarative STARTTLS grammar (cap-req 06, Stage B): the one piece of protocol data.
@@ -738,6 +822,93 @@ impl ServerConfig {
         }
         Ok(())
     }
+
+    /// Validate `[serve]` operational limits that have no sensible `0` value. Today: a configured
+    /// `max_concurrent_buffering` of `0` is refused — an operator who writes `0` means "unlimited",
+    /// but the node-wide gateway-buffering semaphore cannot be removed (it is a DoS bound), so `0`
+    /// would be clamped to 1 and near-serialize node buffering, giving the operator self-inflicted
+    /// `503`s instead of the unlimited they intended. Refuse it at load (fail-closed, boot-LOUD),
+    /// consistent with the gateway validator's rejection of a `0` `max_buffer_bytes`. The server
+    /// runtime keeps a `≥ 1` clamp as defense-in-depth. Runs on the fully merged (file + env + flag)
+    /// config.
+    fn validate_serve_limits(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        if serve.max_concurrent_buffering == Some(0) {
+            return Err(ConfigError::InvalidServeLimit {
+                field: "max_concurrent_buffering",
+                reason: "must be > 0 — the node-wide gateway-buffering concurrency cap cannot be \
+                         disabled (it is a DoS bound)",
+                cure: " — omit it for the built-in default (128), or set a positive slot count",
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.control_plane_tls]` (Concept 1, per-control-plane-domain challenge overrides):
+    /// each entry's `domain` must be non-blank, and a TLS-ALPN-01 override on a WILDCARD domain is
+    /// refused — TLS-ALPN-01 proves control of ONE concrete name on the `:443` edge and cannot satisfy a
+    /// wildcard (only DNS-01 can). The challenge token itself is validated by the enum's `FromStr` at
+    /// parse time, so an unsupported method never reaches here. Fail-closed, boot-LOUD.
+    fn validate_control_plane_tls(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        for entry in &serve.control_plane_tls {
+            let domain = entry.domain.trim();
+            if domain.is_empty() {
+                return Err(ConfigError::InvalidControlPlaneTls {
+                    domain: entry.domain.clone(),
+                    reason: "`domain` must be a non-blank control-plane domain",
+                    cure: " — set it to one of the node's `--acme-domain` values",
+                });
+            }
+            if domain.starts_with("*.") && entry.challenge == ControlPlaneChallenge::TlsAlpn01 {
+                return Err(ConfigError::InvalidControlPlaneTls {
+                    domain: entry.domain.clone(),
+                    reason: "TLS-ALPN-01 cannot satisfy a WILDCARD control-plane domain (it proves \
+                             control of one concrete name on the `:443` edge)",
+                    cure: " — use `challenge = \"dns-01\"` for a wildcard (only DNS-01 can), or name a \
+                           concrete host",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.cert_sources]` (cert-acquisition P2): a non-blank name key, and for a
+    /// `byocert` source non-blank `cert_file`/`key_file` paths. Fail-closed at load rather than serving
+    /// the wrong/no cert. (The DNS provider for a `dns01` source is resolved at serve time via
+    /// `[serve.dns_providers]`; a missing provider surfaces there as an isolated per-name obtain
+    /// failure, not a boot refusal — a `dns01` source must not block boot for the other names.)
+    fn validate_cert_sources(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        for (name, source) in &serve.cert_sources {
+            if name.trim().is_empty() {
+                return Err(ConfigError::InvalidCertSource {
+                    name: name.clone(),
+                    reason: "the map key must be a non-blank served name",
+                    cure: " — key each entry by the hostname it serves a cert for",
+                });
+            }
+            if let CertSourceConfig::Byocert {
+                cert_file,
+                key_file,
+            } = source
+                && (cert_file.as_os_str().is_empty() || key_file.as_os_str().is_empty())
+            {
+                return Err(ConfigError::InvalidCertSource {
+                    name: name.clone(),
+                    reason: "a `byocert` source needs both a non-blank `cert_file` and `key_file`",
+                    cure: " — set both to the PEM chain + PEM key paths",
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The `BOATRAMP_*` variables that populate the `[compute]` section. Kept as one
@@ -759,6 +930,8 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_SUBNET",
     "BOATRAMP_COMPUTE_VCPUS",
     "BOATRAMP_COMPUTE_MEM_MIB",
+    "BOATRAMP_COMPUTE_MEM_RESERVE_MIB",
+    "BOATRAMP_COMPUTE_CROSS_NODE_SCALE_TO_ZERO",
     "BOATRAMP_COMPUTE_REGION",
     "BOATRAMP_COMPUTE_SQL_SHIM_URL",
     "BOATRAMP_COMPUTE_BLOB_SHIM_URL",
@@ -772,6 +945,8 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS",
     "BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES",
     "BOATRAMP_COMPUTE_INTERNAL_DNS",
+    "BOATRAMP_COMPUTE_REDACT_GUEST_LOG_SECRETS",
+    "BOATRAMP_COMPUTE_ALLOW_PER_PROJECT_REDACTION_OVERRIDE",
     "BOATRAMP_COMPUTE_DNS_UPSTREAM",
     "BOATRAMP_COMPUTE_DNS_DOMAIN",
     "BOATRAMP_COMPUTE_PG_CLIENT_IMAGE",
@@ -789,8 +964,12 @@ const SECURITY_ENV_VARS: &[&str] = &[
     "BOATRAMP_SECURITY_ALLOW_GUEST_SELF_EGRESS",
     "BOATRAMP_SECURITY_ALLOW_GUEST_EGRESS_EXTRA_CA",
     "BOATRAMP_SECURITY_ALLOW_GUEST_TCP_EGRESS",
+    "BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_EGRESS",
     "BOATRAMP_SECURITY_ALLOW_GUEST_TCP_LISTENER",
     "BOATRAMP_SECURITY_ALLOW_GUEST_DNS_PUBLISH",
+    "BOATRAMP_SECURITY_ALLOW_GUEST_EGRESS_REGISTER",
+    "BOATRAMP_SECURITY_ALLOW_GUEST_RUN_STREAMING",
+    "BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_DNS_PUBLISH",
     "BOATRAMP_SECURITY_GUEST_DNS_PUBLISH_NS",
     "BOATRAMP_SECURITY_MAX_HANDLER_BLOB_BYTES",
     "BOATRAMP_SECURITY_MAX_COMPONENT_BYTES",
@@ -804,6 +983,7 @@ const SECURITY_ENV_VARS: &[&str] = &[
     "BOATRAMP_SECURITY_RATELIMIT_FAIL_OPEN",
     "BOATRAMP_SECURITY_ALLOW_IMPLICIT_ROUTING",
     "BOATRAMP_SECURITY_REQUIRE_POP",
+    "BOATRAMP_SECURITY_REQUIRE_CHANNEL_BOUND_TOKENS",
     "BOATRAMP_SECURITY_REQUIRE_DOMAIN_VERIFICATION",
     "BOATRAMP_SECURITY_ALLOW_ENV_SECRET_REFS",
     "BOATRAMP_SECURITY_REQUIRE_TENANCY_DECLARATION",
@@ -1200,10 +1380,55 @@ pub struct ComputeConfig {
     pub bridge: String,
     /// Guest IP subnet (default `10.0.0.0/24`).
     pub subnet: String,
-    /// vCPUs this node advertises as schedulable (`0` ⇒ detect from the host).
+    /// vCPUs this node advertises as schedulable (`0` ⇒ detect from the host via
+    /// `available_parallelism`, which honors a cgroup cpuset / CPU affinity).
     pub vcpus: u32,
-    /// Memory (MiB) this node advertises as schedulable (`0` ⇒ a 1 GiB default).
+    /// Memory (MiB) this node advertises as schedulable. `0` (the default) ⇒
+    /// **auto-detect the host/cgroup memory total** and subtract
+    /// [`mem_reserve_mib`](Self::mem_reserve_mib) of OS + boatramp headroom. Detection
+    /// takes the SMALLER of `/proc/meminfo` `MemTotal` and the process's effective
+    /// cgroup memory limit (cgroup v2 `memory.max`, else cgroup v1
+    /// `memory.limit_in_bytes`), so a containerized node advertises its cgroup ceiling,
+    /// never the whole host. A non-zero value **pins** the advertised capacity verbatim
+    /// (no detection, no reserve). (Before v0.64, `0` advertised a hardcoded 1 GiB
+    /// regardless of host RAM — so any workload over 1 GiB failed to place on ANY node.)
     pub mem_mib: u32,
+    /// Memory (MiB) held back from the auto-detected total for the OS + boatramp itself,
+    /// consulted ONLY while [`mem_mib`](Self::mem_mib) is `0` (auto-detect). `0` (the
+    /// default) ⇒ the built-in policy: the larger of 1 GiB or 1/16 (6.25%) of the
+    /// detected total. A non-zero value reserves exactly that many MiB. Keeps a node
+    /// from advertising RAM into host OOM. Env: `BOATRAMP_COMPUTE_MEM_RESERVE_MIB`.
+    pub mem_reserve_mib: u32,
+    /// **vCPU** override for the bin-packing scheduler's *unresolved-reservation floor* — the
+    /// conservative amount the cumulative pre-pass charges a still-RUNNING replica whose own
+    /// launched spec AND its workload's active spec are both unresolvable (a genuinely orphaned
+    /// replica). Counting it as zero would overstate the node's free capacity and re-open the
+    /// over-subscription the pre-pass exists to prevent, so a non-trivial floor is charged
+    /// instead. `None` (the default) ⇒ the built-in **1 vCPU** floor. Raise it when your
+    /// genuinely-orphaned replicas legitimately run larger; a `0` is honored but defeats the
+    /// floor's purpose (over-subscription). **Operator-only** (node config / System·Admin),
+    /// never tenant-settable. Pairs with [`unresolved_reservation_mib`](Self::unresolved_reservation_mib).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_reservation_vcpus: Option<u32>,
+    /// **Memory (MiB)** override for the bin-packing *unresolved-reservation floor* — the
+    /// memory counterpart of [`unresolved_reservation_vcpus`](Self::unresolved_reservation_vcpus).
+    /// `None` (the default) ⇒ the built-in **1024 MiB (1 GiB)** floor. Each dimension overrides
+    /// independently (an unset one keeps its built-in default). **Operator-only**, never
+    /// tenant-settable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_reservation_mib: Option<u32>,
+    /// **Cross-node scale-to-zero** (U14). When `true`, a scale-to-zero replica's snapshot
+    /// artifact (microVM RAM image / CRIU checkpoint — tenant data) is EXPORTED to the
+    /// project's own blob Storage on park, so the workload can wake on a node OTHER than the
+    /// one that parked it (the resume node fetches + restores it; a missing/failed restore
+    /// falls back cleanly to a cold start). `false` (the default) keeps scale-to-zero
+    /// strictly SAME-NODE (the snapshot never leaves the home node's local disk), the exact
+    /// pre-U14 behavior. Requires a configured blob backend (the snapshot is stored under a
+    /// project-scoped key on the project's own backend, reusing the existing credential
+    /// path). **Operator-only** (node config / System·Admin), never tenant-settable. Env:
+    /// `BOATRAMP_COMPUTE_CROSS_NODE_SCALE_TO_ZERO`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cross_node_scale_to_zero: bool,
     /// **Static** kernel-signing public keys (`"<alg>:<hex>"`) — the trust anchor
     /// for the posture-scaled kernel bar. Under `multi-tenant`, a dynamically-
     /// selected default kernel must carry a signature verifying against one of
@@ -1308,6 +1533,37 @@ pub struct ComputeConfig {
     /// leaves each image's own `/etc/resolv.conf`.
     #[serde(default = "default_internal_dns")]
     pub internal_dns: bool,
+    /// **Guest-log secret redaction** (PLAN-guest-log-secret-redaction): redact the exact
+    /// VALUES of a workload's secret-sourced env (the resolved `{{sql.*}}` managed-DB
+    /// DSN/password, an unsealed `boatramp:<name>` secret-store ref, an external-vault
+    /// value, a managed-service generated key) out of the forwarded guest-log stream —
+    /// both the per-container file `<data_dir>/compute/logs/<id>.log` AND the
+    /// `boatramp::guest` tracing target — so a guest that prints its own environment does
+    /// not leak an injected credential into observability. Exact-value, best-effort
+    /// (encoded/split/transformed leaks are out of scope). Default **on**.
+    ///
+    /// This is the node-global **admin opt-out** (System·Admin node config — NEVER a
+    /// tenant-reachable knob): `false` forwards guest logs unredacted (the pre-redaction
+    /// parity behavior). Rationale: a compromised node admin already holds these secrets,
+    /// so an admin-controlled opt-out adds no exposure beyond what such an admin already
+    /// has; a tenant must never be able to disable redaction (for their own or any other
+    /// tenant's logs), which node-global admin config guarantees. Env:
+    /// `BOATRAMP_COMPUTE_REDACT_GUEST_LOG_SECRETS`.
+    #[serde(default = "default_redact_guest_log_secrets")]
+    pub redact_guest_log_secrets: bool,
+    /// The node-global **admission gate** for a per-project guest-log redaction opt-out —
+    /// tier 2 of the two-tier opt-out (v0.70.0). Default **off**: a project's stored opt-out
+    /// (a System·Admin per-project setting, `PUT /api/compute/log-redaction/{project}`) is
+    /// IGNORED unless this is on — so an operator can't opt a project out of redaction unless
+    /// the node globally permits per-project overrides first. When on AND
+    /// [`redact_guest_log_secrets`](Self::redact_guest_log_secrets) is on, a project that
+    /// opted out has its guest logs forwarded unredacted (that project only; never another
+    /// tenant's). A per-project opt-out can only ever DISABLE redaction, never re-enable it
+    /// past a node-global off — the decision composes narrowing-only in
+    /// `boatramp_guestlog::should_redact`. System·Admin node config, never tenant-reachable.
+    /// Env: `BOATRAMP_COMPUTE_ALLOW_PER_PROJECT_REDACTION_OVERRIDE`.
+    #[serde(default = "default_allow_per_project_redaction_override")]
+    pub allow_per_project_redaction_override: bool,
     /// The upstream resolver the internal DNS forwards non-internal queries to
     /// (external names + non-`A`/`AAAA` types), so the resolver is the guest's single
     /// nameserver. `"host:port"`; default `1.1.1.1:53`.
@@ -1384,6 +1640,141 @@ pub struct ComputeConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
     pub registry_auth: BTreeMap<String, boatramp_core::registry_auth::OperatorRegistryAuth>,
+    /// **Operator allow-list opt-in for private/internal registries** (U25). The OCI image
+    /// pull runs in the node process against a tenant-controlled reference, so it is
+    /// SSRF-screened: by default EVERY non-globally-routable registry address
+    /// (loopback/RFC-1918/link-local/CGNAT/ULA/…) is refused. This allow-list permits NAMED
+    /// private registries — exact `hosts` and/or `cidrs` — so an operator's in-house registry
+    /// on a private network can be used, while the screen stays **block-by-default** (an
+    /// unset/empty allow-list refuses every non-global address, exactly as before) and
+    /// cloud-metadata endpoints (`169.254.169.254` & the whole link-local range, Alibaba
+    /// `100.100.100.200`, AWS IMDSv6 `fd00:ec2::254`) stay ALWAYS blocked even if a broad CIDR
+    /// is allowed. Operator config only (System·Admin), NEVER guest-influenced — mirrors
+    /// `[compute].registry_auth`. A CIDR allow-list is COARSE (any name a tenant image ref
+    /// resolves into the range becomes reachable); prefer an exact `hosts` entry or the
+    /// narrowest CIDR. A malformed CIDR fails config load closed. Example (RON):
+    ///
+    /// ```ron
+    /// allow_private_registries: (
+    ///     hosts: ["registry.internal"],
+    ///     cidrs: ["10.42.0.0/16"],
+    /// )
+    /// ```
+    #[serde(default, skip_serializing_if = "is_default_allow_private_registries")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub allow_private_registries: boatramp_firecracker::oci::PrivateRegistryAllowlist,
+    /// **Registry-pull timeouts** (U30) bounding the OCI image pull. The pull runs HTTP
+    /// requests (token exchange + manifest + blob GETs) against a tenant-named registry; a
+    /// registry that accepts the connection and never answers would otherwise hold the pull
+    /// forever (and stall every launch queued behind it). These bounds make a dead/stalling
+    /// registry fail the pull in bounded time with a clear error. Node operator config only
+    /// (System·Admin), NEVER guest-influenced. `connect_secs` bounds the TCP+TLS handshake;
+    /// `read_secs` is the idle/read timeout (the max no-bytes-flowing gap on a response — it
+    /// catches "accepts then never answers" and, resetting per chunk, bounds a stall WITHOUT
+    /// capping a legitimately large blob); `response_secs` is an overall cap for the small
+    /// token + manifest requests only (never the blob stream); `overall_pull_secs` is an
+    /// overall WALL-CLOCK deadline for the WHOLE image pull (manifest + config + every layer) —
+    /// it bounds a registry that drip-feeds bytes just under the idle gap forever (which the
+    /// per-chunk `read_secs` cannot catch), closing a tenant-triggerable cross-tenant DoS where
+    /// one slow pull freezes the node's serial reconcile loop. It is generous so a legitimately
+    /// large/slow pull still completes. Any field `0` disables that bound. Omitted ⇒ the
+    /// built-in defaults (10/30/120/600s). Example (RON):
+    ///
+    /// ```ron
+    /// registry_pull_timeouts: (
+    ///     connect_secs: 10,
+    ///     read_secs: 30,
+    ///     response_secs: 120,
+    ///     overall_pull_secs: 600,
+    /// )
+    /// ```
+    #[serde(default, skip_serializing_if = "is_default_registry_pull_timeouts")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub registry_pull_timeouts: boatramp_firecracker::oci::RegistryPullTimeouts,
+    /// **Registry-pull byte ceilings** bounding the OCI image pull's download size (Security
+    /// HIGH follow-up to U30). Each layer blob is streamed to disk as it downloads and ABORTED
+    /// the moment its running byte count exceeds `min(its manifest-declared size, max_layer_bytes)`
+    /// — so a malicious registry cannot exhaust node memory/disk by streaming an unbounded body
+    /// (the digest is only knowable after a full download, so the cap, not the digest check, is
+    /// what bounds the allocation). `max_image_bytes` caps the running total across all layers
+    /// (the whole image). `max_manifest_bytes` is a much tighter ceiling for the MANIFEST + CONFIG
+    /// reads (KB-scale JSON documents held in memory, not streamed to disk; a manifest declares no
+    /// size of its own, so without it the manifest read would be bounded only by the generous
+    /// 10 GiB `max_layer_bytes`). The three ceilings above bound the *compressed* DOWNLOAD;
+    /// `max_decompressed_layer_bytes` + `max_rootfs_bytes` bound how large a layer **inflates** to
+    /// as it is overlaid onto the rootfs: gzip is unbounded-ratio, so a layer under the compressed
+    /// caps can still expand to terabytes (a zip-bomb) and fill the node disk. The overlay tracks
+    /// the running decompressed byte count and ABORTS mid-inflation (over-cap bytes are never
+    /// written), per layer and across the whole rootfs — so the bomb is never fully expanded. The
+    /// same decompressed budget also charges the hard-link `fs::copy` fallback (which reads its
+    /// target from disk, invisible to the gunzip stream — a copy-amplification disk-fill), and
+    /// `max_tar_entries` caps the number of tar entries across all layers, bounding an
+    /// inode-exhaustion bomb (millions of tiny entries that sit under every byte cap yet exhaust
+    /// the staging filesystem's inodes). Node operator config only (System·Admin), NEVER
+    /// guest-influenced. Any field `0` disables that ceiling — with `max_manifest_bytes = 0` the
+    /// config's own declared size still caps it, but a size-undeclared manifest/config is then
+    /// uncapped in memory (bounded only by the pull timeouts/deadline). Omitted ⇒ the built-in
+    /// defaults (10 GiB per blob / 20 GiB per image / 32 MiB per manifest-or-config / 32 GiB
+    /// decompressed per layer / 64 GiB decompressed per rootfs / 500 000 tar entries per image),
+    /// generous enough that no real image is ever refused. Example (RON):
+    ///
+    /// ```ron
+    /// registry_pull_limits: (
+    ///     max_layer_bytes: 10737418240,
+    ///     max_image_bytes: 21474836480,
+    ///     max_manifest_bytes: 33554432,
+    ///     max_decompressed_layer_bytes: 34359738368,
+    ///     max_rootfs_bytes: 68719476736,
+    ///     max_tar_entries: 500000,
+    /// )
+    /// ```
+    #[serde(default, skip_serializing_if = "is_default_registry_pull_limits")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub registry_pull_limits: boatramp_firecracker::oci::RegistryPullLimits,
+    /// **Node-scope operator backend-selection policy** (v0.67.0 `[compute.policy]`):
+    /// `allow` / `forbid` / `prefer` over backend ids, the OUTER hard bound on this node's
+    /// placement (on top of the capability floor + isolation posture). `None` (default) ⇒ no
+    /// node policy — every capable backend is eligible, today's behavior. Folded into the
+    /// scheduler's [`BackendPolicy`](boatramp_core::compute::BackendPolicy) at serve wiring and
+    /// composed (operator-first) with each project's per-project policy. Lets an operator
+    /// declare "docker-only on this node" or "default images to the native container, keep
+    /// docker available" as config instead of a capability-drop hack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ComputePolicyConfig>,
+}
+
+/// The `[compute.policy]` block — the node-scope operator backend-selection policy
+/// (v0.67.0). A narrowing allow/forbid plus a soft `prefer`, mapped into the scheduler's
+/// [`BackendPolicy`](boatramp_core::compute::BackendPolicy). `force` is deliberately NOT
+/// exposed (unwired — use `allow: ["<one>"]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComputePolicyConfig {
+    /// If set, ONLY these backend ids may run compute on this node (an allowlist). Omit ⇒
+    /// every capable backend is permitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    /// Backend ids that never run on this node (a denylist). Omit ⇒ none denied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forbid: Vec<String>,
+    /// A soft node-default preference among eligible backends (e.g. `"container"` to default
+    /// images to the daemonless native container while keeping docker available). Never
+    /// widens eligibility; overridden by a per-project or tenant preference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<String>,
+}
+
+impl ComputePolicyConfig {
+    /// Fold this node policy onto a posture-derived base
+    /// [`BackendPolicy`](boatramp_core::compute::BackendPolicy), yielding the node-scope
+    /// operator policy the scheduler selects on (the base keeps `require_strong_isolation`).
+    #[must_use]
+    pub fn to_backend_policy(
+        &self,
+        base: boatramp_core::compute::BackendPolicy,
+    ) -> boatramp_core::compute::BackendPolicy {
+        base.with_overlay(self.allow.clone(), &self.forbid, self.prefer.clone())
+    }
 }
 
 /// Default for [`ComputeConfig::internal_dns`] — on (activates only with the
@@ -1392,9 +1783,42 @@ fn default_internal_dns() -> bool {
     true
 }
 
+/// Default for [`ComputeConfig::redact_guest_log_secrets`] — **on**. Secret-sourced env
+/// values are redacted from the forwarded guest-log stream unless a node admin opts out.
+fn default_redact_guest_log_secrets() -> bool {
+    true
+}
+
+/// Default for [`ComputeConfig::allow_per_project_redaction_override`] — **off**. A node does
+/// not honor a per-project redaction opt-out until a node admin explicitly admits per-project
+/// overrides (so the on-by-default redaction can't be silently disabled per project).
+fn default_allow_per_project_redaction_override() -> bool {
+    false
+}
+
 /// Default for [`ComputeConfig::k8s_retain_pvc`] — retain a managed DB's PVC on stop.
 fn default_k8s_retain_pvc() -> bool {
     true
+}
+
+/// Whether [`ComputeConfig::allow_private_registries`] is at its (empty, block-all) default,
+/// so it is omitted from the serialized config when unset.
+fn is_default_allow_private_registries(
+    a: &boatramp_firecracker::oci::PrivateRegistryAllowlist,
+) -> bool {
+    a == &boatramp_firecracker::oci::PrivateRegistryAllowlist::default()
+}
+
+/// Whether [`ComputeConfig::registry_pull_timeouts`] is at its (built-in default) value, so it
+/// is omitted from the serialized config when unset.
+fn is_default_registry_pull_timeouts(t: &boatramp_firecracker::oci::RegistryPullTimeouts) -> bool {
+    t == &boatramp_firecracker::oci::RegistryPullTimeouts::default()
+}
+
+/// Whether [`ComputeConfig::registry_pull_limits`] is at its (built-in default) value, so it is
+/// omitted from the serialized config when unset.
+fn is_default_registry_pull_limits(l: &boatramp_firecracker::oci::RegistryPullLimits) -> bool {
+    l == &boatramp_firecracker::oci::RegistryPullLimits::default()
 }
 
 /// Default upstream resolver for [`ComputeConfig::dns_upstream`].
@@ -1429,36 +1853,39 @@ fn default_allowed_kernel_hashes() -> Vec<String> {
     #[cfg(target_arch = "x86_64")]
     {
         vec![
-            // v0.2.0 minimal Firecracker 6.1-config kernel: boots under the
-            // firecracker-*binary* backend (ACPI device discovery) but NOT the
-            // in-process embedded VMM. Kept trusted so operators on the currently
-            // published release don't fail strict verification.
-            "cf1e590a9e642be3667131ca35fbf390378a457d8908169d2a169608e299d974".to_string(),
-            // Same kernel + CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y (flake `#vmlinux`),
-            // so the embedded VMM binds its virtio-block root over the cmdline
-            // transport. Reproducible build output (deterministic nix build,
-            // verified on KVM); the next signed boatramp-vmlinux release — which
-            // reuses this flake — publishes + signs it, gated by
-            // `vmlinux-release-boot.yml`.
-            "d0dc2098ab2a2a3c1bc72ab61dc85d9e464d798d7e55b6b80525db5ca2f00c5a".to_string(),
+            // `boatramp-vmlinux-x86_64` v0.3.0 — the 6.12 LTS kernel (Landlock
+            // ABI ≥5). The 6.12 bump is the whole point of this release: Landlock
+            // V5 is only available from 6.12 on, and it is what the privsep VM +
+            // the compute microVM need. Built with CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
+            // (flake `#vmlinux`) so the in-process embedded VMM binds its virtio-block
+            // root over the cmdline transport (it also boots the firecracker-*binary*
+            // backend via ACPI discovery). Reproducible build output (deterministic
+            // nix build, verified on KVM). This is the hash of the **published,
+            // ES256-signed** release asset — signed by BOATRAMP_KERNEL_SIGNING_PUBKEY,
+            // which is UNCHANGED across the v0.2.x→v0.3.0 bump (same KERNEL_SIGNING_KEY
+            // Actions secret) — gated by `vmlinux-release-boot.yml`, so a selected
+            // `compute.default_kernel` clears the strict bar out of the box.
+            "9714d5794ce76a1d267074686568dc2e460d3eecf39f97a1af017aa8cbc792ff".to_string(),
         ]
     }
     #[cfg(target_arch = "aarch64")]
     {
         vec![
-            // `boatramp-vmlinux-aarch64` v0.2.3 (the Virtualization.framework guest
-            // kernel, flake `#vmlinux` on aarch64-linux — a raw arm64 `Image`). This
-            // release enables the generic PCIe host + virtio-pci so the guest actually
-            // discovers VZ's virtio disk/net/console (the earlier v0.2.2 `be95fb0d…`
-            // built with `CONFIG_PCI` off never booted under VZ and is dropped). This
-            // is the hash of the **published, ES256-signed** release asset (signed by
-            // BOATRAMP_KERNEL_SIGNING_PUBKEY), so a selected `compute.default_kernel`
-            // clears the strict bar out of the box; the boot + scale-to-zero round-trip
-            // was validated against this exact published kernel. NOTE: unlike x86_64,
-            // the aarch64 build is not currently bit-reproducible across build hosts
-            // (same config + size, different build metadata), so pin/verify against the
-            // published `.sha256`/`.sig`, not a local rebuild. Bump on each new release.
-            "d785a48d754e65a4630443301f1fb84cb69cf882336d3cf37055e437b3d8e21f".to_string(),
+            // `boatramp-vmlinux-aarch64` v0.3.0 — the 6.12 LTS Virtualization.framework
+            // guest kernel (flake `#vmlinux` on aarch64-linux, a raw arm64 `Image`),
+            // Landlock ABI ≥5. The 6.12 bump is the whole point of this release:
+            // Landlock V5 lands in 6.12, and it is what the privsep VM + the compute
+            // microVM need. The build enables the generic PCIe host + virtio-pci so the
+            // guest discovers VZ's virtio disk/net/console (the earlier v0.2.2
+            // `be95fb0d…` built with `CONFIG_PCI` off never booted under VZ and is gone).
+            // This is the hash of the **published, ES256-signed** release asset — signed
+            // by BOATRAMP_KERNEL_SIGNING_PUBKEY, which is UNCHANGED across the
+            // v0.2.x→v0.3.0 bump (same KERNEL_SIGNING_KEY Actions secret) — so a selected
+            // `compute.default_kernel` clears the strict bar out of the box. NOTE: unlike
+            // x86_64, the aarch64 build is not currently bit-reproducible across build
+            // hosts (same config + size, different build metadata), so pin/verify against
+            // the published `.sha256`/`.sig`, not a local rebuild. Bump on each new release.
+            "087236f3d22e41fb862e9ba612c610afc539a61b39be5d4eeec9a0eb8f124a26".to_string(),
         ]
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1480,6 +1907,10 @@ impl Default for ComputeConfig {
             subnet: "10.0.0.0/24".to_string(),
             vcpus: 0,
             mem_mib: 0,
+            mem_reserve_mib: 0,
+            unresolved_reservation_vcpus: None,
+            unresolved_reservation_mib: None,
+            cross_node_scale_to_zero: false,
             kernel_signing_pubkeys: vec![BOATRAMP_KERNEL_SIGNING_PUBKEY.to_string()],
             kernel_allowed_hashes: default_allowed_kernel_hashes(),
             region: None,
@@ -1494,12 +1925,19 @@ impl Default for ComputeConfig {
             kv_shim_max_value_bytes: None,
             managed_db_privilege: ManagedDbPrivilege::default(),
             internal_dns: default_internal_dns(),
+            redact_guest_log_secrets: default_redact_guest_log_secrets(),
+            allow_per_project_redaction_override: default_allow_per_project_redaction_override(),
             dns_upstream: default_dns_upstream(),
             dns_domain: default_dns_domain(),
             client_image_rootfs: BTreeMap::new(),
             pg_client_image: None,
             mysql_client_image: None,
             registry_auth: BTreeMap::new(),
+            allow_private_registries: boatramp_firecracker::oci::PrivateRegistryAllowlist::default(
+            ),
+            registry_pull_timeouts: boatramp_firecracker::oci::RegistryPullTimeouts::default(),
+            registry_pull_limits: boatramp_firecracker::oci::RegistryPullLimits::default(),
+            policy: None,
         }
     }
 }
@@ -2123,6 +2561,27 @@ pub struct ExternalDatabaseConfig {
     /// - For untrusted data, prefer **claim-sourced** enforcement (the GraphQL data
     ///   connector's row-level policy), which derives the tenant from the verified
     ///   request, not from anything the handler's SQL can influence.
+    ///
+    /// # Superuser-owned-cell opt-in — the non-superuser serving role
+    ///
+    /// Some managed-**Postgres** cells have a database owned by the configured **bootstrap superuser**
+    /// (`POSTGRES_USER`, which bypasses RLS) with no per-tenant owner/runtime role split: a
+    /// `tenant = single` dedicated container (any tenant, including the reserved `default` install),
+    /// AND the reserved **`Shared` + default** tenant (the shared server's own init database). On such
+    /// a cell, setting `rls_session` ALSO switches the runtime to serve as a **STABLE non-superuser app
+    /// role** boatramp provisions
+    /// ([`rls_app_role_name`](boatramp_storage::tenant_provision::rls_app_role_name)) instead of the
+    /// superuser. This is capability parity with the `Shared` non-owner posture: isolation is not gated
+    /// on isolation mechanism. The superuser still owns the schema and runs migrations (the app role
+    /// **owns nothing** — only `GRANT` + `ALTER DEFAULT PRIVILEGES`), so the app's own
+    /// `FORCE ROW LEVEL SECURITY` now actually binds the guest. On a `Shared` server this is additive
+    /// to the structural cross-tenant predicate (injected by the query layer, independent of the PG
+    /// role), which is unchanged. **Default off** (`false`): an un-opted binding keeps serving as the
+    /// superuser exactly as before (no app role, no RLS enforcement). When it is on, the serving path
+    /// refuses fail-closed if the resolved runtime role is still a superuser / BYPASSRLS, so an app can
+    /// never silently believe it has RLS while served by a superuser. (A `Shared` NON-default tenant is
+    /// a different cell — it already serves a per-tenant non-owner role, where `rls_session` has always
+    /// been load-bearing.)
     pub rls_session: bool,
     /// The Postgres session GUC name an app's RLS policies read for the host-resolved **tenant**
     /// (e.g. `app.tenant_id`), set per request/write on the `rls_session` path so RLS mirrors
@@ -2143,6 +2602,39 @@ pub struct ExternalDatabaseConfig {
     /// can never set it — the `tenant_guc` namespace is already reserved against guest writes.
     #[serde(default)]
     pub tenant_all_marker: Option<String>,
+    /// **Serving posture** (default `non-owner`) for a `Shared` + `rls_session` managed-**Postgres**
+    /// binding — the ONE cell with a per-tenant owner/runtime role split. It declares the role a
+    /// request (handler `sql.open` DSN and the sibling-container `{{sql.dsn}}`) is served AS, and —
+    /// mechanically — whether boatramp installs the `FORCE ROW LEVEL SECURITY` event trigger:
+    ///
+    /// * [`non-owner`](ServeAs::NonOwner) (**the default, the safe posture**) — the serving DSN
+    ///   authenticates as the per-tenant **non-owner** runtime role ([`tenant_role_name`]). PostgreSQL
+    ///   binds a plain `ENABLE ROW LEVEL SECURITY` table against a non-owner, so the app's RLS holds
+    ///   with **no `FORCE`** (the primary guarantee). An RLS-aware app serving as its table owner would
+    ///   silently bypass its own `ENABLE`-only RLS, so `non-owner` is the natural default; and the
+    ///   default must be fail-safe because owner-serving is sound *only* via `FORCE`.
+    /// * [`owner`](ServeAs::Owner) — the serving DSN authenticates **as the per-tenant owner role**
+    ///   (operate-as-owner, so one DSN can auto-migrate its own schema). Because `ENABLE` does **not**
+    ///   bind a table's owner, boatramp installs the **FORCE-on-ENABLE** event trigger for this binding
+    ///   (`force_rls_event_trigger_ddl`) so RLS binds the owner. Choose it only for a self-migrating app
+    ///   that must own its schema on its serving DSN.
+    ///
+    /// The invariant **owner-serving ⟺ `FORCE` present** is enforced in two coupled places: the
+    /// serving-path guard ([`NodeTenantSqlResolver::build_backend`](crate::tenant_sql)) refuses an owner
+    /// serving role unless this `serve_as: owner` posture is declared, and — because the FORCE-on-ENABLE
+    /// trigger is non-retroactive — the owner-posture **provision** additionally FORCE-sweeps every
+    /// pre-existing `ENABLE`-only table and hard-asserts none remain un-`FORCE`d (fail-closed), so
+    /// `FORCE` is actually live before the owner is ever served. **Ignored** outside the
+    /// `Shared` + non-default + `rls_session` + Postgres cell: `serve_as` has NO owner/non-owner choice
+    /// for a **superuser-owned cell** (a `Single`/dedicated binding, or the reserved `Shared` + default
+    /// tenant) — its `rls_session` opt-in always serves as a STABLE non-superuser app role that **owns
+    /// nothing** (the superuser owns the schema), so there is no operate-as-owner variant to select; an
+    /// un-opted such binding serves as its plain configured superuser with no RLS; MySQL has no
+    /// owner/runtime RLS split.
+    ///
+    /// [`tenant_role_name`]: boatramp_storage::tenant_provision::tenant_role_name
+    #[serde(default)]
+    pub serve_as: ServeAs,
     /// The on-disk file path for a single-node **`libsql`** database (`kind: "libsql"`), e.g.
     /// `/data/app.db`. The parent directory is created if absent. Used only by the embedded engine;
     /// ignored for `postgres`/`mysql` and for a remote-sqld `libsql` binding (which uses `url_env`).
@@ -2179,6 +2671,25 @@ pub enum TenantScope {
     Project,
     /// A tenant is a **site** (finer than project).
     Site,
+}
+
+/// The **serving posture** of a `Shared` + `rls_session` managed-**Postgres** binding — the identity a
+/// request is served AS, and (mechanically) whether boatramp installs the `FORCE ROW LEVEL SECURITY`
+/// event trigger. See [`ExternalDatabaseConfig::serve_as`] for the full contract. Only meaningful on
+/// the `Shared` + `rls_session` + Postgres cell (the one with a per-tenant owner/runtime role split);
+/// ignored everywhere else.
+#[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServeAs {
+    /// Serve as the per-tenant **non-owner** runtime role (the default). Plain `ENABLE ROW LEVEL
+    /// SECURITY` binds a non-owner, so the app's RLS holds with no `FORCE`, and no FORCE trigger is
+    /// installed. The safe, fail-closed default.
+    #[default]
+    NonOwner,
+    /// Serve as the per-tenant **owner** role (operate-as-owner). `ENABLE` does not bind the owner, so
+    /// boatramp installs the FORCE-on-ENABLE event trigger for this binding — RLS then binds the owner.
+    Owner,
 }
 
 /// Re-export: the readiness-gate value types live in `boatramp-types` (shared between the
@@ -2517,6 +3028,11 @@ pub struct ServeConfig {
     pub upload_idle_timeout_secs: Option<u64>,
     /// Cap on simultaneous blob uploads.
     pub max_concurrent_uploads: Option<usize>,
+    /// Node-wide cap on simultaneous gateway request-buffering operations (the `buffer_requests`
+    /// spill path). `None` ⇒ the built-in default (128). A configured `0` is REJECTED at load (the
+    /// cap is a DoS bound and cannot be disabled — omit it for the default instead); see
+    /// `ServerConfig::validate_serve_limits`.
+    pub max_concurrent_buffering: Option<usize>,
     /// In a TLS mode, bind this plain-HTTP address on a second listener that
     /// redirects to HTTPS (dual-listener). Only read in `tls` builds.
     #[cfg_attr(not(feature = "tls"), allow(dead_code))]
@@ -2642,6 +3158,31 @@ pub struct ServeConfig {
     /// See [`OnDemandTlsConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_demand_tls: Option<OnDemandTlsConfig>,
+    /// `[serve.control_plane_tls]` — per-control-plane-domain ACME challenge overrides (**Concept 1**).
+    /// A LIST (mirroring `[serve.dns_providers]`) that lets each `--acme-domain` control-plane domain be
+    /// obtained via a DIFFERENT challenge (DNS-01 or TLS-ALPN-01), overriding the node-wide `--tls`
+    /// default (`acme-dns` ⇒ DNS-01). A `--acme-domain` with no entry uses the `--tls` default, so a flat
+    /// config is byte-for-byte unchanged (**empty/absent ⇒ every domain uses the `--tls` default**). This
+    /// is SEPARATE from `[serve.on_demand_tls].challenge` (Concept 2, the on-demand engine's challenge for
+    /// OTHER/tenant domains); it changes how the NODE'S OWN cert is obtained. A TLS-ALPN-01 override on a
+    /// WILDCARD domain is refused at config load (only DNS-01 can satisfy a wildcard). File-only (like
+    /// `dns_providers`). See [`ControlPlaneDomainTls`] and `crates/boatramp/DESIGN-acme-concept-decouple.md`.
+    #[serde(default)]
+    pub control_plane_tls: Vec<ControlPlaneDomainTls>,
+    /// `[serve.cert_sources]` — per-name independent cert SOURCES (cert-acquisition P2). A map from a
+    /// served name to the SOURCE its certificate comes from, INDEPENDENT of the node-wide `--tls` mode
+    /// and of every other name: `dns-01` (an isolated ACME DNS-01 obtain via `[serve.dns_providers]`,
+    /// zone-routed) or `byocert` (a provided static `cert_file`/`key_file`). A name with no entry keeps
+    /// the node default (its `--tls`-mode cert), so a config without this key is byte-for-byte
+    /// unchanged (**absent/empty ⇒ current behaviour**). Each source is obtained/served on its own: one
+    /// name's (or one method's) failure can never affect another's cert (the P1 isolation guarantee).
+    /// Unlike `control_plane_tls` (which only reroutes the CHALLENGE for a `--acme-domain` name, and
+    /// ONLY under `--tls acme-dns`), a `cert_sources` entry works under ANY `--tls` mode — the mechanism
+    /// the mesh-only rigil cert needs (the gap behind that outage). File-only (like
+    /// `dns_providers`/`control_plane_tls`). NOTE: config SHAPE is owner-review-pending. See
+    /// [`CertSourceConfig`].
+    #[serde(default)]
+    pub cert_sources: BTreeMap<String, CertSourceConfig>,
     /// `[serve.alerts]` — the node/system-health ALERTING subsystem (node-health-alerting
     /// Stage 2). Off unless `enabled`. Declares the evaluation cadence, the disk /
     /// managed-SQL / orphan-replica signal thresholds + graces, the webhook/email delivery
@@ -2662,6 +3203,24 @@ pub struct ServeConfig {
     /// scalar env form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
+    /// Graceful-drain hold (seconds) before listeners close on SIGTERM/Ctrl-C
+    /// (PLAN-anycast AC-1): the node flips `/readyz` to 503 and keeps accepting for
+    /// this long, so an Anycast/ECMP load balancer health-gated on `/readyz`
+    /// withdraws this node before it stops accepting connections. Config-level analog
+    /// of `--drain-delay` (flag/env wins). Absent ⇒ the built-in default (5s); `0`
+    /// disables the hold.
+    pub drain_delay_secs: Option<u64>,
+    /// (HTTP/3 behind Anycast, AC-3) Per-node QUIC Connection-ID node id (0-255),
+    /// encoded in the first byte of every CID this node issues so an Anycast-aware L4
+    /// load balancer can steer each H3 connection back to its owning node. Config-level
+    /// analog of `--anycast-node-id` (flag/env wins). Absent ⇒ quinn's default random
+    /// CIDs (correct for a single / non-Anycast node).
+    pub anycast_node_id: Option<u8>,
+    /// (HTTP/3, AC-3) Advertise HTTP/3 to clients via `Alt-Svc`. Config-level analog
+    /// of `--http3-advertise` (flag/env wins). Absent ⇒ `true` (advertise). Set
+    /// `false` behind a plain Anycast VIP without QUIC-aware CID steering so clients
+    /// stay on HTTP/2 over TCP.
+    pub http3_advertise: Option<bool>,
 }
 
 /// `[serve.on_demand_tls]` — on-demand per-SNI TLS issuance (cap-req 03). Off unless `enabled`. When
@@ -2674,8 +3233,13 @@ pub struct ServeConfig {
 pub struct OnDemandTlsConfig {
     /// Master toggle. `false` (default) ⇒ the whole feature is off.
     pub enabled: bool,
-    /// How to prove control of a name to the CA. `tls-alpn-01` (default) validates on the 443 edge (no
-    /// extra port); `dns-01` uses the node's configured ACME DNS provider (an operator-controlled zone).
+    /// How the ON-DEMAND engine (Concept 2) proves control of an OTHER (tenant) domain to the CA:
+    /// `tls-alpn-01` (default) validates on the 443 edge (no extra port); `dns-01` uses the node's
+    /// configured ACME DNS provider (an operator-controlled zone). Set as a STRING in both RON and JSON
+    /// (`challenge: "dns-01"` / `"challenge": "dns-01"`) and via `BOATRAMP_ON_DEMAND_TLS_CHALLENGE`.
+    /// This is SEPARATE from `--tls`/`--acme-domain` (Concept 1, how the NODE gets its OWN control-plane
+    /// cert); `use_node_cert` SERVES the Concept-1 cert and never runs this challenge. See the DESIGN
+    /// note `crates/boatramp/DESIGN-acme-concept-decouple.md`.
     pub challenge: OnDemandChallenge,
     /// ACME directory URL. Absent ⇒ the ACME client default (Let's Encrypt production).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2695,7 +3259,7 @@ pub struct OnDemandTlsConfig {
     /// DNS-01 only: **maximum** seconds to wait for the `_acme-challenge` TXT to become visible before
     /// telling the CA to validate. This is a real readiness poll, not a blind sleep — issuance proceeds
     /// as soon as the record resolves, falling back to proceeding-anyway (the CA retries) only if this
-    /// elapses. Absent ⇒ 15. Ignored for the `tls-alpn-01` challenge (nothing external to wait for).
+    /// elapses. Absent ⇒ 45. Ignored for the `tls-alpn-01` challenge (nothing external to wait for).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub propagation_wait_secs: Option<u64>,
     /// DNS-01 only: how often (seconds) to re-check DNS while waiting for the TXT to propagate. Absent
@@ -2704,15 +3268,177 @@ pub struct OnDemandTlsConfig {
     pub propagation_poll_interval_secs: Option<u64>,
 }
 
-/// How [`OnDemandTlsConfig`] proves control of a name to the CA.
+/// How [`OnDemandTlsConfig`] proves control of a name to the CA — **Concept 2: the ON-DEMAND engine's
+/// challenge for issuing OTHER (tenant) domains' certs**. This is SEPARATE from `--tls`/`--acme-domain`
+/// (**Concept 1**: how the NODE obtains + serves its OWN control-plane cert); a `use_node_cert` listener
+/// SERVES the Concept-1 cert and does not run this challenge. See
+/// `crates/boatramp/DESIGN-acme-concept-decouple.md`.
+///
+/// (De)serializes **as a string** in both RON and JSON (`"tls-alpn-01"` / `"dns-01"`) via
+/// `try_from`/`into`. The kebab tokens contain hyphens, which are not valid RON identifiers, so the
+/// bare enum-variant encoding (`#[serde(rename_all = "kebab-case")]`) was UNSETTABLE from a RON config
+/// file — `challenge: tls-alpn-01` is a parse error and `challenge: "tls-alpn-01"` did not map to a unit
+/// variant. The string form parses identically in both formats and round-trips to the kebab token.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(try_from = "String", into = "String")]
 pub enum OnDemandChallenge {
     /// TLS-ALPN-01 on the 443 edge (default) — no extra port.
     #[default]
     TlsAlpn01,
     /// DNS-01 via the node's configured ACME DNS provider (an operator-controlled zone / wildcard).
     Dns01,
+}
+
+impl OnDemandChallenge {
+    /// The canonical kebab token (`tls-alpn-01` / `dns-01`), as written in a config file and env var
+    /// and as emitted when the config is serialized back out.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TlsAlpn01 => "tls-alpn-01",
+            Self::Dns01 => "dns-01",
+        }
+    }
+}
+
+impl std::str::FromStr for OnDemandChallenge {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tls-alpn-01" | "tls_alpn_01" | "tlsalpn01" | "tls-alpn" | "alpn" => {
+                Ok(Self::TlsAlpn01)
+            }
+            "dns-01" | "dns_01" | "dns01" | "dns" => Ok(Self::Dns01),
+            other => Err(format!(
+                "unknown on_demand_tls challenge `{other}` (expected `tls-alpn-01` or `dns-01`)"
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for OnDemandChallenge {
+    type Error = String;
+    fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<OnDemandChallenge> for String {
+    fn from(c: OnDemandChallenge) -> Self {
+        c.as_str().to_string()
+    }
+}
+
+/// How ONE `--acme-domain` control-plane domain proves control of itself to the CA — **Concept 1: the
+/// control-plane cert verification mode** (how the NODE obtains + serves its OWN cert, driven by
+/// `--tls`/`--acme-domain`). This is DELIBERATELY SEPARATE from [`OnDemandChallenge`] (**Concept 2**, the
+/// on-demand engine's challenge for issuing OTHER (tenant) domains' certs): a per-control-plane-domain
+/// override here changes how the NODE'S OWN cert is obtained, and never touches
+/// `[serve.on_demand_tls].challenge`. See `crates/boatramp/DESIGN-acme-concept-decouple.md`.
+///
+/// Two methods are supported for the control plane: `dns-01` (the `--tls acme-dns` node-wide default —
+/// an operator-controlled zone, and the ONLY method that can satisfy a wildcard) and `tls-alpn-01`
+/// (validated on the node's own `:443` edge, no DNS write). (De)serializes **as a string** in both RON
+/// and JSON (`"dns-01"` / `"tls-alpn-01"`) via `try_from`/`into`, the same encoding as
+/// [`OnDemandChallenge`] (the kebab tokens are not valid RON identifiers, so a bare-variant encoding
+/// would be unsettable from a RON file).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ControlPlaneChallenge {
+    /// DNS-01 via the node's configured ACME DNS provider — the `--tls acme-dns` node-wide default, and
+    /// the only method that can satisfy a WILDCARD control-plane domain. `default`.
+    #[default]
+    Dns01,
+    /// TLS-ALPN-01 on the node's own `:443` edge (no DNS write). CANNOT satisfy a wildcard domain
+    /// (refused at config load).
+    TlsAlpn01,
+}
+
+impl ControlPlaneChallenge {
+    /// The canonical kebab token (`dns-01` / `tls-alpn-01`), as written in a config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns01 => "dns-01",
+            Self::TlsAlpn01 => "tls-alpn-01",
+        }
+    }
+}
+
+impl std::str::FromStr for ControlPlaneChallenge {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dns-01" | "dns_01" | "dns01" | "dns" => Ok(Self::Dns01),
+            "tls-alpn-01" | "tls_alpn_01" | "tlsalpn01" | "tls-alpn" | "alpn" => {
+                Ok(Self::TlsAlpn01)
+            }
+            other => Err(format!(
+                "unknown control-plane TLS challenge `{other}` (expected `dns-01` or `tls-alpn-01`)"
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for ControlPlaneChallenge {
+    type Error = String;
+    fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<ControlPlaneChallenge> for String {
+    fn from(c: ControlPlaneChallenge) -> Self {
+        c.as_str().to_string()
+    }
+}
+
+/// One `[serve.control_plane_tls]` entry: a per-control-plane-domain challenge override (**Concept 1**).
+/// Mirrors the `[serve.dns_providers]` per-zone LIST idiom (cap-req #27). An entry pins how ONE
+/// `--acme-domain` control-plane domain's OWN cert is obtained, overriding the node-wide `--tls` default
+/// (`acme-dns` ⇒ DNS-01) — e.g. one domain via DNS-01, another via TLS-ALPN-01. A `--acme-domain` with
+/// NO entry here uses the `--tls` default, so an existing flat config is unchanged (full backward-compat).
+///
+/// This is SEPARATE from `[serve.on_demand_tls].challenge` (Concept 2 — the on-demand engine's challenge
+/// for OTHER/tenant domains). See `crates/boatramp/DESIGN-acme-concept-decouple.md`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlPlaneDomainTls {
+    /// The control-plane domain this override applies to — must be one of the node's `--acme-domain`
+    /// values (an entry for a domain that is not served is inert). A wildcard (`*.…`) with
+    /// `challenge = tls-alpn-01` is refused at config load (TLS-ALPN-01 cannot satisfy a wildcard).
+    pub domain: String,
+    /// The challenge to obtain `domain`'s control-plane cert with (`dns-01` / `tls-alpn-01`).
+    pub challenge: ControlPlaneChallenge,
+}
+
+/// One `[serve.cert_sources]` value: the SOURCE a served name's certificate comes from
+/// (cert-acquisition P2). The map key is the served name; this enum is the method. Each source is
+/// independent (P1 isolation) and works under ANY `--tls` mode. **Config shape is owner-review-pending.**
+///
+/// RON (map keyed by name):
+/// ```ron
+/// cert_sources: {
+///     "rigil.bytesoba.net": dns01,                    // isolated ACME DNS-01 via [serve.dns_providers]
+///     "legacy.example.com": byocert(
+///         cert_file: "/etc/boatramp/certs/legacy.pem",
+///         key_file:  "/etc/boatramp/certs/legacy.key",
+///     ),
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertSourceConfig {
+    /// Obtain this name's cert via an **isolated ACME DNS-01 order**, routed through
+    /// `[serve.dns_providers]` by the name's zone (longest `zone_root` suffix match) — independent of
+    /// the node-wide `--tls` mode and of the `--acme-domain` batch. This is the mesh-only-name
+    /// mechanism (`control_plane_tls` could not provide it: it is `--tls acme-dns`-only and only
+    /// *downgrades* to TLS-ALPN-01). Per-name provider SELECTION (vs. zone routing) is deferred to P3.
+    Dns01,
+    /// Serve this name from a **provided static cert/key** (BYOCert) — `cert_file` (PEM chain) +
+    /// `key_file` (PEM key). No ACME; isolated and reloaded each refresh pass. Both paths are required.
+    Byocert {
+        cert_file: std::path::PathBuf,
+        key_file: std::path::PathBuf,
+    },
 }
 
 /// `[serve.listeners.<name>]` — a **host-owned inbound-TCP listener** (PLAN-handler-tcp-inbound). The
@@ -2875,14 +3601,22 @@ pub enum ListenerMode {
 /// Per-listener host-side TLS material (cap-req 06). The host terminates TLS and hands the guest a
 /// decrypted plaintext stream (the guest does no crypto). With `starttls` absent this is **implicit
 /// TLS** (handshake at accept — 465/993); with `starttls` present it is **STARTTLS** (plaintext
-/// dialog, in-band upgrade on the declared trigger — 25/587/143). Either way requires both
-/// `cert_file` and `key_file`. File-only (never set from the env overlay).
+/// dialog, in-band upgrade on the declared trigger — 25/587/143).
+///
+/// The cert source is EITHER a static `cert_file`/`key_file` pair OR the NODE-MANAGED cert
+/// (`use_node_cert`, cap-req #29) — a `tls` block must declare at least one (a block with neither is
+/// refused at config load, fail-closed; never a silent plaintext/unservable listener). File-only
+/// (never set from the env overlay).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerTlsConfig {
-    /// PEM certificate chain path.
+    /// PEM certificate chain path. Optional since cap-req #29: omit it (with `key_file`) when the node
+    /// serves the managed cert (`use_node_cert = true`). When present it is a static `(cert, key)` pair
+    /// (both required together) serving `server_names` + SNI-less handshakes — and, under
+    /// `use_node_cert`, the FALLBACK for an SNI the node does not currently manage.
     pub cert_file: Option<PathBuf>,
-    /// PEM private-key path.
+    /// PEM private-key path. Required together with `cert_file` (a static cert is a pair); omit both for
+    /// a pure node-managed listener (`use_node_cert = true`).
     pub key_file: Option<PathBuf>,
     /// Absent ⇒ implicit TLS (handshake at accept). Present ⇒ STARTTLS (plaintext until the declared
     /// trigger, then an in-band upgrade). Still requires `cert_file` + `key_file`.
@@ -2904,9 +3638,41 @@ pub struct ListenerTlsConfig {
     /// project's domains.
     #[serde(default)]
     pub on_demand: bool,
+    /// Serve the node's **CONTROL-PLANE** cert (Concept 1) — the SAME `--acme-domain` cert the public
+    /// `:443` edge serves — for the domains in `server_names` (cap-req #29), instead of a hand-fed static
+    /// `cert_file`. The cert is resolved straight from the node's shared, hot-swappable control-plane
+    /// cert source (so a renewal reaches this listener live) — it does NOT go through the on-demand
+    /// engine (Concept 2), so there is no tenant verify/attach/project gate: a PURE control-plane FQDN
+    /// (e.g. an `--acme-domain` the node serves at `:443`) is served here directly. `server_names` is the
+    /// per-listener **allowlist** that BOUNDS this: the node cert is served for an SNI ONLY when it
+    /// matches `server_names`; an SNI outside that set is never served the node cert. Naturally, the node
+    /// only holds control-plane certs for its `--acme-domain` names, so a `server_names` entry that is not
+    /// a node control-plane domain simply has no cert (the static fallback, else fail-closed).
+    ///
+    /// Makes `cert_file`/`key_file` OPTIONAL: omit them for a pure node-cert listener, or keep them as the
+    /// static FALLBACK for an SNI the node holds no control-plane cert for (and for an SNI-less
+    /// handshake). Requires a non-empty `server_names` (config-load) and the node actually running
+    /// `--tls acme-dns` so a control-plane cert source exists — the `--tls` mode is a serve-time CLI
+    /// choice the config file can't see, so it is enforced fail-closed at serve time (a `use_node_cert`
+    /// listener with no node control-plane source refuses to bind; it does NOT silently fall back to a
+    /// static cert). It does **not** require `[serve.on_demand_tls] enabled` (CHANGE 1): a `use_node_cert`
+    /// listener serves the Concept-1 cert directly and never routes through the Concept-2 on-demand
+    /// engine. Default `false` ⇒ unchanged (the
+    /// static cert serves `server_names`). Composes with `on_demand`: set both to ALSO issue per-SNI
+    /// (Concept 2) for this project's OTHER verified domains (the catch-all); `use_node_cert` alone keeps
+    /// serving bounded to the `server_names` control-plane certs. Transport-level only — it carries no
+    /// notion of what protocol runs over the listener.
+    #[serde(default)]
+    pub use_node_cert: bool,
     /// SNI names the listener's own static `cert_file` serves directly (an SNI match here wins before
     /// on-demand). Absent/empty ⇒ the static cert serves only SNI-less handshakes (via the no-SNI
     /// fallback); every presented SNI then goes to on-demand. Only meaningful with `on_demand = true`.
+    ///
+    /// Under `use_node_cert = true` (cap-req #29) this list flips role: it is the allowlist of domains
+    /// the listener serves the node's **control-plane** cert for (Concept 1 — the SAME `--acme-domain`
+    /// cert `:443` serves, resolved from the shared node cert source, NOT the on-demand engine, so no
+    /// tenant verify/attach gate applies), and the static `cert_file`, if present, demotes to the
+    /// fallback for a name the node holds no control-plane cert for. Required non-empty then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_names: Option<Vec<String>>,
 }
@@ -3088,6 +3854,10 @@ pub enum DnsProviderKind {
     AzureDns,
     /// Akamai Edge DNS.
     Akamai,
+    /// Gandi LiveDNS.
+    Gandi,
+    /// RFC 2136 dynamic DNS UPDATE with TSIG (self-hosted BIND / PowerDNS / Knot).
+    Rfc2136,
 }
 
 impl DnsProviderKind {
@@ -3105,6 +3875,8 @@ impl DnsProviderKind {
             Self::GcpDns => "gcp-dns",
             Self::AzureDns => "azure-dns",
             Self::Akamai => "akamai",
+            Self::Gandi => "gandi",
+            Self::Rfc2136 => "rfc2136",
         }
     }
 
@@ -3123,6 +3895,8 @@ impl DnsProviderKind {
             "gcp-dns" | "gcp" | "gcpdns" => Some(Self::GcpDns),
             "azure-dns" | "azure" | "azuredns" => Some(Self::AzureDns),
             "akamai" => Some(Self::Akamai),
+            "gandi" => Some(Self::Gandi),
+            "rfc2136" | "rfc-2136" => Some(Self::Rfc2136),
             _ => None,
         }
     }
@@ -3140,7 +3914,8 @@ impl<'de> Deserialize<'de> for DnsProviderKind {
         Self::from_token(&s).ok_or_else(|| {
             serde::de::Error::custom(format!(
                 "unknown DNS provider kind {s:?} (expected manual | cloudflare | route53 | oci | \
-                 digitalocean | hetzner | ns1 | dnsimple | gcp-dns | azure-dns | akamai)"
+                 digitalocean | hetzner | ns1 | dnsimple | gcp-dns | azure-dns | akamai | gandi | \
+                 rfc2136)"
             ))
         })
     }
@@ -3202,10 +3977,21 @@ pub struct DnsProviderConfig {
     pub api_key: Option<String>,
     /// DNSimple numeric account id (non-secret).
     pub account_id: Option<String>,
-    /// OAuth2 access token — **secret** (GCP / Azure / Akamai `access_token`).
+    /// OAuth2 access token — **secret** (Akamai `access_token`). GCP/Azure no longer accept a
+    /// short-lived token (cap-req #31): GCP uses `service_account_json`, Azure the service-principal
+    /// `tenant_id`/`client_id`/`client_secret` — the adapter exchanges the LONG-LIVED credential
+    /// host-side.
     pub access_token: Option<String>,
-    /// GCP project (non-secret).
+    /// GCP project (non-secret). Optional — read from `service_account_json`'s `project_id` when unset.
     pub project: Option<String>,
+    /// GCP service-account JSON key — **secret** (cap-req #31): the whole key file (contains
+    /// `client_email`/`private_key`/`project_id`). The adapter signs a JWT + exchanges it for a cached
+    /// short-lived token.
+    pub service_account_json: Option<String>,
+    /// Azure AD tenant id — **secret-adjacent** GUID (service principal, cap-req #31).
+    pub tenant_id: Option<String>,
+    /// Azure AD application (client) id — GUID (service principal, cap-req #31).
+    pub client_id: Option<String>,
     /// Azure subscription id (non-secret).
     pub subscription_id: Option<String>,
     /// Azure resource group (non-secret).
@@ -3216,6 +4002,19 @@ pub struct DnsProviderConfig {
     pub client_token: Option<String>,
     /// Akamai EdgeGrid client secret — **secret**.
     pub client_secret: Option<String>,
+    // ---- RFC 2136 (dynamic DNS UPDATE + TSIG) -----------------------------------------------------
+    /// RFC 2136 authoritative server to send the UPDATE to, `host[:port]` (default
+    /// port 53). Non-secret. The `zone` field (above) is the zone apex it targets.
+    pub server: Option<String>,
+    /// RFC 2136 TSIG key name (non-secret identifier — must match the server's
+    /// `key` statement name).
+    pub tsig_key_name: Option<String>,
+    /// RFC 2136 TSIG algorithm (`hmac-sha256` | `hmac-sha384` | `hmac-sha512`;
+    /// default `hmac-sha256`). Non-secret.
+    pub tsig_algorithm: Option<String>,
+    /// RFC 2136 TSIG shared secret, base64 — **secret** (like every other
+    /// provider credential: an `env:`/`boatramp:` ref, never a plaintext literal).
+    pub tsig_secret: Option<String>,
 }
 
 /// `[serve.blob_fallback]` — a **read-only SECONDARY blob backend** for a zero-downtime backend switch
@@ -3540,7 +4339,7 @@ pub enum SandboxPosture {
 }
 
 /// `publish` section — where and what to deploy (the `sync` target).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PublishConfig {
     /// Base URL of the boatramp server (e.g. `https://pad.example.com`).
@@ -3564,7 +4363,7 @@ pub struct BuildConfig {
 }
 
 /// `bundle` section — the in-process Rust bundler (`bundler` feature).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BundleConfig {
     /// Output directory for bundled assets (e.g. `dist`).
@@ -3948,6 +4747,35 @@ mod tests {
     }
 
     #[test]
+    fn env_toggles_require_channel_bound_tokens_into_the_resolved_posture() {
+        // The generic env overlay routes BOATRAMP_SECURITY_REQUIRE_CHANNEL_BOUND_TOKENS
+        // to `overrides.require_channel_bound_tokens`, and `resolve()` folds it onto the
+        // posture — the Stage-5 channel-binding knob reaches the enforcement point.
+        let mut cfg = ServerConfig::default();
+        cfg.apply_env_overrides(&env(&[(
+            "BOATRAMP_SECURITY_REQUIRE_CHANNEL_BOUND_TOKENS",
+            "true",
+        )]))
+        .expect("boolean parses");
+        assert_eq!(
+            cfg.security
+                .clone()
+                .unwrap()
+                .overrides
+                .require_channel_bound_tokens,
+            Some(true),
+        );
+        assert!(
+            cfg.security
+                .unwrap()
+                .resolve()
+                .unwrap()
+                .require_channel_bound_tokens,
+            "the env var must flip the resolved posture knob on"
+        );
+    }
+
+    #[test]
     fn env_number_parse_error_is_loud() {
         // A non-numeric numeric var is rejected LOUDLY (never silently defaulted).
         let mut cfg = ServerConfig::default();
@@ -4260,6 +5088,40 @@ mod tests {
         assert_eq!(db.tenant_guc.as_deref(), Some("app.tenant_id"));
         assert_eq!(db.session_guc.as_deref(), Some("app.session_id"));
         assert_eq!(db.tenant_all_marker.as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn serve_as_posture_defaults_to_non_owner_and_parses_from_env() {
+        // Default: a binding that never sets `serve_as` is the SAFE `non-owner` posture.
+        assert_eq!(
+            ExternalDatabaseConfig::default().serve_as,
+            crate::config::ServeAs::NonOwner
+        );
+
+        // `SERVE_AS=owner` parses to the owner posture (kebab-cased enum token, lowercased by the
+        // env overlay like `tenant` / `tenant_scope`).
+        let mut cfg = ServerConfig::default();
+        cfg.apply_env_overrides(&env(&[
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_KIND", "postgres"),
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_DATABASE", "appdb"),
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_SERVE_AS", "owner"),
+        ]))
+        .expect("valid env overrides apply");
+        let db = &cfg.handlers.unwrap().bindings.sql.unwrap().databases
+            [boatramp_core::project::DEFAULT_DB_NAME];
+        assert_eq!(db.serve_as, crate::config::ServeAs::Owner);
+
+        // `non-owner` round-trips too (the explicit default).
+        let mut cfg2 = ServerConfig::default();
+        cfg2.apply_env_overrides(&env(&[
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_KIND", "postgres"),
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_DATABASE", "appdb"),
+            ("BOATRAMP_HANDLERS_SQL_DB_DEFAULT_SERVE_AS", "non-owner"),
+        ]))
+        .expect("valid env overrides apply");
+        let db2 = &cfg2.handlers.unwrap().bindings.sql.unwrap().databases
+            [boatramp_core::project::DEFAULT_DB_NAME];
+        assert_eq!(db2.serve_as, crate::config::ServeAs::NonOwner);
     }
 
     #[test]
@@ -4684,8 +5546,14 @@ mod tests {
             ("BOATRAMP_SECURITY_ALLOW_GUEST_TCP_EGRESS", |p| {
                 p.allow_guest_tcp_egress
             }),
+            ("BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_EGRESS", |p| {
+                p.allow_guest_dynamic_egress
+            }),
             ("BOATRAMP_SECURITY_ALLOW_GUEST_TCP_LISTENER", |p| {
                 p.allow_guest_tcp_listener
+            }),
+            ("BOATRAMP_SECURITY_ALLOW_GUEST_DYNAMIC_DNS_PUBLISH", |p| {
+                p.allow_guest_dynamic_dns_publish
             }),
             ("BOATRAMP_SECURITY_ALLOW_GUEST_ADMIN_DOMAINS", |p| {
                 p.allow_guest_admin_domains
@@ -4698,6 +5566,9 @@ mod tests {
             }),
             ("BOATRAMP_SECURITY_ALLOW_GUEST_ADMIN_SECRETS", |p| {
                 p.allow_guest_admin_secrets
+            }),
+            ("BOATRAMP_SECURITY_ALLOW_GUEST_RUN_STREAMING", |p| {
+                p.allow_guest_run_streaming
             }),
         ] {
             let mut cfg = ServerConfig::default();
@@ -5322,6 +6193,93 @@ mod tests {
             r#"( serve: ( listeners: { "l": ( bind: "0.0.0.0:9000", component: "c.wasm", project: "p", site: "s", conn_rate_ipv6_prefix: 56 ) } ) )"#,
         )
         .expect("a valid conn_rate_ipv6_prefix parses");
+
+        // ---- cap-req #29: node-managed listener cert (cert_file XOR use_node_cert) ----------------
+        // (p) THE #29 core: `use_node_cert = true` + a non-empty `server_names` + NO static
+        //     cert_file/key_file is VALID — the listener serves the node control-plane cert. A present-
+        //     but-no-longer-required `[serve.on_demand_tls]` is harmless. (Before #29 this was refused for
+        //     "requires both cert_file and key_file".)
+        ServerConfig::parse(
+            r#"( serve: ( on_demand_tls: ( enabled: true ), listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( use_node_cert: true, server_names: ["mail.example.test"] ) ) } ) )"#,
+        )
+        .expect("use_node_cert with node on-demand + server_names and no static cert is valid (#29)");
+        // (q) CHANGE 1: `use_node_cert = true` WITHOUT `[serve.on_demand_tls]` is now VALID — the node
+        //     control-plane cert source (Concept 1) is served directly, NOT through the on-demand engine,
+        //     so the engine is no longer required. The `--tls acme-dns` precondition (a NodeCertSource
+        //     must exist) is a serve-time CLI choice the config file cannot see, so it is enforced
+        //     fail-closed at serve time, not here. (Before CHANGE 1 this was refused.)
+        ServerConfig::parse(
+            r#"( serve: ( listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( use_node_cert: true, server_names: ["mail.example.test"] ) ) } ) )"#,
+        )
+        .expect("use_node_cert without [serve.on_demand_tls] is valid after CHANGE 1 (served directly)");
+        // (r) `use_node_cert = true` with an EMPTY/absent `server_names` is refused — the allowlist of
+        //     node-managed domains must name at least one host (an empty allowlist serves nothing). The
+        //     refusal is independent of `[serve.on_demand_tls]` (none set here), proving `server_names` is
+        //     checked on its own.
+        let err = ServerConfig::parse(
+            r#"( serve: ( listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( use_node_cert: true ) ) } ) )"#,
+        )
+        .expect_err("use_node_cert with no server_names must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidListener { .. }),
+            "{err:?}"
+        );
+        // (s) `use_node_cert = true` WITH a static cert_file/key_file (kept as the fallback for SNIs the
+        //     node does not manage, and for SNI-less handshakes) is valid.
+        ServerConfig::parse(
+            r#"( serve: ( on_demand_tls: ( enabled: true ), listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( cert_file: "x.pem", key_file: "y.pem", use_node_cert: true, server_names: ["mail.example.test"] ) ) } ) )"#,
+        )
+        .expect("use_node_cert WITH a static fallback cert is valid (#29)");
+        // (t) a `tls` block with a HALF static pair (cert_file but no key_file) and no use_node_cert is
+        //     refused — a static cert is a pair.
+        let err = ServerConfig::parse(
+            r#"( serve: ( listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( key_file: "y.pem" ) ) } ) )"#,
+        )
+        .expect_err("a tls block with key_file but no cert_file must be refused (half pair)");
+        assert!(
+            matches!(err, ConfigError::InvalidListener { .. }),
+            "{err:?}"
+        );
+        // (u) a `tls` block with NEITHER a static pair NOR use_node_cert (here: on_demand catch-all only,
+        //     no cert) is refused — there is no cert source, so it would be an unservable listener.
+        let err = ServerConfig::parse(
+            r#"( serve: ( on_demand_tls: ( enabled: true ), listeners: { "l": ( bind: "0.0.0.0:993", component: "c.wasm", project: "p", site: "s", tls: ( on_demand: true ) ) } ) )"#,
+        )
+        .expect_err("a tls block with no static cert and no use_node_cert must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidListener { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// LOW-3 (Security re-review): a configured `[serve] max_concurrent_buffering: 0` is REJECTED at
+    /// config load — the node-wide gateway-buffering cap is a DoS bound that cannot be disabled, and
+    /// silently clamping `0` to `1` would near-serialize node buffering (an operator who writes `0`
+    /// means "unlimited" and would get self-inflicted 503s). A positive value, and an UNSET value
+    /// (the default 128), both parse. Consistent with the gateway validator's rejection of a `0`
+    /// `max_buffer_bytes`.
+    #[test]
+    fn rejects_zero_max_concurrent_buffering() {
+        let err = ServerConfig::parse(r#"( serve: ( max_concurrent_buffering: 0 ) )"#)
+            .expect_err("max_concurrent_buffering: 0 must be refused at config load");
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidServeLimit {
+                    field: "max_concurrent_buffering",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // A positive value parses.
+        let ok = ServerConfig::parse(r#"( serve: ( max_concurrent_buffering: 8 ) )"#)
+            .expect("a positive max_concurrent_buffering is valid");
+        assert_eq!(ok.serve.and_then(|s| s.max_concurrent_buffering), Some(8));
+        // Unset ⇒ the built-in default (no field), so it parses with `None`.
+        let dflt = ServerConfig::parse(r#"( serve: ( ) )"#)
+            .expect("an unset max_concurrent_buffering is valid (uses the default)");
+        assert_eq!(dflt.serve.and_then(|s| s.max_concurrent_buffering), None);
     }
 
     #[test]
@@ -5982,6 +6940,185 @@ mod tests {
         assert_eq!(s_json.s3_bucket.as_deref(), Some("b"));
     }
 
+    /// FIX B: `[serve.on_demand_tls].challenge` (Concept 2) is settable from a RON config file AND a
+    /// JSON one, and the two are equivalent. Before the `try_from = "String"` change the kebab tokens
+    /// (`dns-01`, hyphenated) were unsettable in RON — `challenge: dns-01` is a RON parse error and
+    /// `challenge: "dns-01"` did not map to a unit variant — so there was NO way to pick DNS-01 from a
+    /// RON file, and NO test set `challenge` in either format. This pins both and their equivalence.
+    #[test]
+    fn config_json_gate_on_demand_tls_challenge_parses_from_ron_and_json() {
+        // RON: the challenge is a quoted STRING (a bare `dns-01` identifier does not parse in RON).
+        let ron = r#"( serve: ( on_demand_tls: ( enabled: true, challenge: "dns-01" ) ) )"#;
+        // JSON: the same value as a JSON string.
+        let json =
+            r#"{ "serve": { "on_demand_tls": { "enabled": true, "challenge": "dns-01" } } }"#;
+        let from_ron = ServerConfig::parse_with_format(ron, ConfigFormat::Ron)
+            .expect("challenge = \"dns-01\" parses from a RON config");
+        let from_json = ServerConfig::parse_with_format(json, ConfigFormat::Json)
+            .expect("challenge = \"dns-01\" parses from a JSON config");
+        let c_ron = from_ron.serve.unwrap().on_demand_tls.unwrap().challenge;
+        let c_json = from_json.serve.unwrap().on_demand_tls.unwrap().challenge;
+        assert_eq!(c_ron, OnDemandChallenge::Dns01, "RON `dns-01` ⇒ Dns01");
+        assert_eq!(c_json, OnDemandChallenge::Dns01, "JSON `dns-01` ⇒ Dns01");
+        assert_eq!(
+            c_ron, c_json,
+            "the challenge is equivalent across RON and JSON"
+        );
+
+        // The default (unset) and the other variant both round-trip too.
+        let alpn_ron = r#"( serve: ( on_demand_tls: ( challenge: "tls-alpn-01" ) ) )"#;
+        assert_eq!(
+            ServerConfig::parse_with_format(alpn_ron, ConfigFormat::Ron)
+                .unwrap()
+                .serve
+                .unwrap()
+                .on_demand_tls
+                .unwrap()
+                .challenge,
+            OnDemandChallenge::TlsAlpn01,
+            "RON `tls-alpn-01` ⇒ TlsAlpn01"
+        );
+        // Serialize-back emits the kebab token (into = "String"), so a round-trip is stable.
+        assert_eq!(String::from(OnDemandChallenge::Dns01), "dns-01");
+        assert_eq!(String::from(OnDemandChallenge::TlsAlpn01), "tls-alpn-01");
+        // An unknown token is a hard error (not silently defaulted).
+        assert!(
+            ServerConfig::parse_with_format(
+                r#"( serve: ( on_demand_tls: ( challenge: "bogus-01" ) ) )"#,
+                ConfigFormat::Ron
+            )
+            .is_err(),
+            "an unknown challenge token must be rejected"
+        );
+    }
+
+    /// CHANGE 2 (Concept 1): `[serve.control_plane_tls]` — a per-control-plane-domain challenge override
+    /// list — parses identically from RON and JSON, with the challenge as a string (`dns-01` /
+    /// `tls-alpn-01`). An empty/absent list is the default (every domain uses the `--tls` default). This
+    /// is SEPARATE from `[serve.on_demand_tls].challenge` (Concept 2).
+    #[test]
+    fn control_plane_tls_config_parses_from_ron_and_json() {
+        // Default: no section ⇒ empty list.
+        let empty = ServerConfig::parse(r#"( serve: ( addr: "0.0.0.0:443" ) )"#).unwrap();
+        assert!(
+            empty.serve.unwrap().control_plane_tls.is_empty(),
+            "absent [serve.control_plane_tls] ⇒ empty (every domain uses the --tls default)"
+        );
+
+        let ron = r#"( serve: ( control_plane_tls: [
+            ( domain: "a.example.test", challenge: "dns-01" ),
+            ( domain: "b.example.test", challenge: "tls-alpn-01" ),
+        ] ) )"#;
+        let json = r#"{ "serve": { "control_plane_tls": [
+            { "domain": "a.example.test", "challenge": "dns-01" },
+            { "domain": "b.example.test", "challenge": "tls-alpn-01" }
+        ] } }"#;
+        let from_ron = ServerConfig::parse_with_format(ron, ConfigFormat::Ron).unwrap();
+        let from_json = ServerConfig::parse_with_format(json, ConfigFormat::Json).unwrap();
+        for cfg in [from_ron, from_json] {
+            let list = cfg.serve.unwrap().control_plane_tls;
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].domain, "a.example.test");
+            assert_eq!(list[0].challenge, ControlPlaneChallenge::Dns01);
+            assert_eq!(list[1].domain, "b.example.test");
+            assert_eq!(list[1].challenge, ControlPlaneChallenge::TlsAlpn01);
+        }
+        // Round-trip of the string encoding + unknown-token rejection.
+        assert_eq!(String::from(ControlPlaneChallenge::Dns01), "dns-01");
+        assert_eq!(
+            String::from(ControlPlaneChallenge::TlsAlpn01),
+            "tls-alpn-01"
+        );
+        assert!(
+            ServerConfig::parse_with_format(
+                r#"( serve: ( control_plane_tls: [ ( domain: "x.example.test", challenge: "http-01" ) ] ) )"#,
+                ConfigFormat::Ron
+            )
+            .is_err(),
+            "an unsupported Concept-1 challenge (e.g. http-01) must be rejected"
+        );
+    }
+
+    /// CHANGE 2 validation (Concept 1): a TLS-ALPN-01 override on a WILDCARD control-plane domain is
+    /// refused (TLS-ALPN-01 cannot satisfy a wildcard — only DNS-01 can); a blank `domain` is refused;
+    /// the valid shapes (wildcard+DNS-01, concrete+TLS-ALPN-01) parse.
+    #[test]
+    fn control_plane_tls_wildcard_tls_alpn01_refused() {
+        // Wildcard + TLS-ALPN-01 ⇒ refused (fail-closed).
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_plane_tls: [ ( domain: "*.wild.example.test", challenge: "tls-alpn-01" ) ] ) )"#,
+        )
+        .expect_err("TLS-ALPN-01 on a wildcard control-plane domain must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlPlaneTls { .. }),
+            "{err:?}"
+        );
+        // A blank domain ⇒ refused.
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_plane_tls: [ ( domain: "   ", challenge: "dns-01" ) ] ) )"#,
+        )
+        .expect_err("a blank control-plane TLS domain must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlPlaneTls { .. }),
+            "{err:?}"
+        );
+        // Wildcard + DNS-01 is valid (only DNS-01 can satisfy a wildcard).
+        ServerConfig::parse(
+            r#"( serve: ( control_plane_tls: [ ( domain: "*.wild.example.test", challenge: "dns-01" ) ] ) )"#,
+        )
+        .expect("a wildcard control-plane domain via DNS-01 is valid");
+        // Concrete host + TLS-ALPN-01 is valid.
+        ServerConfig::parse(
+            r#"( serve: ( control_plane_tls: [ ( domain: "mail.example.test", challenge: "tls-alpn-01" ) ] ) )"#,
+        )
+        .expect("a concrete control-plane domain via TLS-ALPN-01 is valid");
+    }
+
+    #[test]
+    fn cert_sources_config_parses_and_validates() {
+        // cert-acquisition P2: a `dns-01` source + a `byocert` source parse into the right variants.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( cert_sources: {
+                "rigil.bytesoba.net": dns01,
+                "legacy.example.com": byocert( cert_file: "/etc/c.pem", key_file: "/etc/k.pem" ),
+            } ) )"#,
+        )
+        .expect("cert_sources parses");
+        let sources = cfg.serve.unwrap().cert_sources;
+        assert_eq!(sources.len(), 2);
+        assert!(matches!(
+            sources.get("rigil.bytesoba.net"),
+            Some(CertSourceConfig::Dns01)
+        ));
+        assert!(matches!(
+            sources.get("legacy.example.com"),
+            Some(CertSourceConfig::Byocert { cert_file, key_file })
+                if cert_file.to_str() == Some("/etc/c.pem") && key_file.to_str() == Some("/etc/k.pem")
+        ));
+
+        // A `byocert` source with a blank `cert_file` ⇒ refused (fail-closed at load).
+        let err = ServerConfig::parse(
+            r#"( serve: ( cert_sources: { "x.example": byocert( cert_file: "", key_file: "/k.pem" ) } ) )"#,
+        )
+        .expect_err("a blank byocert cert_file must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidCertSource { .. }),
+            "{err:?}"
+        );
+
+        // A blank name key ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( cert_sources: { "  ": dns01 } ) )"#)
+            .expect_err("a blank cert_source name must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidCertSource { .. }),
+            "{err:?}"
+        );
+
+        // Absent cert_sources ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged).
+        let cfg = ServerConfig::parse(r#"( serve: () )"#).expect("no cert_sources is fine");
+        assert!(cfg.serve.unwrap().cert_sources.is_empty());
+    }
+
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON
     /// parses to the same publish target.
     #[test]
@@ -6169,6 +7306,10 @@ pub(crate) mod figment_resolve {
             &["serve", "max_concurrent_uploads"],
         ),
         (
+            "BOATRAMP_MAX_CONCURRENT_BUFFERING",
+            &["serve", "max_concurrent_buffering"],
+        ),
+        (
             "BOATRAMP_HTTP_REDIRECT_ADDR",
             &["serve", "http_redirect_addr"],
         ),
@@ -6309,6 +7450,50 @@ pub(crate) mod figment_resolve {
         ),
     ];
 
+    /// The `serve.on_demand_tls.*` aliases (cap-req 03, Concept 2). Like `alerts`/`s3_ingress_cloud`,
+    /// the env names drop the `serve` segment, so they are aliased explicitly to their nested figment
+    /// paths. All leaves are `Option`/defaulted (and `OnDemandTlsConfig` is `#[serde(default)]`), so a
+    /// partial env sub-dict deserializes without a `base_seed` entry. `CHALLENGE` is a plain string var
+    /// (`"tls-alpn-01"` / `"dns-01"`), coerced into [`OnDemandChallenge`] by its `try_from = "String"`.
+    const ON_DEMAND_TLS: &[(&str, &[&str])] = &[
+        (
+            "BOATRAMP_ON_DEMAND_TLS_ENABLED",
+            &["serve", "on_demand_tls", "enabled"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_CHALLENGE",
+            &["serve", "on_demand_tls", "challenge"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_DIRECTORY_URL",
+            &["serve", "on_demand_tls", "directory_url"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_CONTACT_EMAIL",
+            &["serve", "on_demand_tls", "contact_email"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_MAX_INFLIGHT",
+            &["serve", "on_demand_tls", "max_inflight"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_NEGATIVE_TTL_SECS",
+            &["serve", "on_demand_tls", "negative_ttl_secs"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_RATE_LIMIT_PER_HOUR",
+            &["serve", "on_demand_tls", "rate_limit_per_hour"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS",
+            &["serve", "on_demand_tls", "propagation_wait_secs"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS",
+            &["serve", "on_demand_tls", "propagation_poll_interval_secs"],
+        ),
+    ];
+
     /// Insert `value` at the nested `path`, creating intermediate dicts as needed.
     fn put(dict: &mut Dict, path: &[&str], value: Value) {
         let (last, parents) = path.split_last().expect("path is non-empty");
@@ -6369,8 +7554,13 @@ pub(crate) mod figment_resolve {
         let mut d = Dict::new();
 
         // --- serve.* scalars (former Loader-A) + serve.kv.* (former Loader-C) +
-        // serve.alerts.* (node-health-alerting Stage 2) ----
-        for (var, path) in SERVE_SCALARS.iter().chain(SERVE_KV).chain(ALERTS) {
+        // serve.alerts.* (node-health-alerting Stage 2) + serve.on_demand_tls.* (cap-req 03) ----
+        for (var, path) in SERVE_SCALARS
+            .iter()
+            .chain(SERVE_KV)
+            .chain(ALERTS)
+            .chain(ON_DEMAND_TLS)
+        {
             emit(&mut d, source, var, path);
         }
 
@@ -6569,7 +7759,11 @@ pub(crate) mod figment_resolve {
                 }
             }
             // enum fields (lowercased token)
-            for (suffix, field) in [("TENANT", "tenant"), ("TENANT_SCOPE", "tenant_scope")] {
+            for (suffix, field) in [
+                ("TENANT", "tenant"),
+                ("TENANT_SCOPE", "tenant_scope"),
+                ("SERVE_AS", "serve_as"),
+            ] {
                 if let Some(v) = source.get(&format!("{prefix}{suffix}")) {
                     put(
                         d,
@@ -6769,6 +7963,7 @@ pub(crate) mod figment_resolve {
         cfg.validate_sql_db_names()?;
         cfg.validate_blob_backend_projects()?;
         cfg.validate_listeners()?;
+        cfg.validate_serve_limits()?;
         Ok(cfg)
     }
 
@@ -6799,6 +7994,7 @@ pub(crate) mod figment_resolve {
         cfg.validate_sql_db_names()?;
         cfg.validate_blob_backend_projects()?;
         cfg.validate_listeners()?;
+        cfg.validate_serve_limits()?;
         Ok(cfg)
     }
 
@@ -6984,11 +8180,19 @@ pub(crate) mod figment_resolve {
                 ),
                 ("BOATRAMP_COMPUTE_MANAGED_DB_PRIVILEGE", "rootless"),
                 ("BOATRAMP_COMPUTE_INTERNAL_DNS", "on"),
+                (
+                    "BOATRAMP_COMPUTE_ALLOW_PER_PROJECT_REDACTION_OVERRIDE",
+                    "on",
+                ),
             ]))
             .expect("figment extract")
             .compute
             .expect("compute materialised from env");
             assert_eq!(c.vcpus, 4);
+            assert!(
+                c.allow_per_project_redaction_override,
+                "the per-project redaction-override admission gate resolves from its env var"
+            );
             assert_eq!(c.mem_mib, 2048);
             assert_eq!(c.region.as_deref(), Some("ams"));
             assert_eq!(
@@ -7116,6 +8320,113 @@ pub(crate) mod figment_resolve {
             assert!(
                 unhandled.is_empty(),
                 "these ALERTS vars produced no overlay entry: {unhandled:?}"
+            );
+        }
+
+        /// FIX B: `[serve.on_demand_tls]` (Concept 2) was FILE-ONLY — no env lever at all. This proves
+        /// the whole section now resolves from env across every scalar, including the `challenge` string
+        /// (coerced into `OnDemandChallenge` by its `try_from = "String"`). A fly `[env]`-only / k8s
+        /// fleet can now pick DNS-01 on-demand without a `boatramp.cfg` edit + a server roll.
+        #[test]
+        fn serve_on_demand_tls_resolves_from_env() {
+            let cfg = resolve_from_env(&map(&[
+                ("BOATRAMP_ON_DEMAND_TLS_ENABLED", "true"),
+                ("BOATRAMP_ON_DEMAND_TLS_CHALLENGE", "dns-01"),
+                (
+                    "BOATRAMP_ON_DEMAND_TLS_DIRECTORY_URL",
+                    "https://acme.example.test/dir",
+                ),
+                ("BOATRAMP_ON_DEMAND_TLS_CONTACT_EMAIL", "ops@example.test"),
+                ("BOATRAMP_ON_DEMAND_TLS_MAX_INFLIGHT", "8"),
+                ("BOATRAMP_ON_DEMAND_TLS_NEGATIVE_TTL_SECS", "120"),
+                ("BOATRAMP_ON_DEMAND_TLS_RATE_LIMIT_PER_HOUR", "0"),
+                ("BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS", "30"),
+                ("BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS", "3"),
+            ]))
+            .expect("extract");
+            let od = cfg
+                .serve
+                .expect("serve materialised from env")
+                .on_demand_tls
+                .expect("on_demand_tls materialised from env");
+            assert!(od.enabled);
+            assert_eq!(
+                od.challenge,
+                super::super::OnDemandChallenge::Dns01,
+                "the challenge string coerced into the enum"
+            );
+            assert_eq!(
+                od.directory_url.as_deref(),
+                Some("https://acme.example.test/dir")
+            );
+            assert_eq!(od.contact_email.as_deref(), Some("ops@example.test"));
+            assert_eq!(od.max_inflight, Some(8));
+            assert_eq!(od.negative_ttl_secs, Some(120));
+            assert_eq!(od.rate_limit_per_hour, Some(0));
+            assert_eq!(od.propagation_wait_secs, Some(30));
+            assert_eq!(od.propagation_poll_interval_secs, Some(3));
+        }
+
+        /// Forgot-a-knob guard (the v0.4.18 shape, for `serve.on_demand_tls`): every scalar field on
+        /// `OnDemandTlsConfig` must have a `BOATRAMP_ON_DEMAND_TLS_*` entry in `ON_DEMAND_TLS`. The
+        /// destructure is the compile-time half — a NEW field breaks this until it is classified; the
+        /// loop is the runtime half, asserting each classified scalar is actually registered + produces
+        /// an overlay entry.
+        #[test]
+        fn every_on_demand_tls_scalar_has_an_env_mapping() {
+            let super::super::OnDemandTlsConfig {
+                enabled: _,
+                challenge: _,
+                directory_url: _,
+                contact_email: _,
+                max_inflight: _,
+                negative_ttl_secs: _,
+                rate_limit_per_hour: _,
+                propagation_wait_secs: _,
+                propagation_poll_interval_secs: _,
+            } = super::super::OnDemandTlsConfig::default();
+            for field in [
+                "enabled",
+                "challenge",
+                "directory_url",
+                "contact_email",
+                "max_inflight",
+                "negative_ttl_secs",
+                "rate_limit_per_hour",
+                "propagation_wait_secs",
+                "propagation_poll_interval_secs",
+            ] {
+                let var = format!("BOATRAMP_ON_DEMAND_TLS_{}", field.to_uppercase());
+                assert!(
+                    ON_DEMAND_TLS.iter().any(|(v, _)| *v == var),
+                    "OnDemandTlsConfig field `{field}` has no env mapping — add `{var}` to ON_DEMAND_TLS"
+                );
+            }
+        }
+
+        /// Drift guard: every `BOATRAMP_ON_DEMAND_TLS_*` var in the `ON_DEMAND_TLS` table produces an
+        /// overlay entry at the right nested path — a future field can't silently escape the overlay.
+        #[test]
+        fn overlay_honors_every_on_demand_tls_var() {
+            let mut unhandled = Vec::new();
+            for (var, _) in ON_DEMAND_TLS {
+                assert!(
+                    var.starts_with("BOATRAMP_ON_DEMAND_TLS_"),
+                    "an on_demand_tls env var must carry the BOATRAMP_ON_DEMAND_TLS_ prefix: {var}"
+                );
+                // A representative settable value per var (challenge needs a real token).
+                let value = if *var == "BOATRAMP_ON_DEMAND_TLS_CHALLENGE" {
+                    "dns-01"
+                } else {
+                    "1"
+                };
+                if env_overlay_dict(&map(&[(var, value)])).is_empty() {
+                    unhandled.push(*var);
+                }
+            }
+            assert!(
+                unhandled.is_empty(),
+                "these ON_DEMAND_TLS vars produced no overlay entry: {unhandled:?}"
             );
         }
 

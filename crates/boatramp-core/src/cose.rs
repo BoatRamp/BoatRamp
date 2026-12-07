@@ -15,16 +15,28 @@
 //! possession), caveats intersected, `not_after` folded into the effective `exp`,
 //! and roles taken from the **root only** (the anti-escalation invariant).
 
-use async_trait::async_trait;
-use base64::Engine as _;
-use ciborium::value::Value as CborValue;
-use coset::cwt::{ClaimsSet, ClaimsSetBuilder, Timestamp};
-use coset::{
-    Algorithm as CoseAlg, CborSerializable, CoseSign1, CoseSign1Builder, HeaderBuilder,
-    TaggedCborSerializable, iana,
-};
+// `CborValue` (the CBOR value model) and `ClaimsSet` (the CWT claim-set) are the
+// foreign types this module's API speaks; `pub use` re-exports them through
+// boatramp-core::cose for consumers that only depend on boatramp-core (U8–U10, #6),
+// while they remain usable internally under the same names.
+pub use ciborium::value::Value as CborValue;
+pub use coset::cwt::ClaimsSet;
+use coset::cwt::{ClaimsSetBuilder, Timestamp};
 
 use boatramp_types::authz::GrantedRole;
+
+// The generic COSE_Sign1/CWT engine lives in `boatramp-cwt`. These re-exports keep
+// boatramp-core's public API byte-for-byte: `boatramp_core::cose::{TokenError,
+// Signer, LocalSigner, TokenPublicKey, TokenAlg, MAX_CHAIN_*, p256_der_sig_to_raw}`
+// resolve exactly as before, now pointing at the shared engine. The newest-first
+// key-selection helpers (`peek_*`, U8–U10, #5) surface here too.
+pub use boatramp_cwt::{
+    LocalSigner, MAX_CHAIN_BYTES, MAX_CHAIN_DEPTH, NarrowingCaveats, Signer, TokenAlg, TokenError,
+    TokenPublicKey, p256_der_sig_to_raw, peek_protected_kid, peek_unverified_claims,
+};
+// Low-level engine helpers this module's boatramp-specific mint/verify functions
+// call (private, as they were before the extraction).
+use boatramp_cwt::{check_exp, claim_cti, random_cti, sign_claims, text_claim, verify_envelope};
 
 /// Text claim key for the boatramp role set (an array of `[name]` / `[name,target]`).
 const CLAIM_ROLES: &str = "br_roles";
@@ -77,6 +89,12 @@ const CLAIM_OVERLAY_SCOPE: &str = "br_ovscope";
 /// is CLOSED: a token whose `br_ovrole` is any other value is rejected on verify (fail-closed), so a
 /// corrupt/unknown role never degrades to a weaker-but-accepted one.
 const CLAIM_OVERLAY_ROLE: &str = "br_ovrole";
+/// Text claim key for the **run-scoped capability scope** ([`KIND_RUN_CAP`], PLAN-run-streaming P2) —
+/// a CBOR map holding the host-stamped `{run_id, scope, rights}` the token authorizes. The full scope
+/// lives in the SIGNED payload so an external client can never widen it (the URL/headers are never
+/// consulted for scope): a token for run A can never attach run B, and a token for tenant X's scope
+/// composes X's key and so can never reach tenant Y's run.
+const CLAIM_RUN: &str = "br_run";
 
 /// Bounds on the opaque app-context (R6): a capability may carry at most this many entries, and its
 /// keys+values may total at most this many bytes. Enforced at mint so a guest can't inflate a token.
@@ -149,6 +167,16 @@ pub const KIND_CAPABILITY: &str = "capability";
 /// context/session token, and none of those can be redeemed as an S3 session (the `br_kind` check is
 /// exact on both mint and verify).
 pub const KIND_S3_SESSION: &str = "s3-session";
+/// Token kind: a **run-scoped capability** (PLAN-run-streaming P2) — the ATTACH/CANCEL bearer an
+/// external (non-guest) client presents to the run front door. A `COSE_Sign1` CWT signed by the fleet
+/// `Signer`, carrying a host-stamped scope (`br_run` = `{run_id, scope, rights}`), the redeeming
+/// project as `aud`, a **mandatory** `exp`, and a `cti`. The door verifies it (signature + expiry +
+/// audience + `br_kind == "run-cap"` + the scope) on every attach/cancel and authorizes ONLY the
+/// exact run named in the signed scope — never one taken from the URL. **Domain-separated** and far
+/// NARROWER than any RBAC bearer: it is good for exactly one run's attach/cancel, never broad creds,
+/// and can never be redeemed as a role/capability/s3/overlay token (the `br_kind` check is exact on
+/// both mint and verify).
+pub const KIND_RUN_CAP: &str = "run-cap";
 /// Token kind: an **overlay-dial capability** (boatramp overlay fabric) — a holder-key-bound,
 /// offline-verifiable CWT authorizing the holder identity to dial a scoped in-cluster service over
 /// the overlay. A relay/egress verifies it (signature + expiry + `br_kind == "overlay-dial"`) and
@@ -219,9 +247,20 @@ pub const AUTHORITY_POP_AUD: &str = "br:privsep:authority-call";
 /// stream through unbound (a documented gap — those carry their own content hash).
 pub const POP_MAX_BODY_HASH_BYTES: usize = 1024 * 1024;
 
-/// Text claim key for the holder key (RFC 8747 `cnf`, here the holder's public key
-/// `"<alg>:<hex>"`): the key that may mint the next delegation block. Present only
-/// on a *delegatable* token / block.
+/// Text claim key for the holder key (the holder's public key `"<alg>:<hex>"`): the
+/// key that may mint the next delegation block. Present only on a *delegatable*
+/// token / block.
+///
+/// **RFC-8747 flag (U8–U10, #7):** the holder is carried as this bare private-use
+/// *text* claim, NOT as a structured RFC-8747 `cnf` claim (CWT claim key 8, a map
+/// whose member — `COSE_Key` / `kid` / `jwk` — states the confirmation method).
+/// Moving to the RFC-8747 form would **change the wire bytes** of every delegatable
+/// token (`mint_delegatable`, every `attenuate` block, every `cnf`-bound overlay
+/// capability) and break verification of all existing boatramp tokens — so it is
+/// **not changed here** (STOP-and-flag, per the task's compatibility rule). A
+/// future migration is additive: mint both forms during an overlap, read the
+/// RFC-8747 `cnf` first and fall back to this text claim, then retire the text
+/// claim once all issuers/verifiers are upgraded (a release-gated wire change).
 const CLAIM_CNF: &str = "br_cnf";
 /// Text claim key for a delegation block's narrowing caveats (a CBOR map).
 const CLAIM_CAVEATS: &str = "br_caveats";
@@ -232,12 +271,6 @@ const CLAIM_CAVEATS: &str = "br_caveats";
 /// NEVER be relayed back as a fresh authority context — this closes the mint→mint refresh chain (and the
 /// seal-context re-redemption of an output) that a per-call TTL clamp alone does not.
 const CLAIM_AUTHZ_ISSUED: &str = "br_authz_issued";
-
-/// Max blocks in a presented delegation chain — a resource bound checked *before*
-/// any signature verification.
-pub const MAX_CHAIN_DEPTH: usize = 8;
-/// Max serialized bytes of a presented delegation chain — bounded before parsing.
-pub const MAX_CHAIN_BYTES: usize = 8 * 1024;
 
 /// Restrict-only caveats a delegation block adds. Every field can only *narrow*
 /// the credential's authority; the chain walk intersects them (the tightest wins).
@@ -306,6 +339,58 @@ impl Caveats {
         }
         true
     }
+}
+
+/// boatramp's [`Caveats`] is the first [`NarrowingCaveats`] impl: the engine drives
+/// the delegation chain-walk over it, and — crucially — the engine VERIFIES that
+/// [`meet`](NarrowingCaveats::meet) only narrows (see
+/// [`is_narrower_or_equal`](NarrowingCaveats::is_narrower_or_equal)). boatramp's
+/// `meet` is the existing [`tighten`](Caveats::tighten) intersection (a true
+/// greatest-lower-bound), so the engine's monotonicity check is always satisfied
+/// here and the mint/verify behavior is byte-for-byte unchanged.
+impl NarrowingCaveats for Caveats {
+    const KIND_CLAIM: &'static str = CLAIM_KIND;
+    const CNF_CLAIM: &'static str = CLAIM_CNF;
+    const CAVEATS_CLAIM: &'static str = CLAIM_CAVEATS;
+    const DELEGATION_KIND: &'static str = KIND_DELEGATION;
+
+    /// Greatest-lower-bound = the existing restrict-only [`tighten`](Self::tighten)
+    /// intersection (the tightest field wins; disjoint `only_site`s → impossible).
+    fn meet(&self, deeper: &Self) -> Self {
+        let mut out = self.clone();
+        out.tighten(deeper);
+        out
+    }
+
+    /// `self ⊑ other`: `self`'s permitted set ⊆ `other`'s (self restricts at least
+    /// as much). `impossible` is the lattice bottom (narrowest). Consistent with
+    /// [`meet`](Self::meet): `self.meet(b)` is always `⊑` both `self` and `b`, so
+    /// the engine's narrowing check never trips for a faithful boatramp chain.
+    fn is_narrower_or_equal(&self, other: &Self) -> bool {
+        if self.impossible {
+            return true; // bottom ⊑ everything
+        }
+        if other.impossible {
+            return false; // only bottom ⊑ bottom
+        }
+        // read_only: if `other` forbids writes, `self` must too.
+        if other.read_only && !self.read_only {
+            return false;
+        }
+        // only_site: `self`'s allowed-site set ⊆ `other`'s.
+        match (self.only_site.as_deref(), other.only_site.as_deref()) {
+            (_, None) => {}                    // other allows any site
+            (Some(s), Some(o)) if s == o => {} // same single site
+            (_, Some(_)) => return false,      // other pins a site self doesn't match
+        }
+        // not_after: `self` must bound the lifetime at least as tightly (sooner).
+        match (self.not_after, other.not_after) {
+            (_, None) => {}                    // other has no bound
+            (Some(s), Some(o)) if s <= o => {} // self sooner-or-equal
+            (_, Some(_)) => return false,      // self later / unbounded vs other's bound
+        }
+        true
+    }
 
     /// Encode as a CBOR map with only the present fields.
     fn to_cbor(&self) -> CborValue {
@@ -328,277 +413,58 @@ impl Caveats {
         CborValue::Map(map)
     }
 
-    /// Decode from the CBOR produced by [`to_cbor`](Self::to_cbor); unknown/ill-typed
-    /// entries are ignored (never a panic on a hostile token).
-    fn from_cbor(value: &CborValue) -> Self {
+    /// Decode from the CBOR produced by [`to_cbor`](NarrowingCaveats::to_cbor).
+    /// **Fallible (U8–U10, #3):** an unknown restriction key — or a known key with
+    /// the wrong CBOR type — **refuses** the token with a reason, fail-closed,
+    /// rather than silently dropping a narrowing the verifier can't interpret
+    /// (which could *widen* authority). Never panics on a hostile token.
+    fn from_cbor(value: &CborValue) -> Result<Self, TokenError> {
         let mut caveats = Self::default();
         let CborValue::Map(entries) = value else {
-            return caveats;
+            return Err(TokenError::Claims("caveats must be a CBOR map".into()));
         };
         for (k, v) in entries {
-            let CborValue::Text(key) = k else { continue };
-            match (key.as_str(), v) {
-                ("only_site", CborValue::Text(s)) => caveats.only_site = Some(s.clone()),
-                ("read_only", CborValue::Bool(b)) => caveats.read_only = *b,
-                ("not_after", CborValue::Integer(i)) => {
-                    caveats.not_after = u64::try_from(*i).ok();
+            let CborValue::Text(key) = k else {
+                return Err(TokenError::Claims("caveat key must be text".into()));
+            };
+            match key.as_str() {
+                "only_site" => match v {
+                    CborValue::Text(s) => caveats.only_site = Some(s.clone()),
+                    _ => return Err(TokenError::Claims("only_site caveat must be text".into())),
+                },
+                "read_only" => match v {
+                    CborValue::Bool(b) => caveats.read_only = *b,
+                    _ => return Err(TokenError::Claims("read_only caveat must be a bool".into())),
+                },
+                "not_after" => match v {
+                    CborValue::Integer(i) => {
+                        caveats.not_after = Some(u64::try_from(*i).map_err(|_| {
+                            TokenError::Claims("not_after caveat out of range".into())
+                        })?);
+                    }
+                    _ => {
+                        return Err(TokenError::Claims(
+                            "not_after caveat must be an integer".into(),
+                        ));
+                    }
+                },
+                // An UNKNOWN restriction key is refused with a reason: a verifier that
+                // cannot interpret a caveat must not silently honor the rest (it might
+                // be a narrowing that would otherwise be dropped). Fail-closed.
+                other => {
+                    return Err(TokenError::Claims(format!(
+                        "unknown caveat restriction {other:?}"
+                    )));
                 }
-                _ => {}
             }
         }
-        caveats
-    }
-}
-
-/// The token signing algorithm. **ES256 is the portable default** (every HSM/KMS
-/// can sign it); Ed25519 is offered for AWS/Vault/local deployments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TokenAlg {
-    /// ECDSA P-256 with SHA-256 (COSE `ES256`).
-    Es256,
-    /// Ed25519 (COSE `EdDSA`).
-    Ed25519,
-}
-
-impl TokenAlg {
-    fn iana(self) -> iana::Algorithm {
-        match self {
-            Self::Es256 => iana::Algorithm::ES256,
-            Self::Ed25519 => iana::Algorithm::EdDSA,
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Es256 => "es256",
-            Self::Ed25519 => "ed25519",
-        }
-    }
-}
-
-/// A failure minting or verifying a control-plane token.
-#[derive(Debug, thiserror::Error)]
-pub enum TokenError {
-    /// Key material failed to parse/load.
-    #[error("token key: {0}")]
-    Key(String),
-    /// Building/serializing the token failed.
-    #[error("token build: {0}")]
-    Build(String),
-    /// The signer (local/HSM/KMS) failed to produce a signature.
-    #[error("token signer: {0}")]
-    Signer(String),
-    /// The token is not authentic / malformed / wrong algorithm (a signature or
-    /// framing failure — the presenter is unauthenticated).
-    #[error("token invalid: {0}")]
-    Invalid(String),
-    /// The token is authentic but its claims are wrong for the use (e.g. a role
-    /// token presented as a join token, or a missing claim) — authenticated but
-    /// not authorized for this operation.
-    #[error("token claims: {0}")]
-    Claims(String),
-    /// The token is past its `exp`.
-    #[error("token expired")]
-    Expired,
-}
-
-/// Mints tokens by signing the COSE `ToBeSigned` bytes. Async so a remote KMS
-/// (an HTTP round-trip) fits the same seam as a local key. Verification does not
-/// use this — it needs only the [`TokenPublicKey`].
-#[async_trait]
-pub trait Signer: Send + Sync {
-    /// The algorithm this signer produces.
-    fn alg(&self) -> TokenAlg;
-    /// The public key that verifies this signer's tokens (the config trust anchor).
-    fn public_key(&self) -> TokenPublicKey;
-    /// Sign the COSE `ToBeSigned` bytes, returning the raw fixed-size signature
-    /// (ES256 = 64-byte `r‖s`; Ed25519 = 64 bytes).
-    async fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, TokenError>;
-}
-
-/// An in-process signing key (the default / test backend). External backends
-/// (Vault, PKCS#11, KMS) live in `boatramp-server`.
-pub enum LocalSigner {
-    /// ES256 (P-256) key.
-    Es256(p256::ecdsa::SigningKey),
-    /// Ed25519 key.
-    Ed25519(ed25519_dalek::SigningKey),
-}
-
-impl LocalSigner {
-    /// Generate a fresh key for `alg`.
-    pub fn generate(alg: TokenAlg) -> Self {
-        match alg {
-            // P-256 (RustCrypto 0.14): the `Generate` trait's `generate()` draws from the system CSPRNG
-            // (`getrandom::SysRng`) and panics only if the OS RNG fails — the same fail-stop behavior as
-            // the old `SigningKey::random(&mut OsRng)` (now deprecated), with no direct rand_core dep.
-            TokenAlg::Es256 => {
-                use p256::elliptic_curve::Generate as _;
-                Self::Es256(p256::ecdsa::SigningKey::generate())
-            }
-            // Ed25519 (rand_core 0.6): `ed25519-dalek 2` is pinned to the rand_core 0.6 trait family,
-            // so its `generate` takes a 0.6 `OsRng` — unchanged by the P-256 migration.
-            TokenAlg::Ed25519 => {
-                Self::Ed25519(ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng))
-            }
-        }
+        Ok(caveats)
     }
 
-    /// Load from an `"<alg>:<hex>"` private key (32-byte scalar/seed), as written
-    /// by [`private_hex`](Self::private_hex).
-    pub fn from_private_hex(spec: &str) -> Result<Self, TokenError> {
-        let (alg, raw) = split_tagged(spec)?;
-        match alg {
-            TokenAlg::Es256 => Ok(Self::Es256(
-                p256::ecdsa::SigningKey::from_slice(&raw)
-                    .map_err(|e| TokenError::Key(format!("es256 private key: {e}")))?,
-            )),
-            TokenAlg::Ed25519 => {
-                let bytes: [u8; 32] = raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| TokenError::Key("ed25519 private key must be 32 bytes".into()))?;
-                Ok(Self::Ed25519(ed25519_dalek::SigningKey::from_bytes(&bytes)))
-            }
-        }
-    }
-
-    /// The private key as `"<alg>:<hex>"` (store securely; shown once).
-    pub fn private_hex(&self) -> String {
-        match self {
-            Self::Es256(sk) => format!("es256:{}", hex::encode(sk.to_bytes())),
-            Self::Ed25519(sk) => format!("ed25519:{}", hex::encode(sk.to_bytes())),
-        }
-    }
-}
-
-#[async_trait]
-impl Signer for LocalSigner {
-    fn alg(&self) -> TokenAlg {
-        match self {
-            Self::Es256(_) => TokenAlg::Es256,
-            Self::Ed25519(_) => TokenAlg::Ed25519,
-        }
-    }
-
-    fn public_key(&self) -> TokenPublicKey {
-        match self {
-            Self::Es256(sk) => TokenPublicKey::Es256(*sk.verifying_key()),
-            Self::Ed25519(sk) => TokenPublicKey::Ed25519(sk.verifying_key()),
-        }
-    }
-
-    async fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, TokenError> {
-        match self {
-            Self::Es256(sk) => {
-                use p256::ecdsa::signature::Signer as _;
-                let sig: p256::ecdsa::Signature = sk
-                    .try_sign(tbs)
-                    .map_err(|e| TokenError::Signer(e.to_string()))?;
-                Ok(sig.to_bytes().to_vec())
-            }
-            Self::Ed25519(sk) => {
-                use ed25519_dalek::Signer as _;
-                let sig = sk
-                    .try_sign(tbs)
-                    .map_err(|e| TokenError::Signer(e.to_string()))?;
-                Ok(sig.to_bytes().to_vec())
-            }
-        }
-    }
-}
-
-/// The public key that verifies a token — the config trust anchor on every node.
-#[derive(Clone, Debug)]
-pub enum TokenPublicKey {
-    /// ES256 (P-256) verifying key.
-    Es256(p256::ecdsa::VerifyingKey),
-    /// Ed25519 verifying key.
-    Ed25519(ed25519_dalek::VerifyingKey),
-}
-
-impl TokenPublicKey {
-    /// This key's algorithm.
-    pub fn alg(&self) -> TokenAlg {
-        match self {
-            Self::Es256(_) => TokenAlg::Es256,
-            Self::Ed25519(_) => TokenAlg::Ed25519,
-        }
-    }
-
-    /// `"<alg>:<hex>"` — ES256 is the 33-byte compressed SEC1 point, Ed25519 the
-    /// 32-byte key. This is the config trust anchor (`auth_root_public_key`).
-    pub fn to_hex(&self) -> String {
-        match self {
-            Self::Es256(vk) => {
-                // ecdsa 0.17 renamed `to_encoded_point` → `to_sec1_point`. `true` = point
-                // compression, so this is the identical 33-byte compressed SEC1 point (0x02/0x03 ‖ x)
-                // the old code emitted — the on-wire trust anchor is byte-unchanged.
-                format!("es256:{}", hex::encode(vk.to_sec1_point(true).as_bytes()))
-            }
-            Self::Ed25519(vk) => format!("ed25519:{}", hex::encode(vk.as_bytes())),
-        }
-    }
-
-    /// Parse an ES256 (P-256) public key from X.509 `SubjectPublicKeyInfo` DER —
-    /// the form cloud KMS `GetPublicKey` returns. Ed25519 is not offered here
-    /// (GCP/Azure KMS can't sign it, and AWS KMS only signs ECDSA).
-    pub fn es256_from_spki_der(der: &[u8]) -> Result<Self, TokenError> {
-        use p256::pkcs8::DecodePublicKey as _;
-        p256::ecdsa::VerifyingKey::from_public_key_der(der)
-            .map(TokenPublicKey::Es256)
-            .map_err(|e| TokenError::Key(format!("es256 SPKI DER: {e}")))
-    }
-
-    /// Parse an ES256 public key from a PEM `SubjectPublicKeyInfo` block — the form
-    /// Vault Transit + GCP Cloud KMS return.
-    pub fn es256_from_spki_pem(pem: &str) -> Result<Self, TokenError> {
-        use p256::pkcs8::DecodePublicKey as _;
-        p256::ecdsa::VerifyingKey::from_public_key_pem(pem)
-            .map(TokenPublicKey::Es256)
-            .map_err(|e| TokenError::Key(format!("es256 SPKI PEM: {e}")))
-    }
-
-    /// Parse an `"<alg>:<hex>"` public key.
-    pub fn from_hex(spec: &str) -> Result<Self, TokenError> {
-        let (alg, raw) = split_tagged(spec)?;
-        match alg {
-            TokenAlg::Es256 => Ok(Self::Es256(
-                p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw)
-                    .map_err(|e| TokenError::Key(format!("es256 public key: {e}")))?,
-            )),
-            TokenAlg::Ed25519 => {
-                let bytes: [u8; 32] = raw
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| TokenError::Key("ed25519 public key must be 32 bytes".into()))?;
-                Ok(Self::Ed25519(
-                    ed25519_dalek::VerifyingKey::from_bytes(&bytes)
-                        .map_err(|e| TokenError::Key(format!("ed25519 public key: {e}")))?,
-                ))
-            }
-        }
-    }
-
-    /// Verify a raw signature over `tbs`. Anti-malleability: ES256 uses the fixed
-    /// `r‖s` form, Ed25519 uses `verify_strict`. Public so other subsystems (e.g.
-    /// the kernel-trust check) can verify a detached signature with the same
-    /// pinned-algorithm primitives.
-    pub fn verify(&self, tbs: &[u8], sig: &[u8]) -> Result<(), TokenError> {
-        match self {
-            Self::Es256(vk) => {
-                use p256::ecdsa::signature::Verifier as _;
-                let sig = p256::ecdsa::Signature::from_slice(sig)
-                    .map_err(|e| TokenError::Invalid(format!("es256 signature: {e}")))?;
-                vk.verify(tbs, &sig)
-                    .map_err(|_| TokenError::Invalid("signature verification failed".into()))
-            }
-            Self::Ed25519(vk) => {
-                let sig = ed25519_dalek::Signature::from_slice(sig)
-                    .map_err(|e| TokenError::Invalid(format!("ed25519 signature: {e}")))?;
-                vk.verify_strict(tbs, &sig)
-                    .map_err(|_| TokenError::Invalid("signature verification failed".into()))
-            }
-        }
+    /// Fold `not_after` into the block's `exp` so the standard expiry check (min
+    /// across the chain) enforces it.
+    fn not_after(&self) -> Option<u64> {
+        self.not_after
     }
 }
 
@@ -894,39 +760,6 @@ pub fn verify_member_assertion(
     })
 }
 
-/// A random 16-byte revocation/single-use id (`cti`).
-fn random_cti() -> Result<Vec<u8>, TokenError> {
-    let mut cti = [0u8; 16];
-    getrandom::getrandom(&mut cti).map_err(|e| TokenError::Build(format!("rng: {e}")))?;
-    Ok(cti.to_vec())
-}
-
-/// Wrap a CWT claim set in a signed `COSE_Sign1` and base64url-encode it. The
-/// protected header carries the signer's algorithm; the canonical `ToBeSigned`
-/// bytes are what gets signed (never hand-rolled).
-async fn sign_claims(claims: ClaimsSet, signer: &dyn Signer) -> Result<String, TokenError> {
-    let bytes = sign_claims_bytes(claims, signer).await?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-}
-
-/// Sign a claim set into the tagged `COSE_Sign1` bytes (the raw block form used
-/// inside a delegation chain, and the pre-base64 form of a plain token).
-async fn sign_claims_bytes(claims: ClaimsSet, signer: &dyn Signer) -> Result<Vec<u8>, TokenError> {
-    let payload = claims
-        .to_vec()
-        .map_err(|e| TokenError::Build(e.to_string()))?;
-    let header = HeaderBuilder::new().algorithm(signer.alg().iana()).build();
-    let mut sign1 = CoseSign1Builder::new()
-        .protected(header)
-        .payload(payload)
-        .build();
-    let tbs = sign1.tbs_data(&[]);
-    sign1.signature = signer.sign(&tbs).await?;
-    sign1
-        .to_tagged_vec()
-        .map_err(|e| TokenError::Build(e.to_string()))
-}
-
 /// Verify a base64url `COSE_Sign1` CWT against `public` at `now_unix`: checks the
 /// signature (algorithm pinned to `public`'s), then `exp`. Revocation is the
 /// caller's job (look up `cti` in the KV store) — kept out of this IO-free fn.
@@ -937,7 +770,38 @@ pub fn verify(
 ) -> Result<VerifiedToken, TokenError> {
     let claims = verify_envelope(token, public)?;
     let exp = check_exp(&claims, now_unix)?;
-    role_token(&claims, exp)
+    let token = role_token(&claims, exp)?;
+    // 8(b) — domain separation: `verify` is the ROLE path, so it accepts ONLY a
+    // `br_kind == KIND_ROLE` token, symmetric with every sibling verifier (each
+    // rejects on `br_kind != its own kind`). A join / session / s3-session /
+    // overlay / cluster-write / capability / context token — or another
+    // vocabulary's token — is refused here rather than returned for the caller to
+    // re-check. A non-role token with its own role grants (e.g. a `cluster-write`
+    // capability) has a dedicated kind-checked verifier ([`verify_cluster_write`]).
+    if token.kind != KIND_ROLE {
+        return Err(TokenError::Claims("not a role token".into()));
+    }
+    Ok(token)
+}
+
+/// Verify a **cluster-write capability** ([`KIND_CLUSTER_WRITE`]) against `public`
+/// at `now_unix`: signature + alg pin + `exp` + an exact `br_kind` check, returning
+/// its role set. The kind-checked sibling of [`verify`] for the mesh client-write
+/// gate — so a `cluster-write` capability is verified as exactly that, and a role /
+/// join / any-other-kind token presented in its place is rejected (domain
+/// separation). The caller still checks the returned roles for `cluster-write`.
+pub fn verify_cluster_write(
+    token: &str,
+    public: &TokenPublicKey,
+    now_unix: u64,
+) -> Result<VerifiedToken, TokenError> {
+    let claims = verify_envelope(token, public)?;
+    let exp = check_exp(&claims, now_unix)?;
+    let token = role_token(&claims, exp)?;
+    if token.kind != KIND_CLUSTER_WRITE {
+        return Err(TokenError::Claims("not a cluster-write capability".into()));
+    }
+    Ok(token)
 }
 
 /// Assemble a [`VerifiedToken`] from an already-verified claim set (shared by
@@ -2278,6 +2142,222 @@ pub fn verify_s3_session(
     Ok(S3Session { scope, cti, exp })
 }
 
+// ---- run-scoped capability token (PLAN-run-streaming P2) -------------------------------------
+//
+// The ATTACH/CANCEL bearer an EXTERNAL (non-guest) client presents to the run front door. Minted at
+// START (`POST …/runs`) and handed back as `attach_token`; the door verifies it on every attach/cancel
+// and acts ONLY on the one run named in the SIGNED scope. Domain-separated from every other token kind
+// (the exact `br_kind` check), and far narrower than any RBAC bearer — good for one run only, never
+// broad creds. It mirrors the S3-ingress session token (host-stamped scope in the signed payload, a
+// mandatory `exp`, audience-bound) rather than inventing a new token format.
+
+/// A single permitted run operation a [`RunCapScope`] grants. A deliberately tiny, explicit set —
+/// a run capability never grants emit (only the target agent emits) or any broad authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunRight {
+    /// Attach to the run's event stream (`GET …/runs/{id}/events`).
+    Attach,
+    /// Cancel the run (`POST …/runs/{id}/cancel`).
+    Cancel,
+}
+
+impl RunRight {
+    /// The stable wire term (CBOR + greppable).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attach => "attach",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    /// Parse a wire term back; unknown ⇒ `None` (dropped on decode, never a panic on a hostile token).
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "attach" => Some(Self::Attach),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// The full host-stamped scope a [`KIND_RUN_CAP`] token carries. `run_id` + the tenancy `scope`
+/// segment are resolved by the HOST at START (never client-supplied), so a capability is structurally
+/// confined to exactly one run under one tenant: a token for run A composes A's key and can never
+/// attach run B, and a token minted under tenant X's `scope` composes X's key and so can never reach
+/// tenant Y's run (whose key is under Y's `scope`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCapScope {
+    /// The one run this capability is good for (the server-minted run id).
+    pub run_id: String,
+    /// The tenancy scope segment of the run topic (`boatramp_core::run::run_scope_segment` —
+    /// `t_{tenant}` or the untenanted `u`). The door builds its run engine from THIS scope, so the
+    /// tenant fence is carried by the signed token, never re-derived from the request.
+    pub scope: String,
+    /// The permitted operations (a non-empty set; attach/cancel only).
+    pub rights: Vec<RunRight>,
+}
+
+impl RunCapScope {
+    /// Whether this scope grants `right`.
+    #[must_use]
+    pub fn allows(&self, right: RunRight) -> bool {
+        self.rights.contains(&right)
+    }
+
+    /// Encode as a deterministic CBOR map for the signed payload. Rights are sorted+deduped so the
+    /// encoding is canonical.
+    fn to_cbor(&self) -> CborValue {
+        let mut rights: Vec<RunRight> = self.rights.clone();
+        rights.sort_unstable();
+        rights.dedup();
+        CborValue::Map(vec![
+            (
+                CborValue::Text("run_id".into()),
+                CborValue::Text(self.run_id.clone()),
+            ),
+            (
+                CborValue::Text("scope".into()),
+                CborValue::Text(self.scope.clone()),
+            ),
+            (
+                CborValue::Text("rights".into()),
+                CborValue::Array(
+                    rights
+                        .iter()
+                        .map(|r| CborValue::Text(r.as_str().into()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    /// Decode from the CBOR produced by [`to_cbor`](Self::to_cbor). Fails closed (`None`) on a missing
+    /// `run_id`/`scope` or an empty right set — a hostile/garbled scope never yields a usable (and
+    /// therefore never a widened) grant. Unknown keys and unknown right terms are ignored.
+    fn from_cbor(value: &CborValue) -> Option<Self> {
+        let CborValue::Map(entries) = value else {
+            return None;
+        };
+        let mut run_id = None;
+        let mut scope = None;
+        let mut rights: Vec<RunRight> = Vec::new();
+        for (k, v) in entries {
+            let CborValue::Text(name) = k else { continue };
+            match (name.as_str(), v) {
+                ("run_id", CborValue::Text(s)) => run_id = Some(s.clone()),
+                ("scope", CborValue::Text(s)) => scope = Some(s.clone()),
+                ("rights", CborValue::Array(items)) => {
+                    for item in items {
+                        if let CborValue::Text(r) = item
+                            && let Some(right) = RunRight::from_str(r)
+                        {
+                            rights.push(right);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rights.sort_unstable();
+        rights.dedup();
+        if rights.is_empty() {
+            return None;
+        }
+        Some(Self {
+            run_id: run_id?,
+            scope: scope?,
+            rights,
+        })
+    }
+}
+
+/// A verified run-scoped capability: the carried [`RunCapScope`], its revocation id (`cti`), and its
+/// effective (mandatory) expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCap {
+    /// The host-stamped scope this capability authorizes.
+    pub scope: RunCapScope,
+    /// The revocation id (hex of `cti`).
+    pub cti: String,
+    /// The (mandatory) expiry, Unix seconds.
+    pub exp: u64,
+}
+
+/// Mint a **run-scoped capability token** ([`KIND_RUN_CAP`]): a `COSE_Sign1` CWT carrying the full
+/// host-stamped `scope` as `br_run`, the redeeming project as `aud`, `iat = now`, a mandatory
+/// `exp = now + ttl_secs`, and a random `cti`, signed by the fleet `Signer`. Returns the base64url
+/// token — the `attach_token` START hands back. Verified with [`verify_run_cap`]; a forged/expired/
+/// wrong-audience/wrong-kind token never verifies, and the scope can only be READ from the signed
+/// payload (never widened by the client). Requires an ISSUING node (one with a fleet signer).
+pub async fn mint_run_cap(
+    scope: &RunCapScope,
+    audience: &str,
+    ttl_secs: u64,
+    now_unix: u64,
+    signer: &dyn Signer,
+) -> Result<String, TokenError> {
+    let claims = ClaimsSetBuilder::new()
+        .issued_at(Timestamp::WholeSeconds(now_unix as i64))
+        .cwt_id(random_cti()?)
+        .audience(audience.to_string())
+        .expiration_time(Timestamp::WholeSeconds(
+            now_unix.saturating_add(ttl_secs) as i64
+        ))
+        .text_claim(
+            CLAIM_KIND.to_string(),
+            CborValue::Text(KIND_RUN_CAP.to_string()),
+        )
+        .text_claim(CLAIM_RUN.to_string(), scope.to_cbor())
+        .build();
+    sign_claims(claims, signer).await
+}
+
+/// Verify a run-scoped capability token against the fleet public key at `now_unix`, requiring the
+/// carried audience to equal `expected_audience` (the redeeming project). Checks the COSE signature,
+/// a MANDATORY expiry, `br_kind == "run-cap"`, and the audience, then returns the [`RunCap`]. Any
+/// tampering — a forged run id/scope, an altered/expired envelope, a wrong kind, or a different
+/// audience (a token minted for project X presented at project Y) — fails closed. The caller still
+/// checks the carried `run_id` against the request path and the required [`RunRight`].
+pub fn verify_run_cap(
+    token: &str,
+    public: &TokenPublicKey,
+    now_unix: u64,
+    expected_audience: &str,
+) -> Result<RunCap, TokenError> {
+    let claims = verify_envelope(token, public)?;
+    let cti = claim_cti(&claims)?;
+    // A run capability crosses to an external, non-guest client, so its expiry is a HARD invariant:
+    // an `exp`-less capability would never expire. `check_exp` treats an absent `exp` as "no expiry"
+    // (fine for other kinds), so require its presence here regardless of who minted the token.
+    let exp = check_exp(&claims, now_unix)?
+        .ok_or_else(|| TokenError::Claims("run-cap has no expiry (exp is mandatory)".into()))?;
+    // Audience binding: redeemable ONLY at the project it names — never replayed across projects.
+    if claims.audience.as_deref() != Some(expected_audience) {
+        return Err(TokenError::Claims(
+            "run-cap audience does not match this project".into(),
+        ));
+    }
+    let mut kind = None;
+    let mut scope = None;
+    for (name, value) in &claims.rest {
+        let coset::cwt::ClaimName::Text(t) = name else {
+            continue;
+        };
+        match (t.as_str(), value) {
+            (CLAIM_KIND, CborValue::Text(k)) => kind = Some(k.clone()),
+            (CLAIM_RUN, m @ CborValue::Map(_)) => scope = RunCapScope::from_cbor(m),
+            _ => {}
+        }
+    }
+    if kind.as_deref() != Some(KIND_RUN_CAP) {
+        return Err(TokenError::Claims("not a run-cap token".into()));
+    }
+    let scope =
+        scope.ok_or_else(|| TokenError::Claims("run-cap scope is missing/malformed".into()))?;
+    Ok(RunCap { scope, cti, exp })
+}
+
 /// The canonical bytes a joiner signs with its mesh private key to **prove
 /// possession** of the key it presents when redeeming join token `jti`. Bound to
 /// the token (`jti`), the presented key (`mesh_pubkey_hex`), and a fresh timestamp
@@ -2310,6 +2390,56 @@ pub struct VerifiedChain {
     pub leaf_cnf: Option<String>,
 }
 
+impl VerifiedChain {
+    /// Whether this presented chain ends in a **sealed** leaf: a terminal block
+    /// naming **no** next holder (`leaf_cnf == None`), or naming the **root's own
+    /// verifying key**. A sealed leaf has no un-presented narrowing beyond what is
+    /// shown, so a prefix ending there cannot be a truncation of a longer chain.
+    /// See [`verify_presented`] (uchron RFC-009 §7, C1). Delegates to the generic
+    /// engine's single source of truth so the rule stays identical everywhere.
+    pub fn leaf_is_sealed(&self, root_public: &TokenPublicKey) -> bool {
+        boatramp_cwt::leaf_cnf_is_sealed(self.leaf_cnf.as_deref(), root_public)
+    }
+
+    /// Whether the credential's effective [`exp`](Self::exp) is past `now_unix`.
+    /// Pairs with [`verify_credential_unexpired`] so a caller on a non-wall clock
+    /// can separate "authentic" from "expired" (U8–U10, #2).
+    pub fn is_expired_at(&self, now_unix: u64) -> bool {
+        matches!(self.exp, Some(exp) if now_unix > exp)
+    }
+}
+
+/// Project a generic engine [`CredentialChain`](boatramp_cwt::CredentialChain) over
+/// [`Caveats`] into boatramp's [`VerifiedChain`] (roles/kind from the verified root).
+fn project_chain(
+    chain: boatramp_cwt::CredentialChain<Caveats>,
+) -> Result<VerifiedChain, TokenError> {
+    let root = role_token(&chain.root_claims, chain.exp)?;
+    // 8(b) / M1 — domain separation on the CHAIN/role-gate path. This is the single
+    // choke point for [`verify_credential`] (RBAC authz), [`verify_presented`]
+    // (whoami + the preview "any valid token" gate), and [`verify_credential_unexpired`],
+    // so the root-kind check belongs here, symmetric with [`verify`]. Without it, a
+    // sealed, root-signed non-role credential — notably the per-node `cluster-write`
+    // capability (`kind = cluster-write`, no `cnf` ⇒ sealed, non-expiring) — would be
+    // accepted as a valid ROLE credential at every control-plane role gate (C1 can't
+    // reject it: it's sealed), letting a captured capability view protected previews
+    // and disclose its role at whoami. A legit role token / delegation chain carries
+    // root `kind = KIND_ROLE` (delegation blocks are KIND_DELEGATION, but only the
+    // ROOT claims are read here); every other kind has its own verifier, and the
+    // mesh-write gate uses [`verify_cluster_write`], not this path.
+    if root.kind != KIND_ROLE {
+        return Err(TokenError::Claims("not a role token".into()));
+    }
+    Ok(VerifiedChain {
+        roles: root.roles,
+        kind: root.kind,
+        cti: chain.cti,
+        exp: chain.exp,
+        caveats: chain.caveats,
+        leaf_cnf: chain.leaf_cnf,
+    })
+}
+
 /// Append a **restrict-only** delegation block to a credential, signed by the
 /// holder key the previous block declared (`cnf`). Fully offline/client-side (no
 /// root key): the holder proves possession by signing, and can only *narrow* via
@@ -2324,26 +2454,10 @@ pub async fn attenuate(
     next_holder: Option<&TokenPublicKey>,
     now_unix: u64,
 ) -> Result<String, TokenError> {
-    let mut blocks = decode_credential(credential)?;
-    let mut builder = ClaimsSetBuilder::new()
-        .issued_at(Timestamp::WholeSeconds(now_unix as i64))
-        .cwt_id(random_cti()?)
-        .text_claim(
-            CLAIM_KIND.to_string(),
-            CborValue::Text(KIND_DELEGATION.to_string()),
-        )
-        .text_claim(CLAIM_CAVEATS.to_string(), caveats.to_cbor());
-    if let Some(holder) = next_holder {
-        builder = builder.text_claim(CLAIM_CNF.to_string(), CborValue::Text(holder.to_hex()));
-    }
-    // Fold `not_after` into `exp` so the standard expiry check enforces it.
-    if let Some(na) = caveats.not_after {
-        builder = builder.expiration_time(Timestamp::WholeSeconds(na as i64));
-    }
-    // A block carries NO roles: children can only narrow (the anti-escalation
-    // invariant — verify never reads a block's roles).
-    blocks.push(sign_claims_bytes(builder.build(), holder_signer).await?);
-    encode_chain(blocks)
+    // Thin layer over the generic engine: boatramp's `Caveats` is the first
+    // `NarrowingCaveats` impl, so block framing (kind/caveats/cnf claims, the
+    // `not_after`→`exp` fold) is identical to the pre-extraction code.
+    boatramp_cwt::attenuate(credential, holder_signer, caveats, next_holder, now_unix).await
 }
 
 /// Verify a presented credential — a plain token *or* a delegation chain — against
@@ -2357,55 +2471,46 @@ pub fn verify_credential(
     root_public: &TokenPublicKey,
     now_unix: u64,
 ) -> Result<VerifiedChain, TokenError> {
-    let blocks = decode_credential(credential)?;
-    let (root_bytes, children) = blocks
-        .split_first()
-        .ok_or_else(|| TokenError::Invalid("empty credential".into()))?;
+    // The generic engine walks the chain (signatures, PoP `cnf` binding, the
+    // engine-VERIFIED monotonic narrowing of `Caveats`, min-folded expiry) and
+    // returns the verified ROOT claim set — authority is read from the root alone.
+    // This layer projects boatramp's roles/kind from that root, so the result is
+    // byte-for-byte the pre-extraction `VerifiedChain`.
+    let chain = boatramp_cwt::verify_credential::<Caveats>(credential, root_public, now_unix)?;
+    project_chain(chain)
+}
 
-    let root_claims = verify_envelope_bytes(root_bytes, root_public)?;
-    let root = role_token(&root_claims, check_exp(&root_claims, now_unix)?)?;
+/// Verify a **presented** credential for a gate with **no per-request proof of
+/// possession** (the protected-preview gate, `whoami`): exactly
+/// [`verify_credential`], but additionally **requires a sealed leaf**
+/// ([`VerifiedChain::leaf_is_sealed`]). This closes the chain-prefix **truncation**
+/// escalation (uchron RFC-009 §7, C1): a holder of an *intermediate* `cnf` key
+/// could otherwise strip the trailing narrowing blocks and present the shorter
+/// prefix to recover the parent's un-narrowed authority. A PoP-capable path keeps
+/// [`verify_credential`] + a per-request proof against
+/// [`leaf_cnf`](VerifiedChain::leaf_cnf) instead (the complementary half of the
+/// sealed-or-PoP rule). Thin layer over [`boatramp_cwt::verify_presented`].
+pub fn verify_presented(
+    credential: &str,
+    root_public: &TokenPublicKey,
+    now_unix: u64,
+) -> Result<VerifiedChain, TokenError> {
+    let chain = boatramp_cwt::verify_presented::<Caveats>(credential, root_public, now_unix)?;
+    project_chain(chain)
+}
 
-    let mut effective_exp = root.exp;
-    let mut caveats = Caveats::default();
-    let mut parent_cnf = root.cnf.clone();
-
-    for block in children {
-        // Each block must be signed by the key the parent declared (`cnf`) — proof
-        // of possession. A parent that declared no holder key can't be extended.
-        let holder_hex = parent_cnf
-            .take()
-            .ok_or_else(|| TokenError::Claims("delegation past a non-delegatable block".into()))?;
-        let holder = TokenPublicKey::from_hex(&holder_hex)
-            .map_err(|e| TokenError::Claims(format!("holder key: {e}")))?;
-        let claims = verify_envelope_bytes(block, &holder)?;
-
-        // Domain separation: a role token can't masquerade as a delegation block.
-        let kind = text_claim(&claims, CLAIM_KIND).and_then(|v| match v {
-            CborValue::Text(t) => Some(t.as_str()),
-            _ => None,
-        });
-        if kind != Some(KIND_DELEGATION) {
-            return Err(TokenError::Claims("not a delegation block".into()));
-        }
-        // Anti-escalation: a block's roles are never read — only its caveats narrow.
-        let block_caveats = text_claim(&claims, CLAIM_CAVEATS)
-            .map(Caveats::from_cbor)
-            .unwrap_or_default();
-        caveats.tighten(&block_caveats);
-        effective_exp = min_opt(effective_exp, check_exp(&claims, now_unix)?);
-        parent_cnf = claim_cnf(&claims);
-    }
-
-    Ok(VerifiedChain {
-        roles: root.roles,
-        kind: root.kind,
-        cti: root.cti,
-        exp: effective_exp,
-        caveats,
-        // After the walk, `parent_cnf` holds the terminal block's declared holder
-        // key (or the root's, for a plain token) — the leaf a PoP proof binds to.
-        leaf_cnf: parent_cnf,
-    })
+/// Like [`verify_credential`], but **does not enforce expiry** — it proves
+/// authenticity (signatures, PoP `cnf` binding, the engine-verified monotone
+/// narrowing) and returns the chain with its min-folded
+/// [`exp`](VerifiedChain::exp) for the caller to check against its own clock
+/// ([`VerifiedChain::is_expired_at`]). Surfaces the engine's authentic-vs-expired
+/// separation (U8–U10, #2). Thin layer over [`boatramp_cwt::verify_credential_unexpired`].
+pub fn verify_credential_unexpired(
+    credential: &str,
+    root_public: &TokenPublicKey,
+) -> Result<VerifiedChain, TokenError> {
+    let chain = boatramp_cwt::verify_credential_unexpired::<Caveats>(credential, root_public)?;
+    project_chain(chain)
 }
 
 /// The bound facts of a per-request **proof-of-possession** (DPoP-style). The
@@ -2603,95 +2708,6 @@ pub fn verify_authority_pop(
     )
 }
 
-/// Decode a presented credential into its ordered blocks (raw tagged
-/// `COSE_Sign1` bytes). A plain token is a bare `COSE_Sign1` (one block); a chain
-/// is a CBOR array of byte strings. Enforces the size/depth bounds *before* any
-/// verification, so a hostile credential can't force unbounded work.
-fn decode_credential(credential: &str) -> Result<Vec<Vec<u8>>, TokenError> {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(credential.trim())
-        .map_err(|e| TokenError::Invalid(format!("base64: {e}")))?;
-    if bytes.len() > MAX_CHAIN_BYTES {
-        return Err(TokenError::Invalid("credential exceeds size bound".into()));
-    }
-    // CBOR major type 4 (0b100_xxxxx) is an array (a chain); a tagged COSE_Sign1
-    // is major type 6 (tag). Peek before parsing.
-    let is_array = matches!(bytes.first(), Some(b) if (b >> 5) == 4);
-    if !is_array {
-        return Ok(vec![bytes]);
-    }
-    let value: CborValue =
-        ciborium::from_reader(&bytes[..]).map_err(|e| TokenError::Invalid(e.to_string()))?;
-    let CborValue::Array(items) = value else {
-        return Err(TokenError::Invalid("malformed credential".into()));
-    };
-    if items.is_empty() || items.len() > MAX_CHAIN_DEPTH {
-        return Err(TokenError::Invalid(
-            "credential chain length out of bounds".into(),
-        ));
-    }
-    items
-        .into_iter()
-        .map(|item| match item {
-            CborValue::Bytes(b) => Ok(b),
-            _ => Err(TokenError::Invalid("malformed chain block".into())),
-        })
-        .collect()
-}
-
-/// Encode ordered blocks as `base64url(CBOR array of byte strings)`.
-fn encode_chain(blocks: Vec<Vec<u8>>) -> Result<String, TokenError> {
-    let array = CborValue::Array(blocks.into_iter().map(CborValue::Bytes).collect());
-    let mut buf = Vec::new();
-    ciborium::into_writer(&array, &mut buf).map_err(|e| TokenError::Build(e.to_string()))?;
-    if buf.len() > MAX_CHAIN_BYTES {
-        return Err(TokenError::Build(
-            "delegation chain exceeds size bound".into(),
-        ));
-    }
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
-}
-
-/// The tighter of two optional expiries (treating `None` as "no bound").
-fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) => Some(x),
-        (None, b) => b,
-    }
-}
-
-/// Decode + signature-verify a base64url `COSE_Sign1` CWT against `public`,
-/// returning its claim set. Pins the algorithm to the *key's* algorithm (never
-/// trusting the attacker-controlled protected header) to defeat algorithm
-/// confusion. All failures here are authenticity/framing failures
-/// ([`TokenError::Invalid`]).
-fn verify_envelope(token: &str, public: &TokenPublicKey) -> Result<ClaimsSet, TokenError> {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token.trim())
-        .map_err(|e| TokenError::Invalid(format!("base64: {e}")))?;
-    verify_envelope_bytes(&bytes, public)
-}
-
-/// Verify the tagged `COSE_Sign1` bytes of one block against `public`, returning
-/// its claim set. The shared core of [`verify`] and the delegation chain walk.
-fn verify_envelope_bytes(bytes: &[u8], public: &TokenPublicKey) -> Result<ClaimsSet, TokenError> {
-    let sign1 =
-        CoseSign1::from_tagged_slice(bytes).map_err(|e| TokenError::Invalid(e.to_string()))?;
-
-    let want = CoseAlg::Assigned(public.alg().iana());
-    if sign1.protected.header.alg.as_ref() != Some(&want) {
-        return Err(TokenError::Invalid("algorithm mismatch".into()));
-    }
-    sign1.verify_signature(&[], |sig, tbs| public.verify(tbs, sig))?;
-
-    let payload = sign1
-        .payload
-        .as_ref()
-        .ok_or_else(|| TokenError::Invalid("no payload".into()))?;
-    ClaimsSet::from_slice(payload).map_err(|e| TokenError::Invalid(e.to_string()))
-}
-
 /// Read the holder-key (`cnf`) claim, if present.
 fn claim_cnf(claims: &ClaimsSet) -> Option<String> {
     text_claim(claims, CLAIM_CNF).and_then(|v| match v {
@@ -2706,14 +2722,6 @@ fn claim_bool(claims: &ClaimsSet, name: &str) -> bool {
     matches!(text_claim(claims, name), Some(CborValue::Bool(true)))
 }
 
-/// Look up a text-keyed private-use claim by name.
-fn text_claim<'a>(claims: &'a ClaimsSet, name: &str) -> Option<&'a CborValue> {
-    claims.rest.iter().find_map(|(k, v)| match k {
-        coset::cwt::ClaimName::Text(t) if t == name => Some(v),
-        _ => None,
-    })
-}
-
 /// The token's issued-at (`iat`, Unix seconds), if present. Read from the standard CWT
 /// `iat` claim (stamped by every `mint*` path). Surfaced on [`VerifiedToken`] for a
 /// freshness-sensitive consumer; a negative/absent timestamp yields `None`.
@@ -2722,30 +2730,6 @@ fn claim_iat(claims: &ClaimsSet) -> Option<u64> {
         Some(Timestamp::WholeSeconds(s)) if s >= 0 => Some(s as u64),
         _ => None,
     }
-}
-
-/// The token's revocation id (`cti`, hex). A token with no `cti` is malformed.
-fn claim_cti(claims: &ClaimsSet) -> Result<String, TokenError> {
-    claims
-        .cwt_id
-        .as_ref()
-        .map(hex::encode)
-        .ok_or_else(|| TokenError::Invalid("no cti".into()))
-}
-
-/// Read the `exp` claim and enforce it against `now_unix`. Returns the expiry (if
-/// any); [`TokenError::Expired`] when past it.
-fn check_exp(claims: &ClaimsSet, now_unix: u64) -> Result<Option<u64>, TokenError> {
-    let exp = match claims.expiration_time {
-        Some(Timestamp::WholeSeconds(s)) => Some(s.max(0) as u64),
-        _ => None,
-    };
-    if let Some(exp) = exp
-        && now_unix > exp
-    {
-        return Err(TokenError::Expired);
-    }
-    Ok(exp)
 }
 
 /// Encode roles as a CBOR array of `[name]` (global) / `[name, target]` (scoped).
@@ -2786,38 +2770,14 @@ fn cbor_to_roles(value: &CborValue) -> Vec<GrantedRole> {
     out
 }
 
-/// Convert a DER-encoded ECDSA/P-256 signature to the raw fixed 64-byte `r‖s`
-/// COSE form. AWS KMS and GCP Cloud KMS return ECDSA signatures DER-encoded;
-/// Vault (with `marshaling_algorithm=jws`), Azure Key Vault, and PKCS#11
-/// (`CKM_ECDSA`) already return the raw form. Ed25519 signatures are always raw.
-pub fn p256_der_sig_to_raw(der: &[u8]) -> Result<Vec<u8>, TokenError> {
-    p256::ecdsa::Signature::from_der(der)
-        .map(|sig| sig.to_bytes().to_vec())
-        .map_err(|e| TokenError::Invalid(format!("es256 DER signature: {e}")))
-}
-
-/// Split an `"<alg>:<hex>"` spec into `(alg, bytes)`.
-fn split_tagged(spec: &str) -> Result<(TokenAlg, Vec<u8>), TokenError> {
-    let (tag, hex_str) = spec
-        .trim()
-        .split_once(':')
-        .ok_or_else(|| TokenError::Key("expected \"<alg>:<hex>\"".into()))?;
-    let alg = match tag {
-        t if t == TokenAlg::Es256.label() => TokenAlg::Es256,
-        t if t == TokenAlg::Ed25519.label() => TokenAlg::Ed25519,
-        other => {
-            return Err(TokenError::Key(format!(
-                "unknown token algorithm {other:?}"
-            )));
-        }
-    };
-    let bytes = hex::decode(hex_str).map_err(|e| TokenError::Key(format!("hex: {e}")))?;
-    Ok((alg, bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Low-level engine helpers used only by these tests (crafting raw chains /
+    // malformed blocks). They were private helpers in this module before the
+    // `boatramp-cwt` extraction; the production code above no longer calls them.
+    use base64::Engine as _;
+    use boatramp_cwt::{decode_credential, encode_chain, sign_claims_bytes};
 
     const NOW: u64 = 1_700_000_000;
 
@@ -3209,9 +3169,10 @@ mod tests {
         let other = LocalSigner::generate(TokenAlg::Es256);
         assert!(verify(&token, &other.public_key(), NOW).is_err());
 
-        // Flipping a byte in the token breaks it.
+        // Flipping a byte in the token breaks it. (Strip the cosmetic `brt_` mint
+        // prefix first so `raw` is the true COSE bytes, not prefix + COSE.)
         let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&token)
+            .decode(boatramp_cwt::strip_token_prefix(&token))
             .unwrap();
         *raw.last_mut().unwrap() ^= 0x01;
         let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -3225,9 +3186,11 @@ mod tests {
         let es = LocalSigner::generate(TokenAlg::Es256);
         let token = mint(&claims(), &es).await.unwrap();
         let ed_key = LocalSigner::generate(TokenAlg::Ed25519).public_key();
+        // (U8–U10, #1) The algorithm-pin failure now has a dedicated typed variant,
+        // so algorithm confusion is detected by variant, not error text.
         assert!(matches!(
             verify(&token, &ed_key, NOW),
-            Err(TokenError::Invalid(_))
+            Err(TokenError::AlgMismatch)
         ));
     }
 
@@ -3240,8 +3203,10 @@ mod tests {
         let signer = LocalSigner::generate(TokenAlg::Es256);
         let pubkey = signer.public_key();
         let token = mint(&claims(), &signer).await.unwrap();
+        // Strip the cosmetic `brt_` mint prefix so `raw` is exactly the COSE bytes
+        // (the byte-offset reasoning in (b) below depends on that).
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&token)
+            .decode(boatramp_cwt::strip_token_prefix(&token))
             .unwrap();
 
         // (a) Truncating the trailing ES256 signature → rejected (never silently accepted).
@@ -3459,12 +3424,13 @@ mod tests {
             Err(TokenError::Claims(_))
         ));
 
-        // A join token verified as a role token carries kind="join" and no roles,
-        // so the RBAC layer grants it nothing.
+        // 8(b): the ROLE verifier refuses a join token outright (domain
+        // separation) — it is not returned for the caller to re-check its kind.
         let join = mint_join(3600, NOW, &signer).await.unwrap();
-        let v = verify(&join, &public, NOW).unwrap();
-        assert_eq!(v.kind, KIND_JOIN);
-        assert!(v.roles.is_empty());
+        assert!(matches!(
+            verify(&join, &public, NOW),
+            Err(TokenError::Claims(_))
+        ));
     }
 
     #[test]
@@ -3974,7 +3940,7 @@ mod tests {
         let deep = encode_chain(vec![one; MAX_CHAIN_DEPTH + 1]).unwrap();
         assert!(matches!(
             verify_credential(&deep, &pk, NOW),
-            Err(TokenError::Invalid(_))
+            Err(TokenError::Bounds(_))
         ));
 
         // Size: a credential larger than MAX_CHAIN_BYTES is refused before parsing.
@@ -3982,7 +3948,7 @@ mod tests {
             .encode(vec![0x80u8; MAX_CHAIN_BYTES + 1]);
         assert!(matches!(
             verify_credential(&big, &pk, NOW),
-            Err(TokenError::Invalid(_))
+            Err(TokenError::Bounds(_))
         ));
     }
 
@@ -4059,22 +4025,15 @@ mod tests {
         let public = signer.public_key();
 
         // (a) An S3-session token cannot be redeemed as a role / capability / context / session /
-        //     join token. `verify()` is kind-agnostic by contract (it returns `br_kind` for the
-        //     caller to gate), so the role-path guarantee is that it reports a kind that is NOT
-        //     `KIND_ROLE` — any role-gated caller then rejects it. The strongly-typed verifiers
-        //     reject it outright via their own exact-kind checks.
+        //     join token. Since 8(b), the role verifier `verify()` enforces `br_kind == KIND_ROLE`,
+        //     so it REFUSES the s3-session outright (the strongest domain separation); every
+        //     strongly-typed verifier likewise rejects it via its own exact-kind check.
         let s3 = mint_s3_session(&s3_scope_key(), 300, NOW, &signer)
             .await
             .unwrap();
-        let as_role = verify(&s3, &public, NOW + 1).unwrap();
-        assert_eq!(
-            as_role.kind, KIND_S3_SESSION,
-            "an s3-session's kind must be distinct from KIND_ROLE so a role-gated path rejects it"
-        );
-        assert_ne!(as_role.kind, KIND_ROLE);
         assert!(
-            as_role.roles.is_empty(),
-            "an s3-session carries no RBAC roles"
+            matches!(verify(&s3, &public, NOW + 1), Err(TokenError::Claims(_))),
+            "an s3-session must be refused by the role verifier (domain separation)"
         );
         assert!(verify_capability(&s3, &public, NOW + 1, "acme").is_err());
         assert!(verify_context(&s3, &public, NOW + 1).is_err());
@@ -4262,13 +4221,186 @@ mod tests {
         let token = mint_s3_session(&s3_scope_key(), 300, NOW, &signer)
             .await
             .unwrap();
+        // Strip the cosmetic `brt_` mint prefix so `raw` is the true COSE bytes.
         let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&token)
+            .decode(boatramp_cwt::strip_token_prefix(&token))
             .unwrap();
         let mid = raw.len() / 2;
         raw[mid] ^= 0x01;
         let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
         assert!(verify_s3_session(&tampered, &public, NOW + 1).is_err());
+    }
+
+    // ---- run-scoped capability token (KIND_RUN_CAP, PLAN-run-streaming P2) ----------------------
+
+    fn run_scope() -> RunCapScope {
+        RunCapScope {
+            run_id: "1700000000000-0123456789abcdef0123456789abcdef".into(),
+            scope: "t_firm-a".into(),
+            rights: vec![RunRight::Attach, RunRight::Cancel],
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cap_round_trips_the_full_scope_bound_to_the_project() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let scope = run_scope();
+        let token = mint_run_cap(&scope, "acme", 300, NOW, &signer)
+            .await
+            .unwrap();
+        let v = verify_run_cap(&token, &public, NOW + 60, "acme").unwrap();
+        assert_eq!(
+            v.scope, scope,
+            "the verified scope must equal what was minted"
+        );
+        assert_eq!(v.exp, NOW + 300);
+        assert!(!v.cti.is_empty());
+        assert!(v.scope.allows(RunRight::Attach));
+        assert!(v.scope.allows(RunRight::Cancel));
+    }
+
+    #[tokio::test]
+    async fn run_cap_is_bound_to_its_audience_project() {
+        // A capability minted for project X must NOT verify when presented at project Y (no replay
+        // across projects) — the audience binding, exactly like a target capability / s3 session.
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let token = mint_run_cap(&run_scope(), "acme", 300, NOW, &signer)
+            .await
+            .unwrap();
+        assert!(verify_run_cap(&token, &public, NOW + 1, "acme").is_ok());
+        assert!(matches!(
+            verify_run_cap(&token, &public, NOW + 1, "other-project"),
+            Err(TokenError::Claims(_)),
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_cap_rejects_expired_and_a_foreign_signer() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let token = mint_run_cap(&run_scope(), "acme", 300, NOW, &signer)
+            .await
+            .unwrap();
+        // Expired (verifying past `exp`) fails closed.
+        assert!(matches!(
+            verify_run_cap(&token, &public, NOW + 301, "acme"),
+            Err(TokenError::Expired),
+        ));
+        // A different fleet key cannot verify it (signature check — the fleet trust root is authority).
+        let stranger = LocalSigner::generate(TokenAlg::Es256).public_key();
+        assert!(matches!(
+            verify_run_cap(&token, &stranger, NOW + 1, "acme"),
+            Err(TokenError::Invalid(_)),
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_cap_requires_a_mandatory_exp() {
+        // Hand-build a KIND_RUN_CAP claim set with NO expiry; verify must refuse it (an expiry is
+        // mandatory for an external-client capability, regardless of who minted the token).
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let claims = ClaimsSetBuilder::new()
+            .issued_at(Timestamp::WholeSeconds(NOW as i64))
+            .cwt_id(random_cti().unwrap())
+            .audience("acme".to_string())
+            .text_claim(
+                CLAIM_KIND.to_string(),
+                CborValue::Text(KIND_RUN_CAP.to_string()),
+            )
+            .text_claim(CLAIM_RUN.to_string(), run_scope().to_cbor())
+            .build();
+        let token = sign_claims(claims, &signer).await.unwrap();
+        assert!(matches!(
+            verify_run_cap(&token, &public, NOW + 1, "acme"),
+            Err(TokenError::Claims(_)),
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_cap_scope_is_tamper_evident() {
+        // Flipping a byte of the signed token (which carries run_id/scope/rights) breaks the
+        // signature — an external client cannot edit the carried run id, tenant scope, or rights.
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let token = mint_run_cap(&run_scope(), "acme", 300, NOW, &signer)
+            .await
+            .unwrap();
+        let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(boatramp_cwt::strip_token_prefix(&token))
+            .unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x01;
+        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+        assert!(verify_run_cap(&tampered, &public, NOW + 1, "acme").is_err());
+    }
+
+    #[tokio::test]
+    async fn run_cap_is_domain_separated_from_every_other_kind() {
+        // A run-cap must not verify as any other kind, and no other kind may verify as a run-cap —
+        // the exact `br_kind` check on both sides is the whole isolation guarantee.
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let run = mint_run_cap(&run_scope(), "acme", 300, NOW, &signer)
+            .await
+            .unwrap();
+        assert!(
+            matches!(verify(&run, &public, NOW + 1), Err(TokenError::Claims(_))),
+            "a run-cap must be refused by the role verifier (domain separation)"
+        );
+        assert!(verify_capability(&run, &public, NOW + 1, "acme").is_err());
+        assert!(verify_s3_session(&run, &public, NOW + 1).is_err());
+        // And a role / s3 / capability token all fail the run-cap kind check.
+        let role = mint(&claims(), &signer).await.unwrap();
+        assert!(matches!(
+            verify_run_cap(&role, &public, NOW + 1, "acme"),
+            Err(TokenError::Claims(_)),
+        ));
+        let s3 = mint_s3_session(&s3_scope_key(), 300, NOW, &signer)
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_run_cap(&s3, &public, NOW + 1, "acme"),
+            Err(TokenError::Claims(_)),
+        ));
+    }
+
+    #[test]
+    fn run_scope_from_cbor_fails_closed_on_malformed_shapes() {
+        // Empty right set ⇒ None (a capability that authorizes nothing is refused, not "allow").
+        let no_rights = CborValue::Map(vec![
+            (
+                CborValue::Text("run_id".into()),
+                CborValue::Text("r".into()),
+            ),
+            (CborValue::Text("scope".into()), CborValue::Text("u".into())),
+            (CborValue::Text("rights".into()), CborValue::Array(vec![])),
+        ]);
+        assert!(RunCapScope::from_cbor(&no_rights).is_none());
+        // Unknown right terms are dropped; an all-unknown set ⇒ empty ⇒ None (never a silent allow).
+        let unknown = CborValue::Map(vec![
+            (
+                CborValue::Text("run_id".into()),
+                CborValue::Text("r".into()),
+            ),
+            (CborValue::Text("scope".into()), CborValue::Text("u".into())),
+            (
+                CborValue::Text("rights".into()),
+                CborValue::Array(vec![CborValue::Text("emit".into())]),
+            ),
+        ]);
+        assert!(RunCapScope::from_cbor(&unknown).is_none());
+        // Missing run_id ⇒ None.
+        let no_run = CborValue::Map(vec![
+            (CborValue::Text("scope".into()), CborValue::Text("u".into())),
+            (
+                CborValue::Text("rights".into()),
+                CborValue::Array(vec![CborValue::Text("attach".into())]),
+            ),
+        ]);
+        assert!(RunCapScope::from_cbor(&no_run).is_none());
     }
 
     #[tokio::test]
@@ -4814,5 +4946,399 @@ mod tests {
         // A proof naming a DIFFERENT jti does not verify against this challenge (no cross-replay).
         let other = join_challenge("different-jti", &enrollee_pub.to_hex(), proof_iat);
         assert!(enrollee_pub.verify(&other, &sig).is_err());
+    }
+
+    // ---- C1: sealed presentation (chain-prefix truncation) -----------------
+
+    /// Reproduce-first exploit witness + fix with boatramp's REAL vocabulary
+    /// (roles + `Caveats`): a holder of an intermediate `cnf` key strips the
+    /// trailing narrowing block and presents the root prefix to recover the parent's
+    /// un-narrowed (WRITE) authority — `verify_credential` accepts it; the fix
+    /// `verify_presented` refuses it (unsealed leaf), yet still verifies + narrows a
+    /// legitimately-sealed chain. (uchron RFC-009 §7, C1.)
+    #[tokio::test]
+    async fn verify_presented_refuses_a_truncated_prefix_and_accepts_a_sealed_narrowed_chain() {
+        use crate::authz::{Action, Resource, Right};
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let h1 = LocalSigner::generate(TokenAlg::Es256); // the intermediate holder
+        let h2 = LocalSigner::generate(TokenAlg::Es256); // the narrowed delegate
+
+        // root(cnf = h1) → block1(read-only + only-site=blog, cnf = h2)
+        let token =
+            delegatable_root(&root, &h1.public_key(), vec![GrantedRole::global("admin")]).await;
+        let narrow = Caveats {
+            read_only: true,
+            only_site: Some("blog".into()),
+            ..Default::default()
+        };
+        let full = attenuate(&token, &h1, &narrow, Some(&h2.public_key()), NOW)
+            .await
+            .unwrap();
+        let write_blog = Right::new(Resource::Site, Some("blog".into()), Action::Write);
+
+        // The legitimate full chain enforces the narrowing (no writes).
+        let v_full = verify_credential(&full, &root_pub, NOW).unwrap();
+        assert!(!v_full.caveats.allows(&write_blog, NOW));
+
+        // WITNESS: strip block1, present the root prefix. Its leaf `cnf` (h1) is a key
+        // the stripper holds, so `verify_credential` accepts it and the caveat is GONE.
+        let stripped = verify_credential(&token, &root_pub, NOW).unwrap();
+        assert!(
+            stripped.caveats.is_empty(),
+            "WITNESS: the narrowing vanished — authority recovered"
+        );
+        assert!(
+            stripped.caveats.allows(&write_blog, NOW),
+            "WITNESS: the stripped prefix regains WRITE the chain forbade"
+        );
+        assert!(
+            !stripped.leaf_is_sealed(&root_pub),
+            "the prefix is unsealed"
+        );
+
+        // FIX: `verify_presented` refuses the truncated prefix (unsealed leaf = h1)...
+        assert!(matches!(
+            verify_presented(&token, &root_pub, NOW),
+            Err(TokenError::Unsealed(_))
+        ));
+        // ...and the full onward-delegatable chain (leaf = h2) presented without a PoP.
+        assert!(matches!(
+            verify_presented(&full, &root_pub, NOW),
+            Err(TokenError::Unsealed(_))
+        ));
+
+        // A SEALED narrowed chain (next_holder = None) verifies AND still narrows.
+        let sealed = attenuate(&token, &h1, &narrow, None, NOW).await.unwrap();
+        let vs = verify_presented(&sealed, &root_pub, NOW).expect("a sealed chain verifies");
+        assert!(vs.leaf_is_sealed(&root_pub));
+        assert_eq!(vs.leaf_cnf, None);
+        assert_eq!(vs.roles, vec![GrantedRole::global("admin")]);
+        assert!(vs.caveats.allows(
+            &Right::new(Resource::Site, Some("blog".into()), Action::Read),
+            NOW
+        ));
+        assert!(
+            !vs.caveats.allows(&write_blog, NOW),
+            "the sealed chain still forbids writes"
+        );
+
+        // A plain (non-delegatable) role token is sealed too.
+        let plain = mint(&claims(), &root).await.unwrap();
+        assert!(
+            verify_presented(&plain, &root_pub, NOW)
+                .unwrap()
+                .leaf_is_sealed(&root_pub)
+        );
+    }
+
+    /// A terminal block naming the ROOT's own key is a sealed endpoint (issuer
+    /// re-root): a client never holds the root signing key.
+    #[tokio::test]
+    async fn verify_presented_treats_a_root_keyed_leaf_as_sealed() {
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let h1 = LocalSigner::generate(TokenAlg::Es256);
+        let token =
+            delegatable_root(&root, &h1.public_key(), vec![GrantedRole::global("admin")]).await;
+        let chain = attenuate(
+            &token,
+            &h1,
+            &Caveats {
+                read_only: true,
+                ..Default::default()
+            },
+            Some(&root_pub),
+            NOW,
+        )
+        .await
+        .unwrap();
+        let v = verify_presented(&chain, &root_pub, NOW)
+            .expect("a leaf naming the root key is a sealed endpoint");
+        assert_eq!(v.leaf_cnf, Some(root_pub.to_hex()));
+        assert!(v.leaf_is_sealed(&root_pub));
+    }
+
+    // ---- 8(b): the role verifier requires its kind -------------------------
+
+    /// `verify` (the role path) accepts ONLY `br_kind == KIND_ROLE`; a join token,
+    /// and a `cluster-write` capability, are refused. The `cluster-write` kind has a
+    /// dedicated verifier that accepts it and rejects a role token (domain separation).
+    #[tokio::test]
+    async fn verify_requires_the_role_kind_and_cluster_write_has_its_own() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+
+        let role = mint(&claims(), &signer).await.unwrap();
+        assert!(verify(&role, &public, NOW).is_ok());
+
+        let join = mint_join(3600, NOW, &signer).await.unwrap();
+        assert!(matches!(
+            verify(&join, &public, NOW),
+            Err(TokenError::Claims(_))
+        ));
+
+        let cw = mint(
+            &Claims {
+                roles: vec![GrantedRole::global("cluster-write")],
+                kind: KIND_CLUSTER_WRITE.to_string(),
+                ttl_secs: Some(3600),
+                now_unix: NOW,
+            },
+            &signer,
+        )
+        .await
+        .unwrap();
+        // The role verifier refuses the cluster-write kind...
+        assert!(matches!(
+            verify(&cw, &public, NOW),
+            Err(TokenError::Claims(_))
+        ));
+        // ...its kind-checked sibling accepts it and returns the grant...
+        let v = verify_cluster_write(&cw, &public, NOW).unwrap();
+        assert!(v.roles.iter().any(|r| r.name == "cluster-write"));
+        // ...and the sibling refuses a role token (reverse domain separation).
+        assert!(matches!(
+            verify_cluster_write(&role, &public, NOW),
+            Err(TokenError::Claims(_))
+        ));
+    }
+
+    /// M1 — the CHAIN/role-gate path (`verify_credential`/`verify_presented`/
+    /// `verify_credential_unexpired`, all via `project_chain`, which feeds RBAC,
+    /// whoami, and the preview gate) must enforce the root kind too, not only
+    /// `cose::verify`. A per-node `cluster-write` capability (kind=cluster-write,
+    /// roles=[cluster-write], NO cnf ⇒ SEALED and non-expiring, root-signed) must
+    /// NOT be accepted as a role credential at those gates — C1 can't reject it
+    /// (it's sealed), so only the kind check does. **Mutation-proof:** removing the
+    /// `project_chain` kind check makes these entry points ACCEPT the capability and
+    /// disclose its role, reddening this test.
+    #[tokio::test]
+    async fn the_chain_path_refuses_a_non_role_root() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+
+        // The per-node cluster-write capability: non-role kind, sealed (no cnf),
+        // non-expiring — exactly the shape `build_mesh_write_gate` mints.
+        let cw = mint(
+            &Claims {
+                roles: vec![GrantedRole::global("cluster-write")],
+                kind: KIND_CLUSTER_WRITE.to_string(),
+                ttl_secs: None,
+                now_unix: NOW,
+            },
+            &signer,
+        )
+        .await
+        .unwrap();
+        // It is sealed (so C1's verify_presented would not reject it on sealing)...
+        assert!(
+            verify_credential(&cw, &public, NOW)
+                .err()
+                .is_some_and(|e| matches!(e, TokenError::Claims(_))),
+            "the chain path must refuse a non-role (cluster-write) root"
+        );
+        // ...yet every project_chain entry point refuses it on the kind check.
+        assert!(matches!(
+            verify_presented(&cw, &public, NOW),
+            Err(TokenError::Claims(_))
+        ));
+        assert!(matches!(
+            verify_credential_unexpired(&cw, &public),
+            Err(TokenError::Claims(_))
+        ));
+
+        // No legitimate flow breaks: a real role token still verifies through the
+        // chain path, and the mesh-write gate accepts the capability via its OWN
+        // verifier (`verify_cluster_write`, which never routes through project_chain).
+        let role = mint(&claims(), &signer).await.unwrap();
+        assert!(verify_credential(&role, &public, NOW).is_ok());
+        assert!(verify_presented(&role, &public, NOW).is_ok());
+        assert!(
+            verify_cluster_write(&cw, &public, NOW)
+                .unwrap()
+                .roles
+                .iter()
+                .any(|r| r.name == "cluster-write"),
+            "the mesh-write gate still accepts the cluster-write capability"
+        );
+    }
+
+    // ---- Ergonomics (U8–U10) at the boatramp layer -------------------------
+
+    /// (#3) A delegation block carrying an UNKNOWN caveat restriction key refuses the
+    /// whole credential with a reason, fail-closed — never a silent deny-all/drop.
+    #[tokio::test]
+    async fn an_unknown_caveat_key_refuses_the_credential_with_a_reason() {
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let h1 = LocalSigner::generate(TokenAlg::Es256);
+        let token =
+            delegatable_root(&root, &h1.public_key(), vec![GrantedRole::global("admin")]).await;
+        // Hand-craft a delegation block whose caveats map carries an unknown key.
+        let bad = CborValue::Map(vec![(
+            CborValue::Text("wormhole".into()),
+            CborValue::Bool(true),
+        )]);
+        let claims = ClaimsSetBuilder::new()
+            .cwt_id(random_cti().unwrap())
+            .text_claim(
+                CLAIM_KIND.to_string(),
+                CborValue::Text(KIND_DELEGATION.to_string()),
+            )
+            .text_claim(CLAIM_CAVEATS.to_string(), bad)
+            .build();
+        let block = sign_claims_bytes(claims, &h1).await.unwrap();
+        let mut blocks = decode_credential(&token).unwrap();
+        blocks.push(block);
+        let chain = encode_chain(blocks).unwrap();
+        let err = verify_credential(&chain, &root_pub, NOW).unwrap_err();
+        assert!(
+            matches!(&err, TokenError::Claims(m) if m.contains("unknown caveat")),
+            "an unknown caveat key must refuse with a reason, got {err:?}"
+        );
+    }
+
+    /// (#4) A deeper block that tries to EXTEND the lifetime (a looser `not_after`
+    /// than in force) narrows nothing and is reported as `Widened`, instead of being
+    /// silently absorbed. A block that further shortens is accepted.
+    #[tokio::test]
+    async fn a_block_that_extends_the_lifetime_is_reported_as_widening() {
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let h1 = LocalSigner::generate(TokenAlg::Es256);
+        let h2 = LocalSigner::generate(TokenAlg::Es256);
+        let token =
+            delegatable_root(&root, &h1.public_key(), vec![GrantedRole::global("admin")]).await;
+        let c1 = attenuate(
+            &token,
+            &h1,
+            &Caveats {
+                not_after: Some(NOW + 100),
+                ..Default::default()
+            },
+            Some(&h2.public_key()),
+            NOW,
+        )
+        .await
+        .unwrap();
+        // block2 names a LATER not_after (NOW+500): it narrows nothing → Widened.
+        let c2 = attenuate(
+            &c1,
+            &h2,
+            &Caveats {
+                not_after: Some(NOW + 500),
+                ..Default::default()
+            },
+            None,
+            NOW,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            verify_credential(&c2, &root_pub, NOW),
+            Err(TokenError::Widened(_))
+        ));
+        // Control: a block that FURTHER shortens (NOW+50) is accepted.
+        let c2b = attenuate(
+            &c1,
+            &h2,
+            &Caveats {
+                not_after: Some(NOW + 50),
+                ..Default::default()
+            },
+            None,
+            NOW,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify_credential(&c2b, &root_pub, NOW).unwrap().exp,
+            Some(NOW + 50)
+        );
+    }
+
+    /// (#2) Authenticity and expiry are separate outcomes:
+    /// `verify_credential_unexpired` returns an AUTHENTIC chain (roles + caveats
+    /// intact) past its `exp`, carrying the effective expiry, while the enforcing
+    /// `verify_credential` returns `Expired`.
+    #[tokio::test]
+    async fn unexpired_verify_returns_an_authentic_expired_chain() {
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let h1 = LocalSigner::generate(TokenAlg::Es256);
+        let token =
+            delegatable_root(&root, &h1.public_key(), vec![GrantedRole::global("admin")]).await;
+        let narrowed = attenuate(
+            &token,
+            &h1,
+            &Caveats {
+                read_only: true,
+                not_after: Some(NOW + 100),
+                ..Default::default()
+            },
+            None,
+            NOW,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            verify_credential(&narrowed, &root_pub, NOW + 500),
+            Err(TokenError::Expired)
+        ));
+        let v = verify_credential_unexpired(&narrowed, &root_pub).unwrap();
+        assert_eq!(v.roles, vec![GrantedRole::global("admin")]);
+        assert!(v.caveats.read_only);
+        assert_eq!(v.exp, Some(NOW + 100));
+        assert!(v.is_expired_at(NOW + 500));
+        assert!(!v.is_expired_at(NOW + 50));
+    }
+
+    /// (#8) A root that self-restricts (carries a caveats claim) now has it read as
+    /// the initial accumulator rather than silently ignored — fail-safe, since a
+    /// root caveat can only subtract.
+    #[tokio::test]
+    async fn a_self_restricting_root_is_honored() {
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let root_pub = root.public_key();
+        let caveats = Caveats {
+            read_only: true,
+            ..Default::default()
+        };
+        let claims = ClaimsSetBuilder::new()
+            .issued_at(Timestamp::WholeSeconds(NOW as i64))
+            .cwt_id(random_cti().unwrap())
+            .text_claim(
+                CLAIM_ROLES.to_string(),
+                roles_to_cbor(&[GrantedRole::global("admin")]),
+            )
+            .text_claim(
+                CLAIM_KIND.to_string(),
+                CborValue::Text(KIND_ROLE.to_string()),
+            )
+            .text_claim(
+                CLAIM_CAVEATS.to_string(),
+                NarrowingCaveats::to_cbor(&caveats),
+            )
+            .build();
+        let token = sign_claims(claims, &root).await.unwrap();
+        let v = verify_credential(&token, &root_pub, NOW).unwrap();
+        assert!(
+            v.caveats.read_only,
+            "a self-restricting root's caveats are honored, not ignored"
+        );
+        assert_eq!(v.roles, vec![GrantedRole::global("admin")]);
+    }
+
+    /// (#5, #6) The newest-first key-selection helpers and the foreign-type
+    /// re-exports resolve through `boatramp_core::cose`.
+    #[test]
+    fn peek_helpers_and_foreign_types_are_reexported() {
+        let _peek: fn(&str) -> Option<Vec<u8>> = crate::cose::peek_protected_kid;
+        let _peek_claims: fn(&str) -> Result<crate::cose::ClaimsSet, TokenError> =
+            crate::cose::peek_unverified_claims;
+        let _v: crate::cose::CborValue = crate::cose::CborValue::Bool(true);
+        let _c: crate::cose::ClaimsSet = ClaimsSetBuilder::new().build();
     }
 }

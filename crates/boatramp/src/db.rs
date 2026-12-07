@@ -28,6 +28,13 @@ pub enum Error {
     /// The `<name>` is not a safe URL path segment (validated client-side).
     #[error("{0}")]
     InvalidName(String),
+    /// `db drop database` was invoked without `-y/--yes`. The drop is IRREVERSIBLE, so it is
+    /// refused rather than prompted (the CLI is non-interactive).
+    #[error(
+        "dropping managed database {0:?} is IRREVERSIBLE (the database + its data are destroyed) \
+         — re-run with -y/--yes to confirm"
+    )]
+    DropNotConfirmed(String),
     /// `ensure --wait` observed the database end in a `provision_failed` readiness: a
     /// post-launch action failed. The reconcile keeps retrying, but the operator asked to
     /// wait, so this is surfaced as a non-zero exit with the server's reason.
@@ -107,6 +114,27 @@ enum DropWhat {
         /// The managed database whose server the role lives on.
         #[arg(long)]
         database: String,
+    },
+    /// HARD-DROP a managed database — the database + its role + sealed credential (Shared), or the
+    /// dedicated server workload + credential (Single). IRREVERSIBLE (no soft-delete grace window):
+    /// the explicit operator teardown, and the recovery path for a managed database ORPHANED by a
+    /// failed `project sync` or an older `project rm` (which could leave it with no CLI path to
+    /// reach it). Idempotent on an already-absent database. Requires `-y/--yes` — there is no
+    /// interactive prompt, and the server independently re-confirms the name.
+    Database {
+        /// The database binding name (defaults to the project's `default` database).
+        #[arg(default_value = "default")]
+        name: String,
+        /// Confirm the IRREVERSIBLE drop (required — there is no interactive prompt).
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+        /// Clear an UNDECLARED ORPHAN: hard-drop the derived managed database even when NO binding is
+        /// declared (a prior failed `project sync` / `project rm` left it orphaned, so the normal
+        /// drop reports it is not declared). The physical database + its `_owner`/login roles +
+        /// credentials are derived from `(project, name)` server-side (never a raw name) and dropped.
+        /// Shared-Postgres only. Idempotent on an already-absent orphan.
+        #[arg(long = "orphan")]
+        orphan: bool,
     },
 }
 
@@ -204,6 +232,16 @@ pub enum DbOutput {
         database: String,
         role_name: String,
         existed: bool,
+    },
+    /// `db drop database <name> -y` — the managed database was hard-dropped. `physical` is the
+    /// derived cluster database name the server actually dropped. `retained_roles` (on `--orphan`
+    /// only) names any per-tenant derived role the drop deliberately LEFT because it is shared with a
+    /// still-live sibling binding — a data-loss-safety fail-safe surfaced to the operator.
+    DropDatabase {
+        name: String,
+        physical: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained_roles: Vec<String>,
     },
     /// `db restart [--db <name>]` — the database was restarted; `config_applied` is
     /// whether a pending config change (e.g. a flipped `delta_capture`) was adopted in
@@ -425,6 +463,30 @@ impl crate::output::Rendered for DbOutput {
                 }
                 Ok(())
             }
+            Self::DropDatabase {
+                name,
+                physical,
+                retained_roles,
+            } => {
+                writeln!(w, "dropped managed database `{name}`")?;
+                if physical != name {
+                    writeln!(w, "  physical database: {physical}")?;
+                }
+                writeln!(
+                    w,
+                    "  this was IRREVERSIBLE — the database and its data are gone"
+                )?;
+                if !retained_roles.is_empty() {
+                    writeln!(
+                        w,
+                        "  retained {} per-tenant role(s) shared with a still-live binding (NOT \
+                         dropped, to preserve the live binding's data): {}",
+                        retained_roles.len(),
+                        retained_roles.join(", ")
+                    )?;
+                }
+                Ok(())
+            }
             Self::Restart {
                 name,
                 workload,
@@ -484,6 +546,13 @@ pub async fn run(args: DbArgs, config: &ProjectConfig) -> Result<DbOutput> {
                 validate_name(&database)?;
                 drop_user(&cp, &database, &name).await
             }
+            DropWhat::Database { name, yes, orphan } => {
+                validate_name(&name)?;
+                if !yes {
+                    return Err(Error::DropNotConfirmed(name));
+                }
+                drop_database(&cp, &name, orphan).await
+            }
         },
         DbCommand::Restart { db } => {
             validate_name(&db)?;
@@ -510,6 +579,17 @@ async fn ensure_user(
         // BYO: the operator supplied the secret, so the server mints/returns nothing — the
         // CLI renders a BYO-aware line rather than a created/already-exists one.
         byo: password_secret.is_some(),
+    })
+}
+
+/// `db drop database <name> -y [--orphan]` — hard-drop the managed database (+ roles + credential).
+/// With `orphan`, drops an UNDECLARED orphan whose binding is gone (derived server-side).
+async fn drop_database(cp: &ControlPlane, name: &str, orphan: bool) -> Result<DbOutput> {
+    let (physical, retained_roles) = cp.drop_database(name, orphan).await?;
+    Ok(DbOutput::DropDatabase {
+        name: name.to_string(),
+        physical,
+        retained_roles,
     })
 }
 
@@ -630,7 +710,11 @@ async fn ensure_database(
                     waited: true,
                 });
             }
-            "provision_failed" => {
+            // A terminal failure — stop waiting and surface the reason now. `launch_failed`
+            // (the backend `launch` Err'd, e.g. an image-pull denial) is as terminal as a
+            // `provision_failed`: polling will not clear it without an operator fix, so fail
+            // fast instead of burning the whole `--wait` budget.
+            "provision_failed" | "launch_failed" => {
                 return Err(Error::EnsureFailed {
                     name: name.to_string(),
                     reason: reason.unwrap_or_else(|| "unknown".to_string()),

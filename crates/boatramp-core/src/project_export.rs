@@ -90,6 +90,51 @@ pub fn sealed_secret_prefixes(project: ProjectRef<'_>) -> Vec<String> {
     ]
 }
 
+/// Whether `key` is a site's **system-principal activation marker**
+/// (`project/<p>/current-principal/<site>`, [`crate::deploy::keys::current_principal`]) — the record
+/// [`DeployStore::current_activator_is_system`](crate::deploy::DeployStore::current_activator_is_system)
+/// reads to decide whether a `run_as: deployer` workload runs with the node-global **System**
+/// principal (base-partition / write-global / system-signed-context).
+///
+/// This marker MUST NEVER be carried across a control-plane transport — not `project sync`'s KV
+/// stratum, nor an export/import bundle's control-plane slice. BOTH are gated **`Project·Admin`**
+/// (never node-global `System·Admin`), so writing the marker verbatim on the destination would let
+/// a tenant Project·Admin GRANT a site the System principal — either by FORGING the slice (the
+/// POST / bundle body is attacker-controlled) or by INHERITING a source site's marker — WITHOUT
+/// ever holding `System·Admin` (a privilege escalation that defeats the id-bound / fail-closed-clear
+/// activation machinery and the "never inherit a node-global authority through a per-project
+/// mapping" rule). The marker may only be (re)granted by a **dest-side `System·Admin` activation**,
+/// so every control-plane IMPORT/WRITE side strips it and the destination fails closed. Project-
+/// agnostic (matches any `project/<any>/current-principal/…`), so a single call guards a slice that
+/// a crafted bundle mislabels. `current/` and `history/` still carry — zero data-plane fidelity
+/// lost.
+#[must_use]
+pub fn is_system_principal_marker_key(key: &str) -> bool {
+    let mut seg = key.split('/');
+    seg.next() == Some("project")
+        && seg.next().is_some() // the <project> segment
+        && seg.next() == Some("current-principal")
+}
+
+/// Strip every [`is_system_principal_marker_key`] entry from a re-keyed, already-tenancy-enforced
+/// control-plane KV slice IN PLACE, returning the removed keys (for an audit note). The fail-closed
+/// neutralization every control-plane carry applies on its DEST/IMPORT side (`project sync`'s dest
+/// write + the `project import` full-slice and delta-upsert arms) so the system-activation marker
+/// can never cross a `Project·Admin` seam. Leaving a DELTA *tombstone* that deletes the marker is
+/// safe (it only ever CLEARS authority), so this is applied to upserts, never to tombstones.
+pub fn strip_system_principal_markers(entries: &mut Vec<crate::kv::KvDumpEntry>) -> Vec<String> {
+    let mut removed = Vec::new();
+    entries.retain(|e| {
+        if is_system_principal_marker_key(&e.key) {
+            removed.push(e.key.clone());
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
+
 /// Scope a whole-store KV scan down to the keys a single `project` owns — the C1 cross-tenant
 /// isolation filter applied to the exported control-plane slice. Keeps ONLY [`project_owns_key`]
 /// matches plus the content-addressed site-config bodies (`siteconfig/<hash>`) this project's own
@@ -223,13 +268,139 @@ pub fn enforce_target_scoped_kv(
     Ok(())
 }
 
+/// What a project bundle CARRIES — its control-plane SCOPE. The FIRST of the two orthogonal
+/// concepts the old overloaded `data_only` flag conflated (the other is [`ManagedRestore`]): whether
+/// the bundle includes the control-plane KV slice (RBAC, routing, personas, sealed secrets) + the
+/// identity container, or only the application data plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundleScope {
+    /// Application data ONLY: pg/mysql rows + libsql + blobs. EXCLUDES the control-plane KV slice
+    /// and identity reseal. (The old `data_only = true`.)
+    DataPlane,
+    /// EVERYTHING: the data plane PLUS the control-plane KV slice (and, with `--include-identity`,
+    /// the identity transport container). (The old `data_only = false` — the default.)
+    #[default]
+    Full,
+}
+
+impl BundleScope {
+    /// Whether this scope carries the control-plane KV slice + identity reseal (`Full`).
+    #[must_use]
+    pub fn carries_control_plane(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// The legacy wire bool: `data_only == true` ⟺ [`DataPlane`](Self::DataPlane).
+    #[must_use]
+    pub fn is_data_only(self) -> bool {
+        matches!(self, Self::DataPlane)
+    }
+
+    /// Recover the scope from the legacy `data_only` wire bool.
+    #[must_use]
+    pub fn from_data_only(data_only: bool) -> Self {
+        if data_only {
+            Self::DataPlane
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// How a MANAGED engine member (managed pg / mysql) is DUMPED and RESTORED. The SECOND of the two
+/// orthogonal concepts the old `data_only` flag conflated (the other is [`BundleScope`]). This is
+/// the RESTORE-MODE axis, INDEPENDENT of [`BundleScope`]: a `DataPlane` bundle can still be restored
+/// via the safe shadow+swap, which is exactly what `project sync` needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedRestore {
+    /// A schema-less `--data-only` dump, applied DIRECTLY onto the target's existing live schema.
+    /// For a MANAGED binding this is REFUSED on import — an overlay onto a live schema has no atomic
+    /// shadow and would run the untrusted dump as the bootstrap superuser (RCE risk). Valid only for
+    /// an EXTERNAL (bring-your-own-URL) binding, where the operator owns the server + credential.
+    /// (The managed dump-mode the old `data_only = true` implied.)
+    Overlay,
+    /// A FULL (schema+data) dump → provision + the atomic NON-superuser shadow+swap: the untrusted
+    /// dump is applied ONLY as an ephemeral NOSUPERUSER role into a fresh shadow db, then the verified
+    /// shadow is atomically swapped into the self-provisioned target (the bootstrap superuser never
+    /// applies a byte of it, and a lying bundle can at worst fail / empty-restore — never RCE). The
+    /// SAFE managed path, and the default. (The managed dump-mode the old `data_only = false` implied.)
+    #[default]
+    ShadowSwap,
+}
+
+impl ManagedRestore {
+    /// Whether the managed dump is a schema-less `--data-only` overlay (vs a full shadow+swap dump) —
+    /// i.e. the `--data-only` toggle passed to `pg_dump` / `pg_restore` / `mysqldump`.
+    #[must_use]
+    pub fn is_overlay(self) -> bool {
+        matches!(self, Self::Overlay)
+    }
+
+    /// The stable wire/CLI token (`overlay` / `shadow-swap`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::ShadowSwap => "shadow-swap",
+        }
+    }
+
+    /// Parse the wire/CLI token, fail-closed (an unknown token is `None`, never a silent default).
+    /// Accepts the `shadow_swap` underscore spelling for a forgiving query-param surface.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim() {
+            "overlay" => Some(Self::Overlay),
+            "shadow-swap" | "shadow_swap" => Some(Self::ShadowSwap),
+            _ => None,
+        }
+    }
+}
+
+/// The bundle HEAD's two orthogonal descriptors, carried together: the control-plane [`BundleScope`]
+/// and the managed-member [`ManagedRestore`] mode. Recorded in the bundle MANIFEST and surfaced to
+/// the import driver before any member. `From<bool>` reproduces the pre-split coupling (the single
+/// `data_only` flag) so a legacy caller / an old bundle with no `managed_restore` field maps through
+/// UNCHANGED: `true → DataPlane + Overlay`, `false → Full + ShadowSwap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleHead {
+    /// What the bundle carries (control-plane scope).
+    pub scope: BundleScope,
+    /// How managed engine members are dumped + restored.
+    pub managed_restore: ManagedRestore,
+}
+
+impl From<bool> for BundleHead {
+    fn from(data_only: bool) -> Self {
+        Self {
+            scope: BundleScope::from_data_only(data_only),
+            managed_restore: if data_only {
+                ManagedRestore::Overlay
+            } else {
+                ManagedRestore::ShadowSwap
+            },
+        }
+    }
+}
+
 /// Flags for an export. `Debug` is implemented by hand to **redact** the transport key so
 /// it can never reach a log line.
 #[derive(Clone, Default)]
 pub struct ExportOptions {
-    /// App-data-only bundle (pg/mysql rows + libsql + blobs); EXCLUDES the control-plane KV
-    /// slice and identity. Mutually exclusive with `include_identity`.
-    pub data_only: bool,
+    /// The control-plane SCOPE of the bundle ([`BundleScope`]): `DataPlane` (app data only —
+    /// pg/mysql rows + libsql + blobs, no control-plane KV / identity) vs `Full` (everything).
+    /// This is the SCOPE half of the old overloaded `data_only` flag. `DataPlane` is mutually
+    /// exclusive with `include_identity`.
+    pub scope: BundleScope,
+    /// How MANAGED engine members are dumped + restored ([`ManagedRestore`]): `ShadowSwap` (the
+    /// default + safe path) dumps FULL and restores via the atomic non-superuser shadow+swap;
+    /// `Overlay` dumps a schema-less `--data-only` for a direct apply (refused for a managed binding
+    /// on import). ORTHOGONAL to `scope` — a `DataPlane` + `ShadowSwap` bundle is exactly what
+    /// `project sync` requests to land a managed DB's data safely. This is the managed-dump-mode half
+    /// of the old overloaded `data_only` flag.
+    pub managed_restore: ManagedRestore,
     /// Also stage the identity transport container (the project KEK, passphrase-wrapped) so
     /// an `--identity adopt` recovery can unseal the KV slice's sealed secrets. Requires
     /// `transport_key` and a local KEK envelope (refused for Vault / none). Default OFF —
@@ -247,10 +418,23 @@ pub struct ExportOptions {
     pub delta: Option<crate::project_delta::DeltaRequest>,
 }
 
+impl ExportOptions {
+    /// The two orthogonal bundle-head descriptors this export produces — the [`BundleScope`] +
+    /// [`ManagedRestore`] the MANIFEST records and the import reads back.
+    #[must_use]
+    pub fn head(&self) -> BundleHead {
+        BundleHead {
+            scope: self.scope,
+            managed_restore: self.managed_restore,
+        }
+    }
+}
+
 impl std::fmt::Debug for ExportOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExportOptions")
-            .field("data_only", &self.data_only)
+            .field("scope", &self.scope)
+            .field("managed_restore", &self.managed_restore)
             .field("include_identity", &self.include_identity)
             .field(
                 "transport_key",
@@ -489,6 +673,37 @@ pub struct ImportOptions {
     /// spool) and SKIP every other member (blobs not listed + all non-blob members). Built from a
     /// skip MANIFEST (`--only-blobs`). `None` ⇒ restore everything (the normal path).
     pub only_blobs: Option<std::collections::BTreeSet<String>>,
+    /// The managed-restore MODE the CALLER requested of the source (`project sync` / a clone sets
+    /// `ShadowSwap`). Used ONLY to sharpen the error when a managed member arrives as a LEGACY Overlay
+    /// head despite the request: that is a SOURCE VERSION SKEW (a pre-v0.59.1 source silently dropped
+    /// the `managed_restore` signal and emitted a schema-less Overlay), so the refusal names the skew
+    /// explicitly instead of the generic data-only-overlay RCE message. `None` ⇒ no expectation (the
+    /// generic refusal stands — e.g. a deliberate `project import` of a data-only bundle). NEVER
+    /// relaxes the guard: a managed Overlay is refused either way; this only changes the MESSAGE.
+    pub expected_managed_restore: Option<ManagedRestore>,
+    /// DATA-PLANE-ONLY CLAMP: apply the MANAGED-DB + blob + libsql members of a FULL bundle but SKIP
+    /// the control-plane KV slice (and its delta) entirely, even though the bundle head says `Full`.
+    /// `project sync` sets this on the ABSENT-dest FULL-bundle path so the managed-DB DATA lands
+    /// source-version-independently (a full bundle's schema → the safe shadow+swap, understood by any
+    /// source version) WITHOUT carrying the source's control-plane slice — whose DOMAIN layer
+    /// (`domainverify`/`alias`/the `SiteConfig.domains` field) would otherwise LAND on the fresh
+    /// target, silently ignoring `--exclude-domains` and breaking the `--identity fresh` guarantee
+    /// that domain proofs are re-earned, not carried (construens acceptance bar D). The control plane
+    /// is instead carried by sync's SELECTIVE `carry_kv_stratum` (which honours `--exclude-domains`,
+    /// drops `domainverify`/`alias`, and rewrites the `domains` field under `--identity fresh`).
+    /// Default `false` ⇒ a Full bundle imports its control-plane slice as before. NEVER relaxes a
+    /// guard — it only SKIPS a member; the managed-overlay RCE guard and the fresh-identity drop are
+    /// unaffected (with the slice skipped there is nothing source-sealed to drop).
+    pub skip_control_plane_kv: bool,
+    /// `project sync --drop-soft-deleted`: when the managed-DB sidecar restore SELF-HEALS a
+    /// prior-failed sync TANGLE (a Shared-Postgres tenant whose derived roles still own stray
+    /// orphan/tombstone/non-DB objects), additionally DROP the `__deleted_` grace TOMBSTONE(s) the
+    /// heal would otherwise PRESERVE. Default `false` ⇒ the heal PRESERVES each tombstone (reassigns
+    /// it from the derived role to the stable superuser so the role can drop cleanly while the
+    /// grace-recoverable data survives); `true` is the operator's deliberate opt-in to DESTROY the
+    /// soft-deleted data. DATA-LOSS-sensitive. Scoped to the self-heal path — it NEVER destroys a
+    /// tombstone on a healthy (un-tangled) sync, where the heal does not fire at all.
+    pub drop_soft_deleted: bool,
 }
 
 impl std::fmt::Debug for ImportOptions {
@@ -510,6 +725,9 @@ impl std::fmt::Debug for ImportOptions {
                     .as_ref()
                     .map(std::collections::BTreeSet::len),
             )
+            .field("expected_managed_restore", &self.expected_managed_restore)
+            .field("skip_control_plane_kv", &self.skip_control_plane_kv)
+            .field("drop_soft_deleted", &self.drop_soft_deleted)
             .finish()
     }
 }
@@ -1180,5 +1398,54 @@ mod tests {
                 _ => panic!("event variant changed across the round-trip"),
             }
         }
+    }
+
+    /// The system-principal marker predicate recognises `project/<p>/current-principal/<site>` for
+    /// ANY project (so a crafted/mis-labelled slice is caught) and nothing else — not the sibling
+    /// `current/` deploy pointer, not `history/`, not a secret.
+    #[test]
+    fn is_system_principal_marker_key_matches_only_current_principal() {
+        assert!(is_system_principal_marker_key(
+            "project/acme/current-principal/web"
+        ));
+        assert!(is_system_principal_marker_key(
+            "project/globex/current-principal/shop"
+        ));
+        // NOT the deploy pointer or history list (these DO still carry).
+        assert!(!is_system_principal_marker_key("project/acme/current/web"));
+        assert!(!is_system_principal_marker_key("project/acme/history/web"));
+        assert!(!is_system_principal_marker_key(
+            "project/acme/config/tenancy"
+        ));
+        assert!(!is_system_principal_marker_key(
+            "project/acme/secret/current-principal"
+        ));
+    }
+
+    /// `strip_system_principal_markers` removes exactly the marker entries IN PLACE and reports
+    /// them, leaving `current/` + `history/` (and everything else) untouched — the fail-closed
+    /// neutralization every control-plane IMPORT/WRITE side applies so a `Project·Admin` seam can
+    /// never GRANT a site the System principal.
+    #[test]
+    fn strip_system_principal_markers_drops_only_the_marker() {
+        let mut entries = vec![
+            e("project/acme/current/web", b"deploy-1"),
+            e("project/acme/current-principal/web", b"system:deploy-1"),
+            e("project/acme/history/web", b"[]"),
+            e("project/acme/current-principal/shop", b"system:deploy-9"),
+        ];
+        let removed = strip_system_principal_markers(&mut entries);
+        assert_eq!(
+            removed,
+            vec![
+                "project/acme/current-principal/web".to_string(),
+                "project/acme/current-principal/shop".to_string(),
+            ]
+        );
+        let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["project/acme/current/web", "project/acme/history/web"]
+        );
     }
 }

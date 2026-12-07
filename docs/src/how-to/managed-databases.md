@@ -62,7 +62,7 @@ additive — an absent `databases:` still parses (no version bump, no migration)
 | `tenant` | `single` (dedicated) or `shared` (one server, per-tenant isolation). |
 | `tenant_scope` | `project` or `site` — the granularity a shared server isolates by. |
 | `read_only` | Provision a read-only binding. |
-| `rls_session` / `tenant_guc` / `session_guc` / `tenant_all_marker` | Row-level-security / session knobs for tenant isolation. |
+| `rls_session` / `tenant_guc` / `session_guc` / `tenant_all_marker` | Row-level-security / session knobs for tenant isolation. On a **superuser-owned cell** (a `tenant: single` Postgres binding, or the reserved `Shared` + default tenant), `rls_session: true` also opts into serving the runtime as a **non-superuser app role** (instead of the bootstrap superuser, which bypasses RLS) — see [the SQL binding how-to](./handler-binding-sql.md#non-superuser-rls-on-a-superuser-owned-cell--rls_session-on-tenant-single-or-shared--default). |
 | `pool_max` / `connect_timeout_secs` / `startup_grace_secs` | Connection knobs — each **capped** to an operator ceiling. |
 | `delta_capture` | Opt a **dedicated** Postgres/MySQL database into true **row-delta export** (logical WAL / binlog). Default `false`. Flips a start-only server setting, so it takes effect only after a restart (below). See [Incremental & true-delta export](./delta-export.md). |
 | `restart_policy` | How a restart-requiring config change (e.g. flipping `delta_capture`) is applied: `manual` (default — stage it, mark the DB **pending restart**) or `auto` (apply + restart on the next `apply`). |
@@ -138,8 +138,8 @@ database config's `readiness_gate` (`answerability` / `routing` / `migration`).
 
 A script or migration tool that would rather poll a plain HTTP endpoint than shell out
 to the CLI can use `GET /api/sql/:db/status` instead — the same readiness vocabulary
-(`pending`/`starting`/`service_ready`/`provisioned`/`provision_failed`), covering
-either a declared (`db declare`) or node-static binding from one place, with a
+(`pending`/`starting`/`service_ready`/`provisioned`/`provision_failed`/`launch_failed`),
+covering either a declared (`db declare`) or node-static binding from one place, with a
 `retry_after_secs` hint on any not-yet-usable state. See [Managed SQL
 (operator)](../reference/api.md#managed-sql-operator).
 
@@ -196,7 +196,15 @@ role name is per-tenant-qualified, so the same `<user>` in two tenants can't col
 These are `Project·Admin`.
 
 To declare, change, or tear down a database itself, edit the manifest and `apply` (or
-use the imperative teardown verb) — not this command.
+use the imperative teardown verb `boatramp db drop database <name> -y`, with `--orphan`
+for an undeclared orphan left by a prior failed sync/`rm`) — not this command.
+
+Dropping a **dedicated (`tenant: single`)** database — the explicit `db drop database`,
+and the project/site delete that tears a tenant down — also **reclaims its data volume**
+along with the sealed credential (a restart/reconcile/heal never does — those re-attach the
+same volume). So a later same-name re-provision mints a fresh credential and initializes a
+clean volume rather than silently re-attaching the dropped database's stale,
+old-credential data (which would fail authentication).
 
 ### Restart a managed database (and apply a pending config change)
 
@@ -230,6 +238,22 @@ Restart is for a **dedicated (`tenant: single`), project-scoped** managed databa
 shared-tenant server (it hosts other tenants) or a site-scoped binding (no single workload) is
 out of scope and refused with a clear message, and a bring-your-own-URL database is not
 boatramp's to restart. The restart API is `POST /api/databases/{name}/restart`, `Project·Admin`.
+
+### Adopt `rls_session` on a database that already exists
+
+Turning `rls_session` **on** for a managed Postgres that was **already provisioned without it**
+(a database first created under an earlier manifest, then re-`apply`d with `rls_session: true`)
+is adopted **automatically on the next reconcile** — no restart, and no manual step. Unlike
+`delta_capture`, flipping `rls_session` does not change how the container starts, so the database
+is **never relaunched**: the reconcile instead detects that the non-superuser app role the opt-in
+requires (see [the SQL binding how-to](./handler-binding-sql.md#non-superuser-rls-on-a-superuser-owned-cell--rls_session-on-tenant-single-or-shared--default))
+has not been created yet and **creates it in place** on the existing database — connecting as the
+bootstrap superuser, on the **same data volume**, touching neither your data nor the base
+credential. Serving switches to that app role once it exists (until then the binding **fails
+closed** rather than silently serving as the RLS-bypassing superuser). You do **not** need
+`boatramp db restart` for an `rls_session` flip; just `apply` and let the DB reconcile. (Turning
+`rls_session` **off** again similarly needs no restart — the binding simply resolves back to the
+superuser identity; the app role is left in place, harmless.)
 
 ## How the declaration merges with node config
 

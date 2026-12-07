@@ -54,6 +54,14 @@ pub use bindings::blob_upload::{
 #[cfg(feature = "engine")]
 #[doc(hidden)]
 pub use bindings::blobstore::read_object_through_guest_binding;
+// Compute blob-shim gate helpers: the FULL guest `wasi:blobstore` container handoff
+// (`get-container` → `has-object` → `get-data`, which PROBES the container MARKER), and the
+// authoritative MARKER string itself so the shim's duplicated copy can be cross-checked. `MARKER`
+// is re-exported (rather than imported into the shim) because `boatramp-handlers` is an OPTIONAL
+// dependency of the shim's crate, while the shim's PUT marker-ensure compiles unconditionally.
+#[cfg(feature = "engine")]
+#[doc(hidden)]
+pub use bindings::blobstore::{MARKER as CONTAINER_MARKER, read_object_through_guest_container};
 // PLAN-compute-bindings kv-shim gate helper: read a value back through the REAL guest
 // `wasi:keyvalue` read-path (proves the compute kv-shim's writes are guest-readable at the SAME
 // key). The keyvalue analogue of `read_object_through_guest_binding`. `#[doc(hidden)]` — for the
@@ -72,12 +80,19 @@ pub use bindings::capability::{CapabilityBinding, CapabilityMinter};
 #[cfg(feature = "dns-publish")]
 pub use bindings::dns_publish::{
     DnsPublishAuditEntry, DnsPublishAuditSink, DnsPublishBinding, DnsPublishOp, DnsPublishOutcome,
-    TracingDnsPublishSink,
+    RuntimeDnsProviderFactory, RuntimeDnsProviderKind, RuntimeDnsRegistry, TracingDnsPublishSink,
 };
 /// The host-side DNS resolver capability (mailroom cap-req #20): the injected [`DnsResolver`] backend
 /// (implemented in boatramp-server with hickory) + its host-facing value types.
 #[cfg(feature = "tcp-egress")]
 pub use bindings::dns_resolve::{DnsResolveBinding, DnsResolveError, DnsResolver, MxRecord};
+/// The host-side egress SELF-REGISTER capability (PLAN-egress-runtime-authz #12, Surface 2): the
+/// injected [`EgressRegisterWriter`] backend (implemented in boatramp-server over the deploy store) +
+/// its host-facing binding/error types.
+#[cfg(feature = "egress-register")]
+pub use bindings::egress_register::{
+    EgressRegisterBinding, EgressRegisterHost, EgressRegisterWriteError, EgressRegisterWriter,
+};
 #[cfg(feature = "email")]
 pub use bindings::email::{EmailSpool, LettreBackend, OutboundEmail, SmtpBackend};
 #[cfg(feature = "graphql")]
@@ -98,6 +113,10 @@ pub use bindings::messaging_stats::{
 };
 #[cfg(feature = "migrate")]
 pub use bindings::migrate::MigrateBinding;
+/// The durable RUN capability seam (PLAN-run-streaming P1): the `RunStore` the server implements over
+/// the v0.74 consumer-delivery core, its error, and the live attach-stream handle the binding drives.
+#[cfg(feature = "run-streaming")]
+pub use bindings::run::{RunAttachStream, RunBinding, RunStore, RunStoreError};
 #[cfg(feature = "session")]
 pub use bindings::session::{
     PromoteError, PromoteRequest, PromoteTls, SessionBinding, SessionController, SessionError,
@@ -124,8 +143,8 @@ pub use engine::SessionBatch;
 #[cfg(feature = "engine")]
 pub use engine::{
     DEFAULT_DNS_RESOLVE_BUDGET, DEFAULT_PROMOTED_SPLICE_CAP, GuestDnsPublishNs, HandlerEngine,
-    HandlerError, Lane, Limits, MAX_CONSUMER_ERROR_LEN, ServeTiming, build_engine,
-    build_engine_pooling, empty_body,
+    HandlerError, HostInterfaces, HostState, Lane, Limits, MAX_CONSUMER_ERROR_LEN, ServeTiming,
+    build_engine, build_engine_pooling, empty_body,
 };
 #[cfg(feature = "engine")]
 pub use instance_stats::{
@@ -135,6 +154,11 @@ pub use instance_stats::{
 pub use logging::{LogSink, LogStream};
 #[cfg(feature = "sql")]
 pub use tenant::{Axis as TenantAxis, HostTenancy, ScopeFact, TenantDenied};
+/// Re-exported for the host-world lane (U7): `call_export` takes and returns `wasmtime`'s component
+/// [`Val`], so an embedder can name it as `boatramp_handlers::Val` without an explicit `wasmtime` dep
+/// line of its own.
+#[cfg(feature = "engine")]
+pub use wasmtime::component::Val;
 
 /// Contract-evolution invariants checked against the host WIT text itself, so a
 /// mistake in `wit/world.wit` fails a fast unit test rather than a deployed guest.

@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 
 use boatramp_core::compute::{
-    BindingKind, ComputeBinding, ComputeSpec, IsolationRequirement, PlacementConstraints,
-    RestartPolicy, RootSource,
+    BindingKind, ComputeBinding, ComputeSpec, EphemeralMount, IsolationRequirement,
+    PlacementConstraints, PullPolicy as SpecPullPolicy, RestartPolicy, RootSource,
 };
 use clap::Subcommand;
 use serde::Serialize;
@@ -108,7 +108,12 @@ enum ComputeCommand {
         /// Guest memory (MiB).
         #[arg(long, default_value_t = 256)]
         mem_mib: u32,
-        /// In-guest TCP port the app listens on.
+        /// In-guest TCP port the app listens on, which the gateway routes to. Use
+        /// **`--port 0`** for a workload with **no ingress** — a pure bus consumer / worker
+        /// that listens on no port: boatramp publishes no host port and the gateway never
+        /// routes to it. (There is no separate `--worker`/`--no-ingress` flag; `0` is the
+        /// no-ingress value.) The docker health probe is container-run-state, not a port
+        /// check, so a no-port consumer still reports healthy while its process is up.
         #[arg(long)]
         port: u16,
         /// Desired replica count.
@@ -149,6 +154,17 @@ enum ComputeCommand {
         /// volume — no added capabilities. Honored under any posture.
         #[arg(long)]
         user: Option<String>,
+        /// Declare an **ephemeral writable mount** (repeatable): `<path>[:<size_mib>]`, e.g.
+        /// `--mount /cache` or `--mount /cache:256`. A per-workload, size-capped `tmpfs` at
+        /// `<path>`, set up fresh per replica and reclaimed on stop (never persisted — the
+        /// cheap scratch/cache counterpart to a persistent volume). This is the multi-tenant-SAFE
+        /// way to get a writable path on the hardened read-only root (unlike `--writable-root`,
+        /// which is honored only single-tenant). Size defaults to 64 MiB and is capped at 8 GiB;
+        /// the path must be absolute, distinct, and not a reserved mount (`/`, `/proc`, `/sys`,
+        /// `/dev`, `/tmp`, `/run`). Container backends honor any path; on a micro-VM the mount
+        /// point must already exist in the image (best-effort).
+        #[arg(long = "mount")]
+        mount: Vec<String>,
         /// Isolation the workload requires (`trusted` allows containers;
         /// `untrusted` forces a microVM / managed platform).
         #[arg(long, value_enum, default_value_t = Isolation::Trusted)]
@@ -156,19 +172,26 @@ enum ComputeCommand {
         /// Allowed region (repeatable; empty = any).
         #[arg(long = "region")]
         regions: Vec<String>,
-        /// Managed binding the workload depends on, `<kind>[:<name>]` (repeatable):
+        /// Managed binding the workload depends on, `<kind>[:<name>][@<site>]` (repeatable):
         /// `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds
-        /// the site key/value store, `kv:cache` one named bucket; `blob` binds the site blob
-        /// store, `blob:assets` one named container; `messaging` binds the project bus — BOTH
-        /// halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one topic. The
-        /// endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` /
+        /// the site key/value store, `kv:cache` one named bucket; `blob` binds the workload's
+        /// private blob store, `blob:assets` one named container; `messaging` binds the project
+        /// bus — BOTH halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one
+        /// topic. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` /
         /// `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). NOTE: a bare
-        /// `kv`/`blob` (no `:<name>`) is SITE-WIDE — the workload can read/write EVERY
-        /// bucket/container in its site's `hkv{,blob}/{site}/` space; use `kv:<name>` /
-        /// `blob:<name>` to confine it. Likewise a bare `messaging` is PROJECT-BUS-WIDE (any
-        /// topic under `{project}/bus/`, for both publish and claim); use `messaging:<topic>`
-        /// to confine it to one topic. `invoke` (compute→function) is declared only — no
-        /// shim resolver yet, so it parses but injects no env (Phase 3).
+        /// `kv`/`blob` (no `:<name>`) is NAMESPACE-WIDE — the workload can read/write EVERY
+        /// bucket/container in that namespace; use `kv:<name>` / `blob:<name>` to confine it.
+        /// Likewise a bare `messaging` is PROJECT-BUS-WIDE (any topic under `{project}/bus/`, for
+        /// both publish and claim); use `messaging:<topic>` to confine it to one topic. `invoke`
+        /// (compute→function) is declared only — no shim resolver yet, so it parses but injects no
+        /// env (Phase 3). BLOB NAMESPACE: by default a `blob` binding resolves to the workload's
+        /// OWN PRIVATE namespace `hblob/{project}/_compute/{workload}/…`, disjoint from every
+        /// site's blob tape (a workload named like a site NO LONGER shares that site's blobs — the
+        /// pre-v0.73.0 name-match convention is dropped). To deliberately SHARE a site's blob tape,
+        /// append `@<site>`: `blob@blog` (whole site tape) or `blob:assets@blog` (one container),
+        /// which resolves to `hblob/{project}/blog/…` — the EXACT objects a `wasi:blobstore`
+        /// handler for that site sees. The site must exist in THIS workload's project and you must
+        /// hold its blob-write right; `@<site>` is valid only on a `blob` binding.
         #[arg(long = "bind")]
         bind: Vec<String>,
         /// Name of a **sealed registry pull credential** in THIS project's secret store
@@ -180,6 +203,62 @@ enum ComputeCommand {
         /// registry host).
         #[arg(long = "pull-secret")]
         pull_secret: Option<String>,
+        /// How the backend obtains the `--image` before launch (the opaque-compute analogue
+        /// of Kubernetes' `imagePullPolicy`). `always` (the default) RE-PULLS from the
+        /// registry every launch — the safe posture, since a node's local image store is
+        /// SHARED across tenants, so a mutable `name:tag` there is ambient, poisonable state.
+        /// `if-not-present` reuses a locally-present image (a `docker load`'d / `k3d image
+        /// import`'d image, or a cached pull) and pulls only when it is absent; `never`
+        /// requires it present already (a fully air-gapped node) and fails if absent. Reuse
+        /// is SOUND only for a digest-pinned reference (`repo@sha256:…`, an immutable
+        /// manifest); with a mutable `name:tag`, `if-not-present`/`never` are accepted but
+        /// WARN, because the shared store could hold another tenant's (or a stale) image
+        /// under that tag — pin by digest. Ignored for a `--tar`/`--rootfs` source (staged
+        /// from the blob store, never pulled).
+        #[arg(long = "pull-policy", value_enum, default_value_t = PullPolicy::Always)]
+        pull_policy: PullPolicy,
+        /// SOFT backend preference (`vmm`/`container`/`docker`/`cloudflare`/`kubernetes`):
+        /// among the operator-permitted + isolation-sufficient backends, prefer this one;
+        /// if it is not eligible, placement falls back to the next preference tier. Never
+        /// widens the operator bounds. Mutually exclusive with `--require-backend`.
+        #[arg(long = "prefer-backend", group = "backend_choice")]
+        prefer_backend: Option<String>,
+        /// HARD backend requirement: the workload must run on exactly this backend. If it is
+        /// not in the operator-permitted + isolation-sufficient eligible set, the workload
+        /// gets a LEGIBLE no-placement (it is never an escape out of the operator bounds or
+        /// the isolation posture). Mutually exclusive with `--prefer-backend`.
+        #[arg(long = "require-backend", group = "backend_choice")]
+        require_backend: Option<String>,
+        /// PRIORITY CLASS (`system`/`standard`/`spot`) — the operator-owned cross-tenant TIER.
+        /// Omit for the operator default (`standard`). A project may only request a class at or
+        /// below its ceiling (default `standard`, so `system` is operator-reserved); a higher
+        /// request is REFUSED, naming the allowed max. Stored on the mutable workload (a cheap
+        /// pointer update — NEVER reminted into the content-addressed spec), so re-prioritizing
+        /// never stops/relaunches a replica.
+        #[arg(long = "priority-class")]
+        priority_class: Option<String>,
+        /// PRIORITY RANK (signed) — the tenant-owned axis that orders your OWN workloads only
+        /// (higher wins). It can NEVER leapfrog another project (the global order is
+        /// tier → project → rank), so it is safe for a tenant to set freely. Default 0. Omitting
+        /// ALL of `--priority-class`/`--priority-rank`/`--min-available` PRESERVES the workload's
+        /// current priority (a spec/replica change never resets it); passing any one sets the
+        /// priority (an unset axis among them takes its default).
+        #[arg(long = "priority-rank", allow_negative_numbers = true)]
+        priority_rank: Option<i32>,
+        /// MIN-AVAILABLE floor — the minimum running replicas preemption must leave this
+        /// workload (the PodDisruptionBudget-equivalent). Omit for the class default (`spot`→0,
+        /// `standard`/`system`→protected at the full replica count). A HARD floor to a same-tier
+        /// preemptor; ADVISORY to a strictly-higher operator tier.
+        #[arg(long = "min-available")]
+        min_available: Option<u32>,
+        /// DRY-RUN: preview the preemption BLAST RADIUS of this priority (which replicas it would
+        /// evict, and the capacity it would free) WITHOUT applying anything. Your OWN project's
+        /// replicas are named; cross-project impact is ALWAYS reported as aggregate counts + freed
+        /// capacity, never naming another tenant's workloads (the server redacts it the same way
+        /// for every viewer). Combine with the priority flags to preview a bump before committing
+        /// it.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
     /// Build an ext4 rootfs from an OCI image, upload it, and set the workload.
     /// Needs the `e2fsprogs` `mke2fs` tool on this host.
@@ -196,7 +275,9 @@ enum ComputeCommand {
         /// Size of the ext4 rootfs image (MiB).
         #[arg(long, default_value_t = 1024)]
         size_mib: u64,
-        /// In-guest TCP port the app listens on.
+        /// In-guest TCP port the app listens on, which the gateway routes to. Use
+        /// `--port 0` for a no-ingress worker (a pure bus consumer with no listener): no
+        /// host port is published and the gateway never routes to it.
         #[arg(long)]
         port: u16,
         /// Virtual CPUs.
@@ -244,7 +325,7 @@ enum ComputeCommand {
         /// Allowed region (repeatable).
         #[arg(long = "region")]
         regions: Vec<String>,
-        /// Managed binding, `<kind>[:<name>]` (repeatable) — see `compute set --bind`.
+        /// Managed binding, `<kind>[:<name>][@<site>]` (repeatable) — see `compute set --bind`.
         #[arg(long = "bind")]
         bind: Vec<String>,
     },
@@ -318,11 +399,19 @@ enum ComputeCommand {
     /// Show observed per-replica runtime state — the reconcile plane's X-ray: stored
     /// health, lifecycle phase, assigned IP:port, age vs startup grace, backend. This
     /// is the record the endpoint resolver reads, so `HEALTHY=false` on a `running`,
-    /// endpoint-bearing replica is the "reachable but not served" signature. Node-global
-    /// (every tenant on the node); admin-scoped.
+    /// endpoint-bearing replica is the "reachable but not served" signature.
+    /// Project-scoped under `--project` (polls the tenant's OWN workloads; project_admin);
+    /// node-global across every tenant without it (System·Admin).
     Status {
         /// Show only this workload's replicas (default: every workload).
         workload: Option<String>,
+    },
+    /// Show one workload's PREEMPTION events — the durable, attributed eviction timeline (which
+    /// replicas were evicted, and by whom). A tenant view aggregates a cross-tenant preemptor's
+    /// identity ("a higher-priority workload"); the operator (node-global) view names it.
+    Events {
+        /// Workload name.
+        workload: String,
     },
     /// Force one replica's stored health flag — the escape hatch when a recovered
     /// replica is stuck `healthy=false` and the endpoint resolver therefore won't serve
@@ -377,6 +466,13 @@ enum ComputeCommand {
     /// is sealed server-side and is never echoed back.
     #[command(subcommand)]
     RegistryAuth(RegistryAuthCommand),
+    /// Manage the **per-project operator backend policy** (v0.67.0): the allow/forbid/prefer
+    /// backend triple composed (operator-first) with the node `[compute.policy]` at
+    /// placement. NODE-GLOBAL operator authority (System·Admin) — a tenant cannot set its own
+    /// backend policy. The policy only ever NARROWS placement within the node bound; it can
+    /// never re-admit a node-forbidden backend nor relax the isolation posture.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
     /// Reap stuck ORPHANED compute replicas — a replica with NO desired workload AND no
     /// live container that the reconcile plane ignores (it converges only against desired
     /// workloads). DESTRUCTIVE + node-global; admin-scoped. **Dry-run by default**: it
@@ -401,6 +497,50 @@ enum ComputeCommand {
         /// target (the no-desired-workload + container-gone checks are the real guarantee).
         #[arg(long)]
         grace_secs: Option<u64>,
+    },
+}
+
+/// `boatramp compute policy …` — set / show / clear a project's operator backend policy
+/// (System·Admin, node-global). The triple is `allow` (only these backends) / `forbid`
+/// (never these) / `prefer` (soft default among eligible); composed with the node policy
+/// operator-first (intersect allow, union forbid).
+#[derive(Debug, clap::Subcommand)]
+enum PolicyCommand {
+    /// Set (replace) the project's backend policy. Omitting all of `--allow`/`--forbid`/
+    /// `--prefer` stores the empty policy (equivalent to `clear`).
+    Set {
+        /// Project to set the policy on (default: the resolved `--project`).
+        #[arg(long)]
+        project: Option<String>,
+        /// Allowlist backend id (repeatable): ONLY these backends may run compute in this
+        /// project (intersected with the node allowlist). Omit for no project allowlist.
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Forbid backend id (repeatable): these never run in this project (unioned with the
+        /// node denylist).
+        #[arg(long = "forbid")]
+        forbid: Vec<String>,
+        /// Soft preferred backend among eligible ones (overrides the node `prefer`).
+        #[arg(long = "prefer")]
+        prefer: Option<String>,
+        /// The PRIORITY-CLASS ceiling this project may request (`system`/`standard`/`spot`) —
+        /// the operator cap on `compute set --priority-class`. Omit to leave it at the node
+        /// default (`standard`, so `system` is reserved). Raise it (e.g. to `system`) to let a
+        /// trusted project request a higher class; a request above the ceiling is refused.
+        #[arg(long = "priority-ceiling")]
+        priority_ceiling: Option<String>,
+    },
+    /// Show the project's current backend policy (the empty triple if none is set).
+    Get {
+        /// Project to read (default: the resolved `--project`).
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Clear the project's backend policy, reverting to the node bound alone.
+    Rm {
+        /// Project to clear (default: the resolved `--project`).
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -518,11 +658,38 @@ impl From<Isolation> for IsolationRequirement {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+enum PullPolicy {
+    /// Re-pull the image from its registry every launch (the safe default; the node's
+    /// shared local image store is never trusted as a source of truth).
+    #[default]
+    Always,
+    /// Reuse a locally-present image; pull only when it is absent (Kubernetes' `IfNotPresent`).
+    IfNotPresent,
+    /// Require the image to be present locally already; fail the launch if it is absent.
+    Never,
+}
+
+impl From<PullPolicy> for SpecPullPolicy {
+    fn from(p: PullPolicy) -> Self {
+        match p {
+            PullPolicy::Always => Self::Always,
+            PullPolicy::IfNotPresent => Self::IfNotPresent,
+            PullPolicy::Never => Self::Never,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct PutComputeRequest {
     spec: ComputeSpec,
     replicas: u32,
     placement: PlacementConstraints,
+    /// The workload's scheduling priority (class/rank/min-available). `None` ⇒ PRESERVE the
+    /// stored workload's priority (omitted from the wire, so an older server never sees the field);
+    /// `Some(p)` sets it explicitly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<boatramp_core::compute::Priority>,
 }
 
 /// The result of a `boatramp compute` subcommand, rendered by [`crate::output`].
@@ -543,6 +710,11 @@ pub enum ComputeOutput {
     Get { workload: serde_json::Value },
     /// `compute set` — the workload was created/updated.
     Set { name: String, spec: String },
+    /// `compute set --dry-run` — the priority preemption preview (tenant-redacted blast radius).
+    PriorityDryRun {
+        workload: String,
+        preview: serde_json::Value,
+    },
     /// `compute build` — the rootfs was built, uploaded, and the workload set.
     Build { name: String, spec: String },
     /// `compute rm` — the workload was removed. `drained_dependents` is non-empty only
@@ -579,6 +751,11 @@ pub enum ComputeOutput {
     Status {
         /// The replica views (optionally filtered to one workload).
         states: Vec<serde_json::Value>,
+    },
+    /// `compute events` — one workload's preemption (eviction) timeline.
+    Events {
+        workload: String,
+        events: Vec<serde_json::Value>,
     },
     /// `compute set-health` — a replica's stored health flag was forced.
     SetHealth {
@@ -620,6 +797,13 @@ pub enum ComputeOutput {
     },
     /// `compute registry-auth rm` — a registry credential was removed.
     RegistryAuthRemoved { name: String, operator: bool },
+    /// `compute policy set`/`get` — the project's operator backend policy (the stored triple).
+    Policy {
+        project: String,
+        policy: boatramp_core::compute::ProjectBackendPolicy,
+    },
+    /// `compute policy rm` — the project's backend policy was cleared.
+    PolicyCleared { project: String },
     /// `compute reap` — the orphan-reaper report (dry-run or executed).
     Reap {
         /// Whether this was a dry-run (report-only).
@@ -633,12 +817,32 @@ impl crate::output::Rendered for ComputeOutput {
     fn render_human(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
         match self {
             Self::Ls { workloads } => write_ls(workloads, w),
-            Self::Get { workload } => writeln!(
-                w,
-                "{}",
-                serde_json::to_string_pretty(workload).map_err(std::io::Error::other)?
-            ),
+            Self::Get { workload } => {
+                // A resolved PRIORITY summary line (class + tier) above the raw desired state —
+                // the class is on the mutable workload; the tier resolves against the built-in
+                // catalog. The project ceiling is an operator per-project setting (see
+                // `compute policy get`).
+                let priority: boatramp_core::compute::Priority =
+                    serde_json::from_value(workload.get("priority").cloned().unwrap_or_default())
+                        .unwrap_or_default();
+                let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+                let (class, pclass) = catalog.resolve(&priority);
+                writeln!(
+                    w,
+                    "priority: {class} (tier {}; rank {})",
+                    pclass.tier,
+                    priority.rank()
+                )?;
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::to_string_pretty(workload).map_err(std::io::Error::other)?
+                )
+            }
             Self::Set { name, spec } => writeln!(w, "workload {name} set (spec {spec})"),
+            Self::PriorityDryRun { workload, preview } => {
+                write_priority_dry_run(workload, preview, w)
+            }
             Self::Build { name, spec } => {
                 writeln!(w, "workload {name} built + set (spec {spec})")
             }
@@ -666,6 +870,7 @@ impl crate::output::Rendered for ComputeOutput {
             Self::VolumeLs { volumes } => write_volume_ls(volumes, w),
             Self::VolumeRm { name } => writeln!(w, "removed {name}"),
             Self::Status { states } => write_status(states, w),
+            Self::Events { workload, events } => write_events(workload, events, w),
             Self::SetHealth {
                 project,
                 workload,
@@ -726,6 +931,25 @@ impl crate::output::Rendered for ComputeOutput {
             Self::RegistryAuthRemoved { name, operator } => {
                 let scope = if *operator { "operator " } else { "" };
                 writeln!(w, "removed {scope}registry credential {name}")
+            }
+            Self::Policy { project, policy } => {
+                writeln!(w, "backend policy for project {project}:")?;
+                match &policy.allow {
+                    Some(a) if !a.is_empty() => writeln!(w, "  allow:  {}", a.join(", "))?,
+                    _ => writeln!(w, "  allow:  (all capable)")?,
+                }
+                if policy.forbid.is_empty() {
+                    writeln!(w, "  forbid: (none)")?;
+                } else {
+                    writeln!(w, "  forbid: {}", policy.forbid.join(", "))?;
+                }
+                match &policy.prefer {
+                    Some(p) => writeln!(w, "  prefer: {p}"),
+                    None => writeln!(w, "  prefer: (none)"),
+                }
+            }
+            Self::PolicyCleared { project } => {
+                writeln!(w, "cleared backend policy for project {project}")
             }
             Self::Reap { dry_run, entries } => write_reap(*dry_run, entries, w),
         }
@@ -819,8 +1043,16 @@ fn write_status(states: &[serde_json::Value], w: &mut dyn std::io::Write) -> std
     }
     writeln!(
         w,
-        "{:<28}  {:>3}  {:<7}  {:<21}  {:<7}  {:>6}  BACKEND",
-        "PROJECT/WORKLOAD", "REP", "HEALTHY", "ENDPOINT", "PHASE", "AGE"
+        "{:<28}  {:>3}  {:<8}  {:<7}  {:<21}  {:<7}  {:<13}  {:<12}  {:>6}  BACKEND",
+        "PROJECT/WORKLOAD",
+        "REP",
+        "PRI",
+        "HEALTHY",
+        "ENDPOINT",
+        "PHASE",
+        "READINESS",
+        "REASON",
+        "AGE"
     )?;
     for s in states {
         let owner = format!(
@@ -829,6 +1061,8 @@ fn write_status(states: &[serde_json::Value], w: &mut dyn std::io::Write) -> std
             s["workload"].as_str().unwrap_or("?")
         );
         let rep = s["replica"].as_u64().unwrap_or(0);
+        // PRI column: the workload's priority class (joined server-side), or `-` if unknown.
+        let pri = s["priority_class"].as_str().unwrap_or("-");
         let healthy = if s["healthy"].as_bool().unwrap_or(false) {
             "yes"
         } else {
@@ -840,15 +1074,53 @@ fn write_status(states: &[serde_json::Value], w: &mut dyn std::io::Write) -> std
             s["port"].as_u64().unwrap_or(0)
         );
         let phase = s["phase"].as_str().unwrap_or("?");
+        // Readiness is the serving/launch state (distinct from the TCP-level `HEALTHY`).
+        let readiness = s["readiness"].as_str().unwrap_or("-");
+        // REASON column: a distinct machine token for a non-running replica (never a bare
+        // "unresolved") — PREEMPTED (evicted by a higher-priority workload), LAUNCHFAIL,
+        // PROVFAIL — else `-`. The full detail (preemptor attribution, backend error) is
+        // appended inline from the server `reason`.
+        let reason_token = match readiness {
+            "preempted" => "PREEMPTED",
+            "launch_failed" => "LAUNCHFAIL",
+            "provision_failed" => "PROVFAIL",
+            _ => "-",
+        };
         let age = match s["age_secs"].as_u64() {
             Some(a) => format!("{a}s"),
             None => "-".to_string(),
         };
         let backend = s["backend"].as_str().unwrap_or("?");
+        let detail = match s["reason"].as_str() {
+            Some(r) if !r.is_empty() => format!("  ({r})"),
+            _ => String::new(),
+        };
         writeln!(
             w,
-            "{owner:<28}  {rep:>3}  {healthy:<7}  {endpoint:<21}  {phase:<7}  {age:>6}  {backend}"
+            "{owner:<28}  {rep:>3}  {pri:<8}  {healthy:<7}  {endpoint:<21}  {phase:<7}  \
+             {readiness:<13}  {reason_token:<12}  {age:>6}  {backend}{detail}"
         )?;
+    }
+    Ok(())
+}
+
+/// Render the `compute events` preemption timeline for one workload — each evicted replica with
+/// its attribution (`reason`, already tenant-redacted by the server). Durable: sourced from the
+/// persisted `preempted` replica markers.
+fn write_events(
+    workload: &str,
+    events: &[serde_json::Value],
+    w: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    if events.is_empty() {
+        return writeln!(w, "no preemption events for {workload}");
+    }
+    writeln!(w, "preemption events for {workload}:")?;
+    for e in events {
+        let rep = e["replica"].as_u64().unwrap_or(0);
+        let node = e["node"].as_u64().unwrap_or(0);
+        let reason = e["reason"].as_str().unwrap_or("preempted");
+        writeln!(w, "  replica {rep} (node {node}) EVICTED — {reason}")?;
     }
     Ok(())
 }
@@ -955,6 +1227,17 @@ fn write_netdiag(
     Ok(())
 }
 
+/// The `compute status` endpoint URL for a resolved collection `seg`. `status` is
+/// project-ROUTED like the CRUD subcommands: `seg` is [`client::project_seg`] for the
+/// `compute` collection, so with `--project <p>` this polls the project-scoped
+/// `/api/projects/<p>/compute/status` (a tenant's read of its OWN workloads' serving
+/// health, authorized at `project_admin`) and without it the node-global
+/// `/api/compute/status` (`System·Admin`). Factored out so the routing decision is a
+/// single tested unit.
+fn status_url(server: &str, seg: &str) -> String {
+    format!("{server}/api/{seg}/status")
+}
+
 /// Entry point for `boatramp compute`.
 pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOutput> {
     let server = client::resolve_server(args.server, config)?;
@@ -1009,10 +1292,18 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             writable_root,
             cap_add,
             user,
+            mount,
             isolation,
             regions,
             bind,
             pull_secret,
+            pull_policy,
+            prefer_backend,
+            require_backend,
+            priority_class,
+            priority_rank,
+            min_available,
+            dry_run,
         } => {
             // Exactly one of `--image` (an OCI reference, verbatim), `--tar` (a rootfs
             // archive, uploaded), or `--rootfs` (a rootfs filesystem image, uploaded)
@@ -1058,12 +1349,46 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 writable_root,
                 cap_add,
                 user,
+                parse_ephemeral_mounts(&mount)?,
                 isolation,
                 parse_bindings(&bind)?,
                 pull_secret,
+                pull_policy.into(),
+                prefer_backend,
+                require_backend,
             )?;
-            let hash = put_workload(&http, &server, &seg, &name, spec, replicas, regions).await?;
-            ComputeOutput::Set { name, spec: hash }
+            // Assemble the workload PRIORITY (on the mutable workload, never the spec). PRESERVE
+            // semantics: when NONE of the priority flags are given, send `None` so the server keeps
+            // the workload's stored priority (a spec/replica-only `compute set` never demotes it);
+            // when ANY is given, send `Some` (an unset axis among them takes its default: rank 0).
+            let priority: Option<boatramp_core::compute::Priority> =
+                if priority_class.is_some() || priority_rank.is_some() || min_available.is_some() {
+                    Some(
+                        boatramp_core::compute::Priority::new()
+                            .with_class(priority_class)
+                            .with_rank(priority_rank.unwrap_or(0))
+                            .with_min_available(min_available),
+                    )
+                } else {
+                    None
+                };
+            if dry_run {
+                // Preview the preemption blast radius WITHOUT applying. The server runs the pure
+                // engine with the proposed priority and returns a (tenant-redacted) projection.
+                let preview =
+                    priority_dry_run(&http, &server, &seg, &name, &spec, replicas, &priority)
+                        .await?;
+                ComputeOutput::PriorityDryRun {
+                    workload: name,
+                    preview,
+                }
+            } else {
+                let hash = put_workload(
+                    &http, &server, &seg, &name, spec, replicas, regions, priority,
+                )
+                .await?;
+                ComputeOutput::Set { name, spec: hash }
+            }
         }
         ComputeCommand::Build {
             name,
@@ -1135,13 +1460,26 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 writable_root,
                 cap_add,
                 user,
+                // `compute build` exposes no `--mount`; ephemeral mounts are a `compute set`
+                // surface (added to the stored spec there).
+                Vec::new(),
                 isolation,
                 parse_bindings(&bind)?,
-                // A `compute build` workload is a locally-built rootfs, not a registry
-                // pull, so it carries no pull credential.
+                // A `compute build` workload is a locally-built rootfs micro-VM, not a
+                // registry pull, so it carries no pull credential and the pull policy is
+                // moot (the default `Always` is never consulted for a rootfs source).
+                None,
+                SpecPullPolicy::Always,
+                // `compute build` exposes no backend-selection flags (it always targets the
+                // micro-VM substrate it just built a rootfs for).
+                None,
                 None,
             )?;
-            let hash = put_workload(&http, &server, &seg, &name, spec, replicas, regions).await?;
+            // `compute build` carries no priority flags, so it PRESERVES the workload's stored
+            // priority (`None`) — a rebuild changes the rootfs, never the priority; a brand-new
+            // workload defaults to `standard`/rank 0 server-side.
+            let hash =
+                put_workload(&http, &server, &seg, &name, spec, replicas, regions, None).await?;
             ComputeOutput::Build { name, spec: hash }
         }
         ComputeCommand::Rm { name } => {
@@ -1317,11 +1655,15 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 }
             }
         }
-        // Node-global operator tools hit the direct `/api/compute/…` maintenance surface
-        // (admin-scoped, tenant-agnostic) rather than the project-scoped `seg`.
+        // `compute status` is project-ROUTED through the same `seg` as the CRUD
+        // subcommands: with `--project <p>` it polls the project-scoped
+        // `/api/projects/<p>/compute/status` (a tenant's read of its OWN workloads'
+        // serving health, authorized at `project_admin`); without it, the node-global
+        // `/api/compute/status` (`System·Admin`). So `--project` no longer silently
+        // drops a tenant onto the node-global surface it can't reach.
         ComputeCommand::Status { workload } => {
             let mut states: Vec<serde_json::Value> = http
-                .get(format!("{server}/api/compute/status"))
+                .get(status_url(&server, &seg))
                 .send()
                 .await?
                 .error_for_status()?
@@ -1332,6 +1674,28 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             }
             ComputeOutput::Status { states }
         }
+        ComputeCommand::Events { workload } => {
+            // The preemption timeline is the set of durably-persisted `preempted` replica
+            // markers for this workload (attribution included; the server already tenant-
+            // redacts a cross-tenant preemptor). Sourced from the same status surface.
+            let states: Vec<serde_json::Value> = http
+                .get(status_url(&server, &seg))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let events: Vec<serde_json::Value> = states
+                .into_iter()
+                .filter(|s| {
+                    s["workload"].as_str() == Some(workload.as_str())
+                        && s["readiness"].as_str() == Some("preempted")
+                })
+                .collect();
+            ComputeOutput::Events { workload, events }
+        }
+        // The remaining node-global operator tools hit the direct `/api/compute/…`
+        // maintenance surface (admin-scoped, tenant-agnostic) rather than `seg`.
         ComputeCommand::SetHealth {
             workload,
             replica,
@@ -1489,6 +1853,7 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             ComputeOutput::Netdiag { workload, replicas }
         }
         ComputeCommand::RegistryAuth(cmd) => run_registry_auth(cmd, &http, &server, config).await?,
+        ComputeCommand::Policy(cmd) => run_policy(cmd, &http, &server, config).await?,
         ComputeCommand::Reap {
             workload,
             replica,
@@ -1537,6 +1902,78 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 dry_run: report["dry_run"].as_bool().unwrap_or(true),
                 entries: report["entries"].as_array().cloned().unwrap_or_default(),
             }
+        }
+    };
+    Ok(out)
+}
+
+/// Drive `compute policy {set,get,rm}` against the node-global per-project backend-policy
+/// endpoint (`/api/compute/policy/{project}`, System·Admin). The project defaults to the
+/// resolved `--project`. An allowlist given as the empty list means "no project allowlist"
+/// (`None`), never "allow nothing" — so `policy set` with no flags stores the empty triple.
+async fn run_policy(
+    cmd: PolicyCommand,
+    http: &client::ApiClient,
+    server: &str,
+    config: &ProjectConfig,
+) -> Result<ComputeOutput> {
+    let out = match cmd {
+        PolicyCommand::Set {
+            project,
+            allow,
+            forbid,
+            prefer,
+            priority_ceiling,
+        } => {
+            let project = project.unwrap_or_else(|| client::resolve_project(config));
+            let policy = boatramp_core::compute::ProjectBackendPolicy {
+                allow: (!allow.is_empty()).then_some(allow),
+                forbid,
+                prefer,
+                priority_ceiling,
+            };
+            let resp = http
+                .put(format!("{server}/api/compute/policy/{project}"))
+                .json(&policy)
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(Error::Server(format!(
+                    "set backend policy failed: {status}: {}",
+                    text.trim()
+                )));
+            }
+            let policy: boatramp_core::compute::ProjectBackendPolicy = resp.json().await?;
+            ComputeOutput::Policy { project, policy }
+        }
+        PolicyCommand::Get { project } => {
+            let project = project.unwrap_or_else(|| client::resolve_project(config));
+            let policy: boatramp_core::compute::ProjectBackendPolicy = http
+                .get(format!("{server}/api/compute/policy/{project}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            ComputeOutput::Policy { project, policy }
+        }
+        PolicyCommand::Rm { project } => {
+            let project = project.unwrap_or_else(|| client::resolve_project(config));
+            let resp = http
+                .delete(format!("{server}/api/compute/policy/{project}"))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(Error::Server(format!(
+                    "clear backend policy failed: {status}: {}",
+                    text.trim()
+                )));
+            }
+            ComputeOutput::PolicyCleared { project }
         }
     };
     Ok(out)
@@ -1731,9 +2168,13 @@ fn build_spec(
     writable_root: bool,
     cap_add: Vec<String>,
     user: Option<String>,
+    ephemeral_mounts: Vec<EphemeralMount>,
     isolation: Isolation,
     bindings: Vec<ComputeBinding>,
     pull_secret: Option<String>,
+    pull_policy: SpecPullPolicy,
+    prefer_backend: Option<String>,
+    require_backend: Option<String>,
 ) -> Result<ComputeSpec> {
     let mut env_map = BTreeMap::new();
     for pair in env {
@@ -1742,32 +2183,69 @@ fn build_spec(
             .ok_or_else(|| Error::BadEnv(pair.clone()))?;
         env_map.insert(k.to_string(), v.to_string());
     }
-    Ok(ComputeSpec {
-        version: boatramp_core::SCHEMA_VERSION,
-        root,
-        kernel,
-        kernel_cmdline: None,
-        vcpus,
-        mem_mib,
-        entrypoint,
-        env: env_map,
-        port,
-        restart: restart.into(),
+    let spec = ComputeSpec::builder(root, vcpus, mem_mib, port)
+        .kernel(kernel)
+        .entrypoint(entrypoint)
+        .env(env_map)
+        .restart(restart.into())
         // Omitted ⇒ the generic spec default (30). An operator raises it for a
         // slow-initializing image.
-        startup_grace_secs: startup_grace_secs
-            .unwrap_or_else(boatramp_core::compute::default_startup_grace_secs),
-        scale_to_zero,
-        volumes: vec![],
-        writable_root,
-        cap_add,
-        user,
-        isolation: isolation.into(),
-        prefer_backend: None,
-        pull_secret,
-        bindings,
-        post_launch: Vec::new(),
-    })
+        .startup_grace_secs(
+            startup_grace_secs.unwrap_or_else(boatramp_core::compute::default_startup_grace_secs),
+        )
+        .scale_to_zero(scale_to_zero)
+        .writable_root(writable_root)
+        .cap_add(cap_add)
+        .user(user)
+        .ephemeral_mounts(ephemeral_mounts)
+        .isolation(isolation.into())
+        .prefer_backend(prefer_backend)
+        .require_backend(require_backend)
+        .pull_secret(pull_secret)
+        .pull_policy(pull_policy)
+        .bindings(bindings)
+        .build();
+    // Fail-fast on a bad ephemeral mount set (bad size/path/duplicate) BEFORE the request
+    // leaves the host — the same pure rule the server enforces authoritatively.
+    spec.validate_ephemeral_mounts().map_err(Error::Args)?;
+    Ok(spec)
+}
+
+/// Parse `--mount <path>[:<size_mib>]` flags into [`EphemeralMount`]s. The size defaults to
+/// [`DEFAULT_EPHEMERAL_MOUNT_MIB`](boatramp_core::compute::DEFAULT_EPHEMERAL_MOUNT_MIB) when
+/// omitted, so the stored spec always carries an explicit, bounded size (content-hash honest).
+/// Only shape (a well-formed `path[:size]`) is parsed here; the full rule — absolute path, no
+/// reserved mount, no duplicate/volume collision, size within the cap — is enforced server-side
+/// by `ComputeSpec::validate_ephemeral_mounts` (the single fail-closed choke point).
+fn parse_ephemeral_mounts(flags: &[String]) -> Result<Vec<EphemeralMount>> {
+    flags
+        .iter()
+        .map(|raw| {
+            // Split on the LAST `:` so an absolute path (which never contains `:`) plus an
+            // optional trailing `:<size>` parses unambiguously.
+            let (path, size) = match raw.rsplit_once(':') {
+                // A trailing numeric segment is the size; the head is the path (an empty head
+                // — e.g. `:128` — is caught by the emptiness check below). A non-numeric tail
+                // (e.g. a path that contains a `:` but no numeric suffix) is part of the path.
+                Some((p, s)) if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) => {
+                    let mib: u32 = s.parse().map_err(|_| {
+                        Error::Args(format!("invalid ephemeral mount size in {raw:?}"))
+                    })?;
+                    (p, mib)
+                }
+                _ => (
+                    raw.as_str(),
+                    boatramp_core::compute::DEFAULT_EPHEMERAL_MOUNT_MIB,
+                ),
+            };
+            if path.is_empty() {
+                return Err(Error::Args(format!(
+                    "invalid --mount {raw:?}: expected <path>[:<size_mib>]"
+                )));
+            }
+            Ok(EphemeralMount::new(path, size))
+        })
+        .collect()
 }
 
 /// Parse `--bind <kind>[:<name>]` flags into [`ComputeBinding`]s. `sql` binds the
@@ -1776,7 +2254,15 @@ fn parse_bindings(flags: &[String]) -> Result<Vec<ComputeBinding>> {
     flags
         .iter()
         .map(|raw| {
-            let (kind, name) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
+            // Grammar: `<kind>[:<name>][@<site>]`. The optional `@<site>` targets a `blob` binding
+            // at that SITE's blob tape (a site in this workload's OWN project) — the deliberate
+            // opt-in that replaced the dropped name-match convention. `@` is not a slug character,
+            // so splitting on the first `@` is unambiguous.
+            let (head, site) = match raw.split_once('@') {
+                Some((h, s)) => (h, Some(s)),
+                None => (raw.as_str(), None),
+            };
+            let (kind, name) = head.split_once(':').unwrap_or((head, ""));
             let kind = match kind {
                 "sql" => BindingKind::Sql,
                 "kv" => BindingKind::Kv,
@@ -1787,17 +2273,106 @@ fn parse_bindings(flags: &[String]) -> Result<Vec<ComputeBinding>> {
                 "invoke" => BindingKind::Invoke,
                 other => return Err(Error::Args(format!("unknown binding kind `{other}`"))),
             };
-            Ok(ComputeBinding {
-                kind,
-                name: name.to_string(),
-                url_env: None,
-                migration_url_env: None,
-            })
+            // `@<site>` is a blob-only sharing target; reject it elsewhere rather than silently drop.
+            if let Some(site) = site {
+                if kind != BindingKind::Blob {
+                    return Err(Error::Args(format!(
+                        "`@<site>` is only valid for a `blob` binding, not `{kind}`",
+                        kind = head.split_once(':').map_or(head, |(k, _)| k)
+                    )));
+                }
+                if site.is_empty() {
+                    return Err(Error::Args(
+                        "a `blob:<container>@<site>` binding needs a site name after `@`".into(),
+                    ));
+                }
+                return Ok(ComputeBinding::new(kind).with_name(name).with_site(site));
+            }
+            Ok(ComputeBinding::new(kind).with_name(name))
         })
         .collect()
 }
 
 /// PUT a workload's desired state; returns the stored spec hash.
+/// Render the `compute set --dry-run` priority preemption preview — the tenant-redacted blast
+/// radius. Same-project replicas are named; cross-project impact is an aggregate (no identities).
+fn write_priority_dry_run(
+    workload: &str,
+    preview: &serde_json::Value,
+    w: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let class = preview["resolved_class"].as_str().unwrap_or("?");
+    let tier = preview["resolved_tier"].as_i64().unwrap_or(0);
+    let ceiling = preview["ceiling"].as_str().unwrap_or("?");
+    writeln!(
+        w,
+        "DRY-RUN: priority for `{workload}` → class {class} (tier {tier}; project ceiling: {ceiling})"
+    )?;
+    writeln!(w, "nothing was applied.")?;
+    let same = preview["same_project_evicts"].as_array();
+    match same {
+        Some(v) if !v.is_empty() => {
+            writeln!(w, "would EVICT (your project):")?;
+            for e in v {
+                writeln!(
+                    w,
+                    "  {} rep {} on node {} ({}vcpu/{}MiB)",
+                    e["workload"].as_str().unwrap_or("?"),
+                    e["replica"].as_u64().unwrap_or(0),
+                    e["node"].as_u64().unwrap_or(0),
+                    e["vcpus"].as_u64().unwrap_or(0),
+                    e["mem_mib"].as_u64().unwrap_or(0),
+                )?;
+            }
+        }
+        _ => writeln!(w, "would EVICT (your project): none")?,
+    }
+    let cp = &preview["cross_project"];
+    let reps = cp["candidate_replicas"].as_u64().unwrap_or(0);
+    if reps > 0 {
+        writeln!(
+            w,
+            "could also displace {reps} lower-priority replica(s) across {} other project(s), \
+             freeing up to {}vcpu/{}MiB (identities withheld)",
+            cp["projects"].as_u64().unwrap_or(0),
+            cp["freed_vcpus"].as_u64().unwrap_or(0),
+            cp["freed_mem_mib"].as_u64().unwrap_or(0),
+        )?;
+    }
+    if let Some(note) = preview["note"].as_str() {
+        writeln!(w, "note: {note}")?;
+    }
+    Ok(())
+}
+
+/// POST a priority DRY-RUN (`?dry_run=true`) and return the preview JSON; stores nothing.
+async fn priority_dry_run(
+    http: &crate::client::ApiClient,
+    server: &str,
+    seg: &str,
+    name: &str,
+    spec: &ComputeSpec,
+    replicas: u32,
+    priority: &Option<boatramp_core::compute::Priority>,
+) -> Result<serde_json::Value> {
+    let request = PutComputeRequest {
+        spec: spec.clone(),
+        replicas,
+        placement: PlacementConstraints::default(),
+        priority: priority.clone(),
+    };
+    let preview: serde_json::Value = http
+        .put(format!("{server}/api/{seg}/{name}?dry_run=true"))
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(preview)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn put_workload(
     http: &crate::client::ApiClient,
     server: &str,
@@ -1806,14 +2381,13 @@ async fn put_workload(
     spec: ComputeSpec,
     replicas: u32,
     regions: Vec<String>,
+    priority: Option<boatramp_core::compute::Priority>,
 ) -> Result<String> {
     let request = PutComputeRequest {
         spec,
         replicas,
-        placement: PlacementConstraints {
-            regions,
-            labels: BTreeMap::new(),
-        },
+        placement: PlacementConstraints::new().with_regions(regions),
+        priority,
     };
     let resp: serde_json::Value = http
         .put(format!("{server}/api/{seg}/{name}"))
@@ -1823,6 +2397,15 @@ async fn put_workload(
         .error_for_status()?
         .json()
         .await?;
+    // F2: surface any non-fatal set-time advisories the server returned (blob-bind
+    // site-mismatch, mutable-tag pull-reuse) on stderr — the `Project·Admin` running the CLI
+    // cannot read the node log where they are also recorded. Diagnostic → tracing (stderr),
+    // never stdout (which carries the typed result).
+    if let Some(warnings) = resp["warnings"].as_array() {
+        for w in warnings.iter().filter_map(|w| w.as_str()) {
+            tracing::warn!("{w}");
+        }
+    }
     Ok(resp["spec"].as_str().unwrap_or("").to_string())
 }
 
@@ -1847,6 +2430,65 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("boatramp").chain(argv.iter().copied()))?;
         let Cmd::Compute(args) = cli.cmd;
         Ok(args.command)
+    }
+
+    #[test]
+    fn parse_ephemeral_mounts_grammar_and_default_size() {
+        // `<path>` ⇒ the default size; `<path>:<size>` ⇒ the explicit cap.
+        let got = parse_ephemeral_mounts(&["/cache".to_string(), "/var/scratch:256".to_string()])
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                EphemeralMount::new(
+                    "/cache",
+                    boatramp_core::compute::DEFAULT_EPHEMERAL_MOUNT_MIB
+                ),
+                EphemeralMount::new("/var/scratch", 256),
+            ]
+        );
+        // A non-numeric trailing segment is treated as part of the path, not a size.
+        assert_eq!(
+            parse_ephemeral_mounts(&["/weird:dir".to_string()]).unwrap(),
+            vec![EphemeralMount::new(
+                "/weird:dir",
+                boatramp_core::compute::DEFAULT_EPHEMERAL_MOUNT_MIB
+            )]
+        );
+        // Empty path is rejected.
+        assert!(parse_ephemeral_mounts(&[":128".to_string()]).is_err());
+        assert!(parse_ephemeral_mounts(&[String::new()]).is_err());
+    }
+
+    #[test]
+    fn compute_set_mount_flag_parses_and_threads_through() {
+        match parse(&[
+            "compute",
+            "set",
+            "web",
+            "--image",
+            "img",
+            "--port",
+            "8080",
+            "--mount",
+            "/cache:128",
+            "--mount",
+            "/var/scratch",
+        ]) {
+            Ok(ComputeCommand::Set { mount, .. }) => {
+                assert_eq!(
+                    mount,
+                    vec!["/cache:128".to_string(), "/var/scratch".to_string()]
+                );
+                let parsed = parse_ephemeral_mounts(&mount).unwrap();
+                assert_eq!(parsed[0], EphemeralMount::new("/cache", 128));
+                assert_eq!(
+                    parsed[1].size_mib,
+                    boatramp_core::compute::DEFAULT_EPHEMERAL_MOUNT_MIB
+                );
+            }
+            other => panic!("expected compute set, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1900,6 +2542,111 @@ mod tests {
             Ok(ComputeCommand::Set { pull_secret, .. }) => assert!(pull_secret.is_none()),
             other => panic!("expected compute set, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compute_set_backend_choice_parses_and_is_mutually_exclusive() {
+        // `--prefer-backend` parses onto the Set command.
+        match parse(&[
+            "compute",
+            "set",
+            "w",
+            "--image",
+            "nginx:1",
+            "--port",
+            "80",
+            "--prefer-backend",
+            "docker",
+        ]) {
+            Ok(ComputeCommand::Set {
+                prefer_backend,
+                require_backend,
+                ..
+            }) => {
+                assert_eq!(prefer_backend.as_deref(), Some("docker"));
+                assert!(require_backend.is_none());
+            }
+            other => panic!("expected compute set, got {other:?}"),
+        }
+        // `--require-backend` parses too.
+        match parse(&[
+            "compute",
+            "set",
+            "w",
+            "--rootfs",
+            "abc",
+            "--port",
+            "80",
+            "--require-backend",
+            "firecracker",
+        ]) {
+            Ok(ComputeCommand::Set {
+                prefer_backend,
+                require_backend,
+                ..
+            }) => {
+                assert!(prefer_backend.is_none());
+                assert_eq!(require_backend.as_deref(), Some("firecracker"));
+            }
+            other => panic!("expected compute set, got {other:?}"),
+        }
+        // The two are mutually exclusive (clap `backend_choice` group).
+        assert!(
+            parse(&[
+                "compute",
+                "set",
+                "w",
+                "--image",
+                "nginx:1",
+                "--port",
+                "80",
+                "--prefer-backend",
+                "docker",
+                "--require-backend",
+                "vmm",
+            ])
+            .is_err(),
+            "--prefer-backend and --require-backend cannot be combined"
+        );
+    }
+
+    #[test]
+    fn compute_policy_subcommand_parses() {
+        match parse(&[
+            "compute",
+            "policy",
+            "set",
+            "--project",
+            "acme",
+            "--allow",
+            "docker",
+            "--forbid",
+            "vmm",
+            "--prefer",
+            "docker",
+        ]) {
+            Ok(ComputeCommand::Policy(PolicyCommand::Set {
+                project,
+                allow,
+                forbid,
+                prefer,
+                priority_ceiling: _,
+            })) => {
+                assert_eq!(project.as_deref(), Some("acme"));
+                assert_eq!(allow, vec!["docker".to_string()]);
+                assert_eq!(forbid, vec!["vmm".to_string()]);
+                assert_eq!(prefer.as_deref(), Some("docker"));
+            }
+            other => panic!("expected compute policy set, got {other:?}"),
+        }
+        assert!(matches!(
+            parse(&["compute", "policy", "get"]),
+            Ok(ComputeCommand::Policy(PolicyCommand::Get { project: None }))
+        ));
+        assert!(matches!(
+            parse(&["compute", "policy", "rm"]),
+            Ok(ComputeCommand::Policy(PolicyCommand::Rm { project: None }))
+        ));
     }
 
     #[test]
@@ -2032,8 +2779,12 @@ mod tests {
             false,
             vec![],
             None,
+            vec![],
             Isolation::Trusted,
             vec![],
+            None,
+            SpecPullPolicy::Always,
+            None,
             None,
         )
         .unwrap();
@@ -2052,12 +2803,92 @@ mod tests {
             false,
             vec![],
             None,
+            vec![],
             Isolation::Trusted,
             vec![],
+            None,
+            SpecPullPolicy::Always,
+            None,
             None,
         )
         .unwrap();
         assert_eq!(dflt.startup_grace_secs, 30);
+    }
+
+    #[test]
+    fn compute_set_priority_flags_signal_preserve_vs_set() {
+        // FIND #2 CLI wiring: `--priority-rank` is now `Option<i32>` so OMITTING every priority
+        // flag is distinguishable from passing `--priority-rank 0`. No flags ⇒ all `None` ⇒ the
+        // `run` arm sends `priority: None` (PRESERVE the stored priority).
+        match parse(&["compute", "set", "db", "--image", "img", "--port", "80"]) {
+            Ok(ComputeCommand::Set {
+                priority_class,
+                priority_rank,
+                min_available,
+                ..
+            }) => {
+                assert_eq!(priority_class, None);
+                assert_eq!(priority_rank, None);
+                assert_eq!(min_available, None);
+            }
+            other => panic!("expected compute set, got {other:?}"),
+        }
+        // An EXPLICIT `--priority-rank 0` is now a real signal (Some(0)) ⇒ `run` sends `Some` ⇒ the
+        // priority is SET (to standard/0), not preserved — the previously-ambiguous case.
+        match parse(&[
+            "compute",
+            "set",
+            "db",
+            "--image",
+            "img",
+            "--port",
+            "80",
+            "--priority-rank",
+            "0",
+        ]) {
+            Ok(ComputeCommand::Set { priority_rank, .. }) => assert_eq!(priority_rank, Some(0)),
+            other => panic!("expected compute set, got {other:?}"),
+        }
+        // Any one priority flag parses (and would make `run` send `Some`).
+        match parse(&[
+            "compute",
+            "set",
+            "db",
+            "--image",
+            "img",
+            "--port",
+            "80",
+            "--priority-class",
+            "system",
+        ]) {
+            Ok(ComputeCommand::Set {
+                priority_class,
+                priority_rank,
+                ..
+            }) => {
+                assert_eq!(priority_class.as_deref(), Some("system"));
+                assert_eq!(
+                    priority_rank, None,
+                    "an unset rank among set flags defaults to 0 in run"
+                );
+            }
+            other => panic!("expected compute set, got {other:?}"),
+        }
+        // A negative rank still parses (signed, tenant-owned axis).
+        match parse(&[
+            "compute",
+            "set",
+            "db",
+            "--image",
+            "img",
+            "--port",
+            "80",
+            "--priority-rank",
+            "-5",
+        ]) {
+            Ok(ComputeCommand::Set { priority_rank, .. }) => assert_eq!(priority_rank, Some(-5)),
+            other => panic!("expected compute set, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2086,25 +2917,10 @@ mod tests {
                 assert_eq!(
                     bindings,
                     vec![
-                        ComputeBinding {
-                            kind: BindingKind::Kv,
-                            name: String::new(),
-                            url_env: None,
-                            migration_url_env: None,
-                        },
-                        ComputeBinding {
-                            kind: BindingKind::Kv,
-                            name: "cache".into(),
-                            url_env: None,
-                            migration_url_env: None,
-                        },
+                        ComputeBinding::new(BindingKind::Kv),
+                        ComputeBinding::new(BindingKind::Kv).with_name("cache"),
                         // `invoke` parses like every other kind (Phase 3 — no resolver yet).
-                        ComputeBinding {
-                            kind: BindingKind::Invoke,
-                            name: String::new(),
-                            url_env: None,
-                            migration_url_env: None,
-                        },
+                        ComputeBinding::new(BindingKind::Invoke),
                     ]
                 );
             }
@@ -2115,11 +2931,49 @@ mod tests {
     }
 
     #[test]
+    fn compute_set_bind_blob_site_share_parses_and_is_blob_only() {
+        // `blob@blog` / `blob:assets@blog` parse into an explicit-site `ComputeBinding` — the
+        // deliberate opt-in that replaced the dropped name-match convention.
+        let bindings = parse_bindings(&["blob@blog".into(), "blob:assets@blog".into()])
+            .expect("the blob site-share grammar parses");
+        assert_eq!(
+            bindings,
+            vec![
+                ComputeBinding::new(BindingKind::Blob).with_site("blog"),
+                ComputeBinding::new(BindingKind::Blob)
+                    .with_name("assets")
+                    .with_site("blog"),
+            ]
+        );
+        // `@<site>` is blob-only — a `kv`/`sql` site-share fails closed.
+        assert!(parse_bindings(&["kv:cache@blog".into()]).is_err());
+        assert!(parse_bindings(&["sql@blog".into()]).is_err());
+        // An empty site after `@` fails closed.
+        assert!(parse_bindings(&["blob:assets@".into()]).is_err());
+    }
+
+    #[test]
     fn human_size_scales_units() {
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1024), "1.0 KiB");
         assert_eq!(human_size(1024 * 1024), "1.0 MiB");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn compute_status_url_is_project_routed() {
+        use boatramp_core::project::DEFAULT_PROJECT;
+        let server = "https://node.example";
+        // Default project ⇒ the node-global, byte-identical legacy path (unchanged).
+        assert_eq!(
+            status_url(server, &client::project_seg(DEFAULT_PROJECT, "compute")),
+            "https://node.example/api/compute/status",
+        );
+        // A named project ⇒ the project-scoped path `project_admin` can reach.
+        assert_eq!(
+            status_url(server, &client::project_seg("acme", "compute")),
+            "https://node.example/api/projects/acme/compute/status",
+        );
     }
 }

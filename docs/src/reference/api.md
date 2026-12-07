@@ -62,18 +62,23 @@ counted as it streams, with a trailing checksum+size record verified once the wh
 passed through) — peak for those members is one chunk, not the whole member. A truncated or
 corrupted stream fails loud at import (the per-member checksum catches it), never silently.
 
-A **full** import of a **managed, dedicated/single-tenant** Postgres/MySQL/libsql database is
-**atomic**: it restores into a not-yet-live shadow database, verifies it, then swaps it in only
-after verification succeeds (a Postgres/MySQL database rename, or a libsql file rename) — any
-failure tears the shadow down and leaves the live database untouched. The untrusted dump is applied
+An import of a **managed** Postgres/MySQL/libsql database restores **atomically**: into a
+not-yet-live shadow database, verified, then swapped in only after verification succeeds (a
+Postgres/MySQL database rename, or a libsql file rename) — any failure tears the shadow down and
+leaves the live database untouched. A dedicated/single-tenant server restores via a **chunked**
+streamed dump; a **Shared-tenant Postgres** restores the same way via a **sidecar shadow+swap**
+into the tenant's freshly-provisioned database. The untrusted dump is applied
 by a freshly-minted, import-scoped **non-superuser** role (Postgres/MySQL) or a confined SQLite
 authorizer (libsql) — never the binding's own (superuser-grade, on a managed co-located server)
-credential — closing an RCE-on-import hazard a crafted dump could otherwise exploit. This
-atomic path does **not** cover: a **data-only** import, a **shared**-tenant managed database (even
-on a full bundle), or an older pre-chunking bundle's managed dump — those are refused for a managed
-target with a `501` explaining that a full, dedicated-bundle re-export (or an external,
-bring-your-own-URL binding) is the way forward; a least-privilege data-only apply is a pending
-follow-up. An **external** (bring-your-own-URL) database binding is unaffected by any of this — it
+credential — closing an RCE-on-import hazard a crafted dump could otherwise exploit. This atomic
+path covers a managed **Postgres or MySQL** binding of **either tenancy** (dedicated/single via the
+chunked shadow, Shared-tenant via the sidecar shadow+swap). The one managed case it does **not**
+cover, refused for a managed target with a `501`: a **data-only / overlay** restore of a managed
+binding (there is no atomic shadow for an overlay, so the untrusted dump would run as the bootstrap
+superuser). The way forward is a full re-export, or an external (bring-your-own-URL) binding; a
+least-privilege data-only/overlay apply is a pending follow-up. An **external** (bring-your-own-URL)
+database
+binding is unaffected by any of this — it
 restores with the operator's own configured credential against the operator's own database (their
 trust boundary, not boatramp's managed cluster).
 
@@ -84,6 +89,25 @@ A Postgres extension in the dump (e.g. `vector`/pgvector) is only created if it 
 superuser maintenance connection pre-creates each allowlisted extension in the shadow before the
 non-superuser apply runs, so the dump's own `CREATE EXTENSION IF NOT EXISTS` no-ops instead of
 failing. An extension not on the allowlist fails the restore.
+
+A managed **MySQL** restore carries the database's **triggers, stored routines (procedures +
+functions), scheduled events, and views**. Because a non-privileged user cannot create an object with
+a foreign `DEFINER`, each `DEFINER=` clause is rewritten to the ephemeral apply user for the
+non-superuser restore, and then — after the atomic swap — re-pointed to the destination tenant's
+**own database-scoped login role** (dropped + re-created as the admin, since MySQL has no
+`ALTER … DEFINER`; routines/events/views are re-created in the live database because they do not ride
+the `RENAME TABLE` swap). A carried object therefore runs with the tenant's own grants, never a server
+superuser's or another tenant's; one requiring a privilege the tenant role lacks fails the restore
+fail-closed. On a binary-logging managed server the non-superuser `CREATE TRIGGER`/`CREATE FUNCTION`
+requires `log_bin_trust_function_creators=ON`, which the managed-MySQL launch spec sets on (benign
+under row-format binlog).
+
+A managed MySQL (`mysql:8.0`) authenticates with **`mysql_native_password`** over the isolated
+per-project network — the managed-MySQL launch spec sets `--default-authentication-plugin=
+mysql_native_password` so password auth works over the plain-TCP intra-project link, the same
+trust-the-isolated-network posture managed Postgres uses (the image's default `caching_sha2_password`
+cannot first-auth over plain TCP without TLS or the server's public key). A future image bump past
+MySQL 8.0 (where that flag is removed) must instead serve `caching_sha2_password` over TLS.
 
 A bundle member is capped at **256 GiB**, and a whole bundle at **1 TiB** — fixed node limits, not
 currently exposed as a config key or CLI flag. Exceeding either refuses the import with a `501`
@@ -148,6 +172,18 @@ the `project-export` feature.
 | `GET` | `/api/projects/<proj>/clone/manifest[?data_only=true\|false]` | **Source.** The cheap clone manifest — a LIST of the project's blob objects (each an `etag`/`size` content ref for the target's per-SHA presence diff) plus the non-blob member paths the stream will carry. No full materialization. `Project·Admin`. |
 | `POST` | `/api/projects/<proj>/clone/stream[?data_only=true\|false]` | **Source.** Stream a format-v2/v3 bundle of exactly the members the target is missing — the request body is the target's skip set (the content-matched blob member paths to omit). `Project·Admin`. |
 | `POST` | `/api/projects/<target>/clone/from` | **Target orchestrator.** Pull the project from a live source node: fetch its manifest, diff this node's store, and (on apply) pull the missing members over the stream and restore through the same atomic shadow path as an import (always a **fresh** identity; the target enforces its own project scope on every member). Body `{ source_url, source_project?, apply?, verify?, overwrite?, force?, data_only?, enumerate_mismatches?, skip_member_mismatch?, skip_any_blob_mismatch? }` — the last three are the [member-mismatch tolerance](#member-mismatch-tolerance) policy, same semantics as `project-import`; the operator's source-node Project-Admin bearer rides in the `X-Boatramp-Source-Token` header, and `source_url` must be an absolute **https** URL resolving to a public address (SSRF-guarded). The **default** (`apply=false`, `verify=false`) returns a cheap **`ClonePlan`** JSON (manifest + diff only — **no** stream, nothing restored). `apply=true` (or `verify=true`, the stream-level validate) returns an **NDJSON progress stream** (`application/x-ndjson`): a `plan` event, periodic `progress` heartbeats, then one terminal `report`/`error` event. `Project·Admin`. |
+
+All three clone surfaces also accept an optional **`managed_restore`** descriptor (`overlay` /
+`shadow-swap`) — a query param on `clone/manifest` + `clone/stream`, a body field on `clone/from` —
+orthogonal to `data_only`. It selects *how* a managed engine member is dumped and restored, not
+*what* the bundle carries: it is an internal mode `boatramp project sync` sets to `shadow-swap` so a
+**data-plane** (`data_only=true`) clone still lands a managed DB's data via the safe non-superuser
+shadow+swap rather than the refused overlay. It is not a CLI flag. **Back-compat:** the field is
+optional and **silently ignored by a pre-0.59.1 node** — an older source or target falls back to the
+legacy coupling (`data_only=true ⇒ overlay`, refused for a managed member), so a cross-node managed
+sync lands only when **both** ends run v0.59.1+. The degradation is graceful (an older node refuses
+the managed member exactly as before, never a silent wrong restore). The bundle manifest records the
+same descriptor as an optional, back-compatible `serde` field, so a pre-split bundle reads unchanged.
 
 ## Sites & deployments
 
@@ -554,6 +590,25 @@ Top-level (`default`-project) function and workflow endpoints; the
 | `POST` | `/api/workflows/:name/runs` | Start a workflow run. |
 | `GET` | `/api/workflows/:name/runs/:id` | Get one workflow run. |
 
+## Run streaming
+
+The **external run front door**: an authenticated non-guest client (an MCP app, a
+GraphQL client — anything that is not a wasm guest) STARTs a durable run, ATTACHes to
+its event stream (resumably), and CANCELs it. START is RBAC-gated like an invoke; it
+mints a **run-scoped capability token** (fleet-signed, bound to exactly one `{run_id,
+tenant-scope, rights}`, audience-bound to the project, short-TTL) and returns it as
+`attach_token`. ATTACH/CANCEL carry no project right — they present that token as
+`Authorization: Bearer <attach_token>` and self-verify it fail-closed, so a token for
+one run can never reach another run or tenant. Behind the **off-by-default** posture
+`allow_guest_run_streaming` + the `run-streaming` feature (every door `403` when off);
+a non-issuing node (no fleet signer) returns `501` at START. Since 0.76.0.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/projects/:project/runs` | **Start** a run in the caller's tenant (`Project·Deploy`). Dispatches a start-message tagged with the `run_id` to the target's bus topic; returns `{ run_id, attach_token }`. |
+| `GET` | `/api/projects/:project/runs/:run_id/events` | **Attach** to the run's event stream — SSE (default) / **WebSocket** on `Upgrade` / long-poll (`?wait_ms`), resumable by `?after_seq` or `Last-Event-ID`. Authed by the run-scoped capability token (RBAC-ungated). |
+| `POST` | `/api/projects/:project/runs/:run_id/cancel` | **Cancel** the run (terminal `cancelled`). Same run-scoped-token auth. |
+
 ## Compute
 
 Top-level paths target the `default` project; `/api/projects/:project/compute/…`
@@ -570,8 +625,11 @@ scopes to another project.
 The control-plane surface is uniform whether or not execution is available on the
 node. Only the **microVM** backend needs `/dev/kvm`; the native **container** backend
 instead needs the `br-boatramp` bridge and `CAP_NET_ADMIN` (both compute backends are
-Linux-only). On macOS / Windows compute runs through the remote-docker backend. See
-[Run compute workloads](../how-to/compute.md).
+Linux-only). Both bridge backends also need a usable `nft` (nftables) to install the
+per-port anti-spoof filter: under the `multi-tenant` posture a node without it **refuses
+compute launches** (fail-closed), while a `single-tenant` node warns and proceeds. On
+macOS / Windows compute runs through the remote-docker backend. See
+[Run compute workloads](../how-to/compute.md#node-networking-nftables-anti-spoof-required-for-multi-tenant).
 
 ### Compute operations (node-global)
 
@@ -593,6 +651,8 @@ maintenance/diagnostics: 0.3.14).
 | `POST` | `/api/compute/maintenance/netdiag` | Run a network diagnostic. |
 | `POST` | `/api/compute/maintenance/reap` | Reap orphaned replicas (no desired workload + no live container). Destructive; **dry-run unless** the body sets `dry_run: false`. Body `{ project?, workload?, replica?, dry_run?, grace_secs?, reclaim_volumes? }` — a targeted reap needs all of `project`+`workload`+`replica`, else it scans every project. Fail-closed (never reaps a live/desired replica). `501` when the node has no reaper. |
 | `GET`/`POST`/`DELETE` | `/api/compute/registry-auth[/<name>]` | Operator node-wide registry pull credentials (`[compute].registry_auth`): `GET /api/compute/registry-auth` lists names + metadata, `POST` seals/rotates a `{username,password}` under a `name`, `DELETE /api/compute/registry-auth/<name>` removes one. The credential value is never returned. |
+| `GET`/`PUT`/`DELETE` | `/api/compute/policy/{project}` | Per-project compute **backend policy + priority ceiling** (operator record). Body `{ allow?, forbid?, prefer?, priority_ceiling? }` — the backend allow/forbid/prefer set (bounded by the node allow/deny lists) plus the `priority_ceiling`, the operator-gated cap on which priority class a tenant's `compute set --priority-class` may name (omit ⇒ the node default `standard`; raise to `system` for a trusted project). `PUT` replaces the record, `DELETE` clears it (node defaults apply). A tenant can never set its own policy. Backs `boatramp compute policy`. Since 0.67.0 (`priority_ceiling`: 0.70.0). |
+| `GET`/`PUT`/`DELETE` | `/api/compute/log-redaction/{project}` | Per-project **guest-log secret-redaction opt-out** (v0.70.0 two-tier opt-out). `PUT` sets `{ "opt_out": bool }` (replaces; `200` with the stored setting), `GET` reads it (defaulting to `{ "opt_out": false }`), `DELETE` clears it back to the node default (idempotent `204`). The opt-out only ever **disables** redaction, is honored **only** when the node globally admits per-project overrides (`[compute].allow_per_project_redaction_override`), and never affects another tenant. Clearing or re-enabling takes effect on a workload's **next (re)launch**, not retroactively. See [Guest-log secret redaction](../how-to/compute.md#guest-log-secret-redaction). |
 
 See [Diagnose compute](../how-to/diagnose-compute.md).
 
@@ -609,7 +669,7 @@ writes are additionally posture-gated. Top-level paths target the `default` proj
 | `POST` | `/api/sql/:db/exec` | Run a migration / statement script against the managed database `:db`. |
 | `POST` | `/api/sql/:db/query` | Run a single query and return its rows. |
 | `POST` | `/api/sql/:db/ping` | Active per-replica reachability probe (bypasses the stored-health gate). |
-| `GET` | `/api/sql/:db/status` | The single authoritative **readiness** signal for a managed-SQL binding, covering EITHER a node-static OR a project-declared binding (the same source merge `ping` uses) — one place to poll `pending` / `starting` / `service_ready` / `provisioned` / `provision_failed` (+ `reason`) regardless of which config surface declared the binding; a bring-your-own (`url_env`) binding reports `external` (`managed: false`). A not-ready state carries `retry_after_secs`, the same hint the serve-time `503` advertises. Never opens a connection or runs a query. `501` if no managed SQL is wired on this node. |
+| `GET` | `/api/sql/:db/status` | The single authoritative **readiness** signal for a managed-SQL binding, covering EITHER a node-static OR a project-declared binding (the same source merge `ping` uses) — one place to poll `pending` / `starting` / `service_ready` / `provisioned` / `provision_failed` / `launch_failed` (+ `reason`) regardless of which config surface declared the binding; a bring-your-own (`url_env`) binding reports `external` (`managed: false`). A not-ready state carries `retry_after_secs`, the same hint the serve-time `503` advertises. Never opens a connection or runs a query. `501` if no managed SQL is wired on this node. |
 | `POST` | `/api/sql-move` | Relocate a libsql database to a new binding name, data intact — body `{project, site, from, to}`. Node-level `system` · `admin` (not this table's `project` · `deploy`); local single-node only, a remote/sqld backend is refused `422`. Backs `boatramp sql move`. |
 
 ## Schema migrations (owner-gated)
@@ -733,6 +793,13 @@ when a `[secrets]` key envelope is configured (else a clear `501`). Secrets sinc
 | `GET` | `/api/projects/:project/tenant-secrets/:tenant` | List one tenant's secret names + metadata (never project-wide — no cross-tenant name oracle). |
 | `DELETE` | `/api/projects/:project/tenant-secrets/:tenant/:name` | Delete a tenant's secret. |
 
+The CLI's default-project convenience forms — the bare `/api/secrets[/<name>]` and
+`/api/email/profiles[/<name>]` (what `boatramp secrets` / `boatramp email` call with no
+`--project`) — operate on the **default** project's sealed store and authorize on the same
+`secrets` right scoped to the `default` project (`read` for `GET`, `write` for set/delete).
+A least-privilege `project_admin:default` token can therefore manage default-project secrets
+and email profiles; a node-global `System·Admin` is **not** required.
+
 See [Store secrets](../how-to/secrets.md) and [Send email](../how-to/send-email.md).
 
 ## Tenancy schema
@@ -771,6 +838,32 @@ A function that self-declares a subgraph auto-registers on deploy; pass
 `?register_subgraph=false` to `PUT /api/functions/:name` to opt a deploy out. See
 [Federation](../how-to/graphql.md#federation).
 
+## Project bus (consumer delivery)
+
+The **external, authenticated** project-bus consumer surface — how an off-node client
+drains a project's `{project}/bus/<topic>` topics without the in-cluster messaging
+shim. Three transports (long-poll claim, durable stream, webhook sink) ride one durable
+claim/lease/ack/nack/redelivery/DLQ core. Gated by the dedicated
+[`Messaging` right](./rbac.md#resources) — **`Messaging·Read`** for consuming,
+**`Messaging·Admin`** for sinks — and distinct from the `_boatramp/bus` **operator**
+surface below (which uses `Project·*`). The `{project}` path segment is the tenant
+boundary. Present with the `handlers` feature. Since 0.74.0.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/projects/:project/bus/claim/{*topic}` | **Long-poll claim.** Lease a batch, parking up to `?wait_ms` on a publish wake (no busy-poll), else return `[]`. Query: `wait_ms` (≤5 min), `lease_ms`, `max`, `max_attempts`, `group`, `start`. Each message carries an opaque `handle` the client settles with. `Messaging·Read` on `<project>/<topic>`. |
+| `GET` | `/api/projects/:project/bus/subscribe/{*topic}` | **Durable stream.** A long-lived group subscription — SSE by default, **WebSocket** on `Upgrade`. Query: `group`, `start`, `lease_ms`, `max_ack_pending` (back-pressure), `max_attempts`, `max`. SSE settles out-of-band via `ack`/`nack` below; WS settles inline with `{"ack"\|"nack":"<handle>","delay_ms"?}` text frames. `Messaging·Read` on `<project>/<topic>`. |
+| `POST` | `/api/projects/:project/bus/ack` | Delete a claimed message for good; body `{ handle }`. `Messaging·Read` on `<project>/*` (the topic is in the opaque handle, not the path). |
+| `POST` | `/api/projects/:project/bus/nack` | Redeliver a claimed message, now or after a backoff; body `{ handle, delay_ms? }`. The attempt count is preserved (still dead-letters at `max_attempts`). `Messaging·Read` on `<project>/*`. |
+| `PUT` | `/api/projects/:project/bus/sinks/:name` | Register/replace a **webhook sink** (host-run signed-POST consumer). Body is a `WebhookSink` (`topic`, sealed `url_secret`/`sign_secret`, `egress_allow`, …). The destination is SSRF-floored at register time; a sink whose secrets aren't sealed, or whose destination is non-global, is a `400`. `Messaging·Admin` on `<project>`. |
+| `DELETE` | `/api/projects/:project/bus/sinks/:name` | Remove a sink's **runtime** registration (idempotent; `404` if absent). A same-named config-declared sink becomes active again on the next reconcile. `Messaging·Admin` on `<project>`. |
+
+A consumer that `ack`/`nack`s needs `Messaging·Read` on the project **wildcard**
+`<project>/*` (a per-topic grant alone cannot settle). Only the global `admin` role
+carries `Messaging` by default; an operator grants a consumer its right through the
+[RBAC policy](./rbac.md#the-policy-document). See
+[Consume the bus from outside the sandbox](../how-to/background-work.md#consume-the-bus-from-outside-the-sandbox-non-wasm-clients).
+
 ## Observability
 
 Present with the `handlers` feature.
@@ -785,7 +878,7 @@ Present with the `handlers` feature.
 | `POST` | `/api/sites/:site/_boatramp/dlq` | Dead-letter-queue operations. |
 | `GET`/`POST` | `/api/projects/:project/_boatramp/bus/dlq` | Shared **project-bus** DLQ: inspect (`Project·Read`) / purge·redrive·discard (`Project·Admin`). Since 0.4.24. |
 | `GET` | `/api/projects/:project/_boatramp/bus/queue/{peek,replay,groups}` | Project-bus live-queue inspection (`Project·Read`). Since 0.4.24. |
-| `POST` | `/api/projects/:project/_boatramp/bus/queue/{group,pause}` | Project-bus group reset·delete / pause·resume (`Project·Admin`). Since 0.4.24. |
+| `POST` | `/api/projects/:project/_boatramp/bus/queue/{group,pause,policy,purge}` | Project-bus group reset·delete / pause·resume / flow-control policy / destructive work-queue purge (`Project·Admin`). `group`/`pause`/`policy` since 0.4.24; `purge` since 0.76.0. |
 | `GET` | `/api/functions/:name/_boatramp/logs` | Captured per-function guest logs (project-owned read). Since 0.3.17. |
 | `GET` | `/api/functions/:name/_boatramp/logs/stream` | Stream per-function logs (SSE). Since 0.3.17. |
 

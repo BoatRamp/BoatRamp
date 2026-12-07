@@ -44,10 +44,24 @@ pub mod dns_publish;
 /// story — rides the `tcp-egress` feature.
 #[cfg(feature = "tcp-egress")]
 pub mod dns_resolve;
+/// The host-side egress SELF-REGISTER binding (`boatramp:handlers/egress-register`,
+/// PLAN-egress-runtime-authz #12, Surface 2): a granted, posture-ON guest REPLACE-SETs the `host:port`s
+/// its OWN workload may dial, written to the SAME `handlers.egress_allow` overlay the control-plane
+/// `HandlerPolicy·Write` PUT edits, host-scoped to the invocation's own per-workload key. Its own
+/// off-by-default `egress-register` feature.
+#[cfg(feature = "egress-register")]
+pub mod egress_register;
 #[cfg(feature = "email")]
 pub mod email;
 #[cfg(feature = "graphql")]
 pub mod graphql;
+/// The host-mediated HTTP-request-to-a-runtime-host binding (`boatramp:handlers/http-egress`,
+/// BR-REQ-3): the host frames + sends ONE HTTPS request to a `dynamic_egress_hosts`-allowlisted
+/// runtime host and returns a buffered response — the ergonomic sibling of `tcp-egress`'s
+/// `connect-tls` runtime-host path. Rides the SAME `tcp-egress` feature + `wasi:sockets` grant + the
+/// SAME dynamic-egress gate (no new grant kind, no new posture, no new allowlist).
+#[cfg(feature = "tcp-egress")]
+pub mod http_egress;
 #[cfg(feature = "invoke")]
 pub mod invoke;
 pub mod keyvalue;
@@ -62,6 +76,13 @@ pub mod messaging_stats;
 pub mod migrate;
 #[cfg(feature = "sql")]
 pub mod orm;
+/// The host-side **run** binding (`boatramp:handlers/run`, PLAN-run-streaming P1): a granted,
+/// posture-ON guest creates / emits-to / attaches-to / cancels a durable, correlation-scoped RUN
+/// event stream. The durable engine lives a layer up (boatramp-server) behind the `RunStore` seam;
+/// this gates only the WIT world + the `RunHost` binding + linker. Its own off-by-default
+/// `run-streaming` feature.
+#[cfg(feature = "run-streaming")]
+pub mod run;
 /// The guest sealed-state mint binding (`boatramp:handlers/sealed-state`, PLAN-sealed-state-source): a
 /// granted guest mints an AEAD-sealed state token bound to THIS invocation's host-resolved
 /// tenant+project+site, for a later pre-auth SSO callback to resolve via the `sealed-state` tenancy
@@ -198,6 +219,14 @@ pub struct Bindings {
     /// only when the node posture `allow_guest_tcp_egress` is on; even then the gate is
     /// connect-only and SSRF-floored. Never guest-supplied — host config on the deploy record.
     egress_allowlist: Arc<[String]>,
+    /// This invocation's per-component **dynamic egress host allowlist** for the host-mediated
+    /// `tcp-egress` runtime-resolved-host dial (BR-REQ-2): `host-glob:port` entries whose NAME a
+    /// guest-supplied `connect-tls` host is matched against. Empty ⇒ deny-all (the runtime-host path
+    /// is simply unavailable; the static `egress_allowlist` is unaffected). Consulted by the
+    /// `tcp-egress` binding ONLY on the implicit-TLS dial (HTTPS-only) and ONLY when the node posture
+    /// `allow_guest_dynamic_egress` is on; even then the gate keeps the SSRF floor + the one-shot
+    /// DNS-rebind choke. Never guest-supplied — host config on the deploy record.
+    dynamic_egress_hosts: Arc<[String]>,
     /// The `dns-resolve` grant (mailroom cap-req #20): the server-provided host-side DNS resolver
     /// (MX + addr, with its own cache). `None` ⇒ not granted (every resolve ⇒ `access-denied`). The
     /// egress POSTURE (`allow_guest_tcp_egress`) + the SSRF floor are applied by the binding from the
@@ -211,6 +240,18 @@ pub struct Bindings {
     /// carried here. The guest never sees the provider credential.
     #[cfg(feature = "dns-publish")]
     dns_publish: Option<dns_publish::DnsPublishBinding>,
+    /// The `egress-register` grant (PLAN-egress-runtime-authz #12, Surface 2): the host-held writer
+    /// (baked to THIS invocation's per-workload key) + the node posture, store-resident so the per-call
+    /// `EgressRegisterHost` view borrows it. `None` ⇒ not granted (every `set-egress` ⇒ `access-denied`).
+    #[cfg(feature = "egress-register")]
+    egress_register: Option<egress_register::EgressRegisterBinding>,
+    /// The `run` grant (PLAN-run-streaming P1): the host-held [`RunStore`](run::RunStore), baked to
+    /// THIS invocation's resolved `(project, tenant)` by the server's `build_bindings`, so the guest
+    /// names only a `run-id`. `None` ⇒ not granted (every run op ⇒ `access-denied`). The node posture
+    /// (`allow_guest_run_streaming`) is applied by the engine from `HostState` at link, like
+    /// `egress-register`.
+    #[cfg(feature = "run-streaming")]
+    run: Option<run::RunBinding>,
     /// HOST-MEDIATED egress only (mailroom cap-req #19): when set, a non-empty `egress_allowlist`
     /// feeds ONLY the host-mediated `tcp-egress` binding (the host dials + terminates TLS), and
     /// `new_store` does NOT install the permissive GUEST `socket_addr_check` — so the guest's own
@@ -394,6 +435,23 @@ impl Bindings {
         self.egress_allowlist.clone()
     }
 
+    /// Set this invocation's per-component **dynamic egress host allowlist** (BR-REQ-2) for the
+    /// host-mediated `tcp-egress` runtime-resolved-host dial. Entries are `host-glob:port`. Attach
+    /// ONLY when the component is granted the host-mediated `tcp-egress` capability (the `wasi:sockets`
+    /// grant); an ungranted or empty allowlist leaves the runtime-host path deny-all (the static
+    /// `egress_allowlist` is independent). Host config on the deploy record — never guest-supplied.
+    #[must_use]
+    pub fn with_dynamic_egress_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.dynamic_egress_hosts = Arc::from(hosts);
+        self
+    }
+
+    /// This invocation's dynamic egress host allowlist (empty ⇒ the runtime-host path is deny-all).
+    /// Read by the engine's `build_linker` closure to build the per-invocation `TcpEgressHost`.
+    pub fn dynamic_egress_hosts(&self) -> Arc<[String]> {
+        self.dynamic_egress_hosts.clone()
+    }
+
     /// Whether this invocation is HOST-MEDIATED-egress-only (mailroom cap-req #19): a non-empty
     /// `egress_allowlist` feeds ONLY the host-mediated `tcp-egress` binding and `new_store` installs
     /// NO permissive guest `socket_addr_check`, so the guest's own `wasi:sockets` stays deny-all. Set
@@ -436,6 +494,45 @@ impl Bindings {
         self.dns_publish.as_ref()
     }
 
+    /// This invocation's `egress-register` grant (`None` ⇒ not granted). Read by the engine's
+    /// `build_linker` closure to build the per-invocation `EgressRegisterHost` (PLAN-egress-runtime-authz
+    /// #12, Surface 2).
+    #[cfg(feature = "egress-register")]
+    pub fn egress_register(&self) -> Option<&egress_register::EgressRegisterBinding> {
+        self.egress_register.as_ref()
+    }
+
+    /// Grant the `egress-register` capability (PLAN-egress-runtime-authz #12, Surface 2), backed by the
+    /// host-held `writer` (baked to THIS invocation's per-workload key by the server's `build_bindings`).
+    /// The guest supplies ONLY the host set — never a key — so it can set ONLY its own workload's
+    /// `egress_allow` overlay. The node posture (`allow_guest_egress_register`) is applied by the engine
+    /// from `HostState` at link, like `dns-publish`.
+    #[cfg(feature = "egress-register")]
+    pub fn with_egress_register(
+        mut self,
+        writer: std::sync::Arc<dyn egress_register::EgressRegisterWriter>,
+    ) -> Self {
+        self.egress_register = Some(egress_register::EgressRegisterBinding::new(writer));
+        self
+    }
+
+    /// This invocation's `run` grant (`None` ⇒ not granted). Read by the engine's `build_linker`
+    /// closure to build the per-invocation `RunHost` (PLAN-run-streaming P1).
+    #[cfg(feature = "run-streaming")]
+    pub fn run(&self) -> Option<&run::RunBinding> {
+        self.run.as_ref()
+    }
+
+    /// Grant the `run` capability (PLAN-run-streaming P1), backed by the host-held `store` the server
+    /// bakes to THIS invocation's resolved `(project, tenant)`. The guest supplies ONLY a `run-id`, so
+    /// it can only ever reach its own tenant's runs. The node posture (`allow_guest_run_streaming`) is
+    /// applied by the engine from `HostState` at link, like `egress-register`.
+    #[cfg(feature = "run-streaming")]
+    pub fn with_run(mut self, store: std::sync::Arc<dyn run::RunStore>) -> Self {
+        self.run = Some(run::RunBinding::new(store));
+        self
+    }
+
     /// Grant the `dns-publish` capability (cap-req #24 WS3), backed by the host-held `provider` writer
     /// authoritative over `zone_root`. `writable_zones` is the per-grant allowlist constraining the
     /// record's OWN name (empty ⇒ deny-all); `ns_targets` is the per-grant NS-target allowlist for a
@@ -460,6 +557,26 @@ impl Bindings {
             ns_targets,
             audit,
         ));
+        self
+    }
+
+    /// Attach (or augment) the RUNTIME per-tenant DNS-credential registry (cap-req #31): the host-sealed
+    /// store, the provider factory, and THIS invocation's host-resolved `(project, tenant)` + the
+    /// per-component `dynamic_dns_zones` allowlist. If an operator [`with_dns_publish`](Self::with_dns_publish)
+    /// binding is already present on this `Bindings`, the runtime registry is ADDED to it (both paths
+    /// coexist and route per-zone); otherwise a runtime-only binding is created. The posture gate
+    /// (`allow_guest_dynamic_dns_publish`) + the budget are enforced by the host binding; the guest
+    /// never sees a stored token.
+    #[cfg(feature = "dns-publish")]
+    pub fn with_dns_publish_runtime(
+        mut self,
+        runtime: dns_publish::RuntimeDnsRegistry,
+        audit: std::sync::Arc<dyn dns_publish::DnsPublishAuditSink>,
+    ) -> Self {
+        self.dns_publish = Some(match self.dns_publish.take() {
+            Some(binding) => binding.with_runtime(runtime),
+            None => dns_publish::DnsPublishBinding::runtime_only(runtime, audit),
+        });
         self
     }
 

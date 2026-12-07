@@ -148,6 +148,198 @@ fn sysctl_string(name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Node memory-capacity detection (compute inventory `free_mem_mib`)
+// ---------------------------------------------------------------------------
+//
+// The scheduler's fit-check is `node.free_mem_mib >= spec.mem_mib` (see
+// `boatramp_core::compute::place_replicas`). That figure is set ONCE here at boot and
+// advertised to placement. Historically `[compute].mem_mib == 0` (the default)
+// advertised a HARDCODED 1 GiB — so on a 64 GiB box a 2 GiB workload could never place
+// on ANY node, while vCPUs were (correctly) host-detected. These helpers advertise the
+// node's REAL memory instead: the detected host/cgroup total minus an OS/boatramp
+// reserve, still overridable by an explicit `[compute].mem_mib` pin.
+
+/// Advertised schedulable memory (MiB) from the `[compute]` config + a detected total.
+/// `cfg_mem_mib > 0` is an explicit pin, used verbatim. Otherwise advertise
+/// `detected_total − reserve`, where `reserve` is `cfg_reserve_mib` when non-zero, else
+/// the [`default_mem_reserve_mib`] policy. A `None` detected total (detection failed —
+/// non-Linux, or `/proc` + cgroup both unreadable) falls back to the conservative
+/// legacy 1 GiB, so an UNDETECTABLE host never over-advertises into OOM.
+fn advertised_mem_mib(
+    cfg_mem_mib: u32,
+    cfg_reserve_mib: u32,
+    detected_total_mib: Option<u32>,
+) -> u32 {
+    if cfg_mem_mib > 0 {
+        return cfg_mem_mib;
+    }
+    let Some(total) = detected_total_mib else {
+        return 1024;
+    };
+    let reserve = if cfg_reserve_mib > 0 {
+        cfg_reserve_mib
+    } else {
+        default_mem_reserve_mib(total)
+    };
+    total.saturating_sub(reserve)
+}
+
+/// OS + boatramp memory headroom (MiB) for an auto-detected `total`: the larger of
+/// 1 GiB or 1/16 (6.25%) of the total. The 1 GiB floor keeps a small node usable; the
+/// fraction scales headroom on a large one (e.g. 4 GiB held back on a 64 GiB host) so
+/// the node does not advertise RAM into host OOM.
+fn default_mem_reserve_mib(total_mib: u32) -> u32 {
+    (total_mib / 16).max(1024)
+}
+
+/// The host/cgroup memory total in MiB, cgroup-aware, or `None` when undetectable
+/// (e.g. a non-Linux host where `/proc/meminfo` is absent). Takes the SMALLER of the
+/// host `/proc/meminfo` `MemTotal` and the process's effective cgroup memory limit, so a
+/// containerized node advertises its cgroup ceiling, never the whole host.
+fn detect_total_mem_mib() -> Option<u32> {
+    let host = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_meminfo_memtotal_bytes(&s));
+    let cgroup = detect_cgroup_mem_limit_bytes();
+    let bytes = match (host, cgroup) {
+        (Some(h), Some(c)) => h.min(c),
+        (Some(h), None) => h,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    Some(bytes_to_mib(bytes))
+}
+
+/// The process's effective cgroup memory limit in bytes: cgroup v2 `memory.max` (the
+/// unified hierarchy) else cgroup v1 `memory/memory.limit_in_bytes`. In BOTH tiers the
+/// process's OWN cgroup is resolved from `/proc/self/cgroup` first, then the mount root
+/// is used as a fallback — so a containerized node reads its real per-container ceiling,
+/// not the host root cgroup. `None` when neither is present or the limit is "unlimited"
+/// (`max` on v2, the near-`u64::MAX` sentinel on v1).
+fn detect_cgroup_mem_limit_bytes() -> Option<u64> {
+    let proc_self = std::fs::read_to_string("/proc/self/cgroup").ok();
+    cgroup_mem_limit_from(proc_self.as_deref(), |p| std::fs::read_to_string(p).ok())
+}
+
+/// The cgroup-tier decision logic, factored out of the `/proc` + `/sys` reads so it is
+/// unit-testable without a real cgroupfs: `proc_self_cgroup` is the `/proc/self/cgroup`
+/// contents (if readable) and `read` reads a `/sys/fs/cgroup/...` file (`None` on miss).
+///
+/// v2 is the unified hierarchy; v1 the legacy `memory` controller. Each tier reads the
+/// process's OWN cgroup (resolved from `/proc/self/cgroup`) first, falling back to the
+/// mount root only when that misses or parses to `None`. With a private cgroup namespace
+/// (the Docker/containerd default) the process path is `/`, so the resolved read and the
+/// mount-root read coincide — but with `--cgroupns=host` (Docker's default on a v1 host)
+/// the mount root is the HOST ROOT cgroup = the unlimited sentinel, and reading only the
+/// mount root would miss the container's real limit and over-advertise the host RAM.
+fn cgroup_mem_limit_from(
+    proc_self_cgroup: Option<&str>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Option<u64> {
+    // cgroup v2 (unified): the process's own `memory.max`, then the mount root.
+    if let Some(path) = proc_self_cgroup.and_then(cgroup_v2_rel_path_from)
+        && let Some(s) = read(&format!("/sys/fs/cgroup{path}/memory.max"))
+        && let Some(b) = parse_cgroup_mem_max_v2(&s)
+    {
+        return Some(b);
+    }
+    if let Some(s) = read("/sys/fs/cgroup/memory.max")
+        && let Some(b) = parse_cgroup_mem_max_v2(&s)
+    {
+        return Some(b);
+    }
+    // cgroup v1 (legacy `memory` controller): the process's own
+    // `memory.limit_in_bytes`, then the mount root. The resolved read is the fix for
+    // host-cgroupns over-advertise (see the doc comment above).
+    if let Some(path) = proc_self_cgroup.and_then(cgroup_v1_mem_rel_path_from)
+        && let Some(s) = read(&format!(
+            "/sys/fs/cgroup/memory{path}/memory.limit_in_bytes"
+        ))
+        && let Some(b) = parse_cgroup_mem_limit_v1(&s)
+    {
+        return Some(b);
+    }
+    read("/sys/fs/cgroup/memory/memory.limit_in_bytes").and_then(|s| parse_cgroup_mem_limit_v1(&s))
+}
+
+/// A process's cgroup v2 relative path from the `/proc/self/cgroup` `0::<path>` line,
+/// WITHOUT a trailing slash so the caller can build `/sys/fs/cgroup<path>/memory.max`.
+/// `/` (the root) maps to the empty string. `None` when there is no v2 (`0::`) line.
+fn cgroup_v2_rel_path_from(s: &str) -> Option<String> {
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let p = rest.trim();
+            return Some(if p == "/" {
+                String::new()
+            } else {
+                p.to_string()
+            });
+        }
+    }
+    None
+}
+
+/// A process's cgroup v1 `memory`-controller relative path from `/proc/self/cgroup`,
+/// WITHOUT a trailing slash so the caller can build
+/// `/sys/fs/cgroup/memory<path>/memory.limit_in_bytes`. Each v1 line is
+/// `hierarchy-ID:controller-list:/cgroup-path`, where `controller-list` is a comma-joined
+/// set that may bundle `memory` with others (e.g. `4:cpu,cpuacct,memory:/docker/abc`), so
+/// the list is split on `,` and matched against `memory` exactly. `/` (the root) maps to
+/// the empty string. `None` when no line carries the `memory` controller.
+fn cgroup_v1_mem_rel_path_from(s: &str) -> Option<String> {
+    for line in s.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if controllers.split(',').any(|c| c == "memory") {
+            let p = path.trim();
+            return Some(if p == "/" {
+                String::new()
+            } else {
+                p.to_string()
+            });
+        }
+    }
+    None
+}
+
+/// Parse `/proc/meminfo` for the `MemTotal:` line (kB) → bytes.
+fn parse_meminfo_memtotal_bytes(s: &str) -> Option<u64> {
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Parse a cgroup v2 `memory.max` value: a byte count, or the literal `max`
+/// (unlimited ⇒ `None`).
+fn parse_cgroup_mem_max_v2(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t == "max" {
+        return None;
+    }
+    t.parse::<u64>().ok()
+}
+
+/// Parse a cgroup v1 `memory.limit_in_bytes` value. The v1 "unlimited" sentinel is a
+/// near-`u64::MAX` number (`PAGE_COUNTER_MAX`, page-rounded), so anything at or above
+/// 2^60 bytes (1 EiB) is treated as unlimited (`None`).
+fn parse_cgroup_mem_limit_v1(s: &str) -> Option<u64> {
+    let v: u64 = s.trim().parse().ok()?;
+    if v >= (1u64 << 60) { None } else { Some(v) }
+}
+
+/// Bytes → MiB, saturating into `u32`.
+fn bytes_to_mib(bytes: u64) -> u32 {
+    u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX)
+}
+
 /// Build this node's compute [`BackendRegistry`] + scheduler [`Node`] inventory
 /// from the optional `[compute]` config. Backends
 /// are **capability-detected**: a reachable Docker daemon ⇒ `docker`; Linux ⇒ the
@@ -261,6 +453,33 @@ pub async fn build_compute(
         return (backends, empty_node(node_id));
     };
 
+    // Install the operator's private-registry SSRF allow-list (U25) into the shared OCI pull
+    // screen BEFORE any backend can pull. Unset ⇒ the screen stays fully block-by-default
+    // (fail-closed). A malformed CIDR leaves the global at its block-all default and logs —
+    // the private registry just won't resolve until the config is fixed (fail closed), rather
+    // than silently installing a partial list.
+    if let Err(e) =
+        boatramp_firecracker::oci::install_private_registry_allowlist(&cfg.allow_private_registries)
+    {
+        tracing::error!(
+            "invalid [compute].allow_private_registries ({e}); keeping the registry SSRF \
+             screen fully block-by-default until the config is corrected"
+        );
+    }
+
+    // Install the operator's registry-pull timeouts (U30) so a dead/stalling registry fails the
+    // pull in bounded time instead of hanging every launch behind it. Unset ⇒ the built-in
+    // defaults (10s connect / 30s idle / 120s overall on the small control-plane requests /
+    // 600s overall wall-clock deadline on the whole pull — the last bounds a slow-drip registry
+    // that would otherwise freeze the serial reconcile loop, a cross-tenant DoS).
+    boatramp_firecracker::oci::install_registry_pull_timeouts(cfg.registry_pull_timeouts);
+
+    // Install the operator's registry-pull byte ceilings (Security HIGH follow-up) so a
+    // malicious registry cannot exhaust node memory/disk by streaming an oversize body — each
+    // blob is aborted mid-download past its cap. Unset ⇒ the built-in defaults (10 GiB per blob /
+    // 20 GiB per image), generous enough that no real image is refused.
+    boatramp_firecracker::oci::install_registry_pull_limits(cfg.registry_pull_limits);
+
     // Compute-backend selection (mailroom #26): the `kubernetes` backend is used when it
     // is explicitly pinned (`[compute].backend = "kubernetes"`) OR auto-detected
     // in-cluster (`KUBERNETES_SERVICE_HOST` + a mounted ServiceAccount token, and no other
@@ -335,15 +554,23 @@ pub async fn build_compute(
     if !use_k8s {
         match boatramp_docker::DockerBackend::connect() {
             Ok(docker) => {
-                // `writable_root` and `cap_add` are honored only under the single-tenant
-                // posture (`!strict`); the multi-tenant guard keeps the hardened read-only
-                // root and every capability dropped.
+                // `writable_root`, `cap_add`, and local-image reuse (`pull_policy`
+                // if-not-present/never) are honored only under the single-tenant posture
+                // (`!strict`); the multi-tenant guard keeps the hardened read-only root,
+                // every capability dropped, and refuses local-image reuse on the shared
+                // image store (F1).
                 let docker = docker
                     .with_endpoint(cfg.docker_endpoint)
                     .with_volume_mode(cfg.docker_volume_mode)
                     .with_data_dir(data_dir)
                     .with_writable_root_allowed(!strict)
                     .with_cap_add_allowed(!strict)
+                    .with_local_image_reuse_allowed(!strict)
+                    // Node-global guest-log secret redaction (System·Admin opt-out; on by
+                    // default). Never a tenant knob. The admission gate (tier 2) decides whether
+                    // a per-project opt-out is honored — default off.
+                    .with_guest_log_redaction(cfg.redact_guest_log_secrets)
+                    .with_per_project_redaction_override(cfg.allow_per_project_redaction_override)
                     .with_ephemeral_timeout(std::time::Duration::from_secs(
                         cfg.docker_ephemeral_timeout_secs,
                     ));
@@ -371,7 +598,13 @@ pub async fn build_compute(
     #[cfg(target_os = "linux")]
     let shared_ip_authority: Option<boatramp_core::ipam::IpAuthority> =
         match boatramp_core::ipam::IpAuthority::new(&cfg.subnet) {
-            Ok(a) => Some(a),
+            // Release quarantine (U17): hold a just-released guest IP out of the fresh
+            // allocation scan for a cooldown, so a reissued IP — and its deterministic
+            // MAC = f(IP) — can't instantly route a new tenant into a prior tenant's
+            // stale-peer traffic. The stable-relaunch path (a replica reclaiming its own
+            // free address) bypasses it, so a container's endpoint stays stable across a
+            // stop+relaunch. Shared by both co-located backends on this bridge/subnet.
+            Ok(a) => Some(a.with_release_cooldown(std::time::Duration::from_secs(30))),
             Err(e) => {
                 tracing::warn!(%e, subnet = %cfg.subnet, "bad compute subnet; container + embedded-VMM backends disabled");
                 None
@@ -407,6 +640,35 @@ pub async fn build_compute(
     // Native container backend (Linux only).
     #[cfg(target_os = "linux")]
     if bridge_ready {
+        // Per-port L2/L3 anti-spoof posture-gate: the container veths share the node bridge
+        // with the (anti-spoofed) VMM taps + every sibling (incl. managed Postgres), so each
+        // veth needs a per-port nftables filter or a malicious container can ARP/source-IP
+        // spoof a neighbor. Probe whether nft is usable ONCE here, then fail-closed on a
+        // multi-tenant host that can't install it (refuse launches) and warn-and-proceed on a
+        // single-tenant (operator-trusted) one. This is what makes retrofitting the filter
+        // onto the production backend safe on nft-less hosts.
+        let antispoof = match boatramp_container::probe_nft_bridge() {
+            Ok(()) => boatramp_container::AntiSpoof::Enforced,
+            Err(e) if strict => {
+                tracing::error!(
+                    reason = %e,
+                    "multi-tenant node: nftables bridge anti-spoof is UNAVAILABLE; the native \
+                     container backend will REFUSE every launch (a container veth cannot be \
+                     given per-port L2 isolation from its neighbors on the shared bridge). \
+                     Install nftables and grant this node CAP_NET_ADMIN, or run it single-tenant."
+                );
+                boatramp_container::AntiSpoof::RefuseMultiTenant
+            }
+            Err(e) => {
+                tracing::warn!(
+                    reason = %e,
+                    "single-tenant node: nftables bridge anti-spoof is unavailable; container \
+                     veths will have NO per-port L2/L3 anti-spoof (operator-trusted posture). \
+                     A MULTI-TENANT host REQUIRES nftables + CAP_NET_ADMIN for this backend."
+                );
+                boatramp_container::AntiSpoof::DisabledSingleTenant
+            }
+        };
         match worker_exe.map_or_else(std::env::current_exe, |p| Ok(p.to_path_buf())) {
             Ok(self_exe) => match boatramp_container::ContainerBackend::new(
                 storage.clone(),
@@ -416,9 +678,20 @@ pub async fn build_compute(
                 self_exe,
             ) {
                 Ok(c) => {
+                    // The per-veth anti-spoof posture decided above (fail-closed on a
+                    // multi-tenant nft-less host).
+                    let c = c.with_antispoof(antispoof);
                     // Single-tenant posture (`!strict`) may honor `cap_add`; multi-tenant
                     // keeps every capability dropped.
                     let c = c.with_cap_add_allowed(!strict);
+                    // Node-global guest-log secret redaction (System·Admin opt-out; on by
+                    // default). Never a tenant knob. The admission gate (tier 2) decides whether
+                    // a per-project opt-out is honored — default off.
+                    let c = c
+                        .with_guest_log_redaction(cfg.redact_guest_log_secrets)
+                        .with_per_project_redaction_override(
+                            cfg.allow_per_project_redaction_override,
+                        );
                     // Point each container's resolv.conf at the internal DNS on the
                     // bridge gateway when the resolver is enabled (default on). The
                     // node starts the resolver task (see `spawn_internal_dns`); the
@@ -492,6 +765,13 @@ pub async fn build_compute(
                             Some(a) => vmm.with_ip_authority(a.clone()),
                             None => vmm,
                         };
+                        // Boot sweep (U17): SIGKILL prior-incarnation `__vmm-run` workers
+                        // (orphaned microVMs still holding taps after a node crash) and
+                        // delete their stale `tap-*` devices + anti-spoof tables BEFORE
+                        // the reconcile loop allocates — the in-memory registry doesn't
+                        // survive a restart. Best-effort; mirrors the container backend's
+                        // startup cgroup sweep.
+                        vmm.sweep_orphans();
                         backends.insert("vmm-embedded".to_string(), std::sync::Arc::new(vmm));
                     }
                     Err(e) => tracing::warn!(%e, "embedded VMM backend unavailable"),
@@ -564,17 +844,37 @@ pub async fn build_compute(
             .map(|n| n.get() as u32)
             .unwrap_or(1)
     };
-    let free_mem_mib = if cfg.mem_mib > 0 { cfg.mem_mib } else { 1024 };
+    // Advertise the node's REAL schedulable memory: `cfg.mem_mib == 0` (the default)
+    // auto-detects the host/cgroup total minus a reserve (see `advertised_mem_mib`); a
+    // non-zero value is an explicit pin. Before this, `0` advertised a hardcoded 1 GiB
+    // regardless of host RAM, so any workload needing > 1 GiB failed the scheduler's
+    // `free_mem >= need_mem` fit-check on EVERY node — even a 64 GiB box.
+    let detected_total_mib = detect_total_mem_mib();
+    let free_mem_mib = advertised_mem_mib(cfg.mem_mib, cfg.mem_reserve_mib, detected_total_mib);
+    if free_mem_mib == 0 {
+        tracing::warn!(
+            ?detected_total_mib,
+            reserve_mib = cfg.mem_reserve_mib,
+            "advertised schedulable compute memory is 0 MiB — the detected host/cgroup \
+             total minus the reserve headroom leaves nothing; pin [compute].mem_mib or \
+             lower [compute].mem_reserve_mib"
+        );
+    }
     let advertised: Vec<BackendKind> = backends
         .iter()
         .map(|(id, b)| {
             let caps = b.capabilities();
-            BackendKind {
-                id: id.clone(),
-                isolation: caps.isolation,
-                persistent_volumes: caps.persistent_volumes,
-                scale_to_zero: caps.scale_to_zero,
-            }
+            // Source + credential support comes from the backend itself so the
+            // scheduler's placement gate can never drift from the backend's real
+            // `materialize` contract (which `RootSource` kinds it runs, whether it
+            // applies a per-project registry pull credential).
+            let support = b.source_support();
+            BackendKind::new(id.clone(), caps.isolation)
+                .with_persistent_volumes(caps.persistent_volumes)
+                .with_scale_to_zero(caps.scale_to_zero)
+                .with_accepted_sources(support.accepted_sources)
+                .with_private_registry_credential(support.private_registry_credential)
+                .with_primary_source(support.primary_source)
         })
         .collect();
     tracing::info!(backends = ?advertised, free_vcpus, free_mem_mib, "compute node inventory");
@@ -843,7 +1143,7 @@ impl boatramp_core::compute::ComputeExec for NodeComputeExec {
         argv: &[String],
         stdin: Option<&[u8]>,
     ) -> Result<boatramp_core::compute::ExecOutput, boatramp_core::compute::ExecError> {
-        use boatramp_core::compute::{BackendError, ExecError, ReplicaPhase};
+        use boatramp_core::compute::{BackendError, ExecError, Readiness, ReplicaPhase};
         use boatramp_core::project::ProjectRef;
         let states = self
             .deploy
@@ -851,11 +1151,20 @@ impl boatramp_core::compute::ComputeExec for NodeComputeExec {
             .await
             .map_err(|e| ExecError::Other(e.to_string()))?;
         // A running replica — prefer a healthy one, else any running (a just-launched
-        // DB may not be health-marked yet but can still accept an exec).
+        // DB may not be health-marked yet but can still accept an exec). A `LaunchFailed`
+        // marker is `phase=Running` but has NO live container (empty `backend_ref`), so it
+        // must be excluded from the fallback too — otherwise an exec against a workload whose
+        // only replica is a launch-failure marker would try to exec into a nonexistent
+        // container instead of returning the clean `NoReplica`. (Mirrors how the DNS/endpoint
+        // selectors already gate it out via `readiness`.)
+        let running = |s: &&boatramp_core::compute::ObservedInstance| {
+            s.phase == ReplicaPhase::Running
+                && !matches!(s.readiness, Readiness::LaunchFailed { .. })
+        };
         let target = states
             .iter()
-            .find(|s| s.phase == ReplicaPhase::Running && s.healthy)
-            .or_else(|| states.iter().find(|s| s.phase == ReplicaPhase::Running))
+            .find(|s| running(s) && s.healthy)
+            .or_else(|| states.iter().find(running))
             .ok_or_else(|| ExecError::NoReplica(workload.to_string()))?;
         let backend = self
             .backends
@@ -1515,14 +1824,216 @@ mod tests {
     use async_trait::async_trait;
     use boatramp_core::compute::{
         Artifact, BackendError, Capabilities, ComputeBackend, ComputeSpec, ComputeVolumes,
-        ComputeWorkload, Health, Instance, InstanceHandle, IsolationClass, IsolationRequirement,
-        LaunchRequest, RestartPolicy, RootSource, VolumeError, VolumeInfo, VolumeRef,
+        ComputeWorkload, Health, Instance, InstanceHandle, IsolationClass, LaunchRequest,
+        RootSource, VolumeError, VolumeInfo, VolumeRef,
     };
     use boatramp_core::deploy::DeployStore;
     use boatramp_core::project::ProjectRef;
     use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    // --- node memory-capacity detection ------------------------------------
+
+    #[test]
+    fn meminfo_memtotal_parses_to_bytes() {
+        // A real `/proc/meminfo` head (lighthouse: ~64 GiB).
+        let s = "MemTotal:       65621340 kB\nMemFree:        1234 kB\n";
+        assert_eq!(parse_meminfo_memtotal_bytes(s), Some(65_621_340u64 * 1024));
+        assert_eq!(parse_meminfo_memtotal_bytes("Bogus: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn cgroup_v2_memory_max_parses_number_and_unlimited() {
+        assert_eq!(parse_cgroup_mem_max_v2("2147483648\n"), Some(2_147_483_648));
+        assert_eq!(parse_cgroup_mem_max_v2("max\n"), None); // unlimited
+        assert_eq!(parse_cgroup_mem_max_v2("not-a-number"), None);
+    }
+
+    #[test]
+    fn cgroup_v1_limit_treats_the_huge_sentinel_as_unlimited() {
+        assert_eq!(parse_cgroup_mem_limit_v1("536870912\n"), Some(536_870_912));
+        // v1 "unlimited" sentinel (near u64::MAX) ⇒ None, so we fall back to the host.
+        assert_eq!(parse_cgroup_mem_limit_v1("9223372036854771712"), None);
+    }
+
+    #[test]
+    fn cgroup_v2_rel_path_parses_the_unified_line() {
+        assert_eq!(
+            cgroup_v2_rel_path_from("0::/docker/abc\n").as_deref(),
+            Some("/docker/abc")
+        );
+        // The root maps to the empty string (the resolved read is then the mount root).
+        assert_eq!(cgroup_v2_rel_path_from("0::/\n").as_deref(), Some(""));
+        // A pure-v1 proc file has no `0::` line.
+        assert_eq!(cgroup_v2_rel_path_from("4:memory:/x\n"), None);
+    }
+
+    #[test]
+    fn cgroup_v1_mem_rel_path_picks_the_memory_controller() {
+        // The `memory` controller bundled in a comma-joined list with others.
+        assert_eq!(
+            cgroup_v1_mem_rel_path_from("4:cpu,cpuacct,memory:/docker/abc\n").as_deref(),
+            Some("/docker/abc")
+        );
+        // The specific case called out in the finding.
+        assert_eq!(
+            cgroup_v1_mem_rel_path_from("4:cpu,memory:/x\n").as_deref(),
+            Some("/x")
+        );
+        // `memory` at the root ⇒ empty string (resolved read == the mount root).
+        assert_eq!(
+            cgroup_v1_mem_rel_path_from("3:memory:/\n").as_deref(),
+            Some("")
+        );
+        // Exact match only — a controller merely CONTAINING "memory" must NOT match.
+        assert_eq!(cgroup_v1_mem_rel_path_from("2:memoryfoo:/y\n"), None);
+        // No `memory` controller anywhere (incl. the empty-controller v2 line).
+        assert_eq!(
+            cgroup_v1_mem_rel_path_from("1:cpu,cpuacct:/z\n0::/u\n"),
+            None
+        );
+        // A realistic multi-line proc file: the `memory` line is picked among the rest.
+        let proc = "6:cpuset:/a\n5:cpu,cpuacct:/a\n4:memory:/docker/deadbeef\n3:devices:/a\n0::/\n";
+        assert_eq!(
+            cgroup_v1_mem_rel_path_from(proc).as_deref(),
+            Some("/docker/deadbeef")
+        );
+    }
+
+    #[test]
+    fn cgroup_v2_resolves_the_process_subpath() {
+        // The refactor must preserve v2: resolve the process's own cgroup, read its
+        // `memory.max`.
+        let proc = "0::/docker/abc\n";
+        let read = |p: &str| -> Option<String> {
+            match p {
+                "/sys/fs/cgroup/docker/abc/memory.max" => Some("2147483648\n".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(cgroup_mem_limit_from(Some(proc), read), Some(2_147_483_648));
+    }
+
+    #[test]
+    fn cgroup_v1_resolves_the_process_subpath_not_the_host_root() {
+        // THE FINDING: a v1 host with Docker's default `--cgroupns=host`. The mount-root
+        // `memory.limit_in_bytes` is the HOST ROOT cgroup = the near-u64::MAX unlimited
+        // sentinel, but THIS process's own `memory` sub-cgroup carries the real 2 GiB
+        // container cap. Detection must return the sub-cgroup limit, NOT fall through to
+        // the mount root (which would parse to None → whole host RAM → OOM over-advertise).
+        let proc = "5:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n3:cpuset:/docker/abc\n";
+        let read = |p: &str| -> Option<String> {
+            match p {
+                // No unified (v2) hierarchy on a pure-v1 host.
+                "/sys/fs/cgroup/memory.max" => None,
+                // The process's own memory sub-cgroup: the real 2 GiB cap.
+                "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes" => {
+                    Some("2147483648\n".into())
+                }
+                // The mount root == the host root cgroup == unlimited sentinel.
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes" => {
+                    Some("9223372036854771712\n".into())
+                }
+                _ => None,
+            }
+        };
+        assert_eq!(cgroup_mem_limit_from(Some(proc), read), Some(2_147_483_648));
+    }
+
+    #[test]
+    fn cgroup_v1_unlimited_subpath_still_falls_through_to_the_mount_root() {
+        // A sub-cgroup that is ITSELF unlimited (sentinel) must not short-circuit to
+        // None — it falls back to the mount-root read, preserving the sentinel handling.
+        let proc = "4:memory:/docker/abc\n";
+        let read = |p: &str| -> Option<String> {
+            match p {
+                "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes" => {
+                    Some("9223372036854771712\n".into())
+                }
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes" => Some("1073741824\n".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(cgroup_mem_limit_from(Some(proc), read), Some(1_073_741_824));
+    }
+
+    #[test]
+    fn cgroup_limit_is_none_when_everything_is_unlimited_or_absent() {
+        // No proc file and nothing readable ⇒ None (detection then falls to /proc/meminfo).
+        assert_eq!(cgroup_mem_limit_from(None, |_| None), None);
+        // v1 sub-path + mount root both unlimited (no v2 `memory.max`) ⇒ None.
+        let proc = "4:memory:/docker/abc\n";
+        let read = |p: &str| -> Option<String> {
+            // Only the v1 `memory.limit_in_bytes` files exist, and both are the sentinel.
+            if p.ends_with("memory.limit_in_bytes") {
+                Some("9223372036854771712\n".into())
+            } else {
+                None
+            }
+        };
+        assert_eq!(cgroup_mem_limit_from(Some(proc), read), None);
+    }
+
+    #[test]
+    fn reserve_policy_floors_at_1gib_and_scales_above() {
+        assert_eq!(default_mem_reserve_mib(2048), 1024); // 1 GiB floor on a small node
+        assert_eq!(default_mem_reserve_mib(4096), 1024); // still the floor (4096/16=256)
+        assert_eq!(default_mem_reserve_mib(65536), 4096); // 6.25% on a 64 GiB host
+    }
+
+    #[test]
+    fn advertised_mem_pins_an_explicit_value() {
+        // A non-zero `[compute].mem_mib` is used verbatim — no detection, no reserve.
+        assert_eq!(advertised_mem_mib(8192, 0, Some(65536)), 8192);
+        assert_eq!(advertised_mem_mib(8192, 0, None), 8192);
+    }
+
+    #[test]
+    fn advertised_mem_autodetects_total_minus_reserve() {
+        // 64 GiB host, default reserve (4 GiB) ⇒ advertise ~60 GiB.
+        assert_eq!(advertised_mem_mib(0, 0, Some(65536)), 65536 - 4096);
+        // An explicit reserve override is honored.
+        assert_eq!(advertised_mem_mib(0, 2048, Some(65536)), 65536 - 2048);
+    }
+
+    #[test]
+    fn advertised_mem_falls_back_to_1gib_when_undetectable() {
+        // Detection failed (non-Linux / unreadable) ⇒ the conservative legacy 1 GiB,
+        // so an undetectable host never over-advertises into OOM.
+        assert_eq!(advertised_mem_mib(0, 0, None), 1024);
+    }
+
+    #[test]
+    fn a_2gib_workload_now_fits_a_64gib_node() {
+        // THE BUG: the old code advertised a hardcoded 1024 MiB on any auto-detect node,
+        // and the scheduler's fit-check is `node.free_mem_mib >= spec.mem_mib`
+        // (`boatramp_core::compute::place_replicas`). 2048 > 1024 ⇒ a 2 GiB docker
+        // workload could never place on a 64 GiB box. With real detection it fits.
+        let advertised = advertised_mem_mib(0, 0, Some(65536));
+        assert!(advertised > 1024, "must exceed the old 1 GiB hardcode");
+        assert!(
+            advertised >= 2048,
+            "a 2 GiB (mem_mib=2048) workload must now fit"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_detection_exceeds_the_legacy_1gib_default() {
+        // On a real Linux host (CI) detection must read a total well above the old
+        // 1 GiB hardcode, and the advertised figure must fit a 2 GiB workload. This gate
+        // would FAIL against the pre-fix code, which never consulted the host at all.
+        let total = detect_total_mem_mib().expect("Linux host/cgroup memory detectable");
+        assert!(
+            total > 1024,
+            "detected total {total} MiB should exceed 1 GiB"
+        );
+        assert!(
+            advertised_mem_mib(0, 0, Some(total)) >= 2048,
+            "advertised memory must fit a 2 GiB workload on a real host",
+        );
+    }
 
     /// A `Storage` the `DeployStore` never actually reads on the volume paths (the
     /// spec/workload records live in the KV) — every method is a stub.
@@ -1577,14 +2088,9 @@ mod tests {
             "container"
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                isolation: IsolationClass::Namespace,
-                scale_to_zero: false,
-                persistent_volumes: true,
-                max_vcpus: None,
-                max_mem_mib: None,
-                requires_host_privileged_spawn: false,
-            }
+            Capabilities::new(IsolationClass::Namespace)
+                .with_persistent_volumes(true)
+                .with_preemptible(true)
         }
         async fn materialize(
             &self,
@@ -1622,37 +2128,12 @@ mod tests {
     }
 
     fn spec_with_volume(vol: Option<&str>) -> ComputeSpec {
-        ComputeSpec {
-            version: 1,
-            root: RootSource::Image("img".into()),
-            kernel: String::new(),
-            kernel_cmdline: None,
-            vcpus: 1,
-            mem_mib: 64,
-            entrypoint: vec![],
-            env: BTreeMap::new(),
-            port: 8080,
-            restart: RestartPolicy::Always,
-            startup_grace_secs: 30,
-            scale_to_zero: false,
-            volumes: vol
-                .map(|n| {
-                    vec![VolumeRef {
-                        mount: "/data".into(),
-                        name: n.into(),
-                        size_mib: 128,
-                    }]
-                })
-                .unwrap_or_default(),
-            writable_root: false,
-            cap_add: vec![],
-            user: None,
-            isolation: IsolationRequirement::Trusted,
-            prefer_backend: None,
-            pull_secret: None,
-            bindings: vec![],
-            post_launch: vec![],
-        }
+        ComputeSpec::builder(RootSource::Image("img".into()), 1, 64, 8080)
+            .volumes(
+                vol.map(|n| vec![VolumeRef::new("/data", n, 128)])
+                    .unwrap_or_default(),
+            )
+            .build()
     }
 
     /// Build a store with one workload named `wl` whose spec references volume
@@ -1671,6 +2152,7 @@ mod tests {
             active: hash,
             replicas: 1,
             placement: Default::default(),
+            priority: Default::default(),
         };
         store
             .set_compute_workload(ProjectRef::DEFAULT, &workload)
@@ -1745,14 +2227,9 @@ mod tests {
             "container"
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                isolation: IsolationClass::Namespace,
-                scale_to_zero: false,
-                persistent_volumes: true,
-                max_vcpus: None,
-                max_mem_mib: None,
-                requires_host_privileged_spawn: false,
-            }
+            Capabilities::new(IsolationClass::Namespace)
+                .with_persistent_volumes(true)
+                .with_preemptible(true)
         }
         async fn materialize(
             &self,
@@ -1794,19 +2271,10 @@ mod tests {
             (
                 proj.to_string(),
                 ObservedInstance {
-                    handle: InstanceHandle {
-                        project: proj.into(),
-                        workload: wl.into(),
-                        replica: rep,
-                        backend_ref: format!("{ip}:5432"),
-                    },
+                    handle: InstanceHandle::new(proj.into(), wl.into(), rep, format!("{ip}:5432")),
                     node: 1,
                     backend: backend.into(),
-                    endpoint: Endpoint {
-                        scheme: Scheme::Http,
-                        host: ip.into(),
-                        port: 5432,
-                    },
+                    endpoint: Endpoint::new(Scheme::Http, ip.into(), 5432),
                     region: None,
                     healthy: true,
                     started_at: None,
@@ -1882,6 +2350,53 @@ mod tests {
         assert_eq!(got.len(), 2);
     }
 
+    #[tokio::test]
+    async fn exec_on_a_launch_failed_only_workload_returns_no_replica() {
+        use boatramp_core::compute::{
+            ComputeExec, Endpoint, ExecError, ObservedInstance, Readiness, ReplicaPhase, Scheme,
+        };
+        let store = DeployStore::new(
+            Arc::new(NullStorage),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        // The workload's ONLY replica is a durable launch-FAILURE marker: `phase=Running`
+        // (so the status plane surfaces it) but NO live container (empty `backend_ref`).
+        // `exec` must treat it as "nothing runnable" and return the clean `NoReplica`, NOT
+        // select it and try to exec into a nonexistent container. Regression guard: before
+        // the `LaunchFailed` exclusion, the `.or_else(find Running)` fallback picked this
+        // marker.
+        let marker = ObservedInstance {
+            handle: InstanceHandle::new("default".into(), "pg".into(), 0, String::new()),
+            node: 1,
+            backend: "docker".into(),
+            endpoint: Endpoint::new(Scheme::Http, String::new(), 0),
+            region: None,
+            healthy: false,
+            started_at: None,
+            phase: ReplicaPhase::Running,
+            readiness: Readiness::LaunchFailed {
+                reason: "launch: image pull denied".into(),
+            },
+            data_dir: None,
+            snapshot: None,
+            active_spec: None,
+        };
+        store
+            .set_replica_state(ProjectRef::new("default"), &marker)
+            .await
+            .expect("persist replica state");
+
+        let exec = NodeComputeExec::new(BTreeMap::new(), store);
+        let err = exec
+            .exec("default", "pg", &["true".to_string()], None)
+            .await
+            .expect_err("a LaunchFailed-only workload has no runnable replica");
+        assert!(
+            matches!(err, ExecError::NoReplica(ref wl) if wl == "pg"),
+            "expected NoReplica, got {err:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Orphaned-replica reaper (node-health-alerting Stage 2): the fail-closed
     // safety model — never reap a live/desired replica; dry-run by default.
@@ -1914,14 +2429,9 @@ mod tests {
             "container"
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                isolation: IsolationClass::Namespace,
-                scale_to_zero: false,
-                persistent_volumes: true,
-                max_vcpus: None,
-                max_mem_mib: None,
-                requires_host_privileged_spawn: false,
-            }
+            Capabilities::new(IsolationClass::Namespace)
+                .with_persistent_volumes(true)
+                .with_preemptible(true)
         }
         async fn materialize(
             &self,
@@ -1959,19 +2469,15 @@ mod tests {
         started_at: Option<u64>,
     ) -> ObservedInstance {
         ObservedInstance {
-            handle: InstanceHandle {
-                project: project.into(),
-                workload: workload.into(),
+            handle: InstanceHandle::new(
+                project.into(),
+                workload.into(),
                 replica,
-                backend_ref: "10.0.0.2:80".into(),
-            },
+                "10.0.0.2:80".into(),
+            ),
             node: 0,
             backend: "container".into(),
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host: "10.0.0.2".into(),
-                port: 80,
-            },
+            endpoint: Endpoint::new(Scheme::Http, "10.0.0.2".into(), 80),
             region: None,
             healthy: false,
             started_at,
@@ -2009,6 +2515,7 @@ mod tests {
                 active: hash,
                 replicas: 1,
                 placement: Default::default(),
+                priority: Default::default(),
             };
             store
                 .set_compute_workload(ProjectRef::new(project), &workload)

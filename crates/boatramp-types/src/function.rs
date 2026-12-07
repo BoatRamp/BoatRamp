@@ -157,6 +157,16 @@ pub struct FunctionConfig {
     /// posture `allow_guest_tcp_egress` is on. Only consulted when `imports` contains `wasi:sockets`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_allowlist: Vec<String>,
+    /// Per-component **dynamic egress host allowlist** for this function's host-mediated `tcp-egress`
+    /// runtime-resolved-host dial (same contract as
+    /// [`crate::config::HandlerConfig::dynamic_egress_hosts`], BR-REQ-2): the `host-glob:port` targets
+    /// whose NAME the guest may dial via `connect-tls` at runtime (resolved from its own per-tenant
+    /// config, e.g. a per-tenant OIDC issuer), host-authoritative, **empty ⇒ deny-all**, HTTPS-only +
+    /// SSRF-floored + DNS-rebind-choked. Only consulted when the function is granted the host-mediated
+    /// `tcp-egress` capability (the `wasi:sockets` grant) AND the node posture
+    /// `allow_guest_dynamic_egress` is on (fail-closed otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_egress_hosts: Vec<String>,
     /// Per-component **writable-zone allowlist** for the gated `dns-publish` capability (same contract
     /// as [`crate::config::HandlerConfig::dns_publish_zones`]): the authorized zone-suffix globs this
     /// function may WRITE DNS records under (own name only, never the rdata target). **Empty ⇒
@@ -164,6 +174,14 @@ pub struct FunctionConfig {
     /// `allow_guest_dns_publish` is on (fail-closed otherwise).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_publish_zones: Vec<String>,
+    /// Per-component **runtime-registerable zone-root allowlist** for the RUNTIME per-tenant
+    /// `dns-publish` credential path (same contract as
+    /// [`crate::config::HandlerConfig::dynamic_dns_zones`], cap-req #31): the zone-root globs a guest may
+    /// register its OWN sealed provider credential for. **Empty ⇒ deny-all.** Only consulted when
+    /// `imports` contains `dns-publish` AND the node posture `allow_guest_dynamic_dns_publish` is on AND
+    /// the host resolved a single tenant (fail-closed otherwise). DISTINCT from `dns_publish_zones`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_dns_zones: Vec<String>,
     /// Per-component approved **NS-target allowlist** for a sub-zone `NS` delegation (same contract as
     /// [`crate::config::HandlerConfig::dns_publish_ns_targets`], Security review MEDIUM-3): the
     /// authorized nameserver targets a sub-zone NS this function writes may delegate to, consulted only
@@ -295,8 +313,12 @@ impl FunctionConfig {
             blobstore_containers: h.blobstore_containers.clone(),
             // Carry the handler's outbound-TCP `egress_allowlist` likewise (gated `wasi:sockets` parity).
             egress_allowlist: h.egress_allowlist.clone(),
+            // Carry the handler's DYNAMIC egress host allowlist likewise (BR-REQ-2 grant parity).
+            dynamic_egress_hosts: h.dynamic_egress_hosts.clone(),
             // Carry the handler's `dns-publish` writable-zone allowlist likewise (grant surface parity).
             dns_publish_zones: h.dns_publish_zones.clone(),
+            // Carry the handler's runtime-registerable zone allowlist likewise (cap-req #31 parity).
+            dynamic_dns_zones: h.dynamic_dns_zones.clone(),
             // Carry the handler's `dns-publish` NS-target allowlist likewise (MEDIUM-3 grant parity).
             dns_publish_ns_targets: h.dns_publish_ns_targets.clone(),
             // A desugared handler-function runs on the site-handler dispatch path, where the site is
@@ -330,8 +352,12 @@ impl FunctionConfig {
             blobstore_containers: c.blobstore_containers.clone(),
             // Carry the consumer's outbound-TCP `egress_allowlist` likewise (gated `wasi:sockets`).
             egress_allowlist: c.egress_allowlist.clone(),
+            // Carry the consumer's DYNAMIC egress host allowlist likewise (BR-REQ-2 grant parity).
+            dynamic_egress_hosts: c.dynamic_egress_hosts.clone(),
             // Carry the consumer's `dns-publish` writable-zone allowlist likewise.
             dns_publish_zones: c.dns_publish_zones.clone(),
+            // Carry the consumer's runtime-registerable zone allowlist likewise (cap-req #31 parity).
+            dynamic_dns_zones: c.dynamic_dns_zones.clone(),
             // Carry the consumer's `dns-publish` NS-target allowlist likewise (MEDIUM-3 grant parity).
             dns_publish_ns_targets: c.dns_publish_ns_targets.clone(),
             ..Default::default()
@@ -1150,6 +1176,7 @@ mod tests {
 
     fn handler(route: &str, component: &str, methods: &[&str], imports: &[&str]) -> HandlerConfig {
         HandlerConfig {
+            verify_caller: None,
             tenancy: None,
             token_claims: None,
             no_secrets: false,
@@ -1173,7 +1200,9 @@ mod tests {
             upload_containers: Vec::new(),
             blobstore_containers: Vec::new(),
             egress_allowlist: Vec::new(),
+            dynamic_egress_hosts: Vec::new(),
             dns_publish_zones: Vec::new(),
+            dynamic_dns_zones: Vec::new(),
             dns_publish_ns_targets: Vec::new(),
         }
     }
@@ -1217,7 +1246,9 @@ mod tests {
                 upload_containers: Vec::new(),
                 blobstore_containers: Vec::new(),
                 egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
                 dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
                 dns_publish_ns_targets: Vec::new(),
             }],
             crons: vec![CronConfig {
@@ -1232,6 +1263,7 @@ mod tests {
                 websocket: false,
                 publish_topic: None,
                 authz: None,
+                ..Default::default()
             }],
             ..Default::default()
         };

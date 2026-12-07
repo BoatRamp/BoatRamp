@@ -190,22 +190,37 @@ async fn build_adapter(
             ))
         }
         DnsProviderKind::GcpDns => {
-            let project = r
-                .required(label, kname, "project", s(&cfg.project), false)
-                .await?;
+            // cap-req #31: a LONG-LIVED service-account JSON (project read from its `project_id`), NOT a
+            // short-lived access token. The adapter signs a JWT + exchanges it host-side (cached).
             let zone = r
                 .required(label, kname, "zone", s(&cfg.zone), false)
                 .await?;
-            let access_token = r
-                .required(label, kname, "access_token", s(&cfg.access_token), true)
+            let service_account_json = r
+                .required(
+                    label,
+                    kname,
+                    "service_account_json",
+                    s(&cfg.service_account_json),
+                    true,
+                )
                 .await?;
-            Arc::new(boatramp_acme::gcp_dns::GcpDns::new(
-                project,
-                zone,
-                access_token,
-            ))
+            Arc::new(
+                boatramp_acme::gcp_dns::GcpDns::from_service_account(zone, &service_account_json)
+                    .map_err(|e| Error::DnsProvidersConfig(format!("provider {label:?}: {e}")))?,
+            )
         }
         DnsProviderKind::AzureDns => {
+            // cap-req #31: a LONG-LIVED service principal (tenant/client id + secret), NOT a short-lived
+            // access token. The adapter runs client-credentials + caches the minted token host-side.
+            let tenant_id = r
+                .required(label, kname, "tenant_id", s(&cfg.tenant_id), false)
+                .await?;
+            let client_id = r
+                .required(label, kname, "client_id", s(&cfg.client_id), false)
+                .await?;
+            let client_secret = r
+                .required(label, kname, "client_secret", s(&cfg.client_secret), true)
+                .await?;
             let subscription_id = r
                 .required(
                     label,
@@ -227,14 +242,13 @@ async fn build_adapter(
             let zone = r
                 .required(label, kname, "zone", s(&cfg.zone), false)
                 .await?;
-            let access_token = r
-                .required(label, kname, "access_token", s(&cfg.access_token), true)
-                .await?;
-            Arc::new(boatramp_acme::azure_dns::AzureDns::new(
+            Arc::new(boatramp_acme::azure_dns::AzureDns::from_service_principal(
+                &tenant_id,
+                client_id,
+                client_secret,
                 subscription_id,
                 resource_group,
                 zone,
-                access_token,
             ))
         }
         DnsProviderKind::Akamai => {
@@ -260,6 +274,46 @@ async fn build_adapter(
                 access_token,
                 zone,
             ))
+        }
+        DnsProviderKind::Gandi => {
+            // Gandi LiveDNS: the zone is addressed by domain name, authenticated with a
+            // Personal Access Token (secret). The API host is fixed to api.gandi.net.
+            let zone = r
+                .required(label, kname, "zone", s(&cfg.zone), false)
+                .await?;
+            let token = r
+                .required(label, kname, "token", s(&cfg.token), true)
+                .await?;
+            Arc::new(boatramp_acme::gandi::GandiDns::new(zone, token))
+        }
+        DnsProviderKind::Rfc2136 => {
+            // Self-hosted dynamic UPDATE + TSIG: the server address, zone apex, and
+            // TSIG key NAME/ALGORITHM are non-secret config; only the TSIG SECRET is
+            // a sealed/env ref (no plaintext key in the manifest, like every other
+            // provider credential).
+            let server = r
+                .required(label, kname, "server", s(&cfg.server), false)
+                .await?;
+            let zone = r
+                .required(label, kname, "zone", s(&cfg.zone), false)
+                .await?;
+            let key_name = r
+                .required(label, kname, "tsig_key_name", s(&cfg.tsig_key_name), false)
+                .await?;
+            // The algorithm defaults to hmac-sha256 (the dynamic-DNS norm) when unset.
+            let algorithm = match s(&cfg.tsig_algorithm) {
+                Some(v) => r.resolve("tsig_algorithm", v, false).await?,
+                None => "hmac-sha256".to_string(),
+            };
+            let secret = r
+                .required(label, kname, "tsig_secret", s(&cfg.tsig_secret), true)
+                .await?;
+            Arc::new(
+                boatramp_acme::rfc2136::Rfc2136Dns::new(
+                    &server, &zone, &key_name, &algorithm, &secret,
+                )
+                .map_err(|e| Error::DnsProvidersConfig(format!("provider {label:?}: {e}")))?,
+            )
         }
     })
 }
@@ -289,7 +343,8 @@ pub async fn build_routing_registry(
         let kind = cfg.kind.ok_or_else(|| {
             Error::DnsProvidersConfig(format!(
                 "provider {:?}: `kind` is required (one of manual | cloudflare | route53 | oci | \
-                 digitalocean | hetzner | ns1 | dnsimple | gcp-dns | azure-dns | akamai)",
+                 digitalocean | hetzner | ns1 | dnsimple | gcp-dns | azure-dns | akamai | gandi | \
+                 rfc2136)",
                 cfg.name
             ))
         })?;
@@ -402,6 +457,77 @@ mod tests {
             .expect_err("missing zone_id refused");
         assert!(
             err.to_string().contains("zone_id"),
+            "names the missing field: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rfc2136_plaintext_tsig_secret_is_refused() {
+        // The TSIG key is a credential: a raw literal in the SECRET field (`tsig_secret`)
+        // must be refused at startup, exactly like every other provider's secret — only
+        // the non-secret server/zone/key-name/algorithm may be literals.
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mut p = provider("ns", DnsProviderKind::Rfc2136, "example.com");
+        p.server = Some("192.0.2.53".to_string());
+        p.zone = Some("example.com".to_string());
+        p.tsig_key_name = Some("update-key".to_string());
+        p.tsig_secret = Some("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=".to_string()); // raw secret
+        let err = build_routing_registry(&[p], kv, None, true)
+            .await
+            .expect_err("a plaintext TSIG secret literal must be refused");
+        assert!(matches!(err, Error::DnsProvidersConfig(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tsig_secret") && msg.contains("secret"),
+            "clear error names the TSIG secret field: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rfc2136_builds_with_an_env_tsig_secret_ref() {
+        // With the secret as an `env:` ref (posture allows it), the provider builds —
+        // proving the whole rfc2136 field set resolves and the TSIG signer constructs.
+        // SAFETY: single-threaded test; set/remove a process env var around the build.
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mut p = provider("ns", DnsProviderKind::Rfc2136, "example.com");
+        p.server = Some("192.0.2.53:53".to_string());
+        p.zone = Some("example.com".to_string());
+        p.tsig_key_name = Some("update-key".to_string());
+        p.tsig_algorithm = Some("hmac-sha256".to_string());
+        p.tsig_secret = Some("env:BOATRAMP_TEST_RFC2136_SECRET".to_string());
+        unsafe {
+            std::env::set_var(
+                "BOATRAMP_TEST_RFC2136_SECRET",
+                "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+            );
+        }
+        let built = build_routing_registry(&[p], kv, None, true).await;
+        unsafe {
+            std::env::remove_var("BOATRAMP_TEST_RFC2136_SECRET");
+        }
+        let registry = built
+            .expect("rfc2136 with an env-ref secret builds")
+            .expect("one provider builds a registry");
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            registry.resolve_zone_root("_acme-challenge.example.com"),
+            boatramp_acme::ZoneResolution::Zone("example.com".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn rfc2136_missing_server_is_refused() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let mut p = provider("ns", DnsProviderKind::Rfc2136, "example.com");
+        // No `server`.
+        p.zone = Some("example.com".to_string());
+        p.tsig_key_name = Some("update-key".to_string());
+        p.tsig_secret = Some("env:SOME_SECRET".to_string());
+        let err = build_routing_registry(&[p], kv, None, true)
+            .await
+            .expect_err("rfc2136 without a server is refused");
+        assert!(
+            err.to_string().contains("server"),
             "names the missing field: {err}"
         );
     }

@@ -516,15 +516,13 @@ pub async fn run(args: DomainArgs, config: &ProjectConfig) -> Result<DomainOutpu
             }
         }
         DomainCommand::Rm { host } => {
-            let mut site_config = cp.fetch_site_config(&site).await?;
-            let domains = &mut site_config.domains;
-            if domains.primary.as_deref() == Some(host.as_str()) {
-                domains.primary = None;
-            }
-            domains.aliases.retain(|alias| alias != &host);
-            domains.wildcards.retain(|wildcard| wildcard != &host);
-            cp.put_site_config(&site, &site_config).await?;
-            cp.remove_domain_verification(&site, &host).await?;
+            // ONE server-atomic detach: clears the host from routing AND drops its verification
+            // record under a single lock. The former two-call sequence (PUT config, then remove
+            // verification) re-persisted the host: at the PUT the verification still existed, so the
+            // server's cooperative-apply preservation (which keeps a verified-but-omitted host, the
+            // apply-outage fix) re-added it — the detach silently no-op'd on routing. The atomic
+            // path removes it non-cooperatively, so a deliberate `rm` always detaches.
+            cp.detach_domain(&site, &host).await?;
             Ok(DomainOutput::Detached { host, site })
         }
         DomainCommand::VerifyRecords { host, records } => {

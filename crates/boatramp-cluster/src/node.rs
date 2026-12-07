@@ -1659,11 +1659,14 @@ mod tests {
 
         nodes[&leader].revoke(target).await.unwrap();
 
-        // The revoked key is gone from every node's live trust set.
+        // The revoked key is gone from every node's live trust set. Poll every node to
+        // convergence: the trust delete is a replicated `daemon/*` write whose apply to the
+        // followers lags its commit, and under heavy CI load a 5s budget occasionally fell short
+        // (the v0.72.0/v0.73.0 flake here) — doubled to 10s.
         for id in 1..=3u64 {
             let trust = &trusts[&id];
             let mut ok = false;
-            for _ in 0..100 {
+            for _ in 0..200 {
                 if !trust.contains(target, &target_key) {
                     ok = true;
                     break;
@@ -1673,19 +1676,27 @@ mod tests {
             assert!(ok, "node {id} must no longer trust the revoked node");
         }
 
-        // The revoked node is no longer a voter.
-        let voters: BTreeSet<NodeId> = nodes[&leader]
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .collect();
-        assert!(
-            !voters.contains(&target),
-            "the revoked node must be dropped from the quorum"
-        );
+        // The revoked node is no longer a voter. The membership change rides the same raft propose
+        // as the revoke, and openraft's `propose` returns on COMMIT while the metrics reflect the
+        // membership only after APPLY — so poll to convergence rather than reading immediately (the
+        // v0.76.0 raft-test lesson: never an immediate post-propose read).
+        let mut dropped = false;
+        for _ in 0..200 {
+            let voters: BTreeSet<NodeId> = nodes[&leader]
+                .raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .collect();
+            if !voters.contains(&target) {
+                dropped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dropped, "the revoked node must be dropped from the quorum");
 
         for (_, node) in nodes {
             node.raft.shutdown().await.unwrap();

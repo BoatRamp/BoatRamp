@@ -741,6 +741,116 @@ async fn consumer_without_keyvalue_grant_errors() {
     assert!(matches!(err, HandlerError::ConsumerError(_)), "{err}");
 }
 
+/// Consumer-drain isolation (commit c91b4a7f). The ready-set delivery drainer dispatches consumers
+/// INLINE on a single loop, so a consumer whose per-message step HANGS wedges ALL steady-state
+/// delivery until the node restarts (observed live: a consumer fired only post-restart, never in
+/// steady state). The guest invoke is bounded by the wasmtime epoch deadline + fuel, but NEITHER can
+/// interrupt a guest SUSPENDED in a host call that never returns — the epoch trap fires only when
+/// wasm RESUMES, which it never does. `dispatch_message` adds a wall-clock BACKSTOP
+/// (`max(2 × timeout_ms, floor)`) so such a hang is timed out instead of starving the lane.
+#[cfg(feature = "messaging")]
+mod consumer_drain_isolation {
+    use super::*;
+    use async_trait::async_trait;
+    use boatramp_core::kv::KvError;
+    use std::time::{Duration, Instant};
+
+    /// A keyvalue backend whose every operation HANGS FOREVER. The `event-consumer` guest's `handle`
+    /// opens its bucket (a pure host-table push — no store call) and then calls `atomics::increment`,
+    /// whose host impl calls [`KvStore::get`] — so the guest SUSPENDS inside this host `get` and never
+    /// resumes. This is the faithful shape of the live incident: with the guest parked awaiting the
+    /// host, the wasm epoch deadline can NEVER fire (there is no wasm to trap), so ONLY the engine's
+    /// wall-clock invoke backstop can free the single inline drain loop.
+    struct HangingKv;
+
+    #[async_trait]
+    impl KvStore for HangingKv {
+        async fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, KvError> {
+            std::future::pending::<()>().await;
+            unreachable!("the hanging kv `get` never returns")
+        }
+        async fn put(&self, _key: &str, _value: Vec<u8>) -> Result<(), KvError> {
+            std::future::pending::<()>().await;
+            unreachable!("the hanging kv `put` never returns")
+        }
+        async fn delete(&self, _key: &str) -> Result<(), KvError> {
+            std::future::pending::<()>().await;
+            unreachable!("the hanging kv `delete` never returns")
+        }
+        async fn list_prefix(&self, _prefix: &str) -> Result<Vec<String>, KvError> {
+            std::future::pending::<()>().await;
+            unreachable!("the hanging kv `list_prefix` never returns")
+        }
+    }
+
+    /// MUTATION-VERIFIED (the invoke backstop). A consumer whose guest handler hangs IN A HOST CALL is
+    /// timed out via the wall-clock backstop (`dispatch_message` returns [`HandlerError::Timeout`])
+    /// rather than hanging the inline drain loop forever.
+    ///
+    /// Why this is a FAITHFUL test of the fix, not an epoch-only one: the guest is suspended awaiting
+    /// the hung host `get`, so wasm never resumes and the 100 ms epoch deadline here can never trap —
+    /// a CPU-spinning (`loop {}`) guest would instead be caught by the epoch and prove nothing. The
+    /// backstop floor is dropped to 500 ms via `with_consumer_invoke_backstop_floor_ms`, so
+    /// `max(2 × 100 ms, 500 ms) = 500 ms` fires in well under a second. The whole dispatch is wrapped
+    /// in a generous 10 s outer guard so that a REGRESSION surfaces as a clean test FAILURE, not a hung
+    /// suite.
+    ///
+    /// MUTATION CHECK (run to verify): in `engine::dispatch_message`, replace the
+    /// `tokio::time::timeout(backstop, …call_handle…)` wrapper with a bare `call_handle(...).await`.
+    /// Then this test HANGS past the 10 s guard and the first `.expect` panics. Restore the backstop
+    /// and it passes in ~0.5 s. The test ALSO proves the injectable floor is wired: left at the 60 s
+    /// default const, the backstop would exceed the 10 s guard and the test would fail even WITH the
+    /// fix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hung_host_call_is_backstopped_not_wedged() {
+        let engine = engine()
+            // A backstop floor well above `2 × timeout_ms` (so the floor — the injectable field under
+            // test — is the operative bound), yet short enough to fire sub-second.
+            .with_consumer_invoke_backstop_floor_ms(500);
+        let kv: Arc<dyn KvStore> = Arc::new(HangingKv);
+        let granted = Bindings::new("blog").with_keyvalue("blog", kv);
+        // A tight epoch budget that CANNOT help here (the guest never resumes to be trapped), present
+        // only to show the backstop — not the epoch — is what frees the loop.
+        let limits = Limits {
+            timeout_ms: 100,
+            ..Limits::default()
+        };
+
+        let started = Instant::now();
+        // Outer guard: the backstop must return LONG before this elapses. If the backstop is removed
+        // the dispatch hangs forever (epoch parked), this elapses, and `.expect` panics loudly.
+        let dispatched = tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.dispatch_message(
+                "event-consumer",
+                EVENT_CONSUMER,
+                "orders/created",
+                b"hello",
+                granted,
+                limits,
+            ),
+        )
+        .await
+        .expect(
+            "dispatch_message must return via the invoke backstop; it hung past 10 s — the wall-clock \
+             backstop is missing, so a stalled consumer would wedge the whole drain loop",
+        );
+        let elapsed = started.elapsed();
+
+        let err = dispatched.expect_err("a host-call hang must FAIL the invocation, never succeed");
+        assert!(
+            matches!(err, HandlerError::Timeout),
+            "the backstop must surface as Timeout (the drain loop then nacks/redelivers), got {err:?}"
+        );
+        // The backstop (500 ms) fires an order of magnitude faster than the 10 s outer guard — proof
+        // it was the backstop, not the guard, that freed the loop.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the invoke backstop should fire near its 500 ms floor, took {elapsed:?}"
+        );
+    }
+}
+
 /// DIAGNOSTIC (`--ignored`): N concurrent FIRST (cold) serves of the SAME uncached component. If the
 /// serve-path compile is single-flighted, exactly ONE cranelift compile runs (`cold_misses == 1`) and
 /// the other N-1 share it; if not, all N compile (`cold_misses == N`) — the cold-gallery herd that,
@@ -932,4 +1042,86 @@ async fn warm_floor_pins_against_capacity_pressure() {
         snap.request.cold_misses, 1,
         "exactly the churn component compiled; the pinned one never cold-started"
     );
+}
+
+/// The HTTP lane's post-response commit-failure path: a handler writes a row and responds `200`,
+/// but the COMMIT then fails. The lane cannot un-send the `200` (its response head is produced via
+/// the out-param before finalize — the documented known limitation), but it must NOT swallow the
+/// lost write: `finalize` logs it at ERROR and the per-component `commit_failed` data-integrity
+/// metric fires, so an operator can alert on silent lost writes.
+#[cfg(feature = "sql")]
+mod sql_commit_failure {
+    use super::*;
+    use async_trait::async_trait;
+    use boatramp_core::sql::{SqlBackend, SqlError, SqlRows, SqlTransaction, SqlValue};
+
+    /// The `examples/handlers/sql-counter` guest: opens the default db, inserts a row, and returns
+    /// the running count as `200`. Prebuilt + committed so this runs without a wasm toolchain.
+    const SQL_COUNTER: &[u8] = include_bytes!("fixtures/sql-counter.wasm");
+
+    /// A SQL backend that serves the counter guest normally (so it responds `200`) but whose
+    /// transaction FAILS to commit — modelling a backend that drops/errors at commit time.
+    struct FailingCommitBackend;
+    struct FailingCommitTx;
+
+    #[async_trait]
+    impl SqlBackend for FailingCommitBackend {
+        async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+            Ok(Box::new(FailingCommitTx))
+        }
+    }
+    #[async_trait]
+    impl SqlTransaction for FailingCommitTx {
+        async fn query(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+            // The guest's `SELECT count(*)` — one integer cell, so the handler responds 200.
+            Ok(SqlRows {
+                columns: vec!["count".into()],
+                rows: vec![vec![SqlValue::Integer(1)]],
+            })
+        }
+        async fn execute(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+            Ok(1)
+        }
+        async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+            Err(SqlError::Other("commit exploded".into()))
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_lane_meters_a_post_response_commit_failure() {
+        let engine = engine();
+        let hash = "sql-counter-commitfail";
+        let backend: Arc<dyn SqlBackend> = Arc::new(FailingCommitBackend);
+        let granted = Bindings::new("blog").with_sql("", backend);
+        let response = engine
+            .serve(hash, SQL_COUNTER, request(), granted)
+            .await
+            .expect("the handler serves a response");
+        // The response head is already produced (the known limitation): the handler returned 200.
+        assert_eq!(response.status(), 200);
+        // Drain the body so the detached drive task completes `call_handle` and runs its finalize.
+        let _ = response.into_body().collect().await;
+        // The finalize runs on the detached drive task; poll the metric until it lands.
+        let mut failures = 0;
+        for _ in 0..200 {
+            failures = engine
+                .instance_stats()
+                .component_stats
+                .iter()
+                .find(|c| c.hash == hash)
+                .map(|c| c.commit_failed)
+                .unwrap_or(0);
+            if failures > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            failures, 1,
+            "the lost commit is recorded on the component's commit_failed metric"
+        );
+    }
 }

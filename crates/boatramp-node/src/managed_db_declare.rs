@@ -135,6 +135,12 @@ pub fn lower(project: &str, db: &ApplyDatabase) -> ExternalDatabaseConfig {
         tenant_guc: db.tenant_guc.clone(),
         session_guc: db.session_guc.clone(),
         tenant_all_marker: db.tenant_all_marker.clone(),
+        // A declaratively-applied managed DB serves under the SAFE default posture (`non-owner`:
+        // the runtime role plain `ENABLE` binds, no FORCE). Like `pool_min`, the `owner` posture is
+        // not (yet) exposed on the declarative apply surface — it stays an explicit serving-config
+        // opt-in (`[…sql.databases.<name>] serve_as = "owner"`), so a self-migrating owner-serving
+        // app is a deliberate serving-config choice rather than a manifest default.
+        serve_as: crate::config::ServeAs::NonOwner,
         // Passes through unchanged (same shared type) — the manifest author sets the gate;
         // the serving config honors it.
         readiness_gate: db.readiness_gate,
@@ -788,6 +794,161 @@ impl ManagedDbDeclare for NodeManagedDbDeclare {
         };
         crate::tenant_sql::restart_pending(&self.deploy, &binding, project).await
     }
+
+    async fn drop_database(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<boatramp_core::sql::DropDatabaseOutcome, DeclareError> {
+        use boatramp_core::sql::DropDatabaseOutcome;
+        boatramp_core::project::validate_resource_name("project", project)
+            .map_err(|e| DeclareError::Other(e.to_string()))?;
+        boatramp_core::project::validate_resource_name("database", name)
+            .map_err(|e| DeclareError::Other(e.to_string()))?;
+        // CATASTROPHIC-DROP GUARD: the reserved `default` project's database IS the single-tenant
+        // install — never droppable through this operator verb. (`deprovision_tenant` ALSO guards it
+        // defensively via `tenant_key`'s `is_default`, so this is belt-and-suspenders + a clear
+        // message instead of a silent no-op.)
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            return Err(DeclareError::Other(
+                "the reserved `default` project's managed database is the single-tenant install \
+                 and cannot be dropped"
+                    .to_string(),
+            ));
+        }
+        // Resolve through the merge point: a node-static OR a project-declared binding both resolve.
+        // A bring-your-own (`url_env` / `password_env`) binding is the operator's OWN database, not
+        // ours to drop, so only a managed-credential binding is accepted (else `NotDeclared`).
+        let binding = match resolve_binding(&self.static_dbs, &self.deploy, project, name).await? {
+            Some(b) if b.is_managed_credential() => b,
+            _ => return Err(DeclareError::NotDeclared(name.to_string())),
+        };
+        // A site-scoped binding has no single project-level database (its per-site databases are
+        // created lazily per site); refuse rather than guess a target, mirroring the operator-SQL
+        // project-level restriction. A site's managed DB is torn down when the site is deleted.
+        if matches!(binding.tenant_scope, TenantScope::Site) {
+            return Err(DeclareError::Other(format!(
+                "database {name:?} is site-scoped; `db drop database` is project-level — a site's \
+                 managed database is torn down when its site is deleted"
+            )));
+        }
+        // The derived PHYSICAL name the drop targets — EXACTLY the derivation provisioning used, so
+        // what the outcome reports is what is dropped. Derived from `(project, binding)`, NEVER an
+        // operator-supplied raw name, so this can only ever drop THIS project's own managed database.
+        let (ident_raw, is_default) =
+            crate::tenant_sql::tenant_key(binding.tenant_scope, project, "");
+        let physical = crate::tenant_sql::tenant_names(
+            binding.tenant,
+            binding.compute.as_deref().unwrap_or_default(),
+            binding.database.as_deref().unwrap_or_default(),
+            &ident_raw,
+            is_default,
+        )
+        .database;
+        // IMMEDIATE hard drop (grace = 0: no soft-delete/tombstone — the operator explicitly wants
+        // it GONE, e.g. clearing an orphan to re-sync cleanly). `deprovision_tenant` is `IF
+        // EXISTS`-guarded, so a clean no-op on an already-absent database.
+        crate::tenant_sql::deprovision_tenant(
+            &self.deploy,
+            &self.kv,
+            &self.envelope,
+            // An EXPLICIT operator drop of a dedicated (Single) managed DB reclaims its
+            // data volume as part of the teardown (so a same-name re-provision `initdb`s
+            // fresh against its new credential) — hand it the backends to stop the
+            // container + remove the volume. Inert for a Shared drop (a DB inside a
+            // shared server, no per-DB volume).
+            Some(&self.backends),
+            &binding,
+            project,
+            "",
+            0,
+        )
+        .await
+        .map_err(DeclareError::Other)?;
+        // A managed DB's credential was just deleted (and, for Single, its data volume
+        // reclaimed): INVALIDATE any serve-process-cached `sql` binding backend for this
+        // `(project, database)` so a re-provision's FRESH credential is picked up live on
+        // the next handler use, with no serve restart (papercut-b). Scoped to exactly
+        // this binding; monotonic, so it can only ever force a re-resolve, never serve a
+        // staler credential.
+        boatramp_core::sql::sql_binding_epochs().bump(project, name);
+        Ok(DropDatabaseOutcome {
+            database: physical,
+            retained_roles: Vec::new(),
+        })
+    }
+
+    async fn drop_orphan_database(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<boatramp_core::sql::DropDatabaseOutcome, DeclareError> {
+        use boatramp_core::sql::DropDatabaseOutcome;
+        boatramp_core::project::validate_resource_name("project", project)
+            .map_err(|e| DeclareError::Other(e.to_string()))?;
+        boatramp_core::project::validate_resource_name("database", name)
+            .map_err(|e| DeclareError::Other(e.to_string()))?;
+        // CATASTROPHIC-DROP GUARD (same as the declared drop): the reserved `default` project's
+        // database IS the single-tenant install — never droppable.
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            return Err(DeclareError::Other(
+                "the reserved `default` project's managed database is the single-tenant install \
+                 and cannot be dropped"
+                    .to_string(),
+            ));
+        }
+        // Resolve a binding if one STILL exists (a node-static or project-declared one) — then this
+        // is an explicit operator hard-drop of a declared Shared-Postgres binding. When NONE resolves
+        // (the UNDECLARED ORPHAN — construens's "no CLI path" case), RECONSTRUCT the managed
+        // Shared-Postgres/Project default from `(project, name)` — the shape the declarative front
+        // door creates — so the hard drop derives the SAME physical names provisioning did. A
+        // bring-your-own (`url_env`/`password_env`) binding is the operator's OWN database, refused.
+        let binding = match resolve_binding(&self.static_dbs, &self.deploy, project, name).await? {
+            Some(b) if b.is_managed_credential() => b,
+            Some(_) => {
+                return Err(DeclareError::Other(format!(
+                    "database {name:?} is a bring-your-own (external-URL) binding — its database is \
+                     the operator's own, not a boatramp-managed orphan to drop"
+                )));
+            }
+            None => ExternalDatabaseConfig {
+                kind: "postgres".to_string(),
+                compute: Some(derived_workload(project, name)),
+                database: Some(name.to_string()),
+                user: Some(name.to_string()),
+                tenant: TenantIsolation::Shared,
+                tenant_scope: TenantScope::Project,
+                ..Default::default()
+            },
+        };
+        if matches!(binding.tenant_scope, TenantScope::Site) {
+            return Err(DeclareError::Other(format!(
+                "database {name:?} is site-scoped; `db drop database --orphan` is project-level — a \
+                 site's managed database is torn down when its site is deleted"
+            )));
+        }
+        // STRUCTURAL HARD-SCOPE: every physical name derives from `(project, binding)` inside
+        // `hard_drop_orphan_tenant` — never an operator-supplied raw name — so this can only ever
+        // drop THIS project's own derived database. Idempotent (`IF EXISTS`); drops the DB + its
+        // `…_owner` + login roles + sealed credentials.
+        let outcome = crate::tenant_sql::hard_drop_orphan_tenant(
+            &self.deploy,
+            &self.kv,
+            &self.envelope,
+            &binding,
+            project,
+        )
+        .await
+        .map_err(DeclareError::Other)?;
+        // The orphan's credential was just deleted — invalidate any cached `sql` binding
+        // backend for this `(project, name)` so a re-provision's fresh credential is
+        // picked up live (papercut-b), same as the declared drop above.
+        boatramp_core::sql::sql_binding_epochs().bump(project, name);
+        Ok(DropDatabaseOutcome {
+            database: outcome.database,
+            retained_roles: outcome.retained_roles,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -796,26 +957,14 @@ mod tests {
     use boatramp_core::compute::ApplyDatabaseSize;
 
     fn declared(name: &str) -> ApplyDatabase {
-        ApplyDatabase {
-            name: name.to_string(),
-            kind: ApplyDatabaseKind::Postgres,
-            version: Some(16),
-            extensions: vec![],
-            size: ApplyDatabaseSize::Small,
-            tenant: boatramp_core::compute::ApplyDatabaseTenant::Shared,
-            tenant_scope: boatramp_core::compute::ApplyDatabaseScope::Project,
-            read_only: false,
-            rls_session: false,
-            tenant_guc: None,
-            session_guc: None,
-            tenant_all_marker: None,
-            pool_max: Some(1000),
-            connect_timeout_secs: Some(9999),
-            startup_grace_secs: Some(99999),
-            readiness_gate: Default::default(),
-            delta_capture: false,
-            restart_policy: Default::default(),
-        }
+        // `size`/`tenant_scope` etc. stay at their defaults (small / project); only the
+        // non-default knobs are set via the builder.
+        ApplyDatabase::new(name.to_string(), ApplyDatabaseKind::Postgres)
+            .with_version(Some(16))
+            .with_tenant(boatramp_core::compute::ApplyDatabaseTenant::Shared)
+            .with_pool_max(Some(1000))
+            .with_connect_timeout_secs(Some(9999))
+            .with_startup_grace_secs(Some(99999))
     }
 
     /// The security contract: the lowered binding is ALWAYS the managed-credential path —

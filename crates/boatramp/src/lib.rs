@@ -82,6 +82,7 @@ mod sql;
 // binary's `crate::config` so existing call sites are unchanged.
 pub use boatramp_node::config;
 mod config_cmd;
+mod config_file;
 mod dlq;
 #[cfg(feature = "acme-dns")]
 mod dns;
@@ -110,10 +111,14 @@ mod email;
 mod expose;
 #[cfg(feature = "overlay")]
 mod forward;
+// The cluster-join module was lifted into `boatramp-node` in the N4-B increment
+// (PLAN-node-library N4); re-exported here so every `crate::join::*` call site (the cluster
+// run-entry dispatch, `cluster.rs`, `operator::executor`) keeps resolving unchanged.
 #[cfg(feature = "cluster")]
-mod join;
+pub(crate) use boatramp_node::join;
 mod logs;
 mod manage;
+mod managed_wait;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod migrate;
@@ -262,7 +267,8 @@ enum Command {
     Gateway(gateway::GatewayArgs),
     /// Manage Firecracker microVM compute workloads.
     Compute(compute::ComputeArgs),
-    /// Operator SQL to a managed database: apply a migration script or run a query.
+    /// Operator SQL to a managed database: run a single ad-hoc script (the escape hatch — use
+    /// `project migrate` for an ordered migration set) or one query.
     Sql(sql::SqlArgs),
     /// Inspect a project's declared managed databases (read-only: `db ls|get|status`).
     /// Declaring/provisioning is done via the manifest `databases:` block (`boatramp
@@ -384,7 +390,7 @@ fn run() -> Result<(), CliError> {
     // in the child while possibly holding locks). At this point we're still
     // single-threaded.
     #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).as_deref() == Some("__sandbox") {
+    if std::env::args().nth(1).as_deref() == Some(boatramp_container::worker::SANDBOX_SUBCOMMAND) {
         return run_sandbox();
     }
     // A re-exec'd `boatramp __vmm-run <json>` is the embedded VMM backend's jailed
@@ -397,7 +403,7 @@ fn run() -> Result<(), CliError> {
     if std::env::args().nth(1).as_deref()
         == Some(boatramp_firecracker::embedded_backend::VMM_RUN_SUBCOMMAND)
     {
-        return run_vmm_worker(std::env::args().nth(2));
+        return run_vmm_worker();
     }
     // A re-exec'd `boatramp __vz-run <json>` is the macOS-native VMM backend's
     // per-VM worker: it builds + runs one Linux microVM via Virtualization.framework
@@ -499,52 +505,31 @@ fn run() -> Result<(), CliError> {
 /// as JSON on stdin, apply it (namespaces/mounts/`pivot_root`/cgroups/seccomp/
 /// drop-privileges), and `execve` the entrypoint. Never returns on success in
 /// the forked child; the parent exits with the child's status.
+///
+/// The whole handshake lives in `boatramp_container` ([`run_sandbox_worker`]) so an
+/// embedder of the container backend can route its own `__sandbox` re-exec to the
+/// same sequence; this is the host binary's thin dispatch into it, carrying the
+/// backend's typed error through transparently.
+///
+/// [`run_sandbox_worker`]: boatramp_container::worker::run_sandbox_worker
 #[cfg(target_os = "linux")]
 fn run_sandbox() -> Result<(), CliError> {
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
-
-    // Line 1: the SandboxPlan as JSON.
-    let mut plan_line = String::new();
-    reader
-        .read_line(&mut plan_line)
-        .map_err(CliError::SandboxPlanRead)?;
-    let plan: boatramp_container::SandboxPlan =
-        serde_json::from_str(plan_line.trim()).map_err(CliError::SandboxPlanParse)?;
-
-    // Set up the cgroup + namespaces (we're now in our own netns).
-    boatramp_container::worker::prepare(&plan).map_err(CliError::SandboxPrepare)?;
-
-    // Network handshake: tell the launcher we've unshared (so it can move the
-    // veth peer into our netns + configure eth0), then block for its "go".
-    {
-        let mut out = std::io::stdout().lock();
-        out.write_all(b"ready\n")
-            .and_then(|()| out.flush())
-            .map_err(CliError::SandboxReady)?;
-    }
-    let mut go = String::new();
-    reader.read_line(&mut go).map_err(CliError::SandboxGo)?;
-    if go.trim() != "go" {
-        return Err(CliError::SandboxHandshake { got: go });
-    }
-
-    // Fork the container init, jail it, and exec the entrypoint.
-    let code = boatramp_container::worker::jail_and_run(&plan).map_err(CliError::SandboxWorker)?;
-    std::process::exit(code);
+    boatramp_container::worker::run_sandbox_worker().map_err(CliError::Sandbox)
 }
 
-/// The embedded VMM backend's jailed per-VM worker (`boatramp __vmm-run <json>`):
-/// build + run one microVM in this process (separate address space), then drop
-/// caps + install seccomp. Runs until the guest exits or the process is killed
-/// (the backend's `stop` SIGKILLs it). `json` is the [`WorkerConfig`]. x86_64-only
-/// (the embedded VMM is KVM-x86-specific).
+/// The embedded VMM backend's jailed per-VM worker (`boatramp __vmm-run`): build +
+/// run one microVM in this process (separate address space), then drop caps +
+/// install seccomp. Runs until the guest exits or the process is killed (the
+/// backend's `stop` SIGKILLs it). The [`WorkerConfig`] is read as the first line on
+/// **stdin** (U18 — off argv, so the per-binding bearer tokens in its `env` never
+/// land in the host's `/proc/<pid>/cmdline`). x86_64-only (the embedded VMM is
+/// KVM-x86-specific).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn run_vmm_worker(json: Option<String>) -> Result<(), CliError> {
-    use boatramp_firecracker::embedded_backend::{WorkerConfig, run_jailed_worker};
-    let json = json.ok_or(CliError::VmmMissingConfig)?;
-    let cfg: WorkerConfig = serde_json::from_str(&json).map_err(CliError::VmmConfigParse)?;
+fn run_vmm_worker() -> Result<(), CliError> {
+    use boatramp_firecracker::embedded_backend::{
+        read_worker_config_from_stdin, run_jailed_worker,
+    };
+    let cfg = read_worker_config_from_stdin().map_err(CliError::VmmConfigParse)?;
     run_jailed_worker(cfg).map_err(CliError::VmmWorker)?;
     Ok(())
 }
@@ -839,7 +824,15 @@ async fn async_main(cli: Cli, matches: clap::ArgMatches) -> Result<(), CliError>
         Command::Sql(args) => output::emit(mode, &sql::run(args, &config).await?)?,
         Command::Db(args) => output::emit(mode, &db::run(args, &config).await?)?,
         Command::Blob(args) => output::emit(mode, &blob::run(args, &config).await?)?,
-        Command::Config(args) => output::emit(mode, &config_cmd::run(args, &config).await?)?,
+        Command::Config(args) => {
+            // `config diff --exit-code` renders the diff first, then exits non-zero on drift
+            // (the CI drift-lint contract — the diff is still printed, like `git diff --exit-code`).
+            let out = config_cmd::run(args, &config).await?;
+            output::emit(mode, &out)?;
+            if out.drift_exit() {
+                std::process::exit(1);
+            }
+        }
         #[cfg(feature = "acme-dns")]
         Command::Dns(args) => output::emit(mode, &dns::run(args, &config).await?)?,
         Command::Logs(args) => output::emit(mode, &logs::run(args, &config).await?)?,

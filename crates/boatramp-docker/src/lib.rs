@@ -14,9 +14,10 @@
 
 use async_trait::async_trait;
 use boatramp_core::compute::{
-    Artifact, BackendError, Capabilities, ComputeBackend, ComputeSpec, Endpoint, ExecOutput,
-    Health, Instance, InstanceHandle, IsolationClass, LaunchRequest, RestartPolicy, RootSource,
-    Scheme, VolumeRef, compute_instance_id, managed_db_alias,
+    Artifact, BackendError, Capabilities, ComputeBackend, ComputeBinding, ComputeSpec, Endpoint,
+    ExecOutput, Health, Instance, InstanceHandle, IsolationClass, LaunchRequest, PullPolicy,
+    RestartPolicy, RootSource, RootSourceKind, Scheme, SourceSupport, VolumeInfo, VolumeRef,
+    compute_instance_id, managed_db_alias,
 };
 use boatramp_core::registry_auth::RegistryAuth;
 use bollard::Docker;
@@ -29,9 +30,11 @@ use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
 use bollard::models::{
     ContainerState, ContainerStateStatusEnum, EndpointSettings, HealthStatusEnum, HostConfig,
-    Mount, MountTypeEnum, PortBinding, RestartPolicy as DockerRestartPolicy, RestartPolicyNameEnum,
+    Mount, MountTypeEnum, Network, PortBinding, RestartPolicy as DockerRestartPolicy,
+    RestartPolicyNameEnum,
 };
-use bollard::network::{ConnectNetworkOptions, CreateNetworkOptions};
+use bollard::network::{ConnectNetworkOptions, CreateNetworkOptions, InspectNetworkOptions};
+use bollard::volume::{ListVolumesOptions, RemoveVolumeOptions};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -117,11 +120,19 @@ fn chown_dir(_path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The reserved prefix the native `container` backend gives a per-(project, workload)
+/// SCOPED volume directory (`<data_dir>/compute/volumes/@<scope>/…`). Docker's own
+/// volumes are FLAT, so this backend must never create or remove an `@`-prefixed entry —
+/// otherwise, on a node whose `data_dir` is SHARED with a native-container backend
+/// (Bind mode), a docker `remove_volume("@<victimscope>")` would `remove_dir_all` another
+/// backend's scoped PGDATA. Mirrors the native backend's `SCOPE_DIR_PREFIX` guard.
+const SCOPE_DIR_PREFIX: &str = "@";
+
 /// Reject a volume whose `name` or `mount` could escape its sandboxed location
 /// (mirrors the native-container guard): `name` backs a docker volume / a
 /// `<data_dir>/compute/volumes/<name>` bind, so it must be a single normal path
-/// component; `mount` is the in-container target, so it must be absolute with no
-/// `..`/`.`.
+/// component and must NOT claim the reserved `@`-scope prefix; `mount` is the
+/// in-container target, so it must be absolute with no `..`/`.`.
 fn validate_volume(name: &str, mount: &str) -> Result<(), BackendError> {
     use std::path::Component;
     let name_ok = matches!(
@@ -131,6 +142,14 @@ fn validate_volume(name: &str, mount: &str) -> Result<(), BackendError> {
     if !name_ok {
         return Err(BackendError::Launch(format!(
             "invalid volume name {name:?}: must be a single path component"
+        )));
+    }
+    // DiD (Finding 4): never let a docker operation address a native-container scoped
+    // volume dir (`@<scope>`) when the two backends share a `data_dir`.
+    if name.starts_with(SCOPE_DIR_PREFIX) {
+        return Err(BackendError::Launch(format!(
+            "invalid volume name {name:?}: the {SCOPE_DIR_PREFIX:?} prefix is reserved for \
+             per-(project, workload) volume scopes (owned by the native container backend)"
         )));
     }
     let m = Path::new(mount);
@@ -181,12 +200,40 @@ pub struct DockerBackend {
     /// (single-tenant only); off under the multi-tenant guard, so a cap-add spec is
     /// forced back to the dropped-`ALL` default.
     cap_add_allowed: bool,
+    /// Whether a spec's `pull_policy` of `IfNotPresent`/`Never` (local-image **reuse**) is
+    /// honored here. Set from the isolation posture (single-tenant only); off under the
+    /// multi-tenant guard, where it is **refused** (never silently re-pulled). Local reuse
+    /// on the daemon's **shared** image store is a cross-tenant relaxation: reusing an image
+    /// a co-tenant cached under the same `name:tag`/digest would run that image with NO
+    /// per-tenant registry-auth check (bypassing this workload's `--pull-secret` fail-closed
+    /// — the classic k8s `IfNotPresent` cross-tenant leak, which digest-pinning does not
+    /// close) and exposes mutable-tag poisoning. So it rides the single-tenant posture
+    /// exactly like [`writable_root_allowed`] / [`cap_add_allowed`].
+    local_image_reuse_allowed: bool,
     /// Wall-clock backstop for a single [`run_ephemeral`](ComputeBackend::run_ephemeral)
     /// invocation (export/import client run). Generous by default
     /// ([`EPHEMERAL_RUN_TIMEOUT`]); the operator raises it for a very large migration so
     /// the backstop never kills legitimate work (the real unreachable-DSN hang is bounded
     /// far tighter by the client's own connect timeout).
     ephemeral_timeout: std::time::Duration,
+    /// The node-global **guest-log secret redaction default** — tier 1 of the two-tier
+    /// opt-out (v0.70.0). Whether the guest-log forwarder **redacts secret-sourced env
+    /// values** out of the forwarded stream (the per-container log file + the
+    /// `boatramp::guest` tracing target). On by default; a node operator opts OUT via the
+    /// node-global `[compute].redact_guest_log_secrets = false` (System·Admin config — never a
+    /// tenant knob), wired by [`Self::with_guest_log_redaction`]. When off, NOTHING on this
+    /// node is redacted and no per-project setting can re-enable it. The redaction SET is
+    /// per-launch (carried in [`LaunchRequest::redaction`]); this flag is the node default in
+    /// [`boatramp_guestlog::should_redact`].
+    redact_guest_log_secrets: bool,
+    /// The node-global **admission gate** for a per-project redaction opt-out — tier 2 of the
+    /// two-tier opt-out (v0.70.0). Default `false`: a stored per-project opt-out
+    /// ([`LaunchRequest::redaction`]`.project_opt_out()`) is IGNORED unless this is on, so an
+    /// operator cannot opt a project out of redaction unless the node globally permits
+    /// per-project overrides first. Wired from `[compute].allow_per_project_redaction_override`
+    /// (System·Admin config) by [`Self::with_per_project_redaction_override`]. Composed with
+    /// the node default + the per-project preference in [`boatramp_guestlog::should_redact`].
+    allow_per_project_redaction_override: bool,
 }
 
 impl DockerBackend {
@@ -202,7 +249,10 @@ impl DockerBackend {
             data_dir: PathBuf::from("."),
             writable_root_allowed: false,
             cap_add_allowed: false,
+            local_image_reuse_allowed: false,
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
+            redact_guest_log_secrets: true,
+            allow_per_project_redaction_override: false,
         })
     }
 
@@ -215,7 +265,10 @@ impl DockerBackend {
             data_dir: PathBuf::from("."),
             writable_root_allowed: false,
             cap_add_allowed: false,
+            local_image_reuse_allowed: false,
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
+            redact_guest_log_secrets: true,
+            allow_per_project_redaction_override: false,
         }
     }
 
@@ -234,6 +287,28 @@ impl DockerBackend {
         self
     }
 
+    /// Enable/disable **guest-log secret redaction** (tier-1 node default; default enabled).
+    /// The node wires this from the node-global `[compute].redact_guest_log_secrets`
+    /// (System·Admin config); `false` forwards guest logs unredacted. See
+    /// [`redact_guest_log_secrets`](Self::redact_guest_log_secrets).
+    #[must_use]
+    pub fn with_guest_log_redaction(mut self, enabled: bool) -> Self {
+        self.redact_guest_log_secrets = enabled;
+        self
+    }
+
+    /// Admit (or not) a **per-project redaction opt-out** (tier-2 node admission gate; default
+    /// NOT admitted). The node wires this from the node-global
+    /// `[compute].allow_per_project_redaction_override` (System·Admin config). When `false`, a
+    /// project's stored opt-out is ignored and redaction follows the node default; when
+    /// `true`, a project that opted out has its guest logs forwarded unredacted. See
+    /// [`allow_per_project_redaction_override`](Self::allow_per_project_redaction_override).
+    #[must_use]
+    pub fn with_per_project_redaction_override(mut self, admit: bool) -> Self {
+        self.allow_per_project_redaction_override = admit;
+        self
+    }
+
     /// Allow a spec's `writable_root` to relax the read-only root here (single-tenant
     /// posture). Off by default, so the multi-tenant guard keeps the hardened root.
     pub fn with_writable_root_allowed(mut self, allowed: bool) -> Self {
@@ -246,6 +321,15 @@ impl DockerBackend {
     /// keeps every capability dropped.
     pub fn with_cap_add_allowed(mut self, allowed: bool) -> Self {
         self.cap_add_allowed = allowed;
+        self
+    }
+
+    /// Allow a spec's `pull_policy` of `IfNotPresent`/`Never` (local-image reuse) to be
+    /// honored here (single-tenant posture). Off by default, so the multi-tenant guard
+    /// REFUSES a reuse policy rather than trust the shared image store (see
+    /// [`local_image_reuse_allowed`](Self::local_image_reuse_allowed)).
+    pub fn with_local_image_reuse_allowed(mut self, allowed: bool) -> Self {
+        self.local_image_reuse_allowed = allowed;
         self
     }
 
@@ -265,6 +349,61 @@ impl DockerBackend {
     /// this backend (a connected client doesn't imply a reachable daemon).
     pub async fn reachable(&self) -> bool {
         self.docker.ping().await.is_ok()
+    }
+
+    /// Root for per-container guest-log files (`<data_dir>/compute/logs`), the SAME
+    /// convention the native container backend uses.
+    fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("compute").join("logs")
+    }
+
+    /// Spawn the background guest-log forwarder for a just-launched long-running
+    /// container. Observability parity with the native backend: it attaches to the
+    /// container's stdout/stderr, decodes the multiplexed Docker frame stream into
+    /// lines, and feeds the SAME shared sink (`tracing` target `boatramp::guest` +
+    /// `<data_dir>/compute/logs/<id>.log`). Detached — it NEVER blocks the launch
+    /// path — and ends cleanly when the container exits or is removed.
+    ///
+    /// `docker_container_id` is the daemon's opaque id (what we attach to);
+    /// `log_id` is the stable boatramp instance id used for the tracing tag + the
+    /// per-container log-file name (matching the native backend's keying).
+    fn spawn_log_forwarder(
+        &self,
+        docker_container_id: String,
+        log_id: String,
+        redactor: Option<std::sync::Arc<boatramp_guestlog::Redactor>>,
+    ) {
+        let docker = self.docker.clone();
+        let logs_dir = self.logs_dir();
+        tokio::spawn(forward_container_logs(
+            docker,
+            docker_container_id,
+            log_id,
+            logs_dir,
+            redactor,
+        ));
+    }
+
+    /// Build this launch's guest-log redactor from the request's secret-sourced redaction set
+    /// under the **two-tier opt-out** (v0.70.0). The forwarder runs with no redactor (the
+    /// stream forwards unredacted) when the composed [`boatramp_guestlog::should_redact`]
+    /// decision is off — the node default is off, OR a per-project opt-out is both stored AND
+    /// admitted by the node — or when the set is empty (no secret-sourced env). The decision
+    /// combines the two node-global flags with the request's carried per-project opt-out
+    /// preference, in ONE place shared with the native container backend.
+    fn build_log_redactor(
+        &self,
+        req: &LaunchRequest,
+    ) -> Option<std::sync::Arc<boatramp_guestlog::Redactor>> {
+        if !boatramp_guestlog::should_redact(
+            self.redact_guest_log_secrets,
+            self.allow_per_project_redaction_override,
+            req.redaction.project_opt_out(),
+        ) || req.redaction.is_empty()
+        {
+            return None;
+        }
+        boatramp_guestlog::Redactor::build(req.redaction.values().iter().cloned())
     }
 
     /// Validate + stage the spec's persistent volumes into bollard [`Mount`]s: each
@@ -314,6 +453,16 @@ impl DockerBackend {
             driver: "bridge".to_string(),
             check_duplicate: true,
             labels,
+            // Pin the Linux bridge interface name to a boatramp-SCOPED, bounded, deterministic
+            // name (`project_bridge_name`) via the bridge driver-opt, instead of docker's unscoped
+            // `br-<hash>`. This lets the NixOS compute-firewall admit the shim-port traffic on a
+            // `boatramp-`-prefixed interface (see PROJECT_BRIDGE_PREFIX) rather than trusting the
+            // broad `br-+`. The opt applies only at CREATE: an interface cannot be renamed on a
+            // live network, so a network that already exists keeps whatever bridge name it was born
+            // with. A network born BEFORE this driver-opt existed (a legacy unscoped `br-<hash>`)
+            // is migrated by `ensure_project_network`, which detects the stale bridge and — when
+            // the network is empty — removes + recreates it through THIS scoped path.
+            options: HashMap::from([(BRIDGE_NAME_OPT.to_string(), project_bridge_name(name))]),
             ..Default::default()
         };
         match self.docker.create_network(options).await {
@@ -330,17 +479,152 @@ impl DockerBackend {
     /// absent) and return its name. Every workload of `project` joins this ONE network with a DNS
     /// alias = its workload name, so siblings resolve each other by name over docker's embedded DNS
     /// while a different project (a different network) can neither resolve nor reach them.
+    ///
+    /// **Legacy-bridge upgrade (the stale-`br-<hash>` migration).** A per-project network created
+    /// BEFORE the scoped-bridge driver-opt existed carries docker's unscoped `br-<hash>` bridge,
+    /// which the NixOS compute-firewall (scoped to the `boatramp-` prefix) never admits — so the
+    /// shim traffic is dropped and `compute restart` cannot help, because the bridge name is fixed
+    /// for a network's life. This method makes the migration AUTOMATIC: on launch it inspects an
+    /// existing network and, if its bridge is not the scoped [`project_bridge_name`] AND the
+    /// network has NO attached containers (the instant between the old container's stop+remove and
+    /// the new one's attach — a plain `compute restart` of the project's last workload), it removes
+    /// and recreates the network through the scoped [`create_bridge_network`](Self::create_bridge_network)
+    /// path, preserving the per-project isolation labels. A network that still has a LIVE attached
+    /// container is NEVER torn down (that would sever a serving endpoint): it is left as-is with a
+    /// `warn!` that a workload cycle is needed to migrate it, and the same for a network whose
+    /// attachment set cannot be determined (fail safe). The remaining old GC path (the best-effort
+    /// `remove_network` in [`stop`](ComputeBackend::stop)) raced the reconcile relaunch and so could
+    /// never win; this upgrade-on-launch does not depend on that reap landing first.
+    ///
+    /// Concurrency + idempotency: two workloads of one project launching together are safe. A 409
+    /// on the recreate (a sibling created the scoped network first) is success. A `remove_network`
+    /// that fails because a sibling just attached a container is tolerated — docker refuses to
+    /// remove a network with active endpoints, which is the backstop under our emptiness check — and
+    /// the subsequent `create_bridge_network` 409s, so we fall through to using the existing network
+    /// either way. No live network is ever destroyed.
     async fn ensure_project_network(&self, project: &str) -> Result<String, BackendError> {
         let name = project_network_name(project);
-        self.create_bridge_network(
-            &name,
-            HashMap::from([
-                ("boatramp.managed".to_string(), "true".to_string()),
-                ("boatramp.project".to_string(), project.to_string()),
-            ]),
-        )
-        .await?;
+        let labels = project_network_labels(project);
+        match self
+            .docker
+            .inspect_network(&name, None::<InspectNetworkOptions<String>>)
+            .await
+        {
+            // Absent — create it scoped (the create-if-absent steady state).
+            Err(e) if is_not_found(&e) => {
+                self.create_bridge_network(&name, labels).await?;
+            }
+            // Inspect failed for some other reason — surface it rather than guess at the state and
+            // risk tearing down a network we could not read.
+            Err(e) => {
+                return Err(BackendError::Launch(format!(
+                    "inspect project network {name}: {e}"
+                )));
+            }
+            // Exists — keep it, or migrate a legacy unscoped bridge when it is safe.
+            Ok(net) => {
+                let expected = project_bridge_name(&name);
+                match classify_project_network(&net, &expected) {
+                    // Already on the scoped bridge — keep (the idempotent steady state).
+                    ProjectNetworkBridge::Scoped => {}
+                    // Unscoped AND empty at this instant — the safe upgrade: remove + recreate
+                    // scoped. If a sibling launch attached a container between our inspect and this
+                    // remove, docker REFUSES the remove (active endpoints); we ignore that and the
+                    // recreate 409s as success, leaving the existing (now occupied) network in
+                    // place. The scoped labels are reapplied so it stays the SAME per-project
+                    // isolated network — only the bridge name changes.
+                    ProjectNetworkBridge::UnscopedEmpty => {
+                        let _ = self.docker.remove_network(&name).await;
+                        self.create_bridge_network(&name, labels).await?;
+                    }
+                    // Unscoped but a LIVE container is attached — never rebuild a serving network.
+                    // A workload cycle (stop every replica, then relaunch) empties it and the next
+                    // launch migrates it through the UnscopedEmpty arm above.
+                    ProjectNetworkBridge::UnscopedOccupied => {
+                        tracing::warn!(
+                            project,
+                            network = %name,
+                            "per-project docker network is still on a legacy unscoped bridge while \
+                             a workload is attached; the NixOS compute-firewall admits only the \
+                             scoped boatramp- bridge, so cycle the project's workloads (stop all, \
+                             then relaunch) to migrate it"
+                        );
+                    }
+                    // Unscoped and we could not determine the attachment set — fail SAFE: leave it
+                    // untouched rather than risk removing a network that may be live.
+                    ProjectNetworkBridge::UnscopedUnknown => {
+                        tracing::warn!(
+                            project,
+                            network = %name,
+                            "per-project docker network is on a legacy unscoped bridge and its \
+                             attachment set could not be determined; leaving it untouched (fail \
+                             safe, no teardown)"
+                        );
+                    }
+                }
+            }
+        }
         Ok(name)
+    }
+}
+
+/// The docker network driver-opt that pins the Linux bridge interface name. Set at network create
+/// to the scoped [`project_bridge_name`] (see [`DockerBackend::create_bridge_network`]); read back
+/// from a network's `Options` to tell a scoped bridge from a legacy auto-generated `br-<hash>`
+/// (which docker does NOT report under this key).
+const BRIDGE_NAME_OPT: &str = "com.docker.network.bridge.name";
+
+/// The per-project isolation labels every per-project network carries (`boatramp.managed=true` +
+/// `boatramp.project=<project>`), so an operator can identify + reclaim it and so the legacy-bridge
+/// upgrade in [`ensure_project_network`](DockerBackend::ensure_project_network) reapplies the SAME
+/// labels when it recreates a network — keeping it the SAME per-project isolated network, only the
+/// bridge name changing. One source of truth shared by the create-if-absent and the recreate paths.
+fn project_network_labels(project: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("boatramp.managed".to_string(), "true".to_string()),
+        ("boatramp.project".to_string(), project.to_string()),
+    ])
+}
+
+/// How an EXISTING per-project network's Linux bridge compares to the scoped [`project_bridge_name`],
+/// deciding whether a launch may migrate a legacy unscoped `br-<hash>` bridge. See
+/// [`DockerBackend::ensure_project_network`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectNetworkBridge {
+    /// The bridge is already the scoped name — keep it (the idempotent steady state).
+    Scoped,
+    /// The bridge is NOT the scoped name (a legacy docker `br-<hash>` reported as an absent opt, or
+    /// any other value) AND the network has NO attached containers — safe to remove + recreate
+    /// scoped at this instant (the old workload is stopped+removed, the new one not yet attached).
+    UnscopedEmpty,
+    /// The bridge is NOT the scoped name but the network HAS ≥ 1 attached container — leave it
+    /// untouched: a live network cannot be rebuilt without severing its endpoint.
+    UnscopedOccupied,
+    /// The bridge is NOT the scoped name and the network's attachment set could not be determined
+    /// (`Containers` absent) — fail safe and leave it untouched.
+    UnscopedUnknown,
+}
+
+/// Classify an existing per-project `net` against the `expected` scoped bridge name
+/// ([`project_bridge_name`] of the network's own name). The bridge actually in effect is the
+/// [`BRIDGE_NAME_OPT`] driver-opt docker reports in `Options`; docker does NOT report an
+/// auto-generated `br-<hash>` there, so an ABSENT (or differing) opt is a legacy unscoped bridge.
+/// Guards strictly on emptiness via `Containers`: a non-empty map is occupied, an EMPTY map is
+/// safe to rebuild, and an ABSENT map is treated as indeterminate (never torn down). Pure (no I/O),
+/// so the detect/guard decision is unit-testable without a daemon.
+fn classify_project_network(net: &Network, expected: &str) -> ProjectNetworkBridge {
+    let is_scoped = net
+        .options
+        .as_ref()
+        .and_then(|o| o.get(BRIDGE_NAME_OPT))
+        .is_some_and(|bridge| bridge == expected);
+    if is_scoped {
+        return ProjectNetworkBridge::Scoped;
+    }
+    match net.containers.as_ref() {
+        None => ProjectNetworkBridge::UnscopedUnknown,
+        Some(containers) if containers.is_empty() => ProjectNetworkBridge::UnscopedEmpty,
+        Some(_) => ProjectNetworkBridge::UnscopedOccupied,
     }
 }
 
@@ -401,6 +685,175 @@ pub fn project_network_name(project: &str) -> String {
 /// export/import one-shot to label a create-if-absent network identically to the launch path.
 pub const PROJECT_NETWORK_PREFIX: &str = "boatramp-net-";
 
+/// The fixed prefix every per-project **Linux bridge interface** name carries (see
+/// [`project_bridge_name`]). Factored out as the single source of truth the NixOS module's
+/// compute-firewall rule matches on (`nix/nixos-module.nix`): the firewall admits the shim-port
+/// traffic on an interface whose name begins with this prefix (plus the static `br-boatramp` the
+/// native-container/firecracker backends use), so a boatramp-scoped match — NOT the broad docker
+/// `br-+` — can trust every per-project bridge without trusting an unrelated docker network or the
+/// LAN. If this prefix ever changes, the module's matcher MUST change with it.
+pub const PROJECT_BRIDGE_PREFIX: &str = "boatramp-";
+
+/// The Linux `IFNAMSIZ` budget for an interface name: 16 bytes including the trailing NUL, so a
+/// name is at most **15 bytes**. A docker driver-opt bridge name over this is silently truncated
+/// (or rejected), so [`project_bridge_name`] is bounded to fit.
+const MAX_IFNAME_LEN: usize = 15;
+
+/// The deterministic, SCOPED Linux bridge interface name for the per-project network `network`
+/// (the `boatramp-net-<project>` name [`project_network_name`] returns). Set as the
+/// `com.docker.network.bridge.name` driver-opt at network-create (see [`DockerBackend::create_bridge_network`])
+/// so the kernel bridge is e.g. `boatramp-1a2b3c` instead of docker's unscoped `br-<hash>`.
+///
+/// Scheme — `boatramp-<6 hex>`, exactly 15 bytes (the [`MAX_IFNAME_LEN`] ceiling):
+/// - `boatramp-` (9 bytes) is the [`PROJECT_BRIDGE_PREFIX`] the firewall trusts.
+/// - `<6 hex>` is the low 24 bits of a stable [FNV-1a] hash of the FULL network name. A raw project
+///   name cannot be used verbatim — a slug is up to 63 bytes, far over the 15-byte `IFNAMSIZ`
+///   ceiling — so it is hashed to a fixed, bounded, name-safe (`[0-9a-f]`) token.
+///
+/// The hash is **deterministic** (a fixed algorithm, not the std hasher — whose seed is unspecified
+/// and release-unstable): the same project always derives the same bridge name, so the
+/// create-if-absent launch path and the export/import one-shot converge on ONE bridge per project
+/// across restarts. Docker keys the network by its NAME (unique per project), so the bridge name is
+/// only a host-side label; a 24-bit space collides (birthday) near ~4.8 k concurrent projects on
+/// ONE node, far past any realistic per-node project count, and a collision fails the *second*
+/// network's create loudly (the Linux ifname is already in use) rather than merging two projects —
+/// never a tenancy leak.
+///
+/// [FNV-1a]: https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function
+pub fn project_bridge_name(network: &str) -> String {
+    // 64-bit FNV-1a — a tiny, dependency-free, deterministic hash (std's `DefaultHasher` seed is
+    // unspecified and may shift between releases, which would rename every bridge on upgrade).
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for byte in network.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    // Low 24 bits → 6 lowercase-hex chars. `boatramp-` (9) + 6 = 15 = MAX_IFNAME_LEN.
+    let name = format!("{PROJECT_BRIDGE_PREFIX}{:06x}", hash & 0x00ff_ffff);
+    debug_assert!(name.len() <= MAX_IFNAME_LEN, "bridge name exceeds IFNAMSIZ");
+    name
+}
+
+/// The container-side hostname boatramp injects into a docker workload's `/etc/hosts` (via
+/// [`HOST_GATEWAY_EXTRA_HOST`]) and rewrites a bind-local shim URL's host to (see
+/// [`rewrite_shim_host_for_docker`]). `host.docker.internal` is docker's conventional name for
+/// "the host", and `host-gateway` resolves it — from ANY bridge, including a per-project
+/// user-defined one — to the daemon's host-gateway IP (default `172.17.0.1`). That one stable name
+/// reaches the host from every per-project network, so a bridged workload reaches its compute shims
+/// without the operator pinning a per-bridge gateway IP into each guest.
+const GUEST_HOST_ALIAS: &str = "host.docker.internal";
+
+/// The `ExtraHosts` entry that makes [`GUEST_HOST_ALIAS`] resolve to the host from inside a
+/// container on ANY docker network. `host-gateway` is docker's daemon-wide alias for the host's
+/// bridge-reachable address; on Linux it is NOT added automatically, so boatramp adds it to every
+/// launched workload.
+const HOST_GATEWAY_EXTRA_HOST: &str = "host.docker.internal:host-gateway";
+
+/// Rewrite a compute-shim base URL so a bridged docker container can reach it, returning the
+/// rewritten URL when a rewrite applies and `None` when the URL is already guest-reachable (left
+/// untouched).
+///
+/// A rewrite applies ONLY when the URL's host is an address a bridged container cannot route to the
+/// host with: a **loopback** (`127.0.0.0/8`, `::1`, or the literal `localhost`) — which inside a
+/// container is the container's OWN loopback, never the host's — or an **unspecified** bind address
+/// (`0.0.0.0`, `::`) — which names no destination at all. In both cases the host portion is
+/// replaced with [`GUEST_HOST_ALIAS`] (`host.docker.internal`), preserving the scheme, port, path,
+/// and query verbatim; paired with [`HOST_GATEWAY_EXTRA_HOST`] the guest then reaches the host's
+/// gateway IP from any per-project bridge.
+///
+/// A host that already names a routable destination — an explicit IP such as the host-gateway
+/// `172.17.0.1`, or a DNS name such as a sibling's [`managed_db_alias`] (a managed-DB DSN reached
+/// over the per-project net's embedded DNS) or an external FQDN — is returned as `None` (NOT
+/// rewritten): the operator pointed it at a real address and the container can already reach it.
+/// This is what keeps the rewrite from clobbering a managed-database DSN or an external endpoint.
+fn rewrite_shim_host_for_docker(url: &str) -> Option<String> {
+    // Split `scheme://authority/rest` without a URL crate (the remote client stays dependency-lean,
+    // mirroring the server's hand-rolled `shim_bind_addr`). Require an explicit scheme so a bare
+    // `host:port` (ambiguous with `scheme:path`) is left alone.
+    let (scheme, after_scheme) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return None;
+    }
+    // The authority ends at the first `/`, `?`, or `#`; the remainder (path/query/fragment) is kept
+    // byte-for-byte.
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let (authority, rest) = after_scheme.split_at(auth_end);
+    // An authority may carry `user[:pass]@` before the host — preserve it untouched.
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    // Separate host from `:port`. An IPv6 literal is bracketed (`[::1]:8080`); otherwise the LAST
+    // `:` (if any) starts the port (a bare IPv6 without brackets has no port form here).
+    let (host, port) = if let Some(end) = hostport.strip_prefix('[') {
+        let (h, tail) = end.split_once(']')?;
+        (h, tail.strip_prefix(':').map(|p| (":", p)))
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h, Some((":", p)))
+    } else {
+        (hostport, None)
+    };
+    if !host_is_bind_local(host) {
+        return None;
+    }
+    let port = port.map(|(sep, p)| format!("{sep}{p}")).unwrap_or_default();
+    let userinfo = userinfo.map(|u| format!("{u}@")).unwrap_or_default();
+    Some(format!(
+        "{scheme}://{userinfo}{GUEST_HOST_ALIAS}{port}{rest}"
+    ))
+}
+
+/// Whether `host` is a bind-side address that names no destination a bridged container can route to
+/// the host with: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), or the literal
+/// `localhost`. See [`rewrite_shim_host_for_docker`].
+fn host_is_bind_local(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || v6.is_unspecified(),
+        // A DNS name (a managed-DB alias, an external FQDN) — a real destination, never rewritten.
+        Err(_) => false,
+    }
+}
+
+/// Make a docker workload's declared compute-binding shims reachable from its per-project bridge:
+/// rewrite each binding URL whose host is bind-local to `host.docker.internal` (see
+/// [`rewrite_shim_host_for_docker`]) IN PLACE in `env`, and return the `ExtraHosts` entries the
+/// container needs for that name to resolve. A pure function over the (env, bindings) pair so the
+/// rewrite + the `/etc/hosts` injection are unit-testable without a daemon.
+///
+/// `ExtraHosts` is returned unconditionally (not only when a rewrite happened): the
+/// `host.docker.internal` mapping is docker-idiomatic and harmless when unused, and it keeps a
+/// workload that reaches the host by that name working regardless of how its shim URL was spelled.
+fn docker_binding_reachability(
+    env: &mut std::collections::BTreeMap<String, String>,
+    bindings: &[ComputeBinding],
+) -> Vec<String> {
+    for binding in bindings {
+        // A binding injects its endpoint URL at `url_env()` (and, for a managed-DB migration DSN,
+        // at `migration_url_env()`); the credential at `<url_env>_AUTH_TOKEN` is never a URL and is
+        // not touched.
+        for key in [binding.url_env(), binding.migration_url_env()] {
+            if let Some(value) = env.get(&key)
+                && let Some(rewritten) = rewrite_shim_host_for_docker(value)
+            {
+                env.insert(key, rewritten);
+            }
+        }
+    }
+    vec![HOST_GATEWAY_EXTRA_HOST.to_string()]
+}
+
 /// Build the [`NetworkingConfig`] attaching a container to `network` with the given DNS `aliases`
 /// (the workload's [`managed_db_alias`] for a server a sibling resolves by name; empty for a
 /// one-shot client that only needs to reach peers). Each alias MUST be a valid DNS label (≤ 63
@@ -426,6 +879,19 @@ fn is_network_conflict(err: &bollard::errors::Error) -> bool {
         err,
         bollard::errors::Error::DockerResponseServerError {
             status_code: 409,
+            ..
+        }
+    )
+}
+
+/// Whether a docker API error is a **404 Not Found** — the daemon has no such object.
+/// For [`DockerBackend::remove_volume`] a 404 means the volume is already gone, which is
+/// an idempotent `Ok(false)` ("nothing existed"), never an error.
+fn is_not_found(err: &bollard::errors::Error) -> bool {
+    matches!(
+        err,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
             ..
         }
     )
@@ -477,6 +943,43 @@ fn image_pull_target(reference: &str) -> (String, String) {
     }
 }
 
+/// What `materialize` should do with an image under a given [`PullPolicy`], once it knows
+/// whether the image is already in the daemon's local store. Factored out of the daemon call
+/// path so the policy's semantics are unit-testable without a Docker daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullAction {
+    /// Reuse the locally-present image as-referenced (no registry round-trip).
+    UseLocal,
+    /// Pull the image from its registry.
+    Pull,
+    /// The image is absent and the policy forbids pulling — fail the materialize.
+    FailAbsent,
+}
+
+/// The pull decision for a `(PullPolicy, locally-present?)` pair:
+/// - [`PullPolicy::Always`] always pulls (never trusts the shared local store);
+/// - [`PullPolicy::IfNotPresent`] reuses a present image, else pulls;
+/// - [`PullPolicy::Never`] reuses a present image, else fails (no pull).
+fn pull_action(policy: PullPolicy, local_present: bool) -> PullAction {
+    match policy {
+        PullPolicy::Always => PullAction::Pull,
+        PullPolicy::IfNotPresent if local_present => PullAction::UseLocal,
+        PullPolicy::IfNotPresent => PullAction::Pull,
+        PullPolicy::Never if local_present => PullAction::UseLocal,
+        PullPolicy::Never => PullAction::FailAbsent,
+    }
+}
+
+/// F1 (Security review): whether `policy` must be **refused** given the backend posture.
+/// Local-image reuse (`IfNotPresent`/`Never`) is a cross-tenant relaxation on the daemon's
+/// SHARED image store — honored only under the single-tenant posture (`reuse_allowed`). Under
+/// the multi-tenant guard a reuse policy is refused outright (never silently downgraded to a
+/// pull), mirroring how `writable_root`/`cap_add` are gated. Pure, so the gate is unit-testable
+/// without a daemon.
+fn local_reuse_refused(policy: PullPolicy, reuse_allowed: bool) -> bool {
+    policy.allows_local_reuse() && !reuse_allowed
+}
+
 /// Map a boatramp [`RestartPolicy`] to a Docker `HostConfig.restart_policy`.
 fn restart_policy(policy: RestartPolicy) -> DockerRestartPolicy {
     let name = match policy {
@@ -501,6 +1004,20 @@ fn restart_policy(policy: RestartPolicy) -> DockerRestartPolicy {
 /// stale.
 fn primary_network_is_current(network_mode: Option<&str>, expected_net: &str) -> bool {
     network_mode == Some(expected_net)
+}
+
+/// Whether a container already advertises `expected_alias` among its live DNS `aliases` on the
+/// per-project network — the second idempotency check behind `needs_redeploy`, for the UPGRADE
+/// path (Bug D).
+///
+/// `launch` publishes [`managed_db_alias`]`(workload)` as the container's `--network-alias`. A
+/// container created before that alias was applied (or under a longer workload name) carries its
+/// OLD alias here and lacks the current one, so a sibling resolving the CURRENT alias gets
+/// NXDOMAIN until the producer is recreated. A workload whose name already fits a DNS label
+/// computes the SAME alias, so it is reported current (no spurious recreate). `None`/absent
+/// aliases ⇒ not current (recreate), matching `primary_network_is_current` for a wrongly-attached one.
+fn container_alias_is_current(aliases: Option<&[String]>, expected_alias: &str) -> bool {
+    aliases.is_some_and(|a| a.iter().any(|x| x == expected_alias))
 }
 
 /// Map a docker `inspect` container `State` to the runner-level [`Health`], GROUNDED in
@@ -592,8 +1109,9 @@ fn hardened_host_config(
     restart: RestartPolicy,
     writable_root: bool,
     cap_add: &[String],
+    ephemeral_mounts: &[boatramp_core::compute::EphemeralMount],
 ) -> HostConfig {
-    let tmpfs = std::collections::HashMap::from([
+    let mut tmpfs = std::collections::HashMap::from([
         (
             "/tmp".to_string(),
             "rw,noexec,nosuid,size=64m,mode=1777".to_string(),
@@ -603,6 +1121,17 @@ fn hardened_host_config(
             "rw,noexec,nosuid,size=16m,mode=1777".to_string(),
         ),
     ]);
+    // Declared per-workload ephemeral mounts: a sized `tmpfs` at each requested path, so a
+    // workload gets a writable scratch/cache dir on the hardened read-only root WITHOUT a
+    // persistent volume. `nosuid,nodev` + the validated `size=<N>m` cap (bounded at set time),
+    // so the mount is non-escalating and bounded — multi-tenant-SAFE and honored under ANY
+    // posture (unlike `writable_root`/`cap_add`, which the caller gates to single-tenant).
+    for em in ephemeral_mounts {
+        tmpfs.insert(
+            em.mount.clone(),
+            format!("rw,nosuid,nodev,size={}m", em.size_mib.max(1)),
+        );
+    }
     HostConfig {
         memory: Some(i64::from(mem_mib) * 1024 * 1024),
         nano_cpus: Some(i64::from(vcpus.max(1)) * 1_000_000_000),
@@ -626,16 +1155,22 @@ impl ComputeBackend for DockerBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            isolation: IsolationClass::Container,
-            scale_to_zero: false,
-            persistent_volumes: true,
-            max_vcpus: None,
-            max_mem_mib: None,
-            // Talks to a Docker daemon over a socket — does NOT re-exec boatramp or wire netns from
-            // this process, so it coexists with the serving-process OS sandbox.
-            requires_host_privileged_spawn: false,
-        }
+        // Directly scheduled against the node ledger — a preemption participant.
+        // Talks to a Docker daemon over a socket — does NOT re-exec boatramp or wire netns from
+        // this process, so it coexists with the serving-process OS sandbox
+        // (`requires_host_privileged_spawn` stays at its `false` default).
+        Capabilities::new(IsolationClass::Container)
+            .with_persistent_volumes(true)
+            .with_preemptible(true)
+    }
+
+    fn source_support(&self) -> SourceSupport {
+        // The docker backend pulls an OCI **image** reference (`materialize` rejects a
+        // tar/rootfs source) and authenticates the pull with the host-resolved registry
+        // credential (`pull_image(…, pull_auth)`): image-only, private-registry-capable.
+        SourceSupport::new(vec![RootSourceKind::Image])
+            .with_private_registry_credential(true)
+            .with_primary_source(Some(RootSourceKind::Image))
     }
 
     async fn materialize(
@@ -655,11 +1190,57 @@ impl ComputeBackend for DockerBackend {
                 ));
             }
         };
-        // Authenticate the pull with the host-resolved registry credential (private
-        // image), or `None` for a public/anonymous pull. The credential is a sealed
-        // secret resolved fail-closed before launch — it never appears in config/argv.
-        let reference = self.pull_image(&reference, pull_auth).await?;
-        Ok(Artifact::Image { reference })
+        // F1 (Security review): local-image reuse (`IfNotPresent`/`Never`) is a cross-tenant
+        // relaxation on the daemon's SHARED image store — reusing an image a co-tenant cached
+        // under this `name:tag`/digest would run it with NO per-tenant registry-auth check
+        // (bypassing `--pull-secret` fail-closed — the classic k8s `IfNotPresent` leak, which
+        // digest-pinning does not close) and exposes mutable-tag poisoning. Honor it ONLY under
+        // the single-tenant posture; under the multi-tenant guard REFUSE outright (never a
+        // silent re-pull), mirroring how `writable_root`/`cap_add` are stripped.
+        if local_reuse_refused(spec.pull_policy, self.local_image_reuse_allowed) {
+            return Err(BackendError::Materialize(format!(
+                "pull_policy={} (local-image reuse) is refused under the multi-tenant posture: \
+                 the Docker daemon's image store is shared across tenants, so reusing a \
+                 locally-cached image would bypass this tenant's registry-auth check and expose \
+                 tag poisoning. Use pull_policy=always (re-pull every launch), or run under the \
+                 single-tenant posture where `docker load`'d local images are safe.",
+                match spec.pull_policy {
+                    PullPolicy::IfNotPresent => "if-not-present",
+                    PullPolicy::Never => "never",
+                    PullPolicy::Always => "always",
+                }
+            )));
+        }
+        // Pull policy (PLAN-compute-dx #3 / `imagePullPolicy` parity). The DEFAULT
+        // (`Always`) re-pulls on every materialize — the safe posture, because the Docker
+        // daemon's image store is SHARED across every tenant on this node, so a mutable
+        // `name:tag` in it is ambient, poisonable state. `IfNotPresent`/`Never` reuse a
+        // locally-present image (a `docker load`'d tarball, a pre-pulled/pinned image) and
+        // are opt-in (single-tenant only, gated above); reuse is sound only for a
+        // digest-pinned reference (surfaced by the set-time advisory in the server, not
+        // re-litigated here per launch). Only the non-`Always` policies consult the local
+        // store (via `inspect_image`) — `Always` never inspects, keeping the default path's
+        // behavior and cost identical to before.
+        let local_present = match spec.pull_policy {
+            PullPolicy::Always => false,
+            PullPolicy::IfNotPresent | PullPolicy::Never => self.image_present(&reference).await,
+        };
+        match pull_action(spec.pull_policy, local_present) {
+            // Authenticate the pull with the host-resolved registry credential (private
+            // image), or `None` for a public/anonymous pull. The credential is a sealed
+            // secret resolved fail-closed before launch — it never appears in config/argv.
+            PullAction::Pull => {
+                let reference = self.pull_image(&reference, pull_auth).await?;
+                Ok(Artifact::Image { reference })
+            }
+            // Reuse the locally-present image as-referenced — no registry round-trip.
+            PullAction::UseLocal => Ok(Artifact::Image { reference }),
+            PullAction::FailAbsent => Err(BackendError::Materialize(format!(
+                "image {reference} is not present in the local store and pull_policy=never \
+                 forbids pulling it; `docker load` / pull it first, or use \
+                 pull_policy=if-not-present (pull on absence) / always (always pull)"
+            ))),
+        }
     }
 
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
@@ -672,12 +1253,20 @@ impl ComputeBackend for DockerBackend {
             }
         };
         let name = container_name(&req.project, &req.workload, req.replica);
-        let env: Vec<String> = req
-            .spec
-            .env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        // Make the workload's compute-binding shims reachable from its per-project bridge. A
+        // container cannot reach a shim the operator bound on the host loopback (`127.0.0.1` — the
+        // container's OWN loopback) or on `0.0.0.0` (no routable destination); and with MULTIPLE
+        // per-project bridges there is no single gateway IP to pin into every guest. So rewrite any
+        // bind-local shim URL's host to `host.docker.internal` and add the matching `host-gateway`
+        // ExtraHost (`docker_binding_reachability`): that one stable name resolves to the host from
+        // every per-project network. A shim bound on a routable host-gateway IP (e.g.
+        // `172.17.0.1`), a managed-DB DSN (a sibling's DNS alias), or an external endpoint already
+        // names a reachable destination and is left untouched. The off-node security boundary is
+        // NOT weakened here — it is the shim's own bind scope plus the node firewall (which admits
+        // the shim port only on the boatramp compute bridges); see the crate/module docs.
+        let mut env_map = req.spec.env.clone();
+        let extra_hosts = docker_binding_reachability(&mut env_map, &req.spec.bindings);
+        let env: Vec<String> = env_map.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let port = req.spec.port;
         let port_key = format!("{port}/tcp");
         // Honor `writable_root` only where the posture allows it (single-tenant);
@@ -696,7 +1285,11 @@ impl ComputeBackend for DockerBackend {
             req.spec.restart,
             writable_root,
             cap_add,
+            &req.spec.ephemeral_mounts,
         );
+        // `host.docker.internal:host-gateway` (see `docker_binding_reachability`) — so a bridged
+        // workload resolves the host from any per-project network to reach its compute shims.
+        host_config.extra_hosts = Some(extra_hosts);
         // Attach the spec's persistent volumes (validated; bind dirs created).
         let mounts = self.stage_volumes(&req.spec).await?;
         if !mounts.is_empty() {
@@ -798,6 +1391,18 @@ impl ComputeBackend for DockerBackend {
             .await
             .map_err(|e| BackendError::Launch(format!("start {name}: {e}")))?;
 
+        // Forward the container's stdout/stderr into boatramp observability — the same
+        // sink the native container backend uses (tracing `boatramp::guest` +
+        // `<data_dir>/compute/logs/<id>.log`), reaching observability parity. A
+        // detached background task; it never blocks the launch path and stops when the
+        // container exits/removes. The log-file + tracing tag are keyed by the stable
+        // boatramp instance id (matching the native backend), not the daemon's id.
+        self.spawn_log_forwarder(
+            created.id.clone(),
+            compute_instance_id(&req.project, &req.workload, req.replica),
+            self.build_log_redactor(req),
+        );
+
         // Reachable endpoint: the published host loopback port (default), or the
         // container's bridge IP + in-container port (`Bridge`).
         let (host, endpoint_port) = match self.endpoint {
@@ -809,19 +1414,15 @@ impl ComputeBackend for DockerBackend {
             ),
             DockerEndpoint::Bridge => (self.container_ip(&created.id).await?, port),
         };
-        Ok(Instance {
-            handle: InstanceHandle {
-                project: req.project.clone(),
-                workload: req.workload.clone(),
-                replica: req.replica,
-                backend_ref: encode_ref(&name, &host, endpoint_port),
-            },
-            endpoint: Endpoint {
-                scheme: Scheme::Http,
-                host,
-                port: endpoint_port,
-            },
-        })
+        Ok(Instance::new(
+            InstanceHandle::new(
+                req.project.clone(),
+                req.workload.clone(),
+                req.replica,
+                encode_ref(&name, &host, endpoint_port),
+            ),
+            Endpoint::new(Scheme::Http, host, endpoint_port),
+        ))
     }
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
@@ -872,8 +1473,10 @@ impl ComputeBackend for DockerBackend {
         // per-project net was created by a release before that net became the primary
         // attachment — it is up but cannot resolve siblings by name. Report it as needing a
         // recreate so the reconcile stops + relaunches it (volume-safe), re-running `launch`
-        // with the per-project net as primary. Idempotent: a container already primary on the
-        // net returns `false`. Inspect failure / gone ⇒ `false` (the normal plan path owns it).
+        // with the per-project net as primary. A second check (Bug D, below) also recreates a
+        // container that is primary on the net but still advertises a STALE DNS alias. Idempotent:
+        // a container already primary on the net AND advertising the current alias returns
+        // `false`. Inspect failure / gone ⇒ `false` (the normal plan path owns it).
         let name = match decode_ref(&handle.backend_ref) {
             Some((n, _, _)) => n,
             None => container_name(&handle.project, &handle.workload, handle.replica),
@@ -881,11 +1484,207 @@ impl ComputeBackend for DockerBackend {
         let Ok(info) = self.docker.inspect_container(&name, None).await else {
             return false;
         };
+        let project_net = project_network_name(&handle.project);
         let network_mode = info
             .host_config
             .as_ref()
             .and_then(|hc| hc.network_mode.as_deref());
-        !primary_network_is_current(network_mode, &project_network_name(&handle.project))
+        if !primary_network_is_current(network_mode, &project_net) {
+            return true;
+        }
+        // Auto-heal (Bug D, UPGRADE path): the container is primary on the per-project net but
+        // advertises a STALE DNS alias — it was launched before `managed_db_alias` applied (or
+        // under a longer workload name), so its `--network-alias` is the OLD value while a
+        // consumer now resolves the CURRENT `managed_db_alias(workload)`. Recreate (volume-safe)
+        // so the producer relaunches with the current alias; an existing deployment then adopts
+        // the <=63-octet alias on upgrade with NO manual recreate. The CONSUMER got recreated on
+        // its own spec change (new DSN host), but the producer's spec is unchanged, so without
+        // this check the half-applied state (consumer dials the short alias, producer answers only
+        // the old long one) persists. A workload whose name already fits a label computes the SAME
+        // alias, so this never spuriously recreates it.
+        let expected_alias = managed_db_alias(&handle.workload);
+        let live_aliases = info
+            .network_settings
+            .as_ref()
+            .and_then(|ns| ns.networks.as_ref())
+            .and_then(|nets| nets.get(&project_net))
+            .and_then(|ep| ep.aliases.as_deref());
+        !container_alias_is_current(live_aliases, &expected_alias)
+    }
+
+    /// Re-discover a running container's live published host port (the reconcile's
+    /// endpoint re-point — see [`ComputeBackend::observed_endpoint`]). Only the
+    /// `Published` mode drifts: docker reassigns the ephemeral host port on every
+    /// in-place `--restart` restart, so a crash-looping (e.g. OOM `137`) app is
+    /// relaunched under the SAME container name with a NEW host port while the stored
+    /// endpoint keeps the dead old one. `Bridge` mode routes to the container's bridge
+    /// IP + the fixed in-container port, which an in-place restart preserves, so it does
+    /// not drift here (returns `None`). Returns `None` — never a guess — for a container
+    /// that is not currently `running` (restarting / exited / gone: it has no live
+    /// published port, and its (un)health is the plan path's business), for an inspect
+    /// failure, or for a no-port workload (nothing published). Reads the port straight
+    /// off the single inspect rather than re-inspecting via `published_host_port`.
+    async fn observed_endpoint(&self, handle: &InstanceHandle) -> Option<Endpoint> {
+        if self.endpoint != DockerEndpoint::Published {
+            return None;
+        }
+        let name = match decode_ref(&handle.backend_ref) {
+            Some((n, _, _)) => n,
+            None => container_name(&handle.project, &handle.workload, handle.replica),
+        };
+        let info = self.docker.inspect_container(&name, None).await.ok()?;
+        // Only a genuinely RUNNING container has a live published port to re-read. A
+        // restarting/exited/created one momentarily has no (or a torn-down) binding —
+        // routing to it is pointless and the normal health→Stop/Launch path owns it.
+        if !matches!(
+            info.state.as_ref().and_then(|s| s.status),
+            Some(ContainerStateStatusEnum::RUNNING)
+        ) {
+            return None;
+        }
+        // The workload publishes a single container port; take the first live host-port
+        // binding. (A no-port workload has an empty port map → `None`, correctly skipped.)
+        let port = info
+            .network_settings
+            .as_ref()
+            .and_then(|ns| ns.ports.as_ref())
+            .and_then(|ports| {
+                ports
+                    .values()
+                    .flatten() // Option<Vec<PortBinding>> → the Vecs that are Some
+                    .flatten() // Vec<PortBinding> → each PortBinding
+                    .find_map(|b| b.host_port.as_ref().and_then(|hp| hp.parse::<u16>().ok()))
+            })?;
+        Some(Endpoint::new(Scheme::Http, "127.0.0.1".to_string(), port))
+    }
+
+    /// List this backend's persistent volumes (the host-side backing for a spec's
+    /// [`VolumeRef`]s), so `GET /api/compute/volumes` can surface a docker-managed
+    /// volume for operator reclamation. Only volumes this backend owns are reported —
+    /// the `boatramp-` daemon-volume prefix (Named mode) or the entries under
+    /// `<data_dir>/compute/volumes/` (Bind mode) — never an unrelated volume on a
+    /// shared daemon. The reported `name` is the boatramp volume name (the prefix is
+    /// stripped), so it matches the name [`remove_volume`](Self::remove_volume) and the
+    /// node volume capability address it by.
+    async fn list_volumes(&self) -> Result<Vec<VolumeInfo>, BackendError> {
+        match self.volume_mode {
+            DockerVolumeMode::Named => {
+                let prefix = docker_volume_name(""); // "boatramp-"
+                let resp = self
+                    .docker
+                    .list_volumes(None::<ListVolumesOptions<String>>)
+                    .await
+                    .map_err(|e| BackendError::Other(format!("list docker volumes: {e}")))?;
+                let mut out: Vec<VolumeInfo> = resp
+                    .volumes
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| {
+                        // Only OUR volumes (the `boatramp-` prefix) — strip it back to the
+                        // boatramp volume name the caller addresses.
+                        let name = v.name.strip_prefix(&prefix)?.to_string();
+                        // `usage_data` (hence the real size) is only populated by the daemon
+                        // for some requests; report 0 when absent rather than failing the list.
+                        let size_bytes = v.usage_data.map(|u| u.size.max(0) as u64).unwrap_or(0);
+                        Some(VolumeInfo { name, size_bytes })
+                    })
+                    .collect();
+                out.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(out)
+            }
+            DockerVolumeMode::Bind => {
+                let root = self.data_dir.join("compute").join("volumes");
+                let mut dir = match tokio::fs::read_dir(&root).await {
+                    Ok(d) => d,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => {
+                        return Err(BackendError::Other(format!(
+                            "read volumes dir {}: {e}",
+                            root.display()
+                        )));
+                    }
+                };
+                let mut out = Vec::new();
+                while let Some(entry) = dir
+                    .next_entry()
+                    .await
+                    .map_err(|e| BackendError::Other(format!("scan volumes dir: {e}")))?
+                {
+                    let ft = entry
+                        .file_type()
+                        .await
+                        .map_err(|e| BackendError::Other(format!("stat volume entry: {e}")))?;
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    if let Some(name) = entry.file_name().to_str().map(str::to_owned) {
+                        // Skip a native-container SCOPED volume dir (`@<scope>`) when the
+                        // two backends share a `data_dir` — it is not a docker volume, and
+                        // listing it would let the docker `compute volume rm` endpoint
+                        // target another backend's PGDATA (Finding 4).
+                        if name.starts_with(SCOPE_DIR_PREFIX) {
+                            continue;
+                        }
+                        out.push(VolumeInfo {
+                            name,
+                            size_bytes: 0,
+                        });
+                    }
+                }
+                out.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(out)
+            }
+        }
+    }
+
+    /// Remove the backing for persistent volume `name`, returning whether it existed.
+    /// Backs `DELETE /api/compute/volumes/{name}` AND the managed-DB drop's volume
+    /// reclamation (completing a `db drop database` so a same-name re-provision
+    /// `initdb`s afresh against its new credential instead of re-attaching the dropped
+    /// DB's stale, old-credential volume). `name` is the boatramp volume name — the
+    /// daemon volume is addressed with the `boatramp-` prefix (Named) / the host bind
+    /// directory (Bind), so this can only ever touch a volume THIS backend created.
+    ///
+    /// In **Named** mode `force: false` is deliberate: the daemon refuses (409) to remove
+    /// a volume still attached to a container, failing loudly rather than wiping data from
+    /// under a live replica; a 404 (already gone) is the idempotent `Ok(false)`. **Bind**
+    /// mode is a plain `remove_dir_all` with NO such in-use guard (a bind mount is just a
+    /// host path), so it relies on the caller having stopped the workload's container
+    /// first — which the drop path does (stop, then reclaim). This is the raw removal; the
+    /// "still referenced by a registered workload" refusal lives one layer up in
+    /// [`ComputeVolumes`](boatramp_core::compute::ComputeVolumes).
+    async fn remove_volume(&self, name: &str) -> Result<bool, BackendError> {
+        // Reject a traversing / multi-component name before building any path or daemon
+        // volume name from it (mirrors `stage_volumes`' guard; the mount is irrelevant
+        // here so a trivially-valid `/` is passed).
+        validate_volume(name, "/")?;
+        match self.volume_mode {
+            DockerVolumeMode::Named => {
+                let vol = docker_volume_name(name);
+                match self
+                    .docker
+                    .remove_volume(&vol, Some(RemoveVolumeOptions { force: false }))
+                    .await
+                {
+                    Ok(()) => Ok(true),
+                    Err(e) if is_not_found(&e) => Ok(false),
+                    Err(e) => Err(BackendError::Other(format!(
+                        "remove docker volume {vol}: {e}"
+                    ))),
+                }
+            }
+            DockerVolumeMode::Bind => {
+                let dir = volume_dir(&self.data_dir, name);
+                match tokio::fs::remove_dir_all(&dir).await {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(BackendError::Other(format!(
+                        "remove volume {} dir: {e}",
+                        dir.display()
+                    ))),
+                }
+            }
+        }
     }
 
     /// Run a one-shot command **inside** the running container via the Engine
@@ -982,11 +1781,7 @@ impl ComputeBackend for DockerBackend {
             .map_err(|e| BackendError::Other(format!("exec inspect on {name}: {e}")))?;
         let exit_code = inspected.exit_code.unwrap_or(0) as i32;
 
-        Ok(ExecOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        Ok(ExecOutput::new(exit_code, stdout, stderr))
     }
 
     async fn run_ephemeral(
@@ -1017,7 +1812,7 @@ impl ComputeBackend for DockerBackend {
         // Hardened one-shot: dropped caps, read-only root, no-new-privileges, PID cap,
         // auto-removed on exit, and NO published port — it only needs network egress to
         // reach the database, which the daemon bridge NATs out of the box.
-        let mut host_config = hardened_host_config(512, 1, RestartPolicy::Never, false, &[]);
+        let mut host_config = hardened_host_config(512, 1, RestartPolicy::Never, false, &[], &[]);
         host_config.auto_remove = Some(true);
 
         // CONSUME the reserved per-project-network hint (see `EPHEMERAL_NETWORK_ENV`): a managed-DB
@@ -1298,6 +2093,234 @@ const EPHEMERAL_STDERR_CAP: usize = 64 * 1024;
 /// name (the daemon rejects a duplicate name). Combined with the process-start nanos.
 static EPHEMERAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// ---------------------------------------------------------------------------
+// Guest-log forwarding (observability parity with the native container backend)
+// ---------------------------------------------------------------------------
+
+/// In-memory bytes buffered per stream between the Docker frame demux and the shared
+/// line pump. A full buffer back-pressures the frame reader (then the daemon),
+/// bounding memory without dropping lines.
+const LOG_DUPLEX_CAP: usize = 64 * 1024;
+
+/// Max CONSECUTIVE rapid reconnect attempts after a transient attach/stream error
+/// before the forwarder ends cleanly. Bounded so a flapping daemon can never spin the
+/// forwarder; reset after a pass that streamed for [`LOG_RECONNECT_BUDGET_RESET`].
+const LOG_MAX_RECONNECTS: u32 = 5;
+
+/// A follow pass that streamed at least this long before a transient error was a
+/// healthy connection (not rapid flapping), so the reconnect budget is reset — only a
+/// genuine burst of back-to-back failures exhausts [`LOG_MAX_RECONNECTS`].
+const LOG_RECONNECT_BUDGET_RESET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why an attach/follow pass returned.
+enum FollowOutcome {
+    /// The attach stream ended normally (container stopped/removed) — stop.
+    Ended,
+    /// A transient attach/stream error — reconnect if the container is still running.
+    Transient,
+}
+
+/// Whether `container_id` is still present + running on the daemon. Decides whether a
+/// dropped attach stream means "container gone" (stop) or "transient disconnect".
+async fn container_is_running(docker: &Docker, container_id: &str) -> bool {
+    match docker.inspect_container(container_id, None).await {
+        Ok(info) => info.state.and_then(|s| s.running).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// The background guest-log forwarder: own one rotating writer for the container's
+/// whole life and (re)attach to its stdout/stderr, demuxing the multiplexed Docker
+/// frame stream into the shared bounded sink. Best-effort + resilient: a failed logs
+/// dir create or a gone container ends it cleanly; a transient daemon disconnect
+/// reconnects with capped backoff. Never panics, never busy-loops.
+async fn forward_container_logs(
+    docker: Docker,
+    docker_container_id: String,
+    log_id: String,
+    logs_dir: PathBuf,
+    redactor: Option<std::sync::Arc<boatramp_guestlog::Redactor>>,
+) {
+    if let Err(e) = tokio::fs::create_dir_all(&logs_dir).await {
+        // Operator-facing diagnostic on the module target (NOT the guest stream, and
+        // without the daemon socket); no guest logs captured, container unaffected.
+        tracing::debug!(
+            container = %log_id,
+            error = %e,
+            "docker guest-log forward: cannot create logs dir; skipping capture"
+        );
+        return;
+    }
+    let path = boatramp_guestlog::log_path(&logs_dir, &log_id);
+    let (tx, rx) = tokio::sync::mpsc::channel(boatramp_guestlog::CHANNEL_CAP);
+    // One rotating writer owns the file across reconnects (appending); it logs its own
+    // warn if it dies on an IO error (never silent).
+    let writer = tokio::spawn(boatramp_guestlog::run_file_writer(
+        path,
+        rx,
+        boatramp_guestlog::DEFAULT_FILE_CAP_BYTES,
+        log_id.clone(),
+    ));
+
+    // The reconnect budget counts CONSECUTIVE rapid blips, not a container's lifetime:
+    // an attach pass that streamed for a real interval resets it, so only genuine rapid
+    // flapping exhausts the cap. The running-check + capped backoff still prevent a
+    // busy-loop.
+    let mut attempt: u32 = 0;
+    loop {
+        // Replay the container's existing output only on the FIRST attach (the
+        // container is started just before the forwarder spawns). A reconnect follows
+        // live only, so a transient blip does not re-dump the whole backlog.
+        let replay_backlog = attempt == 0;
+        let pass_started = std::time::Instant::now();
+        match attach_and_forward(
+            &docker,
+            &docker_container_id,
+            &log_id,
+            &tx,
+            replay_backlog,
+            redactor.clone(),
+        )
+        .await
+        {
+            FollowOutcome::Ended => break,
+            FollowOutcome::Transient => {
+                // A pass that streamed for a while was a healthy connection, not rapid
+                // flapping — forgive the earlier blips so the budget bounds only a burst.
+                if pass_started.elapsed() >= LOG_RECONNECT_BUDGET_RESET {
+                    attempt = 0;
+                }
+                attempt += 1;
+                if attempt > LOG_MAX_RECONNECTS
+                    || !container_is_running(&docker, &docker_container_id).await
+                {
+                    break;
+                }
+                // Capped exponential backoff so a flapping daemon never busy-loops.
+                let backoff = std::time::Duration::from_millis(100u64 << u32::min(attempt, 6));
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    }
+    drop(tx); // close the channel → the writer drains + flushes + exits
+    let _ = writer.await; // run_file_writer already logged any IO error
+}
+
+/// Attach to a container's stdout/stderr and forward one follow pass through the sink.
+async fn attach_and_forward(
+    docker: &Docker,
+    docker_container_id: &str,
+    log_id: &str,
+    tx: &tokio::sync::mpsc::Sender<boatramp_guestlog::GuestLine>,
+    replay_backlog: bool,
+    redactor: Option<std::sync::Arc<boatramp_guestlog::Redactor>>,
+) -> FollowOutcome {
+    let attach = match docker
+        .attach_container(
+            docker_container_id,
+            Some(AttachContainerOptions::<String> {
+                stdin: Some(false),
+                stdout: Some(true),
+                stderr: Some(true),
+                stream: Some(true),
+                logs: Some(replay_backlog),
+                detach_keys: None,
+            }),
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(_e) => {
+            // Never echo the daemon socket/url into a log; a plain diagnostic only.
+            tracing::debug!(container = %log_id, "docker guest-log forward: attach failed");
+            return FollowOutcome::Transient;
+        }
+    };
+    forward_frame_stream(attach.output, log_id, tx, redactor).await
+}
+
+/// Demux a multiplexed Docker attach frame stream into per-stream byte pipes and
+/// reuse the shared [`boatramp_guestlog::pump`] (line-splitting + per-line cap +
+/// sanitize + tracing) on each, feeding the shared writer `tx`. Pure over the frame
+/// stream, so it is unit-tested with a synthetic `LogOutput` stream (no daemon).
+async fn forward_frame_stream<S>(
+    mut output: S,
+    log_id: &str,
+    tx: &tokio::sync::mpsc::Sender<boatramp_guestlog::GuestLine>,
+    redactor: Option<std::sync::Arc<boatramp_guestlog::Redactor>>,
+) -> FollowOutcome
+where
+    S: futures::Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    // One in-memory pipe per stream: the read half (as AsyncBufRead) is drained by
+    // the shared pump; the write half receives the demuxed frame payloads.
+    let (mut out_w, out_r) = tokio::io::duplex(LOG_DUPLEX_CAP);
+    let (mut err_w, err_r) = tokio::io::duplex(LOG_DUPLEX_CAP);
+    // `keep_draining = false`: the REMOTE path has no local guest pipe to protect (the
+    // reader is an in-memory duplex fed from the attach stream), so the pump may stop
+    // once the writer is gone and let the forwarder wind down.
+    let (id_out, tx_out, r_out) = (log_id.to_string(), tx.clone(), redactor.clone());
+    let p_out = tokio::spawn(async move {
+        boatramp_guestlog::pump(
+            tokio::io::BufReader::new(out_r),
+            &id_out,
+            "stdout",
+            tx_out,
+            false,
+            r_out,
+        )
+        .await
+    });
+    let (id_err, tx_err) = (log_id.to_string(), tx.clone());
+    let p_err = tokio::spawn(async move {
+        boatramp_guestlog::pump(
+            tokio::io::BufReader::new(err_r),
+            &id_err,
+            "stderr",
+            tx_err,
+            false,
+            redactor,
+        )
+        .await
+    });
+
+    let mut outcome = FollowOutcome::Ended;
+    while let Some(frame) = output.next().await {
+        match frame {
+            Ok(LogOutput::StdOut { message }) => {
+                // A write error means the stdout pump ended (writer gone); stop.
+                if out_w.write_all(&message).await.is_err() {
+                    break;
+                }
+            }
+            Ok(LogOutput::StdErr { message }) | Ok(LogOutput::Console { message }) => {
+                if err_w.write_all(&message).await.is_err() {
+                    break;
+                }
+            }
+            Ok(LogOutput::StdIn { .. }) => {}
+            Err(_e) => {
+                tracing::debug!(
+                    container = %log_id,
+                    "docker guest-log forward: attach stream error"
+                );
+                outcome = FollowOutcome::Transient;
+                break;
+            }
+        }
+    }
+    // Close the write halves → the pumps see EOF, drain any buffered partial line, and
+    // finish. `tx` stays open (owned by the caller) so the writer persists across a
+    // reconnect.
+    drop(out_w);
+    drop(err_w);
+    let _ = p_out.await;
+    let _ = p_err.await;
+    outcome
+}
+
 /// A unique, daemon-safe container name for a one-shot ephemeral run.
 fn ephemeral_container_name() -> String {
     let nanos = std::time::SystemTime::now()
@@ -1368,6 +2391,17 @@ impl DockerBackend {
         })
     }
 
+    /// Whether `reference` is already present in the daemon's **local image store** — a
+    /// successful `inspect_image` (by name:tag or digest) means a launch can use it without
+    /// a registry pull. Any inspect error (a 404 "no such image", or a daemon hiccup) is
+    /// treated as "not present", so the caller falls back to a pull under `IfNotPresent` and
+    /// fails closed under `Never` — never a false "present". This is the `IfNotPresent` /
+    /// `Never` arm of [`materialize`](DockerBackend::materialize); see [`PullPolicy`] for the
+    /// shared-store tenancy caveat that keeps `Always` the default.
+    async fn image_present(&self, reference: &str) -> bool {
+        self.docker.inspect_image(reference).await.is_ok()
+    }
+
     /// The container's primary IPv4 address (the default bridge, or the first
     /// network it's attached to).
     async fn container_ip(&self, id: &str) -> Result<String, BackendError> {
@@ -1416,6 +2450,267 @@ impl DockerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    // --- guest-log forwarding: the demux wiring over a synthetic frame stream ---
+
+    /// A synthetic multiplexed attach stream (always-`Ok` frames), like bollard's.
+    fn frame_stream(
+        frames: Vec<LogOutput>,
+    ) -> impl futures::Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin {
+        futures::stream::iter(frames.into_iter().map(Ok))
+    }
+
+    /// A `MakeWriter` over a shared buffer so a `tracing` fmt subscriber's output can
+    /// be asserted. Installed ONCE as the global default so events from the pump's
+    /// spawned tasks (any thread) are captured.
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static TRACING_CAPTURE: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    fn install_tracing_capture() -> Arc<Mutex<Vec<u8>>> {
+        TRACING_CAPTURE
+            .get_or_init(|| {
+                let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+                let w = buf.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || CaptureWriter(w.clone()))
+                    .finish();
+                let _ = tracing::subscriber::set_global_default(subscriber);
+                buf
+            })
+            .clone()
+    }
+
+    async fn spawn_writer(
+        path: std::path::PathBuf,
+    ) -> (
+        tokio::sync::mpsc::Sender<boatramp_guestlog::GuestLine>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(boatramp_guestlog::CHANNEL_CAP);
+        let writer = tokio::spawn(boatramp_guestlog::write_lines_rotating(
+            path,
+            rx,
+            boatramp_guestlog::DEFAULT_FILE_CAP_BYTES,
+        ));
+        (tx, writer)
+    }
+
+    /// The forwarder reassembles lines across frame boundaries, routes each stream to
+    /// its own tag, folds `Console` into stderr, and writes exactly one physical line
+    /// per logical line — the core demux contract (mutating any of these turns it RED).
+    #[tokio::test]
+    async fn forward_frame_stream_demuxes_both_streams_into_the_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = boatramp_guestlog::log_path(dir.path(), "demux-0");
+        let (tx, writer) = spawn_writer(path.clone()).await;
+        // A stdout line is split mid-word across two frames, with a stderr frame
+        // interleaved between them.
+        let stream = frame_stream(vec![
+            LogOutput::StdOut {
+                message: Bytes::from_static(b"app star"),
+            },
+            LogOutput::StdErr {
+                message: Bytes::from_static(b"warn-1\n"),
+            },
+            LogOutput::StdOut {
+                message: Bytes::from_static(b"ted\napp ready\n"),
+            },
+            LogOutput::Console {
+                message: Bytes::from_static(b"console-line\n"),
+            },
+        ]);
+        let _ = forward_frame_stream(stream, "demux-0", &tx, None).await;
+        drop(tx);
+        writer.await.unwrap().unwrap();
+
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            s.contains("stdout: app started\n"),
+            "stdout line reassembled across frames: {s}"
+        );
+        assert!(s.contains("stdout: app ready\n"), "{s}");
+        assert!(s.contains("stderr: warn-1\n"), "{s}");
+        assert!(
+            s.contains("stderr: console-line\n"),
+            "Console folds into stderr: {s}"
+        );
+        assert_eq!(
+            s.lines().count(),
+            4,
+            "one physical line per logical line: {s}"
+        );
+    }
+
+    /// A single huge no-newline frame must not grow the file/memory without bound: it
+    /// is capped to ONE truncated line by the shared sink's per-line cap.
+    #[tokio::test]
+    async fn forward_frame_stream_caps_a_no_newline_flood() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = boatramp_guestlog::log_path(dir.path(), "flood-0");
+        let (tx, writer) = spawn_writer(path.clone()).await;
+        let mut flood = vec![b'A'; boatramp_guestlog::MAX_LINE_BYTES * 8];
+        flood.push(b'\n'); // close the line so it flushes
+        let stream = frame_stream(vec![LogOutput::StdOut {
+            message: Bytes::from(flood),
+        }]);
+        let _ = forward_frame_stream(stream, "flood-0", &tx, None).await;
+        drop(tx);
+        writer.await.unwrap().unwrap();
+
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(s.lines().count(), 1, "the whole flood is ONE capped line");
+        let physical = s.lines().next().unwrap();
+        assert!(
+            physical.len() < boatramp_guestlog::MAX_LINE_BYTES * 2,
+            "line bounded by the per-line cap (got {} for an {}-byte flood)",
+            physical.len(),
+            boatramp_guestlog::MAX_LINE_BYTES * 8
+        );
+    }
+
+    /// Each forwarded line is ALSO mirrored to structured `tracing` on the
+    /// `boatramp::guest` target, tagged with the container id + stream — the other half
+    /// of sink parity with the native backend.
+    #[tokio::test]
+    async fn forward_frame_stream_mirrors_lines_to_tracing() {
+        let buf = install_tracing_capture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = boatramp_guestlog::log_path(dir.path(), "tracing-0");
+        let (tx, writer) = spawn_writer(path.clone()).await;
+        let marker = "GUESTLOG_TRACE_MARK_42";
+        let stream = frame_stream(vec![LogOutput::StdOut {
+            message: Bytes::from(format!("{marker}\n").into_bytes()),
+        }]);
+        // forward_frame_stream awaits its pump tasks, so every `tracing::info!` has
+        // fired (synchronously into the fmt subscriber) by the time it returns.
+        let _ = forward_frame_stream(stream, "tracing-0", &tx, None).await;
+        drop(tx);
+        writer.await.unwrap().unwrap();
+
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(
+            logged.contains(marker),
+            "line mirrored to tracing: {logged}"
+        );
+        assert!(logged.contains("boatramp::guest"), "guest target: {logged}");
+        assert!(
+            logged.contains("tracing-0"),
+            "container tag present: {logged}"
+        );
+        assert!(logged.contains("stdout"), "stream tag present: {logged}");
+    }
+
+    /// Guest-log secret redaction binds in the docker forwarder's demux path: a secret
+    /// value supplied to the forwarder (the per-launch redaction set) is replaced with the
+    /// placeholder in BOTH the per-container FILE and the `boatramp::guest` tracing stream,
+    /// while a benign line is untouched. Mutation-sensitive: dropping the redactor (the
+    /// opt-out / a removed redact step) leaves the secret in both → the `!contains` RED.
+    #[tokio::test]
+    async fn forward_frame_stream_redacts_a_secret_in_both_file_and_tracing() {
+        let buf = install_tracing_capture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = boatramp_guestlog::log_path(dir.path(), "redact-fwd-0");
+        let (tx, writer) = spawn_writer(path.clone()).await;
+        // A unique, long secret value (≥ the min-length floor) carried in the per-launch set.
+        let secret = "postgres://u:P%40ss_FWD_UNIQ_c0ffee99@bramp-db-z.flycast:5432/app";
+        let redactor = boatramp_guestlog::Redactor::build([secret]).expect("qualifies");
+        let stream = frame_stream(vec![
+            LogOutput::StdOut {
+                message: Bytes::from(format!("DATABASE_URL={secret}\n").into_bytes()),
+            },
+            LogOutput::StdErr {
+                message: Bytes::from_static(b"benign stderr line\n"),
+            },
+        ]);
+        let _ = forward_frame_stream(stream, "redact-fwd-0", &tx, Some(redactor)).await;
+        drop(tx);
+        writer.await.unwrap().unwrap();
+
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !file.contains(secret),
+            "secret leaked into the file: {file}"
+        );
+        assert!(
+            file.contains(boatramp_guestlog::REDACTED_PLACEHOLDER),
+            "file missing the placeholder: {file}"
+        );
+        assert!(
+            file.contains("benign stderr line"),
+            "benign line survives: {file}"
+        );
+
+        let logged = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains(secret),
+            "secret leaked into tracing: {logged}"
+        );
+        assert!(
+            logged.contains(boatramp_guestlog::REDACTED_PLACEHOLDER),
+            "tracing missing the placeholder: {logged}"
+        );
+    }
+
+    /// The two-tier opt-out, wired through the docker backend's `build_log_redactor` (v0.70.0).
+    /// Mirror of the native container backend's binding: the per-project opt-out flag on the
+    /// request + the two node-global flags reach `boatramp_guestlog::should_redact` (whose full
+    /// matrix is unit-tested in the guestlog crate), proving the docker path is CONNECTED too —
+    /// including that an admitted opt-out disables redaction for only the opted-out request.
+    #[test]
+    fn build_log_redactor_honors_the_two_tier_opt_out() {
+        // `with_client` connects lazily (no daemon needed to construct the backend).
+        let backend = || DockerBackend::with_client(Docker::connect_with_defaults().unwrap());
+        let req = |project_opt_out: bool| {
+            let mut redaction = boatramp_core::compute::RedactionSet::new();
+            redaction.push("postgres://u:P%40ss_FWD_UNIQ_dd11@bramp-db.flycast:5432/app".into());
+            redaction.set_project_opt_out(project_opt_out);
+            LaunchRequest::new(
+                "proj".into(),
+                "w".into(),
+                0,
+                ComputeSpec::builder(RootSource::Image("img:latest".into()), 1, 128, 0).build(),
+                Artifact::Image {
+                    reference: "img:latest".into(),
+                },
+            )
+            .with_redaction(redaction)
+        };
+
+        // Default posture (redact on, admission off): opt-out IGNORED → redactor built either way.
+        assert!(backend().build_log_redactor(&req(false)).is_some());
+        assert!(
+            backend().build_log_redactor(&req(true)).is_some(),
+            "opt-out ignored unless the node admits per-project overrides"
+        );
+
+        // Admission on: the opt-out is honored for the opted-out request ONLY.
+        let admit = backend().with_per_project_redaction_override(true);
+        assert!(
+            admit.build_log_redactor(&req(false)).is_some(),
+            "a project that did not opt out still redacts on an admitting node"
+        );
+        assert!(
+            admit.build_log_redactor(&req(true)).is_none(),
+            "an admitted per-project opt-out disables redaction for that project"
+        );
+
+        // Node default off: never redact.
+        let off = backend().with_guest_log_redaction(false);
+        assert!(off.build_log_redactor(&req(false)).is_none());
+    }
 
     /// Build a `ContainerState` with a given `Status` (+ optional running bool / health),
     /// the shape `inspect` returns, for the pure health-mapping tests.
@@ -1527,6 +2822,36 @@ mod tests {
         ));
     }
 
+    /// Bug D upgrade-path auto-heal idempotency: a container is "alias-current" only when it
+    /// advertises the CURRENT `managed_db_alias(workload)` on its net. A pre-fix container still
+    /// carrying its OLD (long) `--network-alias` is stale (→ recreate so the producer re-aliases),
+    /// while a short-named workload computes the SAME alias and is never spuriously recreated.
+    #[test]
+    fn container_alias_current_only_when_it_advertises_the_current_managed_db_alias() {
+        // A long (>63-octet) managed-DB workload name whose current alias is the short hash.
+        let workload = "bramp-db-0xk8mhgah7gfb4e2ivmj05ixx-simertec-stg_backoffice_db_0123456789";
+        assert!(workload.len() > 63, "fixture must exceed the DNS label cap");
+        let current = managed_db_alias(workload); // the <=63 alias `launch` now publishes
+        assert!(current.len() <= 63);
+        assert_ne!(current, workload);
+        // Current alias present among the live aliases (Docker also lists the short id) → current.
+        let live_current = vec!["0123456789ab".to_string(), current.clone()];
+        assert!(container_alias_is_current(Some(&live_current), &current));
+        // Pre-fix container: only the OLD raw (long) workload-name alias is published → stale.
+        let live_old = vec![workload.to_string()];
+        assert!(!container_alias_is_current(Some(&live_old), &current));
+        // No aliases / empty ⇒ stale (recreate), matching the net-mismatch heal.
+        assert!(!container_alias_is_current(None, &current));
+        assert!(!container_alias_is_current(Some(&[]), &current));
+        // A short workload name maps to itself, so a container carrying it is current.
+        let short_alias = managed_db_alias("pg");
+        assert_eq!(short_alias, "pg");
+        assert!(container_alias_is_current(
+            Some(&["pg".to_string()]),
+            &short_alias
+        ));
+    }
+
     #[test]
     fn docker_credentials_maps_registry_auth_and_never_leaks_the_secret() {
         // The resolved credential maps 1:1 to bollard's basic-auth fields…
@@ -1583,6 +2908,88 @@ mod tests {
     }
 
     #[test]
+    fn pull_action_default_always_pulls_even_when_present() {
+        // The safe default re-pulls regardless of what the shared local store holds, so a
+        // locally-cached `name:tag` can never shadow the registry (the tenancy guarantee).
+        assert_eq!(pull_action(PullPolicy::Always, true), PullAction::Pull);
+        assert_eq!(pull_action(PullPolicy::Always, false), PullAction::Pull);
+    }
+
+    #[test]
+    fn pull_action_if_not_present_reuses_a_local_image() {
+        // The item-#3 capability: a locally-present image (a `docker load`'d tarball) is
+        // used WITHOUT a registry round-trip; an absent one still pulls.
+        assert_eq!(
+            pull_action(PullPolicy::IfNotPresent, true),
+            PullAction::UseLocal
+        );
+        assert_eq!(
+            pull_action(PullPolicy::IfNotPresent, false),
+            PullAction::Pull
+        );
+    }
+
+    #[test]
+    fn pull_action_never_requires_a_local_image() {
+        // `Never` reuses a present image and fails (never pulls) when absent — the
+        // air-gapped posture.
+        assert_eq!(pull_action(PullPolicy::Never, true), PullAction::UseLocal);
+        assert_eq!(
+            pull_action(PullPolicy::Never, false),
+            PullAction::FailAbsent
+        );
+    }
+
+    #[test]
+    fn local_reuse_refused_only_under_multi_tenant() {
+        // F1: a reuse policy is refused when reuse is not allowed (multi-tenant guard) and
+        // honored (not refused) when allowed (single-tenant). `Always` is never a reuse, so
+        // it is never refused under either posture.
+        assert!(local_reuse_refused(PullPolicy::IfNotPresent, false));
+        assert!(local_reuse_refused(PullPolicy::Never, false));
+        assert!(!local_reuse_refused(PullPolicy::IfNotPresent, true));
+        assert!(!local_reuse_refused(PullPolicy::Never, true));
+        assert!(!local_reuse_refused(PullPolicy::Always, false));
+        assert!(!local_reuse_refused(PullPolicy::Always, true));
+    }
+
+    #[tokio::test]
+    async fn materialize_refuses_local_reuse_under_multi_tenant_and_admits_it_single_tenant() {
+        let docker = Docker::connect_with_defaults().unwrap();
+        let spec = |policy: PullPolicy| {
+            ComputeSpec::builder(RootSource::Image("acme/app:local".into()), 1, 128, 0)
+                .pull_policy(policy)
+                .build()
+        };
+
+        // Multi-tenant (reuse NOT allowed, the default): `if-not-present` is REFUSED with the
+        // posture error, before any daemon round-trip.
+        let mt = DockerBackend::with_client(docker.clone());
+        let err = mt
+            .materialize("p", "w", &spec(PullPolicy::IfNotPresent), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Materialize(m) if m.contains("multi-tenant posture")),
+            "expected a multi-tenant posture refusal, got {err:?}"
+        );
+
+        // Single-tenant (reuse allowed): the posture gate PASSES — `never` then reaches the
+        // local-store decision and (no daemon/image here) fails with the distinct
+        // "not present / pull_policy=never" error, proving reuse was admitted, not refused.
+        let st = DockerBackend::with_client(docker).with_local_image_reuse_allowed(true);
+        let err = st
+            .materialize("p", "w", &spec(PullPolicy::Never), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Materialize(m)
+                if m.contains("not present") && !m.contains("multi-tenant posture")),
+            "expected the admitted `never`-absent error, got {err:?}"
+        );
+    }
+
+    #[test]
     fn docker_endpoint_defaults_to_published_and_parses_lowercase() {
         // Default is the portable, host-reachable mode.
         assert_eq!(DockerEndpoint::default(), DockerEndpoint::Published);
@@ -1618,7 +3025,7 @@ mod tests {
 
     #[test]
     fn host_config_is_hardened_by_default() {
-        let hc = hardened_host_config(256, 2, RestartPolicy::Never, false, &[]);
+        let hc = hardened_host_config(256, 2, RestartPolicy::Never, false, &[], &[]);
         // Resource limits still applied.
         assert_eq!(hc.memory, Some(256 * 1024 * 1024));
         assert_eq!(hc.nano_cpus, Some(2_000_000_000));
@@ -1642,14 +3049,44 @@ mod tests {
         assert!(tmpfs.get("/tmp").is_some_and(|o| o.contains("mode=1777")));
         // At least one vCPU even when the spec asks for zero.
         assert_eq!(
-            hardened_host_config(64, 0, RestartPolicy::Never, false, &[]).nano_cpus,
+            hardened_host_config(64, 0, RestartPolicy::Never, false, &[], &[]).nano_cpus,
             Some(1_000_000_000)
         );
     }
 
     #[test]
+    fn ephemeral_mounts_become_sized_tmpfs_in_the_host_config() {
+        use boatramp_core::compute::EphemeralMount;
+        let mounts = [
+            EphemeralMount::new("/cache", 256),
+            EphemeralMount::new("/var/scratch", 64),
+        ];
+        let hc = hardened_host_config(256, 2, RestartPolicy::Never, false, &[], &mounts);
+        let tmpfs = hc.tmpfs.expect("tmpfs mounts present");
+        // The standard scratch mounts are still there…
+        assert!(tmpfs.contains_key("/tmp") && tmpfs.contains_key("/run"));
+        // …plus a sized, hardened tmpfs for each declared ephemeral mount.
+        let cache = tmpfs.get("/cache").expect("/cache tmpfs");
+        assert!(cache.contains("size=256m"), "{cache}");
+        assert!(
+            cache.contains("nosuid") && cache.contains("nodev"),
+            "{cache}"
+        );
+        assert!(
+            tmpfs
+                .get("/var/scratch")
+                .is_some_and(|o| o.contains("size=64m"))
+        );
+        // No ephemeral mounts ⇒ only the two standard scratch mounts.
+        let bare = hardened_host_config(256, 2, RestartPolicy::Never, false, &[], &[])
+            .tmpfs
+            .unwrap();
+        assert_eq!(bare.len(), 2);
+    }
+
+    #[test]
     fn writable_root_relaxes_only_the_read_only_root() {
-        let hc = hardened_host_config(256, 2, RestartPolicy::Never, true, &[]);
+        let hc = hardened_host_config(256, 2, RestartPolicy::Never, true, &[], &[]);
         // The one relaxation.
         assert_eq!(hc.readonly_rootfs, Some(false));
         // Every other hardening still applies.
@@ -1665,7 +3102,7 @@ mod tests {
     #[test]
     fn cap_add_adds_back_only_the_allowlist() {
         let caps = ["CHOWN".to_string(), "SETUID".to_string()];
-        let hc = hardened_host_config(256, 2, RestartPolicy::Never, false, &caps);
+        let hc = hardened_host_config(256, 2, RestartPolicy::Never, false, &caps, &[]);
         // The allowlist is added back on top of the retained drop-ALL.
         assert_eq!(hc.cap_drop.as_deref(), Some(["ALL".to_string()].as_slice()));
         assert_eq!(hc.cap_add.as_deref(), Some(caps.as_slice()));
@@ -1714,11 +3151,7 @@ mod tests {
 
     #[test]
     fn named_volume_mode_builds_a_prefixed_daemon_volume_mount() {
-        let vol = VolumeRef {
-            name: "db".into(),
-            mount: "/data".into(),
-            size_mib: 64,
-        };
+        let vol = VolumeRef::new("/data", "db", 64);
         let m = volume_mount(&vol, DockerVolumeMode::Named, Path::new("/srv/data"));
         assert_eq!(m.typ, Some(MountTypeEnum::VOLUME));
         // Prefixed so it never clobbers an unrelated volume on a shared daemon.
@@ -1729,11 +3162,7 @@ mod tests {
 
     #[test]
     fn bind_volume_mode_builds_a_host_path_mount() {
-        let vol = VolumeRef {
-            name: "db".into(),
-            mount: "/data".into(),
-            size_mib: 64,
-        };
+        let vol = VolumeRef::new("/data", "db", 64);
         let m = volume_mount(&vol, DockerVolumeMode::Bind, Path::new("/srv/data"));
         assert_eq!(m.typ, Some(MountTypeEnum::BIND));
         assert_eq!(m.source.as_deref(), Some("/srv/data/compute/volumes/db"));
@@ -1751,6 +3180,94 @@ mod tests {
         // A mount must be absolute with no `..`.
         assert!(validate_volume("db", "relative").is_err());
         assert!(validate_volume("db", "/data/../etc").is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_volume_rejects_a_traversing_name() {
+        // Security: the destructive volume-removal path must reject a multi-component /
+        // traversing name BEFORE it builds any daemon volume name or host path from it,
+        // so it can only ever target a volume THIS backend named. `validate_volume` runs
+        // first, so this fails without ever reaching the daemon (no live docker needed).
+        let docker = Docker::connect_with_defaults().unwrap();
+        let named = DockerBackend::with_client(docker);
+        assert!(named.remove_volume("../etc").await.is_err());
+        assert!(named.remove_volume("a/b").await.is_err());
+        assert!(named.remove_volume("/abs").await.is_err());
+        // DiD (Finding 4): a native-container SCOPED volume dir (`@<scope>`) is never a
+        // docker volume — docker must refuse to address one even when the `data_dir` is
+        // shared, so it can't `remove_dir_all` another backend's PGDATA.
+        assert!(named.remove_volume("@acme@pg-x").await.is_err());
+        // Same guards in Bind mode (the host-path removal), all before touching the fs.
+        let docker2 = Docker::connect_with_defaults().unwrap();
+        let bind = DockerBackend::with_client(docker2).with_volume_mode(DockerVolumeMode::Bind);
+        assert!(bind.remove_volume("..").await.is_err());
+        assert!(bind.remove_volume("x/y").await.is_err());
+        assert!(bind.remove_volume("@acme@pg-x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_mode_lists_and_removes_only_its_own_volumes() {
+        // The Bind-mode volume lifecycle end to end on the filesystem (no daemon): a
+        // staged volume dir is listed, removed (reports it existed), and removing it
+        // again reports it is gone — the idempotent `db drop database` reclaim shape.
+        let data = tempfile::tempdir().unwrap();
+        let docker = Docker::connect_with_defaults().unwrap();
+        let backend = DockerBackend::with_client(docker)
+            .with_volume_mode(DockerVolumeMode::Bind)
+            .with_data_dir(data.path());
+
+        // Nothing staged yet ⇒ empty list.
+        assert!(backend.list_volumes().await.unwrap().is_empty());
+
+        // Stage two managed-DB data volumes (what a `launch` creates for a Single DB), plus
+        // a native-container SCOPED volume dir (`@<scope>`) as if the two backends shared
+        // this `data_dir` — docker must IGNORE the latter (Finding 4).
+        let vols = data.path().join("compute").join("volumes");
+        tokio::fs::create_dir_all(vols.join("bramp-db-acme-app"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(vols.join("bramp-db-acme-other"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(vols.join("@acme@bramp-db-acme-app"))
+            .await
+            .unwrap();
+
+        let listed: Vec<String> = backend
+            .list_volumes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["bramp-db-acme-app", "bramp-db-acme-other"],
+            "a native-container `@<scope>` dir is not a docker volume and must be excluded"
+        );
+
+        // Drop ONE volume: it existed, and only it is removed (the sibling survives — the
+        // per-(project,workload) scope: a drop never touches another DB's data).
+        assert!(backend.remove_volume("bramp-db-acme-app").await.unwrap());
+        assert!(!vols.join("bramp-db-acme-app").exists());
+        assert!(
+            vols.join("bramp-db-acme-other").exists(),
+            "dropping one managed DB must not remove a sibling's volume"
+        );
+        // The native scoped dir is untouched (docker refuses the `@` name outright).
+        assert!(
+            backend
+                .remove_volume("@acme@bramp-db-acme-app")
+                .await
+                .is_err()
+        );
+        assert!(
+            vols.join("@acme@bramp-db-acme-app").exists(),
+            "docker must never remove a native-container scoped volume dir"
+        );
+
+        // Idempotent: removing the now-absent volume reports `false`, never an error.
+        assert!(!backend.remove_volume("bramp-db-acme-app").await.unwrap());
     }
 
     #[test]
@@ -1799,6 +3316,252 @@ mod tests {
             project_network_name("acme"),
             project_network_name("default")
         );
+    }
+
+    #[test]
+    fn project_bridge_name_is_scoped_bounded_and_deterministic() {
+        let acme = project_bridge_name(&project_network_name("acme"));
+        // Scoped to the boatramp prefix the firewall trusts — NOT docker's `br-<hash>`.
+        assert!(
+            acme.starts_with(PROJECT_BRIDGE_PREFIX),
+            "{acme} must carry the boatramp bridge prefix"
+        );
+        assert!(
+            !acme.starts_with("br-"),
+            "{acme} must not look like a docker default bridge"
+        );
+        // Within the Linux IFNAMSIZ budget (15 bytes), for EVERY project — including a max-length
+        // 63-byte slug, which cannot go into an ifname verbatim.
+        let long = "a".repeat(63);
+        for net in [
+            project_network_name("acme"),
+            project_network_name("default"),
+            project_network_name(&long),
+        ] {
+            let bridge = project_bridge_name(&net);
+            assert!(
+                bridge.len() <= MAX_IFNAME_LEN,
+                "{bridge} ({} bytes) exceeds IFNAMSIZ {MAX_IFNAME_LEN}",
+                bridge.len()
+            );
+            // Name-safe for a Linux interface: ASCII, no `/` or whitespace.
+            assert!(
+                bridge
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "{bridge} must be interface-name-safe"
+            );
+        }
+        // Deterministic: the same project always derives the same bridge (create-if-absent + the
+        // export/import one-shot must converge on ONE bridge across restarts).
+        assert_eq!(acme, project_bridge_name(&project_network_name("acme")));
+        // Distinct projects get distinct bridges (no accidental sharing under the hash).
+        assert_ne!(acme, project_bridge_name(&project_network_name("beta")));
+        assert_ne!(
+            project_bridge_name(&project_network_name("default")),
+            project_bridge_name(&project_network_name("acme"))
+        );
+        // The docker bridge prefix is DISJOINT from the native-container/firecracker `br-boatramp`
+        // bridge, so the firewall can match the two with separate, non-overlapping patterns and a
+        // boatramp-scoped match never degrades to the broad `br-+`.
+        assert!(!"br-boatramp".starts_with(PROJECT_BRIDGE_PREFIX));
+    }
+
+    /// Build a `Network` inspect result with a given bridge driver-opt and attachment set, for the
+    /// `classify_project_network` detect/guard tests. `bridge: None` ⇒ no `com.docker.network.
+    /// bridge.name` opt (a legacy auto-generated `br-<hash>` — docker does not report it). `containers:
+    /// None` ⇒ the `Containers` field is absent (emptiness indeterminable); `Some(n)` ⇒ a map with
+    /// `n` attached entries.
+    fn net_with(bridge: Option<&str>, containers: Option<usize>) -> Network {
+        use bollard::models::NetworkContainer;
+        Network {
+            options: bridge.map(|b| HashMap::from([(BRIDGE_NAME_OPT.to_string(), b.to_string())])),
+            containers: containers.map(|n| {
+                (0..n)
+                    .map(|i| (format!("container{i}"), NetworkContainer::default()))
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classify_project_network_detects_scoped_vs_unscoped_and_guards_on_emptiness() {
+        let net = project_network_name("acme");
+        let scoped = project_bridge_name(&net);
+
+        // SCOPED: the opt equals the expected scoped bridge → keep, regardless of attachment (a
+        // scoped network is never rebuilt).
+        for containers in [None, Some(0), Some(3)] {
+            assert_eq!(
+                classify_project_network(&net_with(Some(&scoped), containers), &scoped),
+                ProjectNetworkBridge::Scoped,
+                "a bridge equal to the scoped name is always kept"
+            );
+        }
+
+        // UNSCOPED + EMPTY → safe to recreate scoped. Covers BOTH shapes of "not scoped":
+        //   (a) no bridge opt at all — docker's legacy auto-generated `br-<hash>` (the reap-race
+        //       defect's exact on-wire state), and
+        //   (b) an opt present but set to some OTHER value.
+        assert_eq!(
+            classify_project_network(&net_with(None, Some(0)), &scoped),
+            ProjectNetworkBridge::UnscopedEmpty,
+            "a legacy br-<hash> (no opt) with no attached container is the safe-upgrade case"
+        );
+        assert_eq!(
+            classify_project_network(&net_with(Some("br-deadbeef"), Some(0)), &scoped),
+            ProjectNetworkBridge::UnscopedEmpty,
+            "a differing bridge value with no attached container is also upgradable"
+        );
+
+        // UNSCOPED + OCCUPIED → leave untouched (never sever a live endpoint).
+        assert_eq!(
+            classify_project_network(&net_with(None, Some(1)), &scoped),
+            ProjectNetworkBridge::UnscopedOccupied,
+            "a legacy bridge with a live attached container must be left intact"
+        );
+        assert_eq!(
+            classify_project_network(&net_with(None, Some(5)), &scoped),
+            ProjectNetworkBridge::UnscopedOccupied
+        );
+
+        // UNSCOPED + INDETERMINATE (Containers absent) → fail safe, leave untouched.
+        assert_eq!(
+            classify_project_network(&net_with(None, None), &scoped),
+            ProjectNetworkBridge::UnscopedUnknown,
+            "emptiness that cannot be determined must NOT be torn down (fail safe)"
+        );
+
+        // The scoped bridge is per-project: `acme`'s scoped name is NOT `beta`'s, so inspecting
+        // `beta`'s (empty, legacy) network against `acme`'s expected bridge classifies as a
+        // regular unscoped-empty — detection keys on the project's OWN expected bridge, never a
+        // cross-project one.
+        let beta = project_network_name("beta");
+        let beta_scoped = project_bridge_name(&beta);
+        assert_ne!(scoped, beta_scoped);
+        assert_eq!(
+            classify_project_network(&net_with(Some(&beta_scoped), Some(0)), &scoped),
+            ProjectNetworkBridge::UnscopedEmpty,
+            "another project's scoped bridge is not THIS project's scoped bridge"
+        );
+    }
+
+    #[test]
+    fn project_network_labels_are_the_per_project_isolation_labels() {
+        // The recreate path reapplies EXACTLY these labels, so an upgraded network stays the SAME
+        // per-project isolated network (managed + the owning project) — only the bridge changes.
+        let labels = project_network_labels("acme");
+        assert_eq!(
+            labels.get("boatramp.managed").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            labels.get("boatramp.project").map(String::as_str),
+            Some("acme")
+        );
+        assert_eq!(
+            labels.len(),
+            2,
+            "exactly the two isolation labels, nothing else"
+        );
+        // The reserved default project (and an empty id) still carry their own project label — a
+        // single-tenant install is its own isolated, labeled network, never an unlabeled shared one.
+        assert_eq!(
+            project_network_labels("default")
+                .get("boatramp.project")
+                .map(String::as_str),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn rewrite_shim_host_rewrites_only_bind_local_hosts() {
+        // Bind-local hosts a bridged container can't reach the host at → rewritten, port/path kept.
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://127.0.0.1:8083/claim").as_deref(),
+            Some("http://host.docker.internal:8083/claim")
+        );
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://0.0.0.0:8084").as_deref(),
+            Some("http://host.docker.internal:8084")
+        );
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://localhost:8085/b/x/y?z=1").as_deref(),
+            Some("http://host.docker.internal:8085/b/x/y?z=1")
+        );
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://[::1]:8086/").as_deref(),
+            Some("http://host.docker.internal:8086/")
+        );
+        // 127.0.0.0/8 (not just .0.1).
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://127.9.9.9:9/p").as_deref(),
+            Some("http://host.docker.internal:9/p")
+        );
+        // Already-routable hosts are LEFT ALONE: an explicit host-gateway IP, a managed-DB DNS
+        // alias (reached over the per-project net), an external FQDN. This is what protects a
+        // managed-database DSN and an external endpoint from being clobbered.
+        assert_eq!(
+            rewrite_shim_host_for_docker("http://172.17.0.1:8083/claim"),
+            None
+        );
+        assert_eq!(
+            rewrite_shim_host_for_docker("postgres://cmp-pg-ab12:5432/app"),
+            None
+        );
+        assert_eq!(
+            rewrite_shim_host_for_docker("https://db.example.com:5432/app"),
+            None
+        );
+        // No explicit scheme → ambiguous, left alone.
+        assert_eq!(rewrite_shim_host_for_docker("127.0.0.1:8083"), None);
+    }
+
+    #[test]
+    fn docker_binding_reachability_rewrites_shim_urls_and_spares_managed_dsns() {
+        use boatramp_core::compute::BindingKind;
+        let bind = |kind, url_env: Option<&str>, migration: Option<&str>| {
+            ComputeBinding::new(kind)
+                .with_url_env(url_env.map(str::to_string))
+                .with_migration_url_env(migration.map(str::to_string))
+        };
+        let mut env = std::collections::BTreeMap::from([
+            // A kv/blob/messaging shim bound on loopback — always a shim, always rewritten.
+            (
+                "BOATRAMP_KV_URL".to_string(),
+                "http://127.0.0.1:8084".to_string(),
+            ),
+            // A sql shim (libsql) bound on loopback — rewritten.
+            (
+                "BOATRAMP_SQL_URL".to_string(),
+                "http://127.0.0.1:8083".to_string(),
+            ),
+            // A managed-DB DSN (sql binding, co-located pg reached by DNS alias) — NOT a shim,
+            // host is a DNS name, MUST survive untouched.
+            (
+                "MANAGED_DB".to_string(),
+                "postgres://cmp-pg-ab12:5432/app".to_string(),
+            ),
+            // An operator literal that happens to hold a localhost URL but is NOT a binding target
+            // — must NOT be rewritten (only declared binding env keys are touched).
+            (
+                "SOME_LOCAL".to_string(),
+                "http://127.0.0.1:9000".to_string(),
+            ),
+        ]);
+        let bindings = [
+            bind(BindingKind::Kv, None, None),
+            bind(BindingKind::Sql, None, None),
+            bind(BindingKind::Sql, Some("MANAGED_DB"), None),
+        ];
+        let extra = docker_binding_reachability(&mut env, &bindings);
+        assert_eq!(env["BOATRAMP_KV_URL"], "http://host.docker.internal:8084");
+        assert_eq!(env["BOATRAMP_SQL_URL"], "http://host.docker.internal:8083");
+        assert_eq!(env["MANAGED_DB"], "postgres://cmp-pg-ab12:5432/app");
+        assert_eq!(env["SOME_LOCAL"], "http://127.0.0.1:9000");
+        // Always injects the host-gateway ExtraHost so `host.docker.internal` resolves.
+        assert_eq!(extra, vec![HOST_GATEWAY_EXTRA_HOST.to_string()]);
     }
 
     #[test]

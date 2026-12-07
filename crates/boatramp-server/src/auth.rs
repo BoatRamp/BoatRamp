@@ -11,7 +11,7 @@
 
 use boatramp_core::time::now_unix;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -22,7 +22,9 @@ use axum::response::{IntoResponse, Response};
 use boatramp_core::authz::{self, Action, AuthzPolicy, Resource, Right};
 use boatramp_core::cache_coherence::AuthzFence;
 use boatramp_core::cedar::CompiledCedar;
-use boatramp_core::cose::{self, POP_MAX_BODY_HASH_BYTES, PopClaims, TokenError, TokenPublicKey};
+use boatramp_core::cose::{
+    self, POP_MAX_BODY_HASH_BYTES, PopClaims, TokenAlg, TokenError, TokenPublicKey,
+};
 use boatramp_core::kv::{KvError, KvStore};
 use boatramp_core::tenancy::PrincipalKind;
 
@@ -107,6 +109,15 @@ struct AuthInner {
     /// token *always* requires a proof regardless of this knob; when `true`, a
     /// plain (non-`cnf`) token is additionally rejected.
     require_pop: bool,
+    /// Require **every** token to be **channel-bound** (Stage 5): presented over a
+    /// mutual-RPK TLS channel whose client key equals the token's terminal holder
+    /// (`cnf`). When `true`, a holder-bound token whose presented channel key ≠
+    /// `leaf_cnf` (or is absent) is rejected, and a plain (non-`cnf`) token — which
+    /// cannot be channel-bound — is rejected too (no downgrade to an unbound bearer).
+    /// Off by default; additive to the PoP checks (never replaces the per-request PoP
+    /// a `cnf` token already requires). Set from the `require_channel_bound_tokens`
+    /// posture knob via [`with_channel_binding`](Auth::with_channel_binding).
+    require_channel_bound: bool,
     /// Node-local replay guard for PoP proof `jti`s (window-bounded).
     replay: PopReplayCache,
     /// **Shared-mode (multi-writer) authz guard** (MF-3 stale-authz fence + MF-4 fail-closed).
@@ -115,6 +126,38 @@ struct AuthInner {
     /// routes authz reads cache-vs-read-through, control-plane WRITES always read through, and a
     /// store-unreachable read error FAILS CLOSED (deny / shed 503). See [`SharedAuthz`].
     shared: Option<SharedAuthz>,
+    /// Memoized compiled RBAC policy (U11-4b). The authz hot path recompiled the
+    /// Cedar `PolicySet` from the stored policy on **every** request; this caches the
+    /// parse+compile so it runs once per DISTINCT stored policy, keyed by the exact
+    /// stored bytes. A policy change (new `authz/policy` bytes) misses the cache and
+    /// recompiles, so a stale authz decision is never served after a policy update.
+    /// Does not change the MF-3 fence / MF-4 fail-closed store-read behavior — the
+    /// store is still read (and fenced) every call; only the compile is memoized.
+    policy_cache: Mutex<Option<CachedPolicy>>,
+}
+
+/// A memoized compiled RBAC policy for [`AuthInner::policy`], keyed by the exact
+/// stored policy bytes it was compiled from (U11-4b). `bytes == None` is the
+/// built-in default policy (used when `authz/policy` is absent, unreadable in a
+/// fail-open posture, malformed, or uncompilable — all of which resolve to the
+/// default). Invalidation is purely by content: a differing stored-bytes value
+/// misses this entry and triggers a recompile.
+struct CachedPolicy {
+    /// The stored policy bytes this entry compiled from, or `None` for the default.
+    bytes: Option<Vec<u8>>,
+    /// The resolved policy (the stored one, or the default on any fallback) — shared
+    /// so the caller can `normalize_grants` against the SAME policy that was compiled.
+    policy: Arc<AuthzPolicy>,
+    /// The Cedar authorizer compiled from `policy`.
+    compiled: Arc<CompiledCedar>,
+}
+
+impl CachedPolicy {
+    /// Whether this entry was compiled from exactly `bytes` (the current stored
+    /// policy, or `None` for absent/default).
+    fn matches(&self, bytes: Option<&[u8]>) -> bool {
+        self.bytes.as_deref() == bytes
+    }
 }
 
 /// The shared-mode authz guard carried by [`AuthInner`] in multi-writer mode (MF-3 + MF-4). Built by
@@ -183,8 +226,10 @@ impl Auth {
                 kv,
                 pop_origin: None,
                 require_pop: false,
+                require_channel_bound: false,
                 replay: PopReplayCache::new(),
                 shared: None,
+                policy_cache: Mutex::new(None),
             })),
         }
     }
@@ -203,8 +248,10 @@ impl Auth {
                     kv: inner.kv.clone(),
                     pop_origin: inner.pop_origin.clone(),
                     require_pop: inner.require_pop,
+                    require_channel_bound: inner.require_channel_bound,
                     replay: inner.replay.clone(),
                     shared: Some(SharedAuthz { backing, fence }),
+                    policy_cache: Mutex::new(None),
                 })),
             },
             None => Self { inner: None },
@@ -224,8 +271,35 @@ impl Auth {
                     kv: inner.kv.clone(),
                     pop_origin,
                     require_pop,
+                    require_channel_bound: inner.require_channel_bound,
                     replay: PopReplayCache::new(),
                     shared: inner.shared.clone(),
+                    policy_cache: Mutex::new(None),
+                })),
+            },
+            None => Self { inner: None },
+        }
+    }
+
+    /// Configure the **channel-binding** posture (Stage 5, `require_channel_bound_tokens`):
+    /// when `require` is on, every control-plane request must present its token's
+    /// holder (`cnf`) key as the mutual-RPK TLS client identity — the presented
+    /// channel key must equal the token's terminal `cnf`. A no-op when auth is
+    /// disabled. Additive to [`with_pop`](Self::with_pop) and order-independent — like
+    /// `with_shared_authz`, it reconstructs `AuthInner`, carrying every other field
+    /// forward (so calling it after `with_pop` keeps the PoP posture).
+    pub fn with_channel_binding(self, require: bool) -> Self {
+        match self.inner {
+            Some(inner) => Self {
+                inner: Some(Arc::new(AuthInner {
+                    public: inner.public.clone(),
+                    kv: inner.kv.clone(),
+                    pop_origin: inner.pop_origin.clone(),
+                    require_pop: inner.require_pop,
+                    require_channel_bound: require,
+                    replay: inner.replay.clone(),
+                    shared: inner.shared.clone(),
+                    policy_cache: Mutex::new(None),
                 })),
             },
             None => Self { inner: None },
@@ -243,6 +317,35 @@ impl Auth {
         self.inner.as_ref().map(|i| i.public.clone())
     }
 
+    /// Whether the already-verified, normalized granted `roles` satisfy `required` under the LIVE
+    /// RBAC policy — a defense-in-depth, in-handler re-check for a cross-resource coupling the
+    /// path-level [`require_auth`] gate cannot express. (Example: `put_compute` is gated at
+    /// `Project·Deploy`, but a `blob` binding that shares a SITE's blob tape must ALSO hold that
+    /// site's own blob-write right — a custom policy could grant `Project·Deploy` without the
+    /// per-site grant, and this closes that gap.) Uses the SAME fenced, fail-closed policy load the
+    /// middleware uses — pass `is_write = true` at a write/mint point so a shared-mode node reads
+    /// THROUGH to the live store — and the SAME normalize-then-Cedar decision. Returns `Ok(true)` /
+    /// `Ok(false)`; `Err(KvError)` when the policy store is UNREACHABLE, so the caller fails CLOSED
+    /// (shed / deny — NEVER allow). When auth is **disabled** (dev) returns `Ok(true)`: the control
+    /// plane is already open and no RBAC principal exists.
+    pub async fn authorize_roles(
+        &self,
+        roles: &[authz::GrantedRole],
+        required: &Right,
+        is_write: bool,
+    ) -> Result<bool, KvError> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Ok(true); // auth disabled (dev) — the control plane is already open
+        };
+        // MF-3/MF-4: the SAME fenced, fail-closed policy load `authorize` uses. A store-unreachable
+        // read → `Err` → the caller fails CLOSED (never falls to the looser built-in default).
+        let (policy, compiled) = inner.policy(is_write).await?;
+        // Normalize (idempotent on already-normalized grants) against the SAME policy the authorizer
+        // compiled from, then decide with the compiled Cedar authorizer — one verdict source.
+        let roles = policy.normalize_grants(roles);
+        Ok(compiled.authorize(&roles, required))
+    }
+
     /// The "any valid token" gate (protected previews): a token that is
     /// authentic, unexpired, and not revoked — no RBAC right required. Returns
     /// `false` when auth is disabled (no tokens exist to present).
@@ -250,7 +353,10 @@ impl Auth {
         let Some(inner) = &self.inner else {
             return false;
         };
-        let Ok(verified) = inner.verify_credential_any(bearer, now_unix()).await else {
+        // No per-request PoP here, so require a SEALED presentation (C1): an unsealed
+        // (onward-delegatable) prefix is refused rather than honored as a plain
+        // bearer — truncation resistance by construction.
+        let Ok(verified) = inner.verify_presented_any(bearer, now_unix()).await else {
             return false;
         };
         !inner.is_revoked_or_unreadable(&verified.cti).await
@@ -379,7 +485,9 @@ impl Auth {
     /// check fails.
     pub async fn verify_bearer_roles(&self, bearer: &str) -> Option<Vec<authz::GrantedRole>> {
         let inner = self.inner.as_ref()?;
-        let verified = inner.verify_credential_any(bearer, now_unix()).await.ok()?;
+        // `whoami` has no per-request PoP, so require a SEALED presentation (C1, as
+        // `verify_bearer`): an unsealed prefix cannot disclose the root's roles.
+        let verified = inner.verify_presented_any(bearer, now_unix()).await.ok()?;
         if inner.is_revoked_or_unreadable(&verified.cti).await {
             return None;
         }
@@ -405,7 +513,7 @@ impl Auth {
         pop_proof: Option<&str>,
         body_hash: Option<String>,
     ) -> Result<(PrincipalKind, VerifiedPrincipal), Reject> {
-        self.authorize_with_query(bearer, method, path, None, pop_proof, body_hash)
+        self.authorize_with_query(bearer, method, path, None, pop_proof, body_hash, None)
             .await
     }
 
@@ -414,6 +522,7 @@ impl Auth {
     /// against a per-project `Project·Admin` on that exact target. `query` feeds ONLY the
     /// required-right derivation ([`Right::required_for`]); PoP binding stays on `path` (the query
     /// is never part of the DPoP `htp`), so holder-bound proofs are unaffected.
+    #[allow(clippy::too_many_arguments)] // one more per-request credential input (the channel key)
     async fn authorize_with_query(
         &self,
         bearer: &str,
@@ -422,6 +531,7 @@ impl Auth {
         query: Option<&str>,
         pop_proof: Option<&str>,
         body_hash: Option<String>,
+        channel_key: Option<&[u8]>,
     ) -> Result<(PrincipalKind, VerifiedPrincipal), Reject> {
         let inner = self
             .inner
@@ -464,6 +574,15 @@ impl Auth {
         // a `cnf` token is presented with a proof or not at all). Never silently
         // accept it as a plain bearer (the anti-downgrade invariant). The
         // `require_pop` knob additionally forbids a non-`cnf` token fleet-wide.
+        //
+        // This is also the caveat-enforcing path's defense against chain-prefix
+        // TRUNCATION (the PoP half of `cose::verify_presented`, C1): the proof must
+        // verify against `leaf_cnf` — the *terminal* holder of the presented chain —
+        // so a delegate can only present a prefix ending at a key it actually holds
+        // (its own position). It cannot strip the trailing narrowing blocks to a
+        // shorter prefix ending at a parent holder key it does not possess: that
+        // prefix's `leaf_cnf` is the parent's key, and the PoP against it fails. A
+        // sealed leaf (`leaf_cnf == None`) has no un-presented narrowing by construction.
         match &verified.leaf_cnf {
             Some(leaf_cnf) => {
                 inner.verify_pop(leaf_cnf, pop_proof, method, path, bearer, body_hash, now)?;
@@ -474,6 +593,38 @@ impl Auth {
                 ));
             }
             None => {}
+        }
+        // Channel binding (Stage 5, `require_channel_bound_tokens`): when the posture
+        // requires it, the credential MUST be presented over a mutual-RPK TLS channel
+        // whose client key equals the token's terminal holder (`leaf_cnf`). The TLS 1.3
+        // handshake already proved possession of that key (rustls verified the client's
+        // `CertificateVerify` before this request existed), so asserting `channel_key ==
+        // leaf_cnf` binds the bearer to *this* channel: a token captured off-channel or
+        // replayed on a different channel presents a different (or no) client key and is
+        // rejected here. This is ADDITIVE to the PoP check above (it never substitutes
+        // for the per-request proof a `cnf` token already requires), and it closes the
+        // documented cross-node PoP-replay window — a proof replayed on another node
+        // arrives on a channel not bound to `leaf_cnf`. Fail-closed, no downgrade: a
+        // plain (non-`cnf`) token cannot be channel-bound, and a missing/mismatched
+        // channel key is refused — never fall through to an unbound bearer.
+        if inner.require_channel_bound {
+            match &verified.leaf_cnf {
+                Some(leaf_cnf) => {
+                    if !channel_key_matches_cnf(leaf_cnf, channel_key) {
+                        return Err(Reject::unauthorized(
+                            "channel binding required: present the token's holder (cnf) key as \
+                             the mutual-RPK TLS client identity (the presented channel key does \
+                             not match the token's cnf)\n",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(Reject::unauthorized(
+                        "channel binding required: a plain (non-cnf) bearer cannot be \
+                         channel-bound; present a holder-bound (cnf) token over mutual-RPK TLS\n",
+                    ));
+                }
+            }
         }
         // Delegation caveats can only *subtract* from the root's authority: enforce
         // them before consulting the RBAC policy.
@@ -626,6 +777,35 @@ impl AuthInner {
         }
     }
 
+    /// Like [`verify_credential_any`](Self::verify_credential_any), but for a gate
+    /// with **no per-request proof of possession** (the protected-preview gate,
+    /// `whoami`): routes through [`cose::verify_presented`], so a credential whose
+    /// terminal block names a further (`cnf`) holder — a prefix a holder of that key
+    /// could extend with a narrowing block — is **refused**. These gates then accept
+    /// only a *sealed* credential (a terminal leaf naming no holder, or the root's
+    /// own key), never an intermediate prefix whose narrowing blocks may have been
+    /// stripped (C1). The caveat-enforcing authz path keeps
+    /// [`verify_credential_any`](Self::verify_credential_any) + a per-request PoP of
+    /// `leaf_cnf` instead (the complementary half of the sealed-or-PoP rule). The
+    /// same make-before-break rotation-anchor fallback as the credential path.
+    async fn verify_presented_any(
+        &self,
+        bearer: &str,
+        now: u64,
+    ) -> Result<cose::VerifiedChain, TokenError> {
+        match cose::verify_presented(bearer, &self.public, now) {
+            Ok(v) => Ok(v),
+            Err(primary_err) => {
+                for anchor in self.rotation_anchors().await {
+                    if let Ok(v) = cose::verify_presented(bearer, &anchor, now) {
+                        return Ok(v);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
     /// The replicated rotation anchors — extra root public keys added by
     /// `auth rotate-root` (`auth/root/{es256:hex}`), trusted alongside the primary.
     async fn rotation_anchors(&self) -> Vec<TokenPublicKey> {
@@ -702,19 +882,22 @@ impl AuthInner {
     /// the caller can [`normalize_grants`](AuthzPolicy::normalize_grants) (legacy
     /// bare-site grants → the `default` project) with the same policy the authorizer
     /// compiled from.
-    async fn policy(&self, is_write: bool) -> Result<(AuthzPolicy, CompiledCedar), KvError> {
+    ///
+    /// **Compile cache (U11-4b):** the Cedar `PolicySet` is compiled ONCE per distinct
+    /// stored policy and memoized in [`policy_cache`](AuthInner::policy_cache), keyed
+    /// by the exact stored bytes — the per-request recompile the old path paid is
+    /// gone. The store is still read (and, in shared mode, fenced + fail-closed) on
+    /// **every** call, so the MF-3 currency fence / MF-4 fail-closed behavior is
+    /// unchanged; only the compile is cached. A policy write changes the stored bytes,
+    /// misses the cache, and recompiles — so a stale authz decision is never served
+    /// after a policy update.
+    async fn policy(
+        &self,
+        is_write: bool,
+    ) -> Result<(Arc<AuthzPolicy>, Arc<CompiledCedar>), KvError> {
         let (store, via_read_through) = self.authz_read_store(is_write);
-        let stored = match store.get(authz::POLICY_KEY).await {
-            Ok(Some(bytes)) => match serde_json::from_slice::<AuthzPolicy>(&bytes) {
-                Ok(p) => Some(p),
-                Err(err) => {
-                    // Brick-guard (KEPT): a corrupt STORED policy must never wedge the control plane
-                    // — it is logged and the default used. Only the UNREACHABLE case fails closed.
-                    tracing::warn!(%err, "authz/policy is malformed; using the default policy");
-                    None
-                }
-            },
-            Ok(None) => None,
+        let stored_bytes: Option<Vec<u8>> = match store.get(authz::POLICY_KEY).await {
+            Ok(opt) => opt,
             Err(err) => {
                 // MF-4 — a store-unreachable read FAILS CLOSED in shared mode: return the error so
                 // `authorize` sheds (503) instead of falling to the LOOSER built-in default (which
@@ -732,17 +915,67 @@ impl AuthInner {
         if via_read_through && let Some(s) = &self.shared {
             s.fence.confirm();
         }
-        let policy = stored.unwrap_or_else(AuthzPolicy::default_policy);
-        match CompiledCedar::compile(&policy) {
-            Ok(c) => Ok((policy, c)),
+        // Fast path (U11-4b): reuse the compiled authorizer when the stored policy bytes are
+        // unchanged. The store read above already happened (and fenced / failed closed), so this
+        // only skips the parse + Cedar compile, never the currency check.
+        {
+            // Recover from a poisoned lock rather than panic-cascading the authz path
+            // (U11 Security review INFO-1): the cache holds only derived, re-derivable
+            // state (the parsed policy + compiled authorizer), so a panic that poisoned
+            // it elsewhere must not take down every subsequent authorization. The store
+            // read + currency check above are unaffected; worst case we recompile.
+            let cache = self
+                .policy_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(c) = cache.as_ref()
+                && c.matches(stored_bytes.as_deref())
+            {
+                return Ok((Arc::clone(&c.policy), Arc::clone(&c.compiled)));
+            }
+        }
+        // Miss (policy changed, or first use): parse + compile — the work the old path did on
+        // every request. A malformed or uncompilable stored policy falls back to the default (and
+        // the fallback is itself cached under the bad bytes, so it is not re-parsed / re-logged
+        // every request).
+        let parsed = match &stored_bytes {
+            Some(bytes) => match serde_json::from_slice::<AuthzPolicy>(bytes) {
+                Ok(p) => p,
+                Err(err) => {
+                    // Brick-guard (KEPT): a corrupt STORED policy must never wedge the control plane
+                    // — it is logged and the default used. Only the UNREACHABLE case fails closed.
+                    tracing::warn!(%err, "authz/policy is malformed; using the default policy");
+                    AuthzPolicy::default_policy()
+                }
+            },
+            None => AuthzPolicy::default_policy(),
+        };
+        let (policy, compiled) = match CompiledCedar::compile(&parsed) {
+            Ok(c) => (parsed, c),
             Err(err) => {
                 tracing::warn!(%err, "authz/policy failed to compile; using the default policy");
                 let default = AuthzPolicy::default_policy();
                 let compiled =
                     CompiledCedar::compile(&default).expect("the default policy always compiles");
-                Ok((default, compiled))
+                (default, compiled)
             }
+        };
+        let policy = Arc::new(policy);
+        let compiled = Arc::new(compiled);
+        {
+            // Recover from a poisoned lock rather than panic (U11 Security review
+            // INFO-1); see the read site above.
+            let mut cache = self
+                .policy_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *cache = Some(CachedPolicy {
+                bytes: stored_bytes,
+                policy: Arc::clone(&policy),
+                compiled: Arc::clone(&compiled),
+            });
         }
+        Ok((policy, compiled))
     }
 
     /// Load the **overlay flow policy** from `overlay/flow-policy` through the fenced authz store,
@@ -904,6 +1137,15 @@ pub async fn require_auth(State(auth): State<Auth>, request: Request, next: Next
     // (which consumes the request). NOT part of the PoP `htp` binding — see `authorize_with_query`.
     let query = request.uri().query().map(str::to_owned);
     let pop_proof = pop_header(&request);
+    // The client's presented TLS raw public key (RFC 7250), surfaced by the serving
+    // stack from this connection's `peer_certificates()` — the Stage-5 channel-binding
+    // material. Captured as an owned copy before the body is buffered (which rebuilds
+    // the request). Server-derived from the transport; absent on plaintext / server-
+    // auth-only / non-RPK connections, in which case a required binding fails closed.
+    let channel_key = request
+        .extensions()
+        .get::<ChannelPeerKey>()
+        .map(|k| k.0.clone());
 
     // On a write, bind the request body into the PoP proof: buffer it (up to a
     // bound) so a hash can be committed to, then hand the buffered bytes
@@ -928,6 +1170,7 @@ pub async fn require_auth(State(auth): State<Auth>, request: Request, next: Next
             query.as_deref(),
             pop_proof.as_deref(),
             body_hash,
+            channel_key.as_deref(),
         )
         .await
     {
@@ -954,6 +1197,19 @@ pub async fn require_auth(State(auth): State<Auth>, request: Request, next: Next
 /// client-settable. Absent when auth is disabled (dev), so a deploy then captures no class.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedDeployClass(pub PrincipalKind);
+
+/// The raw public key (RFC 7250 `SubjectPublicKeyInfo` DER) the client presented as
+/// its TLS **client** certificate on this connection, for the Stage-5 channel
+/// binding of holder-bound (`cnf`) tokens. Inserted by the serving stack
+/// ([`crate::http_serve`]) from the TLS session's `peer_certificates()` after a
+/// successful handshake — so possession of the key's private half is already proven
+/// by rustls (the TLS 1.3 `CertificateVerify`). SERVER-DERIVED from the transport,
+/// never client-settable at the HTTP layer; absent on plaintext, on a server-auth-
+/// only RPK handshake, and on every non-RPK listener (ACME/custom), where channel
+/// binding is unavailable. The auth middleware asserts this equals the token's
+/// terminal `cnf` when `require_channel_bound_tokens` is on.
+#[derive(Debug, Clone)]
+pub struct ChannelPeerKey(pub Vec<u8>);
 
 /// The verified, RBAC-authorized API principal (overlay follow-up #3), derived in [`require_auth`]
 /// from the authorized token and carried as a request extension so the overlay dial/expose mint
@@ -1034,6 +1290,82 @@ async fn buffer_body_for_pop(request: Request) -> Result<(Request, Option<String
     Ok((Request::from_parts(parts, Body::from(bytes)), body_hash))
 }
 
+/// The fixed 12-byte algorithm prefix of a canonical Ed25519 `SubjectPublicKeyInfo`
+/// DER (RFC 8410: `SEQUENCE { SEQUENCE { OID 1.3.101.112 }, BIT STRING }`), followed
+/// by the 32-byte raw public key — the exact 44-byte DER rustls presents for an
+/// RFC 7250 Ed25519 raw-public-key cert. Ed25519 SPKI has no algorithm parameters,
+/// so this encoding is canonical (single-form).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// The canonical Ed25519 `SubjectPublicKeyInfo` DER for an Ed25519 [`TokenPublicKey`]
+/// (the prefix above + the 32-byte raw key) — the exact bytes rustls presents as the
+/// client's RFC 7250 raw-public-key cert, so a presented client cert can be compared
+/// to a token's `cnf` byte-for-byte. `None` for a non-Ed25519 key or a malformed one.
+fn ed25519_spki_from_token_key(key: &TokenPublicKey) -> Option<Vec<u8>> {
+    let hex = key.to_hex();
+    let raw_hex = hex.strip_prefix("ed25519:")?;
+    let raw = hex::decode(raw_hex).ok()?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut spki = Vec::with_capacity(ED25519_SPKI_PREFIX.len() + raw.len());
+    spki.extend_from_slice(&ED25519_SPKI_PREFIX);
+    spki.extend_from_slice(&raw);
+    Some(spki)
+}
+
+/// Does the client's presented TLS raw public key (`channel_key`, a
+/// `SubjectPublicKeyInfo` DER from `peer_certificates()`) encode exactly the key
+/// named by the token's holder `cnf` (`"<alg>:<hex>"`)? The Stage-5 channel-binding
+/// comparison. Returns `false` when no client key was presented, when `cnf` is
+/// unparseable, or when the presented key is the wrong algorithm / not a valid point
+/// — fail-closed in every ambiguous case.
+///
+/// The comparison is **per the algorithm the `cnf` names**, never a length/prefix
+/// heuristic, so an Ed25519 `cnf` can only match a 44-byte Ed25519 SPKI and an ES256
+/// `cnf` only a P-256 SPKI — defeating cross-algorithm confusion. For Ed25519 the
+/// full canonical 44-byte SPKI (algorithm prefix **and** key) is rebuilt from the
+/// `cnf` and compared byte-for-byte; for ES256 the presented SPKI is parsed and
+/// compared as a P-256 key. The presented key reached this point only after rustls
+/// verified possession of its private half during the handshake (the TLS 1.3
+/// `CertificateVerify`), so a match is a genuine, possession-proven binding of the
+/// bearer to this channel. Public keys are not secret, but the compare is
+/// constant-time for hygiene.
+fn channel_key_matches_cnf(cnf: &str, channel_key: Option<&[u8]>) -> bool {
+    use subtle::ConstantTimeEq as _;
+    // No client cert on this channel → the token is not bound here → reject.
+    let Some(presented_spki) = channel_key else {
+        return false;
+    };
+    let Ok(expected) = TokenPublicKey::from_hex(cnf) else {
+        return false;
+    };
+    match expected.alg() {
+        TokenAlg::Ed25519 => {
+            // Rebuild the cnf key's canonical Ed25519 SPKI and compare ALL 44 bytes —
+            // both the algorithm prefix and the key must match (`ct_eq` on `[u8]`
+            // returns false for any length mismatch).
+            let Some(expected_spki) = ed25519_spki_from_token_key(&expected) else {
+                return false;
+            };
+            expected_spki.as_slice().ct_eq(presented_spki).into()
+        }
+        TokenAlg::Es256 => {
+            let Ok(presented) = TokenPublicKey::es256_from_spki_der(presented_spki) else {
+                return false;
+            };
+            // Two same-algorithm keys have equal canonical `to_hex` iff the keys are equal.
+            expected
+                .to_hex()
+                .as_bytes()
+                .ct_eq(presented.to_hex().as_bytes())
+                .into()
+        }
+    }
+}
+
 fn bearer_token(request: &Request) -> Option<String> {
     let value = request
         .headers()
@@ -1108,6 +1440,149 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    // ---- Stage 5: mutual-RPK / channel-bound tokens ---------------------------------
+
+    /// The pure binding comparison ([`channel_key_matches_cnf`]): an Ed25519 `cnf`
+    /// matches exactly its own canonical SPKI and nothing else, and a missing or
+    /// malformed channel key never matches (fail-closed).
+    #[test]
+    fn channel_binding_matches_only_the_exact_cnf_key() {
+        let holder = LocalSigner::generate(TokenAlg::Ed25519);
+        let cnf = holder.public_key().to_hex();
+        let spki = ed25519_spki_from_token_key(&holder.public_key()).unwrap();
+        // The holder's own presented key matches.
+        assert!(channel_key_matches_cnf(&cnf, Some(&spki)));
+        // A different holder's key does not.
+        let other = LocalSigner::generate(TokenAlg::Ed25519);
+        let other_spki = ed25519_spki_from_token_key(&other.public_key()).unwrap();
+        assert!(!channel_key_matches_cnf(&cnf, Some(&other_spki)));
+        // No presented key never matches (the missing-binding case, fail-closed).
+        assert!(!channel_key_matches_cnf(&cnf, None));
+        // A truncated / wrong-length SPKI does not match.
+        assert!(!channel_key_matches_cnf(&cnf, Some(&spki[..43])));
+        assert!(!channel_key_matches_cnf(&cnf, Some(&[0u8; 44])));
+        // A tampered algorithm prefix (correct key tail) does not match — the full
+        // canonical SPKI, prefix included, is compared.
+        let mut bad_prefix = spki.clone();
+        bad_prefix[0] ^= 0xff;
+        assert!(!channel_key_matches_cnf(&cnf, Some(&bad_prefix)));
+    }
+
+    /// An `Auth` that requires channel binding (and has a PoP origin), plus an Ed25519
+    /// holder, a `cnf`-bound admin token, and the holder's canonical SPKI (the
+    /// "correct" channel key for that token). `root` signs the token; `now` is the mint
+    /// time.
+    async fn channel_fixture(root: &LocalSigner, now: u64) -> (Auth, LocalSigner, String, Vec<u8>) {
+        let auth = auth_with(root, false).with_channel_binding(true);
+        let cnf_holder = LocalSigner::generate(TokenAlg::Ed25519);
+        let token = cose::mint_delegatable(&admin_claims(now), &cnf_holder.public_key(), root)
+            .await
+            .unwrap();
+        let spki = ed25519_spki_from_token_key(&cnf_holder.public_key()).unwrap();
+        (auth, cnf_holder, token, spki)
+    }
+
+    /// Happy path: a `cnf`-bound token presented over a channel whose client key
+    /// equals its `cnf`, with a valid per-request PoP, authenticates when channel
+    /// binding is required.
+    #[tokio::test]
+    async fn channel_bound_happy_path_authenticates() {
+        let root = holder();
+        let now = now_unix();
+        let (auth, cnf_holder, token, spki) = channel_fixture(&root, now).await;
+        let pop = proof(&cnf_holder, &token, "GET", PATH, ORIGIN, None, now).await;
+        assert!(
+            auth.authorize_with_query(&token, "GET", PATH, None, Some(&pop), None, Some(&spki))
+                .await
+                .is_ok(),
+            "a cnf token on a channel bound to its cnf (with a valid PoP) must authenticate"
+        );
+    }
+
+    /// Anti-replay: the same token + a valid PoP, replayed on a DIFFERENT channel
+    /// (an attacker's client key — they lack the `cnf` private half, so cannot present
+    /// the bound key), is rejected. This is the core off-channel-replay defense.
+    #[tokio::test]
+    async fn channel_bound_rejects_replay_on_a_different_channel() {
+        let root = holder();
+        let now = now_unix();
+        let (auth, cnf_holder, token, _spki) = channel_fixture(&root, now).await;
+        let pop = proof(&cnf_holder, &token, "GET", PATH, ORIGIN, None, now).await;
+        let attacker = LocalSigner::generate(TokenAlg::Ed25519);
+        let wrong = ed25519_spki_from_token_key(&attacker.public_key()).unwrap();
+        assert!(
+            auth.authorize_with_query(&token, "GET", PATH, None, Some(&pop), None, Some(&wrong))
+                .await
+                .is_err(),
+            "a token replayed on a channel whose key != cnf must be rejected"
+        );
+    }
+
+    /// Missing binding: a `cnf` token presented with NO channel key (plaintext /
+    /// server-auth-only / off-channel) is rejected when binding is required — never a
+    /// downgrade to an unbound bearer, even with a valid PoP.
+    #[tokio::test]
+    async fn channel_bound_rejects_a_missing_binding() {
+        let root = holder();
+        let now = now_unix();
+        let (auth, cnf_holder, token, _spki) = channel_fixture(&root, now).await;
+        let pop = proof(&cnf_holder, &token, "GET", PATH, ORIGIN, None, now).await;
+        assert!(
+            auth.authorize_with_query(&token, "GET", PATH, None, Some(&pop), None, None)
+                .await
+                .is_err(),
+            "a cnf token with no presented channel key must be rejected when binding is required"
+        );
+    }
+
+    /// Downgrade refused: a plain (non-`cnf`) bearer cannot be channel-bound, so it is
+    /// rejected when binding is required — even presenting some client key (there is no
+    /// `cnf` to bind it to). It still authorizes when the posture is off (unchanged).
+    #[tokio::test]
+    async fn channel_bound_rejects_a_plain_bearer_downgrade() {
+        let root = holder();
+        let now = now_unix();
+        let auth = auth_with(&root, false).with_channel_binding(true);
+        let token = cose::mint(&admin_claims(now), &root).await.unwrap();
+        let stranger = LocalSigner::generate(TokenAlg::Ed25519);
+        let spki = ed25519_spki_from_token_key(&stranger.public_key()).unwrap();
+        assert!(
+            auth.authorize_with_query(&token, "GET", PATH, None, None, None, Some(&spki))
+                .await
+                .is_err(),
+            "a plain bearer must be refused when channel binding is required (no downgrade)"
+        );
+        // With the posture OFF, the same plain bearer still authorizes (stages 1–4).
+        let off = auth_with(&root, false);
+        assert!(
+            off.authorize_with_query(&token, "GET", PATH, None, None, None, None)
+                .await
+                .is_ok(),
+            "a plain bearer still authorizes when channel binding is off"
+        );
+    }
+
+    /// Posture OFF (default): the presented channel key is not consulted — a `cnf`
+    /// token authenticates on its PoP alone (stages 1–4 behavior preserved), whether or
+    /// not a channel key is present.
+    #[tokio::test]
+    async fn channel_binding_off_ignores_the_channel_key() {
+        let root = holder();
+        let now = now_unix();
+        let auth = auth_with(&root, false); // channel binding OFF (default)
+        let cnf_holder = LocalSigner::generate(TokenAlg::Ed25519);
+        let token = cose::mint_delegatable(&admin_claims(now), &cnf_holder.public_key(), &root)
+            .await
+            .unwrap();
+        let pop = proof(&cnf_holder, &token, "GET", PATH, ORIGIN, None, now).await;
+        assert!(
+            auth.authorize_with_query(&token, "GET", PATH, None, Some(&pop), None, None)
+                .await
+                .is_ok(),
+            "with binding off, a cnf token authenticates on its PoP with no channel key"
+        );
     }
 
     /// `verify_overlay_enroll_token` accepts a valid invitation under the trust anchor (returning the
@@ -1400,6 +1875,7 @@ mod tests {
                     Some("project=acme&data_only=true"),
                     None,
                     None,
+                    None,
                 )
                 .await
                 .is_ok(),
@@ -1413,13 +1889,14 @@ mod tests {
                     Some("project=globex"),
                     None,
                     None,
+                    None,
                 )
                 .await
                 .is_err(),
                 "a Project·Admin on acme must be REFUSED to {path} globex (cross-tenant)",
             );
             assert!(
-                auth.authorize_with_query(&acme_admin, "POST", path, None, None, None)
+                auth.authorize_with_query(&acme_admin, "POST", path, None, None, None, None)
                     .await
                     .is_err(),
                 "a scoped project admin must be refused a target-less {path} (fail-closed)",
@@ -1628,6 +2105,114 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// C1 — the production defense against chain-prefix truncation. A delegator (h1)
+    /// holds root(cnf = h1), narrows it read-only delegating onward to h2, and h2
+    /// uses the narrowed chain with a PoP of h2. h2 then STRIPS the narrowing block
+    /// and presents the root prefix alone to recover WRITE authority. The prefix's
+    /// `leaf_cnf` is h1 — a key h2 does NOT hold — so the authz path's
+    /// PoP-against-leaf requirement refuses it; and the non-PoP `whoami` / preview
+    /// gates refuse the unsealed prefix outright.
+    #[tokio::test]
+    async fn truncating_a_narrowed_chain_is_refused() {
+        let root = holder();
+        let h1 = holder();
+        let h2 = holder();
+        let now = now_unix();
+        let base = cose::mint_delegatable(&admin_claims(now), &h1.public_key(), &root)
+            .await
+            .unwrap();
+        let read_only = cose::attenuate(
+            &base,
+            &h1,
+            &cose::Caveats::restrict(None, true, None),
+            Some(&h2.public_key()),
+            now,
+        )
+        .await
+        .unwrap();
+        let auth = auth_with(&root, false);
+
+        // The legitimate narrowed chain: h2 reads with a valid PoP of h2.
+        let read_proof = proof(&h2, &read_only, "GET", PATH, ORIGIN, None, now).await;
+        assert!(
+            auth.authorize(&read_only, "GET", PATH, Some(&read_proof), None)
+                .await
+                .is_ok(),
+            "the narrowed read is allowed for the leaf holder"
+        );
+
+        // EXPLOIT: strip the narrowing block, present the root prefix `base`. Its
+        // leaf_cnf is h1; h2 can only sign a PoP with h2 → the PoP of the prefix fails
+        // against h1, so the truncation is REFUSED (no WRITE recovery).
+        let forged_proof = proof(&h2, &base, "GET", PATH, ORIGIN, None, now).await;
+        assert!(
+            auth.authorize(&base, "GET", PATH, Some(&forged_proof), None)
+                .await
+                .is_err(),
+            "a stripped prefix ending at a key the delegate does not hold must be refused"
+        );
+        // The prefix carries the un-narrowed authority (the thing the gates deny).
+        let v = cose::verify_credential(&base, &root.public_key(), now).unwrap();
+        assert!(
+            v.caveats.is_empty(),
+            "the prefix is un-narrowed (engine view)"
+        );
+        assert!(
+            !v.leaf_is_sealed(&root.public_key()),
+            "the prefix is unsealed"
+        );
+
+        // The non-PoP identity/preview gates refuse the unsealed prefix outright...
+        assert!(
+            auth.verify_bearer_roles(&base).await.is_none(),
+            "whoami must not disclose roles for an unsealed prefix"
+        );
+        assert!(
+            !auth.verify_bearer(&base).await,
+            "the preview gate must refuse an unsealed prefix"
+        );
+        // ...but a plain (sealed) admin token is still honored by those gates.
+        let plain = admin_token(&root).await;
+        assert!(auth.verify_bearer(&plain).await);
+        assert!(auth.verify_bearer_roles(&plain).await.is_some());
+    }
+
+    /// M1 — a captured per-node `cluster-write` capability (kind=cluster-write,
+    /// roles=[cluster-write], NO cnf ⇒ sealed, non-expiring, root-signed) must NOT
+    /// pass the control-plane role gates. It is sealed, so C1 does not reject it;
+    /// the chain path's root-kind check (`project_chain`) does. The preview gate and
+    /// whoami refuse it, while a plain admin role token still works.
+    #[tokio::test]
+    async fn cluster_write_capability_is_refused_at_the_role_gates() {
+        let root = holder();
+        let now = now_unix();
+        let auth = auth_with(&root, false);
+        let cw = cose::mint(
+            &Claims {
+                roles: vec![GrantedRole::global("cluster-write")],
+                kind: cose::KIND_CLUSTER_WRITE.to_string(),
+                ttl_secs: None,
+                now_unix: now,
+            },
+            &root,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !auth.verify_bearer(&cw).await,
+            "the preview gate must refuse a cluster-write capability"
+        );
+        assert!(
+            auth.verify_bearer_roles(&cw).await.is_none(),
+            "whoami must not disclose a cluster-write capability's role"
+        );
+        // A plain admin role token is still honored.
+        let admin = admin_token(&root).await;
+        assert!(auth.verify_bearer(&admin).await);
+        assert!(auth.verify_bearer_roles(&admin).await.is_some());
     }
 
     #[tokio::test]
@@ -1850,6 +2435,64 @@ mod tests {
         assert!(
             allowed,
             "mutation: the fence is ignored, the stale permissive policy is served → the gate is RED"
+        );
+    }
+
+    /// (U11-4b) The compile cache is INVALIDATED on a policy change: the SAME `Auth`
+    /// authorizes an admin token under the permissive default (allow), then — after
+    /// the stored `authz/policy` is replaced with a tightened (grants-nobody) policy —
+    /// DENIES the same token, and re-ALLOWS it when the default is restored. Proves the
+    /// memoized Cedar compile never serves a stale authz decision after a policy
+    /// update (single-writer mode: every call re-reads the store; the cache keys on the
+    /// exact bytes, so a changed policy misses and recompiles).
+    #[tokio::test]
+    async fn policy_cache_invalidates_on_policy_change() {
+        let root = holder();
+        let token = admin_token(&root).await;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        kv.put(authz::POLICY_KEY, default_policy_bytes())
+            .await
+            .unwrap();
+        let auth = Auth::with_key(root.public_key(), kv.clone());
+
+        // Default policy: admin is allowed (this compiles + caches the authorizer)...
+        assert!(
+            auth.authorize(&token, "GET", PATH, None, None)
+                .await
+                .is_ok(),
+            "admin must be allowed under the default policy"
+        );
+        // ...and again (a cache HIT on the unchanged bytes) — still allowed.
+        assert!(
+            auth.authorize(&token, "GET", PATH, None, None)
+                .await
+                .is_ok(),
+            "a second authorize (cache hit) must still allow"
+        );
+
+        // Replace the stored policy with a tightened (grants-nobody) one.
+        kv.put(authz::POLICY_KEY, tightened_policy_bytes())
+            .await
+            .unwrap();
+        let rej = auth
+            .authorize(&token, "GET", PATH, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rej.status,
+            StatusCode::FORBIDDEN,
+            "a tightened policy must take effect — the compile cache invalidated on the byte change"
+        );
+
+        // Restore the default → allowed again (recompiled on the restored bytes, not a one-shot).
+        kv.put(authz::POLICY_KEY, default_policy_bytes())
+            .await
+            .unwrap();
+        assert!(
+            auth.authorize(&token, "GET", PATH, None, None)
+                .await
+                .is_ok(),
+            "restoring the default policy must re-allow — the cache keyed on bytes, not a one-shot compile"
         );
     }
 

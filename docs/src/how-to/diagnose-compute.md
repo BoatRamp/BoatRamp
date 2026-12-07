@@ -26,8 +26,8 @@ boatramp compute status --output-format json
 ```
 
 ```
-PROJECT/WORKLOAD               REP  HEALTHY  ENDPOINT               PHASE       AGE  BACKEND
-acme/pg                          0  NO       10.0.0.2:5432          running     47s  container
+PROJECT/WORKLOAD               REP  HEALTHY  ENDPOINT               PHASE    READINESS         AGE  BACKEND
+acme/pg                          0  NO       10.0.0.2:5432          running  starting          47s  container
 ```
 
 `HEALTHY=NO` on a `running` replica that *has* an endpoint is the signature of
@@ -48,6 +48,61 @@ REP  ENDPOINT               REACHABLE  HEALTHY  PHASE    BACKEND
 `REACHABLE=yes` + `HEALTHY=NO` means the data plane is fine and the *control*
 plane's health record is stale — force-serve it (below). `REACHABLE=NO` points
 at a real network or launch fault; keep digging with the IP and DNS views.
+
+## Read the `READINESS` column
+
+`READINESS` is the serving/launch state, distinct from the runner-level `HEALTHY`:
+`starting` → `service_ready` → `provisioned` (usable), plus two failure states that
+carry a short reason printed in parentheses on the row:
+
+- `provision_failed` — the replica launched and answers, but a post-launch action
+  (a managed DB's provisioning DDL, or a declared `post_launch` exec) failed.
+- `launch_failed` — the backend `launch` itself errored, so **no instance ever
+  started** (an image-pull denial, no eligible node, a backend fault). Before this
+  existed, such a replica left *no* record at all — `compute status` showed "no
+  replicas" and `db status` a bare `pending`, with the real reason only in a log
+  line. Now the ordinal is shown with its reason, and the reconcile retries the
+  launch every tick until it succeeds (a success replaces the record with a fresh
+  `starting` one):
+
+```
+PROJECT/WORKLOAD               REP  HEALTHY  ENDPOINT               PHASE    READINESS         AGE  BACKEND
+acme/api                         0  NO       :0                     running  launch_failed       -  docker  (launch: image pull denied for ghcr.io/acme/api:1)
+```
+
+A placement shortfall is the sibling case: when no eligible node has capacity for a
+replica, the reconcile logs a `compute reconcile: partial` warning naming the
+unscheduled ordinal and its resource need (`not scheduled: no eligible backend with
+capacity (needs 2vcpu/512MiB)`) instead of silently dropping it.
+
+## Launches refused: nftables anti-spoof unavailable
+
+On a **multi-tenant** node, every bridge-based launch (native `container` or microVM)
+first installs a per-port nftables anti-spoof filter on `br-boatramp`. If the host has no
+usable `nft`, the node **refuses the launch fail-closed** rather than run a workload with no
+L2 isolation from its neighbors — the replica surfaces as `launch_failed` with a reason
+like:
+
+```
+launch_failed  (multi-tenant node: nftables bridge anti-spoof is unavailable … Install
+nftables and grant this node CAP_NET_ADMIN, or run it single-tenant.)
+```
+
+Fix it by installing the `nft` binary and granting the node `CAP_NET_ADMIN` (on NixOS, set
+[`services.boatramp.compute = true`](./install.md#nix--nixos)); a `single-tenant` node logs
+a startup WARN and proceeds instead. See
+[Node networking: nftables anti-spoof](./compute.md#node-networking-nftables-anti-spoof-required-for-multi-tenant).
+
+## Image pull refused: private registry on an internal address
+
+A pull from a registry (or an auth realm / redirect) that resolves to a loopback, private
+(RFC-1918), link-local, CGNAT, or ULA address — or that is plain `http` — is **refused by
+the SSRF guard**, so an image hosted on a localhost/internal-only registry fails to pull.
+Host the registry on an externally-resolvable `https` address, or preload the image into the
+node's local store and launch with
+[`--pull-policy if-not-present`/`never`](./compute.md#use-a-locally-loaded-image---pull-policy).
+An operator allowlist for a trusted internal registry is a planned follow-up. See
+[Pull from a private registry](./compute.md#pull-from-a-private-registry).
 
 ## Find an IP collision
 

@@ -215,6 +215,12 @@ enum UpstreamCommand {
         /// Override the `Host` header sent upstream.
         #[arg(long)]
         host_header: Option<String>,
+        /// Forward the client's ORIGINAL `Host` to the upstream unchanged, for a backend
+        /// that virtual-host-routes by the real request domain (e.g. one loopback origin
+        /// fronting many published domains). Mutually exclusive with `--host-header`; the
+        /// default (neither) rewrites `Host` to the upstream's own authority.
+        #[arg(long, conflicts_with = "host_header")]
+        preserve_host: bool,
         /// Strip this path prefix before forwarding (`/app` → upstream `/`).
         #[arg(long)]
         strip_prefix: Option<String>,
@@ -233,6 +239,51 @@ enum UpstreamCommand {
         /// proxy concurrency.
         #[arg(long)]
         read_buffer_bytes: Option<u64>,
+        /// Buffer a length-unknown request body (an HTTP/2 or inbound-chunked body with no
+        /// Content-Length) to a bounded temp file and forward it with a Content-Length,
+        /// instead of chunked. OFF by default. Enable it ONLY for a backend that rejects
+        /// chunked uploads — notably a Docker/OCI container registry (Gitea, Harbor) whose
+        /// blob PUT answers `400 missing content-length header`. The buffered body is capped
+        /// by `--max-buffer-bytes` (a body over the cap is rejected 413 Payload Too Large).
+        #[arg(long)]
+        buffer_requests: bool,
+        /// With `--buffer-requests`: the maximum buffered request-body size in bytes before a
+        /// 413 (default 1073741824 = 1 GiB). Size it to your largest length-unknown upload
+        /// (a registry layer) and the spill store's free space × expected concurrency.
+        #[arg(long, requires = "buffer_requests")]
+        max_buffer_bytes: Option<u64>,
+        /// With `--buffer-requests`: read-idle timeout (ms) while buffering — the longest a single
+        /// inbound body read may stall before the upload is aborted with 408 (default 30000). Bounds
+        /// the body read (which `--request-timeout-ms` does not), so a fully-stalled client cannot pin
+        /// a connection slot + its temp file. A real upload streams continuously and never idles this
+        /// long.
+        #[arg(long, requires = "buffer_requests")]
+        buffer_read_timeout_ms: Option<u64>,
+        /// With `--buffer-requests`: minimum sustained inbound throughput (bytes/sec) a buffered body
+        /// must hold — if its average rate over the trailing `--buffer-min-rate-window-ms` window
+        /// drops below this, it is aborted with 408 (default 1024 = 1 KiB/s). This is the throughput
+        /// backstop the read-idle timeout cannot provide: it cuts a drip-feed that never idles, while
+        /// letting a steadily-progressing upload of ANY size finish (a flat time cap wrongly 408s a
+        /// slow-but-large upload). Set `0` to disable it — permitted ONLY alongside an explicit
+        /// positive `--buffer-total-timeout-ms` (disabling both the floor and the ceiling is refused
+        /// at declare: it would leave buffering bounded only by the read-idle timeout).
+        #[arg(long, requires = "buffer_requests")]
+        buffer_min_rate_bytes_per_sec: Option<u64>,
+        /// With `--buffer-requests`: the trailing window (ms) over which
+        /// `--buffer-min-rate-bytes-per-sec` is averaged (default 30000). A longer window tolerates
+        /// burstier uploads; a shorter one reacts to a rate drop sooner.
+        #[arg(long, requires = "buffer_requests")]
+        buffer_min_rate_window_ms: Option<u64>,
+        /// With `--buffer-requests`: the absolute whole-phase wall-clock ceiling (ms) — a hard cap on
+        /// total buffering time regardless of throughput, as defense-in-depth (default 3600000 = 1 h,
+        /// ON). Restores a per-connection time bound the throughput floor alone cannot (a client
+        /// dripping just over the floor never idles, so with no ceiling it could hold a slot + its
+        /// spill for days). Set `0` to DISABLE it (opt-out for a rare genuinely-huge/slow-link
+        /// upstream) — permitted only while the throughput floor stays on. Set HIGH enough never to
+        /// cut a legitimate upload (at the floor rate a body up to `--max-buffer-bytes` can
+        /// legitimately take a long time).
+        #[arg(long, requires = "buffer_requests")]
+        buffer_total_timeout_ms: Option<u64>,
         /// For `--lb nearest`: the request header carrying the client's region
         /// (set by the CDN/edge, e.g. `fly-region`, `cf-ipcountry`).
         #[arg(long)]
@@ -376,11 +427,18 @@ pub async fn run(args: GatewayArgs, config: &ProjectConfig) -> Result<GatewayOut
             discover_scheme,
             discover_refresh_secs,
             host_header,
+            preserve_host,
             strip_prefix,
             connect_timeout_ms,
             request_timeout_ms,
             tls_insecure,
             read_buffer_bytes,
+            buffer_requests,
+            max_buffer_bytes,
+            buffer_read_timeout_ms,
+            buffer_min_rate_bytes_per_sec,
+            buffer_min_rate_window_ms,
+            buffer_total_timeout_ms,
             client_region_header,
             regions,
         }) => {
@@ -431,11 +489,18 @@ pub async fn run(args: GatewayArgs, config: &ProjectConfig) -> Result<GatewayOut
                     active_health,
                     discover,
                     host_header,
+                    preserve_host,
                     strip_prefix,
                     connect_timeout_ms,
                     request_timeout_ms,
                     tls_insecure,
                     read_buffer_bytes,
+                    buffer_requests,
+                    max_buffer_bytes,
+                    buffer_read_timeout_ms,
+                    buffer_min_rate_bytes_per_sec,
+                    buffer_min_rate_window_ms,
+                    buffer_total_timeout_ms,
                     regions: region_tags,
                     client_region_header,
                     ..Default::default()
@@ -578,6 +643,9 @@ fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io
         if let Some(h) = &up.host_header {
             notes.push(format!("host={h}"));
         }
+        if up.preserve_host {
+            notes.push("host=preserve-client".to_string());
+        }
         if let Some(p) = &up.strip_prefix {
             notes.push(format!("strip={p}"));
         }
@@ -598,6 +666,37 @@ fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io
         }
         if up.tls_insecure {
             notes.push("tls_insecure".to_string());
+        }
+        if up.buffer_requests {
+            let mut parts = Vec::new();
+            if let Some(n) = up.max_buffer_bytes {
+                parts.push(format!("max={n}"));
+            }
+            if let Some(ms) = up.buffer_read_timeout_ms {
+                parts.push(format!("read_timeout={ms}ms"));
+            }
+            if let Some(bps) = up.buffer_min_rate_bytes_per_sec {
+                parts.push(if bps == 0 {
+                    "min_rate=off".to_string()
+                } else {
+                    format!("min_rate={bps}B/s")
+                });
+            }
+            if let Some(ms) = up.buffer_min_rate_window_ms {
+                parts.push(format!("rate_window={ms}ms"));
+            }
+            if let Some(ms) = up.buffer_total_timeout_ms {
+                parts.push(if ms == 0 {
+                    "max_total=off".to_string()
+                } else {
+                    format!("max_total={ms}ms")
+                });
+            }
+            notes.push(if parts.is_empty() {
+                "buffer_requests".to_string()
+            } else {
+                format!("buffer_requests({})", parts.join(", "))
+            });
         }
         let suffix = if notes.is_empty() {
             String::new()

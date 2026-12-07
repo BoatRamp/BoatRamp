@@ -255,7 +255,8 @@ pub fn render_set_local_gucs(gucs: &[(String, SqlValue)]) -> Option<(String, Vec
 /// ([`render_begin_with_gucs_pg`]); callers pass only host-controlled, validated inputs (the operator's
 /// fixed GUC names and host-resolved, path-segment-safe tenant/session ids that never legitimately
 /// contain `'` or `\`), never guest text — so this escaping is defense-in-depth over that invariant.
-fn pg_quote_literal(s: &str) -> String {
+/// Also reused by the typed [`crate::ddl`] builder to inline a scalar `DEFAULT` / RLS-GUC literal.
+pub(crate) fn pg_quote_literal(s: &str) -> String {
     format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
@@ -1652,6 +1653,78 @@ pub enum PreviewSqlMode {
     Shared,
 }
 
+/// A process-global registry of managed-DB **binding credential epochs** — a cheap,
+/// in-memory, per-`(project, binding)` generation counter that lets a serve process
+/// INVALIDATE its cached `sql` binding backends the instant a managed database is
+/// re-provisioned with a fresh credential, with no serve restart.
+///
+/// # Why it exists
+///
+/// A compute-backed managed `sql` binding resolves, per tenant, to a backend built with
+/// the binding's **sealed credential**, and the serve-process caches that backend for
+/// the process lifetime (the composite's per-tenant cache + the declared-DB resolver's
+/// positive cache both do). When an operator `db drop database`s a managed DB and
+/// re-provisions it under the same name, a BRAND-NEW credential is minted (the drop
+/// deleted the old sealed one). The cached backend still holds the OLD credential, so a
+/// running handler keeps failing auth until the serve is restarted (the only thing that
+/// rebuilt the cache) — the "stale cached sql binding credential" papercut.
+///
+/// # How it fixes it
+///
+/// The drop (the authoritative event that makes a cached credential stale — it deletes
+/// the sealed credential) [`bump`](Self::bump)s the `(project, name)` epoch. Each cache
+/// stamps the epoch it resolved at, and on every lookup compares it to the current epoch;
+/// a mismatch forces a rebuild, which re-resolves the (now fresh) credential and swaps
+/// the backend atomically under the cache's own lock — so a re-provision's new credential
+/// is picked up LIVE, on the next handler use, with no restart.
+///
+/// # Safety
+///
+/// The counter is **monotonic** and scoped to exactly one `(project, binding)`: a bump
+/// can only ever force a re-resolve of THAT binding, never serve a staler credential and
+/// never widen any authority. A missing entry reads as epoch `0` (the never-bumped
+/// steady state), so an un-dropped binding behaves exactly as before.
+#[derive(Debug, Default)]
+pub struct SqlBindingEpochs {
+    inner: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl SqlBindingEpochs {
+    /// The map key for a `(project, binding-name)` pair. Both are validated resource
+    /// identifiers (no `/`), so a plain `/` join is unambiguous.
+    fn key(project: &str, name: &str) -> String {
+        format!("{project}/{name}")
+    }
+
+    /// Bump (increment) the epoch for `(project, name)` and return the new value. Called
+    /// by the managed-DB drop paths when a binding's credential is deleted, so any cached
+    /// backend resolved at the prior epoch is invalidated on its next use.
+    pub fn bump(&self, project: &str, name: &str) -> u64 {
+        let mut guard = self.inner.lock().expect("sql-binding-epochs poisoned");
+        let slot = guard.entry(Self::key(project, name)).or_insert(0);
+        *slot += 1;
+        *slot
+    }
+
+    /// The current epoch for `(project, name)` — `0` when it was never bumped. A cache
+    /// records this at resolve time and rebuilds when it later disagrees.
+    pub fn epoch(&self, project: &str, name: &str) -> u64 {
+        let guard = self.inner.lock().expect("sql-binding-epochs poisoned");
+        guard.get(&Self::key(project, name)).copied().unwrap_or(0)
+    }
+}
+
+/// The process-global [`SqlBindingEpochs`]. A single shared instance so the managed-DB
+/// drop path (which deletes the credential) and the serve-process `sql` binding caches
+/// (which must re-resolve it) agree on the generation without any constructor wiring —
+/// the invalidation is inherently process-local, cross-cutting, and need not be durable
+/// or shared across nodes (each serve process caches its own backends).
+pub fn sql_binding_epochs() -> &'static SqlBindingEpochs {
+    static EPOCHS: std::sync::LazyLock<SqlBindingEpochs> =
+        std::sync::LazyLock::new(SqlBindingEpochs::default);
+    &EPOCHS
+}
+
 /// Resolves a site's named SQL databases to [`SqlBackend`]s — the seam the
 /// server's handler runtime uses to obtain a per-site database on demand
 /// (opening/caching it lazily). The concrete mapping (a libsql file per site,
@@ -2267,6 +2340,69 @@ pub trait ManagedDbDeclare: Send + Sync {
     /// tenancy is out of scope for the restart primitive (see `restart`'s docs): there is
     /// nothing meaningful to report pending in those cases.
     async fn restart_pending(&self, project: &str, name: &str) -> Result<bool, DeclareError>;
+
+    /// Hard-DROP managed database `name` in `project` — the `DELETE /api/databases/{name}` verb /
+    /// `boatramp db drop database`. **IRREVERSIBLE and immediate** (no soft-delete grace window —
+    /// unlike a project/site delete, which rename-asides a Shared-Postgres tenant for recovery):
+    /// the operator's explicit, confirmed teardown of a managed database, and the ONLY CLI recovery
+    /// path for one ORPHANED by a failed `project sync` or a pre-fix `project rm` (`db` was
+    /// read/ensure only, `rm` missed it, `sql` needs a live project).
+    ///
+    /// Resolves the SAME derived tenant DB/role as provisioning (through the merge point, so a
+    /// node-static OR a project-declared binding both resolve), scoped to THIS project: the physical
+    /// names derive from `(project, binding)`, NEVER an operator-supplied raw name, so it can only
+    /// ever drop this project's OWN managed database. It then immediately drops the database + role +
+    /// sealed credential (Shared) or the dedicated workload + its credential (Single). Idempotent —
+    /// dropping an already-absent database is a clean no-op (`IF EXISTS`-guarded DDL). `NotDeclared`
+    /// if `name` is neither a node-static binding nor a project declaration (re-apply the manifest to
+    /// re-bind a fully-purged orphan, then drop). The reserved `default` project's database is the
+    /// single-tenant install and is NEVER dropped (refused) — the catastrophic-drop guard.
+    async fn drop_database(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<DropDatabaseOutcome, DeclareError>;
+
+    /// Hard-DROP an **UNDECLARED ORPHAN** managed database by IDENTITY — the
+    /// `DELETE /api/databases/{name}?orphan=true` verb / `boatramp db drop database --orphan`. The
+    /// fail-safe recovery path for a managed database whose declaration is GONE (a prior failed
+    /// `project sync` or a `project rm` left the physical database + roles behind, but `db ls` shows
+    /// "no declared managed databases"), which [`drop_database`](Self::drop_database) cannot reach:
+    /// it `NotDeclared`s when neither a node-static binding nor a project declaration resolves — the
+    /// exact "no CLI path to reach it" case construens's v0.59.3 acceptance hit.
+    ///
+    /// **IRREVERSIBLE and immediate.** Hard-scoped STRUCTURALLY, not by a string check: when no
+    /// binding resolves, a MINIMAL managed Shared-Postgres/Project binding is reconstructed from
+    /// `(project, name)` and EVERY physical name (the database, its login + owner roles, the sealed
+    /// credentials) is DERIVED from `(project, name)` exactly as provisioning derived them — NEVER an
+    /// operator-supplied raw database name — so this can ONLY ever target THIS project's own derived
+    /// database within the node's managed derived-name namespace; an arbitrary / foreign / system
+    /// database name is unreachable by construction. Drops the database + its orphaned OWNER
+    /// (`…_owner`) + login role (best-effort on the roles — a role still owning other objects is left
+    /// intact) + the sealed credentials. Idempotent (`IF EXISTS`). The reserved `default` project is
+    /// refused (the catastrophic-drop guard). Scoped to Shared Postgres (the per-tenant-db orphan
+    /// shape); a declared binding, if one still resolves, is hard-dropped the same way.
+    async fn drop_orphan_database(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<DropDatabaseOutcome, DeclareError>;
+}
+
+/// The outcome of [`ManagedDbDeclare::drop_database`]: the derived PHYSICAL database name that was
+/// targeted for the (idempotent, `IF EXISTS`) drop — surfaced so the operator sees exactly which
+/// cluster database the derived, project-scoped name resolved to.
+#[derive(Debug, Clone)]
+pub struct DropDatabaseOutcome {
+    /// The derived physical database name the drop targeted (e.g. `appdb_<tenant-digest>` on Shared,
+    /// or the plain configured name inside the dedicated server on Single).
+    pub database: String,
+    /// Per-tenant derived roles (`_owner`/login) that the `--orphan` hard-drop deliberately LEFT
+    /// intact because they are SHARED with a still-live sibling binding (they own/are-granted on a
+    /// database OUTSIDE this orphan's own derived namespace) — force-clearing them would clobber the
+    /// live binding's objects. Empty on the normal path (no sharing, or the non-orphan drop). Surfaced
+    /// so an operator sees exactly which roles were preserved and why (DATA-LOSS-safety fail-safe).
+    pub retained_roles: Vec<String>,
 }
 
 /// The outcome of [`ManagedDbDeclare::restart`]: which server workload was restarted,
@@ -2878,5 +3014,50 @@ mod reserved_session_writes_tests {
         assert!(!rejected("SET @x = 1, @y = 2"));
         assert!(!rejected("SELECT 42 INTO @myvar"));
         assert!(!rejected("SELECT total INTO @t FROM orders WHERE id = $1"));
+    }
+}
+
+#[cfg(test)]
+mod sql_binding_epochs_tests {
+    use super::SqlBindingEpochs;
+
+    #[test]
+    fn unbumped_is_zero_and_bump_is_monotonic_and_scoped() {
+        let epochs = SqlBindingEpochs::default();
+        // A never-bumped binding reads as epoch 0 (the steady state a cache stamps at).
+        assert_eq!(epochs.epoch("acme", "app"), 0);
+
+        // Bump increments and returns the new value; the epoch read agrees.
+        assert_eq!(epochs.bump("acme", "app"), 1);
+        assert_eq!(epochs.epoch("acme", "app"), 1);
+        assert_eq!(epochs.bump("acme", "app"), 2);
+        assert_eq!(epochs.epoch("acme", "app"), 2);
+
+        // Scoped per (project, name): a different binding / project is untouched — a drop
+        // of one managed DB never invalidates another's cache.
+        assert_eq!(epochs.epoch("acme", "other"), 0);
+        assert_eq!(epochs.epoch("globex", "app"), 0);
+        epochs.bump("globex", "app");
+        assert_eq!(epochs.epoch("globex", "app"), 1);
+        assert_eq!(
+            epochs.epoch("acme", "app"),
+            2,
+            "sibling bump must not bleed over"
+        );
+    }
+
+    #[test]
+    fn project_and_name_do_not_collide_across_the_slash_boundary() {
+        // The `/` join must not let `(a, b/c)` and `(a/b, c)` alias — both project and
+        // name are `/`-free validated identifiers, so this can't happen in practice, but
+        // guard the key scheme anyway.
+        let epochs = SqlBindingEpochs::default();
+        epochs.bump("a", "app");
+        assert_eq!(epochs.epoch("a", "app"), 1);
+        assert_eq!(
+            epochs.epoch("a/app", ""),
+            0,
+            "a different (project, name) pair must be a distinct slot"
+        );
     }
 }

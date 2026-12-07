@@ -124,6 +124,91 @@ pub(crate) fn env_cmdline_fragment(env: &std::collections::BTreeMap<String, Stri
     format!(" boatramp.env={hex}")
 }
 
+/// The maximum length (bytes) of the ` boatramp.env=<hex>` cmdline fragment (U18).
+/// The x86_64 kernel `COMMAND_LINE_SIZE` is 2048 bytes (incl. the NUL) and the base
+/// cmdline + virtio-MMIO `device=` fragments already consume several hundred; cap the
+/// env fragment well under that (1024) so a large env fails FAST at launch with a
+/// clear error instead of being appended into an over-long cmdline the guest kernel
+/// silently truncates — a cryptic boot failure. (The guest-secret env ultimately
+/// wants an off-cmdline channel — MMDS/vsock — so it isn't world-readable in the
+/// guest's `/proc/cmdline` at all; this bound guards the interim cmdline path.)
+pub(crate) const MAX_ENV_CMDLINE_LEN: usize = 1024;
+
+/// Build the ` boatramp.env=<hex>` fragment and **reject** it if it exceeds
+/// [`MAX_ENV_CMDLINE_LEN`]. The embedded VMM launch path uses this (rather than the
+/// raw [`env_cmdline_fragment`]) so an over-large env surfaces as a clean launch
+/// error, not a silent guest boot failure.
+pub(crate) fn env_cmdline_fragment_bounded(
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    let frag = env_cmdline_fragment(env);
+    if frag.len() > MAX_ENV_CMDLINE_LEN {
+        return Err(format!(
+            "workload env is too large for the kernel cmdline: the `boatramp.env=` \
+             fragment is {} bytes (max {MAX_ENV_CMDLINE_LEN}); reduce the workload env \
+             or the assembled cmdline would exceed COMMAND_LINE_SIZE and the guest \
+             would fail to boot",
+            frag.len()
+        ));
+    }
+    Ok(frag)
+}
+
+/// Encode a workload's declared **ephemeral mounts** as a ` boatramp.tmpfs=<hex>`
+/// kernel-cmdline fragment the guest init (`vminit`) decodes and mounts: a per-workload,
+/// size-capped `tmpfs` at each declared path (the micro-VM analogue of the container
+/// backend's ephemeral tmpfs mounts). The payload is the hex of the NUL-joined
+/// `target\0size=<N>m\0…` pairs — a target followed by its `mount(2)` data option, so
+/// `vminit` passes the option verbatim with no integer formatting in freestanding C. Hex
+/// avoids cmdline quoting. Empty ⇒ empty string (no fragment).
+///
+/// The mount is best-effort in the guest (like the persistent-volume mounts there): the
+/// mount point must exist on the read-only root, so this targets a path already present in
+/// the image. The tmpfs is `nosuid,nodev` + the `size=` cap, so it is bounded and
+/// non-escalating — multi-tenant-safe inside the guest.
+pub(crate) fn tmpfs_cmdline_fragment(mounts: &[boatramp_types::compute::EphemeralMount]) -> String {
+    if mounts.is_empty() {
+        return String::new();
+    }
+    let mut blob = Vec::new();
+    for m in mounts {
+        blob.extend_from_slice(m.mount.as_bytes());
+        blob.push(0);
+        blob.extend_from_slice(format!("size={}m", m.size_mib.max(1)).as_bytes());
+        blob.push(0);
+    }
+    let mut hex = String::with_capacity(blob.len() * 2);
+    for b in blob {
+        hex.push(char::from_digit(u32::from(b >> 4), 16).unwrap());
+        hex.push(char::from_digit(u32::from(b & 0xf), 16).unwrap());
+    }
+    format!(" boatramp.tmpfs={hex}")
+}
+
+/// The maximum length (bytes) of the ` boatramp.tmpfs=<hex>` cmdline fragment. Shares the
+/// kernel `COMMAND_LINE_SIZE` budget with [`MAX_ENV_CMDLINE_LEN`]; cap it the same so a huge
+/// ephemeral-mount list fails FAST at launch with a clear error rather than silently
+/// overflowing the cmdline into a cryptic boot failure.
+pub(crate) const MAX_TMPFS_CMDLINE_LEN: usize = 1024;
+
+/// Build the ` boatramp.tmpfs=<hex>` fragment and **reject** it if it exceeds
+/// [`MAX_TMPFS_CMDLINE_LEN`]. The embedded VMM launch path uses this so an over-large mount
+/// list surfaces as a clean launch error, not a silent guest boot failure.
+pub(crate) fn tmpfs_cmdline_fragment_bounded(
+    mounts: &[boatramp_types::compute::EphemeralMount],
+) -> Result<String, String> {
+    let frag = tmpfs_cmdline_fragment(mounts);
+    if frag.len() > MAX_TMPFS_CMDLINE_LEN {
+        return Err(format!(
+            "workload ephemeral mounts are too large for the kernel cmdline: the \
+             `boatramp.tmpfs=` fragment is {} bytes (max {MAX_TMPFS_CMDLINE_LEN}); reduce the \
+             number or path length of ephemeral mounts",
+            frag.len()
+        ));
+    }
+    Ok(frag)
+}
+
 /// The conventional gateway for a `/24`: the `.1` of the guest's network.
 fn gateway_ip(guest_ip: &str) -> String {
     match guest_ip.rsplit_once('.') {
@@ -140,11 +225,12 @@ impl FcMachine {
     /// or a sane default that brings up the guest IP.
     pub fn from_spec(spec: &ComputeSpec, resources: &MachineResources) -> Self {
         let boot_args = format!(
-            "{}{}",
+            "{}{}{}",
             spec.kernel_cmdline
                 .clone()
                 .unwrap_or_else(|| default_cmdline(&resources.guest_ip)),
             env_cmdline_fragment(&spec.env),
+            tmpfs_cmdline_fragment(&spec.ephemeral_mounts),
         );
         Self {
             boot_source: BootSource {
@@ -187,33 +273,14 @@ impl FcMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boatramp_types::compute::{RestartPolicy, RootSource};
+    use boatramp_types::compute::RootSource;
     use std::collections::BTreeMap;
 
     fn spec() -> ComputeSpec {
-        ComputeSpec {
-            version: 1,
-            root: RootSource::Rootfs("r".repeat(64)),
-            kernel: "k".repeat(64),
-            kernel_cmdline: None,
-            vcpus: 2,
-            mem_mib: 512,
-            entrypoint: vec!["/app".into()],
-            env: BTreeMap::new(),
-            port: 8080,
-            restart: RestartPolicy::Always,
-            startup_grace_secs: 30,
-            scale_to_zero: false,
-            volumes: vec![],
-            writable_root: false,
-            cap_add: Vec::new(),
-            user: None,
-            isolation: boatramp_types::compute::IsolationRequirement::Trusted,
-            prefer_backend: None,
-            pull_secret: None,
-            bindings: vec![],
-            post_launch: vec![],
-        }
+        ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 2, 512, 8080)
+            .kernel("k".repeat(64))
+            .entrypoint(vec!["/app".into()])
+            .build()
     }
 
     fn resources() -> MachineResources {
@@ -271,6 +338,69 @@ mod tests {
             FcMachine::from_spec(&s, &resources()).boot_source.boot_args,
             "base boatramp.env=4b3d7600"
         );
+    }
+
+    #[test]
+    fn env_cmdline_fragment_is_length_bounded() {
+        // A modest env is accepted and byte-identical to the raw fragment.
+        let small = BTreeMap::from([("K".to_string(), "v".to_string())]);
+        assert_eq!(
+            env_cmdline_fragment_bounded(&small).unwrap(),
+            env_cmdline_fragment(&small)
+        );
+        // An env whose hex fragment would blow past MAX_ENV_CMDLINE_LEN is REFUSED
+        // (fail fast) rather than silently overflowing COMMAND_LINE_SIZE at boot.
+        let big = BTreeMap::from([("BIG".to_string(), "x".repeat(MAX_ENV_CMDLINE_LEN))]);
+        assert!(env_cmdline_fragment(&big).len() > MAX_ENV_CMDLINE_LEN);
+        assert!(env_cmdline_fragment_bounded(&big).is_err());
+    }
+
+    #[test]
+    fn ephemeral_mounts_append_a_tmpfs_cmdline_fragment() {
+        use boatramp_types::compute::EphemeralMount;
+        // Empty ⇒ no fragment (the cmdline is unchanged / byte-identical to before).
+        assert_eq!(tmpfs_cmdline_fragment(&[]), "");
+        let mut s = spec();
+        s.kernel_cmdline = Some("base".into());
+        assert_eq!(
+            FcMachine::from_spec(&s, &resources()).boot_source.boot_args,
+            "base"
+        );
+
+        // `/x\0size=8m\0` ⇒ the init decodes back to a mount of `tmpfs` at `/x` with `size=8m`.
+        s.ephemeral_mounts = vec![EphemeralMount::new("/x", 8)];
+        let args = FcMachine::from_spec(&s, &resources()).boot_source.boot_args;
+        let expect_hex = {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(b"/x");
+            blob.push(0);
+            blob.extend_from_slice(b"size=8m");
+            blob.push(0);
+            blob.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(args, format!("base boatramp.tmpfs={expect_hex}"));
+
+        // Both env + tmpfs fragments coexist on the cmdline.
+        s.env = BTreeMap::from([("K".to_string(), "v".to_string())]);
+        let args2 = FcMachine::from_spec(&s, &resources()).boot_source.boot_args;
+        assert!(args2.contains("boatramp.env="));
+        assert!(args2.contains("boatramp.tmpfs="));
+    }
+
+    #[test]
+    fn tmpfs_cmdline_fragment_is_length_bounded() {
+        use boatramp_types::compute::EphemeralMount;
+        let small = [EphemeralMount::new("/cache", 64)];
+        assert_eq!(
+            tmpfs_cmdline_fragment_bounded(&small).unwrap(),
+            tmpfs_cmdline_fragment(&small)
+        );
+        // A mount list whose hex fragment blows past the cap is REFUSED (fail fast).
+        let big: Vec<EphemeralMount> = (0..200)
+            .map(|i| EphemeralMount::new(format!("/scratch/long/path/number/{i}"), 8))
+            .collect();
+        assert!(tmpfs_cmdline_fragment(&big).len() > MAX_TMPFS_CMDLINE_LEN);
+        assert!(tmpfs_cmdline_fragment_bounded(&big).is_err());
     }
 
     #[test]

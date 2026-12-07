@@ -156,11 +156,31 @@ The target first fetches a cheap **manifest** from the source (`clone/manifest`)
 source project's blob objects plus the non-blob member paths (managed-DB dumps, the KV slice), never
 a body read, so it stays cheap even at tens of GB. It diffs that list against its **own
 content-addressed store**, then asks the source (`clone/stream`) to stream **only the members it is
-missing**. Blobs flow **bucket → bucket**. An interrupted clone is **resumable**: a re-run re-diffs
+missing**. Blobs flow **bucket → bucket**. An interrupted clone is **resumable**: a re-issue re-diffs
 and transfers only what is still missing, not the whole project again. Each member is restored
 through the same **atomic shadow-restore** path a bundle import uses (a managed dedicated DB restores
 into a shadow and swaps in only after it verifies), so a failed clone leaves the live target
 untouched.
+
+**A severed long transfer now resumes automatically.** A multi-GB clone rides one long-held,
+near-idle HTTP response (the bulk bytes move on a separate dest→source pull, so only a periodic
+progress heartbeat flows on the operator's connection), which an edge or a transient reset can
+sever mid-wait. The client no longer treats a mid-stream body error, a clean truncation before the
+terminal report, or a transient `502`/`503`/`504` as fatal: it **re-issues the identical idempotent
+request and converges**, backing off `1s → 30s`, and gives up only after **6 consecutive**
+interruptions that made no forward progress (a transfer that keeps progressing resumes
+indefinitely). A terminal server error, a malformed stream, or a non-transient refusal is still
+surfaced at once. So a long clone that previously died with `error decoding response body` now rides
+through a dropped connection without operator intervention; you no longer need to re-run it by hand.
+
+> **Deliberate concurrent-import overlap.** The server's apply import is a detached task that keeps
+> running after the client disconnects, so an auto-resume may **briefly overlap** the still-finishing
+> first import. This is safe and converges — blob puts are idempotent. For a **managed-DB** member it
+> is a narrow shadow-swap overlap: a populated `<live>__old_<suffix>` database may be left **aside**
+> after the swap. It is harmless and reclaimed by the next
+> [`project sync`](./project-sync.md#self-heal-a-prior-failed-managed-db-sync) self-heal; to clear it
+> by hand, use `boatramp db drop database <name> --orphan -y` (see
+> [Declare a managed database](./managed-databases.md)).
 
 ### Authorization and tenancy
 
@@ -313,10 +333,13 @@ to write — an older-format bundle stays byte-identical to what a prior release
 
 ## Managed-database restore is atomic
 
-Restoring a **full** export of a **managed, dedicated (single-tenant)** Postgres, MySQL, or libsql
-database is atomic: the dump is applied into a **shadow** — a not-yet-live database — verified,
-and only then **swapped in** (a Postgres/MySQL database rename, or a libsql file rename) in place
-of the live one. Any failure along the way — a checksum mismatch, a truncated stream, a restore
+Restoring a **managed** Postgres, MySQL, or libsql database is atomic: the dump is applied into a
+**shadow** — a not-yet-live database — verified, and only then **swapped in** (a Postgres/MySQL
+database rename, or a libsql file rename) in place of the live one. A **dedicated (single-tenant)**
+server restores via a chunked streamed dump → shadow; a **Shared-tenant** server — Postgres
+**or MySQL** — restores the same way via a sidecar shadow+swap into the tenant's
+freshly-provisioned database.
+Any failure along the way — a checksum mismatch, a truncated stream, a restore
 error, a disconnect — tears the shadow down and leaves the live database completely untouched;
 nothing is ever half-restored. (The swap itself is per-member atomic, not whole-bundle atomic: if a
 bundle has several managed databases, a later member failing does not roll back an earlier member
@@ -359,27 +382,40 @@ fails the restore. Add exactly the extensions you intend to use — this is the 
 operator-controlled gate [Declare a managed database](./managed-databases.md) and schema
 migrations use, so widening it here widens it everywhere.
 
-### Two restore scenarios that are currently refused
+### Managed restore: what is covered, and what is refused
 
-**Data-only (or shared-tenant) import into a managed database is refused.** The atomic,
-non-superuser shadow-restore path above exists only for a **full** bundle restored into a
-**dedicated (single-tenant)** managed database. A **data-only** import, or a **full** import
-into a **shared**-tenant managed database, cannot use that path yet — and applying either
-directly against the live database would mean connecting as the binding's own (superuser-grade)
-credential, reopening exactly the RCE risk the shadow-restore path exists to close. So both are
-refused outright, with an error like:
+The atomic, non-superuser shadow-restore path above covers a **managed Postgres or MySQL of
+either tenancy** (dedicated via the chunked shadow, Shared-tenant via the sidecar shadow+swap) and
+a **managed libsql**. The one case a managed target still **cannot** take, refused fail-closed:
+
+**A data-only (`--clone-data-only`) restore of a managed binding is refused.** A data-only dump is
+an **overlay** onto the target's existing live schema — there is no atomic shadow for an overlay,
+so applying it would connect as the binding's own (superuser-grade, on a managed co-located server)
+credential, reopening exactly the RCE risk the shadow-restore path exists to close. It is refused
+outright, with an error like:
 
 ```
-import refused: a MANAGED pg database ("app") can only be restored via the atomic chunked
-shadow path (a FULL, dedicated/Single bundle). A data-only or Shared sidecar restore would
-apply the untrusted dump as the bootstrap superuser (RCE risk); a least-privilege sidecar
-apply is a pending follow-up. Re-export as a FULL dedicated bundle, or import into an
-external (bring-your-own-URL) binding.
+import refused: a data-only restore of MANAGED pg database ("app") is not supported — it
+would overlay the untrusted dump onto the live schema as the bootstrap superuser (RCE risk),
+with no atomic shadow+swap; a least-privilege data-only/overlay apply is a pending follow-up.
+Re-export as a FULL bundle, or import into an external (bring-your-own-URL) binding.
 ```
 
-If you hit this: re-export with `--full` against a dedicated-tenant target, or restore into an
-**external** (bring-your-own-URL) database binding instead — see the next point. A
-least-privilege path for data-only/shared-tenant restore is a planned follow-up, not yet shipped.
+A managed **MySQL** target is covered for **either tenancy** (a dedicated/single server via the
+chunked shadow, a Shared-tenant server via the sidecar shadow+swap, mirroring Postgres), carrying
+its tables along with its **triggers, stored routines (procedures + functions), scheduled events,
+and views** — each object's `DEFINER` re-pointed to the destination tenant's own database-scoped
+role (so a carried object runs with that tenant's own grants, never a server superuser or another
+tenant). A genuine `Overlay` (`--clone-data-only`) into a managed MySQL is refused with the same
+error as Postgres above (the RCE guard).
+
+If you hit the managed-overlay refusal: re-export with `--full` into a managed target, or restore
+into an **external** (bring-your-own-URL) database binding instead (next point). To replicate a
+managed Postgres **or MySQL** project's **data** (either tenancy) into another environment *without*
+the control-plane slice, use [`project sync`](./project-sync.md) — it rides this same safe
+shadow+swap path (no `--force` full-bundle clone needed) and its dry-run preflight flags any
+non-restorable member up front. A least-privilege data-only/overlay apply is a planned follow-up,
+not yet shipped.
 
 **An external (bring-your-own-URL) database binding is unaffected by any of this.** Only a
 boatramp-*managed*, co-located database goes through the shadow-restore machinery (and its

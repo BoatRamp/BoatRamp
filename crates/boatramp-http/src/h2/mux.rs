@@ -16,14 +16,18 @@
 //! reader and encode in the writer — HTTP/2 uses independent compression contexts
 //! per direction, so these are two separate, unsynchronized tables.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Notify;
-use tokio_stream::StreamExt as _;
+use tokio::sync::{Notify, mpsc};
+use tokio_stream::{Stream, StreamExt as _};
 
 use crate::h2::CLIENT_PREFACE;
 use crate::h2::error::{ErrorCode, H2Error};
@@ -32,14 +36,16 @@ use crate::h2::hpack::Hpack;
 use crate::h2::http::{self, Handler, Response};
 use crate::h2::settings::{self, Settings};
 use crate::h2::stream::StreamState;
+use crate::shutdown::GracefulShutdown;
 
 const OUR_MAX_FRAME_SIZE: u32 = settings::DEFAULT_MAX_FRAME_SIZE;
 /// Cap on a single emitted DATA frame (keeps batches bounded; well above the usual
 /// 16 KiB negotiated max-frame).
 const MAX_OUT_FRAME: usize = 128 * 1024;
-/// Bound on a single request's accumulated header block (HEADERS + CONTINUATION), to
-/// cap memory against a CONTINUATION flood (CVE-2024-27316).
-const MAX_HEADER_BLOCK: usize = 64 * 1024;
+/// Default bound on a single request's accumulated header block (HEADERS + CONTINUATION),
+/// to cap memory against a CONTINUATION flood (CVE-2024-27316). Overridable per connection
+/// via [`MuxConfig::max_header_block`].
+pub const MAX_HEADER_BLOCK: usize = 64 * 1024;
 /// Bound on CONTINUATION frames per header block, to cap CPU against a flood of
 /// *empty* CONTINUATION frames (which add no bytes but force frame parsing).
 const MAX_CONTINUATION_FRAMES: u32 = 64;
@@ -53,11 +59,20 @@ const RAPID_RESET_MIN: u64 = 100;
 /// memory and a further mitigation for stream-concurrency floods (CVE-2023-44487).
 /// 256 is well above any legitimate multiplexing need; the (limit + 1)th concurrent
 /// stream is refused with `RST_STREAM(REFUSED_STREAM)`, which a client may retry on a
-/// new connection. Matches the cap the previous hyper serving path advertised.
-const MAX_CONCURRENT_STREAMS: u32 = 256;
+/// new connection. Matches the cap the previous hyper serving path advertised. Overridable
+/// per connection via [`MuxConfig::max_concurrent_streams`].
+pub const MAX_CONCURRENT_STREAMS: u32 = 256;
 /// Soft target for one batched socket write: keep draining ready streams into the
 /// buffer until it reaches this, then write and start a fresh batch.
 const WRITE_BATCH_TARGET: usize = 64 * 1024;
+/// Depth of a dispatched request's **bounded** body channel — the reader hands each DATA
+/// frame's payload into it and parks on a full channel, so a handler that stops draining
+/// its request body stops the reader from buffering the upload without limit. Mirrors the
+/// h1 body pump's `mpsc::channel(4)`. Paired with consume-gated receive flow control (the
+/// per-stream `WINDOW_UPDATE` is withheld until the handler takes a chunk — see the DATA
+/// path in [`dispatch`]) so a well-behaved uploader is throttled at the protocol level
+/// (its stream window closes) before the reader ever has to park.
+const REQ_BODY_CHANNEL_DEPTH: usize = 4;
 /// A streaming producer stops pulling its source once this many response bytes are
 /// queued-but-unsent for its stream (the writer is behind — usually a flow-control
 /// window the slow client hasn't opened). Bounds per-stream memory regardless of body
@@ -87,7 +102,40 @@ fn env_kb(name: &str, default_kb: usize) -> usize {
 /// before giving up and letting the socket drop. Bounds a graceful close against a
 /// peer that never closes its side; a well-behaved peer closes as soon as it sees
 /// our GOAWAY/FIN, so this rarely elapses.
-const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-connection tuning for the concurrent HTTP/2 mux driver. Every field defaults to the
+/// value the driver historically hardcoded, so [`MuxConfig::default`] reproduces the old
+/// behavior exactly and existing callers are unaffected; the unified dispatcher
+/// ([`crate::Config`]) threads its own values through here.
+#[derive(Clone, Copy, Debug)]
+pub struct MuxConfig {
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS` advertised and enforced — the (limit + 1)th
+    /// concurrent stream is `RST_STREAM(REFUSED_STREAM)`'d (default
+    /// [`MAX_CONCURRENT_STREAMS`] = 256).
+    pub max_concurrent_streams: u32,
+    /// Cap on a single request's accumulated header block (HEADERS + CONTINUATION), a
+    /// CONTINUATION-flood guard (default [`MAX_HEADER_BLOCK`] = 64 KiB).
+    pub max_header_block: usize,
+    /// Optional idle timeout: when the connection has no open streams and no running
+    /// handlers, how long to wait for the next frame before a graceful `GOAWAY` + close.
+    /// `None` (default) waits indefinitely — the historical behavior.
+    pub idle_timeout: Option<Duration>,
+    /// Optional cap on a single request's buffered body; a body that exceeds it resets the
+    /// stream with `ENHANCE_YOUR_CALM`. `None` (default) is unbounded.
+    pub body_limit: Option<u64>,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: MAX_CONCURRENT_STREAMS,
+            max_header_block: MAX_HEADER_BLOCK,
+            idle_timeout: None,
+            body_limit: None,
+        }
+    }
+}
 
 /// A response frame a handler has produced, awaiting the writer + flow control.
 enum OutFrame {
@@ -118,6 +166,14 @@ struct MuxStream {
     /// Woken by the writer when `unsent` falls below the low-water mark, to resume a
     /// producer parked on backpressure.
     drain: Arc<Notify>,
+    /// **Receive-side** flow control for this stream's request body: bytes of request DATA
+    /// handed toward the handler's body channel but not yet returned to the peer with a
+    /// stream-level `WINDOW_UPDATE`. The handler's body reader releases these as it consumes
+    /// each chunk (consume-driven replenishment — see [`ConsumeGatedBody`]); a non-draining
+    /// handler stops releasing, so the peer's stream window closes and the uploader is
+    /// backpressured at the protocol level. The reader flushes the remainder ([`drain_recv_window`])
+    /// if the handler abandons the body, so an abandoned upload can still drain to its end.
+    recv_unreleased: u32,
 }
 
 impl MuxStream {
@@ -130,6 +186,7 @@ impl MuxStream {
             reset: false,
             unsent: 0,
             drain: Arc::new(Notify::new()),
+            recv_unreleased: 0,
         }
     }
 }
@@ -151,6 +208,14 @@ struct Shared {
     /// Streams opened + streams reset by the peer, for Rapid Reset detection.
     opened: u64,
     resets: u64,
+    /// A graceful shutdown has been triggered: a `GOAWAY` was queued and new streams above
+    /// `goaway_last` are refused so in-flight work can drain.
+    shutting_down: bool,
+    /// The highest client stream id opened so far — the `GOAWAY` last-stream-id captured at
+    /// shutdown, so streams ≤ it still complete and streams above it are refused.
+    last_opened: u32,
+    /// Snapshot of `last_opened` taken when the graceful shutdown was triggered.
+    goaway_last: u32,
 }
 
 impl Shared {
@@ -170,8 +235,28 @@ impl Shared {
 
 type Conn = Arc<Mutex<Shared>>;
 
-/// Serve one HTTP/2 connection with the concurrent multiplexed driver.
+/// Serve one HTTP/2 connection with the concurrent multiplexed driver and default
+/// [`MuxConfig`] (no idle timeout, no body limit — the historical behavior).
 pub async fn serve_connection_mux<IO, H>(io: IO, handler: H) -> std::io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    H: Handler,
+{
+    serve_connection_mux_with(io, handler, MuxConfig::default(), None).await
+}
+
+/// Serve one HTTP/2 connection with explicit [`MuxConfig`] limits and an optional
+/// [`GracefulShutdown`] signal. When the signal is triggered, the driver emits a `GOAWAY`
+/// (last-stream-id = the highest stream it has accepted) and lets its in-flight handlers
+/// finish; streams opened after the `GOAWAY` are refused with `REFUSED_STREAM`. The
+/// connection then closes once the peer closes its side (the caller imposes any hard
+/// deadline by dropping this future — see [`GracefulShutdown`]).
+pub async fn serve_connection_mux_with<IO, H>(
+    io: IO,
+    handler: H,
+    config: MuxConfig,
+    shutdown: Option<GracefulShutdown>,
+) -> std::io::Result<()>
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     H: Handler,
@@ -187,24 +272,64 @@ where
         reader_done: false,
         opened: 0,
         resets: 0,
+        shutting_down: false,
+        last_opened: 0,
+        goaway_last: 0,
     }));
     let notify = Arc::new(Notify::new());
     let handler = Arc::new(handler);
 
-    let reader = reader_loop(rd, shared.clone(), notify.clone(), handler);
+    let reader = reader_loop(rd, shared.clone(), notify.clone(), handler, config);
     let writer = writer_loop(wr, shared.clone(), notify.clone());
-    let (_r, w) = tokio::join!(reader, writer);
-    w
+
+    match shutdown {
+        // No graceful-shutdown handle: run the reader + writer exactly as before.
+        None => {
+            let (_r, w) = tokio::join!(reader, writer);
+            w
+        }
+        // A handle is present: race a watcher that, on trigger, queues the GOAWAY and marks
+        // the connection shutting-down. The watcher parks forever after acting, so the
+        // `select!` is resolved by the serve join (the connection draining), and the watcher
+        // is then dropped — no leaked task, and no graceful path when the handle never fires.
+        Some(sd) => {
+            let watch_shared = shared.clone();
+            let watch_notify = notify.clone();
+            let watcher = async move {
+                sd.watch().await;
+                let last = {
+                    let mut s = watch_shared.lock().unwrap();
+                    s.shutting_down = true;
+                    s.goaway_last = s.last_opened;
+                    s.last_opened
+                };
+                push_ctrl(&watch_shared, &watch_notify, |out| {
+                    out.extend_from_slice(&frame::goaway(last, ErrorCode::NoError, &[]));
+                });
+                std::future::pending::<()>().await;
+            };
+            let serve = async { tokio::join!(reader, writer).1 };
+            tokio::select! {
+                w = serve => w,
+                _ = watcher => unreachable!("watcher parks forever after queuing GOAWAY"),
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ reader ----
 
-async fn reader_loop<R, H>(mut rd: R, shared: Conn, notify: Arc<Notify>, handler: Arc<H>)
-where
+async fn reader_loop<R, H>(
+    mut rd: R,
+    shared: Conn,
+    notify: Arc<Notify>,
+    handler: Arc<H>,
+    config: MuxConfig,
+) where
     R: AsyncRead + Unpin,
     H: Handler,
 {
-    let _ = read_and_dispatch(&mut rd, &shared, &notify, &handler).await;
+    let _ = read_and_dispatch(&mut rd, &shared, &notify, &handler, config).await;
     {
         let mut s = shared.lock().unwrap();
         s.reader_done = true;
@@ -247,7 +372,13 @@ where
     .await;
 }
 
-/// Per-request reader-local state accumulated between HEADERS and END_STREAM.
+/// Per-request reader-local state accumulated across a stream's frames.
+///
+/// The request is **dispatched to the handler as soon as its HEADERS are complete** (not
+/// at END_STREAM): a request that carries a body hands the handler a streaming
+/// [`ReqBody`](crate::ReqBody) whose chunks the reader feeds in from DATA frames as they
+/// arrive, so a large h2 upload streams straight through to the handler (a reverse proxy)
+/// without ever being buffered whole — mirroring the h1 loop's body pump.
 #[derive(Default)]
 struct ReaderState {
     /// In-progress header block awaiting END_HEADERS (HEADERS + CONTINUATION).
@@ -258,10 +389,168 @@ struct ReaderState {
     /// CONTINUATION frames seen for the current header block (flood guard).
     continuation_count: u32,
     last_client_id: u32,
-    /// Header-complete requests awaiting their body's END_STREAM.
-    requests: HashMap<u32, http::Request>,
-    bodies: HashMap<u32, Vec<u8>>,
+    /// Per-stream declared `content-length` (validated against the DATA total, §8.1.2.6).
     content_len: HashMap<u32, Option<u64>>,
+    /// Per-stream running total of received DATA bytes — checked against `body_limit` and
+    /// the declared `content-length`.
+    received: HashMap<u32, u64>,
+    /// The open request-body sink of a dispatched streaming request: the reader pushes each
+    /// DATA chunk into its **bounded** channel (parking on a full channel — backpressure),
+    /// and dropping the sender ends the handler's body stream. Present from a stream's first
+    /// (non-END_STREAM) HEADERS until its body ends (END_STREAM / trailers) or the stream is
+    /// reset. A clean end drops the sink; an abnormal end ([`fail_body`]) first sets the
+    /// sink's truncation flag so the handler sees a `BodyError` rather than a clean short read.
+    body_tx: HashMap<u32, BodySink>,
+    /// Streams whose request has already been dispatched to the handler, so a later header
+    /// block on the same stream is trailers (§8.1.2.3), not a fresh request. Only streams
+    /// with an open body are tracked here (a bodyless request can take no trailers), and an
+    /// entry is cleared when the body ends or the stream resets, so it stays bounded.
+    dispatched: HashSet<u32>,
+    /// The connection's configured limits, threaded through dispatch (header-block size,
+    /// concurrent-stream cap, request-body cap).
+    max_header_block: usize,
+    max_concurrent_streams: u32,
+    body_limit: Option<u64>,
+}
+
+/// The reader's half of a dispatched request's streaming body.
+///
+/// Chunks flow through a **bounded** channel (`tx`); the reader parks on a full channel, so
+/// a non-draining handler cannot make it buffer the upload without limit. The channel
+/// carries plain `Bytes`: whether the body ended *cleanly* (sender dropped → the handler's
+/// stream yields `None`) or was *truncated* (RST, a malformed content-length, or connection
+/// teardown) is signalled out of band by `truncated`, set before the sender is dropped. This
+/// keeps the "never a clean short read" property independent of channel capacity — an
+/// in-band error marker could not be delivered into an already-full bounded channel, but a
+/// flag always can.
+struct BodySink {
+    tx: mpsc::Sender<Bytes>,
+    truncated: Arc<AtomicBool>,
+}
+
+impl BodySink {
+    /// Mark the body as truncated so the handler's reader surfaces a [`http::BodyError`]
+    /// instead of a clean end once the channel closes. Idempotent; the sender is dropped by
+    /// the caller (removing the sink from [`ReaderState::body_tx`]).
+    fn truncate(&self) {
+        self.truncated.store(true, Ordering::Release);
+    }
+}
+
+/// The handler-facing half of a streaming request body: a bounded-channel receiver that
+/// **drives consume-gated receive flow control**. Each chunk it hands to the handler
+/// releases that chunk's bytes of the stream's receive window back to the peer (a
+/// stream-level `WINDOW_UPDATE`), so the window reopens exactly as fast as the handler
+/// drains it — a legitimate large upload flows continuously, while a handler that stops
+/// reading stops the window and backpressures the uploader. On channel close it yields a
+/// final [`http::BodyError`] iff the body was truncated (see [`BodySink`]).
+///
+/// It also drives `Expect: 100-continue` the way Go's `net/http2` server does — **lazily**:
+/// the interim `100 (Continue)` is emitted on the handler's **first body read**, not eagerly
+/// when the request HEADERS arrive. A reverse-proxy handler's forward leg reads this body to
+/// stream the upload upstream, and that first read is exactly the point the client (which is
+/// withholding its DATA until it sees the `100`) must be told to proceed. Without this the
+/// handler blocks on a read that never completes — 0 body bytes, nothing forwarded upstream,
+/// the client times out and retries forever (the git-lfs-over-h2 deadlock). The `100` is a
+/// genuine INTERIM response (a `:status 100` HEADERS with NO END_STREAM — see
+/// [`emit_continue`]); the handler's real final response is emitted afterward on the same
+/// stream and is unaffected. A client that did not wait and sent its DATA anyway simply gets
+/// a (harmless) late `100` and its already-buffered chunk on this same poll.
+struct ConsumeGatedBody {
+    rx: mpsc::Receiver<Bytes>,
+    truncated: Arc<AtomicBool>,
+    shared: Conn,
+    notify: Arc<Notify>,
+    sid: u32,
+    /// Set once the truncation `BodyError` has been yielded, so the stream then ends.
+    errored: bool,
+    /// The request carried `Expect: 100-continue` and the interim `100` has not been sent
+    /// yet. Emitted (and cleared) on the first `poll_next` — the lazy, Go-aligned trigger.
+    needs_continue: bool,
+}
+
+impl Stream for ConsumeGatedBody {
+    type Item = Result<Bytes, http::BodyError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.errored {
+            return Poll::Ready(None);
+        }
+        // `Expect: 100-continue`, resolved lazily: the handler is reading the body for the
+        // first time, so tell the client to send it (RFC 9110 §10.1.1). Sent once; a client
+        // that didn't wait and already streamed its DATA gets a late — and harmless — `100`,
+        // then its buffered chunk from `rx` on this very poll. Mirrors Go's
+        // `net/http2` `requestBody.Read` → `write100ContinueHeaders`.
+        if self.needs_continue {
+            self.needs_continue = false;
+            emit_continue(&self.shared, &self.notify, self.sid);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => {
+                // The handler is taking this chunk: return its bytes to the peer's stream
+                // window now (consume-driven replenishment).
+                let n = chunk.len() as u32;
+                release_recv_window(&self.shared, &self.notify, self.sid, n);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(None) => {
+                // Channel closed. A truncated body surfaces as one BodyError, never a clean
+                // end that a reverse-proxy handler would forward upstream as complete.
+                if self.truncated.load(Ordering::Acquire) {
+                    self.errored = true;
+                    Poll::Ready(Some(Err(http::BodyError)))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Outcome of reading the next frame header (see [`next_frame_header`]).
+enum FrameRead {
+    /// A full frame header was read into the buffer.
+    Ok,
+    /// The peer closed or the read errored.
+    Closed,
+    /// The connection sat idle (no streams, no handlers) past the idle timeout.
+    Idle,
+}
+
+/// Read the next 9-byte frame header, bounding the wait by `idle_timeout` **only** while the
+/// connection is idle (no open streams and no running handlers — a keep-alive connection
+/// between requests). During active work the read is unbounded, so a long server-streamed
+/// response is never cut off; `None` leaves it unbounded always (the historical behavior).
+async fn next_frame_header<R>(
+    rd: &mut R,
+    shared: &Conn,
+    idle_timeout: Option<Duration>,
+    hdr: &mut [u8; frame::FRAME_HEADER_LEN],
+) -> FrameRead
+where
+    R: AsyncRead + Unpin,
+{
+    let idle_bound = match idle_timeout {
+        Some(t) => {
+            let s = shared.lock().unwrap();
+            (s.active_handlers == 0 && s.streams.is_empty()).then_some(t)
+        }
+        None => None,
+    };
+    match idle_bound {
+        // Not cancel-safe, but on a timeout we close the connection, so a partially-read
+        // header is discarded with it.
+        Some(t) => match tokio::time::timeout(t, rd.read_exact(&mut hdr[..])).await {
+            Ok(Ok(_)) => FrameRead::Ok,
+            Ok(Err(_)) => FrameRead::Closed,
+            Err(_) => FrameRead::Idle,
+        },
+        None => match rd.read_exact(&mut hdr[..]).await {
+            Ok(_) => FrameRead::Ok,
+            Err(_) => FrameRead::Closed,
+        },
+    }
 }
 
 async fn read_and_dispatch<R, H>(
@@ -269,6 +558,7 @@ async fn read_and_dispatch<R, H>(
     shared: &Conn,
     notify: &Arc<Notify>,
     handler: &Arc<H>,
+    config: MuxConfig,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -279,49 +569,69 @@ where
     if preface != CLIENT_PREFACE {
         return Ok(());
     }
-    // Our initial SETTINGS: advertise the concurrent-stream cap (§5.1.2); the rest
-    // stay at their spec defaults.
+    // Our initial SETTINGS: advertise the configured concurrent-stream cap (§5.1.2); the
+    // rest stay at their spec defaults.
     push_ctrl(shared, notify, |out| {
         let mut payload = Vec::with_capacity(6);
         payload.extend_from_slice(&0x3u16.to_be_bytes()); // SETTINGS_MAX_CONCURRENT_STREAMS
-        payload.extend_from_slice(&MAX_CONCURRENT_STREAMS.to_be_bytes());
+        payload.extend_from_slice(&config.max_concurrent_streams.to_be_bytes());
         frame::write_frame(out, FrameType::Settings, 0, 0, &payload);
     });
 
     let mut hpack = Hpack::new();
-    let mut rs = ReaderState::default();
+    let mut rs = ReaderState {
+        max_header_block: config.max_header_block,
+        max_concurrent_streams: config.max_concurrent_streams,
+        body_limit: config.body_limit,
+        ..ReaderState::default()
+    };
 
     loop {
         let mut hdr = [0u8; frame::FRAME_HEADER_LEN];
-        if rd.read_exact(&mut hdr).await.is_err() {
-            return Ok(()); // client closed
+        // Bound an idle keep-alive wait (no open streams, no running handlers) by the
+        // configured idle timeout, if any. During active work the read is never bounded, so
+        // a long-running streamed response is unaffected. `None` leaves the read unbounded —
+        // the historical behavior.
+        match next_frame_header(rd, shared, config.idle_timeout, &mut hdr).await {
+            FrameRead::Ok => {}
+            FrameRead::Closed => break, // client closed
+            FrameRead::Idle => {
+                // Idle past the timeout: tell the peer with a GOAWAY and close cleanly.
+                goaway(shared, notify, rs.last_client_id, ErrorCode::NoError);
+                break;
+            }
         }
         let header = FrameHeader::parse(&hdr);
         if header.length > OUR_MAX_FRAME_SIZE {
             goaway(shared, notify, rs.last_client_id, ErrorCode::FrameSizeError);
-            return Ok(());
+            break;
         }
         let mut payload = vec![0u8; header.length as usize];
         if header.length > 0 && rd.read_exact(&mut payload).await.is_err() {
-            return Ok(());
+            break;
         }
         if rs.expecting_continuation
             && (header.kind != FrameType::Continuation || header.stream_id != rs.header_sid)
         {
             goaway(shared, notify, rs.last_client_id, ErrorCode::ProtocolError);
-            return Ok(());
+            break;
         }
 
         match dispatch(
             shared, notify, handler, &mut hpack, &mut rs, header, payload,
-        ) {
+        )
+        .await
+        {
             Ok(true) => {}
-            Ok(false) => return Ok(()), // GOAWAY received
+            Ok(false) => break, // GOAWAY received
             Err(H2Error::Connection(code)) => {
                 goaway(shared, notify, rs.last_client_id, code);
-                return Ok(());
+                break;
             }
             Err(H2Error::Stream { id, code }) => {
+                // Unblock any handler still reading this stream's request body (a no-op if
+                // the raising site already ended it).
+                fail_body(&mut rs, id);
                 {
                     let mut s = shared.lock().unwrap();
                     if let Some(st) = s.streams.get_mut(&id) {
@@ -336,9 +646,18 @@ where
             }
         }
     }
+    // Connection teardown: fail every request body still open (never reached END_STREAM),
+    // so a handler reading one sees a truncation (BodyError), not a clean end it would
+    // forward upstream as complete — mirroring the h1 pump's truncated-body behavior. The
+    // flag is set before each sink drops (closing its channel), so the signal reaches the
+    // handler regardless of whether the bounded channel had room.
+    for (_, sink) in rs.body_tx.drain() {
+        sink.truncate();
+    }
+    Ok(())
 }
 
-fn dispatch<H>(
+async fn dispatch<H>(
     shared: &Conn,
     notify: &Arc<Notify>,
     handler: &Arc<H>,
@@ -449,6 +768,9 @@ where
                 return Err(H2Error::conn(ErrorCode::ProtocolError));
             }
             let _ = frame::parse_rst_stream(&payload)?;
+            // End any in-flight request body for this stream so a handler reading it
+            // unblocks (the request is cancelled; its response is dropped below).
+            fail_body(rs, header.stream_id);
             let mut s = shared.lock().unwrap();
             if !s.streams.contains_key(&header.stream_id) && header.stream_id > rs.last_client_id {
                 return Err(H2Error::conn(ErrorCode::ProtocolError));
@@ -509,6 +831,7 @@ where
                 }
                 if new_stream {
                     rs.last_client_id = sid;
+                    s.last_opened = sid;
                     s.opened += 1;
                     let iw = i64::from(s.peer.initial_window_size);
                     s.streams.insert(sid, MuxStream::new(iw));
@@ -519,7 +842,7 @@ where
             }
             rs.header_buf.clear();
             rs.continuation_count = 0;
-            if block.len() > MAX_HEADER_BLOCK {
+            if block.len() > rs.max_header_block {
                 return Err(H2Error::conn(ErrorCode::EnhanceYourCalm));
             }
             rs.header_buf.extend_from_slice(block);
@@ -539,7 +862,7 @@ where
             }
             rs.continuation_count += 1;
             if rs.continuation_count > MAX_CONTINUATION_FRAMES
-                || rs.header_buf.len() + payload.len() > MAX_HEADER_BLOCK
+                || rs.header_buf.len() + payload.len() > rs.max_header_block
             {
                 return Err(H2Error::conn(ErrorCode::EnhanceYourCalm));
             }
@@ -568,22 +891,114 @@ where
                 s.streams.get_mut(&sid).unwrap().state = next;
             }
             let data = frame::strip_padding(&payload, header.has_flag(flag::PADDED))?;
-            rs.bodies.entry(sid).or_default().extend_from_slice(data);
-            let n = payload.len() as u32;
-            if n > 0 {
+            // §6.9.1: the WHOLE padded frame payload counts against flow control; §8.1.2.6:
+            // only the de-padded DATA counts toward content-length and the request-body cap.
+            let padded_len = payload.len() as u32;
+            let data_len = data.len() as u32;
+            let overhead = padded_len - data_len; // pad-length byte + padding; never delivered
+
+            // Connection-level receive flow control: replenish EAGERLY by the full padded
+            // length, as before. Keeping the connection window open means a single slow
+            // stream never head-of-line blocks its siblings at the connection level; the
+            // per-stream, consume-gated backpressure below is what bounds our buffering. The
+            // connection window therefore never shrinks below its initial size, so nothing
+            // under-runs it across the concurrent streams.
+            if padded_len > 0 {
                 push_ctrl(shared, notify, |out| {
-                    frame::write_frame(out, FrameType::WindowUpdate, 0, 0, &n.to_be_bytes());
-                    frame::write_frame(out, FrameType::WindowUpdate, 0, sid, &n.to_be_bytes());
+                    frame::write_frame(
+                        out,
+                        FrameType::WindowUpdate,
+                        0,
+                        0,
+                        &padded_len.to_be_bytes(),
+                    );
                 });
             }
+            // Account the de-padded bytes for the request-body cap + content-length validation.
+            let total = {
+                let r = rs.received.entry(sid).or_insert(0);
+                *r += data_len as u64;
+                *r
+            };
+            // Over the optional request-body cap: reset the stream (the connection
+            // survives). `None` is unbounded — the historical behavior.
+            if rs.body_limit.is_some_and(|lim| total > lim) {
+                fail_body(rs, sid);
+                return Err(H2Error::stream(sid, ErrorCode::EnhanceYourCalm));
+            }
+            // Declared content-length over-run (§8.1.2.6) — malformed; reset the stream.
+            if rs
+                .content_len
+                .get(&sid)
+                .copied()
+                .flatten()
+                .is_some_and(|c| total > c)
+            {
+                fail_body(rs, sid);
+                return Err(H2Error::stream(sid, ErrorCode::ProtocolError));
+            }
+            // The stream survives this frame. Return the padding/overhead window immediately
+            // (it is consumed the instant it arrives — never handed to the handler).
+            if overhead > 0 {
+                push_ctrl(shared, notify, |out| {
+                    frame::write_frame(
+                        out,
+                        FrameType::WindowUpdate,
+                        0,
+                        sid,
+                        &overhead.to_be_bytes(),
+                    );
+                });
+            }
+            // Hand the DATA to the handler's body with CONSUME-GATED stream flow control: the
+            // window for these bytes is returned only as the handler takes each chunk (see
+            // `ConsumeGatedBody`), so a non-draining handler stops the window and the uploader
+            // is backpressured at the protocol level. If no handler is reading this body any
+            // more (it abandoned the upload), discard the bytes and return their window at
+            // once so the upload still drains to its end.
+            if data_len > 0 {
+                if let Some(tx) = rs.body_tx.get(&sid).map(|sink| sink.tx.clone()) {
+                    // Reserve the window for these bytes before the hand-off, so a mid-send
+                    // handler-drop can flush exactly what went un-consumed.
+                    reserve_recv_window(shared, sid, data_len);
+                    // Bounded hand-off: the reader PARKS here on a full channel — a
+                    // non-draining handler stops it from buffering the upload without limit
+                    // (mirrors the h1 body pump's bounded, backpressuring `send`).
+                    if tx.send(Bytes::copy_from_slice(data)).await.is_err() {
+                        // The handler dropped its body: stop feeding, flush the reserved but
+                        // un-consumed window so the peer can finish, then discard + replenish
+                        // eagerly for any further DATA (handled by the `else` branch below).
+                        rs.body_tx.remove(&sid);
+                        drain_recv_window(shared, notify, sid);
+                    }
+                } else {
+                    // No reader (abandoned body): discard and return the window at once.
+                    push_ctrl(shared, notify, |out| {
+                        frame::write_frame(
+                            out,
+                            FrameType::WindowUpdate,
+                            0,
+                            sid,
+                            &data_len.to_be_bytes(),
+                        );
+                    });
+                }
+            }
             if end_stream {
-                let cl = rs.content_len.get(&sid).copied().flatten();
-                let body = rs.bodies.remove(&sid).unwrap_or_default();
-                if cl.is_some_and(|c| c != body.len() as u64) {
+                // Declared content-length under-run (§8.1.2.6) — malformed; reset.
+                if rs
+                    .content_len
+                    .get(&sid)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|c| total != c)
+                {
+                    fail_body(rs, sid);
                     return Err(H2Error::stream(sid, ErrorCode::ProtocolError));
                 }
-                let req = rs.requests.remove(&sid);
-                spawn_request(shared, notify, handler, sid, req, body);
+                // Clean end of the request body: drop the sender so the handler's body
+                // stream terminates.
+                end_body(rs, sid);
             }
             Ok(true)
         }
@@ -605,25 +1020,21 @@ where
     H: Handler,
 {
     let headers = hpack.decode(&rs.header_buf)?;
-    // A second header block on a stream whose request is already parsed is trailers
-    // (§8.1.2.3): it MUST carry END_STREAM and MUST NOT contain pseudo-header fields.
-    // Deliver the stashed request + accumulated body to the handler.
-    if let Some(req) = rs.requests.remove(&sid) {
+    // A second header block on an already-dispatched stream is trailers (§8.1.2.3): it
+    // MUST carry END_STREAM and MUST NOT contain pseudo-header fields. The request is
+    // already running with its body streaming; trailers simply end that body (their field
+    // values are not delivered to the handler — the buffered path discarded them too).
+    if rs.dispatched.contains(&sid) {
         if !end_stream || headers.iter().any(|(n, _)| n.first() == Some(&b':')) {
-            rs.requests.insert(sid, req);
+            fail_body(rs, sid);
             return Err(H2Error::stream(sid, ErrorCode::ProtocolError));
         }
-        let body = rs.bodies.remove(&sid).unwrap_or_default();
-        if rs
-            .content_len
-            .get(&sid)
-            .copied()
-            .flatten()
-            .is_some_and(|c| c != body.len() as u64)
-        {
+        // Validate the declared content-length against the DATA total before ending.
+        if content_len_mismatch(rs, sid) {
+            fail_body(rs, sid);
             return Err(H2Error::stream(sid, ErrorCode::ProtocolError));
         }
-        spawn_request(shared, notify, handler, sid, Some(req), body);
+        end_body(rs, sid);
         return Ok(());
     }
     // Enforce SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2): if this freshly-opened stream
@@ -635,51 +1046,192 @@ where
     // map stays small and this stays O(1) under the lock. Only when the map exceeds
     // the cap do we pay the active-only count (open/half-closed; closed & reset don't
     // count, per §5.1.2, and may linger until reaped).
+    // After a graceful shutdown, refuse a brand-new stream opened past the GOAWAY's
+    // last-stream-id (§6.8) so the drain can finish; streams ≤ that id (accepted before the
+    // GOAWAY) still complete. The header block was decoded above, keeping the shared HPACK
+    // context consistent.
+    let refuse_shutdown = {
+        let s = shared.lock().unwrap();
+        s.shutting_down && sid > s.goaway_last
+    };
+    if refuse_shutdown {
+        reset_local(shared, notify, sid, ErrorCode::RefusedStream);
+        return Ok(());
+    }
+    let max_concurrent = rs.max_concurrent_streams as usize;
     let over_cap = {
         let s = shared.lock().unwrap();
-        s.streams.len() > MAX_CONCURRENT_STREAMS as usize
+        s.streams.len() > max_concurrent
             && s.streams
                 .values()
                 .filter(|st| st.state != StreamState::Closed && !st.reset)
                 .count()
-                > MAX_CONCURRENT_STREAMS as usize
+                > max_concurrent
     };
     if over_cap {
-        rs.content_len.remove(&sid);
-        rs.bodies.remove(&sid);
         reset_local(shared, notify, sid, ErrorCode::RefusedStream);
         return Ok(());
     }
-    let req = http::request_from_headers(sid, headers)?;
+    let mut req = http::request_from_headers(sid, headers)?;
     let cl = req
         .headers()
         .get(::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     rs.content_len.insert(sid, cl);
     if end_stream {
-        let body = rs.bodies.remove(&sid).unwrap_or_default();
-        if cl.is_some_and(|c| c != body.len() as u64) {
+        // No body follows. A non-zero declared content-length with no DATA is a mismatch.
+        if cl.is_some_and(|c| c != 0) {
+            rs.content_len.remove(&sid);
             return Err(H2Error::stream(sid, ErrorCode::ProtocolError));
         }
-        spawn_request(shared, notify, handler, sid, Some(req), body);
+        rs.content_len.remove(&sid);
+        *req.body_mut() = http::ReqBody::empty();
+        spawn(shared, notify, handler, sid, req);
     } else {
-        rs.requests.insert(sid, req);
+        // A body follows: hand the handler a streaming body the reader feeds from DATA
+        // frames over a BOUNDED channel, and dispatch now so the upload streams straight
+        // through. The handler's `ConsumeGatedBody` returns each chunk's receive window as it
+        // drains it (consume-driven replenishment), so a slow/non-draining handler is
+        // backpressured both in-process (the full bounded channel parks the reader) and at
+        // the protocol level (the un-replenished stream window closes on the peer).
+        //
+        // `Expect: 100-continue` (RFC 9110 §10.1.1): a bodied request carrying it waits for an
+        // interim `100` before sending DATA. The h1 path detects it the same way
+        // (`h1::serve`); here the `100` is emitted LAZILY, on the handler's first body read
+        // (see [`ConsumeGatedBody`]), which matches Go's `net/http2` server and is what a
+        // reverse proxy wants: the forward leg's first read of this body is the signal to let
+        // the client proceed, and the proxy terminates the handshake locally rather than
+        // relaying an upstream `100`.
+        let expect_continue = req
+            .headers()
+            .get_all(::http::header::EXPECT)
+            .iter()
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+        let (tx, rx) = mpsc::channel(REQ_BODY_CHANNEL_DEPTH);
+        let truncated = Arc::new(AtomicBool::new(false));
+        let body = ConsumeGatedBody {
+            rx,
+            truncated: truncated.clone(),
+            shared: shared.clone(),
+            notify: notify.clone(),
+            sid,
+            errored: false,
+            needs_continue: expect_continue,
+        };
+        *req.body_mut() = http::ReqBody::from_stream(body);
+        rs.body_tx.insert(sid, BodySink { tx, truncated });
+        rs.received.insert(sid, 0);
+        rs.dispatched.insert(sid);
+        spawn(shared, notify, handler, sid, req);
     }
     Ok(())
 }
 
-fn spawn_request<H>(
-    shared: &Conn,
-    notify: &Arc<Notify>,
-    handler: &Arc<H>,
-    sid: u32,
-    req: Option<http::Request>,
-    body: Vec<u8>,
-) where
+/// Whether a stream's declared `content-length` disagrees with its received DATA total.
+fn content_len_mismatch(rs: &ReaderState, sid: u32) -> bool {
+    rs.content_len
+        .get(&sid)
+        .copied()
+        .flatten()
+        .is_some_and(|c| rs.received.get(&sid).copied().unwrap_or(0) != c)
+}
+
+/// End a stream's request body **cleanly**: drop the body sender so the handler's body
+/// stream terminates, and clear the per-stream reader state.
+fn end_body(rs: &mut ReaderState, sid: u32) {
+    rs.body_tx.remove(&sid);
+    rs.received.remove(&sid);
+    rs.content_len.remove(&sid);
+    rs.dispatched.remove(&sid);
+}
+
+/// Fail a stream's request body: tell the handler (if still reading) the body source
+/// failed — so a truncated/malformed body is never seen as a clean end — and clear the
+/// per-stream reader state. The truncation flag is set before the sink drops, so the signal
+/// reaches the handler even if the bounded channel is full.
+fn fail_body(rs: &mut ReaderState, sid: u32) {
+    if let Some(sink) = rs.body_tx.remove(&sid) {
+        sink.truncate();
+    }
+    rs.received.remove(&sid);
+    rs.content_len.remove(&sid);
+    rs.dispatched.remove(&sid);
+}
+
+/// Reserve `n` bytes of a stream's receive window as "handed toward the handler but not yet
+/// returned to the peer". Paired with [`release_recv_window`] (as the handler consumes each
+/// chunk) and [`drain_recv_window`] (if the handler abandons the body).
+fn reserve_recv_window(shared: &Conn, sid: u32, n: u32) {
+    let mut s = shared.lock().unwrap();
+    if let Some(st) = s.streams.get_mut(&sid) {
+        st.recv_unreleased = st.recv_unreleased.saturating_add(n);
+    }
+}
+
+/// Return `n` bytes of a stream's receive window to the peer (a stream-level `WINDOW_UPDATE`)
+/// as the handler consumes a chunk — the consume-driven replenishment that makes the receive
+/// window track handler progress. Skipped once the peer can no longer send DATA on the stream
+/// (it reached END_STREAM → half-closed-remote, was reset, or is gone), so a `WINDOW_UPDATE`
+/// is never emitted on a closed/half-closed-remote stream. Locks once — updating the tally
+/// and queueing the frame together — so it never re-enters the lock through [`push_ctrl`].
+fn release_recv_window(shared: &Conn, notify: &Arc<Notify>, sid: u32, n: u32) {
+    if n == 0 {
+        return;
+    }
+    {
+        let mut s = shared.lock().unwrap();
+        match s.streams.get_mut(&sid) {
+            Some(st)
+                if !st.reset
+                    && matches!(st.state, StreamState::Open | StreamState::HalfClosedLocal) =>
+            {
+                st.recv_unreleased = st.recv_unreleased.saturating_sub(n);
+                frame::write_frame(
+                    &mut s.ctrl,
+                    FrameType::WindowUpdate,
+                    0,
+                    sid,
+                    &n.to_be_bytes(),
+                );
+            }
+            _ => return,
+        }
+    }
+    notify.notify_one();
+}
+
+/// Flush a stream's remaining reserved-but-un-consumed receive window back to the peer when
+/// the handler abandons its body, so an abandoned upload can still drain to its end rather
+/// than stalling behind a window we would otherwise never reopen. A no-op once the stream can
+/// no longer receive DATA.
+fn drain_recv_window(shared: &Conn, notify: &Arc<Notify>, sid: u32) {
+    let n = {
+        let mut s = shared.lock().unwrap();
+        match s.streams.get_mut(&sid) {
+            Some(st)
+                if !st.reset
+                    && matches!(st.state, StreamState::Open | StreamState::HalfClosedLocal) =>
+            {
+                std::mem::take(&mut st.recv_unreleased)
+            }
+            _ => return,
+        }
+    };
+    if n > 0 {
+        push_ctrl(shared, notify, |out| {
+            frame::write_frame(out, FrameType::WindowUpdate, 0, sid, &n.to_be_bytes());
+        });
+    }
+}
+
+/// Spawn the handler task for a fully-built request (its body already set), bumping the
+/// in-flight-handler count the writer waits on. Unlike the buffered path, this runs the
+/// handler as soon as the request HEADERS are complete, concurrently with the reader
+/// feeding the request body in.
+fn spawn<H>(shared: &Conn, notify: &Arc<Notify>, handler: &Arc<H>, sid: u32, req: http::Request)
+where
     H: Handler,
 {
-    let Some(mut req) = req else { return };
-    *req.body_mut() = crate::ReqBody::from_bytes(Bytes::from(body));
     {
         let mut s = shared.lock().unwrap();
         s.active_handlers += 1;
@@ -688,8 +1240,15 @@ fn spawn_request<H>(
     let notify = notify.clone();
     let handler = handler.clone();
     tokio::spawn(async move {
+        // The request method is part of the response's HTTP framing: a HEAD request (like a
+        // 1xx/204/304 status) carries NO body, so the writer must send HEADERS (keeping the
+        // declared `content-length`) + END_STREAM and no DATA — and must NOT mistake the
+        // expected empty body for a declared-length under-run (which would wrongly RST the
+        // stream). Capture it before `handle` consumes the request; mirrors the h1 writer's
+        // `no_body` rule (`h1::serve::write_response`).
+        let method = req.method().clone();
         let resp = handler.handle(req).await;
-        emit_response(&shared, &notify, sid, resp).await;
+        emit_response(&shared, &notify, sid, &method, resp).await;
         {
             let mut s = shared.lock().unwrap();
             s.active_handlers -= 1;
@@ -698,102 +1257,73 @@ fn spawn_request<H>(
     });
 }
 
+/// Emit a genuine **interim** `100 (Continue)` on a stream: a `:status 100` HEADERS frame
+/// with NO END_STREAM, so the stream stays open for the handler's real final response (which
+/// is queued onto the same outbox afterward and framed as usual). This is the h2 interim-1xx
+/// primitive — distinct from `emit_response`'s `no_body` branch, which frames a 1xx that a
+/// *handler* returns as a terminal (END_STREAM) response; the `100-continue` handshake is
+/// generated by the codec itself, never by the handler, and must never close the stream.
+///
+/// Called at most once per stream, from [`ConsumeGatedBody`]'s first poll (the lazy,
+/// Go-aligned trigger). `push_out` is a no-op if the stream was already reset or is gone, so
+/// a client that reset mid-request neither double-sends nor stalls here.
+fn emit_continue(shared: &Conn, notify: &Arc<Notify>, sid: u32) {
+    push_out(
+        shared,
+        notify,
+        sid,
+        OutFrame::Headers {
+            fields: vec![(b":status".to_vec(), b"100".to_vec())],
+            end_stream: false,
+        },
+    );
+}
+
 /// Queue a response onto its stream's outbox, waking the writer. A buffered body
-/// (`Bytes`) is queued all at once; a [`http::Body::Stream`] is drained chunk
-/// by chunk over time and forwarded as DATA frames — so the writer streams it without
-/// the whole body ever being held (the reverse-proxy fast-path).
-async fn emit_response(shared: &Conn, notify: &Arc<Notify>, sid: u32, resp: Response) {
+/// (`Bytes`) is queued all at once; a [`http::Body::Stream`] / [`http::Body::StreamSized`]
+/// is drained chunk by chunk over time and forwarded as DATA frames — so the writer streams
+/// it without the whole body ever being held (the reverse-proxy fast-path). `StreamSized`
+/// additionally carries a `content-length` header so the client gets a known length.
+async fn emit_response(
+    shared: &Conn,
+    notify: &Arc<Notify>,
+    sid: u32,
+    method: &::http::Method,
+    resp: Response,
+) {
     let (parts, body) = resp.into_parts();
+    // No-body responses carry HEADERS (keeping the declared `content-length`) + END_STREAM and
+    // NO DATA — the identical rule the h1 writer applies (`h1::serve::write_response`'s
+    // `no_body`). For a HEAD the handler still produces the body a GET would (so the declared
+    // length is right), but those bytes must never reach the wire; and a declared-length body
+    // that is (expectedly) empty here must NOT be treated as a §8.1.2.6 under-run and RST.
+    let status = parts.status.as_u16();
+    let no_body = *method == ::http::Method::HEAD
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304;
     match body {
-        http::Body::Stream(mut stream) => {
-            // HEADERS carry the response's own headers verbatim — any content-length is
-            // the producer's (we don't re-derive one for a streamed body).
-            let fields = response_fields(&parts, None);
-            if !push_out(
+        // A streamed body with no declared length: frame it with the producer's own headers
+        // (no re-derived content-length) — the stream ending delimits it.
+        http::Body::Stream(stream) => {
+            emit_streaming(shared, notify, sid, &parts, None, no_body, stream).await;
+        }
+        // A streamed body with a declared length: emit a `content-length` header (if the
+        // producer didn't already) so the client gets progress/range, then stream the body.
+        http::Body::StreamSized { stream, len } => {
+            emit_streaming(
                 shared,
                 notify,
                 sid,
-                OutFrame::Headers {
-                    fields,
-                    end_stream: false,
-                },
-            ) {
-                return;
-            }
-            // The per-stream drain signal the writer uses to wake us off backpressure.
-            let drain = match shared.lock().unwrap().streams.get(&sid) {
-                Some(st) if !st.reset => st.drain.clone(),
-                _ => return,
-            };
-            // Poll the stream directly in this per-stream task — no channel, no
-            // producer task; the writer frames each chunk as it arrives.
-            while let Some(item) = stream.next().await {
-                let chunk = match item {
-                    Ok(chunk) => chunk,
-                    // The source failed mid-stream (e.g. a proxy upstream dropped): reset
-                    // the client stream so a truncated body is never framed as complete.
-                    Err(_) => {
-                        reset_local(shared, notify, sid, ErrorCode::InternalError);
-                        return;
-                    }
-                };
-                if chunk.is_empty() {
-                    continue;
-                }
-                if !push_out(
-                    shared,
-                    notify,
-                    sid,
-                    OutFrame::Data {
-                        bytes: chunk,
-                        off: 0,
-                        end_stream: false,
-                    },
-                ) {
-                    return; // the stream was reset — stop pulling from the producer
-                }
-                // Backpressure: once the per-stream send buffer crosses the high-water
-                // mark (the writer is behind — usually a flow-control window the slow
-                // client hasn't opened), stop pulling the source until the writer
-                // drains it below the low-water mark. Bounds per-stream memory to
-                // ~STREAM_HIGH_WATER regardless of body size.
-                loop {
-                    let over = {
-                        let s = shared.lock().unwrap();
-                        match s.streams.get(&sid) {
-                            // A reset/gone stream, or a torn-down connection whose window
-                            // can no longer reopen, means we stop producing.
-                            Some(st) if st.reset => return,
-                            Some(st) if st.unsent > *STREAM_HIGH_WATER => {
-                                if s.reader_done {
-                                    return;
-                                }
-                                true
-                            }
-                            Some(_) => false,
-                            None => return,
-                        }
-                    };
-                    if !over {
-                        break;
-                    }
-                    drain.notified().await;
-                }
-            }
-            // The source ended: close the stream with an empty END_STREAM DATA frame.
-            push_out(
-                shared,
-                notify,
-                sid,
-                OutFrame::Data {
-                    bytes: Bytes::new(),
-                    off: 0,
-                    end_stream: true,
-                },
-            );
+                &parts,
+                Some(len as usize),
+                no_body,
+                stream,
+            )
+            .await;
         }
         other => {
-            let frames = response_to_frames(parts, other).await;
+            let frames = response_to_frames(parts, other, no_body).await;
             // Seed the backpressure counter with this response's unsent DATA bytes so
             // the writer's accounting stays balanced (a buffered body never parks).
             let unsent: usize = frames
@@ -816,6 +1346,146 @@ async fn emit_response(shared: &Conn, notify: &Arc<Notify>, sid: u32, resp: Resp
             notify.notify_one();
         }
     }
+}
+
+/// Stream a response body chunk-by-chunk onto its stream's outbox (shared by the
+/// unsized [`http::Body::Stream`] and the declared-length [`http::Body::StreamSized`]
+/// paths): push HEADERS (with `content_length` appended when `Some`, so a sized body
+/// gets a client-visible length), then forward each chunk as a DATA frame under the
+/// per-stream backpressure bound, and finally an empty END_STREAM marker. A mid-stream
+/// [`http::BodyError`] resets the client stream so a truncated body is never framed as a
+/// clean end.
+async fn emit_streaming(
+    shared: &Conn,
+    notify: &Arc<Notify>,
+    sid: u32,
+    parts: &::http::response::Parts,
+    content_length: Option<usize>,
+    no_body: bool,
+    mut stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = http::BodyChunk> + Send>>,
+) {
+    let fields = response_fields(parts, content_length);
+    // A no-body response (HEAD / 1xx / 204 / 304): emit the HEADERS — INCLUDING the declared
+    // `content-length`, so a HEAD reports the length its GET would carry — with END_STREAM, and
+    // stop. No DATA frame, and crucially none of the declared-length under-run RST below runs:
+    // the empty body is EXPECTED here, not a truncation. h1-parity with `write_response`'s
+    // `no_body` short-circuit. (The genuine under-run RST stays in force for every other
+    // response — a GET whose body falls short of its declared length still resets.)
+    if no_body {
+        push_out(
+            shared,
+            notify,
+            sid,
+            OutFrame::Headers {
+                fields,
+                end_stream: true,
+            },
+        );
+        return;
+    }
+    if !push_out(
+        shared,
+        notify,
+        sid,
+        OutFrame::Headers {
+            fields,
+            end_stream: false,
+        },
+    ) {
+        return;
+    }
+    // The per-stream drain signal the writer uses to wake us off backpressure.
+    let drain = match shared.lock().unwrap().streams.get(&sid) {
+        Some(st) if !st.reset => st.drain.clone(),
+        _ => return,
+    };
+    // For a declared-length (`StreamSized`) body, the bytes still owed against its committed
+    // `content-length`. `None` for an unsized `Body::Stream` (no length to enforce).
+    let mut remaining = content_length;
+    // Poll the stream directly in this per-stream task — no channel, no producer task;
+    // the writer frames each chunk as it arrives.
+    while let Some(item) = stream.next().await {
+        let chunk = match item {
+            Ok(chunk) => chunk,
+            // The source failed mid-stream (e.g. a proxy upstream dropped): reset the
+            // client stream so a truncated body is never framed as complete.
+            Err(_) => {
+                reset_local(shared, notify, sid, ErrorCode::InternalError);
+                return;
+            }
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        // Declared-length OVER-run (§8.1.2.6): a `StreamSized` body whose source yields more
+        // than its committed `content-length`. RST rather than frame bytes past the length,
+        // so the client never sees a cleanly-ended body that is actually wrong — defense-in-
+        // depth parity with the h1 writer's force-close (the client's own §8.1.2.6 check is
+        // the backstop). An unsized body (`remaining` is `None`) is unaffected.
+        if let Some(rem) = remaining.as_mut() {
+            if chunk.len() > *rem {
+                reset_local(shared, notify, sid, ErrorCode::InternalError);
+                return;
+            }
+            *rem -= chunk.len();
+        }
+        if !push_out(
+            shared,
+            notify,
+            sid,
+            OutFrame::Data {
+                bytes: chunk,
+                off: 0,
+                end_stream: false,
+            },
+        ) {
+            return; // the stream was reset — stop pulling from the producer
+        }
+        // Backpressure: once the per-stream send buffer crosses the high-water mark (the
+        // writer is behind — usually a flow-control window the slow client hasn't opened),
+        // stop pulling the source until the writer drains it below the low-water mark.
+        // Bounds per-stream memory to ~STREAM_HIGH_WATER regardless of body size.
+        loop {
+            let over = {
+                let s = shared.lock().unwrap();
+                match s.streams.get(&sid) {
+                    // A reset/gone stream, or a torn-down connection whose window can no
+                    // longer reopen, means we stop producing.
+                    Some(st) if st.reset => return,
+                    Some(st) if st.unsent > *STREAM_HIGH_WATER => {
+                        if s.reader_done {
+                            return;
+                        }
+                        true
+                    }
+                    Some(_) => false,
+                    None => return,
+                }
+            };
+            if !over {
+                break;
+            }
+            drain.notified().await;
+        }
+    }
+    // Declared-length UNDER-run (§8.1.2.6): a `StreamSized` body whose source ended short of
+    // its committed `content-length` is truncated. RST rather than a clean END_STREAM, so the
+    // client sees an error, not a silently short body (h1-parity).
+    if remaining.is_some_and(|rem| rem != 0) {
+        reset_local(shared, notify, sid, ErrorCode::InternalError);
+        return;
+    }
+    // The source ended: close the stream with an empty END_STREAM DATA frame.
+    push_out(
+        shared,
+        notify,
+        sid,
+        OutFrame::Data {
+            bytes: Bytes::new(),
+            off: 0,
+            end_stream: true,
+        },
+    );
 }
 
 /// Build the h2 response header list (`:status` first, then the response's headers) as
@@ -892,7 +1562,22 @@ fn reset_local(shared: &Conn, notify: &Arc<Notify>, sid: u32, code: ErrorCode) {
 async fn response_to_frames(
     parts: ::http::response::Parts,
     body: http::Body,
+    no_body: bool,
 ) -> VecDeque<OutFrame> {
+    // A no-body response (HEAD / 1xx / 204 / 304): emit HEADERS + END_STREAM and no DATA, while
+    // keeping the `content-length` the body WOULD carry (a HEAD reports its GET's length) —
+    // taken from the body's declared length WITHOUT reading it (a `File`/`Bytes` body knows its
+    // size). h1-parity: `write_response` likewise short-circuits before touching the body.
+    if no_body {
+        let len = body.len();
+        let fields = response_fields(&parts, (len > 0).then_some(len));
+        let mut out = VecDeque::new();
+        out.push_back(OutFrame::Headers {
+            fields,
+            end_stream: true,
+        });
+        return out;
+    }
     let body = body_bytes(body).await;
     let has_body = !body.is_empty();
     let fields = response_fields(&parts, has_body.then_some(body.len()));
@@ -919,11 +1604,11 @@ async fn body_bytes(body: http::Body) -> Vec<u8> {
         http::Body::File { file, offset, len } => {
             crate::serving::read_file_region(&file, offset, len).unwrap_or_default()
         }
-        // `emit_response` streams a `Body::Stream` directly and never routes it here;
-        // buffer it if it ever does, so this stays correct. A mid-stream error ends the
-        // drain (best-effort — this fallback is only reached if a stream is ever routed
-        // through the buffered path).
-        http::Body::Stream(mut stream) => {
+        // `emit_response` streams a `Body::Stream` / `Body::StreamSized` directly and never
+        // routes either here; buffer it if it ever does, so this stays correct. A mid-stream
+        // error ends the drain (best-effort — this fallback is only reached if a stream is
+        // ever routed through the buffered path).
+        http::Body::Stream(mut stream) | http::Body::StreamSized { mut stream, .. } => {
             let mut buf = Vec::new();
             while let Some(item) = stream.next().await {
                 match item {
@@ -1013,6 +1698,7 @@ where
     // allocation source in the profile.
     let mut batch = Batch::new();
     loop {
+        let mut wrote = false;
         loop {
             batch.clear();
             build_batch(&shared, &mut hpack, &mut batch);
@@ -1020,6 +1706,23 @@ where
                 break;
             }
             write_all_vectored(&mut wr, &batch).await?;
+            wrote = true;
+        }
+        // Flush before idling. `write_all_vectored` only writes what the transport's
+        // `poll_write` accepts; a buffering writer (userspace rustls) accepts the plaintext
+        // but, when the TCP socket is backpressured, leaves the matching *encrypted* records
+        // queued in its own buffer and returns anyway. With the outbox drained the writer is
+        // about to park on `notify` with no further `poll_write`/`poll_flush` scheduled, so
+        // those queued records — the tail of the response — would sit unsent until the next
+        // frame (which, for a completed response, never comes) and the peer hangs waiting for
+        // bytes the server already considers "written". A 0-RTT loopback never fills the
+        // socket so this is invisible there; a real-RTT / rate-limited / lossy path fills it
+        // and strands the tail. Draining the transport here makes the queued records reach the
+        // peer before we park. (`flush` on a plain `TcpStream` is a cheap no-op, so the serial
+        // h1/h2 paths and h2c are unaffected; `poll_flush` yields on backpressure, releasing
+        // the split lock so the reader keeps processing inbound frames.)
+        if wrote {
+            wr.flush().await?;
         }
         {
             let s = shared.lock().unwrap();
@@ -1162,21 +1865,30 @@ fn build_batch(shared: &Conn, hpack: &mut Hpack, batch: &mut Batch) {
             }
         }
 
-        // Requeue if the stream has more to send and can make progress now: the next
-        // frame is HEADERS (never flow-controlled) or DATA with an open window. Only
-        // one DATA frame is emitted per visit, so requeuing gives round-robin fairness
-        // across streams; a window-blocked stream drops out of `ready` and is
-        // re-readied on WINDOW_UPDATE.
-        let next_headers = matches!(
-            s.streams.get(&id).and_then(|st| st.outbox.front()),
-            Some(OutFrame::Headers { .. })
-        );
+        // Requeue if the stream's next frame can make progress *now*. Only one DATA
+        // frame is emitted per visit, so requeuing (rather than looping here) gives
+        // round-robin fairness across streams; a stream that can't progress drops out of
+        // `ready` and is re-readied by `mark_ready` on a WINDOW_UPDATE / SETTINGS bump.
+        //
+        // A frame can make progress when it needs no flow-control window — a HEADERS
+        // frame, or a *zero-length* DATA frame (the streamed-body END_STREAM marker,
+        // which is exempt from flow control per RFC 7540 §6.9.1) — or when it is a
+        // non-empty DATA frame and both windows are open. The zero-length case is
+        // essential: a stream whose only remaining output is the END_STREAM marker, left
+        // with a closed window by its body's final bytes, must still be re-queued or the
+        // response never completes (the peer has the whole body but never sees
+        // END_STREAM). `build_batch` already emits such a frame regardless of the window;
+        // this makes sure the stream is scheduled to be visited so it can.
         let has_win = {
             let st = s.streams.get(&id);
             st.is_some_and(|st| st.send_window > 0) && s.conn_send_window > 0
         };
-        let more = s.streams.get(&id).is_some_and(|st| !st.outbox.is_empty());
-        if more && (next_headers || has_win) {
+        let next_sendable = match s.streams.get(&id).and_then(|st| st.outbox.front()) {
+            Some(OutFrame::Headers { .. }) => true,
+            Some(OutFrame::Data { bytes, off, .. }) => bytes.len() - *off == 0 || has_win,
+            None => false,
+        };
+        if next_sendable {
             if let Some(st) = s.streams.get_mut(&id) {
                 st.queued = true;
             }
