@@ -63,6 +63,16 @@ pub mod messaging_shim;
 /// Phase 2. Distinct from `privsep_unseal`: that is the instance-authorized signer bootstrap (root-wired
 /// allowlist); this is end-principal-authorized via the verified context.
 pub mod privsep_authority;
+/// Node-self-host `listen.gateway` DIAL-PATH boot self-validation (privsep Phase-5 — `listen.gateway`
+/// self-host; OWNER DECISION D3 "control-plane routes only"). Proves, at the node's self-host boot and
+/// UNDER the gateway instance's seccomp/Landlock profile, BOTH teeth of the control-plane-routes-only
+/// trust rule: a dial to a control-plane-RESOLVED route is ALLOWED (bind + resolve + the pinned
+/// anti-SSRF gate + the outbound `connect`), and a dial to a NON-resolved / non-allowed host is REFUSED
+/// (an unrouted path resolves to nothing; the SSRF gate still refuses the cloud-metadata + project-RAW
+/// private cases). Reuses the EXISTING `proxy::resolve_target`/`gateway_addr_allowed_for` gate verbatim.
+/// Always compiled (the gateway proxy is not feature-gated); the LIVE proof under the kernel is the
+/// `#[ignore]`d `privsep_node_self_host_gateway_plane_serves_end_to_end` gate.
+pub mod privsep_gateway;
 /// The privsep feature-link `local` transport (privsep Phase 1 — WS-C): a root-wired
 /// `socketpair(2)` carrying length-delimited control frames + `SCM_RIGHTS` client-fd passing.
 /// Always compiled; the real implementation is `cfg(unix)` (the mechanism is POSIX) and a non-Unix

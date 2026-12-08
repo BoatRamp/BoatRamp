@@ -3457,6 +3457,207 @@ fn privsep_node_self_host_exec_engine_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST EXEC-ENGINE OK");
 }
 
+/// (C-GATEWAY) Live gate for the **Phase-5 `listen.gateway` SELF-HOST — the node-own reverse-proxy
+/// GATEWAY dial path on the lightweight `os-process` substrate** (OWNER DECISION D3 "control-plane
+/// routes only"): a `node_serve: node-self-host` composition whose `aux` holds `listen.gateway` STANDS
+/// UP AND SERVES (via `core`'s read plane) — which it can do only after `aux`'s boot gateway dial-path
+/// self-validation (`run_node_gateway_self_validation` →
+/// `boatramp_server::privsep_gateway::validate_node_gateway_plane`) PROVED, UNDER `aux`'s per-capability
+/// Landlock+seccomp profile, BOTH teeth of the hard trust rule the node-own gateway runs under:
+///
+/// - **(a) a dial to a CONTROL-PLANE-RESOLVED route is ALLOWED** — it binds the reserved loopback probe
+///   listener (the `listen.gateway` bind/listen grant), resolves a reserved probe path against a
+///   control-plane route set via `resolve_gateway`, runs the resolved upstream through the EXISTING
+///   pinned anti-SSRF/anti-rebind gate (`proxy::resolve_target` + `proxy::gateway_addr_allowed_for`),
+///   and DIALS it over the outbound `connect` grant (the load-bearing proof the gateway's dial path
+///   works under the derived seccomp/Landlock profile — a read/park serve never exercises `connect`);
+///   and
+/// - **(b) a dial to a NON-resolved / non-allowed host is REFUSED** — an unrouted/arbitrary path
+///   resolves to NOTHING (control-plane-routes-only: the gateway has nothing to dial), and the SAME
+///   SSRF gate still refuses the cloud-metadata address (every tier) + a project-RAW private/loopback
+///   target (posture-independent).
+///
+/// If the sandbox killed the `bind`/`listen`/`connect` the gateway needs, or the dial trust rule had no
+/// teeth, `run_node_gateway_self_validation` returns `Err` → `aux` exits → `FailNodeClosed` tears
+/// `__root` down → the "exited early" panic below fires.
+///
+/// **Privsep invariants proven by construction (not just by this serve):** `aux` holds `listen.gateway`
+/// (a public, untrusted-byte frontend) and NO `backend.*` / crown-jewel — the composition's
+/// public-listener-forbidden-partner lint refuses co-locating a backend/key with a listener, and
+/// `sandbox::backend_state_subdir` returns `None` for every listener, so the gateway instance's derived
+/// profile carries NO `kv-slate`/key/crown-jewel grant (only bind/listen + the restricted outbound
+/// dial). **DSN-serve-analog only:** the FULL served reverse-proxy of guest/node traffic through the
+/// confined instance (the live per-request control-plane route set + end-principal re-validation) is the
+/// owner-gated follow-on; this probe pins a reserved route set to a loopback target.
+///
+/// Two assertions make it decisive, not hollow: (1) the node SERVES a real read-plane response — proving
+/// the WHOLE composition (incl. `aux`'s fail-closed gateway dial-path self-validation) stood up; and (2)
+/// `aux`'s gateway self-validation SUCCESS log appears in the root's stderr — proving the self-validation
+/// RAN + PASSED under the sandbox (a silent skip / compile-out fails assertion 2).
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST GATEWAY OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose aux holds \
+            listen.gateway; aux's boot gateway dial-path self-validation must bind its listener + prove \
+            a control-plane-resolved route dials ALLOWED (through the pinned anti-SSRF gate + connect) \
+            and a non-resolved/non-allowed host is REFUSED, under aux's Landlock/seccomp profile, or the \
+            node fails closed; run via --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_gateway_plane_serves_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-gateway-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+    let stderr_path = tmp.join("root.stderr.log");
+
+    // The SAME known-valid 4-instance composition the read-/write-plane + exec-engine gates use
+    // (edge/aux/ops/core: union == ALL, no forbidden co-residency), with `node_serve: node-self-host`.
+    // `aux` holds `listen.gateway` (+ the other listeners + exec.wasmtime + acme) and NO links → it
+    // self-validates the node-own gateway DIAL PATH at stand-up, then parks holding `listen.gateway`
+    // inert (the served reverse-proxy is the owner-gated follow-on); `core` (backend.kv on os-process)
+    // serves the read plane so the gate can confirm the WHOLE composition — `aux` included — stood up.
+    // NB `aux` ALSO runs the exec-engine self-validation (it holds exec.wasmtime); both must pass for
+    // the node to serve, so this gate implicitly re-covers that too.
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host gateway privsep config");
+
+    // Redirect the root's stderr to a FILE (not a pipe — a pipe would block the serving root once its
+    // buffer filled); the test reads it at the end to assert `aux`'s gateway self-validation log.
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let response = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "the node-self-host gateway node did not serve within 25s\n--- root stderr ---\n{log}"
+            );
+        }
+        // Fail-closed: if the root exited, the composition failed to stand up — most tellingly here,
+        // `aux`'s gateway dial-path self-validation hit a fail-closed EPERM / killed bind-connect under
+        // its Landlock/seccomp profile, or the dial trust rule refused the control-plane-resolved route
+        // / admitted a non-allowed host (the live-gated unknown).
+        if let Ok(Some(status)) = root.try_wait() {
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host gateway composition \
+                 failed to stand up (aux's gateway dial path would not bind/connect under the \
+                 listen.gateway Landlock/seccomp profile? the control-plane-resolved route was refused, \
+                 or a non-allowed host admitted? sandbox not Enforced?).\n--- root stderr ---\n{log}"
+            );
+        }
+        match try_http_get(&addr) {
+            Ok(resp) if !resp.is_empty() => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    // `aux` self-validates its gateway dial path at stand-up, CONCURRENTLY with `core` coming up — so
+    // `core` may serve the read plane (breaking the loop above) a beat BEFORE `aux` flushes its success
+    // log. Poll the stderr log for that line (while the root is still alive) up to a short deadline; the
+    // self-validation completes in tens of ms (well short of its own 30s probe timeout), so a line still
+    // ABSENT here means it genuinely did not complete — a real failure, not a read race.
+    const GATEWAY_OK_LOG: &str =
+        "dial path self-validated under the listen.gateway Landlock/seccomp profile";
+    let log_deadline = Instant::now() + Duration::from_secs(10);
+    let log = loop {
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        if log.contains(GATEWAY_OK_LOG) || matches!(root.try_wait(), Ok(Some(_))) {
+            break log;
+        }
+        if Instant::now() > log_deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let _ = root.kill();
+    let _ = root.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (1) The node served a REAL read-plane response (the whole composition — `aux` included — stood up).
+    assert!(
+        response.contains("node-self-host read plane"),
+        "expected the node read-plane body (the composition served a real read), got:\n{response}"
+    );
+    assert!(
+        !response.contains("Phase 1 minimal serve"),
+        "the node-self-host backend must NOT serve the guest-workloads stub body, got:\n{response}"
+    );
+    // (2) `aux`'s gateway dial-path self-validation RAN + PASSED under its sandbox (not a silent skip /
+    //     compile-out, not a fail-closed EPERM — which would have exited aux → FailNodeClosed above).
+    assert!(
+        log.contains(GATEWAY_OK_LOG),
+        "expected aux's node-own gateway dial-path self-validation SUCCESS log (proving it bound its \
+         listener + dialed a control-plane-resolved route ALLOWED and refused a non-allowed host under \
+         the listen.gateway Landlock/seccomp profile), got root stderr:\n{log}"
+    );
+
+    // The marker the CI gate greps — reached only after the node served AND aux's gateway dial-path
+    // self-validation proved BOTH teeth of control-plane-routes-only under the sandbox.
+    println!("PRIVSEP NODE SELF-HOST GATEWAY OK");
+}
+
 // =============================================================================
 // HIGH-1 LIVE GATE — the cross-instance `/proc/<pid>/mem` key-disclosure WALL.
 // =============================================================================

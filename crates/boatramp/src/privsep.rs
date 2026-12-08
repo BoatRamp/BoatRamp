@@ -3799,6 +3799,34 @@ mod instance_serve {
             run_node_messaging_plane_self_validation(label, gate, config)?;
         }
 
+        // NODE-SELF-HOST GATEWAY DIAL-PATH SELF-VALIDATION (Phase-5 — `listen.gateway` self-host; OWNER
+        // DECISION D3 "control-plane routes only"): a node-self-host instance that HOLDS `listen.gateway`
+        // — i.e. the node OWNS its reverse-proxy front door — proves, at stand-up and UNDER its
+        // per-capability seccomp/Landlock profile, that the gateway's DIAL PATH works + has teeth BEFORE it
+        // holds the listener. It binds its listener (the `listen.gateway` bind/listen grant) and proves
+        // BOTH teeth of the hard trust rule the node-own gateway runs under: (a) a dial to an upstream
+        // RESOLVED from the control-plane route set is ALLOWED (through the EXISTING pinned anti-SSRF gate +
+        // the outbound `connect`), and (b) a dial to a NON-resolved / non-allowed host is REFUSED (an
+        // unrouted/arbitrary path resolves to NOTHING — control-plane-routes-only — and the SSRF gate still
+        // refuses the cloud-metadata + project-RAW-private cases). It is the public-frontend counterpart of
+        // the `backend.*` boot data-plane self-validations: fail-closed, a profile that kills `connect`/`bind`
+        // (or a dial trust rule with no teeth) returns `Err` → the instance exits → the root's
+        // `FailNodeClosed` tears the node down LOUDLY at boot rather than standing up a public gateway whose
+        // dial path (or SSRF teeth) silently does not work. Authenticated by construction (a fixed in-process
+        // RESERVED route set pinned to a loopback probe target — never a client's config, never an
+        // attacker-named host); shared-net substrate (the dial goes out the node's own network, no
+        // egress/netns change). The gateway holds ONLY `listen.gateway` (+ the restricted outbound dial it
+        // needs) — NO kv-slate / key / crown-jewel grant (`sandbox::backend_state_subdir` returns `None` for
+        // every listener; it is not `listen.public-tls`, so it holds no key material). `guest-workloads` never
+        // reaches here (the whole branch is gated on `node_self_host`). The FULL served reverse-proxy of
+        // guest/node traffic through the confined instance entangles the deferred authority-relay /
+        // end-principal work (the live per-request route set), so it is the owner-gated follow-on — a
+        // stand-up + dial-trust self-validation here, like the backend DSN-serve cuts. The instance then
+        // CONTINUES to its normal dispatch below (it parks holding `listen.gateway` inert).
+        if node_self_host && gate.may_materialize(HostAuthority::ListenGateway) {
+            run_node_gateway_self_validation(label)?;
+        }
+
         // NODE-SELF-HOST CONTROL-PLANE AUTHORIZER (Phase-5 P5-4): a SPLIT `control.admin-api` instance
         // (holds `control.admin-api`, NOT `backend.kv`) the composition designated a
         // control-authorize-serve link for SERVES the cross-instance authorize grammar (the `rights_for`
@@ -5211,6 +5239,94 @@ mod instance_serve {
              with `handlers` (the batteries-included default) or drop `backend.messaging` from the \
              composition."
         ))
+    }
+
+    // =====================================================================================
+    // Phase-5 `listen.gateway` self-host — GATEWAY DIAL-PATH boot self-validation (OWNER DECISION D3)
+    // =====================================================================================
+
+    /// **Node-own GATEWAY dial-path boot self-validation (Phase-5 `listen.gateway` self-host; OWNER
+    /// DECISION D3 "control-plane routes only").** Prove, at a node-self-host `listen.gateway` holder's
+    /// stand-up and UNDER its installed per-capability seccomp/Landlock profile, that the node-own
+    /// reverse-proxy gateway binds its listener and that its DIAL PATH enforces the hard trust rule in
+    /// BOTH directions — a dial to a CONTROL-PLANE-RESOLVED route is ALLOWED, a dial to a
+    /// NON-resolved / non-allowed host is REFUSED — BEFORE the instance holds the gateway. The dial trust
+    /// reuses the EXISTING pinned anti-SSRF/anti-rebind gate
+    /// ([`boatramp_server::privsep_gateway::validate_node_gateway_plane`] →
+    /// `proxy::resolve_target` + `proxy::gateway_addr_allowed_for`) — it is NEVER weakened. It is the
+    /// public-frontend counterpart of the `backend.*` boot data-plane self-validations (which prove a
+    /// store round-trip under the sandbox).
+    ///
+    /// Fail-closed: a profile that kills the `bind`/`listen`/`connect` the gateway needs (or a dial trust
+    /// rule with no teeth) returns `Err` → the caller exits the instance → the root's `FailNodeClosed`
+    /// tears the node down LOUDLY at boot. Authenticated by construction (a fixed in-process RESERVED
+    /// route set pinned to a loopback probe target; never a client's config, never an attacker host). The
+    /// async body (bind + dial over loopback) runs on a dedicated thread with its own throwaway
+    /// current-thread runtime, bounded by a fail-loud 30s join — mirroring the SQL/blob/engine probes so
+    /// a sandbox that makes a syscall BLOCK (not merely EPERM-fail) surfaces fail-closed rather than
+    /// spinning the instance alive-but-stuck.
+    fn run_node_gateway_self_validation(label: &str) -> Result<(), String> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        tracing::info!(
+            instance = %label,
+            "[privsep] node-self-host gateway (listen.gateway): self-validating the reverse-proxy dial \
+             path under the listen.gateway Landlock/seccomp profile — binds its listener + proves a \
+             control-plane-RESOLVED route dials ALLOWED and a non-resolved/non-allowed host is REFUSED \
+             (control-plane-routes-only; fail-closed at boot on any EPERM / killed bind-connect / \
+             toothless SSRF gate)"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(format!("privsep-gateway-selfval-{label}"))
+            .spawn(move || {
+                // A dedicated current-thread runtime, dropped when this thread returns (the probe
+                // listener + dial are throwaway — stood up only to self-validate, then dropped).
+                let r = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        rt.block_on(boatramp_server::privsep_gateway::validate_node_gateway_plane())
+                    }
+                    Err(e) => Err(format!(
+                        "building a runtime for the gateway dial-path self-validation: {e}"
+                    )),
+                };
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("spawning the gateway self-validation thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+                tracing::info!(
+                    instance = %label,
+                    "[privsep] node-self-host gateway (listen.gateway): dial path self-validated under \
+                     the listen.gateway Landlock/seccomp profile (bind + a control-plane-resolved route \
+                     dialed ALLOWED through the pinned anti-SSRF gate + outbound connect; an unrouted \
+                     path + the cloud-metadata/project-RAW-private hosts REFUSED — control-plane-routes-\
+                     only has teeth, no fail-closed EPERM / killed syscall)"
+                );
+                Ok(())
+            }
+            Ok(Err(why)) => Err(format!(
+                "node-self-host gateway dial path ({label}): the reverse-proxy dial-path \
+                 self-validation failed under the listen.gateway Landlock/seccomp profile ({why}). The \
+                 most likely cause is a seccomp profile that killed the `bind`/`listen`/`connect` the \
+                 gateway needs (see `sandbox::needs_inbound`/`needs_outbound`, which must grant them to \
+                 `HostAuthority::ListenGateway`), or a dial trust rule with no teeth. Failing closed so \
+                 the instance exits → FailNodeClosed fires."
+            )),
+            Err(_) => Err(format!(
+                "node-self-host gateway dial path ({label}): the dial-path self-validation did not \
+                 complete within 30s under the listen.gateway Landlock/seccomp profile — a syscall is \
+                 BLOCKING (not merely EPERM-failing), e.g. a bind/connect the profile stalls. Failing \
+                 closed so the instance exits → FailNodeClosed fires."
+            )),
+        }
     }
 
     /// Build the node-self-host serve handler (Phase-5 P5-2 read + P5-3-serve mutation): the
