@@ -48,6 +48,37 @@ pub const BUS_SCOPE_PREFIX: &str = "bus";
 /// whenever a new fixed base is introduced (currently exactly `fn` + `bus`).
 pub const RESERVED_SCOPE_PREFIXES: &[&str] = &[FUNCTION_SCOPE_PREFIX, BUS_SCOPE_PREFIX];
 
+/// The reserved SITE name the node-self-host `backend.sql` boot probe opens its probe DB under —
+/// `SqlBackends::database(default, SQL_SELF_HOST_PROBE_SITE, "")` (Phase-5 `backend.sql` self-host).
+/// It is a well-formed resource slug, so WITHOUT this reservation a customer in a single-tenant /
+/// `default`-project deployment could create a site of this exact name and the boot probe would open
+/// THEIR database (benign — the probe only runs a rolled-back `SELECT 1` — but the robust fix reserves
+/// the name). Listed in [`RESERVED_INTERNAL_RESOURCE_NAMES`] so [`is_reserved_resource_name`] (and the
+/// canonical `validate_resource_name` in `boatramp_core::project`) REFUSE it at the operator /
+/// control-plane / URL-path create boundary. **SINGLE SOURCE OF TRUTH:** the boot probe
+/// (`crates/boatramp/src/privsep.rs`) references THIS const, so the reserved name and the probe name
+/// can never drift. The probe reaches its OWN store through the storage-layer slug subset
+/// (`is_valid_resource_slug` via libsql's `validate_db_name`/`validate_site_ident`), which this
+/// reservation does NOT touch — so reserving the name blocks only CUSTOMER create, never the probe.
+pub const SQL_SELF_HOST_PROBE_SITE: &str = "privsep-selfhost-sqlprobe";
+
+/// Resource NAMES reserved for internal node use — refused (exact match, case-sensitive) at the
+/// create/write boundary by `boatramp_core::project::validate_resource_name`, so a customer cannot
+/// register a resource whose name would collide with an internal node probe/fixture. This is a NARROW
+/// exact-match denylist of specific internal literals — NOT a prefix or a class of user names — so it
+/// never rejects a legitimate customer name. SINGLE SOURCE OF TRUTH (the create-gate keys off this).
+/// Currently exactly the `backend.sql` self-host boot-probe site ([`SQL_SELF_HOST_PROBE_SITE`]); the
+/// `backend.blob` / `backend.messaging` probe names are `_privsep/…` reserved-KEY prefixes (a leading
+/// `_` and a `/`, already un-slug-shaped and so never a creatable resource name), not site-shaped, so
+/// they need no entry here.
+pub const RESERVED_INTERNAL_RESOURCE_NAMES: &[&str] = &[SQL_SELF_HOST_PROBE_SITE];
+
+/// Whether `value` is a [`RESERVED_INTERNAL_RESOURCE_NAMES`] literal (exact, case-sensitive) — the
+/// create-boundary reserved-name screen. Shared by `validate_resource_name` and its drift guards.
+pub fn is_reserved_resource_name(value: &str) -> bool {
+    RESERVED_INTERNAL_RESOURCE_NAMES.contains(&value)
+}
+
 /// The reserved real name of the **default SQL database binding** — the binding a
 /// guest opens as `sql.open("")` and an operator/CLI addresses as `--db default`.
 ///

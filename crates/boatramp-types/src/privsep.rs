@@ -1502,6 +1502,25 @@ pub enum CompositionViolation {
         /// credentials a VM may not hold). Non-empty whenever this fires.
         disallowed: Vec<HostAuthority>,
     },
+    /// An instance holds `backend.messaging` but does NOT also hold BOTH `backend.kv` AND
+    /// `backend.blob` on the SAME instance — the **storage-layer co-residency** the owner chose for
+    /// the bus (Phase-5 `backend.messaging` self-host). `backend.messaging` has NO own on-disk store:
+    /// the default `LogMessaging` layers its indexes on the node's KV (`<data_dir>/kv-slate`, keys
+    /// `mq*/…`) and its payloads on blobs (`<data_dir>/blobs`, keys `mqp/…`/`mqgp/…`). So a
+    /// `backend.messaging` holder reaches its data ONLY through the `kv-slate` + `blobs` Landlock
+    /// grants it obtains by CO-RESIDENCY with `backend.kv` + `backend.blob`. A MIS-SPLIT — a
+    /// `backend.messaging` instance missing one or both of those co-held grants — has no path to its
+    /// own store: today it fails closed only at the runtime boot probe (an EACCES opening the
+    /// un-granted `kv-slate`/`blobs` subtree → `FailNodeClosed`), NOT at the composition gate. This
+    /// lint lifts that to a STRUCTURAL, on-disk-provable refusal in the root BEFORE any spawn — the
+    /// P5-6-flip precondition. Fail-closed.
+    MessagingWithoutKvBlobCoResidency {
+        /// The offending instance label (it holds `backend.messaging`).
+        instance: String,
+        /// Which of `{backend.kv, backend.blob}` it is MISSING on the same instance (non-empty
+        /// whenever this fires — one or both).
+        missing: Vec<HostAuthority>,
+    },
 }
 
 impl std::fmt::Display for CompositionViolation {
@@ -1696,6 +1715,17 @@ impl std::fmt::Display for CompositionViolation {
                     )
                 }
             }
+            Self::MessagingWithoutKvBlobCoResidency { instance, missing } => write!(
+                f,
+                "instance {instance:?} holds `backend.messaging` but is MISSING co-resident [{}] — \
+                 `backend.messaging` has no own on-disk store (its indexes layer on `backend.kv`'s \
+                 kv-slate and its payloads on `backend.blob`'s object store), so a \
+                 `backend.messaging` holder MUST co-reside BOTH `backend.kv` AND `backend.blob` on \
+                 the SAME instance to reach its data under their Landlock grants; add the missing \
+                 backend(s) to {instance:?}, or move `backend.messaging` onto the instance that \
+                 already holds `backend.kv` + `backend.blob`",
+                tags(missing)
+            ),
         }
     }
 }
@@ -1994,6 +2024,27 @@ pub fn check_composition_closure(
                     instance: name.clone(),
                     backends,
                     exposed,
+                });
+            }
+        }
+
+        // Phase-5 messaging storage-layer co-residency (REFUSE): `backend.messaging` has NO own
+        // on-disk store — it layers its indexes on `backend.kv`'s kv-slate and its payloads on
+        // `backend.blob`'s object store, reaching BOTH only via the Landlock grants it obtains by
+        // CO-RESIDENCY. So an instance holding `backend.messaging` MUST also hold BOTH `backend.kv`
+        // AND `backend.blob` on the SAME instance. A mis-split is caught today only at the runtime
+        // boot probe (an EACCES opening the un-granted store subtree → FailNodeClosed); this lifts it
+        // to a structural, before-spawn refusal (the P5-6-flip precondition). Fail-closed.
+        if held.contains(&HostAuthority::BackendMessaging) {
+            let missing: Vec<HostAuthority> =
+                [HostAuthority::BackendKv, HostAuthority::BackendBlob]
+                    .into_iter()
+                    .filter(|a| !held.contains(a))
+                    .collect();
+            if !missing.is_empty() {
+                violations.push(CompositionViolation::MessagingWithoutKvBlobCoResidency {
+                    instance: name.clone(),
+                    missing,
                 });
             }
         }
@@ -3163,6 +3214,62 @@ mod tests {
         assert!(report.warnings.iter().any(|w| matches!(
             w,
             CompositionWarning::BackendCoResidentWithExposed { instance, .. } if instance == "fat-edge"
+        )));
+    }
+
+    #[test]
+    fn refuses_messaging_without_kv_and_blob_co_residency() {
+        // Phase-5 P5-6 precondition: a `backend.messaging` holder that does NOT co-reside BOTH
+        // `backend.kv` AND `backend.blob` is a MIS-SPLIT — messaging has no own store, so it could
+        // never reach its kv-slate indexes / blob payloads. Pull messaging off `data` (which keeps
+        // kv+sql+blob) onto its OWN instance holding NEITHER kv nor blob → a hard refusal naming both
+        // missing backends. Union stays == ALL (messaging is still hosted), so this is the SOLE fault.
+        let mut cfg = clean_composition();
+        cfg.instances.get_mut("data").unwrap().capabilities = vec![
+            HostAuthority::BackendKv,
+            HostAuthority::BackendSql,
+            HostAuthority::BackendBlob,
+        ];
+        cfg.instances
+            .insert("msg".to_string(), inst(&[HostAuthority::BackendMessaging]));
+        assert!(has_violation(&cfg, |v| matches!(
+            v,
+            CompositionViolation::MessagingWithoutKvBlobCoResidency { instance, missing }
+                if instance == "msg"
+                    && missing.contains(&HostAuthority::BackendKv)
+                    && missing.contains(&HostAuthority::BackendBlob)
+        )));
+    }
+
+    #[test]
+    fn refuses_messaging_co_resident_with_kv_but_missing_blob() {
+        // The partial mis-split: messaging co-resides `backend.kv` but is STILL missing `backend.blob`
+        // (its payload store). Refused, and the report names EXACTLY the missing backend (blob). `data`
+        // keeps sql+blob so the union stays == ALL; kv is co-held on `msg` (a non-crown backend may be
+        // duplicated — no flag).
+        let mut cfg = clean_composition();
+        cfg.instances.get_mut("data").unwrap().capabilities =
+            vec![HostAuthority::BackendSql, HostAuthority::BackendBlob];
+        cfg.instances.insert(
+            "msg".to_string(),
+            inst(&[HostAuthority::BackendKv, HostAuthority::BackendMessaging]),
+        );
+        assert!(has_violation(&cfg, |v| matches!(
+            v,
+            CompositionViolation::MessagingWithoutKvBlobCoResidency { instance, missing }
+                if instance == "msg" && missing == &vec![HostAuthority::BackendBlob]
+        )));
+    }
+
+    #[test]
+    fn accepts_messaging_co_resident_with_kv_and_blob() {
+        // The owner's storage-layer grouping (the clean / live-gate shape): `backend.messaging`
+        // co-resident with BOTH `backend.kv` AND `backend.blob` on one instance raises NO
+        // co-residency violation — it reaches its store through their grants.
+        let cfg = clean_composition(); // `data` = kv + sql + blob + messaging, co-resident
+        assert!(!has_violation(&cfg, |v| matches!(
+            v,
+            CompositionViolation::MessagingWithoutKvBlobCoResidency { .. }
         )));
     }
 

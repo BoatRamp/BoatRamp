@@ -4673,16 +4673,23 @@ mod instance_serve {
     /// probe database under (Phase-5 `backend.sql` self-host). It is authenticated BY CONSTRUCTION — the
     /// node runs the probe at stand-up, NEVER on a client's behalf — and pinned to the `default` project,
     /// so against any NAMED-project tenant the keyspace is prefix-disjoint and cross-tenant reach is
-    /// structurally impossible. HONEST CAVEAT (unlike the `backend.kv` write-plane probe, whose `_`-leading
-    /// key is STRUCTURALLY un-collidable): this site name is a valid resource slug and is NOT reserved at
-    /// site-create, so in a single-tenant / `default`-project deployment a customer COULD create a site of
-    /// this exact name — in which case the probe opens THAT db. That is benign — the probe only runs a
-    /// read-only `SELECT 1` in a rolled-back txn: it reads no table (RLS filters nothing → zero rows
-    /// disclosed) and mutates nothing. A reserved-site denylist at the site-create boundary is the P5-6
-    /// hardening (tracked). The tenant value is what WOULD be stamped into the RLS `app.tenant_id` GUC on a
-    /// Postgres backend (see the self-validation fn's RLS note — not issued for the default libsql store).
-    const SQL_SELF_HOST_PROBE_SITE: &str = "privsep-selfhost-sqlprobe";
-    const SQL_SELF_HOST_PROBE_TENANT: &str = "privsep-selfhost-sqlprobe";
+    /// structurally impossible. This site name is a valid resource slug, so (unlike the `backend.kv`
+    /// write-plane probe, whose `_`-leading key is STRUCTURALLY un-collidable) it would otherwise be
+    /// creatable by a customer: in a single-tenant / `default`-project deployment a customer could create
+    /// a site of this exact name and the probe would open THEIR db (benign — the probe only runs a
+    /// read-only `SELECT 1` in a rolled-back txn: it reads no table, RLS filters nothing → zero rows
+    /// disclosed, and it mutates nothing). The P5-6 hardening CLOSES that: the name is now RESERVED at the
+    /// site-create boundary — [`SQL_SELF_HOST_PROBE_SITE`](boatramp_core::project::SQL_SELF_HOST_PROBE_SITE)
+    /// is listed in `boatramp_core::project::RESERVED_INTERNAL_RESOURCE_NAMES`, so
+    /// `validate_resource_name` REFUSES a customer create of this exact name, while the storage-layer slug
+    /// subset still accepts it on the probe's OWN open path (so the probe is unaffected). This const
+    /// references that canonical reserved name (single source of truth — the reserved name and the probe
+    /// name can never drift). The tenant value is what WOULD be stamped into the RLS `app.tenant_id` GUC on
+    /// a Postgres backend (see the self-validation fn's RLS note — not issued for the default libsql store;
+    /// a tenant is a signed-claim data-plane value, not an operator-created resource name, so it is not
+    /// reserved).
+    const SQL_SELF_HOST_PROBE_SITE: &str = boatramp_core::project::SQL_SELF_HOST_PROBE_SITE;
+    const SQL_SELF_HOST_PROBE_TENANT: &str = boatramp_core::project::SQL_SELF_HOST_PROBE_SITE;
 
     /// Node-self-host **SQL DATA PLANE** boot self-validation (Phase-5 `backend.sql` self-host — the SQL
     /// analog of the `backend.kv` boot write-plane self-validation and the `exec.wasmtime` engine
@@ -9601,7 +9608,13 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     // listener and parses no raw client bytes — it is reached over `parser-sup`
                     // (Finding-2: spawn + KV live OFF the public parser). `control.admin-api` rides
                     // here (off every public listener, per the WIDENED Finding-2), not on `aux`.
+                    // `backend.blob` + `backend.messaging` co-reside the `backend.kv` HERE: the default
+                    // message bus has NO own store (it layers its indexes on kv-slate + its payloads on
+                    // blobs), so the storage-layer co-residency invariant requires the bus to sit with
+                    // the kv + blob it reaches through — the `MessagingWithoutKvBlobCoResidency` lint.
                     HostAuthority::BackendKv,
+                    HostAuthority::BackendBlob,
+                    HostAuthority::BackendMessaging,
                     HostAuthority::ExecCompute,
                     HostAuthority::ControlAdminApi,
                 ],
@@ -9622,9 +9635,10 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     HostAuthority::OverlayDialSigner,
                     HostAuthority::S3IngressRoot,
                     HostAuthority::ClusterJoinSigner,
+                    // `backend.sql` is self-contained (its own `handlers-sql` store), so it may sit with
+                    // the crown jewels here; `backend.kv`/`backend.blob`/`backend.messaging` co-reside on
+                    // `supervisor` (the bus's storage-layer co-residency — see there).
                     HostAuthority::BackendSql,
-                    HostAuthority::BackendBlob,
-                    HostAuthority::BackendMessaging,
                 ],
                 &[],
             ),

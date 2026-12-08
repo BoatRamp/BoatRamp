@@ -599,7 +599,7 @@ fn privsep_per_tenant_serves_end_to_end() {
                 links: ["parser-sup"],
             ),
             "supervisor": (
-                capabilities: ["backend.kv", "exec.compute", "control.admin-api"],
+                capabilities: ["backend.kv", "backend.blob", "backend.messaging", "exec.compute", "control.admin-api"],
                 sandbox: Derived,
                 links: ["parser-sup", "to-tenant"],
             ),
@@ -613,7 +613,7 @@ fn privsep_per_tenant_serves_end_to_end() {
                 capabilities: [
                     "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
                     "s3ingress.root", "cluster.join-signer",
-                    "backend.sql", "backend.blob", "backend.messaging",
+                    "backend.sql",
                 ],
                 sandbox: Derived,
                 links: [],
@@ -4277,4 +4277,170 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     // The marker the CI gate greps — reached ONLY after (a) a node-own function was served by the
     // node-scoped engine with a live exclusive cache AND (b) a two-holder composition was refused.
     println!("{FUNCTIONS_MARKER}");
+}
+
+// =============================================================================
+// (19, P5-6 precondition) MESSAGING STORAGE-LAYER CO-RESIDENCY — mis-split refusal.
+// =============================================================================
+//
+// `backend.messaging` has NO own on-disk store: the default `LogMessaging` layers its indexes on the
+// node's KV (`<data_dir>/kv-slate`, keys `mq*/…`) and its payloads on blobs (`<data_dir>/blobs`, keys
+// `mqp/…`/`mqgp/…`). The owner's chosen shape is STORAGE-LAYER GROUPING — a `backend.messaging` holder
+// CO-RESIDES `backend.kv` + `backend.blob` and reaches its data through their Landlock grants. A
+// MIS-SPLIT (a `backend.messaging` instance WITHOUT the co-held kv+blob grants) used to fail closed only
+// at the RUNTIME boot probe (an EACCES opening the un-granted store subtree → FailNodeClosed). This gate
+// proves the P5-6-flip precondition: the mis-split is now refused by a STRUCTURAL composition lint
+// (`CompositionViolation::MessagingWithoutKvBlobCoResidency`, in `check_composition_closure`) — the root
+// exits non-zero BEFORE any spawn, its stderr naming the missing co-residency — so no instance that
+// could never reach its bus store is ever stood up.
+//
+// Mirrors the exclusive-cache two-holder mis-split teeth (the (b) half of the FUNCTIONS gate above): the
+// composition is otherwise VALID (union == ALL, no other refusal), so the messaging-co-residency lint is
+// the SOLE fault, and a weakened/removed lint lets it stand up (RED). `#[cfg(all(target_os = "linux",
+// feature = "sandbox"))]` + `#[ignore]` like the other live gates; the CI `live gate (privsep)` job greps
+// `PRIVSEP MESSAGING CO-RESIDENCY REFUSED OK`.
+
+/// The success marker the CI gate greps.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+const MESSAGING_CO_RESIDENCY_MARKER: &str = "PRIVSEP MESSAGING CO-RESIDENCY REFUSED OK";
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition that places backend.messaging \
+            on an instance LACKING the co-held backend.kv + backend.blob grants; the root must refuse \
+            fail-closed via the structural composition lint (messaging has no own store) and exit \
+            non-zero BEFORE any spawn, never serving. Run via --include-ignored in the `live gate \
+            (privsep)` job"]
+fn privsep_messaging_co_residency_mis_split_refused_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-msg-missplit-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // A valid union==ALL composition (no forbidden co-residency), node-self-host, EXCEPT that
+    // `backend.messaging` is split onto its OWN `msg` instance that holds NEITHER `backend.kv` NOR
+    // `backend.blob` — the ONE thing to refuse. `core` holds the crown jewels + kv/sql/blob (so the
+    // union is still complete); `msg` is the mis-split. The messaging-co-residency lint is therefore
+    // the SOLE refusal.
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: [],
+            ),
+            "msg": (
+                capabilities: ["backend.messaging"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: [],
+            ),
+        }},
+        links: {{}},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the messaging mis-split privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `boatramp __root` (messaging mis-split)");
+
+    // The root must REFUSE and exit promptly (the composition lint fires before any spawn) — it never
+    // binds the listener, so a GET never connects. Poll for the exit; past the deadline (or on any
+    // served response) fail LOUD.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Ok(Some(status)) = root.try_wait() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` did not refuse a backend.messaging mis-split (messaging without \
+                 co-resident backend.kv + backend.blob) within 20s — the P5-6 structural co-residency \
+                 lint regressed (the node must fail closed before any spawn, not stand up a messaging \
+                 holder that can never reach its store)"
+            );
+        }
+        if try_http_get(&format!("127.0.0.1:{port}"))
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+        {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "a node-self-host composition with a backend.messaging mis-split SERVED — the \
+                 storage-layer co-residency MUST be refused fail-closed, never stood up"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    let mut stderr = String::new();
+    if let Some(mut e) = root.stderr.take() {
+        let _ = e.read_to_string(&mut stderr);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        !status.success(),
+        "the root must EXIT NON-ZERO refusing a backend.messaging mis-split (it must not stand the \
+         node up), got a success exit.\n--- root stderr ---\n{stderr}"
+    );
+    // The refusal must name the structural messaging-co-residency violation (the composition lint's
+    // Display), proving THIS lint fired — not some unrelated refusal.
+    assert!(
+        stderr.contains("backend.messaging") && stderr.contains("MUST co-reside BOTH"),
+        "the refusal must name the messaging storage-layer co-residency violation, got exit {:?}:\n\
+         --- root stderr ---\n{stderr}",
+        status.code(),
+    );
+
+    // The marker the CI gate greps — reached only after the root refused the mis-split fail-closed.
+    println!("{MESSAGING_CO_RESIDENCY_MARKER}");
 }

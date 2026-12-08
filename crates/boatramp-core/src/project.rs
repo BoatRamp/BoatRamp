@@ -171,11 +171,25 @@ pub fn validate_resource_name(kind: &'static str, value: &str) -> Result<(), Inv
     }
     // The one canonical rule (byte loop, homoglyph-safe) lives in the lowest crate so
     // the authz-match backstop shares it verbatim; see [`is_valid_resource_slug`].
-    if is_valid_resource_slug(value) {
-        Ok(())
-    } else {
-        reject(INVALID_NAME_REASON)
+    if !is_valid_resource_slug(value) {
+        return reject(INVALID_NAME_REASON);
     }
+    // Reserved internal names (exact match, case-sensitive — the names in
+    // [`RESERVED_INTERNAL_RESOURCE_NAMES`]): a well-formed slug that nonetheless names an internal
+    // node probe/fixture (currently the `backend.sql` self-host boot-probe site
+    // [`SQL_SELF_HOST_PROBE_SITE`]) is REFUSED here, at every operator / control-plane / URL-path
+    // create boundary, so a customer cannot register a resource that would collide with it (the probe
+    // opens `default/<that-site>`, so a customer site of that name in the default project would be the
+    // DB the probe opens — the P5-6 hardening). This is the ONLY place in the resource-identifier
+    // pipeline that reserves these names: the storage-layer slug subset
+    // ([`is_valid_resource_slug`] via libsql's `validate_db_name`/`validate_site_ident`) deliberately
+    // still ACCEPTS them, because the boot probe reaches its OWN store through that path and must keep
+    // working — reserving here blocks customer CREATE, never the probe's internal open. (A narrow
+    // exact-match denylist of internal literals, never a prefix/class — it rejects no legitimate name.)
+    if is_reserved_resource_name(value) {
+        return reject("is reserved for internal node use");
+    }
+    Ok(())
 }
 
 /// Validate a **data-plane-derived** name used as a KV/blob **key segment** — a `tenant`
@@ -554,6 +568,47 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn reserved_internal_probe_site_is_refused_at_create_but_openable_by_the_probe() {
+        // P5-6 precondition: the `backend.sql` self-host boot-probe site is a well-formed slug, so
+        // WITHOUT the reservation a customer could create a site of this exact name and the probe would
+        // open THEIR db. It is RESERVED at the create boundary — `validate_resource_name` refuses it for
+        // `site` (and for every kind, exact-match), so a customer cannot register it.
+        let reserved = crate::project::SQL_SELF_HOST_PROBE_SITE;
+        assert_eq!(reserved, "privsep-selfhost-sqlprobe");
+        for kind in [
+            "site", "project", "function", "compute", "database", "workflow",
+        ] {
+            let err = validate_resource_name(kind, reserved)
+                .expect_err("the reserved internal probe name must be refused at create");
+            assert_eq!(err.reason, "is reserved for internal node use");
+        }
+        // The reservation is EXACT-MATCH — it rejects no legitimate neighbouring customer name.
+        for neighbour in [
+            "privsep-selfhost-sqlprob",   // one char short
+            "privsep-selfhost-sqlprobe2", // suffixed
+            "privsep-selfhost",           // prefix only
+            "sqlprobe",
+            "my-site",
+        ] {
+            assert!(
+                validate_resource_name("site", neighbour).is_ok(),
+                "{neighbour:?} is not the reserved literal and must still be creatable"
+            );
+        }
+        // CRITICAL: the reservation lives ONLY in `validate_resource_name` (the create boundary). The
+        // storage-layer slug subset (`is_valid_resource_slug`) deliberately still ACCEPTS the reserved
+        // name, because the boot probe reaches its OWN store through that path — reserving the name must
+        // not break the probe's internal open.
+        assert!(
+            is_valid_resource_slug(reserved),
+            "the probe's own storage-path open (is_valid_resource_slug) must still accept the reserved \
+             name — the reservation blocks customer CREATE only, never the probe"
+        );
+        assert!(is_reserved_resource_name(reserved));
+        assert!(!is_reserved_resource_name("my-site"));
     }
 
     #[test]

@@ -2085,20 +2085,38 @@ mod tests {
             "a*b",
             "a\tb",
             &"x".repeat(300), // dangerous shapes + overlong
+            // P5-6: the backend.sql self-host boot-probe site is RESERVED at the canonical create
+            // boundary but must stay OPENABLE by the probe through this storage-layer subset — a
+            // DELIBERATE, guarded divergence (the probe addresses it internally, never via a URL/CLI).
+            boatramp_core::project::SQL_SELF_HOST_PROBE_SITE,
         ];
         for name in corpus {
             let canonical_ok =
                 boatramp_core::project::validate_resource_name("database", name).is_ok();
             let libsql_ok = validate_db_name("database", name).is_ok();
             if libsql_ok && !canonical_ok {
-                // The ONLY tolerated divergence is the legacy empty default.
-                assert_eq!(
-                    name, "",
+                // Tolerated divergences: the legacy empty default `""`, and the reserved internal
+                // probe name(s) (`RESERVED_INTERNAL_RESOURCE_NAMES`) — the canonical validator refuses a
+                // customer CREATE of those, while this storage boundary still OPENS them for the node's
+                // own boot probe. Any OTHER libsql-accepts/canonical-rejects name is a real regression.
+                assert!(
+                    name.is_empty() || boatramp_core::project::is_reserved_resource_name(name),
                     "libsql accepts {name:?} but the canonical validator rejects it — a new \
                      divergence that could let an un-addressable name reach the storage layer"
                 );
             }
         }
+        // Pin the P5-6 intent explicitly (not just as a tolerated divergence): the reserved probe site
+        // is REFUSED at the canonical create boundary yet ACCEPTED by this storage-layer open path.
+        let probe = boatramp_core::project::SQL_SELF_HOST_PROBE_SITE;
+        assert!(
+            boatramp_core::project::validate_resource_name("site", probe).is_err(),
+            "the reserved probe site must be refused at the canonical create boundary"
+        );
+        assert!(
+            validate_db_name("site", probe).is_ok(),
+            "the reserved probe site must stay openable through the storage-layer subset (the probe)"
+        );
     }
 
     /// The fix must not change the on-disk layout of already-valid names (it only
