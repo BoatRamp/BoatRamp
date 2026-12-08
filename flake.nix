@@ -2665,7 +2665,7 @@
                 )
                 machine.wait_until_succeeds(
                     "docker exec brexport-mysql mysqladmin ping -h 127.0.0.1 -uroot -pmysql",
-                    timeout=180,
+                    timeout=300,
                 )
 
                 pg_ip = machine.succeed(
@@ -2893,7 +2893,7 @@
                 machine.wait_until_succeeds("docker exec kvsql-pg pg_isready -U boatramp", timeout=120)
                 machine.wait_until_succeeds(
                     "docker exec kvsql-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
-                    timeout=180,
+                    timeout=300,
                 )
 
                 pg_ip = machine.succeed(
@@ -3135,7 +3135,7 @@
                 machine.wait_until_succeeds("docker exec orm-pg pg_isready -U boatramp", timeout=120)
                 machine.wait_until_succeeds(
                     "docker exec orm-mysql mysqladmin ping -h 127.0.0.1 -uboatramp -pboatramp",
-                    timeout=180,
+                    timeout=300,
                 )
                 machine.wait_until_succeeds(
                     "docker exec orm-pgvector pg_isready -U postgres", timeout=120
