@@ -1965,21 +1965,10 @@ pub async fn run(args: ServeArgs, config: &ServerConfig) -> Result<()> {
     // defaulted `--blobs fs` is absent from the flag layer, so a `[serve].blobs` is honoured —
     // the old `var_os` explicit-set probe is subsumed). Unset ⇒ `fs`. `boatramp blob migrate`
     // reads the SAME `[serve]` fields from its `--from`/`--to` config files.
-    let blob_args = BlobArgs {
-        blobs: serve_cfg.blobs.unwrap_or(BlobBackend::Fs),
-        s3_bucket: serve_cfg.s3_bucket.clone(),
-        s3_endpoint: serve_cfg.s3_endpoint.clone(),
-        s3_region: serve_cfg.s3_region.clone(),
-        s3_path_style: serve_cfg.s3_path_style,
-        s3_credential: None,
-        gcs_bucket: serve_cfg.gcs_bucket.clone(),
-        gcs_endpoint: serve_cfg.gcs_endpoint.clone(),
-        gcs_anonymous: serve_cfg.gcs_anonymous,
-        azure_account: serve_cfg.azure_account.clone(),
-        azure_container: serve_cfg.azure_container.clone(),
-        azure_access_key: serve_cfg.azure_access_key.clone(),
-        azure_emulator: serve_cfg.azure_emulator,
-    };
+    // Single source of truth for the config→args mapping (shared with the privsep `backend.blob`
+    // self-host boot probe): `s3_credential` is left `None` here and resolved later against the
+    // KV + `[secrets]` envelope in `build_blobs_with_sealed_cred`.
+    let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
 
     // UX-C4 self-contradiction refusal: a MULTI-WRITER SQL backend (self-coordinating) configured
     // ALONGSIDE a Raft cluster is meaningless (`run_cluster` never uses the configured KV backend).

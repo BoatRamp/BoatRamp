@@ -276,6 +276,37 @@ pub struct BlobArgs {
     pub azure_emulator: bool,
 }
 
+/// Build the resolved [`BlobArgs`] from a node's `[serve]` config section — the SINGLE SOURCE OF TRUTH
+/// for the config→args mapping, so the monolith serve path and the privsep `backend.blob` self-host
+/// boot probe open the EXACT same object store (no parallel re-implementation of the backend selection).
+///
+/// The `blobs` backend defaults to [`BlobBackend::Fs`] when unset (the node-wide `fs` store under
+/// `<data-dir>/blobs`); the `s3_*`/`gcs_*`/`azure_*` fields carry the cloud endpoint/credential config.
+/// `s3_credential` is left `None` here: the optional node-level **sealed base S3 credential** (#505) is
+/// resolved against the control-plane KV + `[secrets]` envelope AFTER this (see
+/// `boatramp::serve::build_blobs_with_sealed_cred`), and the DSN-serve self-host probe opens the default
+/// backend WITHOUT that sealed overlay (the sealed-cred / BYO / per-project composite is the owner-gated
+/// authority-serve follow-on, mirroring `backend.sql`'s managed-DB phase 3).
+pub fn blob_args_from_serve_config(cfg: &crate::config::ServeConfig) -> BlobArgs {
+    BlobArgs {
+        blobs: cfg.blobs.unwrap_or(BlobBackend::Fs),
+        s3_bucket: cfg.s3_bucket.clone(),
+        s3_endpoint: cfg.s3_endpoint.clone(),
+        s3_region: cfg.s3_region.clone(),
+        s3_path_style: cfg.s3_path_style,
+        // #505: resolved later against the KV + envelope; the DSN-serve default/probe uses the ambient
+        // AWS env chain (None), never a sealed overlay (the owner-gated authority-serve follow-on).
+        s3_credential: None,
+        gcs_bucket: cfg.gcs_bucket.clone(),
+        gcs_endpoint: cfg.gcs_endpoint.clone(),
+        gcs_anonymous: cfg.gcs_anonymous,
+        azure_account: cfg.azure_account.clone(),
+        azure_container: cfg.azure_container.clone(),
+        azure_access_key: cfg.azure_access_key.clone(),
+        azure_emulator: cfg.azure_emulator,
+    }
+}
+
 /// The blob backend plus, on a cloud object store with notification provisioning
 /// configured, its blob-change [`WatchProvider`](boatramp_core::blob_provision::WatchProvider)
 /// and operator tier (FA-5b2). The provider/tier are consumed only by the handler

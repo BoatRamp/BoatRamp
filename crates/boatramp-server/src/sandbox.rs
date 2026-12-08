@@ -2212,15 +2212,48 @@ pub fn derive_profile(
 /// derived from `data_dir` alone); a config-aware grant for a custom libsql dir is the follow-on. A
 /// remote sqld binding (`[handlers.bindings.sql] url`) has no local SQL directory — its reach is the
 /// outbound `connect` grant ([`needs_outbound`], already granted to every `backend.*`), not this
-/// subtree. `blob`/`messaging` remain canonical privsep names whose reconciliation with each monolith
-/// backend's exact open path is part of the authority-serve follow-on (the SECURITY property — a
-/// non-inert, disjoint cross-authority map — holds regardless of the exact leaf names, because every
-/// backend authority maps to a distinct subtree).
+/// subtree.
+///
+/// `backend.blob` maps to `<data_dir>/blobs` — the REAL default on-disk location of the node's
+/// single-node `fs` object store (`FsStorage::new(data_dir.join("blobs"))` in
+/// `boatramp_node::blobs::build_blobs`, the `BlobBackend::Fs` arm; `fs` is the default backend when no
+/// `[serve].blobs`/`--blobs` is set). This reconciles the blob leaf to its monolith open path (Phase-5
+/// `backend.blob` self-host) — the former `"blob"` leaf did NOT match, so the blob boot self-validation's
+/// `put`/`head`/`delete` under the derived profile would Landlock-EACCES, exactly as `kv-slate`/
+/// `handlers-sql` match their stores and for the same fail-closed reason. A cloud object store
+/// (`s3`/`gcs`/`azure`) has no local blob directory — its reach is the outbound `connect` grant
+/// ([`needs_outbound`]), not this subtree.
+///
+/// `backend.messaging` maps to `<data_dir>/messaging` — a RESERVED name that the shippable DEFAULT
+/// messaging backend does NOT actually open. This is the one authority whose store has no own on-disk
+/// subtree: `boatramp_core::messaging::LogMessaging` (the default, built in
+/// `boatramp_node::handlers::build_handler_runtime`) is layered ENTIRELY on the node's KV + blob stores —
+/// its payloads land under `<data_dir>/blobs` (keys `mqp/…`, `mqgp/…`) and its indices under
+/// `<data_dir>/kv-slate` (keys `mq*/…`). So a `backend.messaging` self-host holder reaches its data ONLY
+/// via the `kv-slate` + `blobs` grants it holds by CO-RESIDENCY with `backend.kv` + `backend.blob` (the
+/// shape the live-gate composition uses — `core` holds all of kv/blob/messaging). The reserved
+/// `"messaging"` leaf is kept (distinct + disjoint) for TWO reasons: it satisfies the non-inert coverage
+/// guard ([`check_grant_disjointness`]'s [`CompositionGrantError::UncoveredBackendAuthority`]), and it
+/// reserves the subtree for a FUTURE dedicated messaging store. A messaging holder mis-split OFF its
+/// kv+blob co-residency is caught fail-closed at boot by the messaging data-plane self-validation
+/// (it EACCES-opening `kv-slate`/`blobs` it was not granted) rather than at the composition lint — a
+/// loud `FailNodeClosed`, not a silent degrade. **FLAGGED for owner/Security review** (see
+/// `crates/boatramp/DESIGN-privsep-phase5-selfhost.md`): expressing messaging's grant as the kv+blob
+/// UNION (so the composition layer refuses a mis-split structurally) requires making this map
+/// multi-valued AND teaching [`derive_profile`]'s cross-authority leak check that a subtree shared by a
+/// co-held authority is not foreign — a deeper change to the TCB leak check, deferred to its own review.
+///
+/// (The SECURITY property — a non-inert, disjoint cross-authority map — holds for every backend whose
+/// data lives in its OWN subtree; messaging is the reasoned exception documented above.)
 pub const fn backend_state_subdir(authority: HostAuthority) -> Option<&'static str> {
     match authority {
         HostAuthority::BackendKv => Some("kv-slate"),
         HostAuthority::BackendSql => Some("handlers-sql"),
-        HostAuthority::BackendBlob => Some("blob"),
+        // The REAL default `fs` object-store path (`FsStorage::new(data_dir.join("blobs"))`); the former
+        // `"blob"` leaf was a MISMATCH that would Landlock-EACCES the blob self-host probe. See the doc.
+        HostAuthority::BackendBlob => Some("blobs"),
+        // RESERVED name — the default `LogMessaging` has no own store (it reuses kv-slate + blobs). See
+        // the doc: a messaging self-host holder reaches its data via co-resident kv+blob grants.
         HostAuthority::BackendMessaging => Some("messaging"),
         _ => None,
     }

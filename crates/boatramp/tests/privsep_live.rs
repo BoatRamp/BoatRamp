@@ -2467,6 +2467,357 @@ fn privsep_node_self_host_sql_plane_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST SQL-PLANE OK");
 }
 
+/// (C-BLOB) Live gate for the **Phase-5 `backend.blob` SELF-HOST — the OBJECT-STORAGE DATA PLANE on the
+/// lightweight `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core`
+/// holds `backend.blob` AND has a handler data plane configured (`[handlers]`) STANDS UP AND SERVES —
+/// which it can do only after `core`'s boot object-storage self-validation (`run_node_blob_plane_self_validation`
+/// → `validate_node_blob_plane`) OPENED the node's already-CONFIGURED `fs` object store (DSN-serve) and
+/// ran a reserved `put` + `head` + `delete` round-trip UNDER `core`'s per-capability Landlock+seccomp
+/// profile. This is the object-store counterpart of the `backend.sql` SQL-plane gate: it proves the fs
+/// store open under the `backend.blob` Landlock grant (`<data_dir>/blobs` — the former `"blob"` leaf was a
+/// MISMATCH that would EACCES) + the object-store write/read/delete syscalls survive the derived seccomp
+/// profile. If the sandbox denied the object op, `run_node_blob_plane_self_validation` returns `Err` →
+/// `core` exits → `FailNodeClosed` → the "exited early" panic below fires.
+///
+/// **DSN-serve ONLY.** The holder opens the already-configured DEFAULT object store; it does NOT resolve a
+/// sealed base credential, a per-project/BYO overlay, or serve a guest relay (the owner-gated
+/// authority-serve follow-on). **Tenant-fencing preserved:** the probe reaches the store only through the
+/// per-project `BlobBackends::backend(default)` resolver on a reserved key structurally disjoint from every
+/// `hblob/{scope}/…` guest namespace, authenticated by construction (never a client's objects).
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)` job
+/// greps `PRIVSEP NODE SELF-HOST BLOB-PLANE OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition with a backend.blob data-holder \
+            (handler data plane configured) on os-process; the node stands up only after the boot \
+            object-storage self-validation opens the configured fs object store under the backend.blob \
+            Landlock grant (<data_dir>/blobs) and runs a reserved put + head + delete round-trip; run via \
+            --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_blob_plane_serves_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-blob-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let blobs_dir = data_dir.join("blobs");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // The SAME known-valid 4-instance composition the read/write/SQL-plane gates use, with
+    // `node_serve: node-self-host` AND a handler data plane configured (`[handlers]` — what arms the
+    // blob/messaging boot self-validations via `config.handlers.is_some()`; the read/write-plane gates
+    // omit it, so they are unaffected). `core` holds `backend.blob` on os-process, so it runs the boot
+    // object-storage self-validation at stand-up: open the configured fs store under the sandbox + a
+    // reserved put/head/delete round-trip. (The sql dir is carried verbatim from the SQL gate's proven
+    // config; `core` also holds backend.sql, so its SQL probe fires + passes too — extra coverage.)
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host blob privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Poll a GET until the node serves. The node serves ONLY after `core` ran its boot object-storage
+    // self-validation (gated on `config.handlers.is_some()`), which OPENED the configured fs object store
+    // under `core`'s Landlock grant and ran a reserved put/head/delete round-trip — so a served response
+    // PROVES the object-store data plane stood up under `core`'s Landlock+seccomp profile.
+    let read_resp = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host blob-plane node did not serve within 25s");
+        }
+        // Fail-closed: if the root exited, the load-bearing case is the object-storage self-validation
+        // hitting a fail-closed EACCES / killed syscall opening the fs store under `core`'s derived
+        // Landlock+seccomp profile (a `backend.blob` rw-grant/path mismatch — e.g. the former `"blob"`
+        // leaf — or a killed object-store syscall), so `run_node_blob_plane_self_validation` returned
+        // `Err` → `core` exited → FailNodeClosed.
+        if let Ok(Some(status)) = root.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host blob-plane composition \
+                 failed to stand up (the backend.blob object store would not open / answer a \
+                 put+head+delete under the derived Landlock profile? a `blobs` grant/path mismatch \
+                 EACCES? a killed object-store syscall? sandbox not Enforced?)"
+            );
+        }
+        match try_http_get(&addr) {
+            Ok(resp) if !resp.is_empty() => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // The node is up — which it could only be AFTER `core`'s object-storage self-validation passed under
+    // Landlock — and its read plane answers a real read (NOT the Phase-1 stub).
+    assert!(
+        read_resp.contains("node-self-host read plane"),
+        "expected the node read-plane body (the node stood up after the boot blob-plane self-validation), \
+         got:\n{read_resp}"
+    );
+    assert!(
+        !read_resp.contains("Phase 1 minimal serve"),
+        "the node-self-host backend must NOT serve the guest-workloads stub (the router must run live), \
+         got:\n{read_resp}"
+    );
+
+    // Belt-and-braces: the self-validation's put created the object under the `backend.blob` grant
+    // (`<data_dir>/blobs`), proving the fs open landed inside the granted subtree (not a sibling path a
+    // Landlock grant/path mismatch — the former `"blob"` leaf — would have forced).
+    assert!(
+        blobs_dir.exists(),
+        "expected the fs object-store directory (the backend.blob grant `{}`) to exist after the blob \
+         self-validation opened the configured store under the sandbox",
+        blobs_dir.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // The marker the CI gate greps — reached only after the node stood up (its boot object-storage
+    // self-validation opened the configured fs store under Landlock + ran a put/head/delete round-trip)
+    // AND served a real read-plane response over the full composed, sandboxed path.
+    println!("PRIVSEP NODE SELF-HOST BLOB-PLANE OK");
+}
+
+/// (C-MSG) Live gate for the **Phase-5 `backend.messaging` SELF-HOST — the MESSAGING DATA PLANE on the
+/// lightweight `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core`
+/// holds `backend.messaging` (CO-RESIDENT with `backend.kv` + `backend.blob`, as it must be) AND has a
+/// handler data plane configured STANDS UP AND SERVES — which it can do only after `core`'s boot messaging
+/// self-validation (`run_node_messaging_plane_self_validation` → `validate_node_messaging_plane`)
+/// CONSTRUCTED the node's already-CONFIGURED message bus (`LogMessaging` over the SAME default blob + KV
+/// stores the monolith builds) and ran a reserved-topic `publish` + `backlog` + `purge` round-trip UNDER
+/// `core`'s per-capability Landlock+seccomp profile.
+///
+/// This is the decisive proof of the ONE backend whose default store has NO own subtree: `LogMessaging`
+/// is layered on the node's KV (`<data_dir>/kv-slate`, index keys `mq*/…`) + blob (`<data_dir>/blobs`,
+/// payload keys `mqp/…`/`mqgp/…`) stores, so the probe reaches those subtrees ONLY via the `kv-slate` +
+/// `blobs` grants `core` holds by CO-RESIDENCY with `backend.kv` + `backend.blob`. A messaging holder
+/// MIS-SPLIT off that co-residency would EACCES-open a store it was not granted → `Err` → `core` exits →
+/// `FailNodeClosed` → the "exited early" panic (the fail-closed backstop). If the sandbox denied the
+/// publish/backlog/purge, the same path fires.
+///
+/// **DSN-serve ONLY.** No served guest→backend.messaging relay, and no per-message `signed_context` tenant
+/// propagation on a served path (the owner-gated follow-on). **Tenant-fencing preserved:** the probe routes
+/// through the SAME `LogMessaging` on a reserved topic structurally disjoint from every `{project}/bus/…`
+/// namespace, authenticated by construction (never a client's bus).
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)` job
+/// greps `PRIVSEP NODE SELF-HOST MESSAGING-PLANE OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition with a backend.messaging \
+            data-holder (co-resident with backend.kv + backend.blob, handler data plane configured) on \
+            os-process; the node stands up only after the boot messaging self-validation constructs the \
+            configured LogMessaging over the kv-slate + blobs stores under the Landlock grants and runs a \
+            reserved publish + backlog + purge round-trip; run via --include-ignored in the `live gate \
+            (privsep)` job"]
+fn privsep_node_self_host_messaging_plane_serves_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-msg-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let blobs_dir = data_dir.join("blobs");
+    let kv_slate_dir = data_dir.join("kv-slate");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // The SAME known-valid 4-instance composition, `node_serve: node-self-host`, handler data plane
+    // configured. `core` holds `backend.messaging` CO-RESIDENT with `backend.kv` + `backend.blob` (the
+    // only valid shape for the default LogMessaging, which has no own store), so it runs the boot messaging
+    // self-validation at stand-up: construct LogMessaging over the configured kv-slate + blobs stores under
+    // the sandbox + a reserved publish/backlog/purge round-trip.
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host messaging privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Poll a GET until the node serves. The node serves ONLY after `core` ran its boot messaging
+    // self-validation (gated on `config.handlers.is_some()`), which CONSTRUCTED LogMessaging over the
+    // configured kv-slate + blobs stores under `core`'s Landlock grants and ran a publish/backlog/purge
+    // round-trip — so a served response PROVES the messaging data plane stood up under the sandbox.
+    let read_resp = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host messaging-plane node did not serve within 25s");
+        }
+        // Fail-closed: if the root exited, the load-bearing case is the messaging self-validation hitting a
+        // fail-closed EACCES opening the kv-slate/blobs stores under `core`'s derived Landlock profile (the
+        // mis-split case, or a killed store syscall), so `run_node_messaging_plane_self_validation`
+        // returned `Err` → `core` exited → FailNodeClosed.
+        if let Ok(Some(status)) = root.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host messaging-plane \
+                 composition failed to stand up (the LogMessaging kv-slate/blobs stores would not open / \
+                 answer a publish+backlog+purge under the derived Landlock profile? a messaging holder \
+                 mis-split off its backend.kv+backend.blob co-residency? a killed store syscall? sandbox \
+                 not Enforced?)"
+            );
+        }
+        match try_http_get(&addr) {
+            Ok(resp) if !resp.is_empty() => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // The node is up — which it could only be AFTER `core`'s messaging self-validation passed under
+    // Landlock — and its read plane answers a real read (NOT the Phase-1 stub).
+    assert!(
+        read_resp.contains("node-self-host read plane"),
+        "expected the node read-plane body (the node stood up after the boot messaging-plane \
+         self-validation), got:\n{read_resp}"
+    );
+    assert!(
+        !read_resp.contains("Phase 1 minimal serve"),
+        "the node-self-host backend must NOT serve the guest-workloads stub (the router must run live), \
+         got:\n{read_resp}"
+    );
+
+    // Belt-and-braces: the self-validation's publish created the messaging payload under the
+    // `backend.blob` grant (`<data_dir>/blobs`) and the index under the `backend.kv` grant
+    // (`<data_dir>/kv-slate`) — proving the default LogMessaging reuses BOTH co-resident store subtrees
+    // (it has no own subtree), opened inside the granted walls (not sibling paths a mismatch would force).
+    assert!(
+        blobs_dir.exists(),
+        "expected the messaging payload store (the backend.blob grant `{}`) to exist after the messaging \
+         self-validation published under the sandbox",
+        blobs_dir.display()
+    );
+    assert!(
+        kv_slate_dir.exists(),
+        "expected the messaging index store (the backend.kv grant `{}`) to exist after the messaging \
+         self-validation published under the sandbox",
+        kv_slate_dir.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // The marker the CI gate greps — reached only after the node stood up (its boot messaging
+    // self-validation constructed LogMessaging over the co-resident kv-slate + blobs stores under Landlock
+    // + ran a publish/backlog/purge round-trip) AND served a real read-plane response.
+    println!("PRIVSEP NODE SELF-HOST MESSAGING-PLANE OK");
+}
+
 /// (D) Live gate for **P5-3-serve — the SERVED, AUTHORIZED client control-plane mutation** (the
 /// highest-stakes privsep delta: client→control-plane-write authz). This is the DECISIVE proof that the
 /// authz chain is correct AND that the authorized write lands UNDER the real `backend.kv` Landlock

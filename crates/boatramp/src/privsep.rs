@@ -3756,6 +3756,49 @@ mod instance_serve {
             run_node_sql_plane_self_validation(label, gate, config)?;
         }
 
+        // NODE-SELF-HOST OBJECT-STORAGE DATA PLANE SELF-VALIDATION (Phase-5 — `backend.blob` self-host):
+        // a node-self-host instance that HOLDS `backend.blob` opens the node's already-CONFIGURED object
+        // store (DSN-serve) and self-validates it — a reserved-probe `put` + `head` + `delete` round-trip
+        // through the SAME `boatramp_node::blobs::build_blobs` construction + the per-project
+        // `BlobBackends` resolver the monolith serves through — at stand-up and UNDER its per-capability
+        // seccomp/Landlock profile, BEFORE serving. It is the object-store counterpart of the `backend.sql`
+        // boot SQL-plane self-validation: fail-closed, a store open / round-trip failure (an EACCES on the
+        // `<data_dir>/blobs` object-store subtree — the former `"blob"` grant leaf would have mismatched —
+        // a killed syscall, or an unreachable cloud endpoint) returns `Err` → the instance exits → the
+        // root's `FailNodeClosed` tears the node down LOUDLY at boot rather than standing up a blob
+        // data-holder that silently refuses every object op. Gated on the node having a handler data plane
+        // (`config.handlers.is_some()`, the guest blob surface's home — keeping the P5-2/P5-3 read/write-
+        // plane gates, which omit the handlers section, UNAFFECTED). The served guest→backend.blob relay is
+        // the surfaced remaining work (the owner-gated authority-serve follow-on, like backend.sql).
+        if node_self_host
+            && gate.may_materialize(HostAuthority::BackendBlob)
+            && config.handlers.is_some()
+        {
+            run_node_blob_plane_self_validation(label, gate, config)?;
+        }
+
+        // NODE-SELF-HOST MESSAGING DATA PLANE SELF-VALIDATION (Phase-5 — `backend.messaging` self-host): a
+        // node-self-host instance that HOLDS `backend.messaging` constructs the node's already-CONFIGURED
+        // message bus and self-validates it — a reserved-topic `publish` + `backlog` + `purge` liveness
+        // round-trip through the SAME `boatramp_core::messaging::LogMessaging` the monolith serves through
+        // — at stand-up and UNDER its per-capability seccomp/Landlock profile, BEFORE serving. The default
+        // `LogMessaging` has NO own store: it is layered on the node's KV (`<data_dir>/kv-slate`, index
+        // keys `mq*/…`) + blob (`<data_dir>/blobs`, payload keys `mqp/…`/`mqgp/…`) stores, so this probe
+        // builds both the SAME way the monolith does (`build_kv` + `build_blobs`) and reaches them ONLY via
+        // the grants this instance holds by CO-RESIDENCY with `backend.kv` + `backend.blob` (the live-gate
+        // shape). Fail-closed: a store open / round-trip failure (an EACCES on kv-slate/blobs it was not
+        // granted — the mis-split case — a killed syscall, or an unreachable broker) returns `Err` → the
+        // instance exits → `FailNodeClosed`. Gated on `config.handlers.is_some()` (the guest messaging
+        // surface's home), keeping the read/write-plane gates UNAFFECTED. The served guest→backend.messaging
+        // relay + the per-message `signed_context` tenant propagation on the SERVED path are the owner-gated
+        // follow-on (this probe pins a reserved, tenant-disjoint topic — never a client's bus).
+        if node_self_host
+            && gate.may_materialize(HostAuthority::BackendMessaging)
+            && config.handlers.is_some()
+        {
+            run_node_messaging_plane_self_validation(label, gate, config)?;
+        }
+
         // NODE-SELF-HOST CONTROL-PLANE AUTHORIZER (Phase-5 P5-4): a SPLIT `control.admin-api` instance
         // (holds `control.admin-api`, NOT `backend.kv`) the composition designated a
         // control-authorize-serve link for SERVES the cross-instance authorize grammar (the `rights_for`
@@ -4748,6 +4791,425 @@ mod instance_serve {
              handler SQL engine (the `handlers` feature is off). Refusing fail-closed rather than standing \
              up a node that claims to serve a SQL data plane it cannot open; rebuild with `handlers` (the \
              batteries-included default) or drop `backend.sql` from the composition."
+        ))
+    }
+
+    // =====================================================================================
+    // Phase-5 `backend.blob` self-host — OBJECT-STORAGE DATA PLANE boot self-validation
+    // =====================================================================================
+
+    /// The reserved probe-object key prefix the node-self-host **`backend.blob`** boot self-validation
+    /// writes under (Phase-5 `backend.blob` self-host). The leading `_` makes it STRUCTURALLY disjoint
+    /// from every guest/host blob key family — guest objects are `hblob/…`, deploy blobs are
+    /// `{2hex}/{64hex}`, messaging payloads are `mqp/…`/`mqgp/…` — so the probe can never read or write
+    /// any tenant's or the node's real objects (the `backend.kv` write-plane probe's `_privsep/…` prefix
+    /// is un-collidable for the same reason). Authenticated by construction (run at stand-up, never on a
+    /// client's behalf), pinned to the reserved `default` project through the per-project resolver.
+    #[cfg(feature = "handlers")]
+    const BLOB_SELF_HOST_PROBE_KEY_PREFIX: &str = "_privsep/selfhost/blobplane-probe";
+
+    /// Node-self-host **OBJECT-STORAGE DATA PLANE** boot self-validation (Phase-5 `backend.blob`
+    /// self-host — the object-store analog of the `backend.sql` SQL-plane self-validation). Opens the
+    /// node's already-CONFIGURED object store (DSN-serve) UNDER this instance's installed per-capability
+    /// seccomp/Landlock profile and self-validates it — a reserved-probe `put` + `head` + `delete`
+    /// round-trip — BEFORE the instance serves a byte. Fail-closed: any failure returns `Err` → the
+    /// caller exits the instance → the root's `FailNodeClosed` tears the node down LOUDLY at boot. The
+    /// build+round-trip is async, so (exactly like the SQL/engine self-validations) it runs on a
+    /// dedicated thread with its own throwaway current-thread runtime, bounded by a fail-loud 30s join.
+    ///
+    /// **DSN-serve ONLY (holds the Phase-5 line).** It opens the node's already-CONFIGURED DEFAULT object
+    /// store (the single-node `fs` store under `<data_dir>/blobs`, or a cloud S3/GCS/Azure backend),
+    /// reusing [`boatramp_node::blobs::blob_args_from_serve_config`] + [`boatramp_node::blobs::build_blobs`]
+    /// so it opens the EXACT same store the monolith serve path does (no parallel re-implementation). It
+    /// does NOT resolve a sealed base credential, a BYO/per-project backend overlay, or serve a guest
+    /// relay — those entangle sealed creds / egress / end-principal re-validation and are the owner-gated
+    /// authority-serve follow-on (the blob analog of `backend.sql`'s managed-DB phase 3).
+    // TODO(authority-serve): extend the self-host blob plane to the sealed base S3 credential (#505),
+    // the per-project `[serve.blob_backends]` composite, the read-fallback secondary, and the SERVED
+    // guest→backend.blob relay. Each needs its own owner/Security trust decision — not this DSN-serve cut.
+    ///
+    /// **Tenant-fencing PRESERVED.** The probe reaches the store ONLY through the per-project resolver
+    /// [`BlobBackends::backend`](boatramp_core::blob_backends::BlobBackends::backend) (the SAME seam the
+    /// serve path resolves a project's bucket through), pinned to the reserved `default` project, on a
+    /// reserved key STRUCTURALLY disjoint from every `hblob/{scope}/…` guest namespace — the self-host
+    /// path adds NO alternate, unconfined object executor (key-prefix confinement + per-project
+    /// resolution are the blob isolation primitives; this validates the SAME ones).
+    #[cfg(feature = "handlers")]
+    fn run_node_blob_plane_self_validation(
+        label: &str,
+        gate: &MaterializationGate,
+        config: &ServerConfig,
+    ) -> Result<(), String> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Defensive: the caller already gates on `may_materialize(BackendBlob)`.
+        if !gate.may_materialize(HostAuthority::BackendBlob) {
+            return Ok(());
+        }
+
+        let data_dir = {
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            super::normalized_data_dir(config, &cwd)
+        };
+        // Build the DEFAULT `BlobArgs` the SAME way the monolith serve path does (single source of truth;
+        // cloned so nothing borrows `config` into the probe thread). `s3_credential: None` — the DSN-serve
+        // probe uses the configured default backend without the sealed-cred overlay (the follow-on).
+        let serve_cfg = config.serve.clone().unwrap_or_default();
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
+        tracing::info!(
+            instance = %label,
+            data_dir = %data_dir.display(),
+            backend = ?blob_args.blobs,
+            "[privsep] node-self-host object-storage data plane (backend.blob): self-validating the \
+             configured object store stands up + answers a put/head/delete round-trip under the \
+             backend.blob Landlock/seccomp profile (fail-closed at boot on any EACCES / killed syscall / \
+             unreachable endpoint)"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(format!("privsep-blob-selfval-{label}"))
+            .spawn(move || {
+                let r = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(validate_node_blob_plane(&blob_args, &data_dir)),
+                    Err(e) => Err(format!(
+                        "building a runtime for the blob self-validation: {e}"
+                    )),
+                };
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("spawning the blob self-validation thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+                tracing::info!(
+                    instance = %label,
+                    "[privsep] node-self-host object-storage data plane (backend.blob): self-validated \
+                     under the backend.blob Landlock/seccomp profile (put + head + delete through the \
+                     per-project BlobBackends resolver, no fail-closed EACCES / killed syscall)"
+                );
+                Ok(())
+            }
+            Ok(Err(why)) => Err(format!(
+                "node-self-host object-storage data plane ({label}): the configured object store failed \
+                 to stand up / answer a put+head+delete round-trip under the backend.blob Landlock/seccomp \
+                 profile ({why}). The most likely cause is that the `backend.blob` rw grant does not cover \
+                 the fs store path under `<data_dir>/blobs` (see `sandbox::backend_state_subdir(BackendBlob)` \
+                 — the leaf MUST be `blobs`), a killed object-store syscall, or an unreachable cloud \
+                 endpoint. Failing closed so the instance exits → FailNodeClosed fires."
+            )),
+            Err(_) => Err(format!(
+                "node-self-host object-storage data plane ({label}): the blob self-validation did not \
+                 complete within 30s under the backend.blob Landlock/seccomp profile — a syscall is \
+                 BLOCKING (not merely EACCES-failing), e.g. a grant/path-mismatch EACCES a retrying \
+                 object store spins on, or a stalled cloud endpoint. Failing closed so the instance \
+                 exits → FailNodeClosed fires."
+            )),
+        }
+    }
+
+    /// The async body of [`run_node_blob_plane_self_validation`]: open the node's configured DEFAULT
+    /// object store (DSN-serve), reach it through the per-project [`BlobBackends`] resolver pinned to the
+    /// reserved `default` project, and run a reserved-probe `put` + `head` (read-back) + `delete`. Every
+    /// step routes through the SAME [`boatramp_node::blobs::build_blobs`] + per-project resolver the
+    /// monolith serves through, so tenant-fencing is preserved by construction (no alternate executor).
+    #[cfg(feature = "handlers")]
+    pub(super) async fn validate_node_blob_plane(
+        blob_args: &boatramp_node::blobs::BlobArgs,
+        data_dir: &Path,
+    ) -> Result<(), String> {
+        use boatramp_core::PutMeta;
+        use boatramp_core::blob_backends::{BlobBackends, GlobalBlobBackend};
+        use boatramp_core::project::ProjectRef;
+        use futures::StreamExt;
+
+        // DSN-serve: open the node's already-CONFIGURED DEFAULT object store — the EXACT store the
+        // monolith serve path builds (single source of truth), under the `backend.blob` Landlock grant
+        // (`<data_dir>/blobs` for the fs default, pre-created before the ruleset install). No notify
+        // provisioning (`None, None`) — a boot probe never establishes the serving watcher.
+        let built = boatramp_node::blobs::build_blobs(blob_args, data_dir, None, None)
+            .await
+            .map_err(|e| {
+                format!("opening the configured object store under the backend.blob grant: {e}")
+            })?;
+
+        // TENANT-FENCING PRESERVED: reach the store ONLY through the per-project resolver
+        // `BlobBackends::backend(project)` (the SAME per-project seam the serve path resolves through),
+        // pinned to the reserved `default` project — the self-host path never opens a backend outside
+        // the per-project resolver.
+        let backends = GlobalBlobBackend::new(built.storage);
+        let store = backends.backend(ProjectRef::DEFAULT);
+
+        // Reserved-probe round-trip (structurally disjoint from every guest/host key family): write a
+        // tiny object, head it back (read-back round-trip, not a blind put), and delete it (no residue,
+        // never a client's data).
+        let key = format!("{BLOB_SELF_HOST_PROBE_KEY_PREFIX}/{}", std::process::id());
+        let body: boatramp_core::ByteStream = futures::stream::once(async {
+            Ok(bytes::Bytes::from_static(
+                b"privsep backend.blob self-validation probe",
+            ))
+        })
+        .boxed();
+        store
+            .put(&key, body, PutMeta::default())
+            .await
+            .map_err(|e| format!("putting the reserved probe object under the sandbox: {e}"))?;
+        store.head(&key).await.map_err(|e| {
+            format!("heading the reserved probe object (read-back) under the sandbox: {e}")
+        })?;
+        store
+            .delete(&key)
+            .await
+            .map_err(|e| format!("deleting the reserved probe object under the sandbox: {e}"))?;
+        Ok(())
+    }
+
+    // =====================================================================================
+    // Phase-5 `backend.messaging` self-host — MESSAGING DATA PLANE boot self-validation
+    // =====================================================================================
+
+    /// The reserved probe-topic prefix the node-self-host **`backend.messaging`** boot self-validation
+    /// publishes under (Phase-5 `backend.messaging` self-host). The leading `_` makes it STRUCTURALLY
+    /// disjoint from every `{project}/bus/…` tenant/project bus namespace the messaging shim scopes
+    /// client topics under (`messaging_shim`), so the probe can never read, write, or purge any tenant's
+    /// or project's real messages. Authenticated by construction (run at stand-up, never on a client's
+    /// behalf; no guest-named topic, no client `signed_context`).
+    #[cfg(feature = "handlers")]
+    const MESSAGING_SELF_HOST_PROBE_TOPIC_PREFIX: &str = "_privsep/selfhost/msgplane-probe";
+
+    /// Node-self-host **MESSAGING DATA PLANE** boot self-validation (Phase-5 `backend.messaging`
+    /// self-host). Constructs the node's already-CONFIGURED message bus UNDER this instance's installed
+    /// per-capability seccomp/Landlock profile and self-validates it — a reserved-topic `publish` +
+    /// `backlog` (read-back) + `purge` liveness round-trip — BEFORE the instance serves a byte.
+    /// Fail-closed: any failure returns `Err` → the instance exits → `FailNodeClosed`. The build+round-trip
+    /// is async, bounded by a fail-loud 30s join on a dedicated thread + throwaway current-thread runtime.
+    ///
+    /// **The default `LogMessaging` has NO own store** — it is layered on the node's KV
+    /// (`<data_dir>/kv-slate`, index keys `mq*/…`) + blob (`<data_dir>/blobs`, payload keys
+    /// `mqp/…`/`mqgp/…`) stores. So this probe builds BOTH the SAME way the monolith serve path does
+    /// (`build_kv` + `build_blobs` — single source of truth) and constructs
+    /// [`LogMessaging`](boatramp_core::messaging::LogMessaging) over them, reaching those subtrees ONLY via
+    /// the `kv-slate` + `blobs` grants this instance holds by CO-RESIDENCY with `backend.kv` +
+    /// `backend.blob` (the live-gate composition's shape). A `backend.messaging` holder MIS-SPLIT off that
+    /// co-residency fails closed HERE (an EACCES opening kv-slate/blobs it was not granted) — a loud boot
+    /// `FailNodeClosed`, not a silent degrade. **DSN-serve ONLY:** no served guest→backend.messaging relay,
+    /// and no per-message `signed_context` tenant propagation on a SERVED path (that is the owner-gated
+    /// follow-on); this probe pins a reserved, tenant-disjoint topic.
+    // TODO(authority-serve): extend the self-host messaging plane to the SERVED guest→backend.messaging
+    // relay (which carries the host-stamped per-producer `signed_context` tenant envelope + the
+    // `{tenant}`-template drain verification) and any remote-broker binding. Owner-gated, not this cut.
+    ///
+    /// **Tenant-fencing PRESERVED.** The probe routes through the SAME `LogMessaging` the monolith serves
+    /// through (no alternate executor), on a reserved topic STRUCTURALLY disjoint from every
+    /// `{project}/bus/…` namespace — so it cannot reach any tenant/project bus. Per-message tenant
+    /// propagation (`signed_context`/`{tenant}`-template) is a SERVED-path/consumer concern not exercised
+    /// by this boot publish/purge of a reserved topic (there is no client principal at boot).
+    #[cfg(feature = "handlers")]
+    fn run_node_messaging_plane_self_validation(
+        label: &str,
+        gate: &MaterializationGate,
+        config: &ServerConfig,
+    ) -> Result<(), String> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Defensive: the caller already gates on `may_materialize(BackendMessaging)`.
+        if !gate.may_materialize(HostAuthority::BackendMessaging) {
+            return Ok(());
+        }
+
+        let data_dir = {
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            super::normalized_data_dir(config, &cwd)
+        };
+        // The default message bus is layered on the SAME default blob + KV stores the monolith builds
+        // (cloned so nothing borrows `config` into the probe thread). The KV backend is derived from
+        // `[serve.kv]` exactly as `build_routing_deploy_store` does (sql ⇒ Sql, else the Slatedb default).
+        let serve_cfg = config.serve.clone().unwrap_or_default();
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
+        let sql_kv: Option<crate::config::SqlKvConfig> = config
+            .serve
+            .as_ref()
+            .and_then(|s| s.kv.as_ref())
+            .and_then(|k| k.sql.clone());
+        tracing::info!(
+            instance = %label,
+            data_dir = %data_dir.display(),
+            "[privsep] node-self-host messaging data plane (backend.messaging): self-validating the \
+             configured message bus (LogMessaging over kv-slate + blobs) stands up + answers a \
+             publish/backlog/purge round-trip under the backend.messaging Landlock/seccomp profile \
+             (fail-closed at boot on any EACCES / killed syscall / unreachable broker)"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        // Detached on purpose (see the success arm below): bind to `_handle` so dropping it at scope end
+        // detaches the worker rather than blocking — the result arrives over the bounded `recv_timeout`.
+        let _handle = std::thread::Builder::new()
+            .name(format!("privsep-msg-selfval-{label}"))
+            .spawn(move || {
+                let r = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(validate_node_messaging_plane(
+                        &blob_args,
+                        sql_kv.as_ref(),
+                        &data_dir,
+                    )),
+                    Err(e) => Err(format!(
+                        "building a runtime for the messaging self-validation: {e}"
+                    )),
+                };
+                let _ = tx.send(r);
+            })
+            .map_err(|e| format!("spawning the messaging self-validation thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            // NB: unlike the SQL/blob probes, the messaging probe does NOT block-`join` its worker on
+            // success — the configured KV may be a single-writer SlateDB whose `Db` drop can drain
+            // compactor/GC in the background (memory `slatedb-test-flake-rootcause`). The result already
+            // arrived over the bounded `recv_timeout`, so the handle is detached; the node's OWN data
+            // plane then re-opens the KV with `KvOpenPolicy::SelfHeal` + SlateDB writer-epoch fencing,
+            // exactly as a node restart re-opens a store the previous process did not cleanly close.
+            Ok(Ok(())) => {
+                tracing::info!(
+                    instance = %label,
+                    "[privsep] node-self-host messaging data plane (backend.messaging): self-validated \
+                     under the backend.messaging Landlock/seccomp profile (publish + backlog + purge \
+                     through LogMessaging over the co-resident kv-slate + blobs grants, no fail-closed \
+                     EACCES / killed syscall)"
+                );
+                Ok(())
+            }
+            Ok(Err(why)) => Err(format!(
+                "node-self-host messaging data plane ({label}): the configured message bus failed to \
+                 stand up / answer a publish+backlog+purge round-trip under the backend.messaging \
+                 Landlock/seccomp profile ({why}). The default LogMessaging is layered on the node's KV \
+                 (`<data_dir>/kv-slate`) + blob (`<data_dir>/blobs`) stores, so the most likely cause is \
+                 that this instance was mis-split OFF its `backend.kv`+`backend.blob` co-residency and \
+                 EACCES-opened a store subtree it was not granted, a killed SQLite/object-store syscall, \
+                 or an unreachable broker. Failing closed so the instance exits → FailNodeClosed fires."
+            )),
+            Err(_) => Err(format!(
+                "node-self-host messaging data plane ({label}): the messaging self-validation did not \
+                 complete within 30s under the backend.messaging Landlock/seccomp profile — a syscall is \
+                 BLOCKING (not merely EACCES-failing), e.g. a grant/path-mismatch EACCES a retrying store \
+                 spins on, or a stalled broker. Failing closed so the instance exits → FailNodeClosed fires."
+            )),
+        }
+    }
+
+    /// The async body of [`run_node_messaging_plane_self_validation`]: build the node's configured
+    /// DEFAULT blob + KV stores (DSN-serve — the SAME `build_blobs` + `build_kv` the monolith serves
+    /// through), construct [`LogMessaging`](boatramp_core::messaging::LogMessaging) over them EXACTLY as
+    /// `build_handler_runtime` does, and run a reserved-topic `publish` + `backlog` (read-back) +
+    /// `purge` round-trip. No alternate executor; tenant-fencing preserved by the reserved,
+    /// prefix-disjoint topic + the same construction.
+    #[cfg(feature = "handlers")]
+    pub(super) async fn validate_node_messaging_plane(
+        blob_args: &boatramp_node::blobs::BlobArgs,
+        sql_kv: Option<&crate::config::SqlKvConfig>,
+        data_dir: &Path,
+    ) -> Result<(), String> {
+        use boatramp_core::kv::KvOpenPolicy;
+        use boatramp_core::messaging::{LogMessaging, Messaging};
+        use boatramp_node::backends::{KvBackend, build_kv};
+
+        // The messaging payload store: the node's configured DEFAULT object store (payloads under
+        // `<data_dir>/blobs`, keys `mqp/…`/`mqgp/…`), via the SAME `build_blobs` the monolith uses.
+        let built = boatramp_node::blobs::build_blobs(blob_args, data_dir, None, None)
+            .await
+            .map_err(|e| {
+                format!("opening the object store (messaging payloads) under the backend.blob grant: {e}")
+            })?;
+
+        // The messaging index store: the node's configured DEFAULT control-plane KV (indices under
+        // `<data_dir>/kv-slate`, keys `mq*/…`), via the SAME `build_kv` the monolith/`build_routing_deploy_store`
+        // uses, with `KvOpenPolicy::SelfHeal` (the serve-path default). A throwaway handle: dropped when
+        // the probe runtime returns; the node's own data plane re-opens it (SlateDB writer-epoch fencing).
+        let backend = if sql_kv.is_some() {
+            KvBackend::Sql
+        } else {
+            KvBackend::Slatedb
+        };
+        let kv = build_kv(backend, data_dir, None, KvOpenPolicy::SelfHeal, sql_kv)
+            .await
+            .map_err(|e| {
+                format!("opening the control-plane KV (messaging indices) under the backend.kv grant: {e}")
+            })?;
+
+        // Construct the message bus EXACTLY as `boatramp_node::handlers::build_handler_runtime` does
+        // (LogMessaging over blob + KV; `new` defaults to strong flush-per-publish durability). No
+        // alternate, unscoped messaging executor — the SAME bus the monolith serves through.
+        let bus = LogMessaging::new(built.storage, kv);
+
+        // Reserved-topic liveness round-trip (prefix-disjoint from every `{project}/bus/…` namespace):
+        // publish (payload→blob, index→kv, flushed), read the backlog (index read-back), then purge
+        // (payload+index delete) — never a client's bus, no residue.
+        let topic = format!(
+            "{MESSAGING_SELF_HOST_PROBE_TOPIC_PREFIX}/{}",
+            std::process::id()
+        );
+        // A payload LARGER than `INLINE_MAX` (4096) so LogMessaging SPILLS it to the blob store
+        // (`mqp/{topic}/{id}` under `<data_dir>/blobs`) instead of inlining it in the kv index —
+        // exercising BOTH the blobs payload-write path AND the kv-slate index-write path under the
+        // sandbox (the two co-resident subtrees messaging reuses, each its own authority's grant).
+        let payload = vec![0xA5u8; boatramp_core::messaging::INLINE_MAX + 1024];
+        bus.publish(&topic, &payload)
+            .await
+            .map_err(|e| {
+                format!("publishing the reserved probe message (payload→blob, index→kv) under the sandbox: {e}")
+            })?;
+        bus.backlog(&topic).await.map_err(|e| {
+            format!("reading the reserved probe backlog (index read-back) under the sandbox: {e}")
+        })?;
+        bus.purge_topic(&topic)
+            .await
+            .map_err(|e| format!("purging the reserved probe topic under the sandbox: {e}"))?;
+        Ok(())
+    }
+
+    /// Fail-closed stub for a build with NO handler data plane (the `handlers` feature off, which also
+    /// drops the `bytes`/`http` serve deps the probe's object `put` needs): a node-self-host composition
+    /// that holds `backend.blob` on a build that cannot serve a handler data plane is a misconfiguration —
+    /// refuse rather than stand up a node that claims to self-host an object-storage data plane it has no
+    /// serve code for. Mirrors the `backend.sql` no-handlers stub. (The batteries-included default + the
+    /// privsep live gate both enable `handlers`.)
+    #[cfg(not(feature = "handlers"))]
+    fn run_node_blob_plane_self_validation(
+        label: &str,
+        _gate: &MaterializationGate,
+        _config: &ServerConfig,
+    ) -> Result<(), String> {
+        Err(format!(
+            "node-self-host composition holds `backend.blob` on instance {label:?}, but this build has \
+             NO handler data plane (the `handlers` feature is off). Refusing fail-closed rather than \
+             standing up a node that claims to self-host an object-storage data plane it cannot serve; \
+             rebuild with `handlers` (the batteries-included default) or drop `backend.blob` from the \
+             composition."
+        ))
+    }
+
+    /// Fail-closed stub for a build with NO handler data plane (the `handlers` feature off): mirrors the
+    /// `backend.blob`/`backend.sql` no-handlers stubs — refuse a `backend.messaging` holder rather than
+    /// stand up a node that claims to self-host a messaging data plane it has no serve code for.
+    #[cfg(not(feature = "handlers"))]
+    fn run_node_messaging_plane_self_validation(
+        label: &str,
+        _gate: &MaterializationGate,
+        _config: &ServerConfig,
+    ) -> Result<(), String> {
+        Err(format!(
+            "node-self-host composition holds `backend.messaging` on instance {label:?}, but this build \
+             has NO handler data plane (the `handlers` feature is off). Refusing fail-closed rather than \
+             standing up a node that claims to self-host a messaging data plane it cannot serve; rebuild \
+             with `handlers` (the batteries-included default) or drop `backend.messaging` from the \
+             composition."
         ))
     }
 
@@ -9557,6 +10019,99 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         assert!(
             tmp.join("handlers-sql").exists(),
             "the libsql default store must open under <data_dir>/handlers-sql (the backend.sql grant)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `backend.blob` SELF-HOST apply-path (host): the node-self-host OBJECT-STORAGE DATA-PLANE boot
+    /// self-validation opens the node's DEFAULT `fs` object store (`ServeConfig` default ⇒
+    /// `BlobBackend::Fs` ⇒ `<data_dir>/blobs`) through the SAME per-project
+    /// [`boatramp_core::blob_backends::BlobBackends::backend`] resolver the monolith serves through, runs a
+    /// reserved `put` + `head` + `delete` round-trip, and reports `Ok`. This proves the DSN-serve LOGIC
+    /// end-to-end over a REAL fs tempdir (the self-host path reaches the store only through the per-project
+    /// resolver on a reserved, prefix-disjoint key — no alternate, unconfined object executor). Whether it
+    /// survives the per-capability seccomp/Landlock profile (the object-store syscalls under the
+    /// `backend.blob` grant) is the LIGHTHOUSE live gate's job — a host test over a tempdir is a FALSE
+    /// GREEN for the sandbox question (design §5 / memory `ship-the-fix-not-the-incident`).
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    #[tokio::test]
+    async fn node_self_host_blob_plane_self_validates_over_a_local_fs_store() {
+        let tmp = std::env::temp_dir().join(format!(
+            "boatramp-selfhost-blobplane-hosttest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create the host-test data dir");
+
+        // DSN-serve the DEFAULT fs object store (ServeConfig default ⇒ BlobBackend::Fs ⇒
+        // `<data_dir>/blobs`) via the SAME `blob_args_from_serve_config` + `build_blobs` the monolith uses,
+        // resolve the reserved `default` project through the per-project resolver, and put+head+delete a
+        // reserved probe object. Fail-closed ⇒ `Err`, which this asserts does NOT happen for a healthy store.
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(
+            &crate::config::ServeConfig::default(),
+        );
+        super::instance_serve::validate_node_blob_plane(&blob_args, &tmp)
+            .await
+            .expect(
+                "the configured object store must stand up + answer a put/head/delete round-trip \
+                 (DSN-serve logic)",
+            );
+
+        // The fs default store landed under the `backend.blob` grant subtree (`<data_dir>/blobs`) — the
+        // SAME path `sandbox::backend_state_subdir(BackendBlob)` grants (the leaf is now `blobs`, not the
+        // former mismatched `blob`), so a live sandbox run opens it inside the Landlock wall.
+        assert!(
+            tmp.join("blobs").exists(),
+            "the fs default object store must open under <data_dir>/blobs (the backend.blob grant)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `backend.messaging` SELF-HOST apply-path (host): the node-self-host MESSAGING DATA-PLANE boot
+    /// self-validation constructs the node's DEFAULT message bus — `LogMessaging` over the SAME default
+    /// blob (`<data_dir>/blobs`) + KV (`<data_dir>/kv-slate`) stores the monolith builds — runs a reserved
+    /// `publish` + `backlog` + `purge` round-trip, and reports `Ok`. This proves the DSN-serve LOGIC over
+    /// REAL local stores (the self-host path routes through the SAME `LogMessaging` on a reserved,
+    /// prefix-disjoint topic — no alternate, unscoped messaging executor; and it confirms the default
+    /// messaging backend has no own store but reuses kv-slate + blobs). Whether the stores open + round-trip
+    /// under the per-capability seccomp/Landlock profile (the co-resident `backend.kv`+`backend.blob`
+    /// grants) is the LIGHTHOUSE live gate's job — a host test over tempdirs is a FALSE GREEN for that.
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test]
+    async fn node_self_host_messaging_plane_self_validates_over_local_kv_and_blob_stores() {
+        let tmp = std::env::temp_dir().join(format!(
+            "boatramp-selfhost-msgplane-hosttest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create the host-test data dir");
+
+        // DSN-serve the DEFAULT message bus (LogMessaging over the fs blob store + the Slatedb KV, both
+        // built the SAME way the monolith serve path does), publish→backlog→purge a reserved probe topic.
+        // Fail-closed ⇒ `Err`, which this asserts does NOT happen for healthy local stores.
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(
+            &crate::config::ServeConfig::default(),
+        );
+        super::instance_serve::validate_node_messaging_plane(&blob_args, None, &tmp)
+            .await
+            .expect(
+                "the configured message bus must stand up + answer a publish/backlog/purge round-trip \
+                 (DSN-serve logic)",
+            );
+
+        // The default LogMessaging has NO own store: its payloads landed under the `backend.blob` grant
+        // (`<data_dir>/blobs`, keys `mqp/…`) and its indices under the `backend.kv` grant
+        // (`<data_dir>/kv-slate`, keys `mq*/…`) — the SAME subtrees the co-resident backend.kv+backend.blob
+        // authorities grant, which is why a messaging self-host holder must be co-resident with them.
+        assert!(
+            tmp.join("blobs").exists(),
+            "messaging payloads must land under <data_dir>/blobs (the backend.blob grant)"
+        );
+        assert!(
+            tmp.join("kv-slate").exists(),
+            "messaging indices must land under <data_dir>/kv-slate (the backend.kv grant)"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

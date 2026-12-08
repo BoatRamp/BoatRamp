@@ -1928,9 +1928,22 @@ jobs:
   # already-CONFIGURED SQL (DSN-serve: the libsql store under the backend.sql Landlock grant
   # <data_dir>/handlers-sql, or a remote sqld) and ran an RLS-preserving connect + SELECT 1 + rollback
   # through the SAME tenant-scoping SqlBackends seam the monolith serves through, under its Landlock/
-  # seccomp profile with no fail-closed EACCES (marker `PRIVSEP NODE SELF-HOST SQL-PLANE OK`). All fourteen
-  # are `#[ignore]`d (they fork + sandbox against the live kernel) so `--include-ignored` runs them. Greps
-  # every marker + the pass count so a silent skip / compile-out fails the merge.
+  # seccomp profile with no fail-closed EACCES (marker `PRIVSEP NODE SELF-HOST SQL-PLANE OK`); (15,
+  # backend.blob self-host) an instance holding `backend.blob` with a handler data plane configured — the
+  # node SELF-HOSTS its object-storage data plane — STANDS UP + serves only after its boot object-storage
+  # self-validation OPENED the node's already-CONFIGURED object store (DSN-serve: the fs store under the
+  # backend.blob Landlock grant <data_dir>/blobs — the 'blob'->'blobs' leaf reconciliation is the
+  # load-bearing fix — or a cloud backend) and ran a reserved put + head + delete round-trip through the
+  # SAME build_blobs + per-project BlobBackends resolver the monolith serves through, with no fail-closed
+  # EACCES (marker `PRIVSEP NODE SELF-HOST BLOB-PLANE OK`); and (16, backend.messaging self-host) an
+  # instance holding `backend.messaging` CO-RESIDENT with backend.kv + backend.blob — the default
+  # LogMessaging has NO own store, it is layered on the node's kv-slate (indices) + blobs (payloads)
+  # stores — STANDS UP + serves only after its boot messaging self-validation CONSTRUCTED the node's
+  # already-CONFIGURED LogMessaging over the SAME build_kv + build_blobs the monolith builds and ran a
+  # reserved-topic publish + backlog + purge round-trip under its Landlock/seccomp profile with no
+  # fail-closed EACCES (marker `PRIVSEP NODE SELF-HOST MESSAGING-PLANE OK`). All sixteen are `#[ignore]`d
+  # (they fork + sandbox against the live kernel) so `--include-ignored` runs them. Greps every marker +
+  # the pass count so a silent skip / compile-out fails the merge.
   live-gate-privsep:
     name: live gate (privsep)
     runs-on: ubuntu-latest
@@ -1951,8 +1964,8 @@ jobs:
           set -eo pipefail
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp \
             --features sandbox --test privsep_live -- --include-ignored --nocapture 2>&1 | tee privsep-live.log
-          grep -qE 'test result: ok\. 14 passed' privsep-live.log \
-            || { echo "::error::privsep live gate did not run all fourteen tests (silent skip or a failure)" >&2; exit 1; }
+          grep -qE 'test result: ok\. 16 passed' privsep-live.log \
+            || { echo "::error::privsep live gate did not run all sixteen tests (silent skip or a failure)" >&2; exit 1; }
           grep -q 'PRIVSEP LIVE OK' privsep-live.log \
             || { echo "::error::privsep composition live gate never reached its marker (a WS-C root-spawn / fd-pass / per-instance-sandbox / serving-splice regression)" >&2; exit 1; }
           grep -q 'PRIVSEP PROC-MEM WALL OK' privsep-live.log \
@@ -1983,6 +1996,10 @@ jobs:
             || { echo "::error::privsep node-self-host EXEC-ENGINE gate never reached its marker (Phase-5 P5-4-proper: under node_serve=node-self-host an instance holding exec.wasmtime — the node OWNS its wasm execution engine — must STAND UP + serve, which it can only do after its boot engine self-validation BUILT the wasm engine + COMPILED a component — the cranelift codegen → executable-mmap(PROT_EXEC) path a read/write/stub serve never touches — under the instance's derived per-capability Enforced Landlock/seccomp profile with NO fail-closed EACCES / killed syscall; a killed JIT syscall or a Landlock wall FailNodeCloses the node (the gate's exited-early panic), and the gate ALSO asserts the engine self-validation SUCCESS log appeared (a silent skip/compile-out fails that) — or a silent skip/compile-out of the whole test fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §2 P5-4)" >&2; exit 1; }
           grep -q 'PRIVSEP NODE SELF-HOST SQL-PLANE OK' privsep-live.log \
             || { echo "::error::privsep node-self-host SQL-PLANE gate never reached its marker (Phase-5 backend.sql self-host: under node_serve=node-self-host an instance holding backend.sql with a handler SQL data plane configured — the node SELF-HOSTS its SQL data plane — must STAND UP + serve, which it can only do after its boot SQL data-plane self-validation OPENED the node's already-CONFIGURED SQL (DSN-serve: the libsql store under the backend.sql Landlock grant <data_dir>/handlers-sql, or a remote sqld) and ran an RLS-preserving connect + SELECT 1 + rollback — through the SAME tenant-scoping SqlBackends::database seam + SqlBackend::begin_with_gucs the monolith serves through — under the instance's derived per-capability Enforced Landlock/seccomp profile with NO fail-closed EACCES / killed syscall; a handlers-sql grant/path mismatch EACCES or a killed SQLite syscall FailNodeCloses the node (the gate's exited-early panic). DSN-serve only: no provisioning/superuser (managed-DB phase 3) and no served guest->backend.sql SQL relay yet. A regression that bypasses RLS, opens SQL outside the tenant-scoping resolver, or a silent skip/compile-out fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
+          grep -q 'PRIVSEP NODE SELF-HOST BLOB-PLANE OK' privsep-live.log \
+            || { echo "::error::privsep node-self-host BLOB-PLANE gate never reached its marker (Phase-5 backend.blob self-host: under node_serve=node-self-host an instance holding backend.blob with a handler data plane configured — the node SELF-HOSTS its object-storage data plane — must STAND UP + serve, which it can only do after its boot object-storage self-validation OPENED the node's already-CONFIGURED object store (DSN-serve: the fs store under the backend.blob Landlock grant <data_dir>/blobs — the leaf is now 'blobs', the former 'blob' was a MISMATCH — or a cloud S3/GCS/Azure backend) and ran a reserved put + head + delete round-trip — through the SAME boatramp_node::blobs::build_blobs construction + the per-project BlobBackends::backend(default) resolver the monolith serves through — under the instance's derived per-capability Enforced Landlock/seccomp profile with NO fail-closed EACCES / killed syscall; a blobs grant/path mismatch EACCES or a killed object-store syscall FailNodeCloses the node (the gate's exited-early panic). DSN-serve only: no sealed base cred / BYO / per-project overlay and no served guest->backend.blob relay yet (the owner-gated authority-serve follow-on). A regression that opens the store outside the per-project resolver, or a silent skip/compile-out fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
+          grep -q 'PRIVSEP NODE SELF-HOST MESSAGING-PLANE OK' privsep-live.log \
+            || { echo "::error::privsep node-self-host MESSAGING-PLANE gate never reached its marker (Phase-5 backend.messaging self-host: under node_serve=node-self-host an instance holding backend.messaging — CO-RESIDENT with backend.kv + backend.blob, as it MUST be: the default LogMessaging has NO own store, it is layered on the node's KV <data_dir>/kv-slate (index keys mq*/) + blob <data_dir>/blobs (payload keys mqp//mqgp/) stores — with a handler data plane configured must STAND UP + serve, which it can only do after its boot messaging self-validation CONSTRUCTED the node's already-CONFIGURED LogMessaging over the SAME build_kv + build_blobs the monolith builds and ran a reserved-topic publish + backlog + purge round-trip — under the instance's derived per-capability Enforced Landlock/seccomp profile with NO fail-closed EACCES / killed syscall; a messaging holder mis-split off its backend.kv+backend.blob co-residency EACCES-opens a store subtree it was not granted, or a killed store syscall, FailNodeCloses the node (the gate's exited-early panic). DSN-serve only: no served guest->backend.messaging relay and no per-message signed_context tenant propagation on a served path yet (the owner-gated follow-on; the probe pins a reserved topic structurally disjoint from every {project}/bus/ namespace). A regression that opens a bus outside the reserved topic, or a silent skip/compile-out fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
 
   # cap-req #31 RUNTIME per-tenant DNS-credential gate (marker `DNS-PUBLISH TENANT-CREDS LIVE OK`). One
   # end-to-end run over the REAL `TenantDnsCredStore` (sealing envelope) + a FAKE provider factory (no
