@@ -1066,6 +1066,21 @@ fn try_http_get_host(addr: &str, host: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// One blocking HTTP/1.1 `GET <path>` with `Connection: close`, returning the raw response text.
+/// Used by the P5-4 node-own-function gate to drive a `GET /_node/fn/..` node-own function request.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+fn try_http_get_path(addr: &str, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: node.local\r\nConnection: close\r\n\r\n").as_bytes(),
+    )?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// One blocking HTTP/1.1 `GET /` with `Connection: close`, returning the raw response text.
 fn try_http_get(addr: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(addr)?;
@@ -3931,4 +3946,335 @@ fn assert_proc_mem_wall(verdict: ProcMemVerdict) {
     );
     // The marker the CI gate greps — reached only after the capless sibling was walled off.
     println!("{PROC_MEM_WALL_MARKER}");
+}
+
+// =============================================================================
+// (F, P5-4 — owner decisions D4 + D5) NODE-OWN FUNCTION serve routing + the
+// node-own-EXCLUSIVE wasmtime compile cache.
+// =============================================================================
+//
+// This single `#[ignore]`d gate proves BOTH halves of the last data/compute-plane privsep increment
+// before the P5-6 flip, under the real kernel + the per-instance Landlock/seccomp wall:
+//
+//   (a) D4 — a NODE-OWN FUNCTION is SERVED by a NODE-SCOPED `exec.wasmtime` engine. A node-self-host
+//       composition's `edge` frontend splices to `fnx`, a static instance holding ONLY `exec.wasmtime`
+//       (the node's OWN engine, DISTINCT from the per-tenant guest templates — no `PerTenantTemplate`
+//       lifecycle, no guest project scope). A `GET /_node/fn/console` is classified to the
+//       `exec.wasmtime` EXECUTION surface, routed `Local`, and SERVED by invoking the node-scoped
+//       engine (compile + instantiate + call under `fnx`'s derived profile) — the body carries the
+//       engine's answer (42). A killed JIT syscall / Landlock wall ⇒ the invoke fails ⇒ 503 ⇒ the poll
+//       never sees `answer=42` ⇒ the gate times out LOUD; a stubbed 200 would carry no answer.
+//
+//   (b) D5 — the compile cache is node-own-EXCLUSIVE, with TEETH. The node-own `exec.wasmtime` holder
+//       is granted `<data_dir>/wasmtime-cache` RW Landlock-exclusively (the substitute for the local
+//       cache's missing content MAC). A SECOND fork proves the exclusivity has teeth: a composition
+//       that places a node-own (non-template) `exec.wasmtime` holder on TWO instances is REFUSED
+//       fail-closed BEFORE any spawn (the root exits non-zero, its stderr naming the exclusivity
+//       violation) — so no OTHER instance can be granted/write the cache (a second writer is a
+//       cross-instance cache-poisoning → RCE vector). Guests get NO shared cache: a per-tenant template
+//       holds the same `{exec.wasmtime}` cap set but is exempt from the grant (the lifecycle, not the
+//       cap set, decides), so this gate's node-own engine is the ONLY cache writer.
+//
+// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+// job greps `PRIVSEP NODE SELF-HOST FUNCTIONS OK`.
+
+/// The success marker the CI gate greps.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+const FUNCTIONS_MARKER: &str = "PRIVSEP NODE SELF-HOST FUNCTIONS OK";
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose fnx holds ONLY \
+            exec.wasmtime and serves a node-own function through the node-scoped engine under its \
+            Landlock/seccomp profile; a second fork proves the node-own exec cache is EXCLUSIVE (a \
+            two-holder composition is refused). Run via --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_functions_serves_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-functions-{}",
+        std::process::id()
+    ));
+
+    // ---- (a) + the live cache grant: the SERVING composition ------------------------------------
+    //
+    // The known-valid union==ALL, no-forbidden-co-residency shape, with exec.wasmtime split onto its
+    // OWN static instance `fnx` that RECEIVES the frontend splice (so a node-own function request
+    // reaches the node-scoped engine). `node_serve: NodeSelfHost`.
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+    let stderr_path = tmp.join("root.stderr.log");
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-fn"],
+            ),
+            "fnx": (
+                capabilities: ["exec.wasmtime"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-fn"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: [],
+            ),
+        }},
+        links: {{ "to-fn": (from: "edge", to: "fnx", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host functions privsep config");
+
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    // Poll the node-own function endpoint until the node-scoped engine serves `answer=42` (a real
+    // invoke under the sandbox), or the root exits early (a stand-up fail-close), or we time out.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let response = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "the node-self-host node did not serve a node-own function within 30s (the node-scoped \
+                 engine's compile/instantiate/invoke under fnx's Landlock/seccomp profile never produced \
+                 answer=42?)\n--- root stderr ---\n{log}"
+            );
+        }
+        if let Ok(Some(status)) = root.try_wait() {
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host functions composition \
+                 failed to stand up (fnx's node-scoped engine would not build/compile under the \
+                 exec.wasmtime Landlock/seccomp profile? the exclusive wasmtime-cache grant denied? \
+                 sandbox not Enforced?).\n--- root stderr ---\n{log}"
+            );
+        }
+        match try_http_get_path(&addr, "/_node/fn/console") {
+            Ok(resp) if resp.contains("answer=42") => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    // The node-own engine's BUILD log (deterministic at stand-up) — proves the node-scoped engine was
+    // built for the node's OWN functions (not a silent skip / compile-out).
+    const ENGINE_BUILD_LOG: &str =
+        "node-scoped exec.wasmtime engine built for the node's OWN functions";
+    let log_deadline = Instant::now() + Duration::from_secs(10);
+    let log = loop {
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        if log.contains(ENGINE_BUILD_LOG) || matches!(root.try_wait(), Ok(Some(_))) {
+            break log;
+        }
+        if Instant::now() > log_deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // Snapshot whether the node-own holder's EXCLUSIVE cache subtree was created + populated (the grant
+    // is live + writable by the node-own engine) BEFORE tearing the composition down.
+    let cache_dir = data_dir.join("wasmtime-cache");
+    let cache_exists = cache_dir.is_dir();
+    let cache_nonempty = std::fs::read_dir(&cache_dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false);
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // (a1) A real node-own function response from the node-scoped engine (answer=42) — never a stub.
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.contains("answer=42"),
+        "expected the node-scoped engine's node-own function result (answer=42), got:\n{response}"
+    );
+    assert!(
+        response.contains("node-own function") && !response.contains("Phase 1 minimal serve"),
+        "the body must be the node-own function result, NOT the guest-workloads stub, got:\n{response}"
+    );
+    // (a2) The node-scoped engine was BUILT for the node's own functions (ran, not a skip/compile-out).
+    assert!(
+        log.contains(ENGINE_BUILD_LOG),
+        "expected fnx's node-scoped engine BUILD log (proving the node-own engine stood up), got root \
+         stderr:\n{log}"
+    );
+    // (a3) The node-own EXCLUSIVE cache subtree exists (the grant pre-creates it before the wall). A
+    //      HARD assert: a missing subtree means the grant-derivation never ran for the node-own holder.
+    assert!(
+        cache_exists,
+        "the node-own exec cache subtree {cache_dir:?} must exist (the exclusive grant pre-creates it)"
+    );
+    // Whether the node-own engine actually WROTE compile artifacts under the RW grant is a SOFT signal
+    // (wasmtime's cache write is best-effort + may flush lazily) — surfaced, not asserted, so a timing
+    // quirk never false-REDs this gate. The hard exclusivity teeth are the two-holder refusal below.
+    eprintln!(
+        "[gate] node-own exec cache {cache_dir:?}: exists={cache_exists}, non_empty={cache_nonempty} \
+         (non_empty is the live RW-grant signal; the exclusivity teeth are the two-holder refusal)"
+    );
+
+    // ---- (b) the EXCLUSIVITY teeth: a TWO-holder composition is REFUSED fail-closed ---------------
+    //
+    // Same shape, but exec.wasmtime ALSO on `aux` (a second static, non-template node-own holder). The
+    // root must REFUSE before any spawn — two instances cannot each be granted the (MAC-less) cache.
+    let tmp2 = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-functions-excl-{}",
+        std::process::id()
+    ));
+    let data_dir2 = tmp2.join("data");
+    std::fs::create_dir_all(&data_dir2).expect("create the exclusivity-negative data dir");
+    let port2 = free_port();
+    let cfg_path2 = tmp2.join("boatramp.cfg");
+    let cfg2 = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port2}", data_dir: "{data_dir2}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-fn"],
+            ),
+            "fnx": (
+                capabilities: ["exec.wasmtime"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-fn"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: [],
+            ),
+        }},
+        links: {{ "to-fn": (from: "edge", to: "fnx", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port2 = port2,
+        data_dir2 = data_dir2.display(),
+    );
+    std::fs::write(&cfg_path2, &cfg2).expect("write the exclusivity-negative privsep config");
+
+    let mut root2 = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path2)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `boatramp __root` (exclusivity negative)");
+
+    let deadline2 = Instant::now() + Duration::from_secs(20);
+    let status2 = loop {
+        if let Ok(Some(status)) = root2.try_wait() {
+            break status;
+        }
+        if Instant::now() > deadline2 {
+            let _ = root2.kill();
+            let _ = root2.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&tmp2);
+            panic!(
+                "`boatramp __root` did not refuse a TWO-holder node-own exec cache composition within \
+                 20s — the D5 exclusivity check regressed (two instances must not each be granted the \
+                 MAC-less compile cache)"
+            );
+        }
+        if try_http_get(&format!("127.0.0.1:{port2}"))
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+        {
+            let _ = root2.kill();
+            let _ = root2.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&tmp2);
+            panic!(
+                "a composition with TWO node-own exec.wasmtime holders SERVED — the node-own exec cache \
+                 exclusivity MUST be refused fail-closed, never stood up"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let mut stderr2 = String::new();
+    if let Some(mut e) = root2.stderr.take() {
+        let _ = e.read_to_string(&mut stderr2);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+
+    assert!(
+        !status2.success(),
+        "the root must EXIT NON-ZERO refusing a two-holder node-own exec cache composition, got a \
+         success exit.\n--- root stderr ---\n{stderr2}"
+    );
+    assert!(
+        stderr2.contains("compile cache must be EXCLUSIVE"),
+        "the refusal must name the node-own exec cache EXCLUSIVITY violation (the D5 teeth), got exit \
+         {:?}:\n--- root stderr ---\n{stderr2}",
+        status2.code(),
+    );
+
+    // The marker the CI gate greps — reached ONLY after (a) a node-own function was served by the
+    // node-scoped engine with a live exclusive cache AND (b) a two-holder composition was refused.
+    println!("{FUNCTIONS_MARKER}");
 }

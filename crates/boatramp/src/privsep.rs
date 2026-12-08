@@ -682,6 +682,48 @@ pub fn run_root_with_config(config: ServerConfig, config_path: &Path) -> Result<
     boatramp_server::sandbox::check_grant_disjointness(&caps_by_instance, &data_dir)
         .map_err(PrivsepError::from)?;
 
+    // Phase-5 self-host (owner decision D5) — the node-own `exec.wasmtime` EXCLUSIVE compile-cache
+    // check, run IN THE ROOT, fail-closed, BEFORE any spawn. The local on-disk compile cache is loaded
+    // as executable host code WITHOUT a content MAC, so under `node_serve = node-self-host` the
+    // `<data_dir>/wasmtime-cache` subtree must be Landlock-writable by EXACTLY ONE instance (the one
+    // node-own engine) — a second writer could plant an entry the other node-own engine deserializes as
+    // native code (cache-poisoning → RCE). The per-instance derivation cannot see this; the root, which
+    // sees ALL instances, enforces it (guest per-tenant templates are exempt — they get no cache grant).
+    // A no-op under `guest-workloads` and for any composition with ≤ 1 qualifying instance.
+    let node_self_host = privsep.node_serve.is_node_self_host();
+    let exec_cache_classes: BTreeMap<String, (BTreeSet<HostAuthority>, bool)> = privsep
+        .instances
+        .iter()
+        .map(|(label, inst)| {
+            (
+                label.clone(),
+                (
+                    inst.capabilities.iter().copied().collect(),
+                    inst.lifecycle.is_per_tenant_template(),
+                ),
+            )
+        })
+        .collect();
+    boatramp_server::sandbox::check_node_own_exec_cache_exclusivity(
+        node_self_host,
+        &exec_cache_classes,
+    )
+    .map_err(PrivsepError::from)?;
+    if node_self_host {
+        let holders = boatramp_server::sandbox::node_own_exec_cache_holders(
+            node_self_host,
+            &exec_cache_classes,
+        );
+        if let Some(holder) = holders.iter().next() {
+            tracing::info!(
+                node_own_exec_cache_holder = %holder,
+                "[privsep] root: node-own exec.wasmtime compile cache is EXCLUSIVE to one instance \
+                 (the node-own engine's <data_dir>/wasmtime-cache RW grant; no other instance can \
+                 write it — the Landlock substitute for the cache's missing content MAC)"
+            );
+        }
+    }
+
     // The composition is fully AUTHORIZED. Create the socketpair(2) link fds, bind + pass the
     // privileged listener fds, fork+exec each `__instance`, and run the supervise loop
     // (crown-jewel FailNodeClosed). The whole live path requires the load-bearing sandbox wall, so
@@ -1019,6 +1061,7 @@ pub fn run_instance(label: &str, config_path: &Path) -> Result<(), CliError> {
         config_path,
         &inst.capabilities,
         inst.sandbox,
+        inst.lifecycle.is_per_tenant_template(),
         label,
     )
     .map_err(fail)?;
@@ -1041,6 +1084,7 @@ fn install_privsep_instance_profile(
     config_path: &Path,
     capabilities: &[HostAuthority],
     sandbox: boatramp_core::privsep::SandboxPosture,
+    is_per_tenant_template: bool,
     label: &str,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -1053,6 +1097,26 @@ fn install_privsep_instance_profile(
     for dir in boatramp_server::sandbox::instance_backend_state_grants(&held_set, &data_dir) {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::debug!(?dir, error = %e, "[privsep] could not pre-create own state dir (will stay lexical)");
+        }
+    }
+    // Phase-5 self-host (owner decision D5): is THIS instance the node-own `exec.wasmtime` holder that
+    // gets the EXCLUSIVE compile-cache grant? (node-self-host + holds exec.wasmtime + NOT a per-tenant
+    // template — a guest template holds the same cap set but gets NO cache, see
+    // `instance_gets_node_own_exec_cache`.) If so, pre-create `<data_dir>/wasmtime-cache` BEFORE the
+    // ruleset, exactly as `kv-slate` above, so the RW grant canonicalizes through any symlink.
+    let node_self_host = config
+        .privsep
+        .as_ref()
+        .is_some_and(|p| p.node_serve.is_node_self_host());
+    let node_own_exec_cache = boatramp_server::sandbox::instance_gets_node_own_exec_cache(
+        node_self_host,
+        &held_set,
+        is_per_tenant_template,
+    );
+    if node_own_exec_cache {
+        let cache_dir = boatramp_server::sandbox::node_own_exec_cache_dir(&data_dir);
+        if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+            tracing::debug!(?cache_dir, error = %e, "[privsep] could not pre-create node-own exec cache dir (will stay lexical)");
         }
     }
     // The per-tenant router (`exec.compute`) re-execs THIS binary to fork per-tenant children, so
@@ -1071,6 +1135,7 @@ fn install_privsep_instance_profile(
         config_path,
         &cwd,
         exec_self.as_deref(),
+        node_own_exec_cache,
     );
 
     let node_allows_unsandboxed = matches!(
@@ -1263,6 +1328,7 @@ pub fn run_vm_guest() -> Result<(), CliError> {
         Path::new(crate::privsep_vm::GUEST_CONFIG_PATH),
         &inst.capabilities,
         inst.sandbox,
+        inst.lifecycle.is_per_tenant_template(),
         &label,
     )
     .map_err(fail)?;
@@ -3727,8 +3793,10 @@ mod instance_serve {
         // behalf — a fixed in-binary component), no network, no client input. A per-tenant TEMPLATE
         // returned above (it owns its own engine, scoped to one tenant); `guest-workloads` never reaches
         // here (the whole branch is gated on `node_self_host`), so every pre-Phase-5 path is UNCHANGED.
-        // The instance then CONTINUES to its normal dispatch below (it parks holding the validated
-        // engine inert — the node-own-function SERVE routing is the surfaced remaining P5-4 work).
+        // The instance then CONTINUES to its normal dispatch below, which now SERVES node-own functions
+        // (D4): a `/_node/fn/` request routes to the node-scoped engine built in
+        // `build_self_host_backend_handler`. This boot probe is the compile-only self-validation that
+        // still runs BEFORE serving a byte.
         if node_self_host && gate.may_materialize(HostAuthority::ExecWasmtime) {
             run_node_exec_engine_self_validation(label, config)?;
         }
@@ -5417,12 +5485,53 @@ mod instance_serve {
                 );
             }
         }
-        Ok(BackendHandler::SelfHost(Box::new(NodeServeHandler::new(
-            router,
-            data_plane,
-            control,
-            control_relay,
-        ))))
+        // Phase-5 self-host (owner decision D4): build the NODE-SCOPED wasm engine for the node's OWN
+        // functions ONCE, iff this instance HOLDS `exec.wasmtime` (the node-own engine — this is the
+        // node-self-host path, NEVER a per-tenant guest template, which returns earlier via
+        // `run_per_tenant_backend`). It is pinned to the node's EXCLUSIVE compile cache
+        // (`<data_dir>/wasmtime-cache`, granted RW Landlock-exclusively to this instance — owner
+        // decision D5), so a node-own function compile survives a restart. Fail-closed: a build failure
+        // returns `Err` → the instance exits → FailNodeClosed (the engine's compile path was already
+        // proven at stand-up by `run_node_exec_engine_self_validation`, so a failure here is a real
+        // fault, not an expected cold case). A non-`exec.wasmtime` instance gets `None` → a node-own
+        // function request fail-closes.
+        #[cfg(feature = "handlers")]
+        let node_fn_engine: Option<NodeOwnFnEngine> = if gate
+            .may_materialize(HostAuthority::ExecWasmtime)
+        {
+            let data_dir = {
+                let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+                super::normalized_data_dir(config, &cwd)
+            };
+            let engine = boatramp_handlers::HandlerEngine::new_with_cache_dir(
+                    boatramp_handlers::Limits::default(),
+                    1,
+                    Some(&data_dir),
+                )
+                .map_err(|e| {
+                    format!(
+                        "node-self-host ({label}): building the node-scoped exec.wasmtime engine for the \
+                         node's OWN functions failed ({e}). Failing closed so the instance exits → \
+                         FailNodeClosed fires."
+                    )
+                })?;
+            tracing::info!(
+                instance = %label,
+                "[privsep] node-self-host (P5-4 D4): node-scoped exec.wasmtime engine built for the \
+                 node's OWN functions (EXCLUSIVE compile cache under <data_dir>/wasmtime-cache; \
+                 distinct from per-tenant guest templates) — node-own functions serve through it"
+            );
+            Some(NodeOwnFnEngine {
+                engine: std::sync::Arc::new(engine),
+            })
+        } else {
+            None
+        };
+
+        let handler = NodeServeHandler::new(router, data_plane, control, control_relay);
+        #[cfg(feature = "handlers")]
+        let handler = handler.with_node_fn_engine(node_fn_engine);
+        Ok(BackendHandler::SelfHost(Box::new(handler)))
     }
 
     /// Serve the P5-4 CONTROL-AUTHORIZE grammar for a SPLIT `control.admin-api` instance on each
@@ -6176,15 +6285,55 @@ mod instance_serve {
         }
     }
 
+    /// The NODE-SCOPED wasm execution engine a node-self-host `exec.wasmtime` holder serves its OWN
+    /// functions through (Phase-5 self-host — owner decision D4). It wraps one [`HandlerEngine`] built
+    /// with the node's EXCLUSIVE compile cache (`<data_dir>/wasmtime-cache`, Landlock-exclusive to this
+    /// instance), DISTINCT from the per-tenant guest templates: a template is a separate instance,
+    /// instantiated on demand and scoped to ONE project (the guest boundary); this is the node's own
+    /// engine, scoped to the NODE, serving the node's own functions. `Arc`-backed so the owning
+    /// [`NodeServeHandler`] stays cheaply [`Clone`] across connection tasks.
+    #[cfg(feature = "handlers")]
+    #[derive(Clone)]
+    pub(super) struct NodeOwnFnEngine {
+        engine: std::sync::Arc<boatramp_handlers::HandlerEngine>,
+    }
+
+    #[cfg(feature = "handlers")]
+    impl NodeOwnFnEngine {
+        /// Invoke the node's OWN function on the node-scoped engine (compile + instantiate + call),
+        /// returning the engine's answer. `Err(reason)` ⇒ a fail-closed 503 the caller surfaces. This
+        /// is the minimal real node-own function (a fixed, in-binary, import-free component); serving
+        /// the node's REAL functions (`wasi:http` + host interfaces) is the owner-gated follow-on.
+        fn invoke(&self) -> Result<i32, String> {
+            self.engine
+                .invoke_node_own_probe()
+                .map_err(|e| e.to_string())
+        }
+
+        /// A host-test node-scoped engine WITHOUT a persisted cache dir (the cache is a Landlock-live
+        /// concern the lighthouse gate proves; a host test only needs the engine to compile + invoke
+        /// the node-own function). Must run inside a Tokio runtime (the engine spawns an epoch ticker).
+        #[cfg(test)]
+        pub(super) fn in_memory_for_test() -> Self {
+            Self {
+                engine: std::sync::Arc::new(
+                    boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 1)
+                        .expect("build an in-memory node-own function engine for the test"),
+                ),
+            }
+        }
+    }
+
     /// The node app-router HANDLER (design §Phase-5 P5-2/P5-3): the [`boatramp_http::Handler`] a
     /// data-holder instance constructs from its [`MaterializationGate`] + the live reachability map +
     /// the node data plane to serve the node's OWN serve path under `node_serve = node-self-host`,
     /// REPLACING [`MinimalHandler`]. For each request it decomposes the per-authority [`RequestPlan`]
     /// ([`classify_request`]), routes EACH sub-op through the authority-scoped [`NodeRoute`] decision,
     /// and EXECUTES it — serving a real read from the held data plane for a HELD data-plane READ
-    /// surface, and fail-closing every surface this cut does not yet serve (a client control mutation,
-    /// a relay). Cheaply cloneable (the router is [`Clone`]; the data plane is `Arc`-backed) so it is
-    /// cloned into each connection task.
+    /// surface, a node-own FUNCTION through the node-scoped engine for a HELD `exec.wasmtime`, and
+    /// fail-closing every surface this cut does not yet serve (a client control mutation, a relay).
+    /// Cheaply cloneable (the router is [`Clone`]; the data plane is `Arc`-backed) so it is cloned
+    /// into each connection task.
     #[derive(Clone)]
     pub(super) struct NodeServeHandler {
         router: NodeServeRouter,
@@ -6204,12 +6353,22 @@ mod instance_serve {
         /// driven over THIS client; its ABSENCE (or a link-name mismatch) fail-closes the mutation (a
         /// data-holder with no authorizer, local or relayed, cannot authorize one).
         control_relay: Option<ControlAuthorizeClient>,
+        /// The NODE-SCOPED wasm execution engine for the node's OWN functions (Phase-5 self-host —
+        /// owner decision D4) — `Some` ONLY on an instance that HOLDS `exec.wasmtime` under
+        /// node-self-host (the node-own engine, NEVER a guest per-tenant template). Built ONCE at
+        /// stand-up ([`build_self_host_backend_handler`]) with its EXCLUSIVE compile cache; a node-own
+        /// function request serves through it ([`serve_node_function`](Self::serve_node_function)), and
+        /// its ABSENCE fail-closes the request. `Arc`-backed so the handler stays cheaply [`Clone`].
+        #[cfg(feature = "handlers")]
+        node_fn_engine: Option<NodeOwnFnEngine>,
     }
 
     impl NodeServeHandler {
         /// Construct the handler around the instance's [`NodeServeRouter`] + node data plane + the
         /// optional self-host control-plane authorizer (present iff the instance holds
         /// `control.admin-api` with a resolved trust root — see [`build_self_host_backend_handler`]).
+        /// The node-scoped node-own-function engine defaults to absent; a node-self-host `exec.wasmtime`
+        /// holder attaches it with [`with_node_fn_engine`](Self::with_node_fn_engine).
         pub(super) fn new(
             router: NodeServeRouter,
             data_plane: NodeDataPlane,
@@ -6221,7 +6380,19 @@ mod instance_serve {
                 data_plane,
                 control,
                 control_relay,
+                #[cfg(feature = "handlers")]
+                node_fn_engine: None,
             }
+        }
+
+        /// Attach the NODE-SCOPED node-own-function engine (Phase-5 self-host — owner decision D4),
+        /// `Some` iff this instance HOLDS `exec.wasmtime` under node-self-host. A node-own function
+        /// request then serves through it; absent, a node-own function fail-closes.
+        #[cfg(feature = "handlers")]
+        #[must_use]
+        pub(super) fn with_node_fn_engine(mut self, engine: Option<NodeOwnFnEngine>) -> Self {
+            self.node_fn_engine = engine;
+            self
         }
 
         /// Serve ONE classified request through the authority-scoped router (the live apply path). Takes
@@ -6242,6 +6413,98 @@ mod instance_serve {
                 RequestPlan::ControlMutation(mutation) => {
                     self.serve_control_mutation(mutation, host, credential)
                         .await
+                }
+                RequestPlan::NodeFunction(surface) => self.serve_node_function(surface).await,
+            }
+        }
+
+        /// Serve a NODE-OWN FUNCTION surface (Phase-5 self-host — owner decision D4). Route the
+        /// `exec.wasmtime` surface through the authority-scoped [`NodeServeRouter`]: a HELD
+        /// `exec.wasmtime` is served LOCALLY by invoking the NODE-SCOPED engine (built ONCE at stand-up
+        /// in [`build_self_host_backend_handler`], distinct from any per-tenant guest template); every
+        /// other route — a RELAY to a non-held `exec.wasmtime` holder, or a REFUSE — fail-closes (503),
+        /// never a stubbed 200. Relaying a node-own function to a split exec instance (the cross-instance
+        /// exec relay) is the owner-gated follow-on, so a non-holder fails closed here. The node-own
+        /// function is authenticated BY CONSTRUCTION (the node's OWN fixed component, never a client's
+        /// bytes); it carries no end-principal credential (unlike a control mutation).
+        async fn serve_node_function(&self, surface: HostAuthority) -> boatramp_http::Response {
+            let route = self.router.route(surface);
+            match &route {
+                NodeRoute::Local(authority) if *authority == HostAuthority::ExecWasmtime => {
+                    #[cfg(feature = "handlers")]
+                    {
+                        let Some(engine) = self.node_fn_engine.as_ref() else {
+                            // HELD exec.wasmtime but no node-scoped engine built — a stand-up invariant
+                            // break (build_self_host_backend_handler builds it for every held
+                            // exec.wasmtime holder). Fail closed rather than serve without the engine.
+                            tracing::warn!(
+                                "[privsep] node-self-host: node-own function routed Local(exec.wasmtime) \
+                                 but no node-scoped engine was built — refusing fail-closed"
+                            );
+                            return fail_closed_response(
+                                "node-own function refused: this instance holds exec.wasmtime but built \
+                                 no node-scoped engine (stand-up invariant break)",
+                            );
+                        };
+                        // The invoke (compile + instantiate + call) is CPU-bound + synchronous; run it on
+                        // the blocking pool so a cranelift compile never blocks an async worker.
+                        let engine = engine.clone();
+                        match tokio::task::spawn_blocking(move || engine.invoke()).await {
+                            Ok(Ok(answer)) => {
+                                tracing::info!(
+                                    answer,
+                                    "[privsep] node-self-host: served a NODE-OWN function through the \
+                                     node-scoped exec.wasmtime engine (compile + instantiate + invoke \
+                                     under the exec.wasmtime Landlock/seccomp profile)"
+                                );
+                                boatramp_http::response(
+                                    200,
+                                    format!(
+                                        "boatramp privsep node-self-host node-own function \
+                                         (exec.wasmtime): the node-scoped engine served answer={answer}\n"
+                                    )
+                                    .into_bytes(),
+                                )
+                            }
+                            Ok(Err(why)) => {
+                                tracing::warn!(reason = %why, "[privsep] node-self-host: node-own function invoke failed — refusing fail-closed");
+                                fail_closed_response(&format!(
+                                    "node-own function invoke failed on the node-scoped engine ({why})"
+                                ))
+                            }
+                            Err(join) => {
+                                tracing::warn!(error = %join, "[privsep] node-self-host: node-own function invoke task failed — refusing fail-closed");
+                                fail_closed_response(
+                                    "node-own function invoke task failed on the node-scoped engine",
+                                )
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "handlers"))]
+                    {
+                        // No wasm engine in this build — a node-self-host exec.wasmtime holder already
+                        // fail-closes at stand-up (`run_node_exec_engine_self_validation`), so this is
+                        // unreachable in practice; refuse fail-closed for completeness.
+                        fail_closed_response(
+                            "node-own function refused: this build has no wasm execution engine (the \
+                             handlers feature is off)",
+                        )
+                    }
+                }
+                other => {
+                    tracing::info!(
+                        surface = %surface.tag(),
+                        route = ?other,
+                        "[privsep] node-self-host: node-own function surface not served LOCALLY by this \
+                         instance — refusing fail-closed (the cross-instance exec relay is the owner-gated \
+                         follow-on)"
+                    );
+                    fail_closed_response(&format!(
+                        "node-own function surface {} ({:?}) is not served by this node-self-host \
+                         instance (a HELD exec.wasmtime serves locally; a relay is the follow-on)",
+                        surface.tag(),
+                        other
+                    ))
                 }
             }
         }
@@ -6768,7 +7031,7 @@ mod instance_serve {
             // cheap and keeps the sync/await boundary in one place. A read ignores it.
             let credential = match &plan {
                 RequestPlan::ControlMutation(_) => extract_control_credential(&req),
-                RequestPlan::Read(_) => None,
+                RequestPlan::Read(_) | RequestPlan::NodeFunction(_) => None,
             };
             drop(req);
             self.serve_request(plan, host, credential).await
@@ -7185,6 +7448,14 @@ mod instance_serve {
         /// mutation is served by [`NodeServeHandler::serve_control_mutation`] (P5-3-serve); a crown-jewel
         /// relay stays fail-closed pending the P5-4 relay client (but is INFO-1-verified by `route`).
         ControlMutation(ControlMutation),
+        /// A NODE-OWN FUNCTION request (Phase-5 self-host — owner decision D4): one sub-op — the
+        /// `exec.wasmtime` EXECUTION surface. Classified by a reserved node-own-function PATH
+        /// ([`NODE_OWN_FUNCTION_PATH_PREFIX`]) — the node serving ITS OWN functions (e.g. the dogfood
+        /// console if served as a function), NEVER a guest tenant's. Served by
+        /// [`NodeServeHandler::serve_node_function`] through the NODE-SCOPED engine when `exec.wasmtime`
+        /// is HELD; relay/refuse otherwise (fail-closed). Carries the `HostAuthority` the surface needs
+        /// (`exec.wasmtime`) — the router routes it exactly like any held/relayed surface.
+        NodeFunction(HostAuthority),
     }
 
     /// The decomposed sub-ops + parsed operation of a control-plane [`RequestPlan::ControlMutation`].
@@ -7286,14 +7557,37 @@ mod instance_serve {
         }
     }
 
+    /// The reserved PATH prefix that identifies a NODE-OWN FUNCTION request (Phase-5 self-host — owner
+    /// decision D4). The leading `_` marks it a reserved INTERNAL surface — the same convention as the
+    /// `_privsep/`/`_cp/`/`_inval/` reserved KV feeds — so it can never collide with a guest `domain/`
+    /// site route or an `/api/*` control-plane path. A request under it is the NODE serving ITS OWN
+    /// function (the dogfood console, if served as a function vs. today's static assets), routed to the
+    /// NODE-SCOPED `exec.wasmtime` engine — NEVER a guest tenant's workload. Greppable, single source of
+    /// truth for both [`classify_request`] and the serve routing.
+    pub(super) const NODE_OWN_FUNCTION_PATH_PREFIX: &str = "/_node/fn/";
+
+    /// Is `path` a node-own-function path ([`NODE_OWN_FUNCTION_PATH_PREFIX`])? Matches the prefix
+    /// (`/_node/fn/...`) OR the exact bare `/_node/fn` (no trailing slash). Pure.
+    fn is_node_own_function_path(path: &str) -> bool {
+        path.starts_with(NODE_OWN_FUNCTION_PATH_PREFIX)
+            || path == NODE_OWN_FUNCTION_PATH_PREFIX.trim_end_matches('/')
+    }
+
     /// Classify a request into its per-authority [`RequestPlan`] decomposition + the recognized
-    /// [`ControlOp`]. A safe method (`GET`/`HEAD`) is a single-sub-op `backend.kv` READ; a mutating
-    /// method maps its `/api/*` path to a [`ControlOp`] and decomposes into `control.admin-api`
+    /// [`ControlOp`]. A NODE-OWN FUNCTION path ([`NODE_OWN_FUNCTION_PATH_PREFIX`]) is classified FIRST
+    /// (any method) as a single-sub-op `exec.wasmtime` EXECUTION surface — the node's own function,
+    /// NEVER a guest's. Otherwise: a safe method (`GET`/`HEAD`) is a single-sub-op `backend.kv` READ; a
+    /// mutating method maps its `/api/*` path to a [`ControlOp`] and decomposes into `control.admin-api`
     /// authorize + `backend.kv` write (+ a crown-jewel `mint` sub-op for a mint/sign op — requirement
     /// #3), per INFO-2. The method/path map is NARROW (the deploy/routing create/update/delete, token
     /// revocation, + a mint shape); an unmapped mutation is [`ControlOp::Unsupported`] (default-deny).
     /// Pure (host-testable).
     pub(super) fn classify_request(req: &boatramp_http::Request) -> RequestPlan {
+        // Node-own function FIRST (by reserved path) — it must not be swallowed by the GET⇒Read
+        // fallback below: a `GET /_node/fn/...` is a node-own function invoke, not a control-plane read.
+        if is_node_own_function_path(req.uri().path()) {
+            return RequestPlan::NodeFunction(HostAuthority::ExecWasmtime);
+        }
         let method = req.method().as_str();
         if matches!(method, "GET" | "HEAD") {
             return RequestPlan::Read(HostAuthority::BackendKv);
@@ -10041,6 +10335,126 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 op: ControlOp::Unsupported,
             }),
             "an unmapped mutation is Unsupported (default-deny)"
+        );
+    }
+
+    /// P5-4 (owner decision D4) classification: a NODE-OWN FUNCTION path
+    /// ([`NODE_OWN_FUNCTION_PATH_PREFIX`]) classifies to the `exec.wasmtime` EXECUTION surface FIRST —
+    /// for ANY method (a `GET /_node/fn/..` is a node-own function invoke, NOT swallowed by the GET⇒Read
+    /// fallback) — while every other path keeps its prior classification (a normal GET is still a
+    /// `backend.kv` read; a path that merely CONTAINS the prefix is not a node-own function). Pure.
+    #[cfg(unix)]
+    #[test]
+    fn p5_4_classify_request_routes_node_own_function_path_to_exec_wasmtime() {
+        use super::instance_serve::{RequestPlan, classify_request};
+
+        let classify = |m: &str, uri: &str| {
+            let req = http::Request::builder()
+                .method(m)
+                .uri(uri)
+                .body(boatramp_http::ReqBody::empty())
+                .expect("build a test request");
+            classify_request(&req)
+        };
+
+        // The node-own function path ⇒ the exec.wasmtime surface, for ANY method (incl. GET).
+        for m in ["GET", "HEAD", "POST", "PUT", "DELETE"] {
+            assert_eq!(
+                classify(m, "/_node/fn/console"),
+                RequestPlan::NodeFunction(HostAuthority::ExecWasmtime),
+                "{m} /_node/fn/.. is a node-own function on the exec.wasmtime surface"
+            );
+        }
+        // The bare prefix (no trailing slash) also classifies as a node-own function.
+        assert_eq!(
+            classify("GET", "/_node/fn"),
+            RequestPlan::NodeFunction(HostAuthority::ExecWasmtime),
+            "the bare /_node/fn is a node-own function"
+        );
+        // A normal GET is still a backend.kv read (the node-fn check does not shadow it).
+        assert_eq!(
+            classify("GET", "/"),
+            RequestPlan::Read(HostAuthority::BackendKv),
+            "a normal GET is unchanged — a backend.kv read"
+        );
+        // A path that merely CONTAINS the prefix (not a prefix match) is NOT a node-own function.
+        assert_eq!(
+            classify("GET", "/x/_node/fn/y"),
+            RequestPlan::Read(HostAuthority::BackendKv),
+            "a mid-path /_node/fn/ is not a node-own function (prefix match only)"
+        );
+    }
+
+    /// P5-4 (owner decision D4) node-own-function SERVE routing (host apply path): a HELD `exec.wasmtime`
+    /// surface + a node-scoped engine SERVES a node-own function (answer=42, a real compile + instantiate
+    /// + invoke on the node-scoped engine) — NOT a stubbed 200; a HELD `exec.wasmtime` with NO engine
+    /// fail-closes (stand-up invariant); and `exec.wasmtime` NOT held (Refuse, or reachable only as a
+    /// relay) fail-closes (503) — the cross-instance exec relay is the owner-gated follow-on. Whether the
+    /// invoke runs under the real per-capability sandbox is the LIGHTHOUSE live gate's job.
+    #[cfg(all(unix, feature = "handlers"))]
+    #[tokio::test]
+    async fn p5_4_node_serve_handler_serves_a_node_own_function_through_the_node_scoped_engine() {
+        use super::instance_serve::{
+            NodeDataPlane, NodeOwnFnEngine, NodeServeHandler, NodeServeRouter,
+        };
+
+        let node_fn_req =
+            b"GET /_node/fn/console HTTP/1.1\r\nHost: node.local\r\nConnection: close\r\n\r\n";
+
+        // (a) HELD exec.wasmtime + a node-scoped engine → a node-own function is SERVED (answer=42).
+        let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
+        let handler = NodeServeHandler::new(
+            NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+            NodeDataPlane::Refusing,
+            None,
+            None,
+        )
+        .with_node_fn_engine(Some(NodeOwnFnEngine::in_memory_for_test()));
+        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "a node-own function on a HELD exec.wasmtime with a node-scoped engine serves 200, got: {:?}",
+            &resp[..resp.len().min(80)]
+        );
+        assert!(
+            resp.contains("node-own function") && resp.contains("answer=42"),
+            "the body must be the node-scoped engine's node-own function result (answer=42), got: {resp}"
+        );
+        assert!(
+            !resp.contains("Phase 1 minimal serve") && !resp.contains("read plane"),
+            "a node-own function must not serve the stub body nor the read-plane body, got: {resp}"
+        );
+
+        // (b) HELD exec.wasmtime but NO engine built → fail-closed 503 (stand-up invariant break).
+        let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
+        let handler = NodeServeHandler::new(
+            NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+            NodeDataPlane::Refusing,
+            None,
+            None,
+        );
+        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503"),
+            "a node-own function with no node-scoped engine must fail closed (503), got: {:?}",
+            &resp[..resp.len().min(80)]
+        );
+
+        // (c) exec.wasmtime NOT held — only REACHABLE over a link (relay) → Refuse/relay is the follow-on
+        //     → 503 (never a stub). A backend.kv-only instance that can reach exec.wasmtime over a link.
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let reachable = BTreeMap::from([(HostAuthority::ExecWasmtime, "to-exec".to_string())]);
+        let handler = NodeServeHandler::new(
+            NodeServeRouter::new(&gate, reachable, BTreeMap::new(), BTreeMap::new()),
+            NodeDataPlane::Refusing,
+            None,
+            None,
+        );
+        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503"),
+            "a node-own function whose exec.wasmtime is only relay-reachable must fail closed (503), got: {:?}",
+            &resp[..resp.len().min(80)]
         );
     }
 

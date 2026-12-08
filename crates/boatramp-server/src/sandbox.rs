@@ -2266,10 +2266,17 @@ pub const fn backend_state_subdir(authority: HostAuthority) -> Option<&'static s
 /// (mode `0o700`).
 ///
 /// It is deliberately **NOT** a [`backend_state_subdir`] entry — it is an EXEC (group-D) authority's
-/// subtree, not a backend-state one — and it is **NOT granted to any instance today**: granting it is
-/// the P5-6 increment, which stays refused behind `NodeServeMode::is_wired(NodeSelfHost) == false`. It
-/// is named here, beside the backend-state layout, for ONE property the composition-layer disjointness
-/// check ([`check_grant_disjointness`]) enforces NOW as a P5-6 precondition.
+/// subtree, not a backend-state one — and it is granted **EXCLUSIVELY to the single node-own
+/// `exec.wasmtime` instance** under node-self-host admission (predicate
+/// [`instance_gets_node_own_exec_cache`]: `node_self_host && !is_per_tenant_template && holds
+/// exec.wasmtime`), enforced fail-closed in the root by [`check_node_own_exec_cache_exclusivity`]
+/// (refuses >1 holder before any spawn) and by the grant reaching ONLY that instance — no sibling's FS
+/// grant overlaps it, and `data_dir` root is refused (`OverbroadStateGrant`). That single-writer
+/// exclusivity is the substitute for the cache's MISSING content-MAC (below) — it is the RCE invariant,
+/// not a perf detail. (`NodeServeMode::is_wired(NodeSelfHost)` is still `false`: the grant is live under
+/// node-self-host *admission*, but the owner-gated P5-6 *serve* flip is separate.) The composition-layer
+/// disjointness check ([`check_grant_disjointness`]) additionally refuses any backend leaf colliding
+/// with this subtree.
 ///
 /// WHY it is a grant precondition, not a perf detail: the cache holds EXECUTABLE native artifacts that
 /// `wasmtime::component::Component::deserialize` loads as host code with only a version-string +
@@ -2297,6 +2304,50 @@ pub const NODE_OWN_EXEC_CACHE_SUBDIR: &str = "wasmtime-cache";
 #[must_use]
 pub fn node_own_exec_cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(NODE_OWN_EXEC_CACHE_SUBDIR)
+}
+
+/// Does THIS instance get the node-own `exec.wasmtime` **exclusive compile-cache grant** (privsep
+/// Phase-5 self-host — owner decision D5)? The grant is the LIVE wiring of the reserved
+/// [`NODE_OWN_EXEC_CACHE_SUBDIR`] subtree: an instance that qualifies is granted `<data_dir>/
+/// wasmtime-cache` READ-WRITE in its Landlock view ([`SandboxDerivationInputs::base_read_write`]) so
+/// the node-own engine's persisted compile cache SURVIVES a restart; an instance that does NOT qualify
+/// is granted NOTHING for the cache (so it can neither read nor write it under its wall).
+///
+/// An instance qualifies iff ALL hold:
+/// - the composition is in **node-self-host** mode (`node_serve = node-self-host`); AND
+/// - it HOLDS `exec.wasmtime` — i.e. it owns a wasm execution engine; AND
+/// - it is NOT a **per-tenant template** — i.e. it is the node's OWN engine, not a guest tenant's.
+///
+/// That last clause is LOAD-BEARING and is exactly what keeps the cache node-own-ONLY: a guest
+/// per-tenant `exec.wasmtime` template holds the SAME `{exec.wasmtime}` cap set, so the held set alone
+/// cannot tell them apart — the lifecycle does. A guest template therefore gets NO cache grant (it
+/// cold-compiles), because a cache SHARED with — or writable by — a guest instance is a cross-tenant
+/// cache-poisoning → RCE vector (the local cache is loaded as executable code WITHOUT a content MAC;
+/// see [`NODE_OWN_EXEC_CACHE_SUBDIR`]). Guest per-tenant caching is a separate owner decision, OUT OF
+/// SCOPE here.
+#[must_use]
+pub fn instance_gets_node_own_exec_cache(
+    node_self_host: bool,
+    caps: &BTreeSet<HostAuthority>,
+    is_per_tenant_template: bool,
+) -> bool {
+    node_self_host && !is_per_tenant_template && caps.contains(&HostAuthority::ExecWasmtime)
+}
+
+/// The node-own `exec.wasmtime` exclusive compile-cache READ-WRITE grant this instance gets under
+/// `data_dir`, or `None` if it does not qualify ([`instance_gets_node_own_exec_cache`]). The single
+/// source of truth both the grant-derivation ([`crate::sandbox`] consumers via
+/// `boatramp_node::privsep_resolve::build_instance_sandbox_inputs`) and the composition-layer
+/// exclusivity check ([`check_node_own_exec_cache_exclusivity`]) agree on.
+#[must_use]
+pub fn node_own_exec_cache_grant(
+    node_self_host: bool,
+    caps: &BTreeSet<HostAuthority>,
+    is_per_tenant_template: bool,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    instance_gets_node_own_exec_cache(node_self_host, caps, is_per_tenant_template)
+        .then(|| node_own_exec_cache_dir(data_dir))
 }
 
 /// The full per-backend-authority state map under `data_dir` — EVERY group-B authority's state
@@ -2379,6 +2430,27 @@ pub enum CompositionGrantError {
         /// The reserved node-own exec-cache subtree it collides with.
         reserved: PathBuf,
     },
+    /// MORE THAN ONE instance qualifies for the node-own `exec.wasmtime` exclusive compile-cache
+    /// grant ([`instance_gets_node_own_exec_cache`]) — a `node_serve = node-self-host` composition
+    /// placed a node-own (non-template) `exec.wasmtime` holder on two or more instances. The cache
+    /// grant is Landlock-EXCLUSIVE **by construction**: it substitutes for the missing content MAC on
+    /// the local on-disk compile cache ([`NODE_OWN_EXEC_CACHE_SUBDIR`]), so the subtree must be
+    /// writable by EXACTLY ONE instance. Two writers = a second instance can plant an entry the other
+    /// node-own engine then loads as host code (cache-poisoning → RCE). Hold the node-own
+    /// `exec.wasmtime` engine on exactly ONE instance (guest per-tenant templates are exempt — they
+    /// get no cache grant at all).
+    #[error(
+        "privsep composition refused: the node-own exec.wasmtime compile cache must be EXCLUSIVE to \
+         ONE instance, but {} instances qualify for it ({holders:?}) — a shared/second-writer cache \
+         is a cross-instance cache-poisoning → RCE vector (the local cache is loaded as executable \
+         code WITHOUT a content MAC; the Landlock exclusivity is what substitutes for it). Hold the \
+         node-own exec.wasmtime engine on exactly one non-template instance",
+        holders.len()
+    )]
+    NodeOwnExecCacheNotExclusive {
+        /// The labels of the instances that each qualify for the exclusive cache grant (≥ 2).
+        holders: Vec<String>,
+    },
 }
 
 /// The composition-layer grant check (**WS-C CONTRACT #2**), run IN THE ROOT, fail-closed, BEFORE
@@ -2443,6 +2515,49 @@ pub fn check_grant_disjointness(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The set of instances that qualify for the node-own `exec.wasmtime` exclusive compile-cache grant
+/// ([`instance_gets_node_own_exec_cache`]), keyed by label. `instances` maps each label to its
+/// `(capability set, is_per_tenant_template)` pair. Empty unless `node_self_host`.
+#[must_use]
+pub fn node_own_exec_cache_holders(
+    node_self_host: bool,
+    instances: &BTreeMap<String, (BTreeSet<HostAuthority>, bool)>,
+) -> BTreeSet<String> {
+    instances
+        .iter()
+        .filter(|(_, (caps, is_template))| {
+            instance_gets_node_own_exec_cache(node_self_host, caps, *is_template)
+        })
+        .map(|(label, _)| label.clone())
+        .collect()
+}
+
+/// The node-own `exec.wasmtime` compile-cache **EXCLUSIVITY** composition check (**Phase-5 self-host
+/// owner decision D5**), run IN THE ROOT, fail-closed, BEFORE any spawn — the companion to
+/// [`check_grant_disjointness`] that enforces the one property the per-instance derivation cannot see:
+/// the exclusive cache grant (`<data_dir>/wasmtime-cache` RW) is held by AT MOST ONE instance.
+///
+/// WHY it is load-bearing (not a tidiness check): the local on-disk compile cache is loaded as
+/// executable host code WITHOUT a cryptographic MAC (see [`NODE_OWN_EXEC_CACHE_SUBDIR`]), so its ONLY
+/// integrity defense under self-hosting is that the subtree is Landlock-writable by EXACTLY the one
+/// node-own engine. If TWO instances held the grant, a lower-trust one could plant an entry the other
+/// node-own engine then deserializes as native code — a cross-instance cache-poisoning → RCE path.
+/// The per-instance [`derive_profile`] cannot catch this (it sees one instance's grants only); the
+/// composition layer, which sees ALL instances, must. `guest-workloads` (no node-self-host) and any
+/// composition with ≤ 1 qualifying instance are a no-op.
+pub fn check_node_own_exec_cache_exclusivity(
+    node_self_host: bool,
+    instances: &BTreeMap<String, (BTreeSet<HostAuthority>, bool)>,
+) -> Result<(), CompositionGrantError> {
+    let holders = node_own_exec_cache_holders(node_self_host, instances);
+    if holders.len() > 1 {
+        return Err(CompositionGrantError::NodeOwnExecCacheNotExclusive {
+            holders: holders.into_iter().collect(),
+        });
     }
     Ok(())
 }
@@ -4124,6 +4239,93 @@ mod privsep_derivation_tests {
                 && path_contains(&reserved, &hypothetical_collision),
             "a backend mapped onto the reserved subtree must trip the P5-6 collision guard"
         );
+    }
+
+    /// Phase-5 self-host (owner decision D5): the node-own exec-cache GRANT is node-own-ONLY — it is
+    /// granted iff node-self-host + holds `exec.wasmtime` + NOT a per-tenant template, so a GUEST
+    /// template (same `{exec.wasmtime}` cap set) gets NO cache and `guest-workloads` grants nothing.
+    #[test]
+    fn node_own_exec_cache_grant_is_node_own_only_and_excludes_guest_templates() {
+        let data = Path::new("/data");
+        let exec = caps(&[HostAuthority::ExecWasmtime]);
+        let kv_only = caps(&[HostAuthority::BackendKv]);
+        let reserved = node_own_exec_cache_dir(data);
+
+        // node-self-host + exec.wasmtime + NOT a template ⇒ GRANTED the exclusive cache subtree.
+        assert!(instance_gets_node_own_exec_cache(true, &exec, false));
+        assert_eq!(
+            node_own_exec_cache_grant(true, &exec, false, data),
+            Some(reserved.clone()),
+            "the node-own exec holder gets the <data_dir>/wasmtime-cache RW grant"
+        );
+
+        // A GUEST per-tenant template holds the same cap set but gets NO cache (cross-tenant poisoning).
+        assert!(!instance_gets_node_own_exec_cache(true, &exec, true));
+        assert_eq!(
+            node_own_exec_cache_grant(true, &exec, true, data),
+            None,
+            "a guest per-tenant template gets no cache grant (it cold-compiles)"
+        );
+
+        // guest-workloads (not node-self-host) grants nothing, even to an exec.wasmtime holder.
+        assert!(!instance_gets_node_own_exec_cache(false, &exec, false));
+        assert_eq!(node_own_exec_cache_grant(false, &exec, false, data), None);
+
+        // A non-exec instance never gets it.
+        assert!(!instance_gets_node_own_exec_cache(true, &kv_only, false));
+        assert_eq!(node_own_exec_cache_grant(true, &kv_only, false, data), None);
+    }
+
+    /// Phase-5 self-host (owner decision D5): the exclusivity check has TEETH — it refuses a composition
+    /// that grants the node-own exec cache to TWO instances (a cross-instance cache-poisoning → RCE
+    /// vector), admits exactly one, exempts guest templates, and is a no-op under `guest-workloads`.
+    #[test]
+    fn node_own_exec_cache_exclusivity_refuses_two_holders_admits_one_and_exempts_templates() {
+        let exec = caps(&[HostAuthority::ExecWasmtime]);
+        let kv_only = caps(&[HostAuthority::BackendKv]);
+        let m = |entries: &[(&str, &BTreeSet<HostAuthority>, bool)]| {
+            entries
+                .iter()
+                .map(|(l, c, t)| ((*l).to_string(), ((*c).clone(), *t)))
+                .collect::<BTreeMap<String, (BTreeSet<HostAuthority>, bool)>>()
+        };
+
+        // ONE node-own exec holder ⇒ OK, and it is THE holder.
+        let one = m(&[("fnx", &exec, false), ("core", &kv_only, false)]);
+        check_node_own_exec_cache_exclusivity(true, &one)
+            .expect("one node-own exec holder is exclusive");
+        assert_eq!(
+            node_own_exec_cache_holders(true, &one),
+            BTreeSet::from(["fnx".to_string()])
+        );
+
+        // TWO node-own exec holders ⇒ REFUSED (the exclusivity teeth), naming both.
+        let two = m(&[("fnx", &exec, false), ("aux", &exec, false)]);
+        let err = check_node_own_exec_cache_exclusivity(true, &two)
+            .expect_err("two node-own exec holders must be refused");
+        match err {
+            CompositionGrantError::NodeOwnExecCacheNotExclusive { holders } => {
+                assert_eq!(holders.len(), 2, "both holders named: {holders:?}");
+                assert!(
+                    holders.contains(&"fnx".to_string()) && holders.contains(&"aux".to_string())
+                );
+            }
+            other => panic!("expected NodeOwnExecCacheNotExclusive, got {other:?}"),
+        }
+
+        // A GUEST template alongside a single node-own holder ⇒ OK (templates are exempt).
+        let with_template = m(&[("fnx", &exec, false), ("tenant", &exec, true)]);
+        check_node_own_exec_cache_exclusivity(true, &with_template)
+            .expect("a guest template does not count against exclusivity");
+        assert_eq!(
+            node_own_exec_cache_holders(true, &with_template),
+            BTreeSet::from(["fnx".to_string()])
+        );
+
+        // guest-workloads (not node-self-host) ⇒ no-op even with two exec holders.
+        check_node_own_exec_cache_exclusivity(false, &two)
+            .expect("guest-workloads never grants the cache, so exclusivity is a no-op");
+        assert!(node_own_exec_cache_holders(false, &two).is_empty());
     }
 
     // ---- The root supervisor's bespoke self-profile (design §4.3) ----

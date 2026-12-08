@@ -694,7 +694,7 @@ use std::path::{Path, PathBuf};
 
 use boatramp_server::sandbox::{
     KeyInputPaths, SandboxDerivationInputs, backend_authority_state_dirs,
-    instance_backend_state_grants,
+    instance_backend_state_grants, node_own_exec_cache_dir,
 };
 
 /// The node data directory (`serve.data_dir`, default `./data`) — the single source of truth the
@@ -791,6 +791,17 @@ pub fn resolve_key_input_paths(cfg: &ServerConfig, data_dir: &Path) -> KeyInputP
 /// via `std::env::current_exe()` and fails closed on a resolve error exactly as the root does; it
 /// passes `None` for every non-`exec.compute` instance, and the gate below also keys on the
 /// capability, so a non-router's execute grant is never widened.
+///
+/// `node_own_exec_cache` is the Phase-5 self-host (owner decision D5) node-own `exec.wasmtime`
+/// EXCLUSIVE compile-cache grant flag: when `true`, this instance's `base_read_write` gains
+/// `<data_dir>/wasmtime-cache` (the reserved [`node_own_exec_cache_dir`] subtree) RW, so the node's
+/// OWN engine's persisted compile cache survives a restart — Landlock-EXCLUSIVE to it (the substitute
+/// for the local cache's missing content MAC). The caller computes it via
+/// [`boatramp_server::sandbox::instance_gets_node_own_exec_cache`] (node-self-host + holds
+/// `exec.wasmtime` + NOT a per-tenant template), so a GUEST per-tenant template — which holds the same
+/// `{exec.wasmtime}` cap set — gets `false` and NO cache grant (it cold-compiles; a shared/guest-
+/// writable cache is a cross-tenant poisoning vector). The composition layer additionally enforces
+/// that at most ONE instance qualifies ([`boatramp_server::sandbox::check_node_own_exec_cache_exclusivity`]).
 #[must_use]
 pub fn build_instance_sandbox_inputs(
     cfg: &ServerConfig,
@@ -798,6 +809,7 @@ pub fn build_instance_sandbox_inputs(
     config_path: &Path,
     cwd: &Path,
     exec_self: Option<&Path>,
+    node_own_exec_cache: bool,
 ) -> SandboxDerivationInputs {
     let data_dir = resolve_data_dir(cfg);
     // Grant the config FILE read-only (a single-file rule), NOT its parent dir: a config dir that
@@ -837,6 +849,23 @@ pub fn build_instance_sandbox_inputs(
     {
         inputs.base_read_only.push(exe.to_path_buf());
         inputs.execute_paths.push(exe.to_path_buf());
+    }
+
+    // Phase-5 self-host (owner decision D5): the node-own `exec.wasmtime` holder gets its EXCLUSIVE
+    // compile-cache subtree (`<data_dir>/wasmtime-cache`) READ-WRITE, so the node-own engine's
+    // persisted compile cache survives a restart. It is a SIBLING subtree of the backend-state grants
+    // (disjoint from `kv-slate`/`handlers-sql`/`blobs`/`messaging`), NOT a backend-state entry — so
+    // `derive_profile`'s cross-authority leak check does not treat it as a foreign state dir, and it is
+    // not `data_dir` itself (no OverbroadStateGrant). The RW is leak-checked like every other grant.
+    // The caller passes `node_own_exec_cache` already role-resolved (node-self-host + exec.wasmtime +
+    // NOT a per-tenant template), so a GUEST template never reaches here with `true`. Normalized below
+    // by `into_normalized`, the SAME transform the backend-state grants + the root's reserve path get,
+    // so the fd-based Landlock install grants the REAL (canonicalized) subtree — the caller pre-creates
+    // it first (mirroring `kv-slate`) so it canonicalizes through any symlink.
+    if node_own_exec_cache {
+        inputs
+            .base_read_write
+            .push(node_own_exec_cache_dir(&data_dir));
     }
 
     inputs.into_normalized(cwd)
@@ -1126,6 +1155,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             None,
+            false,
         );
         assert_eq!(
             sealer_inputs.keys.sealed_signer_key_file,
@@ -1158,6 +1188,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             None,
+            false,
         );
         let signer_held: std::collections::BTreeSet<HostAuthority> =
             signer_caps.iter().copied().collect();
@@ -1494,6 +1525,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             None,
+            false,
         );
 
         // Contract #2: the FULL backend state map is populated (never inert).
@@ -1543,6 +1575,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             None,
+            false,
         );
         assert!(
             fe_inputs.base_read_write.is_empty(),
@@ -1564,12 +1597,65 @@ mod tests {
             Path::new("boatramp.cfg"),
             Path::new("/srv/app"),
             None,
+            false,
         );
         assert_eq!(inputs.data_dir, PathBuf::from("/srv/app/data"));
         assert!(
             inputs
                 .base_read_write
                 .contains(&PathBuf::from("/srv/app/data/kv-slate"))
+        );
+    }
+
+    /// Phase-5 self-host (owner decision D5): with `node_own_exec_cache = true`, a node-own
+    /// `exec.wasmtime` holder's `base_read_write` gains `<data_dir>/wasmtime-cache` (the EXCLUSIVE
+    /// compile-cache subtree), and the assembled inputs derive a CLEAN profile (the cache subtree is a
+    /// sibling of the backend-state grants — not `data_dir` itself, not a foreign backend state — so it
+    /// trips neither the OverbroadStateGrant nor the cross-authority leak check). With `false` it is
+    /// absent (a guest template / guest-workloads gets no cache).
+    #[test]
+    fn node_own_exec_cache_grant_lands_in_base_read_write_and_derives_clean() {
+        use boatramp_core::privsep::SandboxPosture;
+        use boatramp_server::sandbox;
+
+        let mut cfg = serve_only();
+        cfg.serve.as_mut().unwrap().data_dir = Some(PathBuf::from("/srv/node"));
+        let caps = [HostAuthority::ExecWasmtime];
+        let cache = PathBuf::from("/srv/node/wasmtime-cache");
+
+        // GRANTED: node_own_exec_cache = true ⇒ the exclusive cache subtree is in base_read_write.
+        let granted = build_instance_sandbox_inputs(
+            &cfg,
+            &caps,
+            Path::new("/etc/boatramp/boatramp.cfg"),
+            Path::new("/cwd"),
+            None,
+            true,
+        );
+        assert!(
+            granted.base_read_write.contains(&cache),
+            "the node-own exec holder's base_read_write must contain <data_dir>/wasmtime-cache, got {:?}",
+            granted.base_read_write
+        );
+        let held: std::collections::BTreeSet<HostAuthority> = caps.iter().copied().collect();
+        sandbox::derive_profile(&held, SandboxPosture::Derived, &granted).expect(
+            "the node-own exec cache grant is a clean sibling subtree (no OverbroadStateGrant / \
+             CrossAuthorityStateLeak)",
+        );
+
+        // NOT GRANTED: node_own_exec_cache = false ⇒ no cache subtree (guest template / guest-workloads).
+        let ungranted = build_instance_sandbox_inputs(
+            &cfg,
+            &caps,
+            Path::new("/etc/boatramp/boatramp.cfg"),
+            Path::new("/cwd"),
+            None,
+            false,
+        );
+        assert!(
+            !ungranted.base_read_write.contains(&cache),
+            "a non-node-own exec holder must NOT get the cache grant, got {:?}",
+            ungranted.base_read_write
         );
     }
 
@@ -1598,6 +1684,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             Some(&exe),
+            false,
         );
         assert!(
             router_inputs.base_read_only.contains(&exe),
@@ -1650,6 +1737,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             Some(&exe),
+            false,
         );
         assert!(
             !backend_inputs.base_read_only.contains(&exe),
@@ -1668,6 +1756,7 @@ mod tests {
             Path::new("/etc/boatramp/boatramp.cfg"),
             Path::new("/cwd"),
             None,
+            false,
         );
         assert!(
             !no_exe.base_read_only.contains(&exe),

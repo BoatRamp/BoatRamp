@@ -275,15 +275,31 @@ SELF-HOST EXEC-ENGINE OK`) is the decisive proof. `is_wired(NodeSelfHost)` stays
 frontend — all-listener — on `vm`), so no new gate is needed.
 
 *What remains (surfaced, NOT this cut):*
-- **The node-own-function SERVE routing** — wiring the node's own functions to be SERVED by the
-  validated engine (classify a function request → route to the held `exec.wasmtime` → invoke). This
-  needs the §3 scoping owner decision first (which of the node's OWN surfaces are functions vs. static
-  assets — the dogfood console is static assets today, not a function), so it is deliberately not built.
-  This cut proves the engine STANDS UP under the sandbox; it does not yet serve a node-own function.
-- **The persistent `wasmtime-cache` Landlock grant** — `backend_state_subdir(ExecWasmtime)` is `None`,
-  so an `exec.wasmtime` instance is NOT granted `<data_dir>/wasmtime-cache` RW; the engine's persisted
-  compile cache (executable native artifacts, `0o700`) therefore degrades to no-cache under the sandbox
-  (cold cranelift compile each boot — a perf, not a correctness, gap, since the cache is best-effort).
+- **The node-own-function SERVE routing — WIRED on `privsep-node-own-functions` (owner decision D4
+  "allow node-own functions"; pending review + a separate Security review).** `classify_request` now
+  recognizes a reserved node-own-function PATH (`NODE_OWN_FUNCTION_PATH_PREFIX = "/_node/fn/"`) FIRST
+  and emits `RequestPlan::NodeFunction(exec.wasmtime)`; `NodeServeHandler::serve_node_function` routes
+  it through the authority-scoped `NodeServeRouter` and, for a HELD `exec.wasmtime`, SERVES it by
+  invoking a NODE-SCOPED engine (`NodeOwnFnEngine`, built ONCE in `build_self_host_backend_handler`,
+  DISTINCT from the per-tenant guest templates — no `PerTenantTemplate` lifecycle, no guest project
+  scope). The node-own function is a fixed, in-binary, import-free component (`HandlerEngine::
+  invoke_node_own_probe` → compile + instantiate + call); a non-held `exec.wasmtime` (relay/refuse)
+  fail-closes (the cross-instance exec relay is the owner-gated follow-on). Serving the node's REAL
+  functions (the dogfood console as a `wasi:http` component + host interfaces) is the remaining
+  follow-on (`// TODO(privsep-p5-6)` on `invoke_node_own_probe`). `is_wired(NodeSelfHost)` stays false.
+- **The persistent `wasmtime-cache` Landlock grant — WIRED on `privsep-node-own-functions` (owner
+  decision D5; pending review + a separate FS-trust Security review).** The node-own `exec.wasmtime`
+  holder is now granted `<data_dir>/wasmtime-cache` RW, Landlock-EXCLUSIVELY to it, via
+  `sandbox::instance_gets_node_own_exec_cache` (node-self-host + holds `exec.wasmtime` + NOT a
+  per-tenant template) → `build_instance_sandbox_inputs(…, node_own_exec_cache=true)` appends the
+  reserved subtree to `base_read_write` (pre-created before the ruleset, mirroring `kv-slate`). The
+  root's `check_node_own_exec_cache_exclusivity` refuses fail-closed if MORE THAN ONE instance
+  qualifies (`CompositionGrantError::NodeOwnExecCacheNotExclusive`) — the teeth that keep the
+  (MAC-less) cache writable by exactly one engine. A GUEST per-tenant template holds the same
+  `{exec.wasmtime}` cap set but is EXEMPT from the grant (the lifecycle, not the cap set, decides), so
+  guests cold-compile — NO shared/guest-writable cache (a cross-tenant poisoning vector). The reserved
+  `check_grant_disjointness` tripwire still holds (the cache subtree is a disjoint sibling of every
+  backend-state subtree). `is_wired(NodeSelfHost)` stays false.
 
   **The local compile cache's integrity model (corrected — it is NOT content-MAC'd).** An earlier
   draft of this bullet called the cache "MAC-gated on the AOT-deserialize path (`boatramp-server::aot`)."
@@ -328,19 +344,22 @@ frontend — all-listener — on `vm`), so no new gate is needed.
   any backend-state grant). This is pure/unit-tested and changes NO live grant; `is_wired(NodeSelfHost)`
   stays `false`.
 
-  **What remains OWNER-GATED (cannot be cleanly separated from the flip — do NOT build silently).**
-  Wiring the actual grant means threading `node_serve = node-self-host` + a node-own-vs-guest ROLE into
-  the grant-derivation — adding `node_own_exec_cache_dir` to the node-own instance's `base_read_write`
-  (`build_instance_sandbox_inputs`) and pre-creating it before the ruleset (mirroring `kv-slate` in
-  `install_privsep_instance_profile`) — but ONLY for the node-own holder, never for a guest per-tenant
-  `exec.wasmtime` template. The grant layer does NOT model that role today (`instance_backend_state_grants`
-  keys on the held authority set alone; both node-own and guest exec holders hold exactly
-  `{exec.wasmtime}`), and it interacts with an owner design decision — **do guest per-tenant `exec.wasmtime`
-  templates get a persisted compile cache at all, and if so WHERE?** A cache SHARED across tenants is a
-  cross-tenant cache-poisoning vector; a per-tenant cache multiplies the disjointness surface. Settling
-  that + deciding which of the node's own surfaces are functions (the §2 node-own-serve-routing scoping)
-  is a precondition to the grant. The grant itself is therefore part of the P5-6 flip (its own independent
-  FS-trust Security review), not this safe-groundwork cut.
+  **How the grant is now wired (owner decisions D4 + D5 settled; DELIVERED on
+  `privsep-node-own-functions`, pending review).** The grant threads `node_serve = node-self-host` + a
+  node-own-vs-guest ROLE into the grant-derivation — `build_instance_sandbox_inputs(…,
+  node_own_exec_cache)` adds `node_own_exec_cache_dir` to the node-own instance's `base_read_write`, and
+  `install_privsep_instance_profile` pre-creates it before the ruleset (mirroring `kv-slate`) — ONLY for
+  the node-own holder, never for a guest per-tenant `exec.wasmtime` template. The role the grant layer
+  did not model is now supplied explicitly: `sandbox::instance_gets_node_own_exec_cache(node_self_host,
+  caps, is_per_tenant_template)` keys on the held set PLUS the LIFECYCLE (both node-own and guest exec
+  holders hold exactly `{exec.wasmtime}`; the lifecycle distinguishes them). The owner design decision —
+  **do guest per-tenant `exec.wasmtime` templates get a persisted compile cache?** — is settled NO: a
+  cache SHARED across tenants is a cross-tenant cache-poisoning vector, so guests are EXEMPT from the
+  grant and cold-compile (a per-tenant guest cache, if ever wanted, is a separate owner decision —
+  `// TODO`). Which of the node's own surfaces are functions is settled by D4 (the reserved
+  `/_node/fn/` path). Exclusivity has teeth: `check_node_own_exec_cache_exclusivity` refuses a
+  composition that grants the cache to more than one instance. This remains gated on its own independent
+  FS-trust Security review; `is_wired(NodeSelfHost)` stays false (the P5-6 flip is still separate).
 - **The gateway (`listen.gateway`) reverse-proxy serve surface** — `listen.gateway` has no dedicated
   bound listener fd yet (`instance_listener_addr` binds only `listen.public-tls`/`listen.http-parse`; the
   other listener binds are a documented follow-on), and the reverse-proxy's upstream DIAL is a real

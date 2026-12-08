@@ -2200,6 +2200,58 @@ impl HandlerEngine {
             })
     }
 
+    /// **Invoke a NODE-OWN function on this engine (privsep Phase-5 self-host — owner decision D4).**
+    /// Compile the trivial embedded [`SELF_VALIDATION_COMPONENT`], INSTANTIATE it (import-free, so an
+    /// empty component linker suffices + no host state), and CALL its `answer` export, returning the
+    /// result (`42`). Unlike [`self_validate_compile`](Self::self_validate_compile) — which only
+    /// compiles (codegen → `mmap(PROT_EXEC)`) — this exercises the FULL serve path a node-own function
+    /// request drives: compile → instantiate → execute under the engine's limits, on THIS node-scoped
+    /// engine (distinct from any per-tenant guest template). It is the minimal real node-own function:
+    /// authenticated by construction (a fixed, in-binary component — never a client's bytes), import-
+    /// free (no WASI, no host interfaces, no network), and bounded by fuel + an epoch deadline so the
+    /// execution is contained like any guest invocation. The node's self-host serve routing calls this
+    /// to prove a node-own function is SERVED by the node-scoped engine; serving the node's REAL
+    /// functions as `wasi:http` components with host interfaces (the dogfood console-as-a-function) is
+    /// the owner-gated follow-on.
+    //
+    // TODO(privsep-p5-6): serve the node's REAL node-own functions (e.g. the dogfood console, today
+    // static assets) as pinned `wasi:http/proxy` components through this node-scoped engine + host
+    // interfaces, replacing this fixed embedded probe. Entangles the host-interface provisioning the
+    // node-own functions need — its own owner/Security trust decision.
+    pub fn invoke_node_own_probe(&self) -> Result<i32, HandlerError> {
+        use wasmtime::Store;
+        use wasmtime::component::{Component, Linker};
+
+        let component = Component::new(&self.engine, SELF_VALIDATION_COMPONENT).map_err(|err| {
+            HandlerError::Compile(format!("node-own function probe compile: {err}"))
+        })?;
+        // Import-free component ⇒ an empty linker + unit host state. No WASI, no host interfaces.
+        let linker: Linker<()> = Linker::new(&self.engine);
+        let mut store = Store::new(&self.engine, ());
+        // The engine has `consume_fuel` + `epoch_interruption` on (see `base_config`), so a store MUST
+        // carry fuel + an epoch deadline or the guest traps immediately. The probe is a bounded, in-
+        // binary compute with no loop; a generous budget contains it exactly as a guest invocation.
+        store.set_fuel(u64::MAX).map_err(|e| {
+            HandlerError::Internal(format!("node-own function probe set_fuel: {e}"))
+        })?;
+        store.set_epoch_deadline(u64::MAX);
+        let instance = linker.instantiate(&mut store, &component).map_err(|err| {
+            HandlerError::Internal(format!("node-own function probe instantiate: {err}"))
+        })?;
+        let func = instance
+            .get_typed_func::<(), (i32,)>(&mut store, "answer")
+            .map_err(|err| {
+                HandlerError::Internal(format!("node-own function probe export lookup: {err}"))
+            })?;
+        let (answer,) = func.call(&mut store, ()).map_err(|err| {
+            HandlerError::Internal(format!("node-own function probe call: {err}"))
+        })?;
+        // NB: wasmtime's `TypedFunc::post_return` is a deprecated no-op in this version (the component
+        // ABI no longer requires it), and this throwaway store is dropped right after — so there is no
+        // post-return to run before a subsequent call on the same instance.
+        Ok(answer)
+    }
+
     /// Like [`new`](Self::new) but with the **pooling** instance allocator (H8,
     /// opt-in): instances come from a pre-reserved pool, so instantiation skips
     /// per-call allocation. The pool is sized against `limits`; reserves a large
