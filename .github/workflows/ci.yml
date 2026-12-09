@@ -240,18 +240,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the musl-clippy crane check
         run: |
           set -eo pipefail
@@ -316,18 +312,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-lean crane check (the main --workspace --lib fs+slatedb suite)
         run: |
           set -eo pipefail
@@ -411,18 +403,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: "Build the ${{ matrix.check }} crane check"
         run: |
           set -eo pipefail
@@ -461,18 +449,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -555,18 +539,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -641,18 +621,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -727,18 +703,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -811,18 +783,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -937,18 +905,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1023,18 +987,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1109,18 +1069,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1195,18 +1151,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1321,18 +1273,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1453,18 +1401,14 @@ jobs:
 
       - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1529,18 +1473,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-handlers crane check
         run: |
           set -eo pipefail
@@ -1573,18 +1513,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-slatedb-wal-recovery crane check
         run: |
           set -eo pipefail
@@ -1617,18 +1553,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-orm-tenancy crane check
         run: |
           set -eo pipefail
@@ -1661,18 +1593,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-rawsql-own-confinement crane check
         run: |
           set -eo pipefail
@@ -1705,18 +1633,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-name-allowlist crane checks
         run: |
           set -eo pipefail
@@ -1754,18 +1678,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-wildcard-consumer crane checks
         run: |
           set -eo pipefail
@@ -1803,18 +1723,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-gdc-target crane check
         run: |
           set -eo pipefail
@@ -1847,18 +1763,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-target-plain-wasm crane check
         run: |
           set -eo pipefail
@@ -1891,18 +1803,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-orm-tenancy-sqlx crane check
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy-sqlx"
       - name: Push build outputs to the in-VM attic (deps + result)
@@ -1931,18 +1839,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       - name: Build the test-kv-sql-backend crane checks
         run: |
           set -eo pipefail
@@ -2006,18 +1910,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Wire the in-VM attic cache (substituter + push)
         run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
           # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
           # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
           #     build from source (correct either way) instead of failing the job here.
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
           attic use boatramp || echo "attic unavailable; building from source"
-          # (2) Fail-FAST off a hung/500ing substituter pull: a substituter error is
-          #     already non-fatal in nix (it builds from source), but an unbounded pull
-          #     from a sick atticd can hang the build for minutes until a step timeout.
-          #     These user-nix.conf bounds apply to every `nix build`/`nix develop` later
-          #     in this job (non-fatal if the file can't be written).
-          mkdir -p "$HOME/.config/nix" || true
-          printf 'connect-timeout = 5\nstalled-download-timeout = 20\ndownload-attempts = 1\n' >> "$HOME/.config/nix/nix.conf" || true
       # control-8a store-exhaustion diagnostic (cold-run ENOSPC on 6 gates) -- see
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
