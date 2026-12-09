@@ -2482,6 +2482,268 @@ fn privsep_node_self_host_sql_plane_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST SQL-PLANE OK");
 }
 
+/// One blocking HTTP/1.1 `POST <path>` carrying a request `body` (the served SQL data-plane op carries
+/// its guest statement in the body). `host` is the transport Host (the tenant the node resolves the
+/// request against). Returns the raw response text.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+fn try_http_post_body(addr: &str, path: &str, host: &str, body: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+            len = body.len()
+        )
+        .as_bytes(),
+    )?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// (C-SQL-DATAPLANE) Live gate for the **Phase-5 SERVED guest SQL DATA-PLANE relay UNDER the sandbox**:
+/// a `node_serve: node-self-host` composition in which `backend.sql` is SPLIT onto its OWN data-holder
+/// instance (`sqlholder`), reached by a relaying `relayer` (holds `backend.kv` to resolve the tenant,
+/// NOT `backend.sql`) over a dedicated `BackendDataPlaneServe` link — the MEDIATED-LINK invariant. A
+/// guest SQL request (`POST /_node/sql/read/t`, the statement in the body) that the public `edge`
+/// parser splices inward is CLASSIFIED by `relayer`, which resolves the request's VERIFIED tenant from
+/// its held `backend.kv` control plane (host→owner, the per-domain tenant tag), relays a TYPED call over
+/// the dedicated link, and `sqlholder` SERVES it under that tenant (tenant-qualified `SqlBackends::database`
+/// + RLS GUC + AST tenant-predicate injection) and returns ONLY that tenant's rows.
+///
+/// **TWO-TENANT fixture + ZERO foreign-tenant bytes (the tenancy gate).** The test PRE-SEEDS a SHARED
+/// SQL keyspace — ONE table (project `shop`, site `main`) with rows for tenant `A` (`secretA`) AND tenant
+/// `B` (`secretB`), distinguished only by the reserved tenant column — AND two `domain/<host>` → owner
+/// mappings carrying DISTINCT per-domain tenant tags (`tenant-a.test` → tag `A`, `tenant-b.test` → tag
+/// `B`), then CLOSES both stores so the forked node opens them as the sole writer. A request to
+/// `tenant-a.test` must return `secretA` and NEVER `secretB`; a request to `tenant-b.test` the mirror —
+/// a single-tenant fixture would be BLIND to a leak (memory: tenancy-gate-needs-a-multi-tenant-fixture).
+/// The node can serve either only AFTER `sqlholder`'s boot SQL self-validation opened the configured SQL
+/// under its `backend.sql` Landlock/seccomp profile — so a served, tenant-confined response PROVES the
+/// SQL data plane serves end-to-end UNDER the sandbox.
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition that SPLITS backend.sql onto \
+            its own holder reached over a dedicated BackendDataPlaneServe link; pre-seeds a shared \
+            two-tenant SQL table + two per-domain tenant tags, then serves a guest SQL read for each \
+            tenant and asserts ZERO foreign-tenant bytes (Linux + `sandbox`); run via --include-ignored \
+            in the `live gate (privsep)` job"]
+fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
+    use boatramp_core::kv::KvOpenPolicy;
+    use boatramp_core::project::DomainOwner;
+    use boatramp_node::backends::{KvBackend, build_kv};
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-sql-dataplane-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // PRE-SEED both stores on disk, then CLOSE them so the node opens them as the sole writer:
+    //   (1) the control-plane KV — two `domain/<host>` → owner mappings with DISTINCT per-domain tenant
+    //       tags (the verified tenant the relayer resolves host→owner); and
+    //   (2) the SHARED SQL keyspace — one `shop/main` table with rows for BOTH tenants, keyed by the
+    //       reserved tenant column (the AST injector confines a read to the caller's tag).
+    // `build_default_sql_backends(None, &data_dir, …)` opens `<data_dir>/handlers-sql` — the SAME store
+    // the node's `handlers.bindings.sql.dir` names below.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime to pre-seed the control-plane + SQL stores");
+        rt.block_on(async {
+            let kv = build_kv(
+                KvBackend::Slatedb,
+                &data_dir,
+                None,
+                KvOpenPolicy::SelfHeal,
+                None,
+            )
+            .await
+            .expect("open the control-plane KV to seed domain tenant tags");
+            kv.put(
+                "domain/tenant-a.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("A")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-a.test → shop/main tag A");
+            kv.put(
+                "domain/tenant-b.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("B")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-b.test → shop/main tag B");
+            kv.close().await.expect("close the seeded control-plane KV");
+
+            let backends = boatramp_node::handlers::build_default_sql_backends(
+                None,
+                &data_dir,
+                &boatramp_core::env::SystemEnv,
+            )
+            .await
+            .expect("open the libsql SQL backends to seed the two-tenant table");
+            let backend = backends
+                .database("shop", "main", "")
+                .await
+                .expect("open shop/main");
+            backend
+                .run_script(
+                    "CREATE TABLE t (tenant TEXT NOT NULL, v TEXT NOT NULL); \
+                     INSERT INTO t (tenant, v) VALUES ('A', 'secretA'); \
+                     INSERT INTO t (tenant, v) VALUES ('B', 'secretB');",
+                )
+                .await
+                .expect("seed the shared two-tenant table");
+            // Drop closes the libsql connections before the node opens the same store.
+            drop(backend);
+            drop(backends);
+        });
+    }
+
+    // The composition: `edge` (public parser) splices inward to `relayer` (holds backend.kv+blob+
+    // messaging — the co-resident data trio, resolves the tenant, NOT backend.sql) over `to-relayer`;
+    // `relayer` relays the guest SQL op to `sqlholder` (holds backend.sql ONLY) over the dedicated
+    // `to-sql` BackendDataPlaneServe link. `jewels` holds the 6 crown jewels; `aux`/`ops` close the
+    // union. Union == ALL; no crown co-resident with a listener/exec/control; backend.sql is NOT held by
+    // the relayer (the mediated-link invariant). A handler SQL data plane is configured (so both the SQL
+    // self-validation AND the served relay use `<data_dir>/handlers-sql`).
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-relayer"],
+            ),
+            "relayer": (
+                capabilities: ["backend.kv", "backend.blob", "backend.messaging"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-relayer", "to-sql"],
+            ),
+            "sqlholder": (
+                capabilities: ["backend.sql"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-sql"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "jewels": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+        }},
+        links: {{
+            "to-relayer": (from: "edge", to: "relayer", transport: Local, purpose: Relay),
+            "to-sql": (from: "relayer", to: "sqlholder", transport: Local, purpose: BackendDataPlaneServe),
+        }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host SQL data-plane privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Serve each tenant's SQL read; a `None` ⇒ not yet up. The node serves only AFTER `relayer`'s boot
+    // write-plane self-validation AND `sqlholder`'s boot SQL self-validation passed under their Landlock
+    // profiles, so a served response proves the composed, sandboxed path stood up.
+    let serve = |host: &str| -> Option<String> {
+        try_http_post_body(&addr, "/_node/sql/read/t", host, "SELECT v FROM t").ok()
+    };
+    let resp_a = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host SQL data-plane node did not serve within 25s");
+        }
+        if let Ok(Some(status)) = root.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host SQL data-plane \
+                 composition failed to stand up (a backend.sql Landlock EACCES? a data-plane-serve link \
+                 fd-map drift? sandbox not Enforced?)"
+            );
+        }
+        match serve("tenant-a.test") {
+            Some(resp) if resp.starts_with("HTTP/1.1 200") => break resp,
+            // A transient pre-serve 503/empty while instances stand up — retry until the deadline.
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+    let resp_b = serve("tenant-b.test").expect("serve tenant-b.test once the node is up");
+
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // ZERO foreign-tenant bytes: tenant A sees ONLY secretA, tenant B ONLY secretB — the served relay
+    // confined each read to the request's verified tenant across the mediated link, under the sandbox.
+    assert!(
+        resp_a.contains("secretA") && !resp_a.contains("secretB"),
+        "tenant-a.test must receive ONLY tenant A's rows (zero foreign-tenant bytes), got:\n{resp_a}"
+    );
+    assert!(
+        resp_b.starts_with("HTTP/1.1 200")
+            && resp_b.contains("secretB")
+            && !resp_b.contains("secretA"),
+        "tenant-b.test must receive ONLY tenant B's rows (zero foreign-tenant bytes), got:\n{resp_b}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // The marker the CI gate greps — reached only after the node stood up (both boot data-plane
+    // self-validations passed under Landlock) AND served a TENANT-CONFINED SQL read for each of two
+    // tenants over the full composed, sandboxed, mediated-link relay path with zero cross-tenant leakage.
+    println!("PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK");
+}
+
 /// (C-BLOB) Live gate for the **Phase-5 `backend.blob` SELF-HOST — the OBJECT-STORAGE DATA PLANE on the
 /// lightweight `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core`
 /// holds `backend.blob` AND has a handler data plane configured (`[handlers]`) STANDS UP AND SERVES —

@@ -371,6 +371,49 @@ frontend — all-listener — on `vm`), so no new gate is needed.
   route from `backend.kv` → dial under the SSRF gate). A NEW trust decision (what the node-own gateway
   dials), deliberately NOT made silently in this cut.
 
+**P5-data-plane-serve — the SERVED guest `backend.sql` data-plane relay (shared-net substrates). —
+IMPLEMENTED (pending Security review).** The P5-2/P5-3 self-validations proved each `backend.*` data
+plane OPENS and answers under its sandbox (DSN-serve); the *served guest* data plane — a guest SQL op
+relayed to the holder and served under the request's tenant — was the surfaced remaining work. This
+increment wires it for `backend.sql` on the shared-net substrates (`os-process`/`container`), as ONE
+PARAMETERIZED "served backend data-plane relay" path (over the backend authority) that `backend.blob`
+and `backend.messaging` reuse next (clean seams + `// TODO` left; SQL wired concretely).
+
+*Shape (mirrors P5-2/P5-3 classify → authority-scoped `NodeRoute` → execute-or-fail-closed, and the
+P5-4 control-authorize grammar for the mediated typed relay):* a reserved path (`SQL_DATA_PLANE_PATH_PREFIX`
+= `/_node/sql/{read,write}/…`) classifies to `RequestPlan::BackendDataPlane`. The relaying instance
+(holds `backend.kv`, **NOT** `backend.sql` — the mediated-link invariant) resolves the request's
+VERIFIED tenant AUTHORITATIVELY from its held control plane (`NodeDataPlane::resolve_tenant` → the
+host→owner `DomainOwner` + its per-domain tenant-context tag — the SAME resolution the P5-2 read plane
+uses, never a frontend assertion; a host owned by nobody or carrying no tenant tag fails closed), then
+RELAYS a typed `BackendDataPlaneCall` over a DEDICATED `LinkPurpose::BackendDataPlaneServe` link
+(distinct from the client-fd splice; `derive_node_backend_dataplane_endpoints`, the group-B analog of
+`derive_node_control_authorize_endpoints`) to the `backend.sql` holder. The holder's serve loop
+(`run_backend_data_plane_serve` → `serve_backend_data_plane_link` → `ServedSqlDataPlane::serve`, the
+analog of `run_control_authority_serve`) RE-VALIDATES the tenant fail-closed and ENFORCES it
+STRUCTURALLY with ZERO cross-tenant reach: tenant-qualified `SqlBackends::database(project, site, db)` +
+the RLS session GUC (`app.tenant_id`, Postgres) + AST-level tenant-predicate injection
+(`target_sql::rewrite_own_read`/`rewrite_own_write` — a per-table predicate conjoined BEFORE any guest
+predicate, REFUSING rather than a `{scope}` text marker). `is_wired(NodeSelfHost)` stays `false`.
+
+*Tests:* host unit/apply-path — classify, route (dedicated-endpoint-only), endpoint derivation
+(exactly-one-holder XOR; a `Relay` splice is never an endpoint), a two-tenant zero-leak server serve
+(each tenant reads ONLY its rows; a confined write touches only its rows; empty/mismatched refused), a
+mediated relay round-trip, and the full handler path (resolve→relay→serve) + fail-closed
+(unverifiable-tenant, unreachable). Live gate (`#[ignore]`d, Linux+sandbox): `privsep_node_self_host_sql_data_plane_serves_end_to_end`
+(marker `PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK`) — SPLITS `backend.sql` onto its own holder over a
+`BackendDataPlaneServe` link, pre-seeds a SHARED two-tenant table + two per-domain tenant tags, and
+asserts `tenant-a.test` sees only `secretA` / `tenant-b.test` only `secretB` (zero foreign-tenant bytes)
+over the composed, sandboxed, mediated-link path.
+
+*What remains (surfaced, NOT this increment):* the `backend.blob`/`backend.messaging` served ops (the
+reused seams); the per-project tenancy config (the per-table tenant-column map — this increment uses a
+reserved uniform column + the default DB); binding the relayed tenant to a SIGNED end-principal/guest
+context so even a compromised relayer cannot NAME a foreign tenant (the analog of §4 item 6 / the
+messaging `signed_context` propagation — consistent with the shipped P5-2 read plane's residual trust);
+and the composition-closure lint clause enforcing exactly-one data-holder endpoint on a
+`BackendDataPlaneServe` link (the "later composition lint" — honored structurally now by the derivation).
+
 **P5-5 — the EGRESS decision for VM / net-namespaced backends (gated on §3a).**
 Only after the owner settles §3a: if `backend.*` may run in a VM (or a net-namespaced container), wire
 the chosen data-reach mechanism (a mediated data relay, a vsock proxy, or an explicit refusal that

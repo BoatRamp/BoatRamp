@@ -1027,6 +1027,14 @@ impl PrivsepLink {
         matches!(self.purpose, LinkPurpose::ControlAuthorizeServe)
     }
 
+    /// Whether this link is EXPLICITLY purpose-marked as a backend-data-plane-serve link (Phase-5) —
+    /// the group-B analog of [`Self::is_control_authorize_serve`]: it designates the `backend.*`
+    /// data-holder endpoint to serve the typed guest data-plane grammar (SQL/blob/messaging) to a
+    /// relaying `listen.*`/app peer, over a DEDICATED link distinct from the client-fd splice.
+    pub const fn is_backend_data_plane_serve(&self) -> bool {
+        matches!(self.purpose, LinkPurpose::BackendDataPlaneServe)
+    }
+
     /// Whether this link is EXPLICITLY purpose-marked as a serving-splice relay (frontend→backend).
     pub const fn is_relay(&self) -> bool {
         matches!(self.purpose, LinkPurpose::Relay)
@@ -1077,6 +1085,22 @@ pub enum LinkPurpose {
     /// lint REFUSES a `control-authorize-serve` link that lacks EXACTLY ONE `control.admin-api`
     /// endpoint ([`CompositionViolation::ControlAuthorizeServeLinkNotSingleControlApi`]).
     ControlAuthorizeServe,
+    /// A BACKEND-DATA-PLANE-SERVE link (Phase-5 — the served guest→`backend.*` data-plane relay): the
+    /// group-B analog of [`ControlAuthorizeServe`]. A relaying `listen.*`/app instance (holding NO
+    /// `backend.*` data authority of its own) relays a bounded, TYPED data-plane request — the verified
+    /// tenant + the authority-specific operation (a SQL statement, an object op, a bus op) — to the
+    /// `backend.*` DATA-HOLDER endpoint, which serves it against its OWN held credential UNDER the
+    /// request's verified tenant (structural per-tenant+per-site DB resolution + RLS GUC + AST-level
+    /// tenant-predicate injection — never a `{scope}` text marker) and answers a bounded reply. It is
+    /// byte-for-byte the same TOPOLOGY as a client-fd serving splice, so — exactly like
+    /// [`AuthorityServe`] / [`ControlAuthorizeServe`] — an explicit marker is required to designate it
+    /// (the inference never auto-designates a splice-shaped link for a grammar), and it is a DEDICATED
+    /// link distinct from the client-fd splice (typed frames, not spliced fds). The data-plane relay is
+    /// sound ONLY over such a verified endpoint — NEVER a raw [`Relay`] splice — so the composition
+    /// must mark it; a later composition-closure lint enforces EXACTLY ONE `backend.*` data-holder
+    /// endpoint (the group-B analog of
+    /// [`CompositionViolation::ControlAuthorizeServeLinkNotSingleControlApi`]).
+    BackendDataPlaneServe,
 }
 
 /// The link transport — a config SHAPE behind one API (design §3.3). WS-A placeholder.
