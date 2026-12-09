@@ -2242,18 +2242,34 @@ fn is_served_data_plane_backend(authority: HostAuthority) -> bool {
 ///
 /// **The designation rule.** A data-plane-serve link is ALWAYS splice-shaped (a relaying endpoint to
 /// the data-holder endpoint), so there is no safe inference — it is designated ONLY by the EXPLICIT
-/// [`LinkPurpose::BackendDataPlaneServe`] marker, with EXACTLY ONE endpoint holding a SERVED
-/// data-plane backend ([`is_served_data_plane_backend`] — sql/blob/messaging, never `backend.kv`). The
-/// other endpoint is the relayer (it holds NO served data-plane backend; it may hold `backend.kv` to
-/// resolve the tenant). A [`LinkPurpose::Relay`]/[`AuthorityServe`]/[`ControlAuthorizeServe`]/
-/// [`Unspecified`] link is NEVER designated here. A later composition-closure lint enforces the
-/// EXACTLY-ONE rule (the group-B analog of `ControlAuthorizeServeLinkNotSingleControlApi`); for now a
-/// mis-shaped marked link (zero or two served-backend endpoints) is simply NOT designated (it reaches
-/// no serve loop, so a data-plane op over it fails closed — never a partial/ambiguous serve). Pure.
+/// [`LinkPurpose::BackendDataPlaneServe`] marker, with its two endpoints discriminated by WHO HOLDS
+/// `backend.kv`: the RELAYER is the endpoint holding `backend.kv` (the control-plane source of truth it
+/// reads to resolve the request's VERIFIED tenant host→owner, and the `NodeServeHandler` it runs), and
+/// the HOLDER (designated here) is the OTHER endpoint, which serves the data-plane grammar for the
+/// served backends it holds. EXACTLY ONE endpoint must hold `backend.kv` (XOR) — a link with zero or
+/// two `backend.kv` endpoints is ambiguous (which side relays?) and is NOT designated (fail-closed: the
+/// served backend is then unreachable and the relayer's route Refuses). The holder must itself hold a
+/// served data-plane backend ([`is_served_data_plane_backend`] — sql/blob/messaging, never
+/// `backend.kv`), else there is nothing to serve. Keying on `backend.kv` (not a coarse "holds any
+/// served backend" XOR) is LOAD-BEARING: the relayer legitimately CO-RESIDES
+/// `backend.blob`/`backend.messaging` (the default `LogMessaging` has no own store — it layers on
+/// `backend.kv`'s kv-slate and `backend.blob`'s object store, so the three MUST co-reside), so both
+/// endpoints often hold a served backend; `backend.kv` is the unambiguous discriminator of the relayer
+/// (it resolves the tenant; the split holder does not). A [`LinkPurpose::Relay`] / [`AuthorityServe`] /
+/// [`ControlAuthorizeServe`] / [`Unspecified`] link is NEVER designated here. A later
+/// composition-closure lint enforces this shape (the group-B analog of
+/// `ControlAuthorizeServeLinkNotSingleControlApi`); for now a mis-shaped marked link is simply NOT
+/// designated (so a data-plane op over it fails closed — never a partial/ambiguous serve). Pure.
 fn compute_backend_dataplane_links(config: &ServerConfig) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let Some(privsep) = config.privsep.as_ref() else {
         return out;
+    };
+    let holds = |label: &str, authority: HostAuthority| -> bool {
+        privsep
+            .instances
+            .get(label)
+            .is_some_and(|i| i.capabilities.contains(&authority))
     };
     let holds_served_backend = |label: &str| -> bool {
         privsep.instances.get(label).is_some_and(|i| {
@@ -2267,15 +2283,19 @@ fn compute_backend_dataplane_links(config: &ServerConfig) -> BTreeMap<String, BT
         if link.from == link.to || !link.is_backend_data_plane_serve() {
             continue;
         }
-        let from_data = holds_served_backend(&link.from);
-        let to_data = holds_served_backend(&link.to);
-        // EXACTLY ONE served-data-plane-backend endpoint (XOR) — the data-holder. The other endpoint
-        // is the relayer (holds no served data-plane backend). A mis-shaped marked link is skipped.
-        let holder = match (from_data, to_data) {
-            (true, false) => &link.from,
-            (false, true) => &link.to,
+        // The RELAYER is the `backend.kv` holder (it resolves the tenant); the HOLDER is the other
+        // endpoint. EXACTLY ONE `backend.kv` endpoint (XOR), else ambiguous ⇒ skip fail-closed.
+        let from_kv = holds(&link.from, HostAuthority::BackendKv);
+        let to_kv = holds(&link.to, HostAuthority::BackendKv);
+        let holder = match (from_kv, to_kv) {
+            (true, false) => &link.to,
+            (false, true) => &link.from,
             _ => continue,
         };
+        // The holder must actually hold a served data-plane backend (else nothing to serve over it).
+        if !holds_served_backend(holder) {
+            continue;
+        }
         out.entry(holder.clone())
             .or_default()
             .insert(link_name.clone());
@@ -6986,8 +7006,11 @@ mod instance_serve {
         /// the link is explicitly [`LinkPurpose::BackendDataPlaneServe`](boatramp_core::privsep::LinkPurpose::BackendDataPlaneServe)-marked,
         /// NEVER a raw client-fd splice. A served data-plane relay is sound ONLY over such a dedicated
         /// link (a typed op relayed to a bare splice would interleave with spliced fds AND bypass the
-        /// serve loop's tenant enforcement), so [`route`](Self::route) consults THIS map FIRST for a
-        /// served data-plane backend. Defaults empty (set via
+        /// serve loop's tenant enforcement), so [`route`](Self::route) consults THIS map ONLY for a
+        /// served data-plane backend (Refuse if absent — NEVER the generic `reachable` splice
+        /// fallback), and it is the SAME [`super::derive_node_backend_dataplane_endpoints`] map the
+        /// relayer builds its [`BackendDataPlaneClient`] from in `run_backend`, so the routed link and
+        /// the client's `link_name` cannot diverge. Defaults empty (set via
         /// [`with_backend_dataplane`](Self::with_backend_dataplane)).
         backend_dataplane: BTreeMap<HostAuthority, String>,
     }
@@ -7068,15 +7091,20 @@ mod instance_serve {
                 // over a verified data-plane-serve grammar endpoint — a dedicated link, NEVER a raw
                 // client-fd splice (a typed op relayed to a bare splice would interleave with spliced
                 // fds AND bypass the serve loop's tenant enforcement), exactly as for a crown jewel /
-                // control-authorize above. Consult the dedicated endpoint map FIRST; fall through to the
-                // generic `reachable` only for back-compat (the handler then fails closed unless the
-                // routed link matches its dedicated data-plane relay client).
-                if let Some(link) = self.backend_dataplane.get(&surface) {
-                    return NodeRoute::RelayBackend {
+                // control-authorize above. Consult the dedicated endpoint map ONLY — the SAME
+                // [`super::derive_node_backend_dataplane_endpoints`] map the relayer builds its
+                // [`BackendDataPlaneClient`] from in `run_backend`, so the ROUTED link and the CLIENT's
+                // `link_name` CANNOT diverge; a served backend absent from the dedicated map is
+                // [`Refuse`]d fail-closed (NEVER the generic `reachable` splice fallback, whose
+                // purpose-agnostic mapping would route to a link no dedicated relay client exists for —
+                // the live-only mismatch a `reachable` fallthrough would reintroduce).
+                return match self.backend_dataplane.get(&surface) {
+                    Some(link) => NodeRoute::RelayBackend {
                         authority: surface,
                         link: link.clone(),
-                    };
-                }
+                    },
+                    None => NodeRoute::Refuse(surface),
+                };
             }
             match self.reachable.get(&surface) {
                 Some(link) => NodeRoute::RelayBackend {
@@ -10989,8 +11017,14 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         // over a VERIFIED control-authorize grammar endpoint.
         let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
         let reachable = BTreeMap::from([
-            (HostAuthority::BackendBlob, "to-blob".to_string()),
             (HostAuthority::AcmeDnsControl, "to-acme".to_string()),
+            // A served data-plane backend (blob) ALSO appearing in the splice reachability map (e.g. a
+            // mis-marked link): it must NOT be relayed over a splice — only over a verified
+            // backend-data-plane-serve endpoint (the dedicated `backend_dataplane` map below).
+            (HostAuthority::BackendBlob, "to-splice".to_string()),
+            // A served backend reachable ONLY over the splice (present here, ABSENT from the dedicated
+            // endpoint map): it must be REFUSED, never relayed over the raw splice.
+            (HostAuthority::BackendMessaging, "to-splice".to_string()),
             // control.admin-api ALSO appearing in the splice reachability map (e.g. a mis-marked link):
             // it must NOT be relayed over a splice — only over a verified control-authorize endpoint.
             (HostAuthority::ControlAdminApi, "to-splice".to_string()),
@@ -11002,7 +11036,12 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             BTreeMap::from([(HostAuthority::TokenSigner, "to-signer".to_string())]);
         let control_authorize =
             BTreeMap::from([(HostAuthority::ControlAdminApi, "to-control".to_string())]);
-        let router = NodeServeRouter::new(&gate, reachable, authority_serve, control_authorize);
+        // The Phase-5 backend-data-plane endpoint map: blob reachable over a VERIFIED data-plane-serve
+        // endpoint (`to-blob-dp`) — this WINS over the splice it also appears in under `reachable`.
+        let backend_dataplane =
+            BTreeMap::from([(HostAuthority::BackendBlob, "to-blob-dp".to_string())]);
+        let router = NodeServeRouter::new(&gate, reachable, authority_serve, control_authorize)
+            .with_backend_dataplane(backend_dataplane);
 
         // HELD ⇒ served locally; it is NEVER relayed.
         assert_eq!(
@@ -11030,14 +11069,27 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
              never relayed over a splice"
         );
 
-        // Non-held data-holder (group B) reachable over a link ⇒ a typed backend request relay.
+        // Phase-5: a non-held SERVED data-plane backend (blob) relays over its VERIFIED
+        // backend-data-plane-serve endpoint (`to-blob-dp`) — NOT the splice it also appears in under
+        // `reachable` (`to-splice`): the dedicated `backend_dataplane` map wins, never a raw splice.
         assert_eq!(
             router.route(HostAuthority::BackendBlob),
             NodeRoute::RelayBackend {
                 authority: HostAuthority::BackendBlob,
-                link: "to-blob".to_string(),
+                link: "to-blob-dp".to_string(),
             },
-            "a non-held backend relays a typed request over its feature-link"
+            "a non-held served data-plane backend relays over its VERIFIED data-plane-serve endpoint, \
+             never over the splice it also appears in"
+        );
+
+        // The served-data-plane guard, isolated: a served backend (messaging) reachable ONLY over a
+        // splice (present in `reachable`, ABSENT from the dedicated endpoint map) is REFUSED — never a
+        // raw splice (the group-B analog of the crown-jewel INFO-1 / control-authorize P5-4 guards).
+        assert_eq!(
+            router.route(HostAuthority::BackendMessaging),
+            NodeRoute::Refuse(HostAuthority::BackendMessaging),
+            "a served data-plane backend with no verified data-plane-serve endpoint must be refused, \
+             never relayed over the generic reachable splice"
         );
 
         // P5-4: a non-held `control.admin-api` reachable over a VERIFIED control-authorize grammar
@@ -11098,15 +11150,20 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         // shared link (so no surface is `Refuse` — isolating the hold-vs-relay invariant).
         let held = [HostAuthority::SecretsSealer, HostAuthority::BackendKv];
         let gate = MaterializationGate::new(&held);
-        // Non-held NON-crown, NON-control authorities are reachable over a backend link; non-held CROWN
-        // jewels over a VERIFIED authority-serve grammar endpoint (INFO-1); non-held `control.admin-api`
-        // over a VERIFIED control-authorize grammar endpoint (P5-4) — so no surface is `Refuse` and the
-        // hold-vs-relay invariant is isolated (each kind only ever relays over its proper endpoint).
+        // Non-held NON-crown, NON-control, NON-served-data-plane authorities are reachable over a
+        // backend link; non-held CROWN jewels over a VERIFIED authority-serve grammar endpoint (INFO-1);
+        // non-held `control.admin-api` over a VERIFIED control-authorize grammar endpoint (P5-4); non-held
+        // SERVED data-plane backends (sql/blob/messaging) over a VERIFIED backend-data-plane-serve
+        // endpoint (Phase-5) — so no surface is `Refuse` and the hold-vs-relay invariant is isolated
+        // (each kind only ever relays over its proper endpoint).
         let reachable: BTreeMap<HostAuthority, String> = HostAuthority::ALL
             .iter()
             .copied()
             .filter(|a| {
-                !held.contains(a) && !a.is_crown_jewel() && *a != HostAuthority::ControlAdminApi
+                !held.contains(a)
+                    && !a.is_crown_jewel()
+                    && *a != HostAuthority::ControlAdminApi
+                    && !super::is_served_data_plane_backend(*a)
             })
             .map(|a| (a, "to-peer".to_string()))
             .collect();
@@ -11120,7 +11177,14 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             HostAuthority::ControlAdminApi,
             "to-control-grammar".to_string(),
         )]);
-        let router = NodeServeRouter::new(&gate, reachable, authority_serve, control_authorize);
+        let backend_dataplane: BTreeMap<HostAuthority, String> = HostAuthority::ALL
+            .iter()
+            .copied()
+            .filter(|a| !held.contains(a) && super::is_served_data_plane_backend(*a))
+            .map(|a| (a, "to-dp-grammar".to_string()))
+            .collect();
+        let router = NodeServeRouter::new(&gate, reachable, authority_serve, control_authorize)
+            .with_backend_dataplane(backend_dataplane);
 
         for &a in HostAuthority::ALL {
             let route = router.route(a);
@@ -11340,6 +11404,143 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         assert!(
             super::derive_node_backend_dataplane_endpoints(&cfg2, "relayer").is_empty(),
             "a Relay splice link is NEVER a data-plane-serve endpoint (dedicated marker required)"
+        );
+    }
+
+    /// REGRESSION (the live-only wiring class the socketpair round-trip test blinded us to): given a
+    /// composition/link TOPOLOGY like the live gate's — a relayer holding `backend.kv` **co-resident
+    /// with `backend.blob` + `backend.messaging`** (the messaging store MUST co-reside) linked to a
+    /// split `backend.sql` holder over a `BackendDataPlaneServe` link — the link-topology→derivation
+    /// MUST designate the holder and reconcile the ROUTER's routed endpoint with the CLIENT link
+    /// `run_backend` keys its `BackendDataPlaneClient` on. The bug this guards: a coarse
+    /// "holds any served backend" XOR saw BOTH endpoints as holders (the relayer co-resides blob/msg),
+    /// FAILED to designate `to-sql`, so the client was empty while the router still routed to `to-sql`
+    /// via the purpose-agnostic `reachable` fallback — a live mismatch that fail-closed on every request.
+    /// This test uses NO hand-wired socketpair — it exercises the derivation from the topology directly.
+    #[test]
+    fn p5_sql_data_plane_relayer_client_link_matches_router_route() {
+        use boatramp_core::privsep::LinkPurpose;
+
+        use super::instance_serve::{NodeRoute, NodeServeRouter};
+
+        // edge(listener) --Relay--> relayer{kv,blob,messaging} --BackendDataPlaneServe--> sqlholder{sql}
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "edge".to_string(),
+            inst(&[HostAuthority::ListenHttpParse], &["to-relayer"]),
+        );
+        instances.insert(
+            "relayer".to_string(),
+            inst(
+                &[
+                    HostAuthority::BackendKv,
+                    HostAuthority::BackendBlob,
+                    HostAuthority::BackendMessaging,
+                ],
+                &["to-relayer", "to-sql"],
+            ),
+        );
+        instances.insert(
+            "sqlholder".to_string(),
+            inst(&[HostAuthority::BackendSql], &["to-sql"]),
+        );
+        let mut links = BTreeMap::new();
+        links.insert(
+            "to-relayer".to_string(),
+            PrivsepLink {
+                from: "edge".to_string(),
+                to: "relayer".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::Relay,
+            },
+        );
+        links.insert(
+            "to-sql".to_string(),
+            PrivsepLink {
+                from: "relayer".to_string(),
+                to: "sqlholder".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::BackendDataPlaneServe,
+            },
+        );
+        let mut privsep = clean_privsep();
+        privsep.instances = instances;
+        privsep.links = links;
+        let cfg = cfg_with(Some(privsep));
+
+        // The holder is designated DESPITE the relayer co-residing blob+messaging (the regression); the
+        // relayer (the backend.kv holder) is NOT designated.
+        let serve_links = super::compute_backend_dataplane_links(&cfg);
+        assert_eq!(
+            serve_links.get("sqlholder"),
+            Some(&BTreeSet::from(["to-sql".to_string()])),
+            "the backend.sql holder must be designated even though the relayer co-resides blob+messaging"
+        );
+        assert!(
+            !serve_links.contains_key("relayer"),
+            "the relayer (the backend.kv tenant-resolver) is NOT a data-plane-serve holder"
+        );
+
+        // The CLIENT link `run_backend` keys its BackendDataPlaneClient on — computed EXACTLY as
+        // `run_backend` does (from `derive_node_backend_dataplane_endpoints`).
+        let client_link = super::derive_node_backend_dataplane_endpoints(&cfg, "relayer")
+            .get(&HostAuthority::BackendSql)
+            .cloned();
+        assert_eq!(
+            client_link,
+            Some("to-sql".to_string()),
+            "run_backend must build the data-plane relay client for `to-sql`"
+        );
+
+        // The ROUTER's routed endpoint — built EXACTLY as `build_self_host_backend_handler` does, with
+        // the SAME held set + the generic `reachable` map PRESENT (the old mismatch routed via it). It
+        // must still route via the dedicated map, to the SAME link the client is keyed on.
+        let gate = MaterializationGate::new(&[
+            HostAuthority::BackendKv,
+            HostAuthority::BackendBlob,
+            HostAuthority::BackendMessaging,
+        ]);
+        let router = NodeServeRouter::new(
+            &gate,
+            super::derive_node_reachability(&cfg, "relayer"),
+            super::derive_node_authority_serve_endpoints(&cfg, "relayer"),
+            super::derive_node_control_authorize_endpoints(&cfg, "relayer"),
+        )
+        .with_backend_dataplane(super::derive_node_backend_dataplane_endpoints(
+            &cfg, "relayer",
+        ));
+        let routed = router.route(HostAuthority::BackendSql);
+        assert_eq!(
+            routed,
+            NodeRoute::RelayBackend {
+                authority: HostAuthority::BackendSql,
+                link: "to-sql".to_string(),
+            },
+            "the router must route backend.sql to RelayBackend over the dedicated `to-sql` endpoint, \
+             NOT the purpose-agnostic reachable fallback"
+        );
+
+        // THE RECONCILIATION: the router's routed link == the client's keyed link. A divergence here is
+        // the live-only bug (router routes to a link the relayer built no client for).
+        let NodeRoute::RelayBackend {
+            link: routed_link, ..
+        } = routed
+        else {
+            unreachable!("asserted RelayBackend above");
+        };
+        assert_eq!(
+            Some(routed_link),
+            client_link,
+            "the router's routed link and the relay client's link_name MUST agree (reconciled via the \
+             SAME derive_node_backend_dataplane_endpoints derivation)"
+        );
+
+        // And the routed/client link is incident to the relayer (so `run_backend`'s fds.links carries
+        // its fd) — the relayer is an endpoint of `to-sql`.
+        let to_sql = &cfg.privsep.as_ref().unwrap().links["to-sql"];
+        assert!(
+            to_sql.from == "relayer" || to_sql.to == "relayer",
+            "the data-plane-serve link must be incident to the relayer (its fd is wired into fds.links)"
         );
     }
 
