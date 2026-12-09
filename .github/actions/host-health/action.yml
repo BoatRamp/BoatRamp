@@ -1,0 +1,52 @@
+name: Host health snapshot (self-hosted pool)
+description: >-
+  Best-effort host-health dump written INTO the job log so an infra failure on the
+  self-hosted boatramp-ci pool (host OOM, zram/swap exhaustion, a disk-full nix build
+  dir, a sick/500ing atticd) is diagnosable from the GitHub job log alone — no box-side
+  access needed. This closes the gap where a run OOMed / atticd 500'd and the failure
+  could only be diagnosed with box-side eyes. Every probe is best-effort (errexit +
+  pipefail OFF, plus a trailing `|| true`): this step is PURE DIAGNOSTICS and must NEVER
+  fail or mask the real job failure. Wired as the on-failure step of every pool job
+  (`if: failure()`); the ubuntu-latest jobs don't need it (GitHub shows their host).
+runs:
+  using: composite
+  steps:
+    - name: Dump host health (best-effort, never fails)
+      shell: bash
+      run: |
+        # Diagnostics only — nothing here may fail the step or mask the real failure, so
+        # errexit + pipefail are OFF and every command is additionally `|| true`.
+        set +e
+        set +o pipefail
+
+        echo "::group::host-health: load + uptime"
+        uptime || true
+        echo "::endgroup::"
+
+        echo "::group::host-health: memory (free -m + /proc/meminfo)"
+        free -m || true
+        head -n 20 /proc/meminfo 2>/dev/null || true
+        echo "::endgroup::"
+
+        echo "::group::host-health: zram + swap"
+        zramctl || true
+        cat /proc/swaps 2>/dev/null || true
+        echo "::endgroup::"
+
+        echo "::group::host-health: disk (df -h + nix build dir + /run)"
+        df -h || true
+        df -h /var/lib/nix-build /run /nix/store 2>/dev/null || true
+        echo "::endgroup::"
+
+        echo "::group::host-health: OOM evidence (dmesg tail)"
+        dmesg 2>/dev/null | tail -80 | grep -iE 'oom|killed process|out of memory' || true
+        echo "::endgroup::"
+
+        echo "::group::host-health: atticd probe (127.0.0.1:8080)"
+        # No -f: show the body + HTTP code of a 500 (the diagnostic), rather than hiding
+        # it. Bounded at 3s so a hung atticd can't stall even this diagnostic step.
+        curl -sS -m 3 -w '\n[atticd probe: HTTP %{http_code}, %{time_total}s]\n' \
+          http://127.0.0.1:8080/ 2>&1 | head -n 40 || true
+        echo "::endgroup::"
+
+        echo "host-health: dump complete (best-effort)"
