@@ -1067,7 +1067,8 @@ fn try_http_get_host(addr: &str, host: &str) -> std::io::Result<String> {
 }
 
 /// One blocking HTTP/1.1 `GET <path>` with `Connection: close`, returning the raw response text.
-/// Used by the P5-4 node-own-function gate to drive a `GET /_node/fn/..` node-own function request.
+/// Used by the P5-4 node-own-function gate to drive an UNAUTHENTICATED `GET /_node/fn/..` request (the
+/// default-deny negative — no end-principal credential).
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 fn try_http_get_path(addr: &str, path: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(addr)?;
@@ -1075,6 +1076,33 @@ fn try_http_get_path(addr: &str, path: &str) -> std::io::Result<String> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(
         format!("GET {path} HTTP/1.1\r\nHost: node.local\r\nConnection: close\r\n\r\n").as_bytes(),
+    )?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// One blocking HTTP/1.1 `GET <path>` carrying the end-principal credential HEADERS the node's own
+/// authenticated `/_node/fn/*` serve path now requires (design §4 item 6): `authorization: Bearer
+/// <token>` + `boatramp-privsep-nonce` + `boatramp-privsep-pop`. The transport Host is `node.local`
+/// (what the PoP binds). Returns the raw response text.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+fn try_http_get_path_authed(
+    addr: &str,
+    path: &str,
+    token: &str,
+    nonce: u128,
+    pop: &str,
+) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: node.local\r\nauthorization: Bearer {token}\r\n\
+             boatramp-privsep-nonce: {nonce}\r\nboatramp-privsep-pop: {pop}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
     )?;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf)?;
@@ -2502,6 +2530,38 @@ fn try_http_post_body(addr: &str, path: &str, host: &str, body: &str) -> std::io
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// One blocking HTTP/1.1 `POST <path>` carrying the end-principal credential HEADERS the node's own
+/// authenticated `/_node/*` serve paths require (the data plane — design §4 item 6):
+/// `authorization: Bearer <token>`, the per-call `boatramp-privsep-nonce`, and the per-call
+/// `boatramp-privsep-pop`. `host` is the transport Host (what the PoP binds). Returns the raw response.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[allow(clippy::too_many_arguments)]
+fn try_http_post_body_authed(
+    addr: &str,
+    path: &str,
+    host: &str,
+    body: &str,
+    token: &str,
+    nonce: u128,
+    pop: &str,
+) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nauthorization: Bearer {token}\r\n\
+             boatramp-privsep-nonce: {nonce}\r\nboatramp-privsep-pop: {pop}\r\n\
+             Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+            len = body.len()
+        )
+        .as_bytes(),
+    )?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// (C-SQL-DATAPLANE) Live gate for the **Phase-5 SERVED guest SQL DATA-PLANE relay UNDER the sandbox**:
 /// a `node_serve: node-self-host` composition in which `backend.sql` is SPLIT onto its OWN data-holder
 /// instance (`sqlholder`), reached by a relaying `relayer` (holds `backend.kv` to resolve the tenant,
@@ -2523,8 +2583,19 @@ fn try_http_post_body(addr: &str, path: &str, host: &str, body: &str) -> std::io
 /// under its `backend.sql` Landlock/seccomp profile — so a served, tenant-confined response PROVES the
 /// SQL data plane serves end-to-end UNDER the sandbox.
 ///
+/// **INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6).** The `/_node/sql/*` surface is
+/// reachable from the public listener, so it is DEFAULT-DENY: every served read carries a trust-root-
+/// signed, cnf-bound end-principal credential (bearer context token + per-call nonce + PoP), re-validated
+/// by the relayer (the SAME `authorize_local` chain as the control-plane mutation — `cose::verify` + the
+/// per-call PoP bound to the request HOST + the tightened freshness bound + anti-replay + revocation + a
+/// `rights_for` DEFAULT-DENY decision requiring `Site·Read` on the control-plane-resolved `shop/main`).
+/// The served tenant is thus bound to the VERIFIED credential — the host it resolves from is sealed into
+/// the PoP, so a compromised relayer can no longer name a foreign tenant. The gate ALSO asserts an
+/// UNAUTHENTICATED request is REFUSED fail-closed (503, default-deny — never a served row). The test
+/// holds the PRIVATE trust root; the node's relayer gets the PUBLIC half via `serve.auth_root_public_key`.
+///
 /// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
-/// job greps `PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK`.
+/// job greps `PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK` + `PRIVSEP NODE SELF-HOST SQL DATA-PLANE AUTH OK`.
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 #[test]
 #[ignore = "live: forks boatramp __root for a node-self-host composition that SPLITS backend.sql onto \
@@ -2533,9 +2604,15 @@ fn try_http_post_body(addr: &str, path: &str, host: &str, body: &str) -> std::io
             tenant and asserts ZERO foreign-tenant bytes (Linux + `sandbox`); run via --include-ignored \
             in the `live gate (privsep)` job"]
 fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable,
+    };
     use boatramp_core::kv::KvOpenPolicy;
     use boatramp_core::project::DomainOwner;
     use boatramp_node::backends::{KvBackend, build_kv};
+    use boatramp_server::privsep_authority::{CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes};
 
     let bin = env!("CARGO_BIN_EXE_boatramp");
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -2547,6 +2624,50 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
     let handlers_sql_dir = data_dir.join("handlers-sql");
     let port = free_port();
     let cfg_path = tmp.join("boatramp.cfg");
+
+    // The control-plane trust root (the test holds the PRIVATE half; the node's relayer gets the PUBLIC
+    // half via `serve.auth_root_public_key` to re-validate the end principal) + the end principal's
+    // holder key (a frontend relay never holds it). The `/_node/sql/*` surface is now INTERNAL-ONLY +
+    // END-PRINCIPAL-AUTHENTICATED (design §4 item 6): a served tenant is bound to a re-validated
+    // credential, NOT the `Host` header alone. A small current-thread runtime drives the async mints.
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a current-thread runtime for the credential mints");
+    let root = LocalSigner::generate(TokenAlg::Es256);
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Mint a cnf-bound `publisher@shop/main` role token + a per-call PoP bound to a `POST
+    // /_node/sql/read/t` for `host` (the PoP seals the host, so a compromised relayer cannot name a
+    // foreign tenant). `publisher` grants `Site·Read` on its target, so the resolved shop/main tenant is
+    // authorized. A fresh nonce per call keeps a startup-transient retry from tripping anti-replay.
+    let mint = |nonce: u128, host: &str| -> (String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![GrantedRole::scoped("publisher", "shop/main")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), &root)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("POST", "/_node/sql/read/t", host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        })
+    };
 
     // PRE-SEED both stores on disk, then CLOSE them so the node opens them as the sole writer:
     //   (1) the control-plane KV — two `domain/<host>` → owner mappings with DISTINCT per-domain tenant
@@ -2622,7 +2743,11 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
     // self-validation AND the served relay use `<data_dir>/handlers-sql`).
     let cfg = format!(
         r#"(
-    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+    ),
     handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
     privsep: (
         instances: {{
@@ -2676,10 +2801,11 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
         port = port,
         data_dir = data_dir.display(),
         handlers_sql_dir = handlers_sql_dir.display(),
+        root_pub = root.public_key().to_hex(),
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host SQL data-plane privsep config");
 
-    let mut root = Command::new(bin)
+    let mut root_proc = Command::new(bin)
         .arg("__root")
         .arg("--config")
         .arg(&cfg_path)
@@ -2691,25 +2817,40 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
-    // Serve each tenant's SQL read; a `None` ⇒ not yet up. The node serves only AFTER `relayer`'s boot
-    // write-plane self-validation AND `sqlholder`'s boot SQL self-validation passed under their Landlock
-    // profiles, so a served response proves the composed, sandboxed path stood up.
-    let serve = |host: &str| -> Option<String> {
-        try_http_post_body(&addr, "/_node/sql/read/t", host, "SELECT v FROM t").ok()
+    // Serve each tenant's SQL read AUTHENTICATED. A fresh nonce per attempt keeps a startup-transient
+    // retry (the relayer up but `sqlholder` still standing up ⇒ a relay 503 AFTER the credential verified
+    // + recorded its nonce) from tripping anti-replay on the next attempt. The node serves only AFTER
+    // `relayer`'s boot write-plane self-validation AND `sqlholder`'s boot SQL self-validation passed
+    // under their Landlock profiles, so a served response proves the composed, sandboxed path stood up.
+    let mut nonce: u128 = 0;
+    let mut serve = |host: &str| -> Option<String> {
+        nonce += 1;
+        let (token, pop) = mint(nonce, host);
+        try_http_post_body_authed(
+            &addr,
+            "/_node/sql/read/t",
+            host,
+            "SELECT v FROM t",
+            &token,
+            nonce,
+            &pop,
+        )
+        .ok()
     };
     let resp_a = loop {
         if Instant::now() > deadline {
-            let _ = root.kill();
-            let _ = root.wait();
+            let _ = root_proc.kill();
+            let _ = root_proc.wait();
             let _ = std::fs::remove_dir_all(&tmp);
             panic!("the node-self-host SQL data-plane node did not serve within 25s");
         }
-        if let Ok(Some(status)) = root.try_wait() {
+        if let Ok(Some(status)) = root_proc.try_wait() {
             let _ = std::fs::remove_dir_all(&tmp);
             panic!(
                 "`boatramp __root` exited early ({status}) — the node-self-host SQL data-plane \
-                 composition failed to stand up (a backend.sql Landlock EACCES? a data-plane-serve link \
-                 fd-map drift? sandbox not Enforced?)"
+                 composition failed to stand up (the relayer's end-principal verifier could not resolve \
+                 the trust root? a backend.sql Landlock EACCES? a data-plane-serve link fd-map drift? \
+                 sandbox not Enforced?)"
             );
         }
         match serve("tenant-a.test") {
@@ -2720,11 +2861,23 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
     };
     let resp_b = serve("tenant-b.test").expect("serve tenant-b.test once the node is up");
 
-    let _ = root.kill();
-    let _ = root.wait();
+    // (a) DEFAULT-DENY: an UNAUTHENTICATED `/_node/sql/*` request — no end-principal credential — is
+    // REFUSED fail-closed (the surface is INTERNAL-ONLY; an attacker reaching the listener cannot run SQL
+    // by merely naming a host). Sent once the node is up (the two authenticated serves above succeeded).
+    let unauth = try_http_post_body(
+        &addr,
+        "/_node/sql/read/t",
+        "tenant-a.test",
+        "SELECT v FROM t",
+    )
+    .expect("issue the unauthenticated SQL data-plane POST");
 
-    // ZERO foreign-tenant bytes: tenant A sees ONLY secretA, tenant B ONLY secretB — the served relay
-    // confined each read to the request's verified tenant across the mediated link, under the sandbox.
+    let _ = root_proc.kill();
+    let _ = root_proc.wait();
+
+    // ZERO foreign-tenant bytes: tenant A sees ONLY secretA, tenant B ONLY secretB — each served under
+    // the request's RE-VALIDATED end principal + the tenant resolved from its PoP-bound host, across the
+    // mediated link, under the sandbox. The verified-credential tenant keyed the AST fence.
     assert!(
         resp_a.contains("secretA") && !resp_a.contains("secretB"),
         "tenant-a.test must receive ONLY tenant A's rows (zero foreign-tenant bytes), got:\n{resp_a}"
@@ -2735,11 +2888,25 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
             && !resp_b.contains("secretA"),
         "tenant-b.test must receive ONLY tenant B's rows (zero foreign-tenant bytes), got:\n{resp_b}"
     );
+    // (a) the unauthenticated request was refused fail-closed (default-deny) — never served a row.
+    assert!(
+        unauth.starts_with("HTTP/1.1 503")
+            && unauth.contains("no end-principal credential")
+            && !unauth.contains("secretA")
+            && !unauth.contains("secretB"),
+        "an UNAUTHENTICATED /_node/sql/* request must be REFUSED fail-closed (503, default-deny — \
+         internal-only), never served any tenant's rows, got:\n{unauth}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 
+    // The AUTH marker the CI gate greps — reached only after an UNAUTHENTICATED `/_node/sql/*` request
+    // was REFUSED fail-closed (default-deny) AND an AUTHENTICATED, end-principal-authorized read served.
+    // (Proves the `/_node/*` namespace is INTERNAL-ONLY + end-principal-authenticated, design §4 item 6.)
+    println!("PRIVSEP NODE SELF-HOST SQL DATA-PLANE AUTH OK");
     // The marker the CI gate greps — reached only after the node stood up (both boot data-plane
-    // self-validations passed under Landlock) AND served a TENANT-CONFINED SQL read for each of two
+    // self-validations passed under Landlock), an UNAUTHENTICATED request was REFUSED fail-closed, AND an
+    // AUTHENTICATED, end-principal-authorized SQL read served a TENANT-CONFINED result for each of two
     // tenants over the full composed, sandboxed, mediated-link relay path with zero cross-tenant leakage.
     println!("PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK");
 }
@@ -4237,8 +4404,19 @@ fn assert_proc_mem_wall(verdict: ProcMemVerdict) {
 //       holds the same `{exec.wasmtime}` cap set but is exempt from the grant (the lifecycle, not the
 //       cap set, decides), so this gate's node-own engine is the ONLY cache writer.
 //
+// INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6): the owner decided node-own functions
+// are internal-only, and the `/_node/fn/*` surface is reachable from the public listener, so it is now
+// DEFAULT-DENY. `fnx` (the node-own-function holder) re-validates a trust-root-signed, cnf-bound
+// end-principal credential (bearer context + per-call nonce + PoP) via the SAME `cose::verify` + per-call
+// PoP + tightened-freshness + anti-replay machinery as the control-mutation path BEFORE invoking the
+// node-scoped engine. This gate serves AUTHENTICATED (a 42 answer) AND asserts an UNAUTHENTICATED request
+// is REFUSED fail-closed (503). The test holds the PRIVATE trust root; `fnx` gets the PUBLIC half via
+// `serve.auth_root_public_key`. (Follow-on, flagged: token REVOCATION + a fine-grained node-admin
+// `rights_for` for an exec-ONLY holder need the cross-instance revocation/authorize relay — it has no
+// `backend.kv` store; bounded meanwhile by the tightened freshness window.)
+//
 // `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
-// job greps `PRIVSEP NODE SELF-HOST FUNCTIONS OK`.
+// job greps `PRIVSEP NODE SELF-HOST FUNCTIONS OK` + `PRIVSEP NODE SELF-HOST FUNCTIONS AUTH OK`.
 
 /// The success marker the CI gate greps.
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
@@ -4262,14 +4440,66 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     // The known-valid union==ALL, no-forbidden-co-residency shape, with exec.wasmtime split onto its
     // OWN static instance `fnx` that RECEIVES the frontend splice (so a node-own function request
     // reaches the node-scoped engine). `node_serve: NodeSelfHost`.
+    // The `/_node/fn/*` surface is now INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6):
+    // `fnx` (the node-own-function holder that receives the splice) re-validates an end-principal
+    // credential before invoking the node-scoped engine. The test holds the PRIVATE trust root; `fnx`
+    // gets the PUBLIC half via `serve.auth_root_public_key`. The holder key is the end principal's.
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable,
+    };
+    use boatramp_server::privsep_authority::{CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes};
+
     let data_dir = tmp.join("data");
     std::fs::create_dir_all(&data_dir).expect("create the node data dir");
     let port = free_port();
     let cfg_path = tmp.join("boatramp.cfg");
     let stderr_path = tmp.join("root.stderr.log");
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a current-thread runtime for the credential mints");
+    let root_signer = LocalSigner::generate(TokenAlg::Es256);
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Mint a cnf-bound role token + a PoP bound to `GET /_node/fn/console` for Host `node.local` (the
+    // role is irrelevant this cut — a node-own function needs only a valid authenticated principal; the
+    // fine-grained node-admin right is a flagged follow-on). A fresh nonce per poll attempt is safe.
+    let mint = |nonce: u128| -> (String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![GrantedRole::scoped("viewer", "any/site")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), &root_signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("GET", "/_node/fn/console", "node.local");
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        })
+    };
     let cfg = format!(
         r#"(
-    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+    ),
     privsep: (
         instances: {{
             "edge": (
@@ -4314,6 +4544,7 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
 )"#,
         port = port,
         data_dir = data_dir.display(),
+        root_pub = root_signer.public_key().to_hex(),
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host functions privsep config");
 
@@ -4329,9 +4560,11 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
         .expect("spawn `boatramp __root`");
 
     let addr = format!("127.0.0.1:{port}");
-    // Poll the node-own function endpoint until the node-scoped engine serves `answer=42` (a real
-    // invoke under the sandbox), or the root exits early (a stand-up fail-close), or we time out.
+    // Poll the node-own function endpoint (AUTHENTICATED, a fresh nonce per attempt) until the
+    // node-scoped engine serves `answer=42` (a real invoke under the sandbox), or the root exits early
+    // (a stand-up fail-close), or we time out.
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut nonce: u128 = 0;
     let response = loop {
         if Instant::now() > deadline {
             let _ = root.kill();
@@ -4341,7 +4574,7 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
             panic!(
                 "the node-self-host node did not serve a node-own function within 30s (the node-scoped \
                  engine's compile/instantiate/invoke under fnx's Landlock/seccomp profile never produced \
-                 answer=42?)\n--- root stderr ---\n{log}"
+                 answer=42, or the end-principal credential never re-validated?)\n--- root stderr ---\n{log}"
             );
         }
         if let Ok(Some(status)) = root.try_wait() {
@@ -4350,15 +4583,23 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
             panic!(
                 "`boatramp __root` exited early ({status}) — the node-self-host functions composition \
                  failed to stand up (fnx's node-scoped engine would not build/compile under the \
-                 exec.wasmtime Landlock/seccomp profile? the exclusive wasmtime-cache grant denied? \
-                 sandbox not Enforced?).\n--- root stderr ---\n{log}"
+                 exec.wasmtime Landlock/seccomp profile? fnx's end-principal verifier could not resolve \
+                 the trust root? the exclusive wasmtime-cache grant denied? sandbox not Enforced?).\n\
+                 --- root stderr ---\n{log}"
             );
         }
-        match try_http_get_path(&addr, "/_node/fn/console") {
+        nonce += 1;
+        let (token, pop) = mint(nonce);
+        match try_http_get_path_authed(&addr, "/_node/fn/console", &token, nonce, &pop) {
             Ok(resp) if resp.contains("answer=42") => break resp,
             _ => std::thread::sleep(Duration::from_millis(250)),
         }
     };
+
+    // (a0) DEFAULT-DENY: an UNAUTHENTICATED node-own function request (no end-principal credential) is
+    // REFUSED fail-closed (503) — the surface is internal-only, so an external caller cannot invoke a
+    // node-own function. Sent while the node is up (the authenticated serve above succeeded).
+    let unauth = try_http_get_path(&addr, "/_node/fn/console").unwrap_or_default();
 
     // The node-own engine's BUILD log (deterministic at stand-up) — proves the node-scoped engine was
     // built for the node's OWN functions (not a silent skip / compile-out).
@@ -4393,6 +4634,15 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     assert!(
         response.contains("node-own function") && !response.contains("Phase 1 minimal serve"),
         "the body must be the node-own function result, NOT the guest-workloads stub, got:\n{response}"
+    );
+    // (a0) An UNAUTHENTICATED node-own function request was REFUSED fail-closed (default-deny) — never
+    // the engine's answer, so the surface is INTERNAL-ONLY (end-principal-authenticated).
+    assert!(
+        unauth.starts_with("HTTP/1.1 503")
+            && unauth.contains("no end-principal credential")
+            && !unauth.contains("answer=42"),
+        "an UNAUTHENTICATED /_node/fn/* request must be REFUSED fail-closed (503, default-deny — \
+         internal-only), never invoke the node-own function, got:\n{unauth}"
     );
     // (a2) The node-scoped engine was BUILT for the node's own functions (ran, not a skip/compile-out).
     assert!(
@@ -4536,6 +4786,10 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
         status2.code(),
     );
 
+    // The AUTH marker the CI gate greps — an UNAUTHENTICATED node-own function request was REFUSED
+    // fail-closed (default-deny) while an AUTHENTICATED one served (the `/_node/fn/*` surface is
+    // INTERNAL-ONLY + end-principal-authenticated, design §4 item 6).
+    println!("PRIVSEP NODE SELF-HOST FUNCTIONS AUTH OK");
     // The marker the CI gate greps — reached ONLY after (a) a node-own function was served by the
     // node-scoped engine with a live exclusive cache AND (b) a two-holder composition was refused.
     println!("{FUNCTIONS_MARKER}");

@@ -5638,25 +5638,42 @@ mod instance_serve {
         let router = NodeServeRouter::new(gate, reachable, authority_serve, control_authorize)
             .with_backend_dataplane(backend_dataplane);
         let data_plane = build_node_data_plane(label, gate, config).await?;
-        // P5-3-serve: the self-host CONTROL-PLANE authorizer — built ONLY on an instance that HOLDS
-        // `control.admin-api`, and ONLY if a PUBLIC trust root resolves (compile-enforced missing-verifier
-        // refuse: `SelfHostControlPlane` cannot exist without a `ContextVerifier`, so a control holder
-        // that cannot build one FAILS the node CLOSED here rather than serving mutations unverified). A
-        // non-`control.admin-api` instance gets `None` → every client mutation fail-closes (a data-holder
-        // alone cannot authorize one). The trust root is the PUBLIC `auth_root_public_key` (never a
-        // signer key — a split control instance holds no crown jewel; `resolve_trust_root` requires it).
-        let control = if gate.may_materialize(HostAuthority::ControlAdminApi) {
+        // The self-host END-PRINCIPAL verifier (design §4 item 6) — the SINGLE re-validation primitive
+        // for EVERY authenticated surface this node serves: `/api/*` control mutations (`control.admin-api`
+        // holder), the served `/_node/*` DATA PLANE (a `backend.*` relayer wired to a data-plane-serve
+        // endpoint — `backend_relay.is_some()`), AND the `/_node/*` NODE-OWN FUNCTIONS (an `exec.wasmtime`
+        // holder). It is built iff the instance serves ONE of those AUTHENTICATED surfaces, and ONLY if a
+        // PUBLIC trust root resolves (compile-enforced missing-verifier refuse: `SelfHostControlPlane`
+        // cannot exist without a `ContextVerifier`, so a serving instance that cannot build one FAILS the
+        // node CLOSED here rather than serving an authenticated surface unverified). An instance that
+        // serves ONLY the unauthenticated P5-2 read plane (a plain `backend.kv` read holder, no data-plane
+        // relay) gets `None` — a safe `GET` read needs no end principal. The trust root is the PUBLIC
+        // `auth_root_public_key` (never a signer key — a split instance holds no crown jewel;
+        // `resolve_trust_root(_, None)` requires the public key). Re-validated EVERY call, default-deny:
+        // an absent/invalid/expired/replayed credential refuses, so every `/_node/*` surface is
+        // INTERNAL-ONLY (only a holder of a valid end-principal credential reaches it).
+        let serves_node_own_functions =
+            cfg!(feature = "handlers") && gate.may_materialize(HostAuthority::ExecWasmtime);
+        let serves_authenticated_surface = gate.may_materialize(HostAuthority::ControlAdminApi)
+            || backend_relay.is_some()
+            || serves_node_own_functions;
+        let control = if serves_authenticated_surface {
             let trust_root = resolve_trust_root(config, None).map_err(|e| {
                 format!(
-                    "node-self-host control plane ({label}): no public trust root to re-validate \
-                     end-principal control-plane mutations — set serve.auth_root_public_key (fail-closed: \
-                     a control.admin-api holder MUST have a verifier). {e}"
+                    "node-self-host authenticated surface ({label}): no public trust root to \
+                     re-validate end-principal credentials — set serve.auth_root_public_key \
+                     (fail-closed: a `control.admin-api` holder, a `/_node/*` data-plane relayer, or an \
+                     `exec.wasmtime` node-own-function holder MUST have a verifier). {e}"
                 )
             })?;
             tracing::info!(
                 instance = %label,
-                "[privsep] node-self-host control plane (P5-3-serve): end-principal verifier built from \
-                 the public trust root — client mutations are default-deny, verified every call"
+                control = gate.may_materialize(HostAuthority::ControlAdminApi),
+                data_plane_relay = backend_relay.is_some(),
+                node_functions = serves_node_own_functions,
+                "[privsep] node-self-host: end-principal verifier built from the public trust root — \
+                 /api/* mutations AND the whole /_node/* namespace are default-deny, re-validated every \
+                 call (internal-only: an unauthenticated request is refused)"
             );
             Some(SelfHostControlPlane::new(ContextVerifier::new(trust_root)))
         } else {
@@ -7266,9 +7283,12 @@ mod instance_serve {
                     self.serve_control_mutation(mutation, host, credential)
                         .await
                 }
-                RequestPlan::NodeFunction(surface) => self.serve_node_function(surface).await,
+                RequestPlan::NodeFunction(surface) => {
+                    self.serve_node_function(surface, host, credential).await
+                }
                 RequestPlan::BackendDataPlane(route) => {
-                    self.serve_backend_data_plane(route, body, host).await
+                    self.serve_backend_data_plane(route, body, host, credential)
+                        .await
                 }
             }
         }
@@ -7276,7 +7296,11 @@ mod instance_serve {
         /// Serve a SERVED guest SQL DATA-PLANE request (Phase-5 — the served `backend.sql` data-plane
         /// relay), fail-closed-by-construction (classify → authority-scoped [`NodeRoute`] →
         /// execute-or-fail-closed, the P5-2/P5-3 shape; the mediated typed relay + serve-loop mirror the
-        /// P5-4 control-authorize grammar). The steps:
+        /// P5-4 control-authorize grammar). **This surface is INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED
+        /// (design §4 item 6):** an `/_node/sql/*` request is reachable from the public listener, so a
+        /// `Host`-header-derived tenant alone would let anyone who can reach the node name a tenant and run
+        /// its SQL. The steps CLOSE that: the served tenant is bound to a RE-VALIDATED end-principal
+        /// credential, not the attacker-controlled `Host` alone. The steps:
         ///
         /// 1. **MEDIATED LINK ONLY.** Route the served backend surface. It MUST be
         ///    [`NodeRoute::RelayBackend`] over the dedicated data-plane-serve link that matches this
@@ -7284,12 +7308,27 @@ mod instance_serve {
         ///    ([`NodeRoute::Local`]), a non-matching link, a missing relay client, or a
         ///    [`NodeRoute::Refuse`] all FAIL CLOSED (the relayer NEVER holds the served backend
         ///    in-process; the relay is over the dedicated verified endpoint, never a raw splice).
-        /// 2. **VERIFIED TENANT.** Resolve the request's tenant AUTHORITATIVELY from the held
-        ///    `backend.kv` control plane ([`NodeDataPlane::resolve_tenant`] — host→owner, the SAME
-        ///    resolution the P5-2 read plane uses, NEVER a frontend/guest assertion). A host owned by
-        ///    nobody, a domain carrying no tenant-context tag, or an unreadable store ⇒ 503 (a tenant
-        ///    that cannot be verified never reaches the data plane).
-        /// 3. **RELAY.** Forward the typed [`BackendDataPlaneCall`] (the verified tenant + the op) over
+        /// 2. **DEFAULT-DENY AUTHENTICATION (requirement #1).** The request MUST present a signed
+        ///    end-principal credential (bearer `AuthorityContext` + per-call nonce + PoP). An ABSENT
+        ///    credential ⇒ 503 (so an unauthenticated external request is refused — the surface is
+        ///    internal-only).
+        /// 3. **VERIFIED TENANT (requirement #2 — NOT the Host header alone).** Resolve the request's
+        ///    `(project, site)` owner + in-site tenant tag AUTHORITATIVELY from the held `backend.kv`
+        ///    control plane ([`NodeDataPlane::resolve_tenant`] — host→owner, the SAME resolution the P5-2
+        ///    read plane uses). The `host` is now BOUND INTO the credential's PoP (step 4), so a
+        ///    compromised relayer can no longer SUBSTITUTE a foreign host → foreign tenant. A host owned by
+        ///    nobody, a domain carrying no tenant-context tag, or an unreadable store ⇒ 503.
+        /// 4. **END-PRINCIPAL RE-VALIDATION + AUTHORIZATION (requirements #1 + #2).** Drive the SAME
+        ///    [`authorize_local`](Self::authorize_local) chain the control-plane mutation path uses —
+        ///    re-validate context + per-call PoP (`cose::verify` + freshness + holder-binding + a PoP bound
+        ///    to THIS exact op via [`control_mutation_pop_bytes`] over `(method, path, host)`), anti-replay,
+        ///    token-revocation, and a DEFAULT-DENY `rights_for` decision requiring `Site·{Read,Write}`
+        ///    scoped to the RESOLVED `<project>/<site>` — so the served tenant is bound to the verified
+        ///    principal's PROVEN authority, NEVER a bare `Host` assertion. Any failure ⇒ 503 BEFORE any
+        ///    relay. (The CROSS-INSTANCE relayed authorize for a relayer that does NOT hold `backend.kv`
+        ///    locally is the flagged follow-on — this increment authorizes on the `backend.kv` relayer,
+        ///    which holds the verifier + policy + revocation.)
+        /// 5. **RELAY.** Forward the typed [`BackendDataPlaneCall`] (the verified tenant + the op) over
         ///    the dedicated link; the holder serves it UNDER that tenant (structural DB resolution + RLS
         ///    GUC + AST tenant-predicate injection — ZERO cross-tenant reach) and answers a bounded
         ///    reply. `Served` ⇒ the response; `Refused` / a transport error ⇒ a hard 503.
@@ -7298,6 +7337,7 @@ mod instance_serve {
             route: BackendDataPlaneRoute,
             body: Option<Vec<u8>>,
             host: String,
+            credential: Option<ControlMutationCredential>,
         ) -> boatramp_http::Response {
             let surface = route.authority;
             // (1) MEDIATED LINK ONLY — the surface must relay over the dedicated data-plane-serve link.
@@ -7336,7 +7376,22 @@ mod instance_serve {
                 );
             };
 
-            // (2) VERIFIED TENANT — resolved AUTHORITATIVELY from the held backend.kv control plane.
+            // (2) DEFAULT-DENY AUTHENTICATION (requirement #1): a served `/_node/sql/*` op MUST present an
+            // end-principal credential (bearer context + per-call nonce + PoP). Its ABSENCE fail-closes
+            // BEFORE any control-plane read — an unauthenticated external request to the data plane is
+            // refused, so the surface is internal-only (only a holder of a valid credential reaches it).
+            let Some(cred) = credential else {
+                tracing::warn!(%host, "[privsep] node-self-host SQL data plane REFUSED: no end-principal credential relayed (default-deny)");
+                return fail_closed_response(
+                    "SQL data plane refused: no end-principal credential relayed (a bearer context \
+                     token, a per-call nonce, and a proof-of-possession are REQUIRED — default-deny; the \
+                     /_node/* namespace is internal-only + end-principal-authenticated)",
+                );
+            };
+
+            // (3) VERIFIED TENANT — resolved AUTHORITATIVELY from the held backend.kv control plane. The
+            // `host` is BOUND INTO the credential's PoP (verified in step 4), so a compromised relayer can
+            // no longer SUBSTITUTE a foreign host to name a foreign tenant.
             let owner = match self.data_plane.resolve_tenant(&host).await {
                 TenantResolution::Resolved(owner) => owner,
                 TenantResolution::NotFound => {
@@ -7363,6 +7418,32 @@ mod instance_serve {
                 }
             };
 
+            // (4) END-PRINCIPAL RE-VALIDATION + AUTHORIZATION (requirements #1 + #2) — the SAME chain the
+            // control-plane mutation path drives ([`authorize_local`]): re-validate the context + the
+            // per-call PoP (bound to `(method, path, host)` — so the resolved tenant's host is sealed into
+            // the credential), anti-replay, token-revocation, and a DEFAULT-DENY `rights_for` decision.
+            // The required right is `Site·{Read,Write}` scoped to the RESOLVED `<project>/<site>` — a
+            // read op needs `Site·Read`, a write `Site·Write` — so the served tenant is bound to the
+            // verified principal's PROVEN authority over the host→owner the control plane resolved, NEVER
+            // a bare `Host` assertion. A compromised relayer can present no credential that both carries a
+            // PoP over a foreign host AND proves `Site·*` on that host's owner. Any failure ⇒ 503 here.
+            let required_right = Right::new(
+                Resource::Site,
+                Some(format!("{}/{}", owner.project, owner.site)),
+                if route.read_only {
+                    Action::Read
+                } else {
+                    Action::Write
+                },
+            );
+            let principal_label = match self
+                .authorize_local(&cred, &host, &required_right, "SQL data plane")
+                .await
+            {
+                Ok(label) => label,
+                Err(resp) => return resp,
+            };
+
             // The SQL statement rides the request body (collected by `handle`); an absent/empty body is
             // nothing to run — fail closed rather than relay an empty op.
             let statement = match body {
@@ -7381,7 +7462,7 @@ mod instance_serve {
                 }
             };
 
-            // (3) RELAY the typed call over the dedicated link; the holder serves under the verified
+            // (5) RELAY the typed call over the dedicated link; the holder serves under the verified
             // tenant (structural DB resolution + RLS GUC + AST predicate) and answers a bounded reply.
             let call = BackendDataPlaneCall {
                 authority: surface,
@@ -7396,9 +7477,10 @@ mod instance_serve {
             match relay.serve(call).await {
                 Ok(BackendDataPlaneReply::Served(result)) => {
                     tracing::info!(
-                        %host, project = %owner.project, site = %owner.site,
+                        %host, project = %owner.project, site = %owner.site, principal = %principal_label,
                         "[privsep] node-self-host SQL data plane SERVED: the backend.sql holder served \
-                         the op under the verified tenant over the mediated link (tenant-confined)"
+                         the op under the verified tenant over the mediated link (tenant-confined), for \
+                         an authorized end principal"
                     );
                     render_sql_data_plane_result(&result)
                 }
@@ -7418,16 +7500,52 @@ mod instance_serve {
             }
         }
 
-        /// Serve a NODE-OWN FUNCTION surface (Phase-5 self-host — owner decision D4). Route the
-        /// `exec.wasmtime` surface through the authority-scoped [`NodeServeRouter`]: a HELD
-        /// `exec.wasmtime` is served LOCALLY by invoking the NODE-SCOPED engine (built ONCE at stand-up
-        /// in [`build_self_host_backend_handler`], distinct from any per-tenant guest template); every
-        /// other route — a RELAY to a non-held `exec.wasmtime` holder, or a REFUSE — fail-closes (503),
-        /// never a stubbed 200. Relaying a node-own function to a split exec instance (the cross-instance
-        /// exec relay) is the owner-gated follow-on, so a non-holder fails closed here. The node-own
-        /// function is authenticated BY CONSTRUCTION (the node's OWN fixed component, never a client's
-        /// bytes); it carries no end-principal credential (unlike a control mutation).
-        async fn serve_node_function(&self, surface: HostAuthority) -> boatramp_http::Response {
+        /// Serve a NODE-OWN FUNCTION surface (Phase-5 self-host — owner decision D4). The owner decided
+        /// node-own functions are INTERNAL-ONLY, so the `/_node/fn/*` surface is DEFAULT-DENY
+        /// END-PRINCIPAL-AUTHENTICATED (design §4 item 6), exactly like the rest of the `/_node/*`
+        /// namespace. An earlier version served it "authenticated by construction" (the node's OWN fixed
+        /// component), but the surface is reachable from the PUBLIC listener, so an unauthenticated
+        /// external request could invoke it. The gate now REFUSES one.
+        ///
+        /// Step one, DEFAULT-DENY AUTHENTICATION (requirement #1): the request MUST present a signed
+        /// end-principal credential (bearer context + per-call nonce + PoP), RE-VALIDATED by
+        /// [`authenticate_node_fn`](Self::authenticate_node_fn) — the SAME re-validation the control
+        /// mutation uses (signature + freshness + holder-binding + per-call PoP + anti-replay). An
+        /// absent / invalid / expired / replayed credential refuses fail-closed (503).
+        ///
+        /// Step two, ROUTE + SERVE: route the `exec.wasmtime` surface through the authority-scoped
+        /// [`NodeServeRouter`]. A HELD `exec.wasmtime` is served LOCALLY by invoking the NODE-SCOPED
+        /// engine (built ONCE at stand-up in [`build_self_host_backend_handler`], distinct from any
+        /// per-tenant guest template); every other route — a RELAY to a non-held `exec.wasmtime` holder,
+        /// or a REFUSE — fail-closes (503), never a stubbed 200. Relaying a node-own function to a split
+        /// exec instance (the cross-instance exec relay) is the owner-gated follow-on.
+        ///
+        /// Token REVOCATION is checked (in [`authenticate_node_fn`]) ONLY when this serving instance also
+        /// holds `backend.kv`, the revocation-marker authority. An `exec`-ONLY node-own-function holder
+        /// has no revocation store, so for it the revocation check — and a fine-grained node-admin
+        /// `rights_for` decision — is a flagged follow-on needing the cross-instance revocation/authorize
+        /// relay, bounded meanwhile by the tightened freshness window.
+        async fn serve_node_function(
+            &self,
+            surface: HostAuthority,
+            host: String,
+            credential: Option<ControlMutationCredential>,
+        ) -> boatramp_http::Response {
+            // (1) DEFAULT-DENY AUTHENTICATION — a node-own function request MUST present + re-validate an
+            // end-principal credential; an absent/invalid one fail-closes (the surface is internal-only).
+            let Some(cred) = credential else {
+                tracing::warn!(%host, "[privsep] node-self-host node-own function REFUSED: no end-principal credential relayed (default-deny)");
+                return fail_closed_response(
+                    "node-own function refused: no end-principal credential relayed (a bearer context \
+                     token, a per-call nonce, and a proof-of-possession are REQUIRED — default-deny; the \
+                     /_node/* namespace is internal-only + end-principal-authenticated)",
+                );
+            };
+            if let Err(resp) = self.authenticate_node_fn(&cred, &host).await {
+                return resp;
+            }
+
+            // (2) ROUTE + SERVE.
             let route = self.router.route(surface);
             match &route {
                 NodeRoute::Local(authority) if *authority == HostAuthority::ExecWasmtime => {
@@ -7691,7 +7809,10 @@ mod instance_serve {
             // BEFORE the write. On success it yields a non-secret principal label for the write log.
             let principal_label = match &authorize_route {
                 NodeRoute::Local(_) => {
-                    match self.authorize_local(&cred, &host, &required_right).await {
+                    match self
+                        .authorize_local(&cred, &host, &required_right, "control-plane mutation")
+                        .await
+                    {
                         Ok(label) => label,
                         Err(resp) => return resp,
                     }
@@ -7750,34 +7871,39 @@ mod instance_serve {
             }
         }
 
-        /// The LOCAL authorize decision (this instance HOLDS `control.admin-api` AND `backend.kv`): the
-        /// original P5-3-serve chain — re-validate the end-principal context + PoP (requirement #1,
-        /// every call), anti-replay, token-revocation (M1, read live from the held `backend.kv`), and
-        /// the `rights_for` DEFAULT-DENY decision under the authoritative policy. `Ok(principal_id)` ⇒
+        /// The LOCAL end-principal re-validation + authorize decision — the SINGLE primitive BOTH the
+        /// control-plane `/api/*` MUTATION path AND the served `/_node/*` DATA-PLANE path drive on an
+        /// instance that holds the end-principal verifier + the `backend.kv` policy/revocation store. The
+        /// original P5-3-serve chain, parameterized on the `required_right` + a `surface` label (for
+        /// accurate logs/messages): re-validate the end-principal context + PoP (requirement #1, every
+        /// call — the PoP binds `(op, method, path, host)` so the request's host is SEALED into the
+        /// credential), anti-replay, token-revocation (M1, read live from the held `backend.kv`), and the
+        /// `rights_for` DEFAULT-DENY decision under the authoritative policy. `Ok(principal_id)` ⇒
         /// authorized; `Err(response)` ⇒ a fail-closed 503 the caller returns verbatim. No key, no serve
         /// without a verifier (the compile-enforced missing-verifier refuse: no [`SelfHostControlPlane`]
-        /// ⇒ 503).
+        /// ⇒ 503). This is the re-validation path the data plane REUSES verbatim — NOT a second scheme.
         async fn authorize_local(
             &self,
             cred: &ControlMutationCredential,
             host: &str,
             required_right: &Right,
+            surface: &str,
         ) -> Result<String, boatramp_http::Response> {
-            // (2) The control plane authorizer MUST be present (control.admin-api held + a trust-root
-            // verifier resolved at stand-up). Its ABSENCE fail-closes (compile-enforced missing-verifier).
+            // (2) The end-principal authorizer MUST be present (a trust-root verifier resolved at
+            // stand-up — built for a control.admin-api holder, a data-plane relayer, or a node-own-fn
+            // holder). Its ABSENCE fail-closes (compile-enforced missing-verifier: no verifier, no serve).
             let Some(control) = self.control.as_ref() else {
-                return Err(fail_closed_response(
-                    "control-plane mutation refused: this instance holds backend.kv but no control-plane \
-                     authorizer (no control.admin-api authority, or no public trust root to re-validate \
-                     the end principal) — fail-closed (no verifier, no serve)",
-                ));
+                return Err(fail_closed_response(&format!(
+                    "{surface} refused: this instance has no end-principal authorizer (no public trust \
+                     root resolved to re-validate the end principal) — fail-closed (no verifier, no serve)"
+                )));
             };
 
             let now = now_unix();
 
             // (2c) END-PRINCIPAL VERIFICATION (requirement #1), re-validated EVERY call. The PoP binds to
-            // THIS exact mutation (op + method + path + the request Host) so a frontend RCE can neither
-            // assert authority it cannot prove nor forge/replay a different mutation under an observed
+            // THIS exact request (op + method + path + the request Host) so a frontend RCE can neither
+            // assert authority it cannot prove nor forge/replay a different request under an observed
             // context. `VerifiedPrincipal` is the SOLE principal path.
             let pop_req_bytes = control_mutation_pop_bytes(&cred.method, &cred.path, host);
             let binding = AuthorityPopBinding {
@@ -7793,9 +7919,9 @@ mod instance_serve {
             {
                 Ok(p) => p,
                 Err(rejection) => {
-                    tracing::warn!(%host, reason = %rejection.reason(), "[privsep] node-self-host control mutation REFUSED: end-principal did not re-validate (fail-closed)");
+                    tracing::warn!(%host, %surface, reason = %rejection.reason(), "[privsep] node-self-host REFUSED: end-principal did not re-validate (fail-closed)");
                     return Err(fail_closed_response(&format!(
-                        "control-plane mutation refused: end-principal verification failed ({})",
+                        "{surface} refused: end-principal verification failed ({})",
                         rejection.reason()
                     )));
                 }
@@ -7804,27 +7930,27 @@ mod instance_serve {
             // (3) Anti-replay (mechanism (b)): a verbatim (cti, nonce) replay / saturation is refused.
             let cti = principal.token().cti.clone();
             if control.replay.check_and_record(&cti, cred.nonce, now) != ReplayDecision::Fresh {
-                tracing::warn!(%host, "[privsep] node-self-host control mutation REFUSED: anti-replay (duplicate nonce or cache saturated)");
-                return Err(fail_closed_response(
-                    "control-plane mutation refused: anti-replay (duplicate call or cache saturated)",
-                ));
+                tracing::warn!(%host, %surface, "[privsep] node-self-host REFUSED: anti-replay (duplicate nonce or cache saturated)");
+                return Err(fail_closed_response(&format!(
+                    "{surface} refused: anti-replay (duplicate call or cache saturated)"
+                )));
             }
 
             // (4a) TOKEN-REVOCATION CHECK (parity with the monolith's EVERY-request revocation gate —
             // `crate::auth::AuthInner::revocation` / `is_revoked_or_unreadable`, boatramp-server/auth.rs).
-            // This control plane HOLDS `backend.kv`, so it reads the LIVE `authz/revoked/<cti>` marker
-            // DIRECTLY from the same store the policy read + the write use. FAIL-CLOSED on present-OR-
-            // unreadable (shed, MF-4), never silently honored.
+            // This instance HOLDS `backend.kv`, so it reads the LIVE `authz/revoked/<cti>` marker DIRECTLY
+            // from the same store the policy read + the write use. FAIL-CLOSED on present-OR-unreadable
+            // (shed, MF-4), never silently honored.
             self.check_revocation(&cti, host).await?;
 
-            // (4) `control.admin-api` AUTHORIZATION, DEFAULT-DENY: the verified principal must hold the
-            // required control-plane Right for the op's target, per the node's REAL RBAC.
+            // (4) AUTHORIZATION, DEFAULT-DENY: the verified principal must hold the required Right for the
+            // op's target, per the node's REAL RBAC (the SAME policy the monolith reads from backend.kv).
             let policy = match self.data_plane.load_authz_policy().await {
                 Ok(p) => p,
                 Err(why) => {
-                    tracing::warn!(%host, reason = %why, "[privsep] node-self-host control mutation REFUSED: authz policy unavailable (fail-closed)");
+                    tracing::warn!(%host, %surface, reason = %why, "[privsep] node-self-host REFUSED: authz policy unavailable (fail-closed)");
                     return Err(fail_closed_response(&format!(
-                        "control-plane mutation refused: authz policy unavailable ({why})"
+                        "{surface} refused: authz policy unavailable ({why})"
                     )));
                 }
             };
@@ -7832,15 +7958,79 @@ mod instance_serve {
             let roles = policy.normalize_grants(&principal.token().roles);
             if !policy.rights_for(&roles).allows(required_right) {
                 tracing::warn!(
-                    %host, principal = %principal.principal_id(), required = ?required_right,
-                    "[privsep] node-self-host control mutation REFUSED: the verified principal is not \
-                     authorized for this control-plane mutation (default-deny)"
+                    %host, %surface, principal = %principal.principal_id(), required = ?required_right,
+                    "[privsep] node-self-host REFUSED: the verified principal is not authorized \
+                     (default-deny)"
                 );
                 return Err(fail_closed_response(&format!(
-                    "control-plane mutation refused: the verified principal is not authorized for {} \
-                     (default-deny)",
+                    "{surface} refused: the verified principal is not authorized for {} (default-deny)",
                     required_right.resource
                 )));
+            }
+            Ok(principal.principal_id())
+        }
+
+        /// Authenticate a NODE-OWN FUNCTION request (`/_node/fn/*`) — the DEFAULT-DENY end-principal gate
+        /// (design §4 item 6), reusing the SAME re-validation primitives as [`authorize_local`] (NOT a
+        /// second scheme): `cose::verify` the context + the per-call PoP (bound to `(op, method, path,
+        /// host)` via [`control_mutation_pop_bytes`]) + the tightened freshness bound + holder-binding,
+        /// then anti-replay on `(cti, nonce)`. A node-own function is the node's OWN code (not per-tenant
+        /// data), so there is no tenant to resolve + no per-tenant `rights_for`; the gate's job is to
+        /// refuse an UNAUTHENTICATED external caller. `Ok(principal_id)` ⇒ a re-validated principal;
+        /// `Err(response)` ⇒ a fail-closed 503. The verifier's ABSENCE fail-closes (no verifier, no serve).
+        ///
+        /// **Token REVOCATION + a fine-grained node-admin `rights_for` decision are a FLAGGED FOLLOW-ON**
+        /// for an `exec`-ONLY node-own-function holder: it has no `backend.kv` revocation-marker / policy
+        /// store (the mediated-link invariant), so enforcing them needs the cross-instance
+        /// revocation/authorize relay (the same owner-gated cross-instance exec relay this surface already
+        /// defers). Meanwhile the tightened freshness bound ([`DEFAULT_CONTEXT_MAX_AGE_SECS`]) bounds a
+        /// revoked-but-still-fresh token's window. When the serving instance ALSO holds `backend.kv` (a
+        /// co-resident composition), revocation IS checked here against the live marker.
+        async fn authenticate_node_fn(
+            &self,
+            cred: &ControlMutationCredential,
+            host: &str,
+        ) -> Result<String, boatramp_http::Response> {
+            let Some(control) = self.control.as_ref() else {
+                return Err(fail_closed_response(
+                    "node-own function refused: this instance has no end-principal authorizer (no public \
+                     trust root resolved to re-validate the end principal) — fail-closed (no verifier, no \
+                     serve)",
+                ));
+            };
+            let now = now_unix();
+            let pop_req_bytes = control_mutation_pop_bytes(&cred.method, &cred.path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &cred.token,
+                nonce: cred.nonce,
+                request_bytes: &pop_req_bytes,
+            };
+            let context = AuthorityContext::from_token(cred.token.clone());
+            let principal = match control
+                .verifier
+                .verify_context_and_pop(&context, &cred.pop, now, &binding)
+            {
+                Ok(p) => p,
+                Err(rejection) => {
+                    tracing::warn!(%host, reason = %rejection.reason(), "[privsep] node-self-host node-own function REFUSED: end-principal did not re-validate (fail-closed)");
+                    return Err(fail_closed_response(&format!(
+                        "node-own function refused: end-principal verification failed ({})",
+                        rejection.reason()
+                    )));
+                }
+            };
+            let cti = principal.token().cti.clone();
+            if control.replay.check_and_record(&cti, cred.nonce, now) != ReplayDecision::Fresh {
+                tracing::warn!(%host, "[privsep] node-self-host node-own function REFUSED: anti-replay (duplicate nonce or cache saturated)");
+                return Err(fail_closed_response(
+                    "node-own function refused: anti-replay (duplicate call or cache saturated)",
+                ));
+            }
+            // Token-revocation ONLY when this serving instance holds the backend.kv revocation markers;
+            // an exec-only holder has none (the cross-instance revocation relay is the flagged follow-on).
+            if matches!(self.data_plane, NodeDataPlane::Deploy(_)) {
+                self.check_revocation(&cti, host).await?;
             }
             Ok(principal.principal_id())
         }
@@ -8029,9 +8219,13 @@ mod instance_serve {
             let host = request_host(&req);
             let is_mutation = matches!(&plan, RequestPlan::ControlMutation(_));
             let is_data_plane = matches!(&plan, RequestPlan::BackendDataPlane(_));
-            // The end-principal credential only matters for a mutation; extracting it synchronously keeps
-            // the sync/await boundary in one place. A read / node-fn / data-plane op ignores it.
-            let credential = if is_mutation {
+            let is_node_function = matches!(&plan, RequestPlan::NodeFunction(_));
+            // The end-principal credential gates EVERY AUTHENTICATED surface (design §4 item 6): an
+            // `/api/*` control mutation AND the whole `/_node/*` namespace — the served data plane
+            // (`/_node/sql/`) and the node-own functions (`/_node/fn/`). Extract it SYNCHRONOUSLY here
+            // (before any await — the request is not `Sync`), so the gate sees the same headers the PoP
+            // binds. Only a safe `GET`/`HEAD` READ ignores it (the P5-2 read plane is unauthenticated).
+            let credential = if is_mutation || is_data_plane || is_node_function {
                 extract_control_credential(&req)
             } else {
                 None
@@ -11736,55 +11930,140 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The full handler path over `serve_connection` (classify → resolve the verified tenant from the
-    /// held backend.kv → relay over the dedicated link → serve). A `POST /_node/sql/read/x` for a host
-    /// whose control-plane owner carries tenant tag `A` serves ONLY A's rows; an unverifiable-tenant
-    /// host and a missing relay client each FAIL CLOSED (503).
+    /// The full handler path over `serve_connection` for the END-PRINCIPAL-AUTHENTICATED,
+    /// INTERNAL-ONLY `/_node/sql/*` data plane (design §4 item 6): classify → DEFAULT-DENY authenticate +
+    /// AUTHORIZE the re-validated end principal for `Site·{Read,Write}` on the control-plane-resolved
+    /// `<project>/<site>` → relay over the dedicated link → serve under the VERIFIED tenant. The served
+    /// tenant is bound to the verified credential (the PoP binds the request HOST; the principal must
+    /// PROVE `Site·*` on the host→owner), NOT the attacker-controlled `Host` header alone. Covers:
+    /// POSITIVE (tenant A + tenant B — two-tenant ZERO-leak), and FAIL-CLOSED for an UNAUTHENTICATED
+    /// request, a FORGED principal, a credential naming a FOREIGN tenant (a role for a different site), a
+    /// REPLAYED nonce, a REVOKED token, an unverifiable-tenant host, and a missing relay client.
     #[cfg(all(unix, feature = "handlers"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn p5_sql_data_plane_handler_relays_under_the_verified_tenant_and_fails_closed() {
+    async fn p5_sql_data_plane_handler_authenticates_binds_tenant_and_fails_closed() {
         use std::sync::Arc;
 
+        use boatramp_core::authz::{GrantedRole, revoked_key};
+        use boatramp_core::cose::{
+            AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg,
+            mint_authority_pop, mint_delegatable, verify,
+        };
         use boatramp_core::deploy::DeployStore;
         use boatramp_core::kv::{KvStore, MemoryKv};
         use boatramp_core::project::DomainOwner;
+        use boatramp_server::privsep_authority::{
+            CONTROL_MUTATION_POP_OP, ContextVerifier, control_mutation_pop_bytes,
+        };
         use boatramp_server::privsep_link::LinkEndpoint;
         use boatramp_storage::FsStorage;
 
         use super::instance_serve::{
             BackendDataPlaneClient, BackendDataPlaneServer, NodeDataPlane, NodeServeHandler,
-            NodeServeRouter, ServedSqlDataPlane, serve_backend_data_plane_link,
+            NodeServeRouter, SelfHostControlPlane, ServedSqlDataPlane,
+            serve_backend_data_plane_link,
         };
 
         let (dir, backends) = seed_two_tenant_sql("handler").await;
 
-        // The relayer's held backend.kv control plane: seed the domain → owner-with-tenant-tag `A`
-        // (the AUTHORITATIVE host→owner resolution the relayer uses to verify the tenant). Write the
-        // domain-index value directly, then CONFIRM the resolver reads it back (so a key-shape drift
-        // fails the test's precondition loudly rather than passing falsely).
+        // The control-plane trust root (the test holds the PRIVATE half; the handler's verifier gets the
+        // PUBLIC half) + the end principal's holder key (a frontend relay never holds it) + a forger key.
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let forger = LocalSigner::generate(TokenAlg::Es256);
+        let now = boatramp_core::time::now_unix();
+
+        // Mint a cnf-bound role token + a per-call PoP bound to THIS exact op (op + POST + path + host),
+        // signed by `signer` (the trust root for a genuine principal, a forger for the forged negative).
+        async fn mint_cred(
+            signer: &LocalSigner,
+            holder: &LocalSigner,
+            role: GrantedRole,
+            nonce: u128,
+            now: u64,
+            req: (&str, &str, &str),
+        ) -> (String, String) {
+            let (method, path, host) = req;
+            let claims = Claims {
+                roles: vec![role],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes(method, path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        }
+        // Build a `POST /_node/sql/read/t` with the end-principal credential HEADERS (a `None` PoP omits
+        // it, and an empty token omits the Authorization header — the unauthenticated case).
+        let post_req = |host: &str,
+                        token: Option<&str>,
+                        nonce: u128,
+                        pop: Option<&str>|
+         -> Vec<u8> {
+            let body = "SELECT v FROM t";
+            let auth_line = match token {
+                Some(t) => format!("authorization: Bearer {t}\r\n"),
+                None => String::new(),
+            };
+            let nonce_line = match token {
+                Some(_) => format!("boatramp-privsep-nonce: {nonce}\r\n"),
+                None => String::new(),
+            };
+            let pop_line = match pop {
+                Some(p) => format!("boatramp-privsep-pop: {p}\r\n"),
+                None => String::new(),
+            };
+            format!(
+                "POST /_node/sql/read/t HTTP/1.1\r\nHost: {host}\r\n{auth_line}{nonce_line}{pop_line}\
+                 Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+                len = body.len()
+            )
+            .into_bytes()
+        };
+
+        // The relayer's held backend.kv control plane: seed BOTH domains → owners carrying DISTINCT
+        // in-site tenant tags (`aone.example`→A, `btwo.example`→B, both under `shop/main`). Confirm the
+        // resolver reads them back (a key-shape drift fails the precondition loudly, not falsely).
         let kv = Arc::new(MemoryKv::new());
-        let host = "aone.example";
-        kv.put(
-            &format!("domain/{host}"),
-            DomainOwner::new("shop", "main")
-                .with_context("A")
-                .to_bytes(),
-        )
-        .await
-        .expect("seed the domain owner");
+        let host_a = "aone.example";
+        let host_b = "btwo.example";
+        for (host, tag) in [(host_a, "A"), (host_b, "B")] {
+            kv.put(
+                &format!("domain/{host}"),
+                DomainOwner::new("shop", "main")
+                    .with_context(tag)
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed the domain owner");
+        }
         let store = DeployStore::new(
             Arc::new(FsStorage::new(dir.join("inert-blobs"))),
             kv.clone(),
         );
-        let resolved = store
-            .resolve_site_by_host(host)
-            .await
-            .expect("resolve the seeded host");
-        assert_eq!(
-            resolved.as_ref().and_then(|o| o.context.as_deref()),
-            Some("A"),
-            "precondition: the seeded host must resolve to an owner carrying tenant tag A"
-        );
+        for (host, tag) in [(host_a, "A"), (host_b, "B")] {
+            let resolved = store
+                .resolve_site_by_host(host)
+                .await
+                .expect("resolve the seeded host");
+            assert_eq!(
+                resolved.as_ref().and_then(|o| o.context.as_deref()),
+                Some(tag),
+                "precondition: {host} must resolve to an owner carrying tenant tag {tag}"
+            );
+        }
 
         // Stand up the backend.sql serve loop over the two-tenant libsql.
         let server = BackendDataPlaneServer::Sql(ServedSqlDataPlane::new(backends));
@@ -11794,7 +12073,10 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             serve_backend_data_plane_link("sqlholder", "to-sql", &server_ep, &server, &handle);
         });
 
-        // The relayer: holds backend.kv, has the dedicated backend.sql data-plane endpoint + relay client.
+        // The relayer: holds backend.kv, has the dedicated backend.sql data-plane endpoint + relay
+        // client, AND an end-principal verifier built from the PUBLIC trust root (as
+        // `build_self_host_backend_handler` builds for a data-plane relayer). Its data plane (the held
+        // backend.kv) supplies the authz policy (default) + the revocation markers.
         let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
         let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
             .with_backend_dataplane(BTreeMap::from([(
@@ -11802,30 +12084,165 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 "to-sql".to_string(),
             )]));
         let relay = BackendDataPlaneClient::new("to-sql".to_string(), client_ep);
-        let handler =
-            NodeServeHandler::new(router, NodeDataPlane::Deploy(store.clone()), None, None)
-                .with_backend_relay(Some(relay));
+        let control = SelfHostControlPlane::new(ContextVerifier::new(root.public_key()));
+        let handler = NodeServeHandler::new(
+            router,
+            NodeDataPlane::Deploy(store.clone()),
+            Some(control),
+            None,
+        )
+        .with_backend_relay(Some(relay));
 
-        // POSITIVE: a SQL read for the tenant-A host serves ONLY A's rows over the full composed path.
-        let req = format!(
-            "POST /_node/sql/read/t HTTP/1.1\r\nHost: {host}\r\nContent-Length: 15\r\n\
-             Connection: close\r\n\r\nSELECT v FROM t"
-        );
-        let resp = p5_2_roundtrip(handler.clone(), req.as_bytes()).await;
+        let path = "/_node/sql/read/t";
+
+        // POSITIVE (tenant A): an authorized publisher@shop/main, PoP over host_a ⇒ 200 + ONLY A's rows.
+        let (tok_a, pop_a) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            1,
+            now,
+            ("POST", path, host_a),
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_a, Some(&tok_a), 1, Some(&pop_a)),
+        )
+        .await;
         assert!(
-            resp.starts_with("HTTP/1.1 200"),
-            "the served SQL read must succeed (200) over the full relay path, got: {:?}",
-            &resp[..resp.len().min(120)]
-        );
-        assert!(
-            resp.contains("secretA") && !resp.contains("secretB"),
-            "the served read must be tenant-confined to A (zero foreign-tenant bytes), got:\n{resp}"
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretA")
+                && !resp.contains("secretB"),
+            "an AUTHENTICATED + AUTHORIZED read for tenant A must serve ONLY A's rows (200, zero \
+             foreign-tenant bytes), got:\n{resp}"
         );
 
-        // FAIL-CLOSED (unverifiable tenant): an unseeded host resolves to no owner ⇒ 503.
-        let req = "POST /_node/sql/read/t HTTP/1.1\r\nHost: nobody.example\r\nContent-Length: 15\r\n\
-                   Connection: close\r\n\r\nSELECT v FROM t";
-        let resp = p5_2_roundtrip(handler.clone(), req.as_bytes()).await;
+        // POSITIVE (tenant B — two-tenant ZERO-leak): the SAME principal, PoP over host_b ⇒ ONLY B's rows.
+        let (tok_b, pop_b) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            2,
+            now,
+            ("POST", path, host_b),
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_b, Some(&tok_b), 2, Some(&pop_b)),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretB")
+                && !resp.contains("secretA"),
+            "the read for tenant B must serve ONLY B's rows (zero foreign-tenant bytes — the verified \
+             tenant keyed the AST fence), got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (UNAUTHENTICATED): no credential ⇒ 503 default-deny (the surface is internal-only).
+        let resp = p5_2_roundtrip(handler.clone(), &post_req(host_a, None, 0, None)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "an UNAUTHENTICATED /_node/sql/* request must be REFUSED 503 (default-deny), got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (FORGED principal): a token signed by a non-trust-root key ⇒ 503.
+        let (ftok, fpop) = mint_cred(
+            &forger,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            3,
+            now,
+            ("POST", path, host_a),
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_a, Some(&ftok), 3, Some(&fpop)),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("end-principal verification failed"),
+            "a FORGED principal (not trust-root-signed) must be REFUSED 503, got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (FOREIGN tenant): a VALID credential whose role targets a DIFFERENT site than the
+        // host→owner resolves to ⇒ 503 not-authorized (a compromised relayer cannot name a foreign tenant).
+        let (utok, upop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "other/zone"),
+            4,
+            now,
+            ("POST", path, host_a),
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_a, Some(&utok), 4, Some(&upop)),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("not authorized"),
+            "a credential naming a FOREIGN tenant (role for a different site) must be REFUSED 503, \
+             got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (REPLAY): re-send the positive tenant-A call verbatim (same cti + nonce) ⇒ 503.
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_a, Some(&tok_a), 1, Some(&pop_a)),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("anti-replay"),
+            "a REPLAYED (cti, nonce) must be REFUSED 503 (anti-replay), got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (REVOKED): mint a fresh credential, write its `authz/revoked/<cti>` marker, send ⇒ 503.
+        let (rtok, rpop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            5,
+            now,
+            ("POST", path, host_a),
+        )
+        .await;
+        let cti = verify(&rtok, &root.public_key(), now)
+            .expect("verify the revoked-negative token to read its cti")
+            .cti;
+        kv.put(&revoked_key(&cti), b"1".to_vec())
+            .await
+            .expect("write the token-revocation marker");
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req(host_a, Some(&rtok), 5, Some(&rpop)),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("revoked"),
+            "a REVOKED token must be REFUSED 503, got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (unverifiable tenant): a VALID credential whose PoP binds an unseeded host that
+        // resolves to no owner ⇒ 503 (no verifiable tenant — checked before authz).
+        let (ntok, npop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            6,
+            now,
+            ("POST", path, "nobody.example"),
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post_req("nobody.example", Some(&ntok), 6, Some(&npop)),
+        )
+        .await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
             "a host that resolves to no owner must fail closed (unverifiable tenant), got: {:?}",
@@ -11835,20 +12252,27 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         drop(handler);
         let _ = serve.join();
 
-        // FAIL-CLOSED (unreachable): a relayer WITH the endpoint but NO relay client ⇒ 503.
+        // FAIL-CLOSED (mediated-link invariant): a relayer WITH the endpoint but NO relay client ⇒ 503
+        // (refused at the mediated-link check, before auth — the relayer never holds the backend).
         let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
         let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
             .with_backend_dataplane(BTreeMap::from([(
                 HostAuthority::BackendSql,
                 "to-sql".to_string(),
             )]));
-        let handler_no_relay =
-            NodeServeHandler::new(router, NodeDataPlane::Deploy(store), None, None);
-        let req = format!(
-            "POST /_node/sql/read/t HTTP/1.1\r\nHost: {host}\r\nContent-Length: 15\r\n\
-             Connection: close\r\n\r\nSELECT v FROM t"
+        let handler_no_relay = NodeServeHandler::new(
+            router,
+            NodeDataPlane::Deploy(store),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
         );
-        let resp = p5_2_roundtrip(handler_no_relay, req.as_bytes()).await;
+        let resp = p5_2_roundtrip(
+            handler_no_relay,
+            &post_req(host_a, Some(&tok_a), 7, Some(&pop_a)),
+        )
+        .await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
             "a relayer with no data-plane relay client must fail closed (unreachable), got: {:?}",
@@ -12174,72 +12598,161 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
     }
 
-    /// P5-4 (owner decision D4) node-own-function SERVE routing (host apply path): a HELD `exec.wasmtime`
-    /// surface + a node-scoped engine SERVES a node-own function (answer=42, a real compile + instantiate
-    /// + invoke on the node-scoped engine) — NOT a stubbed 200; a HELD `exec.wasmtime` with NO engine
-    /// fail-closes (stand-up invariant); and `exec.wasmtime` NOT held (Refuse, or reachable only as a
+    /// P5-4 (owner decision D4) node-own-function SERVE routing (host apply path), now DEFAULT-DENY
+    /// END-PRINCIPAL-AUTHENTICATED + INTERNAL-ONLY (design §4 item 6): an UNAUTHENTICATED `/_node/fn/*`
+    /// request is REFUSED (503, default-deny) and a FORGED credential too; an AUTHENTICATED request on a
+    /// HELD `exec.wasmtime` + a node-scoped engine SERVES a node-own function (answer=42, a real compile +
+    /// instantiate + invoke) — NOT a stubbed 200; an AUTHENTICATED request on a HELD `exec.wasmtime` with
+    /// NO engine fail-closes (stand-up invariant); and `exec.wasmtime` NOT held (reachable only as a
     /// relay) fail-closes (503) — the cross-instance exec relay is the owner-gated follow-on. Whether the
     /// invoke runs under the real per-capability sandbox is the LIGHTHOUSE live gate's job.
     #[cfg(all(unix, feature = "handlers"))]
     #[tokio::test]
-    async fn p5_4_node_serve_handler_serves_a_node_own_function_through_the_node_scoped_engine() {
-        use super::instance_serve::{
-            NodeDataPlane, NodeOwnFnEngine, NodeServeHandler, NodeServeRouter,
+    async fn p5_4_node_serve_handler_authenticates_and_serves_a_node_own_function() {
+        use boatramp_core::authz::GrantedRole;
+        use boatramp_core::cose::{
+            AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg,
+            mint_authority_pop, mint_delegatable,
+        };
+        use boatramp_server::privsep_authority::{
+            CONTROL_MUTATION_POP_OP, ContextVerifier, control_mutation_pop_bytes,
         };
 
-        let node_fn_req =
-            b"GET /_node/fn/console HTTP/1.1\r\nHost: node.local\r\nConnection: close\r\n\r\n";
+        use super::instance_serve::{
+            NodeDataPlane, NodeOwnFnEngine, NodeServeHandler, NodeServeRouter, SelfHostControlPlane,
+        };
 
-        // (a) HELD exec.wasmtime + a node-scoped engine → a node-own function is SERVED (answer=42).
-        let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
-        let handler = NodeServeHandler::new(
-            NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
-            NodeDataPlane::Refusing,
-            None,
-            None,
-        )
-        .with_node_fn_engine(Some(NodeOwnFnEngine::in_memory_for_test()));
-        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let forger = LocalSigner::generate(TokenAlg::Es256);
+        let now = boatramp_core::time::now_unix();
+        let fn_path = "/_node/fn/console";
+        let fn_host = "node.local";
+
+        // Mint a cnf-bound role token + a PoP bound to the node-own-function request (GET + path + host).
+        // The role is irrelevant (a node-own function needs only a valid authenticated principal this
+        // cut — the fine-grained node-admin right is a flagged follow-on), so any cnf role token serves.
+        async fn mint(
+            signer: &LocalSigner,
+            holder: &LocalSigner,
+            nonce: u128,
+            now: u64,
+            host: &str,
+            path: &str,
+        ) -> (String, String) {
+            let claims = Claims {
+                roles: vec![GrantedRole::scoped("viewer", "any/site")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("GET", path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        }
+        let get_req = |token: Option<&str>, nonce: u128, pop: Option<&str>| -> Vec<u8> {
+            let auth = token
+                .map(|t| format!("authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let n = token
+                .map(|_| format!("boatramp-privsep-nonce: {nonce}\r\n"))
+                .unwrap_or_default();
+            let p = pop
+                .map(|p| format!("boatramp-privsep-pop: {p}\r\n"))
+                .unwrap_or_default();
+            format!(
+                "GET {fn_path} HTTP/1.1\r\nHost: {fn_host}\r\n{auth}{n}{p}Connection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        // Build a HELD-exec.wasmtime handler with an end-principal verifier (as
+        // `build_self_host_backend_handler` builds for a node-own-function holder) + a node-scoped engine.
+        let held_handler = || {
+            let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
+            NodeServeHandler::new(
+                NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+                NodeDataPlane::Refusing,
+                Some(SelfHostControlPlane::new(ContextVerifier::new(
+                    root.public_key(),
+                ))),
+                None,
+            )
+            .with_node_fn_engine(Some(NodeOwnFnEngine::in_memory_for_test()))
+        };
+
+        // (a) UNAUTHENTICATED → 503 default-deny (the surface is internal-only, even with a held engine).
+        let resp = p5_2_roundtrip(held_handler(), &get_req(None, 0, None)).await;
         assert!(
-            resp.starts_with("HTTP/1.1 200"),
-            "a node-own function on a HELD exec.wasmtime with a node-scoped engine serves 200, got: {:?}",
-            &resp[..resp.len().min(80)]
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "an UNAUTHENTICATED /_node/fn/* request must be REFUSED 503 (default-deny), got:\n{resp}"
         );
+
+        // (b) FORGED principal (not trust-root-signed) → 503.
+        let (ftok, fpop) = mint(&forger, &holder, 1, now, fn_host, fn_path).await;
+        let resp = p5_2_roundtrip(held_handler(), &get_req(Some(&ftok), 1, Some(&fpop))).await;
         assert!(
-            resp.contains("node-own function") && resp.contains("answer=42"),
-            "the body must be the node-scoped engine's node-own function result (answer=42), got: {resp}"
+            resp.starts_with("HTTP/1.1 503") && resp.contains("end-principal verification failed"),
+            "a FORGED node-own-function credential must be REFUSED 503, got:\n{resp}"
+        );
+
+        // (c) AUTHENTICATED + HELD engine → a node-own function is SERVED (answer=42).
+        let (tok, pop) = mint(&root, &holder, 2, now, fn_host, fn_path).await;
+        let resp = p5_2_roundtrip(held_handler(), &get_req(Some(&tok), 2, Some(&pop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("node-own function")
+                && resp.contains("answer=42"),
+            "an AUTHENTICATED node-own function on a HELD exec.wasmtime with a node-scoped engine must \
+             serve the engine's result (200, answer=42), got:\n{resp}"
         );
         assert!(
             !resp.contains("Phase 1 minimal serve") && !resp.contains("read plane"),
             "a node-own function must not serve the stub body nor the read-plane body, got: {resp}"
         );
 
-        // (b) HELD exec.wasmtime but NO engine built → fail-closed 503 (stand-up invariant break).
+        // (d) AUTHENTICATED, HELD exec.wasmtime but NO engine built → 503 (stand-up invariant break).
         let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
         let handler = NodeServeHandler::new(
             NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
             NodeDataPlane::Refusing,
-            None,
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
             None,
         );
-        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        let (tok, pop) = mint(&root, &holder, 3, now, fn_host, fn_path).await;
+        let resp = p5_2_roundtrip(handler, &get_req(Some(&tok), 3, Some(&pop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
-            "a node-own function with no node-scoped engine must fail closed (503), got: {:?}",
+            "an authenticated node-own function with no node-scoped engine must fail closed (503), got: {:?}",
             &resp[..resp.len().min(80)]
         );
 
-        // (c) exec.wasmtime NOT held — only REACHABLE over a link (relay) → Refuse/relay is the follow-on
-        //     → 503 (never a stub). A backend.kv-only instance that can reach exec.wasmtime over a link.
+        // (e) AUTHENTICATED, exec.wasmtime NOT held — only REACHABLE over a link (relay) → 503 (the
+        //     cross-instance exec relay is the owner-gated follow-on; never a stub).
         let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
         let reachable = BTreeMap::from([(HostAuthority::ExecWasmtime, "to-exec".to_string())]);
         let handler = NodeServeHandler::new(
             NodeServeRouter::new(&gate, reachable, BTreeMap::new(), BTreeMap::new()),
             NodeDataPlane::Refusing,
-            None,
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
             None,
         );
-        let resp = p5_2_roundtrip(handler, node_fn_req).await;
+        let (tok, pop) = mint(&root, &holder, 4, now, fn_host, fn_path).await;
+        let resp = p5_2_roundtrip(handler, &get_req(Some(&tok), 4, Some(&pop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
             "a node-own function whose exec.wasmtime is only relay-reachable must fail closed (503), got: {:?}",
