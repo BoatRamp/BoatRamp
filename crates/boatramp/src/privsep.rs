@@ -4064,25 +4064,33 @@ mod instance_serve {
             return run_control_authority_serve(label, fds, config, &control_authorize_links);
         }
 
-        // NODE-SELF-HOST SERVED GUEST SQL DATA PLANE (Phase-5 — the served `backend.sql` data-plane
-        // relay): a split `backend.sql` DATA-HOLDER the composition designated a
-        // `BackendDataPlaneServe` link SERVES the typed guest SQL data-plane grammar over that link —
-        // receiving a relayed `BackendDataPlaneCall` (the VERIFIED tenant + the op) and serving it UNDER
-        // that tenant through the held, tenant-scoping `SqlBackends` (structural DB resolution + RLS GUC
-        // + AST tenant-predicate injection, ZERO cross-tenant reach). Gated on node-self-host + holding
-        // `backend.sql` + a designated data-plane-serve link (the designation, keyed by the data-holder
-        // label, is the authoritative selector — the relaying endpoint is NOT designated). The boot SQL
-        // data-plane self-validation above already proved the SQL plane opens under the sandbox; this
-        // branch stands up its serve loop. An empty designation ⇒ skipped (the holder falls through to
-        // its normal dispatch — e.g. a co-resident data-holder still spliced for the read/write plane).
+        // NODE-SELF-HOST SERVED GUEST DATA PLANE (Phase-5 — the served `backend.*` data-plane relay): a
+        // split DATA-HOLDER the composition designated a `BackendDataPlaneServe` link SERVES the typed
+        // guest data-plane grammar over that link for EVERY served data-plane backend it HOLDS
+        // (`backend.sql`/`backend.blob`/`backend.messaging`) — receiving a relayed `BackendDataPlaneCall`
+        // (the VERIFIED tenant + the op) and serving it UNDER that tenant with ZERO cross-tenant reach
+        // (tenant-qualified SQL + RLS/AST; scoped key-prefix for blob; scoped topic-prefix +
+        // signed_context for messaging). Gated on node-self-host + holding ≥1 served data-plane backend +
+        // a designated data-plane-serve link (the designation, keyed by the data-holder label, is the
+        // authoritative selector — the relaying endpoint is NOT designated). The boot data-plane
+        // self-validations above already proved each held store opens under the sandbox; this branch
+        // stands up the serve loop. An empty designation ⇒ skipped (the holder falls through to its
+        // normal dispatch — e.g. a co-resident data-holder still spliced for the read/write plane).
         let backend_dataplane_links = super::compute_backend_dataplane_links(config)
             .remove(label)
             .unwrap_or_default();
-        if node_self_host
-            && gate.may_materialize(HostAuthority::BackendSql)
-            && !backend_dataplane_links.is_empty()
-        {
-            return run_backend_data_plane_serve(label, fds, config, &backend_dataplane_links);
+        let holds_served_backend = HostAuthority::ALL
+            .iter()
+            .copied()
+            .any(|a| super::is_served_data_plane_backend(a) && gate.may_materialize(a));
+        if node_self_host && holds_served_backend && !backend_dataplane_links.is_empty() {
+            return run_backend_data_plane_serve(
+                label,
+                fds,
+                gate,
+                config,
+                &backend_dataplane_links,
+            );
         }
 
         if let Some(listener_fd) = fds.listener {
@@ -4654,19 +4662,16 @@ mod instance_serve {
         } else {
             None
         };
-        // Phase-5: the OUTBOUND SQL data-plane-serve relay link — the dedicated link that provably
-        // terminates at a `backend.sql` data-plane-serve grammar endpoint (if this self-host backend
-        // relays a served guest SQL op to a SPLIT backend.sql holder). Pure, from the composition. (The
-        // endpoint map may also name blob/messaging links in a later increment — the increment relays
-        // SQL, so only the backend.sql link is adopted here; the rest are still excluded from the splice.)
+        // Phase-5: the OUTBOUND data-plane-serve relay endpoint MAP — per SERVED data-plane backend
+        // (`backend.sql`/`backend.blob`/`backend.messaging`) the dedicated link that provably terminates
+        // at THAT backend's data-plane-serve grammar endpoint on a SPLIT holder. Pure, from the
+        // composition. EVERY such link is excluded from the client-splice below and gets its OWN relay
+        // client, so this relayer can relay each served authority over its OWN dedicated link.
         let backend_dataplane_links: BTreeMap<HostAuthority, String> = if self_host {
             super::derive_node_backend_dataplane_endpoints(config, label)
         } else {
             BTreeMap::new()
         };
-        let sql_dataplane_link_name: Option<String> = backend_dataplane_links
-            .get(&HostAuthority::BackendSql)
-            .cloned();
         // The INBOUND client-splice link = the first root-wired link that is NEITHER the
         // control-authorize relay link NOR any data-plane-serve relay link (a self-host backend RECEIVES
         // client fds over the splice and RELAYS authorize / data-plane ops over the dedicated links).
@@ -4697,16 +4702,32 @@ mod instance_serve {
                     ControlAuthorizeClient::new(name.clone(), ep)
                 })
             });
-        // Build the SQL data-plane relay CLIENT from its OWN distinct outbound link fd (never the splice,
-        // never the control-authorize fd). Only when a backend.sql data-plane-serve endpoint is designated.
-        let backend_relay: Option<BackendDataPlaneClient> =
-            sql_dataplane_link_name.as_ref().and_then(|name| {
-                fds.links.get(name).map(|&fd| {
-                    // SAFETY: `fd` is a distinct root-dup'd link fd named in the fd map; adopted once.
+        // Build the data-plane relay CLIENT MAP from the OUTBOUND endpoint map: ONE client per DISTINCT
+        // dedicated link (a holder may serve several authorities over one link — adopt each link fd
+        // EXACTLY ONCE), then map EACH served authority to the client for ITS link. This is the L4
+        // forward obligation: the relayer's per-authority routing (`NodeServeRouter::route`, keyed on the
+        // SAME `derive_node_backend_dataplane_endpoints`) and the per-authority client it drives are
+        // built from ONE derivation, so a route can never name a link this relayer built no client for
+        // (the increment-1 route↔client-derivation mismatch). An fd-map drift (a designated link with no
+        // root-wired fd) is skipped → that authority gets no client → the handler refuses it fail-closed.
+        let backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient> = {
+            let mut by_authority: BTreeMap<HostAuthority, BackendDataPlaneClient> = BTreeMap::new();
+            let mut client_by_link: BTreeMap<String, BackendDataPlaneClient> = BTreeMap::new();
+            for (&authority, link_name) in &backend_dataplane_links {
+                let Some(&fd) = fds.links.get(link_name) else {
+                    continue;
+                };
+                let client = client_by_link.entry(link_name.clone()).or_insert_with(|| {
+                    // SAFETY: `fd` is a distinct root-dup'd link fd named in the fd map; adopted ONCE per
+                    // DISTINCT link (the entry guard dedupes, so a link shared by two authorities is not
+                    // double-adopted), and never the splice / control-authorize fd.
                     let ep = unsafe { LinkEndpoint::from_inherited_fd(fd) };
-                    BackendDataPlaneClient::new(name.clone(), ep)
-                })
-            });
+                    BackendDataPlaneClient::new(link_name.clone(), ep)
+                });
+                by_authority.insert(authority, client.clone());
+            }
+            by_authority
+        };
         // SAFETY: `link_fd` is the fd the root dup'd into this child + named in the fd map (the splice,
         // distinct from the control-authorize fd adopted above).
         let link = unsafe { LinkEndpoint::from_inherited_fd(link_fd) };
@@ -4724,7 +4745,7 @@ mod instance_serve {
                     gate,
                     config,
                     control_relay,
-                    backend_relay,
+                    backend_relays,
                 )
                 .await?;
                 tracing::info!(
@@ -5622,7 +5643,7 @@ mod instance_serve {
         gate: &MaterializationGate,
         config: &ServerConfig,
         control_relay: Option<ControlAuthorizeClient>,
-        backend_relay: Option<BackendDataPlaneClient>,
+        backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
     ) -> Result<BackendHandler, String> {
         let reachable = super::derive_node_reachability(config, label);
         let authority_serve = super::derive_node_authority_serve_endpoints(config, label);
@@ -5655,7 +5676,7 @@ mod instance_serve {
         let serves_node_own_functions =
             cfg!(feature = "handlers") && gate.may_materialize(HostAuthority::ExecWasmtime);
         let serves_authenticated_surface = gate.may_materialize(HostAuthority::ControlAdminApi)
-            || backend_relay.is_some()
+            || !backend_relays.is_empty()
             || serves_node_own_functions;
         let control = if serves_authenticated_surface {
             let trust_root = resolve_trust_root(config, None).map_err(|e| {
@@ -5669,7 +5690,7 @@ mod instance_serve {
             tracing::info!(
                 instance = %label,
                 control = gate.may_materialize(HostAuthority::ControlAdminApi),
-                data_plane_relay = backend_relay.is_some(),
+                data_plane_relay = !backend_relays.is_empty(),
                 node_functions = serves_node_own_functions,
                 "[privsep] node-self-host: end-principal verifier built from the public trust root — \
                  /api/* mutations AND the whole /_node/* namespace are default-deny, re-validated every \
@@ -5766,7 +5787,7 @@ mod instance_serve {
         };
 
         let handler = NodeServeHandler::new(router, data_plane, control, control_relay)
-            .with_backend_relay(backend_relay);
+            .with_backend_relays(backend_relays);
         #[cfg(feature = "handlers")]
         let handler = handler.with_node_fn_engine(node_fn_engine);
         Ok(BackendHandler::SelfHost(Box::new(handler)))
@@ -5851,9 +5872,15 @@ mod instance_serve {
     fn run_backend_data_plane_serve(
         label: &str,
         fds: &PrivsepChildFds,
+        gate: &MaterializationGate,
         config: &ServerConfig,
         links: &BTreeSet<String>,
     ) -> Result<(), String> {
+        use boatramp_core::blob_backends::GlobalBlobBackend;
+        use boatramp_core::kv::KvOpenPolicy;
+        use boatramp_core::messaging::LogMessaging;
+        use boatramp_node::backends::{KvBackend, build_kv};
+
         let data_dir = {
             let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
             super::normalized_data_dir(config, &cwd)
@@ -5862,41 +5889,128 @@ mod instance_serve {
             .handlers
             .as_ref()
             .and_then(|h| h.bindings.sql.clone());
+        let serve_cfg = config.serve.clone().unwrap_or_default();
+        let sql_kv: Option<crate::config::SqlKvConfig> = config
+            .serve
+            .as_ref()
+            .and_then(|s| s.kv.as_ref())
+            .and_then(|k| k.sql.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|e| format!("building the Tokio runtime for the SQL data-plane serve: {e}"))?;
-        // Open the node's configured DEFAULT SQL backends UNDER the backend.sql Landlock grant — the
-        // EXACT resolver the monolith + the boot self-validation open (single source of truth). A store
-        // open failure fails the node closed (the boot SQL self-validation already proved it opens, so a
-        // failure here is a real fault). Bounded by the same fail-loud 30s timeout as that open.
-        let backends = rt.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                boatramp_node::handlers::build_default_sql_backends(
-                    sql_cfg.as_ref(),
-                    &data_dir,
-                    &boatramp_core::env::SystemEnv,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                "node-self-host SQL data-plane serve: opening the configured SQL backends under the \
-                 backend.sql Landlock grant timed out after 30s — fail-closed so the instance exits → \
-                 FailNodeClosed fires"
-                    .to_string()
-            })?
-            .map_err(|e| {
-                format!("node-self-host SQL data-plane serve: opening the SQL backends failed ({e})")
-            })
+            .map_err(|e| format!("building the Tokio runtime for the data-plane serve: {e}"))?;
+        // Build ONE server holding EVERY served data-plane backend this holder HOLDS (dispatched on the
+        // call's `authority`). Each store opens UNDER this instance's per-capability Landlock grant — the
+        // EXACT resolvers the monolith + the boot self-validations open (single source of truth: SQL via
+        // `build_default_sql_backends`, the object store via `build_blobs`, the message bus as
+        // `LogMessaging` over the SAME blob + KV). A store-open failure fails the node closed (the boot
+        // self-validations already proved each opens, so a failure here is a real fault); bounded by the
+        // same fail-loud 30s timeout as those opens.
+        let server = rt.block_on(async {
+            let mut server = BackendDataPlaneServer::default();
+
+            if gate.may_materialize(HostAuthority::BackendSql) {
+                let backends = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    boatramp_node::handlers::build_default_sql_backends(
+                        sql_cfg.as_ref(),
+                        &data_dir,
+                        &boatramp_core::env::SystemEnv,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    "node-self-host data-plane serve: opening the configured SQL backends under the \
+                     backend.sql Landlock grant timed out after 30s — fail-closed"
+                        .to_string()
+                })?
+                .map_err(|e| format!("opening the SQL backends under the backend.sql grant: {e}"))?;
+                server = server.with_sql(ServedSqlDataPlane::new(backends));
+            }
+
+            // The object store backs BOTH `backend.blob` (guest objects) AND `backend.messaging`
+            // (LogMessaging payloads), so build it once if EITHER is held — via the SAME `build_blobs`
+            // the monolith + the boot self-validations use.
+            let needs_blob_store = gate.may_materialize(HostAuthority::BackendBlob)
+                || gate.may_materialize(HostAuthority::BackendMessaging);
+            let storage = if needs_blob_store {
+                let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
+                let built = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    boatramp_node::blobs::build_blobs(&blob_args, &data_dir, None, None),
+                )
+                .await
+                .map_err(|_| {
+                    "node-self-host data-plane serve: opening the configured object store under the \
+                     backend.blob Landlock grant timed out after 30s — fail-closed"
+                        .to_string()
+                })?
+                .map_err(|e| format!("opening the object store under the backend.blob grant: {e}"))?;
+                Some(built.storage)
+            } else {
+                None
+            };
+
+            if gate.may_materialize(HostAuthority::BackendBlob) {
+                let storage = storage
+                    .clone()
+                    .expect("the object store is built when backend.blob is held");
+                server = server
+                    .with_blob(ServedBlobDataPlane::new(Arc::new(GlobalBlobBackend::new(storage))));
+            }
+
+            if gate.may_materialize(HostAuthority::BackendMessaging) {
+                // The default `LogMessaging` has NO own store — its indexes layer on the control-plane KV
+                // (`<data_dir>/kv-slate`, the SAME `build_kv` seam) and its payloads on the object store
+                // above, reached ONLY via the grants this holder has by CO-RESIDENCY with backend.kv +
+                // backend.blob (enforced by the `MessagingWithoutKvBlobCoResidency` composition lint).
+                let storage = storage
+                    .clone()
+                    .expect("the object store is built when backend.messaging is held");
+                let backend = if sql_kv.is_some() {
+                    KvBackend::Sql
+                } else {
+                    KvBackend::Slatedb
+                };
+                let kv = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    build_kv(backend, &data_dir, None, KvOpenPolicy::SelfHeal, sql_kv.as_ref()),
+                )
+                .await
+                .map_err(|_| {
+                    "node-self-host data-plane serve: opening the messaging-index KV under the \
+                     backend.kv Landlock grant timed out after 30s — fail-closed"
+                        .to_string()
+                })?
+                .map_err(|e| format!("opening the messaging-index KV under the backend.kv grant: {e}"))?;
+                server = server
+                    .with_messaging(ServedMessagingDataPlane::new(Arc::new(LogMessaging::new(
+                        storage, kv,
+                    ))));
+            }
+
+            Ok::<_, String>(server)
         })?;
-        let server = BackendDataPlaneServer::Sql(ServedSqlDataPlane::new(backends));
+
+        // A designated holder that holds NO served data-plane backend is a composition bug — refuse
+        // rather than spin an idle serve loop (fail-closed, loud at boot).
+        if !server.serves_any() {
+            return Err(format!(
+                "node-self-host backend-data-plane ({label}): the instance was designated a \
+                 data-plane-serve link but holds NO served data-plane backend \
+                 (backend.sql/blob/messaging) — fail-closed"
+            ));
+        }
         tracing::info!(
             instance = %label,
             links = links.len(),
-            "[privsep] node-self-host backend-data-plane (backend.sql): serving the typed guest SQL \
-             data-plane grammar (tenant re-validated + structurally enforced at the destination — \
-             tenant-qualified DB + RLS GUC + AST predicate; fail-closed, no cross-tenant reach)"
+            sql = gate.may_materialize(HostAuthority::BackendSql),
+            blob = gate.may_materialize(HostAuthority::BackendBlob),
+            messaging = gate.may_materialize(HostAuthority::BackendMessaging),
+            "[privsep] node-self-host backend-data-plane: serving the typed guest data-plane grammar \
+             for the held served backend(s) (tenant re-validated + structurally enforced at the \
+             destination — tenant-qualified DB/RLS/AST for SQL, scoped key-prefix for blob, scoped \
+             topic-prefix + signed_context for messaging; fail-closed, no cross-tenant reach)"
         );
         let handle = rt.handle().clone();
         let mut threads = Vec::new();
@@ -5932,12 +6046,13 @@ mod instance_serve {
     fn run_backend_data_plane_serve(
         label: &str,
         _fds: &PrivsepChildFds,
+        _gate: &MaterializationGate,
         _config: &ServerConfig,
         _links: &BTreeSet<String>,
     ) -> Result<(), String> {
         Err(format!(
-            "node-self-host composition designates a backend.sql data-plane-serve link on instance \
-             {label:?}, but this build has NO handler SQL engine (the `handlers` feature is off). \
+            "node-self-host composition designates a backend.* data-plane-serve link on instance \
+             {label:?}, but this build has NO handler data plane (the `handlers` feature is off). \
              Refusing fail-closed; rebuild with `handlers` (the batteries-included default) or drop the \
              data-plane-serve link."
         ))
@@ -6372,18 +6487,54 @@ mod instance_serve {
         pub read_only: bool,
     }
 
-    /// The authority-specific operation a [`BackendDataPlaneCall`] carries (parameterized over the
-    /// served backend authority). `backend.sql` is wired CONCRETELY this increment; `backend.blob` /
-    /// `backend.messaging` are the clean seams the next increment adds as new variants (+ matching
-    /// [`BackendDataPlaneServer`] arms), reusing the SAME relay/serve plumbing + fail-closed discipline.
+    /// A BLOB (object-store) op relayed to the `backend.blob` holder's guest data plane (Phase-5). The
+    /// `key` is the guest's object name; it is NEVER reached verbatim — the serving holder prepends the
+    /// VERIFIED `(project, site, tenant)` scope prefix (structural key-namespace confinement, the SAME
+    /// isolation primitive the guest blob shim uses: a trusted prefix built from re-validated slugs +
+    /// [`validate_object_key`](boatramp_core::project::validate_object_key) rejecting traversal) BEFORE
+    /// any object reach. A READ (`write == false`) GETs the scoped object; a WRITE (`write == true`) PUTs
+    /// the `body` under it.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct BlobDataPlaneOp {
+        /// The guest object name — scope-prefixed + traversal-validated at the holder, never verbatim.
+        pub key: String,
+        /// A write (PUT the `body`) vs a read (GET the scoped object).
+        pub write: bool,
+        /// The object body for a write (the request body); `None` (ignored) for a read.
+        pub body: Option<Vec<u8>>,
+    }
+
+    /// A MESSAGING (bus) op relayed to the `backend.messaging` holder's guest data plane (Phase-5). The
+    /// `topic` is the guest's topic; it is NEVER reached verbatim — the serving holder prepends the
+    /// VERIFIED `(project, site, tenant)` scope prefix (structural topic-namespace confinement) AND
+    /// stamps the VERIFIED tenant as the per-message `signed_context` (host-stamped from the verified
+    /// credential, NEVER guest-asserted — the signed_context model, memory bus-publish-tenant-propagation)
+    /// BEFORE any bus reach. A PUBLISH (`publish == true`) publishes the `payload`; a CONSUME (`publish ==
+    /// false`) reads the tenant-scoped backlog NON-destructively.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct MessagingDataPlaneOp {
+        /// The guest topic — scope-prefixed + traversal-validated at the holder, never verbatim.
+        pub topic: String,
+        /// A publish (of `payload`) vs a consume (a non-destructive tenant-scoped backlog read).
+        pub publish: bool,
+        /// The message payload for a publish (the request body); `None` (ignored) for a consume.
+        pub payload: Option<Vec<u8>>,
+    }
+
+    /// The authority-specific operation a [`BackendDataPlaneCall`] carries (parameterized over the served
+    /// backend authority). All three served data-plane backends are wired through the SAME relay/serve
+    /// plumbing + fail-closed discipline: a [`BackendDataPlaneServer`] holder dispatches on the call's
+    /// `authority` to the matching served plane and REFUSES an op whose authority it does not provide.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) enum BackendDataPlaneOp {
         /// A SQL data-plane op — served by the `backend.sql` holder.
         Sql(SqlDataPlaneOp),
-        // TODO(privsep-next-increment): Blob(BlobDataPlaneOp) — the `backend.blob` object op (get/put/
-        // head/delete), served through the per-project `BlobBackends` resolver under the verified tenant.
-        // TODO(privsep-next-increment): Messaging(MessagingDataPlaneOp) — the `backend.messaging` bus op
-        // (publish/consume), with the per-message `signed_context` tenant propagation on the served path.
+        /// A blob (object-store) op — served by the `backend.blob` holder through the per-project
+        /// `BlobBackends` resolver under the verified tenant (structural key-namespace confinement).
+        Blob(BlobDataPlaneOp),
+        /// A messaging (bus) op — served by the `backend.messaging` holder through `LogMessaging` under
+        /// the verified tenant (structural topic-namespace confinement + host-stamped `signed_context`).
+        Messaging(MessagingDataPlaneOp),
     }
 
     /// The typed data-plane request a relaying instance FORWARDS over a
@@ -6396,8 +6547,8 @@ mod instance_serve {
     /// reach. Mirrors the WS-E [`ControlAuthorizeCall`] discipline over the group-B data-plane grammar.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) struct BackendDataPlaneCall {
-        /// Which served backend this op targets (`backend.sql` now). The holder REFUSES a mismatch
-        /// (a call whose authority its served data plane does not provide).
+        /// Which served backend this op targets (`backend.sql`/`backend.blob`/`backend.messaging`). The
+        /// holder REFUSES a mismatch (a call whose authority its served data plane does not provide).
         pub authority: HostAuthority,
         /// The owning PROJECT (from the control-plane host→owner resolution) — re-validated as a slug.
         pub project: String,
@@ -6426,14 +6577,41 @@ mod instance_serve {
         Affected(u64),
     }
 
+    /// A served BLOB data-plane result (the holder's answer to a [`BlobDataPlaneOp`]). The bytes are the
+    /// requesting tenant's OWN object slice (zero foreign-tenant bytes — the scoped-key confinement).
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum BlobDataPlaneResult {
+        /// A read's object bytes (tenant-confined — the tenant's OWN object under its scope prefix).
+        Object(Vec<u8>),
+        /// A write's stored byte count (tenant-confined — the write landed ONLY under the tenant's scope).
+        Written(u64),
+    }
+
+    /// A served MESSAGING data-plane result (the holder's answer to a [`MessagingDataPlaneOp`]). The
+    /// messages are the requesting tenant's OWN backlog (zero foreign-tenant messages — the scoped-topic
+    /// confinement).
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum MessagingDataPlaneResult {
+        /// A publish's accepted-message count (`1` — the message landed under the tenant's scoped topic).
+        Published(u64),
+        /// A consume's tenant-scoped message payloads (a NON-destructive backlog read — zero foreign
+        /// messages by the scoped-topic confinement).
+        Messages(Vec<Vec<u8>>),
+    }
+
     /// The bounded reply the `backend.*` holder answers a [`BackendDataPlaneCall`] with (Phase-5). It is
-    /// EITHER a tenant-confined served result OR a fail-closed [`Refused`](Self::Refused) (the holder
-    /// could not verify the tenant, the op is unsupported/mismatched, or the data op failed) — NEVER a
-    /// partial or stubbed serve. The relayer maps `Served` → the response, `Refused` → a hard 503.
+    /// EITHER a tenant-confined served result (one per served authority) OR a fail-closed
+    /// [`Refused`](Self::Refused) (the holder could not verify the tenant, the op is unsupported/
+    /// mismatched, or the data op failed) — NEVER a partial or stubbed serve. The relayer maps a served
+    /// variant → the response, `Refused` → a hard 503.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) enum BackendDataPlaneReply {
-        /// The op served under the verified tenant (tenant-confined result).
-        Served(SqlDataPlaneResult),
+        /// A SQL op served under the verified tenant (tenant-confined result).
+        Sql(SqlDataPlaneResult),
+        /// A blob op served under the verified tenant (tenant-confined result).
+        Blob(BlobDataPlaneResult),
+        /// A messaging op served under the verified tenant (tenant-confined result).
+        Messaging(MessagingDataPlaneResult),
         /// Fail-closed refusal with a non-secret reason (the relayer returns a hard 503).
         Refused { reason: String },
     }
@@ -6539,7 +6717,14 @@ mod instance_serve {
 
             // The served SQL data plane answers ONLY a SQL op (parameterized dispatch: a blob/messaging
             // op reaching a SQL holder is a composition mismatch — refuse fail-closed).
-            let BackendDataPlaneOp::Sql(op) = &call.op;
+            let BackendDataPlaneOp::Sql(op) = &call.op else {
+                return BackendDataPlaneReply::Refused {
+                    reason:
+                        "served SQL data plane refused: the call carries a non-SQL op but this \
+                             holder serves backend.sql (authority/op mismatch)"
+                            .to_string(),
+                };
+            };
             if call.authority != HostAuthority::BackendSql {
                 return BackendDataPlaneReply::Refused {
                     reason: format!(
@@ -6660,7 +6845,7 @@ mod instance_serve {
                     .iter()
                     .map(|r| r.iter().map(sql_value_to_display).collect())
                     .collect();
-                BackendDataPlaneReply::Served(SqlDataPlaneResult::Rows { columns, rows: out })
+                BackendDataPlaneReply::Sql(SqlDataPlaneResult::Rows { columns, rows: out })
             } else {
                 let affected = match txn.execute(&confined, &[]).await {
                     Ok(n) => n,
@@ -6681,7 +6866,7 @@ mod instance_serve {
                         ),
                     };
                 }
-                BackendDataPlaneReply::Served(SqlDataPlaneResult::Affected(affected))
+                BackendDataPlaneReply::Sql(SqlDataPlaneResult::Affected(affected))
             }
         }
     }
@@ -6700,22 +6885,393 @@ mod instance_serve {
         }
     }
 
-    /// The SERVED backend data plane a `backend.*` holder stands up (Phase-5 — parameterized over the
-    /// backend authority). `Sql` is wired concretely; `backend.blob`/`backend.messaging` are the clean
-    /// seams the next increment adds (one variant each, reusing the serve loop + relay plumbing).
+    /// The reserved object-key ROOT the served BLOB data plane confines every guest object under
+    /// (Phase-5). STRUCTURALLY disjoint from every `hblob/{scope}/…` guest namespace (the blob shim's
+    /// family), so a served op can never reach a guest object; keyed by the VERIFIED `(project, site,
+    /// tenant)` so each tenant's objects live under a DISJOINT prefix — the key-namespace isolation
+    /// primitive the monolith blob shim uses (a trusted prefix from re-validated components + a
+    /// traversal-validated guest key), never a parseable text marker.
+    pub(super) const SELF_HOST_BLOB_DATA_PLANE_ROOT: &str = "nodedp-blob";
+
+    /// The reserved topic ROOT the served MESSAGING data plane confines every guest topic under
+    /// (Phase-5) — the messaging analog of [`SELF_HOST_BLOB_DATA_PLANE_ROOT`], disjoint from every
+    /// `{project}/bus/…` guest namespace, keyed by the VERIFIED `(project, site, tenant)`.
+    pub(super) const SELF_HOST_MESSAGING_DATA_PLANE_ROOT: &str = "nodedp-msg";
+
+    /// Re-validate the relayed tenant scope fail-closed — the SINGLE check EVERY served data plane
+    /// (sql/blob/messaging) runs so none can diverge into an unscoped serve. The relayed `(project,
+    /// site, tenant)` arrived over the link and is NEVER trusted because it arrived: the project must
+    /// resolve as a tenant slug ([`TenantScope::resolve`](boatramp_core::privsep::TenantScope::resolve)
+    /// — rejects empty/wildcard/path-traversal), the site must be a valid resource slug, and the in-site
+    /// tenant tag must be non-empty. `Ok(())` ⇒ the scope is usable; `Err(reason)` ⇒ a non-secret
+    /// refusal the serve returns as [`BackendDataPlaneReply::Refused`]. Pure.
+    fn revalidate_tenant_scope(call: &BackendDataPlaneCall) -> Result<(), String> {
+        if boatramp_core::privsep::TenantScope::resolve(&call.project).is_err() {
+            return Err(
+                "the relayed project is not a valid tenant slug (fail-closed, unverifiable tenant)"
+                    .to_string(),
+            );
+        }
+        if !boatramp_core::project::is_valid_resource_slug(&call.site) {
+            return Err("the relayed site is not a valid slug (fail-closed)".to_string());
+        }
+        if call.tenant.is_empty() {
+            return Err(
+                "no verified in-site tenant tag (a host that resolves no tenant context fails \
+                        closed — never an unscoped serve)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The SERVED BLOB data plane a `backend.blob` holder answers a [`BackendDataPlaneCall`] from: the
+    /// held, per-project [`BlobBackends`](boatramp_core::blob_backends::BlobBackends) resolver — the
+    /// EXACT seam the monolith + the boot blob self-validation
+    /// ([`validate_node_blob_plane`]) reach the object store through, so the served path adds NO
+    /// alternate, unconfined object executor. `Arc`-backed ⇒ cheaply [`Clone`] across the per-link serve
+    /// threads. Gated on `handlers` (it builds a [`boatramp_core::ByteStream`] for a PUT via the
+    /// `bytes` dep the `handlers` feature pulls, and a holder only opens an object store with `handlers`).
+    #[cfg(feature = "handlers")]
     #[derive(Clone)]
-    pub(super) enum BackendDataPlaneServer {
-        /// A `backend.sql` holder's served SQL data plane.
-        Sql(ServedSqlDataPlane),
-        // TODO(privsep-next-increment): Blob(ServedBlobDataPlane) / Messaging(ServedMessagingDataPlane).
+    pub(super) struct ServedBlobDataPlane {
+        backends: Arc<dyn boatramp_core::blob_backends::BlobBackends>,
+    }
+
+    #[cfg(feature = "handlers")]
+    impl ServedBlobDataPlane {
+        pub(super) fn new(backends: Arc<dyn boatramp_core::blob_backends::BlobBackends>) -> Self {
+            Self { backends }
+        }
+
+        /// Serve one blob op UNDER the verified tenant with ZERO cross-tenant reach. The enforcement is
+        /// PURELY structural — the object key the store ever sees is a TRUSTED scope prefix (built from
+        /// the re-validated `(project, site, tenant)`) joined with a TRAVERSAL-VALIDATED guest key, so a
+        /// guest can never climb out of its tenant's prefix into another tenant's objects:
+        ///
+        /// 1. **Re-validate the tenant** fail-closed ([`revalidate_tenant_scope`]) + validate the tenant
+        ///    tag as a key SEGMENT (it keys the confinement prefix — a `/`/`..` in it would be ambiguous).
+        /// 2. **Validate the guest key** ([`validate_object_key`](boatramp_core::project::validate_object_key)
+        ///    — rejects traversal / absolute / reserved), refusing a verbatim guest key.
+        /// 3. **Scope-confine** the object key to `nodedp-blob/{project}/{site}/{tenant}/{key}` and reach
+        ///    the store ONLY through the per-project resolver
+        ///    [`BlobBackends::backend`](boatramp_core::blob_backends::BlobBackends::backend).
+        /// 4. A READ GETs the scoped object (a cross-tenant read resolves to the CALLER's own scope ⇒ a
+        ///    miss ⇒ [`Refused`] — NEVER another tenant's bytes); a WRITE PUTs the body under it.
+        pub(super) async fn serve(&self, call: &BackendDataPlaneCall) -> BackendDataPlaneReply {
+            use boatramp_core::project::{validate_key_segment, validate_object_key};
+            use futures::StreamExt;
+
+            let BackendDataPlaneOp::Blob(op) = &call.op else {
+                return BackendDataPlaneReply::Refused {
+                    reason:
+                        "served blob data plane refused: the call carries a non-blob op but this \
+                             holder serves backend.blob (authority/op mismatch)"
+                            .to_string(),
+                };
+            };
+            if call.authority != HostAuthority::BackendBlob {
+                return BackendDataPlaneReply::Refused {
+                    reason: format!(
+                        "served blob data plane refused: the call targets {} but this holder serves \
+                         backend.blob",
+                        call.authority.tag()
+                    ),
+                };
+            }
+            if let Err(why) = revalidate_tenant_scope(call) {
+                return BackendDataPlaneReply::Refused {
+                    reason: format!("served blob data plane refused: {why}"),
+                };
+            }
+            // The tenant tag keys the confinement prefix — it MUST be a clean single segment (no `/`,
+            // `..`, wildcard) so two tenants cannot collide / one cannot climb into the other.
+            if validate_key_segment("tenant", &call.tenant).is_err() {
+                return BackendDataPlaneReply::Refused {
+                    reason: "served blob data plane refused: the verified tenant tag is not a valid key \
+                             segment (fail-closed)"
+                        .to_string(),
+                };
+            }
+            if op.key.is_empty() || validate_object_key(&op.key).is_err() {
+                return BackendDataPlaneReply::Refused {
+                    reason: "served blob data plane refused: the guest object key is empty or not a \
+                             valid object key (traversal/absolute/reserved — fail-closed, never verbatim)"
+                        .to_string(),
+                };
+            }
+
+            // STRUCTURAL confinement: the ONLY key the store ever sees is this trusted prefix joined with
+            // the validated guest key, reached through the per-project resolver. A `tenant-A` call can
+            // only ever name `nodedp-blob/<p>/<s>/A/<key>` — never `.../B/…`.
+            let scoped_key = format!(
+                "{SELF_HOST_BLOB_DATA_PLANE_ROOT}/{}/{}/{}/{}",
+                call.project, call.site, call.tenant, op.key
+            );
+            let store = self
+                .backends
+                .backend(boatramp_core::project::ProjectRef::new(&call.project));
+
+            if op.write {
+                let body_bytes = op.body.clone().unwrap_or_default();
+                let n = body_bytes.len() as u64;
+                let stream: boatramp_core::ByteStream =
+                    futures::stream::once(async move { Ok(bytes::Bytes::from(body_bytes)) })
+                        .boxed();
+                match store
+                    .put(&scoped_key, stream, boatramp_core::PutMeta::default())
+                    .await
+                {
+                    Ok(_) => BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(n)),
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served blob data plane refused: putting the tenant-scoped object failed ({e})"
+                        ),
+                    },
+                }
+            } else {
+                match store.get(&scoped_key).await {
+                    Ok(obj) => {
+                        let mut body = obj.body;
+                        let mut buf = Vec::new();
+                        while let Some(chunk) = body.next().await {
+                            match chunk {
+                                Ok(c) => buf.extend_from_slice(&c),
+                                Err(e) => {
+                                    return BackendDataPlaneReply::Refused {
+                                        reason: format!(
+                                            "served blob data plane refused: streaming the \
+                                             tenant-scoped object failed ({e})"
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+                        BackendDataPlaneReply::Blob(BlobDataPlaneResult::Object(buf))
+                    }
+                    // A miss (incl. a cross-tenant key that resolves to the caller's OWN empty scope) or
+                    // any store error ⇒ fail-closed refusal — NEVER another tenant's bytes.
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served blob data plane refused: the tenant-scoped object was not found or \
+                             could not be read ({e})"
+                        ),
+                    },
+                }
+            }
+        }
+    }
+
+    /// The SERVED MESSAGING data plane a `backend.messaging` holder answers a [`BackendDataPlaneCall`]
+    /// from: the held [`Messaging`](boatramp_core::messaging::Messaging) bus — the EXACT bus the monolith
+    /// and the boot messaging self-validation ([`validate_node_messaging_plane`]) serve through, so the
+    /// served path adds NO alternate, unconfined bus executor. `Arc`-backed ⇒ cheaply [`Clone`]. Gated on
+    /// `handlers` for symmetry with the blob plane and the holder build (a holder only constructs a bus
+    /// with `handlers`).
+    #[cfg(feature = "handlers")]
+    #[derive(Clone)]
+    pub(super) struct ServedMessagingDataPlane {
+        bus: Arc<dyn boatramp_core::messaging::Messaging>,
+    }
+
+    #[cfg(feature = "handlers")]
+    impl ServedMessagingDataPlane {
+        pub(super) fn new(bus: Arc<dyn boatramp_core::messaging::Messaging>) -> Self {
+            Self { bus }
+        }
+
+        /// The max messages a single CONSUME (a non-destructive backlog peek) returns — a bounded reply.
+        const CONSUME_MAX_BATCH: usize = 256;
+
+        /// Serve one messaging op UNDER the verified tenant with ZERO cross-tenant reach. The enforcement
+        /// is PURELY structural — the topic the bus ever sees is a TRUSTED scope prefix (built from the
+        /// re-validated `(project, site, tenant)`) joined with a TRAVERSAL-VALIDATED guest topic — AND
+        /// the verified tenant is stamped as the per-message `signed_context` (host-stamped from the
+        /// verified credential, NEVER guest-asserted — the signed_context tenant-propagation model):
+        ///
+        /// 1. **Re-validate the tenant** ([`revalidate_tenant_scope`]) + the tenant tag as a key segment.
+        /// 2. **Validate the guest topic** (traversal/absolute rejected), refusing a verbatim topic.
+        /// 3. **Scope-confine** the topic to `nodedp-msg/{project}/{site}/{tenant}/bus/{topic}` (a
+        ///    `tenant-A` call can only ever name `.../A/bus/…`, never `.../B/…`).
+        /// 4. A PUBLISH publishes the payload under the scoped topic WITH the verified-tenant
+        ///    `signed_context`; a CONSUME reads the scoped topic's backlog NON-destructively ([`peek`] —
+        ///    destructive `claim`/`ack` + consumer-group offsets are the flagged follow-on).
+        pub(super) async fn serve(&self, call: &BackendDataPlaneCall) -> BackendDataPlaneReply {
+            use boatramp_core::project::{validate_key_segment, validate_object_key};
+
+            let BackendDataPlaneOp::Messaging(op) = &call.op else {
+                return BackendDataPlaneReply::Refused {
+                    reason:
+                        "served messaging data plane refused: the call carries a non-messaging op \
+                             but this holder serves backend.messaging (authority/op mismatch)"
+                            .to_string(),
+                };
+            };
+            if call.authority != HostAuthority::BackendMessaging {
+                return BackendDataPlaneReply::Refused {
+                    reason: format!(
+                        "served messaging data plane refused: the call targets {} but this holder serves \
+                         backend.messaging",
+                        call.authority.tag()
+                    ),
+                };
+            }
+            if let Err(why) = revalidate_tenant_scope(call) {
+                return BackendDataPlaneReply::Refused {
+                    reason: format!("served messaging data plane refused: {why}"),
+                };
+            }
+            if validate_key_segment("tenant", &call.tenant).is_err() {
+                return BackendDataPlaneReply::Refused {
+                    reason: "served messaging data plane refused: the verified tenant tag is not a valid \
+                             key segment (fail-closed)"
+                        .to_string(),
+                };
+            }
+            if op.topic.is_empty() || validate_object_key(&op.topic).is_err() {
+                return BackendDataPlaneReply::Refused {
+                    reason: "served messaging data plane refused: the guest topic is empty or not a \
+                             valid topic (traversal/absolute/reserved — fail-closed, never verbatim)"
+                        .to_string(),
+                };
+            }
+
+            let scoped_topic = format!(
+                "{SELF_HOST_MESSAGING_DATA_PLANE_ROOT}/{}/{}/{}/bus/{}",
+                call.project, call.site, call.tenant, op.topic
+            );
+            // The per-message tenant envelope — host-stamped from the VERIFIED credential's tenant, NEVER
+            // a guest assertion (the signed_context model: a consumer declaring `sources:[signed_context]`
+            // resolves THIS verified tenant, which the SQL binding injects into RLS as `app.tenant_id`).
+            let signed_context = format!("{}/{}/{}", call.project, call.site, call.tenant);
+
+            if op.publish {
+                let payload = op.payload.clone().unwrap_or_default();
+                match self
+                    .bus
+                    .publish_ctx(&scoped_topic, &payload, Some(&signed_context))
+                    .await
+                {
+                    Ok(()) => {
+                        BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1))
+                    }
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served messaging data plane refused: publishing to the tenant-scoped topic \
+                             failed ({e})"
+                        ),
+                    },
+                }
+            } else {
+                // CONSUME = a NON-destructive backlog peek on the tenant-scoped work-queue topic (no
+                // lease taken, no attempt charged). Destructive `claim`/`ack` + consumer-group offset
+                // tracking are the flagged follow-on (owner/Security eye — see the hand-back).
+                match self.bus.peek(&scoped_topic, Self::CONSUME_MAX_BATCH).await {
+                    Ok(msgs) => {
+                        BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Messages(
+                            msgs.into_iter().map(|m| m.payload).collect(),
+                        ))
+                    }
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served messaging data plane refused: reading the tenant-scoped backlog \
+                             failed ({e})"
+                        ),
+                    },
+                }
+            }
+        }
+    }
+
+    /// The SERVED backend data plane a `backend.*` holder stands up (Phase-5 — parameterized over the
+    /// backend authority). A holder may serve ONE OR MORE served data-plane backends (whichever it
+    /// HOLDS); [`serve`](Self::serve) dispatches on the call's `authority` to the matching held plane and
+    /// REFUSES a call whose authority this holder does not provide (fail-closed — never a cross-authority
+    /// serve). This is the group-B analog of a single parameterized serve surface.
+    #[derive(Clone, Default)]
+    pub(super) struct BackendDataPlaneServer {
+        /// The served SQL plane, `Some` iff this holder holds `backend.sql`.
+        sql: Option<ServedSqlDataPlane>,
+        /// The served blob plane, `Some` iff this holder holds `backend.blob` (gated on `handlers`).
+        #[cfg(feature = "handlers")]
+        blob: Option<ServedBlobDataPlane>,
+        /// The served messaging plane, `Some` iff this holder holds `backend.messaging` (gated on
+        /// `handlers`).
+        #[cfg(feature = "handlers")]
+        messaging: Option<ServedMessagingDataPlane>,
     }
 
     impl BackendDataPlaneServer {
+        /// Attach a served SQL plane (builder — a holder serves whichever backend(s) it HOLDS; start from
+        /// [`Default`] and attach each held plane).
+        #[must_use]
+        pub(super) fn with_sql(mut self, plane: ServedSqlDataPlane) -> Self {
+            self.sql = Some(plane);
+            self
+        }
+        /// Attach a served blob plane (builder).
+        #[cfg(feature = "handlers")]
+        #[must_use]
+        pub(super) fn with_blob(mut self, plane: ServedBlobDataPlane) -> Self {
+            self.blob = Some(plane);
+            self
+        }
+        /// Attach a served messaging plane (builder).
+        #[cfg(feature = "handlers")]
+        #[must_use]
+        pub(super) fn with_messaging(mut self, plane: ServedMessagingDataPlane) -> Self {
+            self.messaging = Some(plane);
+            self
+        }
+        /// Does this holder serve at least one data-plane backend? (A server with no plane serves
+        /// nothing — the stand-up refuses it, never a silent no-op loop.)
+        pub(super) fn serves_any(&self) -> bool {
+            if self.sql.is_some() {
+                return true;
+            }
+            #[cfg(feature = "handlers")]
+            if self.blob.is_some() || self.messaging.is_some() {
+                return true;
+            }
+            false
+        }
+
         /// Serve one received [`BackendDataPlaneCall`] against the held data plane (dispatch on the
-        /// server kind). A call whose authority this server does not provide is refused fail-closed.
+        /// call's `authority`). A call whose authority this holder does not provide — or any non-served
+        /// authority — is refused fail-closed (never a cross-authority serve).
         pub(super) async fn serve(&self, call: &BackendDataPlaneCall) -> BackendDataPlaneReply {
-            match self {
-                Self::Sql(plane) => plane.serve(call).await,
+            match call.authority {
+                HostAuthority::BackendSql => match self.sql.as_ref() {
+                    Some(plane) => plane.serve(call).await,
+                    None => BackendDataPlaneReply::Refused {
+                        reason: "backend data plane refused: this holder does not serve backend.sql"
+                            .to_string(),
+                    },
+                },
+                #[cfg(feature = "handlers")]
+                HostAuthority::BackendBlob => match self.blob.as_ref() {
+                    Some(plane) => plane.serve(call).await,
+                    None => BackendDataPlaneReply::Refused {
+                        reason: "backend data plane refused: this holder does not serve backend.blob"
+                            .to_string(),
+                    },
+                },
+                #[cfg(feature = "handlers")]
+                HostAuthority::BackendMessaging => match self.messaging.as_ref() {
+                    Some(plane) => plane.serve(call).await,
+                    None => BackendDataPlaneReply::Refused {
+                        reason:
+                            "backend data plane refused: this holder does not serve backend.messaging"
+                                .to_string(),
+                    },
+                },
+                other => BackendDataPlaneReply::Refused {
+                    reason: format!(
+                        "backend data plane refused: {} is not a served/holdable data-plane backend \
+                         on this build",
+                        other.tag()
+                    ),
+                },
             }
         }
     }
@@ -7209,24 +7765,29 @@ mod instance_serve {
         /// its ABSENCE fail-closes the request. `Arc`-backed so the handler stays cheaply [`Clone`].
         #[cfg(feature = "handlers")]
         node_fn_engine: Option<NodeOwnFnEngine>,
-        /// The Phase-5 SERVED guest DATA-PLANE relay CLIENT — `Some` ONLY on an instance wired to a
-        /// `backend.*` data-holder's data-plane-serve grammar endpoint over a dedicated
+        /// The Phase-5 SERVED guest DATA-PLANE relay CLIENT MAP — one entry PER served data-plane
+        /// backend (`backend.sql`/`backend.blob`/`backend.messaging`) this relayer is wired to over that
+        /// backend's dedicated
         /// [`LinkPurpose::BackendDataPlaneServe`](boatramp_core::privsep::LinkPurpose::BackendDataPlaneServe)
-        /// link ([`derive_node_backend_dataplane_endpoints`]). A SQL data-plane request whose surface
-        /// routes to [`NodeRoute::RelayBackend`] is driven over THIS client (its link-name must match
-        /// the routed link); its ABSENCE / a link mismatch / a HELD-in-process backend fail-closes the
-        /// request (the relayer NEVER holds the served backend in-process — the mediated-link invariant).
-        backend_relay: Option<BackendDataPlaneClient>,
+        /// link ([`derive_node_backend_dataplane_endpoints`] — the SAME derivation
+        /// [`NodeServeRouter::backend_dataplane`] routes on, so the route's link and the matched client's
+        /// link cannot diverge). A served data-plane request whose surface routes to
+        /// [`NodeRoute::RelayBackend`] is driven over the client FOR THAT AUTHORITY (whose link-name MUST
+        /// match the routed link); a MISSING client for the authority / a link mismatch / a HELD-in-process
+        /// backend ([`NodeRoute::Local`]) / a [`NodeRoute::Refuse`] all fail the request closed (the
+        /// relayer NEVER holds the served backend in-process — the mediated-link invariant). Several
+        /// authorities served by ONE holder over ONE link share ONE client (cheaply `Clone`d).
+        backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
     }
 
     impl NodeServeHandler {
         /// Construct the handler around the instance's [`NodeServeRouter`] + node data plane + the
         /// optional self-host control-plane authorizer (present iff the instance holds
         /// `control.admin-api` with a resolved trust root — see [`build_self_host_backend_handler`]).
-        /// The node-scoped node-own-function engine + the served data-plane relay client default to
-        /// absent; a node-self-host `exec.wasmtime` holder attaches the former with
+        /// The node-scoped node-own-function engine + the served data-plane relay client map default to
+        /// absent/empty; a node-self-host `exec.wasmtime` holder attaches the former with
         /// [`with_node_fn_engine`](Self::with_node_fn_engine), and a data-plane relayer the latter with
-        /// [`with_backend_relay`](Self::with_backend_relay).
+        /// [`with_backend_relays`](Self::with_backend_relays).
         pub(super) fn new(
             router: NodeServeRouter,
             data_plane: NodeDataPlane,
@@ -7240,16 +7801,20 @@ mod instance_serve {
                 control_relay,
                 #[cfg(feature = "handlers")]
                 node_fn_engine: None,
-                backend_relay: None,
+                backend_relays: BTreeMap::new(),
             }
         }
 
-        /// Attach the Phase-5 SERVED guest DATA-PLANE relay client (`Some` iff this instance is wired to
-        /// a `backend.*` data-holder's data-plane-serve grammar endpoint). A served data-plane request
-        /// then relays over it; absent (or a routed-link mismatch), the request fail-closes.
+        /// Attach the Phase-5 SERVED guest DATA-PLANE relay client MAP (one entry per served data-plane
+        /// backend this instance is wired to). A served data-plane request then relays over the client
+        /// FOR ITS AUTHORITY; absent for that authority (or a routed-link mismatch), the request
+        /// fail-closes.
         #[must_use]
-        pub(super) fn with_backend_relay(mut self, relay: Option<BackendDataPlaneClient>) -> Self {
-            self.backend_relay = relay;
+        pub(super) fn with_backend_relays(
+            mut self,
+            relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
+        ) -> Self {
+            self.backend_relays = relays;
             self
         }
 
@@ -7293,21 +7858,25 @@ mod instance_serve {
             }
         }
 
-        /// Serve a SERVED guest SQL DATA-PLANE request (Phase-5 — the served `backend.sql` data-plane
-        /// relay), fail-closed-by-construction (classify → authority-scoped [`NodeRoute`] →
+        /// Serve a SERVED guest DATA-PLANE request (Phase-5 — the served `backend.*` data-plane relay),
+        /// fail-closed-by-construction (classify → authority-scoped [`NodeRoute`] →
         /// execute-or-fail-closed, the P5-2/P5-3 shape; the mediated typed relay + serve-loop mirror the
-        /// P5-4 control-authorize grammar). **This surface is INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED
-        /// (design §4 item 6):** an `/_node/sql/*` request is reachable from the public listener, so a
-        /// `Host`-header-derived tenant alone would let anyone who can reach the node name a tenant and run
-        /// its SQL. The steps CLOSE that: the served tenant is bound to a RE-VALIDATED end-principal
-        /// credential, not the attacker-controlled `Host` alone. The steps:
+        /// P5-4 control-authorize grammar). Parameterized over the served authority: the gate (steps 1-4)
+        /// is IDENTICAL for `backend.sql`/`backend.blob`/`backend.messaging` — only the relayed op shape
+        /// (step 5) + the rendered result differ. **This surface is INTERNAL-ONLY +
+        /// END-PRINCIPAL-AUTHENTICATED (design §4 item 6):** a `/_node/{sql,blob,messaging}/*` request is
+        /// reachable from the public listener, so a `Host`-header-derived tenant alone would let anyone
+        /// who can reach the node name a tenant and reach its data. The steps CLOSE that: the served
+        /// tenant is bound to a RE-VALIDATED end-principal credential, not the attacker-controlled `Host`
+        /// alone. The steps:
         ///
         /// 1. **MEDIATED LINK ONLY.** Route the served backend surface. It MUST be
         ///    [`NodeRoute::RelayBackend`] over the dedicated data-plane-serve link that matches this
-        ///    handler's [`backend_relay`](Self::backend_relay) client — a HELD-in-process backend
-        ///    ([`NodeRoute::Local`]), a non-matching link, a missing relay client, or a
-        ///    [`NodeRoute::Refuse`] all FAIL CLOSED (the relayer NEVER holds the served backend
-        ///    in-process; the relay is over the dedicated verified endpoint, never a raw splice).
+        ///    handler's [`backend_relays`](Self::backend_relays) client FOR THAT AUTHORITY — a
+        ///    HELD-in-process backend ([`NodeRoute::Local`]), a non-matching link, a missing relay client
+        ///    for the authority, or a [`NodeRoute::Refuse`] all FAIL CLOSED (the relayer NEVER holds the
+        ///    served backend in-process; the relay is over the dedicated verified endpoint, never a raw
+        ///    splice).
         /// 2. **DEFAULT-DENY AUTHENTICATION (requirement #1).** The request MUST present a signed
         ///    end-principal credential (bearer `AuthorityContext` + per-call nonce + PoP). An ABSENT
         ///    credential ⇒ 503 (so an unauthenticated external request is refused — the surface is
@@ -7315,23 +7884,25 @@ mod instance_serve {
         /// 3. **VERIFIED TENANT (requirement #2 — NOT the Host header alone).** Resolve the request's
         ///    `(project, site)` owner + in-site tenant tag AUTHORITATIVELY from the held `backend.kv`
         ///    control plane ([`NodeDataPlane::resolve_tenant`] — host→owner, the SAME resolution the P5-2
-        ///    read plane uses). The `host` is now BOUND INTO the credential's PoP (step 4), so a
-        ///    compromised relayer can no longer SUBSTITUTE a foreign host → foreign tenant. A host owned by
-        ///    nobody, a domain carrying no tenant-context tag, or an unreadable store ⇒ 503.
+        ///    read plane uses). The `host` is BOUND INTO the credential's PoP (step 4), so a compromised
+        ///    relayer can no longer SUBSTITUTE a foreign host → foreign tenant. A host owned by nobody, a
+        ///    domain carrying no tenant-context tag, or an unreadable store ⇒ 503.
         /// 4. **END-PRINCIPAL RE-VALIDATION + AUTHORIZATION (requirements #1 + #2).** Drive the SAME
-        ///    [`authorize_local`](Self::authorize_local) chain the control-plane mutation path uses —
-        ///    re-validate context + per-call PoP (`cose::verify` + freshness + holder-binding + a PoP bound
-        ///    to THIS exact op via [`control_mutation_pop_bytes`] over `(method, path, host)`), anti-replay,
-        ///    token-revocation, and a DEFAULT-DENY `rights_for` decision requiring `Site·{Read,Write}`
-        ///    scoped to the RESOLVED `<project>/<site>` — so the served tenant is bound to the verified
-        ///    principal's PROVEN authority, NEVER a bare `Host` assertion. Any failure ⇒ 503 BEFORE any
-        ///    relay. (The CROSS-INSTANCE relayed authorize for a relayer that does NOT hold `backend.kv`
-        ///    locally is the flagged follow-on — this increment authorizes on the `backend.kv` relayer,
-        ///    which holds the verifier + policy + revocation.)
-        /// 5. **RELAY.** Forward the typed [`BackendDataPlaneCall`] (the verified tenant + the op) over
-        ///    the dedicated link; the holder serves it UNDER that tenant (structural DB resolution + RLS
-        ///    GUC + AST tenant-predicate injection — ZERO cross-tenant reach) and answers a bounded
-        ///    reply. `Served` ⇒ the response; `Refused` / a transport error ⇒ a hard 503.
+        ///    [`authorize_local`](Self::authorize_local) chain the control-plane mutation path + the SQL
+        ///    data plane use — re-validate context + per-call PoP (`cose::verify` + freshness +
+        ///    holder-binding + a PoP bound to THIS exact op via [`control_mutation_pop_bytes`] over
+        ///    `(method, path, host)`), anti-replay, token-revocation, and a DEFAULT-DENY `rights_for`
+        ///    decision requiring `Site·{Read,Write}` scoped to the RESOLVED `<project>/<site>` — so the
+        ///    served tenant is bound to the verified principal's PROVEN authority, NEVER a bare `Host`
+        ///    assertion. Any failure ⇒ 503 BEFORE any relay. (The CROSS-INSTANCE relayed authorize for a
+        ///    relayer that does NOT hold `backend.kv` locally is the flagged follow-on — this increment
+        ///    authorizes on the `backend.kv` relayer, which holds the verifier + policy + revocation.)
+        /// 5. **RELAY.** Forward the typed [`BackendDataPlaneCall`] (the verified tenant + the
+        ///    authority-specific op built from the reserved path + the body) over the dedicated link; the
+        ///    holder serves it UNDER that tenant with ZERO cross-tenant reach (tenant-qualified DB + RLS
+        ///    GUC + AST predicate for SQL; a scoped key-prefix for blob; a scoped topic-prefix +
+        ///    host-stamped `signed_context` for messaging) and answers a bounded reply. A served variant
+        ///    ⇒ the rendered response; `Refused` / a transport error ⇒ a hard 503.
         async fn serve_backend_data_plane(
             &self,
             route: BackendDataPlaneRoute,
@@ -7340,6 +7911,12 @@ mod instance_serve {
             credential: Option<ControlMutationCredential>,
         ) -> boatramp_http::Response {
             let surface = route.authority;
+            let surface_name = match surface {
+                HostAuthority::BackendSql => "SQL data plane",
+                HostAuthority::BackendBlob => "blob data plane",
+                HostAuthority::BackendMessaging => "messaging data plane",
+                _ => "backend data plane",
+            };
             // (1) MEDIATED LINK ONLY — the surface must relay over the dedicated data-plane-serve link.
             let node_route = self.router.route(surface);
             let link = match &node_route {
@@ -7349,13 +7926,13 @@ mod instance_serve {
                 other => {
                     tracing::info!(
                         surface = %surface.tag(), route = ?other, %host,
-                        "[privsep] node-self-host SQL data plane: surface not relayed over a dedicated \
+                        "[privsep] node-self-host {surface_name}: surface not relayed over a dedicated \
                          data-plane-serve endpoint — refusing fail-closed (a HELD-in-process backend, a \
                          splice-only reach, or an unreachable holder; the relayer must NOT hold the \
                          served backend in-process)"
                     );
                     return fail_closed_response(&format!(
-                        "SQL data plane refused: the {} surface does not route to a dedicated \
+                        "{surface_name} refused: the {} surface does not route to a dedicated \
                          data-plane-serve endpoint ({:?}) — the relayer must relay over a mediated link, \
                          never hold the served backend in-process",
                         surface.tag(),
@@ -7363,30 +7940,33 @@ mod instance_serve {
                     ));
                 }
             };
-            // The dedicated relay client MUST be present AND wired to THIS routed link.
+            // The dedicated relay client FOR THIS AUTHORITY must be present AND wired to THIS routed link.
+            // (Keyed on `surface` — the SAME `derive_node_backend_dataplane_endpoints` the router routes
+            // on — so the routed link and the matched client's link cannot diverge; a missing client for
+            // the authority fails closed, the relayer NEVER holding the backend in-process.)
             let Some(relay) = self
-                .backend_relay
-                .as_ref()
+                .backend_relays
+                .get(&surface)
                 .filter(|r| r.link_name() == link)
             else {
-                tracing::warn!(%host, %link, "[privsep] node-self-host SQL data plane: no data-plane relay client for the routed grammar-endpoint link — refusing fail-closed");
-                return fail_closed_response(
-                    "SQL data plane refused: the surface routes to a data-plane-serve endpoint but this \
-                     instance has no relay client wired to that link — fail-closed",
-                );
+                tracing::warn!(%host, %link, surface = %surface.tag(), "[privsep] node-self-host data plane: no relay client for the routed grammar-endpoint link/authority — refusing fail-closed");
+                return fail_closed_response(&format!(
+                    "{surface_name} refused: the surface routes to a data-plane-serve endpoint but this \
+                     instance has no relay client wired to that link for this authority — fail-closed"
+                ));
             };
 
-            // (2) DEFAULT-DENY AUTHENTICATION (requirement #1): a served `/_node/sql/*` op MUST present an
-            // end-principal credential (bearer context + per-call nonce + PoP). Its ABSENCE fail-closes
-            // BEFORE any control-plane read — an unauthenticated external request to the data plane is
-            // refused, so the surface is internal-only (only a holder of a valid credential reaches it).
+            // (2) DEFAULT-DENY AUTHENTICATION (requirement #1): a served `/_node/*` data-plane op MUST
+            // present an end-principal credential (bearer context + per-call nonce + PoP). Its ABSENCE
+            // fail-closes BEFORE any control-plane read — an unauthenticated external request to the data
+            // plane is refused, so the surface is internal-only (only a valid-credential holder reaches it).
             let Some(cred) = credential else {
-                tracing::warn!(%host, "[privsep] node-self-host SQL data plane REFUSED: no end-principal credential relayed (default-deny)");
-                return fail_closed_response(
-                    "SQL data plane refused: no end-principal credential relayed (a bearer context \
+                tracing::warn!(%host, surface = %surface.tag(), "[privsep] node-self-host data plane REFUSED: no end-principal credential relayed (default-deny)");
+                return fail_closed_response(&format!(
+                    "{surface_name} refused: no end-principal credential relayed (a bearer context \
                      token, a per-call nonce, and a proof-of-possession are REQUIRED — default-deny; the \
-                     /_node/* namespace is internal-only + end-principal-authenticated)",
-                );
+                     /_node/* namespace is internal-only + end-principal-authenticated)"
+                ));
             };
 
             // (3) VERIFIED TENANT — resolved AUTHORITATIVELY from the held backend.kv control plane. The
@@ -7395,24 +7975,24 @@ mod instance_serve {
             let owner = match self.data_plane.resolve_tenant(&host).await {
                 TenantResolution::Resolved(owner) => owner,
                 TenantResolution::NotFound => {
-                    tracing::info!(%host, "[privsep] node-self-host SQL data plane: host resolves to no owner — refusing fail-closed (unverifiable tenant)");
-                    return fail_closed_response(
-                        "SQL data plane refused: the request host resolves to no registered deploy — no \
-                         verifiable tenant (fail-closed)",
-                    );
+                    tracing::info!(%host, surface = %surface.tag(), "[privsep] node-self-host data plane: host resolves to no owner — refusing fail-closed (unverifiable tenant)");
+                    return fail_closed_response(&format!(
+                        "{surface_name} refused: the request host resolves to no registered deploy — no \
+                         verifiable tenant (fail-closed)"
+                    ));
                 }
                 TenantResolution::NoTenantContext => {
-                    tracing::info!(%host, "[privsep] node-self-host SQL data plane: host resolves to an owner with NO tenant-context tag — refusing fail-closed");
-                    return fail_closed_response(
-                        "SQL data plane refused: the request host resolves to an owner that carries no \
+                    tracing::info!(%host, surface = %surface.tag(), "[privsep] node-self-host data plane: host resolves to an owner with NO tenant-context tag — refusing fail-closed");
+                    return fail_closed_response(&format!(
+                        "{surface_name} refused: the request host resolves to an owner that carries no \
                          in-site tenant context tag — no verifiable tenant (fail-closed, never an \
-                         unscoped serve)",
-                    );
+                         unscoped serve)"
+                    ));
                 }
                 TenantResolution::Unavailable(why) => {
-                    tracing::warn!(%host, reason = %why, "[privsep] node-self-host SQL data plane: tenant resolution failed — refusing fail-closed");
+                    tracing::warn!(%host, surface = %surface.tag(), reason = %why, "[privsep] node-self-host data plane: tenant resolution failed — refusing fail-closed");
                     return fail_closed_response(&format!(
-                        "SQL data plane refused: the tenant could not be resolved from the control plane \
+                        "{surface_name} refused: the tenant could not be resolved from the control plane \
                          (fail-closed): {why}"
                     ));
                 }
@@ -7423,10 +8003,10 @@ mod instance_serve {
             // per-call PoP (bound to `(method, path, host)` — so the resolved tenant's host is sealed into
             // the credential), anti-replay, token-revocation, and a DEFAULT-DENY `rights_for` decision.
             // The required right is `Site·{Read,Write}` scoped to the RESOLVED `<project>/<site>` — a
-            // read op needs `Site·Read`, a write `Site·Write` — so the served tenant is bound to the
-            // verified principal's PROVEN authority over the host→owner the control plane resolved, NEVER
-            // a bare `Host` assertion. A compromised relayer can present no credential that both carries a
-            // PoP over a foreign host AND proves `Site·*` on that host's owner. Any failure ⇒ 503 here.
+            // read-class op needs `Site·Read`, a write-class `Site·Write` — so the served tenant is bound
+            // to the verified principal's PROVEN authority over the host→owner the control plane resolved,
+            // NEVER a bare `Host` assertion. A compromised relayer can present no credential that both
+            // carries a PoP over a foreign host AND proves `Site·*` on that host's owner. Any failure ⇒ 503.
             let required_right = Right::new(
                 Resource::Site,
                 Some(format!("{}/{}", owner.project, owner.site)),
@@ -7437,64 +8017,102 @@ mod instance_serve {
                 },
             );
             let principal_label = match self
-                .authorize_local(&cred, &host, &required_right, "SQL data plane")
+                .authorize_local(&cred, &host, &required_right, surface_name)
                 .await
             {
                 Ok(label) => label,
                 Err(resp) => return resp,
             };
 
-            // The SQL statement rides the request body (collected by `handle`); an absent/empty body is
-            // nothing to run — fail closed rather than relay an empty op.
-            let statement = match body {
-                Some(b) if !b.is_empty() => match std::str::from_utf8(&b) {
-                    Ok(s) => s.to_string(),
-                    Err(_) => {
-                        return fail_closed_response(
-                            "SQL data plane refused: the request body (the SQL statement) is not UTF-8",
-                        );
-                    }
-                },
-                _ => {
-                    return fail_closed_response(
-                        "SQL data plane refused: no SQL statement in the request body",
-                    );
+            // (5) Build the authority-specific op from the reserved path (the resource) + the request
+            // body, then RELAY the typed call over the dedicated link; the holder serves UNDER the
+            // verified tenant with ZERO cross-tenant reach and answers a bounded reply.
+            let op = match surface {
+                HostAuthority::BackendSql => {
+                    // The SQL statement rides the request body; an absent/empty body is nothing to run.
+                    let statement = match &body {
+                        Some(b) if !b.is_empty() => match std::str::from_utf8(b) {
+                            Ok(s) => s.to_string(),
+                            Err(_) => {
+                                return fail_closed_response(
+                                    "SQL data plane refused: the request body (the SQL statement) is not \
+                                     UTF-8",
+                                );
+                            }
+                        },
+                        _ => {
+                            return fail_closed_response(
+                                "SQL data plane refused: no SQL statement in the request body",
+                            );
+                        }
+                    };
+                    BackendDataPlaneOp::Sql(SqlDataPlaneOp {
+                        statement,
+                        read_only: route.read_only,
+                    })
+                }
+                HostAuthority::BackendBlob => {
+                    // The object KEY rides the reserved path; the body is the object (write only).
+                    BackendDataPlaneOp::Blob(BlobDataPlaneOp {
+                        key: route.resource.clone(),
+                        write: !route.read_only,
+                        body: if route.read_only { None } else { body },
+                    })
+                }
+                HostAuthority::BackendMessaging => {
+                    // The TOPIC rides the reserved path; the body is the payload (publish only).
+                    BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                        topic: route.resource.clone(),
+                        publish: !route.read_only,
+                        payload: if route.read_only { None } else { body },
+                    })
+                }
+                other => {
+                    return fail_closed_response(&format!(
+                        "backend data plane refused: {} is not a served data-plane backend",
+                        other.tag()
+                    ));
                 }
             };
-
-            // (5) RELAY the typed call over the dedicated link; the holder serves under the verified
-            // tenant (structural DB resolution + RLS GUC + AST predicate) and answers a bounded reply.
             let call = BackendDataPlaneCall {
                 authority: surface,
                 project: owner.project.clone(),
                 site: owner.site.clone(),
                 tenant: owner.context.clone().unwrap_or_default(),
-                op: BackendDataPlaneOp::Sql(SqlDataPlaneOp {
-                    statement,
-                    read_only: route.read_only,
-                }),
+                op,
             };
             match relay.serve(call).await {
-                Ok(BackendDataPlaneReply::Served(result)) => {
-                    tracing::info!(
-                        %host, project = %owner.project, site = %owner.site, principal = %principal_label,
-                        "[privsep] node-self-host SQL data plane SERVED: the backend.sql holder served \
-                         the op under the verified tenant over the mediated link (tenant-confined), for \
-                         an authorized end principal"
-                    );
-                    render_sql_data_plane_result(&result)
-                }
-                Ok(BackendDataPlaneReply::Refused { reason }) => {
-                    tracing::warn!(%host, %reason, "[privsep] node-self-host SQL data plane: the holder refused fail-closed");
-                    fail_closed_response(&format!(
-                        "SQL data plane refused by the backend.sql holder: {reason}"
-                    ))
+                Ok(reply) => {
+                    match &reply {
+                        BackendDataPlaneReply::Refused { .. } => {}
+                        _ => tracing::info!(
+                            %host, surface = %surface.tag(), project = %owner.project, site = %owner.site, principal = %principal_label,
+                            "[privsep] node-self-host data plane SERVED: the holder served the op under \
+                             the verified tenant over the mediated link (tenant-confined), for an \
+                             authorized end principal"
+                        ),
+                    }
+                    match reply {
+                        BackendDataPlaneReply::Sql(result) => render_sql_data_plane_result(&result),
+                        BackendDataPlaneReply::Blob(result) => {
+                            render_blob_data_plane_result(&result)
+                        }
+                        BackendDataPlaneReply::Messaging(result) => {
+                            render_messaging_data_plane_result(&result)
+                        }
+                        BackendDataPlaneReply::Refused { reason } => {
+                            tracing::warn!(%host, surface = %surface.tag(), %reason, "[privsep] node-self-host data plane: the holder refused fail-closed");
+                            fail_closed_response(&format!(
+                                "{surface_name} refused by the backend holder: {reason}"
+                            ))
+                        }
+                    }
                 }
                 Err(why) => {
-                    tracing::warn!(%host, reason = %why, "[privsep] node-self-host SQL data plane: the relay failed (unreachable/stalled holder / transport) — fail-closed");
+                    tracing::warn!(%host, surface = %surface.tag(), reason = %why, "[privsep] node-self-host data plane: the relay failed (unreachable/stalled holder / transport) — fail-closed");
                     fail_closed_response(&format!(
-                        "SQL data plane refused: the data-plane relay to the backend.sql holder failed \
-                         (an unreachable or unresponsive holder — fail-closed): {why}"
+                        "{surface_name} refused: the data-plane relay to the backend holder failed (an \
+                         unreachable or unresponsive holder — fail-closed): {why}"
                     ))
                 }
             }
@@ -8278,6 +8896,55 @@ mod instance_serve {
         boatramp_http::response(200, body.into_bytes())
     }
 
+    /// Render a tenant-confined [`BlobDataPlaneResult`] as a `200` response (Phase-5). A read returns the
+    /// object's RAW bytes (the requesting tenant's OWN object — zero foreign-tenant bytes by the holder's
+    /// scoped-key confinement); a write returns a short `written=<n>` acknowledgement.
+    fn render_blob_data_plane_result(result: &BlobDataPlaneResult) -> boatramp_http::Response {
+        match result {
+            // Raw object bytes — binary-safe (the body is not wrapped in a text frame).
+            BlobDataPlaneResult::Object(bytes) => boatramp_http::response(200, bytes.clone()),
+            BlobDataPlaneResult::Written(n) => boatramp_http::response(
+                200,
+                format!(
+                    "# boatramp privsep node-self-host blob data plane (backend.blob): wrote the \
+                     tenant-scoped object (tenant-confined)\nwritten={n}\n"
+                )
+                .into_bytes(),
+            ),
+        }
+    }
+
+    /// Render a tenant-confined [`MessagingDataPlaneResult`] as a `200` response (Phase-5). A publish
+    /// returns a short `published=<n>` acknowledgement; a consume returns the tenant-scoped message
+    /// payloads, one per line (the requesting tenant's OWN backlog — zero foreign-tenant messages by the
+    /// holder's scoped-topic confinement). Payloads are rendered lossily for the bounded wire reply.
+    fn render_messaging_data_plane_result(
+        result: &MessagingDataPlaneResult,
+    ) -> boatramp_http::Response {
+        match result {
+            MessagingDataPlaneResult::Published(n) => boatramp_http::response(
+                200,
+                format!(
+                    "# boatramp privsep node-self-host messaging data plane (backend.messaging): \
+                     published to the tenant-scoped topic (tenant-confined)\npublished={n}\n"
+                )
+                .into_bytes(),
+            ),
+            MessagingDataPlaneResult::Messages(payloads) => {
+                let mut body = String::from(
+                    "# boatramp privsep node-self-host messaging data plane (backend.messaging): \
+                     consumed the tenant-scoped backlog (tenant-confined)\n",
+                );
+                body.push_str(&format!("messages={}\n", payloads.len()));
+                for p in payloads {
+                    body.push_str(&String::from_utf8_lossy(p));
+                    body.push('\n');
+                }
+                boatramp_http::response(200, body.into_bytes())
+            }
+        }
+    }
+
     /// The outcome of resolving a request's VERIFIED tenant from the held `backend.kv` control plane
     /// (Phase-5 — the served SQL data-plane relay). The tenant is the control plane's answer to "who
     /// owns this host" — NEVER a frontend/guest assertion; every non-`Resolved` arm fails the request
@@ -8739,26 +9406,35 @@ mod instance_serve {
         /// (`exec.wasmtime`) — the router routes it exactly like any held/relayed surface.
         NodeFunction(HostAuthority),
         /// A SERVED guest DATA-PLANE request (Phase-5 — the served `backend.*` data-plane relay): one
-        /// sub-op — a SERVED data-plane backend surface (`backend.sql` now). Classified by a reserved
-        /// data-plane PATH ([`SQL_DATA_PLANE_PATH_PREFIX`]). The relayer resolves the VERIFIED tenant
-        /// from its held `backend.kv` control plane (host→owner) and relays a typed [`BackendDataPlaneCall`]
-        /// over the dedicated data-plane-serve link to the holder (which serves it under that tenant);
-        /// a serving instance that HOLDS the backend in-process, or no dedicated relay client, fails
-        /// closed (the frontend/relayer NEVER holds the served backend in-process — the mediated-link
-        /// invariant). Carries the backend `HostAuthority` + whether the op is read-only.
+        /// sub-op — a SERVED data-plane backend surface (`backend.sql`/`backend.blob`/`backend.messaging`).
+        /// Classified by a reserved data-plane PATH ([`SQL_DATA_PLANE_PATH_PREFIX`] /
+        /// [`BLOB_DATA_PLANE_PATH_PREFIX`] / [`MESSAGING_DATA_PLANE_PATH_PREFIX`]). The relayer resolves
+        /// the VERIFIED tenant from its held `backend.kv` control plane (host→owner) and relays a typed
+        /// [`BackendDataPlaneCall`] over the dedicated data-plane-serve link to the holder (which serves
+        /// it under that tenant); a serving instance that HOLDS the backend in-process, or no dedicated
+        /// relay client for the authority, fails closed (the frontend/relayer NEVER holds the served
+        /// backend in-process — the mediated-link invariant). Carries the backend `HostAuthority`, the
+        /// read-vs-write class, and the path-derived resource name.
         BackendDataPlane(BackendDataPlaneRoute),
     }
 
-    /// The classified routing facts of a [`RequestPlan::BackendDataPlane`] (Phase-5). The SQL statement
-    /// itself is NOT here — it rides the request BODY, collected asynchronously by the handler (the
-    /// classifier is synchronous + body-blind); this carries only what the sync path can read.
+    /// The classified routing facts of a [`RequestPlan::BackendDataPlane`] (Phase-5). The request BODY
+    /// (the SQL statement / the blob object / the messaging payload) is NOT here — it is collected
+    /// asynchronously by the handler (the classifier is synchronous + body-blind); this carries only what
+    /// the sync path can read from the method + reserved path.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) struct BackendDataPlaneRoute {
-        /// The served data-plane backend the op needs (`backend.sql` now).
+        /// The served data-plane backend the op needs (`backend.sql`/`backend.blob`/`backend.messaging`).
         pub authority: HostAuthority,
-        /// Read-only (`/read/`) vs read-write (`/write/`) — chosen by the reserved path segment so the
-        /// transaction class is explicit (a guest never selects the txn mode by SQL shape).
+        /// The READ-vs-WRITE class, chosen by the reserved path segment (`/read/`|`/write/` for sql/blob,
+        /// `/consume/`|`/publish/` for messaging) so it is explicit — a guest never selects it by op
+        /// shape. Drives the required `Site·{Read,Write}` right AND the op's read/write/publish/consume
+        /// mode. (`read_only == true` ⇒ a SQL read-only txn / a blob GET / a messaging CONSUME.)
         pub read_only: bool,
+        /// The path-derived RESOURCE name: the object KEY for blob, the TOPIC for messaging (the part
+        /// after the reserved `/_node/<backend>/<class>/` prefix). Scope-prefixed + traversal-validated
+        /// at the HOLDER, never reached verbatim. Ignored for SQL (the statement rides the body).
+        pub resource: String,
     }
 
     /// The decomposed sub-ops + parsed operation of a control-plane [`RequestPlan::ControlMutation`].
@@ -8876,34 +9552,78 @@ mod instance_serve {
             || path == NODE_OWN_FUNCTION_PATH_PREFIX.trim_end_matches('/')
     }
 
-    /// The reserved PATH prefix that identifies a SERVED guest SQL DATA-PLANE request (Phase-5 — the
-    /// served `backend.sql` data-plane relay). The leading `_` marks it a reserved INTERNAL surface (the
-    /// `/_node/…` convention of [`NODE_OWN_FUNCTION_PATH_PREFIX`]), so it can never collide with a guest
-    /// `domain/` site route or an `/api/*` control-plane path. A request under `/_node/sql/read/…` opens
-    /// a READ-ONLY tenant-scoped transaction; `/_node/sql/write/…` a read-write one — the txn class is
-    /// chosen by the reserved segment, NEVER by the guest statement's shape. The SQL statement rides the
-    /// request BODY. Greppable, single source of truth for [`classify_request`] + the serve routing.
+    /// The reserved PATH prefixes that identify a SERVED guest DATA-PLANE request (Phase-5 — the served
+    /// `backend.*` data-plane relay). The leading `_` marks each a reserved INTERNAL surface (the
+    /// `/_node/…` convention of [`NODE_OWN_FUNCTION_PATH_PREFIX`]), so none can ever collide with a guest
+    /// `domain/` site route or an `/api/*` control-plane path. The shape is
+    /// `/_node/<backend>/<class>/<resource>`: `<class>` chooses the read-vs-write txn/op class (NEVER the
+    /// op's own shape) and `<resource>` is the object KEY (blob) / TOPIC (messaging). SQL's statement +
+    /// blob's object + messaging's payload ride the request BODY. Greppable, single source of truth for
+    /// [`classify_request`] + the serve routing.
     pub(super) const SQL_DATA_PLANE_PATH_PREFIX: &str = "/_node/sql/";
-    const SQL_DATA_PLANE_READ_PREFIX: &str = "/_node/sql/read";
-    const SQL_DATA_PLANE_WRITE_PREFIX: &str = "/_node/sql/write";
+    /// Reserved prefix for the served `backend.blob` object data plane (`/_node/blob/{read,write}/<key>`).
+    pub(super) const BLOB_DATA_PLANE_PATH_PREFIX: &str = "/_node/blob/";
+    /// Reserved prefix for the served `backend.messaging` bus data plane
+    /// (`/_node/messaging/{publish,consume}/<topic>`).
+    pub(super) const MESSAGING_DATA_PLANE_PATH_PREFIX: &str = "/_node/messaging/";
 
-    /// Classify a SQL data-plane path into its [`BackendDataPlaneRoute`] (read-only vs read-write), or
-    /// `None` if `path` is not a recognized SQL data-plane path. Pure.
-    fn classify_sql_data_plane_path(path: &str) -> Option<BackendDataPlaneRoute> {
-        let read_only = if path.starts_with(SQL_DATA_PLANE_READ_PREFIX) {
-            true
-        } else if path.starts_with(SQL_DATA_PLANE_WRITE_PREFIX) {
-            false
-        } else {
-            // Under the reserved prefix but not a recognized read/write sub-path ⇒ not classified here
-            // (a mutating method then default-denies via the control-op map; a GET falls to the read
-            // plane — both already fail-closed for an unmapped surface).
-            return None;
-        };
-        Some(BackendDataPlaneRoute {
-            authority: HostAuthority::BackendSql,
-            read_only,
-        })
+    /// Is `path` under ANY reserved served-data-plane prefix? (Used to steer classification BEFORE the
+    /// `GET`⇒read fallback.) Pure.
+    fn is_data_plane_path(path: &str) -> bool {
+        path.starts_with(SQL_DATA_PLANE_PATH_PREFIX)
+            || path.starts_with(BLOB_DATA_PLANE_PATH_PREFIX)
+            || path.starts_with(MESSAGING_DATA_PLANE_PATH_PREFIX)
+    }
+
+    /// Classify a reserved `/_node/<backend>/<class>/<resource>` data-plane path into its
+    /// [`BackendDataPlaneRoute`] — the `<backend>` prefix selects the authority, the EXACT `<class>`
+    /// segment the read-vs-write class (`read`|`write` for sql/blob, `consume`|`publish` for messaging),
+    /// and the remainder the resource (object key / topic). `None` if `path` is under a data-plane prefix
+    /// but names no recognized class (it then falls through to the `GET`⇒read / control-op map, both
+    /// fail-closed for an unmapped surface). The class is chosen by the RESERVED segment, NEVER by the
+    /// op's shape. Pure (host-testable).
+    fn classify_data_plane_path(path: &str) -> Option<BackendDataPlaneRoute> {
+        // (prefix, authority, read-class segment, write-class segment).
+        const TABLE: [(&str, HostAuthority, &str, &str); 3] = [
+            (
+                SQL_DATA_PLANE_PATH_PREFIX,
+                HostAuthority::BackendSql,
+                "read",
+                "write",
+            ),
+            (
+                BLOB_DATA_PLANE_PATH_PREFIX,
+                HostAuthority::BackendBlob,
+                "read",
+                "write",
+            ),
+            (
+                MESSAGING_DATA_PLANE_PATH_PREFIX,
+                HostAuthority::BackendMessaging,
+                "consume",
+                "publish",
+            ),
+        ];
+        for (prefix, authority, read_seg, write_seg) in TABLE {
+            let Some(rest) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            // `rest` = "<class>/<resource…>" or a bare "<class>".
+            let (class, resource) = rest.split_once('/').unwrap_or((rest, ""));
+            let read_only = if class == read_seg {
+                true
+            } else if class == write_seg {
+                false
+            } else {
+                return None;
+            };
+            return Some(BackendDataPlaneRoute {
+                authority,
+                read_only,
+                resource: resource.to_string(),
+            });
+        }
+        None
     }
 
     /// Classify a request into its per-authority [`RequestPlan`] decomposition + the recognized
@@ -8921,10 +9641,11 @@ mod instance_serve {
         if is_node_own_function_path(req.uri().path()) {
             return RequestPlan::NodeFunction(HostAuthority::ExecWasmtime);
         }
-        // SERVED guest SQL data plane (by reserved `/_node/sql/{read,write}/…` path) — before the GET⇒
-        // Read fallback (a `GET /_node/sql/read/…` is a SQL read op, not a control-plane host read).
-        if req.uri().path().starts_with(SQL_DATA_PLANE_PATH_PREFIX)
-            && let Some(route) = classify_sql_data_plane_path(req.uri().path())
+        // SERVED guest data plane (by reserved `/_node/{sql,blob,messaging}/<class>/<resource>` path) —
+        // before the GET⇒Read fallback (a `GET /_node/sql/read/…` is a SQL read op, a
+        // `GET /_node/blob/read/…` a blob GET, etc., not a control-plane host read).
+        if is_data_plane_path(req.uri().path())
+            && let Some(route) = classify_data_plane_path(req.uri().path())
         {
             return RequestPlan::BackendDataPlane(route);
         }
@@ -11479,6 +12200,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
                     authority: HostAuthority::BackendSql,
                     read_only: true,
+                    resource: "x".to_string(),
                 }),
                 "{m} /_node/sql/read/.. is a read-only SQL data-plane op"
             );
@@ -11489,6 +12211,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
                 authority: HostAuthority::BackendSql,
                 read_only: false,
+                resource: "x".to_string(),
             }),
             "POST /_node/sql/write/.. is a read-write SQL data-plane op"
         );
@@ -11497,6 +12220,68 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             classify("GET", "/"),
             RequestPlan::Read(HostAuthority::BackendKv),
             "a non-SQL GET stays a backend.kv read"
+        );
+    }
+
+    /// `classify_request` recognizes the reserved BLOB + MESSAGING data-plane paths, mapping the reserved
+    /// class segment to the read/write class and the remainder to the resource (object key / topic).
+    /// Pure.
+    #[test]
+    fn p5_blob_messaging_data_plane_classify_recognizes_the_reserved_paths() {
+        use super::instance_serve::{BackendDataPlaneRoute, RequestPlan, classify_request};
+        let classify = |m: &str, uri: &str| {
+            let req = http::Request::builder()
+                .method(m)
+                .uri(uri)
+                .body(boatramp_http::ReqBody::empty())
+                .expect("build a test request");
+            classify_request(&req)
+        };
+        // `/_node/blob/read/<key>` ⇒ a read-only blob op whose resource is the object key (incl. slashes).
+        assert_eq!(
+            classify("GET", "/_node/blob/read/dir/obj.bin"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: true,
+                resource: "dir/obj.bin".to_string(),
+            }),
+            "GET /_node/blob/read/<key> is a read-only blob op carrying the object key"
+        );
+        // `/_node/blob/write/<key>` ⇒ a write blob op.
+        assert_eq!(
+            classify("POST", "/_node/blob/write/obj"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: false,
+                resource: "obj".to_string(),
+            }),
+            "POST /_node/blob/write/<key> is a write blob op"
+        );
+        // `/_node/messaging/publish/<topic>` ⇒ a write-class (publish) messaging op.
+        assert_eq!(
+            classify("POST", "/_node/messaging/publish/orders.created"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendMessaging,
+                read_only: false,
+                resource: "orders.created".to_string(),
+            }),
+            "POST /_node/messaging/publish/<topic> is a publish messaging op"
+        );
+        // `/_node/messaging/consume/<topic>` ⇒ a read-class (consume) messaging op.
+        assert_eq!(
+            classify("GET", "/_node/messaging/consume/orders.created"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendMessaging,
+                read_only: true,
+                resource: "orders.created".to_string(),
+            }),
+            "GET /_node/messaging/consume/<topic> is a consume messaging op"
+        );
+        // An unrecognized class under a data-plane prefix falls through (GET ⇒ a backend.kv read).
+        assert_eq!(
+            classify("GET", "/_node/blob/bogus/x"),
+            RequestPlan::Read(HostAuthority::BackendKv),
+            "an unrecognized class under a data-plane prefix is not a data-plane op"
         );
     }
 
@@ -11738,6 +12523,174 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
     }
 
+    /// THE L4 multi-authority guard (the Security review's forward obligation): given a MULTI-authority
+    /// topology — a relayer holding `backend.kv` wired to a split `backend.sql` holder over one dedicated
+    /// link AND to a split `backend.blob`+`backend.messaging` holder over ANOTHER dedicated link — the
+    /// relayer's per-authority CLIENT MAP (built EXACTLY as `run_backend` builds it: ONE client per
+    /// DISTINCT link, each authority mapped to its link's client) must RECONCILE with the ROUTER's
+    /// per-authority routed link (`NodeServeRouter::route`), both derived from the SAME
+    /// `derive_node_backend_dataplane_endpoints`. This guards the increment-1 route↔client mismatch,
+    /// generalized to MANY authorities + the shared-link DEDUP (two authorities over one holder/link
+    /// share ONE client — the link fd is adopted ONCE). Pure (no fds / sockets — the DERIVATION +
+    /// routing + dedup are composition-lint-independent; the messaging co-residency lint is tested
+    /// separately).
+    #[test]
+    fn p5_data_plane_multi_authority_topology_reconciles_router_and_clients() {
+        use std::collections::BTreeMap;
+
+        use boatramp_core::privsep::LinkPurpose;
+
+        use super::instance_serve::{NodeRoute, NodeServeRouter};
+
+        // edge --Relay--> relayer{kv} --BackendDataPlaneServe--> sqlholder{sql}         (link "to-sql")
+        //                        \----BackendDataPlaneServe----> bmholder{blob,messaging} (link "to-bm")
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "edge".to_string(),
+            inst(&[HostAuthority::ListenHttpParse], &["to-relayer"]),
+        );
+        instances.insert(
+            "relayer".to_string(),
+            inst(
+                &[HostAuthority::BackendKv],
+                &["to-relayer", "to-sql", "to-bm"],
+            ),
+        );
+        instances.insert(
+            "sqlholder".to_string(),
+            inst(&[HostAuthority::BackendSql], &["to-sql"]),
+        );
+        // ONE holder serving TWO served authorities over ONE link (the shared-link DEDUP case).
+        instances.insert(
+            "bmholder".to_string(),
+            inst(
+                &[HostAuthority::BackendBlob, HostAuthority::BackendMessaging],
+                &["to-bm"],
+            ),
+        );
+        let mut links = BTreeMap::new();
+        links.insert(
+            "to-relayer".to_string(),
+            PrivsepLink {
+                from: "edge".to_string(),
+                to: "relayer".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::Relay,
+            },
+        );
+        links.insert(
+            "to-sql".to_string(),
+            PrivsepLink {
+                from: "relayer".to_string(),
+                to: "sqlholder".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::BackendDataPlaneServe,
+            },
+        );
+        links.insert(
+            "to-bm".to_string(),
+            PrivsepLink {
+                from: "relayer".to_string(),
+                to: "bmholder".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::BackendDataPlaneServe,
+            },
+        );
+        let mut privsep = clean_privsep();
+        privsep.instances = instances;
+        privsep.links = links;
+        let cfg = cfg_with(Some(privsep));
+
+        // The relayer's OUTBOUND endpoint map — EACH served authority → its dedicated link.
+        let eps = super::derive_node_backend_dataplane_endpoints(&cfg, "relayer");
+        assert_eq!(
+            eps.get(&HostAuthority::BackendSql),
+            Some(&"to-sql".to_string()),
+            "backend.sql is reachable over its own dedicated link"
+        );
+        assert_eq!(
+            eps.get(&HostAuthority::BackendBlob),
+            Some(&"to-bm".to_string()),
+            "backend.blob is reachable over the shared bmholder link"
+        );
+        assert_eq!(
+            eps.get(&HostAuthority::BackendMessaging),
+            Some(&"to-bm".to_string()),
+            "backend.messaging is reachable over the SAME shared bmholder link as blob"
+        );
+
+        // CLIENT CONSTRUCTION, EXACTLY as `run_backend`: ONE entry per DISTINCT link (the fd is adopted
+        // once per link), each authority mapped to ITS link's client. Here the "client" is just the link
+        // name (no fd) so we can assert the grouping + dedup purely.
+        let mut client_by_link: BTreeMap<String, u32> = BTreeMap::new();
+        let mut by_authority: BTreeMap<HostAuthority, String> = BTreeMap::new();
+        for (&authority, link_name) in &eps {
+            *client_by_link.entry(link_name.clone()).or_insert(0) += 1;
+            by_authority.insert(authority, link_name.clone());
+        }
+        assert_eq!(
+            client_by_link.len(),
+            2,
+            "THREE served authorities over TWO distinct links ⇒ exactly TWO relay clients (the shared \
+             link is NOT double-adopted)"
+        );
+        assert_eq!(
+            by_authority.get(&HostAuthority::BackendBlob),
+            by_authority.get(&HostAuthority::BackendMessaging),
+            "blob + messaging over one holder/link share the SAME relay client (dedup)"
+        );
+
+        // The ROUTER (built as `build_self_host_backend_handler`) routes EACH served authority to
+        // RelayBackend over the SAME link the client is keyed on — reconciliation, for all three.
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let router = NodeServeRouter::new(
+            &gate,
+            super::derive_node_reachability(&cfg, "relayer"),
+            super::derive_node_authority_serve_endpoints(&cfg, "relayer"),
+            super::derive_node_control_authorize_endpoints(&cfg, "relayer"),
+        )
+        .with_backend_dataplane(super::derive_node_backend_dataplane_endpoints(
+            &cfg, "relayer",
+        ));
+        for authority in [
+            HostAuthority::BackendSql,
+            HostAuthority::BackendBlob,
+            HostAuthority::BackendMessaging,
+        ] {
+            let routed = router.route(authority);
+            let NodeRoute::RelayBackend {
+                authority: ra,
+                link: routed_link,
+            } = routed
+            else {
+                panic!(
+                    "{} must route to RelayBackend, got {routed:?}",
+                    authority.tag()
+                );
+            };
+            assert_eq!(ra, authority);
+            assert_eq!(
+                Some(&routed_link),
+                by_authority.get(&authority),
+                "{}: the router's routed link MUST equal the relay client's keyed link (reconciled via \
+                 the SAME derivation — no route↔client mismatch)",
+                authority.tag()
+            );
+        }
+
+        // Each holder is designated its serve link(s); the relayer (the kv tenant-resolver) is NOT.
+        let serve_links = super::compute_backend_dataplane_links(&cfg);
+        assert_eq!(
+            serve_links.get("sqlholder"),
+            Some(&BTreeSet::from(["to-sql".to_string()]))
+        );
+        assert_eq!(
+            serve_links.get("bmholder"),
+            Some(&BTreeSet::from(["to-bm".to_string()]))
+        );
+        assert!(!serve_links.contains_key("relayer"));
+    }
+
     /// Build a REAL libsql `SqlBackends` (tempdir) with a SHARED table seeded for TWO tenants — the
     /// fixture every served-SQL host test + the two-tenant zero-leak assertion uses. Returns the
     /// tempdir (dropped by the caller, cleaning up) + the backends.
@@ -11812,7 +12765,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         // Tenant A reads — ONLY A's rows (zero foreign-tenant bytes).
         let flat = |reply: BackendDataPlaneReply| -> Vec<String> {
             match reply {
-                BackendDataPlaneReply::Served(SqlDataPlaneResult::Rows { rows, .. }) => {
+                BackendDataPlaneReply::Sql(SqlDataPlaneResult::Rows { rows, .. }) => {
                     rows.into_iter().flatten().collect()
                 }
                 other => panic!("expected served rows, got {other:?}"),
@@ -11841,7 +12794,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             }),
         };
         match server.serve(&update).await {
-            BackendDataPlaneReply::Served(SqlDataPlaneResult::Affected(n)) => assert_eq!(
+            BackendDataPlaneReply::Sql(SqlDataPlaneResult::Affected(n)) => assert_eq!(
                 n, 1,
                 "the tenant-confined UPDATE must affect ONLY tenant A's single row, affected={n}"
             ),
@@ -11893,7 +12846,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         };
 
         let (dir, backends) = seed_two_tenant_sql("relay").await;
-        let server = BackendDataPlaneServer::Sql(ServedSqlDataPlane::new(backends));
+        let server = BackendDataPlaneServer::default().with_sql(ServedSqlDataPlane::new(backends));
         let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
         let handle = tokio::runtime::Handle::current();
         let serve = std::thread::spawn(move || {
@@ -11915,7 +12868,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             .await
             .expect("relay the SQL read");
         match reply {
-            BackendDataPlaneReply::Served(SqlDataPlaneResult::Rows { rows, .. }) => {
+            BackendDataPlaneReply::Sql(SqlDataPlaneResult::Rows { rows, .. }) => {
                 let cells: Vec<String> = rows.into_iter().flatten().collect();
                 assert!(
                     cells.contains(&"secretA".to_string())
@@ -12066,7 +13019,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         }
 
         // Stand up the backend.sql serve loop over the two-tenant libsql.
-        let server = BackendDataPlaneServer::Sql(ServedSqlDataPlane::new(backends));
+        let server = BackendDataPlaneServer::default().with_sql(ServedSqlDataPlane::new(backends));
         let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
         let handle = tokio::runtime::Handle::current();
         let serve = std::thread::spawn(move || {
@@ -12091,7 +13044,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             Some(control),
             None,
         )
-        .with_backend_relay(Some(relay));
+        .with_backend_relays(BTreeMap::from([(HostAuthority::BackendSql, relay)]));
 
         let path = "/_node/sql/read/t";
 
@@ -12279,6 +13232,905 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             &resp[..resp.len().min(120)]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // =====================================================================================
+    // Phase-5 — the SERVED guest BLOB + MESSAGING DATA-PLANE relay (host tests). The classify is pure
+    // (tested above); the serve + mediated relay + two-tenant zero-leak run over a REAL fs object store
+    // / local LogMessaging on this host. The fork+sandbox dimension is the `#[ignore]`d live gate's job
+    // (`PRIVSEP NODE SELF-HOST BLOB/MESSAGING DATA-PLANE OK`).
+    // =====================================================================================
+
+    /// Build a `ServedBlobDataPlane` over a REAL default fs object store in a fresh tempdir (the SAME
+    /// `build_blobs` + per-project `GlobalBlobBackend` the monolith serves through). Returns the dir to
+    /// clean up + the plane.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    async fn build_test_blob_plane(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        super::instance_serve::ServedBlobDataPlane,
+    ) {
+        use boatramp_core::blob_backends::GlobalBlobBackend;
+        let dir =
+            std::env::temp_dir().join(format!("boatramp-dp-blob-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the blob data-plane test dir");
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(
+            &crate::config::ServeConfig::default(),
+        );
+        let built = boatramp_node::blobs::build_blobs(&blob_args, &dir, None, None)
+            .await
+            .expect("build the default fs object store");
+        let plane = super::instance_serve::ServedBlobDataPlane::new(std::sync::Arc::new(
+            GlobalBlobBackend::new(built.storage),
+        ));
+        (dir, plane)
+    }
+
+    /// Build a `ServedMessagingDataPlane` over a REAL default `LogMessaging` (fs blob payloads + Slatedb
+    /// KV indices) in a fresh tempdir — the SAME construction the monolith serves through. Returns the
+    /// dir + the plane.
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    async fn build_test_messaging_plane(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        super::instance_serve::ServedMessagingDataPlane,
+    ) {
+        use boatramp_core::kv::KvOpenPolicy;
+        use boatramp_core::messaging::LogMessaging;
+        use boatramp_node::backends::{KvBackend, build_kv};
+        let dir =
+            std::env::temp_dir().join(format!("boatramp-dp-msg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the messaging data-plane test dir");
+        let blob_args = boatramp_node::blobs::blob_args_from_serve_config(
+            &crate::config::ServeConfig::default(),
+        );
+        let built = boatramp_node::blobs::build_blobs(&blob_args, &dir, None, None)
+            .await
+            .expect("build the default fs object store (messaging payloads)");
+        let kv = build_kv(KvBackend::Slatedb, &dir, None, KvOpenPolicy::SelfHeal, None)
+            .await
+            .expect("build the default Slatedb KV (messaging indices)");
+        let plane = super::instance_serve::ServedMessagingDataPlane::new(std::sync::Arc::new(
+            LogMessaging::new(built.storage, kv),
+        ));
+        (dir, plane)
+    }
+
+    /// THE tenancy-critical host test (blob): the served blob data plane serves EACH tenant's object
+    /// UNDER its verified tenant with ZERO foreign-tenant bytes — the scoped key-prefix confines every
+    /// read/write to the caller's OWN tenant/site slice. Both tenants write the SAME guest key; each
+    /// reads back ONLY its own object (a single-tenant fixture would be blind to a leak). Unverifiable /
+    /// mismatched / traversal ops are refused fail-closed.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    #[tokio::test]
+    async fn p5_blob_data_plane_server_confines_each_tenant_zero_leak() {
+        use super::instance_serve::{
+            BackendDataPlaneOp, BackendDataPlaneReply, BlobDataPlaneOp, BlobDataPlaneResult,
+        };
+
+        let (dir, server) = build_test_blob_plane("server").await;
+
+        let write =
+            |tenant: &str, key: &str, body: &str| super::instance_serve::BackendDataPlaneCall {
+                authority: HostAuthority::BackendBlob,
+                project: "shop".to_string(),
+                site: "main".to_string(),
+                tenant: tenant.to_string(),
+                op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
+                    key: key.to_string(),
+                    write: true,
+                    body: Some(body.as_bytes().to_vec()),
+                }),
+            };
+        let read = |tenant: &str, key: &str| super::instance_serve::BackendDataPlaneCall {
+            authority: HostAuthority::BackendBlob,
+            project: "shop".to_string(),
+            site: "main".to_string(),
+            tenant: tenant.to_string(),
+            op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
+                key: key.to_string(),
+                write: false,
+                body: None,
+            }),
+        };
+        let object = |reply: BackendDataPlaneReply| -> Vec<u8> {
+            match reply {
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::Object(b)) => b,
+                other => panic!("expected a served object, got {other:?}"),
+            }
+        };
+
+        // Both tenants write the SAME guest key "doc" — into DISJOINT scoped prefixes.
+        assert!(
+            matches!(
+                server.serve(&write("A", "doc", "secretA")).await,
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(7))
+            ),
+            "tenant A's write must land (7 bytes)"
+        );
+        assert!(
+            matches!(
+                server.serve(&write("B", "doc", "secretB")).await,
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(7))
+            ),
+            "tenant B's write must land (7 bytes)"
+        );
+        // Each reads back ONLY its OWN object (zero foreign-tenant bytes — the scoped-key confinement).
+        assert_eq!(
+            object(server.serve(&read("A", "doc")).await),
+            b"secretA".to_vec(),
+            "tenant A must read back ONLY its own object"
+        );
+        assert_eq!(
+            object(server.serve(&read("B", "doc")).await),
+            b"secretB".to_vec(),
+            "tenant B must read back ONLY its own object (zero foreign-tenant bytes)"
+        );
+
+        // Fail-closed: an empty (unverifiable) tenant tag is REFUSED.
+        assert!(
+            matches!(
+                server.serve(&read("", "doc")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "an empty tenant tag must be refused fail-closed"
+        );
+        // Fail-closed: a traversal key is REFUSED (never reached verbatim).
+        assert!(
+            matches!(
+                server.serve(&read("A", "../../etc/passwd")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "a traversal object key must be refused fail-closed"
+        );
+        // Fail-closed: an authority mismatch (a blob op tagged backend.sql) is REFUSED.
+        let mut mismatched = read("A", "doc");
+        mismatched.authority = HostAuthority::BackendSql;
+        assert!(
+            matches!(
+                server.serve(&mismatched).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "a non-backend.blob call must be refused by the blob server (authority mismatch)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THE tenancy-critical host test (messaging): the served messaging data plane serves EACH tenant's
+    /// topic UNDER its verified tenant with ZERO foreign-tenant messages — the scoped topic-prefix
+    /// confines publish + consume to the caller's OWN tenant/site namespace. Both tenants publish to the
+    /// SAME guest topic; each consumes ONLY its own messages. Unverifiable / mismatched / traversal ops
+    /// are refused fail-closed.
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test]
+    async fn p5_messaging_data_plane_server_confines_each_tenant_zero_leak() {
+        use super::instance_serve::{
+            BackendDataPlaneOp, BackendDataPlaneReply, MessagingDataPlaneOp,
+            MessagingDataPlaneResult,
+        };
+
+        let (dir, server) = build_test_messaging_plane("server").await;
+
+        let publish = |tenant: &str, topic: &str, payload: &str| {
+            super::instance_serve::BackendDataPlaneCall {
+                authority: HostAuthority::BackendMessaging,
+                project: "shop".to_string(),
+                site: "main".to_string(),
+                tenant: tenant.to_string(),
+                op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                    topic: topic.to_string(),
+                    publish: true,
+                    payload: Some(payload.as_bytes().to_vec()),
+                }),
+            }
+        };
+        let consume = |tenant: &str, topic: &str| super::instance_serve::BackendDataPlaneCall {
+            authority: HostAuthority::BackendMessaging,
+            project: "shop".to_string(),
+            site: "main".to_string(),
+            tenant: tenant.to_string(),
+            op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                topic: topic.to_string(),
+                publish: false,
+                payload: None,
+            }),
+        };
+        let payloads = |reply: BackendDataPlaneReply| -> Vec<Vec<u8>> {
+            match reply {
+                BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Messages(m)) => m,
+                other => panic!("expected served messages, got {other:?}"),
+            }
+        };
+
+        // Both tenants publish to the SAME guest topic "orders" — into DISJOINT scoped namespaces.
+        assert!(
+            matches!(
+                server.serve(&publish("A", "orders", "secretA")).await,
+                BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1))
+            ),
+            "tenant A's publish must be accepted"
+        );
+        assert!(
+            matches!(
+                server.serve(&publish("B", "orders", "secretB")).await,
+                BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1))
+            ),
+            "tenant B's publish must be accepted"
+        );
+        // Each consumes ONLY its OWN messages (zero foreign-tenant messages — scoped-topic confinement).
+        let a = payloads(server.serve(&consume("A", "orders")).await);
+        assert!(
+            a.contains(&b"secretA".to_vec()) && !a.contains(&b"secretB".to_vec()),
+            "tenant A must consume ONLY its own messages, got: {a:?}"
+        );
+        let b = payloads(server.serve(&consume("B", "orders")).await);
+        assert!(
+            b.contains(&b"secretB".to_vec()) && !b.contains(&b"secretA".to_vec()),
+            "tenant B must consume ONLY its own messages (zero foreign-tenant messages), got: {b:?}"
+        );
+
+        // Fail-closed: empty tenant, traversal topic, authority mismatch.
+        assert!(matches!(
+            server.serve(&consume("", "orders")).await,
+            BackendDataPlaneReply::Refused { .. }
+        ));
+        assert!(matches!(
+            server.serve(&consume("A", "../escape")).await,
+            BackendDataPlaneReply::Refused { .. }
+        ));
+        let mut mismatched = consume("A", "orders");
+        mismatched.authority = HostAuthority::BackendSql;
+        assert!(matches!(
+            server.serve(&mismatched).await,
+            BackendDataPlaneReply::Refused { .. }
+        ));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The MEDIATED relay (blob): a `BackendDataPlaneClient` ↔ `serve_backend_data_plane_link` over a
+    /// real socketpair, server over a `BackendDataPlaneServer::blob`. A relayed write then read serves
+    /// the tenant's OWN object across the link — proving the typed relay + serve loop end-to-end.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_blob_data_plane_relay_round_trip() {
+        use boatramp_server::privsep_link::LinkEndpoint;
+
+        use super::instance_serve::{
+            BackendDataPlaneCall, BackendDataPlaneClient, BackendDataPlaneOp,
+            BackendDataPlaneReply, BackendDataPlaneServer, BlobDataPlaneOp, BlobDataPlaneResult,
+            serve_backend_data_plane_link,
+        };
+
+        let (dir, plane) = build_test_blob_plane("relay").await;
+        let server = BackendDataPlaneServer::default().with_blob(plane);
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let handle = tokio::runtime::Handle::current();
+        let serve = std::thread::spawn(move || {
+            serve_backend_data_plane_link("blobholder", "to-blob", &server_ep, &server, &handle);
+        });
+
+        let client = BackendDataPlaneClient::new("to-blob".to_string(), client_ep);
+        let call = |write: bool, body: Option<Vec<u8>>| BackendDataPlaneCall {
+            authority: HostAuthority::BackendBlob,
+            project: "shop".to_string(),
+            site: "main".to_string(),
+            tenant: "A".to_string(),
+            op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
+                key: "k".to_string(),
+                write,
+                body,
+            }),
+        };
+        assert!(
+            matches!(
+                client.serve(call(true, Some(b"hello".to_vec()))).await,
+                Ok(BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(5)))
+            ),
+            "the relayed write must land over the mediated link"
+        );
+        match client
+            .serve(call(false, None))
+            .await
+            .expect("relay the read")
+        {
+            BackendDataPlaneReply::Blob(BlobDataPlaneResult::Object(b)) => {
+                assert_eq!(
+                    b,
+                    b"hello".to_vec(),
+                    "the relayed read must return the tenant's object"
+                );
+            }
+            other => panic!("expected a served object over the relay, got {other:?}"),
+        }
+        drop(client);
+        let _ = serve.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The MEDIATED relay (messaging): a `BackendDataPlaneClient` ↔ `serve_backend_data_plane_link` over
+    /// a real socketpair, server over a `BackendDataPlaneServer::messaging`. A relayed publish then
+    /// consume serves the tenant's OWN message across the link.
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_messaging_data_plane_relay_round_trip() {
+        use boatramp_server::privsep_link::LinkEndpoint;
+
+        use super::instance_serve::{
+            BackendDataPlaneCall, BackendDataPlaneClient, BackendDataPlaneOp,
+            BackendDataPlaneReply, BackendDataPlaneServer, MessagingDataPlaneOp,
+            MessagingDataPlaneResult, serve_backend_data_plane_link,
+        };
+
+        let (dir, plane) = build_test_messaging_plane("relay").await;
+        let server = BackendDataPlaneServer::default().with_messaging(plane);
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let handle = tokio::runtime::Handle::current();
+        let serve = std::thread::spawn(move || {
+            serve_backend_data_plane_link("msgholder", "to-msg", &server_ep, &server, &handle);
+        });
+
+        let client = BackendDataPlaneClient::new("to-msg".to_string(), client_ep);
+        let call = |publish: bool, payload: Option<Vec<u8>>| BackendDataPlaneCall {
+            authority: HostAuthority::BackendMessaging,
+            project: "shop".to_string(),
+            site: "main".to_string(),
+            tenant: "A".to_string(),
+            op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                topic: "orders".to_string(),
+                publish,
+                payload,
+            }),
+        };
+        assert!(
+            matches!(
+                client.serve(call(true, Some(b"m1".to_vec()))).await,
+                Ok(BackendDataPlaneReply::Messaging(
+                    MessagingDataPlaneResult::Published(1)
+                ))
+            ),
+            "the relayed publish must be accepted over the mediated link"
+        );
+        match client
+            .serve(call(false, None))
+            .await
+            .expect("relay the consume")
+        {
+            BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Messages(m)) => {
+                assert!(
+                    m.contains(&b"m1".to_vec()),
+                    "the relayed consume must return the tenant's message, got {m:?}"
+                );
+            }
+            other => panic!("expected served messages over the relay, got {other:?}"),
+        }
+        drop(client);
+        let _ = serve.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mint a cnf-bound role token + a per-call PoP bound to `(op, method, path, host)` for a data-plane
+    /// host test — the SAME end-principal credential the control mutation + the SQL data plane use.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    #[allow(clippy::too_many_arguments)] // a test helper: signer/holder/role/nonce/now + method/path/host
+    async fn mint_dp_cred(
+        signer: &boatramp_core::cose::LocalSigner,
+        holder: &boatramp_core::cose::LocalSigner,
+        role: boatramp_core::authz::GrantedRole,
+        nonce: u128,
+        now: u64,
+        method: &str,
+        path: &str,
+        host: &str,
+    ) -> (String, String) {
+        use boatramp_core::cose::{
+            AuthorityPopBinding, Claims, KIND_ROLE, Signer, mint_authority_pop, mint_delegatable,
+        };
+        use boatramp_server::privsep_authority::{
+            CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes,
+        };
+        let claims = Claims {
+            roles: vec![role],
+            kind: KIND_ROLE.to_string(),
+            ttl_secs: Some(300),
+            now_unix: now,
+        };
+        let token = mint_delegatable(&claims, &holder.public_key(), signer)
+            .await
+            .expect("mint the role token");
+        let req_bytes = control_mutation_pop_bytes(method, path, host);
+        let binding = AuthorityPopBinding {
+            op: CONTROL_MUTATION_POP_OP,
+            context_token: &token,
+            nonce,
+            request_bytes: &req_bytes,
+        };
+        let pop = mint_authority_pop(&binding, holder, now)
+            .await
+            .expect("mint the PoP");
+        (token, pop)
+    }
+
+    /// Build a raw HTTP/1.1 data-plane request (optionally carrying the end-principal credential headers;
+    /// `None` omits them — the unauthenticated case) with the given body.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    fn dp_request(
+        method: &str,
+        path: &str,
+        host: &str,
+        cred: Option<(&str, u128, &str)>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let (auth, nonce_line, pop_line) = match cred {
+            Some((tok, nonce, pop)) => (
+                format!("authorization: Bearer {tok}\r\n"),
+                format!("boatramp-privsep-nonce: {nonce}\r\n"),
+                format!("boatramp-privsep-pop: {pop}\r\n"),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{nonce_line}{pop_line}Content-Length: \
+             {len}\r\nConnection: close\r\n\r\n",
+            len = body.len()
+        );
+        let mut out = head.into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The full handler path (blob): classify → DEFAULT-DENY authenticate + AUTHORIZE the re-validated
+    /// end principal for `Site·{Read,Write}` on the control-plane-resolved `<project>/<site>` → relay
+    /// over the dedicated link → serve UNDER the verified tenant. The served tenant is bound to the
+    /// verified credential (the PoP binds the request HOST; the principal must PROVE `Site·*` on the
+    /// host→owner), NOT the Host header alone. Covers: two-tenant ZERO-leak (A writes+reads secretA, B
+    /// reads its own), an UNAUTHENTICATED request refused (503), and a FOREIGN-tenant credential refused.
+    #[cfg(all(unix, feature = "handlers", feature = "fs"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_blob_data_plane_handler_authenticates_binds_tenant_and_fails_closed() {
+        use boatramp_core::authz::GrantedRole;
+        use boatramp_core::cose::{LocalSigner, Signer, TokenAlg};
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_core::project::DomainOwner;
+        use boatramp_server::privsep_authority::ContextVerifier;
+        use boatramp_server::privsep_link::LinkEndpoint;
+        use boatramp_storage::FsStorage;
+
+        use super::instance_serve::{
+            BackendDataPlaneClient, BackendDataPlaneServer, NodeDataPlane, NodeServeHandler,
+            NodeServeRouter, SelfHostControlPlane, serve_backend_data_plane_link,
+        };
+
+        let (dir, plane) = build_test_blob_plane("handler").await;
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let now = boatramp_core::time::now_unix();
+        let host_a = "aone.example";
+        let host_b = "btwo.example";
+
+        // The relayer's held backend.kv control plane: two domains → owners with DISTINCT tenant tags.
+        let kv = std::sync::Arc::new(MemoryKv::new());
+        for (host, tag) in [(host_a, "A"), (host_b, "B")] {
+            kv.put(
+                &format!("domain/{host}"),
+                DomainOwner::new("shop", "main")
+                    .with_context(tag)
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed the domain owner");
+        }
+        let store = DeployStore::new(
+            std::sync::Arc::new(FsStorage::new(dir.join("inert-blobs"))),
+            kv.clone(),
+        );
+
+        // Stand up the backend.blob serve loop over the tenant-scoping object store.
+        let server = BackendDataPlaneServer::default().with_blob(plane);
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let handle = tokio::runtime::Handle::current();
+        let serve = std::thread::spawn(move || {
+            serve_backend_data_plane_link("blobholder", "to-blob", &server_ep, &server, &handle);
+        });
+
+        // The relayer: holds backend.kv, routes backend.blob over the dedicated endpoint, has the relay
+        // client + the end-principal verifier (public trust root).
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+            .with_backend_dataplane(BTreeMap::from([(
+                HostAuthority::BackendBlob,
+                "to-blob".to_string(),
+            )]));
+        let relay = BackendDataPlaneClient::new("to-blob".to_string(), client_ep);
+        let handler = NodeServeHandler::new(
+            router,
+            NodeDataPlane::Deploy(store),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
+        )
+        .with_backend_relays(BTreeMap::from([(HostAuthority::BackendBlob, relay)]));
+
+        // POSITIVE (tenant A): write "secretA" then read it back ⇒ 200 + ONLY A's bytes.
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            1,
+            now,
+            "POST",
+            "/_node/blob/write/doc",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "POST",
+                "/_node/blob/write/doc",
+                host_a,
+                Some((&tok, 1, &pop)),
+                b"secretA",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "an authenticated+authorized blob WRITE for tenant A must serve 200, got:\n{resp}"
+        );
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            2,
+            now,
+            "GET",
+            "/_node/blob/read/doc",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/blob/read/doc",
+                host_a,
+                Some((&tok, 2, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretA")
+                && !resp.contains("secretB"),
+            "tenant A must read back ONLY secretA (zero foreign-tenant bytes), got:\n{resp}"
+        );
+
+        // POSITIVE (tenant B — two-tenant ZERO-leak): B writes its own "secretB" under the SAME key, then
+        // reads ⇒ ONLY B's bytes (A's object is NOT reachable — a different scoped prefix).
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            3,
+            now,
+            "POST",
+            "/_node/blob/write/doc",
+            host_b,
+        )
+        .await;
+        let _ = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "POST",
+                "/_node/blob/write/doc",
+                host_b,
+                Some((&tok, 3, &pop)),
+                b"secretB",
+            ),
+        )
+        .await;
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            4,
+            now,
+            "GET",
+            "/_node/blob/read/doc",
+            host_b,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/blob/read/doc",
+                host_b,
+                Some((&tok, 4, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretB")
+                && !resp.contains("secretA"),
+            "tenant B must read back ONLY secretB (zero foreign-tenant bytes), got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (UNAUTHENTICATED): no credential ⇒ 503 default-deny (internal-only surface).
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request("GET", "/_node/blob/read/doc", host_a, None, b""),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "an UNAUTHENTICATED /_node/blob/* request must be REFUSED 503, got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (FOREIGN tenant): a valid credential whose role targets a DIFFERENT site ⇒ 503.
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "other/zone"),
+            5,
+            now,
+            "GET",
+            "/_node/blob/read/doc",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/blob/read/doc",
+                host_a,
+                Some((&tok, 5, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("not authorized"),
+            "a FOREIGN-tenant credential must be REFUSED 503, got:\n{resp}"
+        );
+
+        drop(handler);
+        let _ = serve.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The full handler path (messaging): the messaging analog of the blob handler test — classify →
+    /// authenticate + authorize → relay → serve under the verified tenant. Covers two-tenant ZERO-leak
+    /// (A publishes+consumes secretA, B consumes its own), an UNAUTHENTICATED request refused (503), and
+    /// a FOREIGN-tenant credential refused.
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_messaging_data_plane_handler_authenticates_binds_tenant_and_fails_closed() {
+        use boatramp_core::authz::GrantedRole;
+        use boatramp_core::cose::{LocalSigner, Signer, TokenAlg};
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_core::project::DomainOwner;
+        use boatramp_server::privsep_authority::ContextVerifier;
+        use boatramp_server::privsep_link::LinkEndpoint;
+        use boatramp_storage::FsStorage;
+
+        use super::instance_serve::{
+            BackendDataPlaneClient, BackendDataPlaneServer, NodeDataPlane, NodeServeHandler,
+            NodeServeRouter, SelfHostControlPlane, serve_backend_data_plane_link,
+        };
+
+        let (dir, plane) = build_test_messaging_plane("handler").await;
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let now = boatramp_core::time::now_unix();
+        let host_a = "aone.example";
+        let host_b = "btwo.example";
+
+        let kv = std::sync::Arc::new(MemoryKv::new());
+        for (host, tag) in [(host_a, "A"), (host_b, "B")] {
+            kv.put(
+                &format!("domain/{host}"),
+                DomainOwner::new("shop", "main")
+                    .with_context(tag)
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed the domain owner");
+        }
+        let store = DeployStore::new(
+            std::sync::Arc::new(FsStorage::new(dir.join("inert-blobs"))),
+            kv.clone(),
+        );
+
+        let server = BackendDataPlaneServer::default().with_messaging(plane);
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let handle = tokio::runtime::Handle::current();
+        let serve = std::thread::spawn(move || {
+            serve_backend_data_plane_link("msgholder", "to-msg", &server_ep, &server, &handle);
+        });
+
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+            .with_backend_dataplane(BTreeMap::from([(
+                HostAuthority::BackendMessaging,
+                "to-msg".to_string(),
+            )]));
+        let relay = BackendDataPlaneClient::new("to-msg".to_string(), client_ep);
+        let handler = NodeServeHandler::new(
+            router,
+            NodeDataPlane::Deploy(store),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
+        )
+        .with_backend_relays(BTreeMap::from([(HostAuthority::BackendMessaging, relay)]));
+
+        // POSITIVE (tenant A): publish "secretA" then consume ⇒ ONLY A's message.
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            1,
+            now,
+            "POST",
+            "/_node/messaging/publish/orders",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "POST",
+                "/_node/messaging/publish/orders",
+                host_a,
+                Some((&tok, 1, &pop)),
+                b"secretA",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains("published="),
+            "an authenticated+authorized PUBLISH for tenant A must serve 200, got:\n{resp}"
+        );
+        // Tenant B publishes its own message under the SAME topic (a DISJOINT scoped namespace).
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            2,
+            now,
+            "POST",
+            "/_node/messaging/publish/orders",
+            host_b,
+        )
+        .await;
+        let _ = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "POST",
+                "/_node/messaging/publish/orders",
+                host_b,
+                Some((&tok, 2, &pop)),
+                b"secretB",
+            ),
+        )
+        .await;
+        // Tenant A consumes ⇒ ONLY secretA (zero foreign-tenant messages).
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            3,
+            now,
+            "GET",
+            "/_node/messaging/consume/orders",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/messaging/consume/orders",
+                host_a,
+                Some((&tok, 3, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretA")
+                && !resp.contains("secretB"),
+            "tenant A must consume ONLY secretA (zero foreign-tenant messages), got:\n{resp}"
+        );
+        // Tenant B consumes ⇒ ONLY secretB.
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "shop/main"),
+            4,
+            now,
+            "GET",
+            "/_node/messaging/consume/orders",
+            host_b,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/messaging/consume/orders",
+                host_b,
+                Some((&tok, 4, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200")
+                && resp.contains("secretB")
+                && !resp.contains("secretA"),
+            "tenant B must consume ONLY secretB (zero foreign-tenant messages), got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (UNAUTHENTICATED) ⇒ 503 default-deny.
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request("GET", "/_node/messaging/consume/orders", host_a, None, b""),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "an UNAUTHENTICATED /_node/messaging/* request must be REFUSED 503, got:\n{resp}"
+        );
+
+        // FAIL-CLOSED (FOREIGN tenant) ⇒ 503.
+        let (tok, pop) = mint_dp_cred(
+            &root,
+            &holder,
+            GrantedRole::scoped("publisher", "other/zone"),
+            5,
+            now,
+            "GET",
+            "/_node/messaging/consume/orders",
+            host_a,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &dp_request(
+                "GET",
+                "/_node/messaging/consume/orders",
+                host_a,
+                Some((&tok, 5, &pop)),
+                b"",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("not authorized"),
+            "a FOREIGN-tenant credential must be REFUSED 503, got:\n{resp}"
+        );
+
+        drop(handler);
+        let _ = serve.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

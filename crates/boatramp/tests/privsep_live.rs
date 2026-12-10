@@ -2911,6 +2911,53 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST SQL DATA-PLANE OK");
 }
 
+// =====================================================================================================
+// DEFERRED (owner/Security fork): the served guest BLOB + MESSAGING DATA-PLANE *relay* live gates.
+//
+// The relay MACHINERY is wired + host-tested in `src/privsep.rs`: the multi-authority relay
+// generalization (`backend_relays` map, per-authority routing reconciled with client construction),
+// `ServedBlobDataPlane` + `ServedMessagingDataPlane` (tenant-confined serve, two-tenant zero-leak), the
+// classify/route/op wire types, and the increment-2 caller-auth gate reused VERBATIM — all exercised by
+// `p5_blob_data_plane_*` / `p5_messaging_data_plane_*` + `p5_data_plane_multi_authority_topology_*`.
+//
+// But a single-node composition CANNOT mediate-SPLIT `backend.blob` or `backend.messaging` onto a
+// separate data-holder (the shape the SQL DATA-PLANE gate uses for `backend.sql`), so there is no
+// composition that stands up to prove a blob/messaging relay end-to-end under the sandbox. The reasons
+// are STRUCTURAL and compound:
+//   (a) `MessagingWithoutKvBlobCoResidency` (composition lint): `backend.messaging` has no own store —
+//       it layers on `backend.kv`'s kv-slate + `backend.blob`'s object store, so it MUST co-reside with
+//       BOTH on one instance.
+//   (b) The relayer resolves the request's VERIFIED tenant from its held `backend.kv` control plane, so
+//       the relayer holds `backend.kv`.
+//   (c) The default control-plane KV is single-writer SlateDB (writer-epoch fencing): only ONE instance
+//       may open `<data_dir>/kv-slate` as a writer. So there is exactly ONE `backend.kv` holder.
+//   (d) `compute_backend_dataplane_links` discriminates the relayer from the holder by the `backend.kv`
+//       XOR (the relayer is the kv holder; the holder is the other endpoint).
+// Together: the ONE kv holder is the relayer; messaging (needing kv+blob) must live ON it; and to keep
+// `union == ALL` while splitting blob off the relayer you would need a SECOND kv+blob home → a second
+// kv-slate writer (fenced dead) AND a two-kv-holder link the XOR won't designate. So `backend.sql` is
+// the ONLY data-plane backend splittable on a single node; blob + messaging are always HELD by the
+// kv+blob+messaging co-resident instance, where this increment's handler fail-closes them (mediated-link
+// only: a `NodeRoute::Local` served backend → 503, NEVER an in-process serve).
+//
+// This is a GENUINE design fork for the owner/Security to rule on (NOT decided here). Options:
+//   1. Serve blob + messaging LOCALLY on the co-resident kv+blob+messaging instance (reusing the SAME
+//      increment-2 auth gate + the structural `ServedBlob`/`ServedMessagingDataPlane` confinement built
+//      here), accepting that the "mediated-link only" invariant does not apply to backends whose store
+//      layers on the single kv-slate. (Physically coherent; least cross-repo churn.)
+//   2. Relay the control-plane tenant-resolution READ so a split blob/messaging holder need not hold
+//      `backend.kv` (a new read-relay grammar) — then blob/messaging split like SQL.
+//   3. Give messaging its own index store (not the shared kv-slate) so a second writer is sound, and
+//      change the holder discriminator off the `backend.kv` XOR.
+//
+// Once the owner picks a shape, ADD the two gates here (markers `PRIVSEP NODE SELF-HOST BLOB DATA-PLANE
+// OK` / `... AUTH OK` and `... MESSAGING DATA-PLANE OK` / `... AUTH OK`, mirroring the SQL DATA-PLANE
+// gate: two-tenant shared-keyspace fixture, ZERO foreign-tenant bytes, an UNAUTHENTICATED request
+// refused 503), and bump the `ci.yml` `live gate (privsep)` pass-count + add the marker greps. The
+// EXISTING SQL DATA-PLANE gate already validates the generalized multi-authority relay (the one-authority
+// case) end-to-end under the sandbox, so this increment's relay generalization is live-covered today.
+// =====================================================================================================
+
 /// (C-BLOB) Live gate for the **Phase-5 `backend.blob` SELF-HOST — the OBJECT-STORAGE DATA PLANE on the
 /// lightweight `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core`
 /// holds `backend.blob` AND has a handler data plane configured (`[handlers]`) STANDS UP AND SERVES —
