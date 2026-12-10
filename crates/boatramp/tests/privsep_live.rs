@@ -2912,51 +2912,544 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
 }
 
 // =====================================================================================================
-// DEFERRED (owner/Security fork): the served guest BLOB + MESSAGING DATA-PLANE *relay* live gates.
-//
-// The relay MACHINERY is wired + host-tested in `src/privsep.rs`: the multi-authority relay
-// generalization (`backend_relays` map, per-authority routing reconciled with client construction),
-// `ServedBlobDataPlane` + `ServedMessagingDataPlane` (tenant-confined serve, two-tenant zero-leak), the
-// classify/route/op wire types, and the increment-2 caller-auth gate reused VERBATIM — all exercised by
-// `p5_blob_data_plane_*` / `p5_messaging_data_plane_*` + `p5_data_plane_multi_authority_topology_*`.
-//
-// But a single-node composition CANNOT mediate-SPLIT `backend.blob` or `backend.messaging` onto a
-// separate data-holder (the shape the SQL DATA-PLANE gate uses for `backend.sql`), so there is no
-// composition that stands up to prove a blob/messaging relay end-to-end under the sandbox. The reasons
-// are STRUCTURAL and compound:
-//   (a) `MessagingWithoutKvBlobCoResidency` (composition lint): `backend.messaging` has no own store —
-//       it layers on `backend.kv`'s kv-slate + `backend.blob`'s object store, so it MUST co-reside with
-//       BOTH on one instance.
-//   (b) The relayer resolves the request's VERIFIED tenant from its held `backend.kv` control plane, so
-//       the relayer holds `backend.kv`.
-//   (c) The default control-plane KV is single-writer SlateDB (writer-epoch fencing): only ONE instance
-//       may open `<data_dir>/kv-slate` as a writer. So there is exactly ONE `backend.kv` holder.
-//   (d) `compute_backend_dataplane_links` discriminates the relayer from the holder by the `backend.kv`
-//       XOR (the relayer is the kv holder; the holder is the other endpoint).
-// Together: the ONE kv holder is the relayer; messaging (needing kv+blob) must live ON it; and to keep
-// `union == ALL` while splitting blob off the relayer you would need a SECOND kv+blob home → a second
-// kv-slate writer (fenced dead) AND a two-kv-holder link the XOR won't designate. So `backend.sql` is
-// the ONLY data-plane backend splittable on a single node; blob + messaging are always HELD by the
-// kv+blob+messaging co-resident instance, where this increment's handler fail-closes them (mediated-link
-// only: a `NodeRoute::Local` served backend → 503, NEVER an in-process serve).
-//
-// This is a GENUINE design fork for the owner/Security to rule on (NOT decided here). Options:
-//   1. Serve blob + messaging LOCALLY on the co-resident kv+blob+messaging instance (reusing the SAME
-//      increment-2 auth gate + the structural `ServedBlob`/`ServedMessagingDataPlane` confinement built
-//      here), accepting that the "mediated-link only" invariant does not apply to backends whose store
-//      layers on the single kv-slate. (Physically coherent; least cross-repo churn.)
-//   2. Relay the control-plane tenant-resolution READ so a split blob/messaging holder need not hold
-//      `backend.kv` (a new read-relay grammar) — then blob/messaging split like SQL.
-//   3. Give messaging its own index store (not the shared kv-slate) so a second writer is sound, and
-//      change the holder discriminator off the `backend.kv` XOR.
-//
-// Once the owner picks a shape, ADD the two gates here (markers `PRIVSEP NODE SELF-HOST BLOB DATA-PLANE
-// OK` / `... AUTH OK` and `... MESSAGING DATA-PLANE OK` / `... AUTH OK`, mirroring the SQL DATA-PLANE
-// gate: two-tenant shared-keyspace fixture, ZERO foreign-tenant bytes, an UNAUTHENTICATED request
-// refused 503), and bump the `ci.yml` `live gate (privsep)` pass-count + add the marker greps. The
-// EXISTING SQL DATA-PLANE gate already validates the generalized multi-authority relay (the one-authority
-// case) end-to-end under the sandbox, so this increment's relay generalization is live-covered today.
+// Phase-5 SERVED guest BLOB + MESSAGING DATA-PLANE (fork resolved — HELD → LOCAL serve). The storage
+// grouping forces `backend.kv`+`backend.blob`+`backend.messaging` co-resident on the single `backend.kv`
+// holder, so they are ALWAYS held → served LOCALLY in-process by that data-holder (exactly what the P5-2
+// read plane / P5-3 control mutation already do on the `backend.kv` holder — the isolation boundary is
+// *untrusted edge parser ↛ data-holder*, and a data-holder serving its OWN held backends is NOT a
+// frontend). Only a SPLIT backend (`backend.sql` on its own instance) relays — the SQL DATA-PLANE gate
+// above proves that path + the generalized multi-authority relay. The two gates below prove the LOCAL
+// serve path for blob + messaging end-to-end under the sandbox.
 // =====================================================================================================
+
+/// (C-BLOB-DATAPLANE) Live gate for the **Phase-5 SERVED guest BLOB DATA-PLANE under the sandbox (HELD →
+/// LOCAL serve)**: a `node_serve: node-self-host` composition whose `core` HOLDS `backend.kv` +
+/// `backend.blob` (co-resident, as the storage grouping forces) SERVES `/_node/blob/{write,read}/<key>`
+/// IN-PROCESS — the data-holder serving its OWN held backend (like the P5-2 read plane), NOT a relay. A
+/// guest blob op the public `edge` parser splices inward is classified by `core`, which resolves the
+/// request's VERIFIED tenant from its held `backend.kv` control plane (host→owner, the per-domain tenant
+/// tag) and serves it under that tenant through the per-project `BlobBackends` resolver + a scoped key
+/// prefix (`nodedp-blob/<project>/<site>/<tenant>/<key>`) — ZERO cross-tenant reach.
+///
+/// **TWO-TENANT fixture + ZERO foreign-tenant bytes.** Two `domain/<host>` → owner mappings carry
+/// DISTINCT per-domain tenant tags (`tenant-a.test`→`A`, `tenant-b.test`→`B`, both `shop/main`). Each
+/// tenant WRITES then READS the SAME object key `doc`; `tenant-a.test` must read back ONLY its own bytes
+/// (`blobA`) and NEVER `blobB`, and the mirror for `tenant-b.test` — a single-tenant fixture would be
+/// blind to a leak (memory `tenancy-gate-needs-a-multi-tenant-fixture`). The node serves only AFTER
+/// `core`'s boot object-storage self-validation opened the configured fs store under its `backend.blob`
+/// Landlock/seccomp profile, so a served, tenant-confined response PROVES the blob data plane serves
+/// end-to-end UNDER the sandbox.
+///
+/// **INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6).** Every served op carries a
+/// trust-root-signed, cnf-bound end-principal credential (bearer context token + per-call nonce + PoP),
+/// re-validated by the SAME `authorize_local` chain as the control-plane mutation + the SQL data plane
+/// (`cose::verify` + the per-call PoP bound to the request HOST + method + path + the tightened freshness
+/// bound + anti-replay + revocation + a `rights_for` DEFAULT-DENY `Site·{Read,Write}` decision on the
+/// control-plane-resolved `shop/main`). The gate ALSO asserts an UNAUTHENTICATED request is REFUSED
+/// fail-closed (503, default-deny). The test holds the PRIVATE trust root; `core` gets the PUBLIC half
+/// via `serve.auth_root_public_key`.
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST BLOB DATA-PLANE OK` + `PRIVSEP NODE SELF-HOST BLOB DATA-PLANE AUTH OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose core HOLDS \
+            backend.kv+backend.blob and LOCAL-serves /_node/blob/{write,read}; pre-seeds two per-domain \
+            tenant tags, writes+reads an object per tenant and asserts ZERO foreign-tenant bytes + an \
+            unauthenticated request refused (Linux + `sandbox`); run via --include-ignored in the \
+            `live gate (privsep)` job"]
+fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable,
+    };
+    use boatramp_core::kv::KvOpenPolicy;
+    use boatramp_core::project::DomainOwner;
+    use boatramp_node::backends::{KvBackend, build_kv};
+    use boatramp_server::privsep_authority::{CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes};
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-blob-dataplane-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // The control-plane trust root (test holds the PRIVATE half; core gets the PUBLIC half via
+    // `serve.auth_root_public_key`) + the end principal's holder key. A current-thread runtime drives the
+    // async mints. `mint(nonce, path, host)` binds the PoP to the EXACT (POST, path, host).
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a current-thread runtime for the credential mints");
+    let root = LocalSigner::generate(TokenAlg::Es256);
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mint = |nonce: u128, path: &str, host: &str| -> (String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![GrantedRole::scoped("publisher", "shop/main")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), &root)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("POST", path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        })
+    };
+
+    // Pre-seed the control-plane KV with two `domain/<host>` → owner mappings carrying DISTINCT per-domain
+    // tenant tags, then CLOSE it so the forked node opens it as the sole writer.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime to pre-seed the control-plane KV");
+        rt.block_on(async {
+            let kv = build_kv(
+                KvBackend::Slatedb,
+                &data_dir,
+                None,
+                KvOpenPolicy::SelfHeal,
+                None,
+            )
+            .await
+            .expect("open the control-plane KV to seed domain tenant tags");
+            kv.put(
+                "domain/tenant-a.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("A")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-a.test → shop/main tag A");
+            kv.put(
+                "domain/tenant-b.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("B")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-b.test → shop/main tag B");
+            kv.close().await.expect("close the seeded control-plane KV");
+        });
+    }
+
+    // The SAME known-valid composition the blob/messaging self-validation gates use (`core` holds the 6
+    // crowns + the 4 backends; `edge` parses; `aux`/`ops` close the union), with `[handlers]` armed +
+    // `auth_root_public_key` for the end-principal verifier. `core` HOLDS backend.blob ⇒ it LOCAL-serves
+    // `/_node/blob/*` (held → local; it also runs the boot blob self-validation under the sandbox).
+    let cfg = format!(
+        r#"(
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+    ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+        root_pub = root.public_key().to_hex(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host blob data-plane privsep config");
+
+    let mut root_proc = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut nonce: u128 = 0;
+    // One AUTHENTICATED data-plane POST (a fresh nonce per attempt so a startup-transient retry does not
+    // trip anti-replay). The classifier keys the read/write class on the reserved path, not the method,
+    // so POST serves a read too (empty body).
+    let mut serve = |path: &str, host: &str, body: &str| -> Option<String> {
+        nonce += 1;
+        let (token, pop) = mint(nonce, path, host);
+        try_http_post_body_authed(&addr, path, host, body, &token, nonce, &pop).ok()
+    };
+    // Write tenant-a's object (loop until the node is up — it serves only after core's boot blob
+    // self-validation passed under Landlock).
+    loop {
+        if Instant::now() > deadline {
+            let _ = root_proc.kill();
+            let _ = root_proc.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host blob data-plane node did not serve within 25s");
+        }
+        if let Ok(Some(status)) = root_proc.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host blob data-plane \
+                 composition failed to stand up (core's end-principal verifier could not resolve the \
+                 trust root? a backend.blob Landlock EACCES? sandbox not Enforced?)"
+            );
+        }
+        match serve("/_node/blob/write/doc", "tenant-a.test", "blobA") {
+            Some(resp) if resp.starts_with("HTTP/1.1 200") => break,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    let read_a = serve("/_node/blob/read/doc", "tenant-a.test", "")
+        .expect("read tenant-a's object once the node is up");
+    let _ =
+        serve("/_node/blob/write/doc", "tenant-b.test", "blobB").expect("write tenant-b's object");
+    let read_b =
+        serve("/_node/blob/read/doc", "tenant-b.test", "").expect("read tenant-b's object");
+    // DEFAULT-DENY: an UNAUTHENTICATED read is REFUSED fail-closed (never a served object).
+    let unauth = try_http_post_body(&addr, "/_node/blob/read/doc", "tenant-a.test", "")
+        .expect("issue the unauthenticated blob read");
+
+    let _ = root_proc.kill();
+    let _ = root_proc.wait();
+
+    // ZERO foreign-tenant bytes: tenant-a reads ONLY blobA, tenant-b ONLY blobB — each served locally
+    // in-process under the request's RE-VALIDATED end principal + the tenant resolved from its PoP-bound
+    // host, under the sandbox. The verified-credential tenant keyed the scoped-key fence.
+    assert!(
+        read_a.starts_with("HTTP/1.1 200") && read_a.contains("blobA") && !read_a.contains("blobB"),
+        "tenant-a.test must read back ONLY blobA (zero foreign-tenant bytes), got:\n{read_a}"
+    );
+    assert!(
+        read_b.starts_with("HTTP/1.1 200") && read_b.contains("blobB") && !read_b.contains("blobA"),
+        "tenant-b.test must read back ONLY blobB (zero foreign-tenant bytes), got:\n{read_b}"
+    );
+    assert!(
+        unauth.starts_with("HTTP/1.1 503")
+            && unauth.contains("no end-principal credential")
+            && !unauth.contains("blobA")
+            && !unauth.contains("blobB"),
+        "an UNAUTHENTICATED /_node/blob/* request must be REFUSED fail-closed (503, default-deny), got:\n{unauth}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // The AUTH marker the CI gate greps — reached only after an UNAUTHENTICATED request was REFUSED AND
+    // AUTHENTICATED, end-principal-authorized reads served tenant-confined objects.
+    println!("PRIVSEP NODE SELF-HOST BLOB DATA-PLANE AUTH OK");
+    // The marker the CI gate greps — reached only after the node stood up under the sandbox AND served a
+    // TENANT-CONFINED blob read for each of two tenants LOCALLY in-process with zero cross-tenant leakage.
+    println!("PRIVSEP NODE SELF-HOST BLOB DATA-PLANE OK");
+}
+
+/// (C-MSG-DATAPLANE) Live gate for the **Phase-5 SERVED guest MESSAGING DATA-PLANE under the sandbox
+/// (HELD → LOCAL serve)**: a `node_serve: node-self-host` composition whose `core` HOLDS `backend.kv` +
+/// `backend.blob` + `backend.messaging` (co-resident, as the storage grouping forces) SERVES
+/// `/_node/messaging/{publish,consume}/<topic>` IN-PROCESS — the data-holder serving its OWN held
+/// backend, NOT a relay. `core` resolves the request's VERIFIED tenant from its held control plane and
+/// serves under that tenant through `LogMessaging` over the SAME object store + the node's EXISTING
+/// control-plane KV (no second kv-slate writer), confined to a scoped topic prefix
+/// (`nodedp-msg/<project>/<site>/<tenant>/bus/<topic>`) + the verified tenant stamped as the per-message
+/// `signed_context` — ZERO cross-tenant reach.
+///
+/// **TWO-TENANT fixture + ZERO foreign-tenant messages.** Two `domain/<host>` → owner mappings carry
+/// DISTINCT tenant tags. Each tenant PUBLISHES then CONSUMES the SAME topic `orders`; `tenant-a.test`
+/// must consume ONLY its own message (`msgA`) and NEVER `msgB`, mirror for `tenant-b.test` — disjoint
+/// scoped topic namespaces. The node serves only AFTER `core`'s boot messaging self-validation
+/// constructed the configured bus under its co-resident `backend.kv`+`backend.blob` Landlock/seccomp
+/// profile, so a served, tenant-confined response PROVES the messaging data plane serves under the sandbox.
+///
+/// **INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6).** Same chain as the blob gate
+/// (`cose::verify` + per-call PoP + freshness + anti-replay + revocation + `rights_for` `Site·{Read,Write}`
+/// on `shop/main`); an UNAUTHENTICATED request is REFUSED fail-closed (503).
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE OK` + `PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE AUTH OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose core HOLDS \
+            backend.kv+backend.blob+backend.messaging and LOCAL-serves /_node/messaging/{publish,consume}; \
+            pre-seeds two per-domain tenant tags, publishes+consumes a message per tenant and asserts ZERO \
+            foreign-tenant messages + an unauthenticated request refused (Linux + `sandbox`); run via \
+            --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_messaging_data_plane_serves_end_to_end() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable,
+    };
+    use boatramp_core::kv::KvOpenPolicy;
+    use boatramp_core::project::DomainOwner;
+    use boatramp_node::backends::{KvBackend, build_kv};
+    use boatramp_server::privsep_authority::{CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes};
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-messaging-dataplane-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let handlers_sql_dir = data_dir.join("handlers-sql");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a current-thread runtime for the credential mints");
+    let root = LocalSigner::generate(TokenAlg::Es256);
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mint = |nonce: u128, path: &str, host: &str| -> (String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![GrantedRole::scoped("publisher", "shop/main")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), &root)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("POST", path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        })
+    };
+
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime to pre-seed the control-plane KV");
+        rt.block_on(async {
+            let kv = build_kv(
+                KvBackend::Slatedb,
+                &data_dir,
+                None,
+                KvOpenPolicy::SelfHeal,
+                None,
+            )
+            .await
+            .expect("open the control-plane KV to seed domain tenant tags");
+            kv.put(
+                "domain/tenant-a.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("A")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-a.test → shop/main tag A");
+            kv.put(
+                "domain/tenant-b.test",
+                DomainOwner::new("shop", "main")
+                    .with_context("B")
+                    .to_bytes(),
+            )
+            .await
+            .expect("seed tenant-b.test → shop/main tag B");
+            kv.close().await.expect("close the seeded control-plane KV");
+        });
+    }
+
+    let cfg = format!(
+        r#"(
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+    ),
+    handlers: ( bindings: ( sql: ( dir: "{handlers_sql_dir}" ) ) ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-core"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core"],
+            ),
+        }},
+        links: {{ "to-core": (from: "edge", to: "core", transport: Local, purpose: Relay) }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        handlers_sql_dir = handlers_sql_dir.display(),
+        root_pub = root.public_key().to_hex(),
+    );
+    std::fs::write(&cfg_path, &cfg)
+        .expect("write the self-host messaging data-plane privsep config");
+
+    let mut root_proc = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut nonce: u128 = 0;
+    let mut serve = |path: &str, host: &str, body: &str| -> Option<String> {
+        nonce += 1;
+        let (token, pop) = mint(nonce, path, host);
+        try_http_post_body_authed(&addr, path, host, body, &token, nonce, &pop).ok()
+    };
+    loop {
+        if Instant::now() > deadline {
+            let _ = root_proc.kill();
+            let _ = root_proc.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host messaging data-plane node did not serve within 25s");
+        }
+        if let Ok(Some(status)) = root_proc.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host messaging data-plane \
+                 composition failed to stand up (core's end-principal verifier could not resolve the \
+                 trust root? a backend.messaging/kv/blob Landlock EACCES? sandbox not Enforced?)"
+            );
+        }
+        match serve("/_node/messaging/publish/orders", "tenant-a.test", "msgA") {
+            Some(resp) if resp.starts_with("HTTP/1.1 200") => break,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    let consume_a = serve("/_node/messaging/consume/orders", "tenant-a.test", "")
+        .expect("consume tenant-a's backlog once the node is up");
+    let _ = serve("/_node/messaging/publish/orders", "tenant-b.test", "msgB")
+        .expect("publish tenant-b's message");
+    let consume_b = serve("/_node/messaging/consume/orders", "tenant-b.test", "")
+        .expect("consume tenant-b's backlog");
+    let unauth = try_http_post_body(
+        &addr,
+        "/_node/messaging/consume/orders",
+        "tenant-a.test",
+        "",
+    )
+    .expect("issue the unauthenticated messaging consume");
+
+    let _ = root_proc.kill();
+    let _ = root_proc.wait();
+
+    assert!(
+        consume_a.starts_with("HTTP/1.1 200")
+            && consume_a.contains("msgA")
+            && !consume_a.contains("msgB"),
+        "tenant-a.test must consume ONLY msgA (zero foreign-tenant messages), got:\n{consume_a}"
+    );
+    assert!(
+        consume_b.starts_with("HTTP/1.1 200")
+            && consume_b.contains("msgB")
+            && !consume_b.contains("msgA"),
+        "tenant-b.test must consume ONLY msgB (zero foreign-tenant messages), got:\n{consume_b}"
+    );
+    assert!(
+        unauth.starts_with("HTTP/1.1 503")
+            && unauth.contains("no end-principal credential")
+            && !unauth.contains("msgA")
+            && !unauth.contains("msgB"),
+        "an UNAUTHENTICATED /_node/messaging/* request must be REFUSED fail-closed (503, default-deny), \
+         got:\n{unauth}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    println!("PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE AUTH OK");
+    println!("PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE OK");
+}
 
 /// (C-BLOB) Live gate for the **Phase-5 `backend.blob` SELF-HOST — the OBJECT-STORAGE DATA PLANE on the
 /// lightweight `os-process` substrate**: a `node_serve: node-self-host` composition whose serving `core`

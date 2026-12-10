@@ -5661,22 +5661,30 @@ mod instance_serve {
         let data_plane = build_node_data_plane(label, gate, config).await?;
         // The self-host END-PRINCIPAL verifier (design §4 item 6) — the SINGLE re-validation primitive
         // for EVERY authenticated surface this node serves: `/api/*` control mutations (`control.admin-api`
-        // holder), the served `/_node/*` DATA PLANE (a `backend.*` relayer wired to a data-plane-serve
-        // endpoint — `backend_relay.is_some()`), AND the `/_node/*` NODE-OWN FUNCTIONS (an `exec.wasmtime`
-        // holder). It is built iff the instance serves ONE of those AUTHENTICATED surfaces, and ONLY if a
-        // PUBLIC trust root resolves (compile-enforced missing-verifier refuse: `SelfHostControlPlane`
-        // cannot exist without a `ContextVerifier`, so a serving instance that cannot build one FAILS the
-        // node CLOSED here rather than serving an authenticated surface unverified). An instance that
-        // serves ONLY the unauthenticated P5-2 read plane (a plain `backend.kv` read holder, no data-plane
-        // relay) gets `None` — a safe `GET` read needs no end principal. The trust root is the PUBLIC
-        // `auth_root_public_key` (never a signer key — a split instance holds no crown jewel;
-        // `resolve_trust_root(_, None)` requires the public key). Re-validated EVERY call, default-deny:
-        // an absent/invalid/expired/replayed credential refuses, so every `/_node/*` surface is
-        // INTERNAL-ONLY (only a holder of a valid end-principal credential reaches it).
+        // holder), the served `/_node/*` DATA PLANE — whether RELAYED to a split holder
+        // (`!backend_relays.is_empty()`) OR served LOCALLY for a HELD served backend
+        // (`serves_local_data_plane` — the held → local path, the default for the co-resident
+        // kv+blob+messaging trio), AND the `/_node/*` NODE-OWN FUNCTIONS (an `exec.wasmtime` holder). It
+        // is built iff the instance serves ONE of those AUTHENTICATED surfaces, and ONLY if a PUBLIC trust
+        // root resolves (compile-enforced missing-verifier refuse: `SelfHostControlPlane` cannot exist
+        // without a `ContextVerifier`, so a serving instance that cannot build one FAILS the node CLOSED
+        // here rather than serving an authenticated surface unverified). An instance that serves ONLY the
+        // unauthenticated P5-2 read plane (a plain `backend.kv` read holder, no served data plane) gets
+        // `None` — a safe `GET` read needs no end principal. The trust root is the PUBLIC
+        // `auth_root_public_key`; `resolve_trust_root(_, None)` requires the public key. Re-validated EVERY
+        // call, default-deny: an absent/invalid/expired/replayed credential refuses, so every `/_node/*`
+        // surface is INTERNAL-ONLY (only a holder of a valid end-principal credential reaches it).
         let serves_node_own_functions =
             cfg!(feature = "handlers") && gate.may_materialize(HostAuthority::ExecWasmtime);
+        // A data-holder that HOLDS a served data-plane backend local-serves `/_node/{sql,blob,messaging}/*`
+        // in-process (held → local), which is authenticated — so it MUST build the end-principal verifier.
+        let serves_local_data_plane = HostAuthority::ALL
+            .iter()
+            .copied()
+            .any(|a| super::is_served_data_plane_backend(a) && gate.may_materialize(a));
         let serves_authenticated_surface = gate.may_materialize(HostAuthority::ControlAdminApi)
             || !backend_relays.is_empty()
+            || serves_local_data_plane
             || serves_node_own_functions;
         let control = if serves_authenticated_surface {
             let trust_root = resolve_trust_root(config, None).map_err(|e| {
@@ -5786,11 +5794,147 @@ mod instance_serve {
             None
         };
 
+        // Phase-5 (fork resolved): the LOCAL served guest DATA-PLANE — serve THIS instance's HELD served
+        // backends (`backend.sql`/`backend.blob`/`backend.messaging`) IN-PROCESS (held → local, the
+        // data-holder serving its OWN backend, exactly like the P5-2 read plane / P5-3 mutation on the
+        // `backend.kv` holder). The storage grouping forces kv+blob+messaging co-resident on the single
+        // kv holder, so they are always held → always local-served; only a SPLIT `backend.sql` relays.
+        // Built from `&data_plane` (whose KV the messaging bus reuses — never a 2nd kv-slate writer).
+        #[cfg(feature = "handlers")]
+        let local_data_plane =
+            build_local_served_backends(label, gate, config, &data_plane).await?;
+        #[cfg(not(feature = "handlers"))]
+        let local_data_plane: Option<BackendDataPlaneServer> = None;
+
         let handler = NodeServeHandler::new(router, data_plane, control, control_relay)
-            .with_backend_relays(backend_relays);
+            .with_backend_relays(backend_relays)
+            .with_local_data_plane(local_data_plane);
         #[cfg(feature = "handlers")]
         let handler = handler.with_node_fn_engine(node_fn_engine);
         Ok(BackendHandler::SelfHost(Box::new(handler)))
+    }
+
+    /// Build the LOCAL served guest DATA-PLANE composite server for the backends THIS node-self-host
+    /// instance HOLDS (Phase-5 — held → local-serve). For each served data-plane backend the gate may
+    /// materialize, open its plane through the SAME resolver the monolith + the boot self-validations use
+    /// (SQL via `build_default_sql_backends`; the object store via `build_blobs`; the message bus as
+    /// [`LogMessaging`](boatramp_core::messaging::LogMessaging) over that object store + the node's
+    /// EXISTING control-plane KV). **Reusing the node's KV handle for the messaging index is
+    /// LOAD-BEARING:** a `backend.messaging` holder co-resides `backend.kv`, whose single-writer kv-slate
+    /// is ALREADY open in-process as the control plane — opening a SECOND handle would writer-epoch-fence
+    /// it (the shared-kv pattern the monolith's `build_handler_runtime` uses). `None` if the instance
+    /// holds no served data-plane backend (not a data-holder). Fail-closed: a store-open failure returns
+    /// `Err` → the instance exits → FailNodeClosed (the boot self-validations already proved each opens,
+    /// so a failure here is a real fault); bounded by the same fail-loud 30s timeout.
+    #[cfg(feature = "handlers")]
+    async fn build_local_served_backends(
+        label: &str,
+        gate: &MaterializationGate,
+        config: &ServerConfig,
+        data_plane: &NodeDataPlane,
+    ) -> Result<Option<BackendDataPlaneServer>, String> {
+        use boatramp_core::blob_backends::GlobalBlobBackend;
+        use boatramp_core::messaging::LogMessaging;
+
+        let data_dir = {
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            super::normalized_data_dir(config, &cwd)
+        };
+        let mut server = BackendDataPlaneServer::default();
+
+        if gate.may_materialize(HostAuthority::BackendSql) {
+            let sql_cfg = config
+                .handlers
+                .as_ref()
+                .and_then(|h| h.bindings.sql.clone());
+            let backends = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                boatramp_node::handlers::build_default_sql_backends(
+                    sql_cfg.as_ref(),
+                    &data_dir,
+                    &boatramp_core::env::SystemEnv,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                "node-self-host local data plane: opening the SQL backends under the backend.sql grant \
+                 timed out after 30s — fail-closed"
+                    .to_string()
+            })?
+            .map_err(|e| {
+                format!("opening the SQL backends under the backend.sql grant (local serve): {e}")
+            })?;
+            server = server.with_sql(ServedSqlDataPlane::new(backends));
+        }
+
+        // The object store backs BOTH backend.blob (guest objects) AND backend.messaging (LogMessaging
+        // payloads) — build it once if either is held, via the SAME `build_blobs` the monolith uses.
+        let needs_blob_store = gate.may_materialize(HostAuthority::BackendBlob)
+            || gate.may_materialize(HostAuthority::BackendMessaging);
+        let storage = if needs_blob_store {
+            let serve_cfg = config.serve.clone().unwrap_or_default();
+            let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
+            let built = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                boatramp_node::blobs::build_blobs(&blob_args, &data_dir, None, None),
+            )
+            .await
+            .map_err(|_| {
+                "node-self-host local data plane: opening the object store under the backend.blob grant \
+                 timed out after 30s — fail-closed"
+                    .to_string()
+            })?
+            .map_err(|e| {
+                format!("opening the object store under the backend.blob grant (local serve): {e}")
+            })?;
+            Some(built.storage)
+        } else {
+            None
+        };
+
+        if gate.may_materialize(HostAuthority::BackendBlob) {
+            let storage = storage
+                .clone()
+                .expect("the object store is built when backend.blob is held");
+            server = server.with_blob(ServedBlobDataPlane::new(Arc::new(GlobalBlobBackend::new(
+                storage,
+            ))));
+        }
+
+        if gate.may_materialize(HostAuthority::BackendMessaging) {
+            let storage = storage
+                .clone()
+                .expect("the object store is built when backend.messaging is held");
+            // REUSE the node's control-plane KV handle for the messaging index — NEVER a second kv-slate
+            // writer in-process (the writer-epoch fence would kill one). A messaging holder co-resides
+            // backend.kv (the MessagingWithoutKvBlobCoResidency lint), so the control plane IS present.
+            let NodeDataPlane::Deploy(store) = data_plane else {
+                return Err(format!(
+                    "node-self-host local messaging serve ({label}): backend.messaging held but no \
+                     backend.kv control plane to layer the message bus on (the \
+                     MessagingWithoutKvBlobCoResidency lint should preclude this) — fail-closed"
+                ));
+            };
+            let kv = store.kv().clone();
+            server = server.with_messaging(ServedMessagingDataPlane::new(Arc::new(
+                LogMessaging::new(storage, kv),
+            )));
+        }
+
+        if server.serves_any() {
+            tracing::info!(
+                instance = %label,
+                sql = gate.may_materialize(HostAuthority::BackendSql),
+                blob = gate.may_materialize(HostAuthority::BackendBlob),
+                messaging = gate.may_materialize(HostAuthority::BackendMessaging),
+                "[privsep] node-self-host: LOCAL served data plane built for the held backend(s) — a \
+                 /_node/* data-plane request for a held backend serves in-process under the end-principal \
+                 auth gate + structural tenant confinement (held → local; split → relay)"
+            );
+            Ok(Some(server))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Serve the P5-4 CONTROL-AUTHORIZE grammar for a SPLIT `control.admin-api` instance on each
@@ -7236,6 +7380,19 @@ mod instance_serve {
             false
         }
 
+        /// Does this holder serve the given `authority`'s data plane? (Used by the LOCAL-serve route
+        /// decision — a HELD served backend is served in-process iff its plane was built here.)
+        pub(super) fn serves(&self, authority: HostAuthority) -> bool {
+            match authority {
+                HostAuthority::BackendSql => self.sql.is_some(),
+                #[cfg(feature = "handlers")]
+                HostAuthority::BackendBlob => self.blob.is_some(),
+                #[cfg(feature = "handlers")]
+                HostAuthority::BackendMessaging => self.messaging.is_some(),
+                _ => false,
+            }
+        }
+
         /// Serve one received [`BackendDataPlaneCall`] against the held data plane (dispatch on the
         /// call's `authority`). A call whose authority this holder does not provide — or any non-served
         /// authority — is refused fail-closed (never a cross-authority serve).
@@ -7778,6 +7935,16 @@ mod instance_serve {
         /// relayer NEVER holds the served backend in-process — the mediated-link invariant). Several
         /// authorities served by ONE holder over ONE link share ONE client (cheaply `Clone`d).
         backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
+        /// The Phase-5 SERVED guest DATA-PLANE composite server for the backends THIS instance HOLDS —
+        /// `Some` iff a data-holder (built at stand-up by [`build_self_host_backend_handler`] for each
+        /// held served backend: `backend.sql`/`backend.blob`/`backend.messaging`). A served data-plane
+        /// request whose surface routes to [`NodeRoute::Local`] is served through THIS server in-process
+        /// (the data-holder serving its OWN held backend, like the P5-2 read plane), under the SAME
+        /// end-principal auth gate + structural tenant confinement as the relay path. The storage grouping
+        /// forces `kv`+`blob`+`messaging` co-resident on the single `backend.kv` holder, so they are
+        /// ALWAYS held → always local-served; only a SPLIT `backend.sql` relays. Its ABSENCE fail-closes a
+        /// held served-backend request (defensive — a data-holder always builds it).
+        local_data_plane: Option<BackendDataPlaneServer>,
     }
 
     impl NodeServeHandler {
@@ -7802,7 +7969,20 @@ mod instance_serve {
                 #[cfg(feature = "handlers")]
                 node_fn_engine: None,
                 backend_relays: BTreeMap::new(),
+                local_data_plane: None,
             }
+        }
+
+        /// Attach the Phase-5 SERVED guest DATA-PLANE composite server for the backends THIS instance
+        /// HOLDS (`Some` iff a data-holder). A held served-backend request then serves LOCALLY through it;
+        /// absent, a held served-backend request fail-closes.
+        #[must_use]
+        pub(super) fn with_local_data_plane(
+            mut self,
+            server: Option<BackendDataPlaneServer>,
+        ) -> Self {
+            self.local_data_plane = server;
+            self
         }
 
         /// Attach the Phase-5 SERVED guest DATA-PLANE relay client MAP (one entry per served data-plane
@@ -7870,13 +8050,20 @@ mod instance_serve {
         /// tenant is bound to a RE-VALIDATED end-principal credential, not the attacker-controlled `Host`
         /// alone. The steps:
         ///
-        /// 1. **MEDIATED LINK ONLY.** Route the served backend surface. It MUST be
-        ///    [`NodeRoute::RelayBackend`] over the dedicated data-plane-serve link that matches this
-        ///    handler's [`backend_relays`](Self::backend_relays) client FOR THAT AUTHORITY — a
-        ///    HELD-in-process backend ([`NodeRoute::Local`]), a non-matching link, a missing relay client
-        ///    for the authority, or a [`NodeRoute::Refuse`] all FAIL CLOSED (the relayer NEVER holds the
-        ///    served backend in-process; the relay is over the dedicated verified endpoint, never a raw
-        ///    splice).
+        /// 1. **ROUTE: local-serve a HELD backend, relay a SPLIT one.** Route the served backend surface.
+        ///    privsep's isolation boundary is *untrusted edge parser ↛ data-holder*; a data-holder serving
+        ///    its OWN HELD backends in-process is exactly what the P5-2 read plane + the P5-3 control
+        ///    mutation already do on the `backend.kv` holder — it is NOT a frontend holding a backend.
+        ///    - [`NodeRoute::Local`] for a served data-plane backend ⇒ serve LOCALLY in-process via this
+        ///      handler's held composite [`local_data_plane`](Self::local_data_plane) server (the storage
+        ///      grouping forces `kv`+`blob`+`messaging` co-resident on the single `backend.kv` holder, so
+        ///      they are ALWAYS held → always local-served). Held but no local plane ⇒ 503 (defensive).
+        ///    - [`NodeRoute::RelayBackend`] for a SPLIT backend (e.g. `backend.sql` on its own instance) ⇒
+        ///      RELAY over the dedicated data-plane-serve link that matches this handler's
+        ///      [`backend_relays`](Self::backend_relays) client FOR THAT AUTHORITY (a non-matching link /
+        ///      missing client fails closed; the relayer NEVER holds the split backend in-process — the
+        ///      mediated-link invariant, over the dedicated verified endpoint, never a raw splice).
+        ///    - A [`NodeRoute::Refuse`] (neither held nor reachable) ⇒ 503.
         /// 2. **DEFAULT-DENY AUTHENTICATION (requirement #1).** The request MUST present a signed
         ///    end-principal credential (bearer `AuthorityContext` + per-call nonce + PoP). An ABSENT
         ///    credential ⇒ 503 (so an unauthenticated external request is refused — the surface is
@@ -7897,12 +8084,13 @@ mod instance_serve {
         ///    assertion. Any failure ⇒ 503 BEFORE any relay. (The CROSS-INSTANCE relayed authorize for a
         ///    relayer that does NOT hold `backend.kv` locally is the flagged follow-on — this increment
         ///    authorizes on the `backend.kv` relayer, which holds the verifier + policy + revocation.)
-        /// 5. **RELAY.** Forward the typed [`BackendDataPlaneCall`] (the verified tenant + the
-        ///    authority-specific op built from the reserved path + the body) over the dedicated link; the
-        ///    holder serves it UNDER that tenant with ZERO cross-tenant reach (tenant-qualified DB + RLS
-        ///    GUC + AST predicate for SQL; a scoped key-prefix for blob; a scoped topic-prefix +
-        ///    host-stamped `signed_context` for messaging) and answers a bounded reply. A served variant
-        ///    ⇒ the rendered response; `Refused` / a transport error ⇒ a hard 503.
+        /// 5. **SERVE.** Build the typed [`BackendDataPlaneCall`] (the verified tenant + the
+        ///    authority-specific op from the reserved path + the body), then — LOCAL: serve it against the
+        ///    held composite server in-process; RELAY: forward it over the dedicated link to the split
+        ///    holder. EITHER way it serves UNDER the verified tenant with ZERO cross-tenant reach
+        ///    (tenant-qualified DB + RLS GUC + AST predicate for SQL; a scoped key-prefix for blob; a
+        ///    scoped topic-prefix + host-stamped `signed_context` for messaging) and answers a bounded
+        ///    reply. A served variant ⇒ the rendered response; `Refused` / a transport error ⇒ a hard 503.
         async fn serve_backend_data_plane(
             &self,
             route: BackendDataPlaneRoute,
@@ -7917,43 +8105,71 @@ mod instance_serve {
                 HostAuthority::BackendMessaging => "messaging data plane",
                 _ => "backend data plane",
             };
-            // (1) MEDIATED LINK ONLY — the surface must relay over the dedicated data-plane-serve link.
+            // The serve target decided at step 1, carried (CLONED client for relay) past the auth awaits.
+            enum Serve {
+                Local,
+                Relay(BackendDataPlaneClient),
+            }
+            // (1) ROUTE: a HELD served backend → LOCAL serve (the data-holder serves its OWN backend
+            // in-process, like the P5-2 read plane / P5-3 mutation); a SPLIT one → RELAY over the
+            // dedicated client. The storage grouping forces kv+blob+messaging co-resident on the single
+            // kv holder, so they are ALWAYS held → always local; backend.sql on its own instance relays.
             let node_route = self.router.route(surface);
-            let link = match &node_route {
+            // `Serve::Relay` carries a CLONED client (cheap — the link is `Arc`-shared) so no borrow of
+            // `self` is held across the auth awaits.
+            let serve = match &node_route {
+                NodeRoute::Local(authority) if super::is_served_data_plane_backend(*authority) => {
+                    // HELD ⇒ local-serve iff this instance built a local plane for it (it does, for a
+                    // data-holder — `build_self_host_backend_handler`). Absent ⇒ fail closed (defensive).
+                    if self
+                        .local_data_plane
+                        .as_ref()
+                        .is_some_and(|s| s.serves(surface))
+                    {
+                        Serve::Local
+                    } else {
+                        tracing::warn!(%host, surface = %surface.tag(), "[privsep] node-self-host data plane: held served backend with no local served plane — refusing fail-closed");
+                        return fail_closed_response(&format!(
+                            "{surface_name} refused: this instance holds {} but built no local served \
+                             data plane for it — fail-closed",
+                            surface.tag()
+                        ));
+                    }
+                }
                 NodeRoute::RelayBackend { authority, link } if authority.is_backend() => {
-                    link.clone()
+                    // SPLIT ⇒ relay over the dedicated client FOR THIS AUTHORITY (keyed on `surface` — the
+                    // SAME `derive_node_backend_dataplane_endpoints` the router routes on, so the routed
+                    // link and the matched client's link cannot diverge). A missing/mismatched client
+                    // fails closed (the relayer NEVER holds the split backend in-process).
+                    match self
+                        .backend_relays
+                        .get(&surface)
+                        .filter(|r| r.link_name() == link)
+                    {
+                        Some(relay) => Serve::Relay(relay.clone()),
+                        None => {
+                            tracing::warn!(%host, %link, surface = %surface.tag(), "[privsep] node-self-host data plane: no relay client for the routed grammar-endpoint link/authority — refusing fail-closed");
+                            return fail_closed_response(&format!(
+                                "{surface_name} refused: the surface routes to a data-plane-serve endpoint \
+                                 but this instance has no relay client wired to that link for this \
+                                 authority — fail-closed"
+                            ));
+                        }
+                    }
                 }
                 other => {
                     tracing::info!(
                         surface = %surface.tag(), route = ?other, %host,
-                        "[privsep] node-self-host {surface_name}: surface not relayed over a dedicated \
-                         data-plane-serve endpoint — refusing fail-closed (a HELD-in-process backend, a \
-                         splice-only reach, or an unreachable holder; the relayer must NOT hold the \
-                         served backend in-process)"
+                        "[privsep] node-self-host {surface_name}: surface neither held (local-serve) nor \
+                         reachable over a dedicated data-plane-serve endpoint (relay) — refusing fail-closed"
                     );
                     return fail_closed_response(&format!(
-                        "{surface_name} refused: the {} surface does not route to a dedicated \
-                         data-plane-serve endpoint ({:?}) — the relayer must relay over a mediated link, \
-                         never hold the served backend in-process",
+                        "{surface_name} refused: the {} surface is neither held locally nor reachable \
+                         over a dedicated data-plane-serve endpoint ({:?}) — fail-closed",
                         surface.tag(),
                         other
                     ));
                 }
-            };
-            // The dedicated relay client FOR THIS AUTHORITY must be present AND wired to THIS routed link.
-            // (Keyed on `surface` — the SAME `derive_node_backend_dataplane_endpoints` the router routes
-            // on — so the routed link and the matched client's link cannot diverge; a missing client for
-            // the authority fails closed, the relayer NEVER holding the backend in-process.)
-            let Some(relay) = self
-                .backend_relays
-                .get(&surface)
-                .filter(|r| r.link_name() == link)
-            else {
-                tracing::warn!(%host, %link, surface = %surface.tag(), "[privsep] node-self-host data plane: no relay client for the routed grammar-endpoint link/authority — refusing fail-closed");
-                return fail_closed_response(&format!(
-                    "{surface_name} refused: the surface routes to a data-plane-serve endpoint but this \
-                     instance has no relay client wired to that link for this authority — fail-closed"
-                ));
             };
 
             // (2) DEFAULT-DENY AUTHENTICATION (requirement #1): a served `/_node/*` data-plane op MUST
@@ -8081,38 +8297,46 @@ mod instance_serve {
                 tenant: owner.context.clone().unwrap_or_default(),
                 op,
             };
-            match relay.serve(call).await {
-                Ok(reply) => {
-                    match &reply {
-                        BackendDataPlaneReply::Refused { .. } => {}
-                        _ => tracing::info!(
-                            %host, surface = %surface.tag(), project = %owner.project, site = %owner.site, principal = %principal_label,
-                            "[privsep] node-self-host data plane SERVED: the holder served the op under \
-                             the verified tenant over the mediated link (tenant-confined), for an \
-                             authorized end principal"
-                        ),
-                    }
-                    match reply {
-                        BackendDataPlaneReply::Sql(result) => render_sql_data_plane_result(&result),
-                        BackendDataPlaneReply::Blob(result) => {
-                            render_blob_data_plane_result(&result)
-                        }
-                        BackendDataPlaneReply::Messaging(result) => {
-                            render_messaging_data_plane_result(&result)
-                        }
-                        BackendDataPlaneReply::Refused { reason } => {
-                            tracing::warn!(%host, surface = %surface.tag(), %reason, "[privsep] node-self-host data plane: the holder refused fail-closed");
-                            fail_closed_response(&format!(
-                                "{surface_name} refused by the backend holder: {reason}"
-                            ))
-                        }
-                    }
+            // LOCAL ⇒ serve against the held composite server in-process; RELAY ⇒ forward over the
+            // dedicated link. Both answer a bounded tenant-confined reply (or a fail-closed refusal); a
+            // relay transport error is itself a hard 503.
+            let reply = match serve {
+                Serve::Local => {
+                    self.local_data_plane
+                        .as_ref()
+                        .expect("step 1 confirmed a local served plane for this surface")
+                        .serve(&call)
+                        .await
                 }
-                Err(why) => {
-                    tracing::warn!(%host, surface = %surface.tag(), reason = %why, "[privsep] node-self-host data plane: the relay failed (unreachable/stalled holder / transport) — fail-closed");
+                Serve::Relay(relay) => match relay.serve(call).await {
+                    Ok(reply) => reply,
+                    Err(why) => {
+                        tracing::warn!(%host, surface = %surface.tag(), reason = %why, "[privsep] node-self-host data plane: the relay failed (unreachable/stalled holder / transport) — fail-closed");
+                        return fail_closed_response(&format!(
+                            "{surface_name} refused: the data-plane relay to the backend holder failed \
+                             (an unreachable or unresponsive holder — fail-closed): {why}"
+                        ));
+                    }
+                },
+            };
+            match &reply {
+                BackendDataPlaneReply::Refused { .. } => {}
+                _ => tracing::info!(
+                    %host, surface = %surface.tag(), project = %owner.project, site = %owner.site, principal = %principal_label,
+                    "[privsep] node-self-host data plane SERVED: served the op under the verified tenant \
+                     (tenant-confined), for an authorized end principal"
+                ),
+            }
+            match reply {
+                BackendDataPlaneReply::Sql(result) => render_sql_data_plane_result(&result),
+                BackendDataPlaneReply::Blob(result) => render_blob_data_plane_result(&result),
+                BackendDataPlaneReply::Messaging(result) => {
+                    render_messaging_data_plane_result(&result)
+                }
+                BackendDataPlaneReply::Refused { reason } => {
+                    tracing::warn!(%host, surface = %surface.tag(), %reason, "[privsep] node-self-host data plane: the holder refused fail-closed");
                     fail_closed_response(&format!(
-                        "{surface_name} refused: the data-plane relay to the backend holder failed (an \
-                         unreachable or unresponsive holder — fail-closed): {why}"
+                        "{surface_name} refused by the backend holder: {reason}"
                     ))
                 }
             }
@@ -13686,10 +13910,11 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         out
     }
 
-    /// The full handler path (blob): classify → DEFAULT-DENY authenticate + AUTHORIZE the re-validated
-    /// end principal for `Site·{Read,Write}` on the control-plane-resolved `<project>/<site>` → relay
-    /// over the dedicated link → serve UNDER the verified tenant. The served tenant is bound to the
-    /// verified credential (the PoP binds the request HOST; the principal must PROVE `Site·*` on the
+    /// The full handler path (blob), LOCAL-serve (held → local): classify → DEFAULT-DENY authenticate +
+    /// AUTHORIZE the re-validated end principal for `Site·{Read,Write}` on the control-plane-resolved
+    /// `<project>/<site>` → serve IN-PROCESS against the HELD composite server UNDER the verified tenant
+    /// (the data-holder serving its OWN backend, like the P5-2 read plane). The served tenant is bound to
+    /// the verified credential (the PoP binds the request HOST; the principal must PROVE `Site·*` on the
     /// host→owner), NOT the Host header alone. Covers: two-tenant ZERO-leak (A writes+reads secretA, B
     /// reads its own), an UNAUTHENTICATED request refused (503), and a FOREIGN-tenant credential refused.
     #[cfg(all(unix, feature = "handlers", feature = "fs"))]
@@ -13701,12 +13926,11 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         use boatramp_core::kv::{KvStore, MemoryKv};
         use boatramp_core::project::DomainOwner;
         use boatramp_server::privsep_authority::ContextVerifier;
-        use boatramp_server::privsep_link::LinkEndpoint;
         use boatramp_storage::FsStorage;
 
         use super::instance_serve::{
-            BackendDataPlaneClient, BackendDataPlaneServer, NodeDataPlane, NodeServeHandler,
-            NodeServeRouter, SelfHostControlPlane, serve_backend_data_plane_link,
+            BackendDataPlaneServer, NodeDataPlane, NodeServeHandler, NodeServeRouter,
+            SelfHostControlPlane,
         };
 
         let (dir, plane) = build_test_blob_plane("handler").await;
@@ -13716,7 +13940,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         let host_a = "aone.example";
         let host_b = "btwo.example";
 
-        // The relayer's held backend.kv control plane: two domains → owners with DISTINCT tenant tags.
+        // The data-holder's held backend.kv control plane: two domains → owners with DISTINCT tenant tags.
         let kv = std::sync::Arc::new(MemoryKv::new());
         for (host, tag) in [(host_a, "A"), (host_b, "B")] {
             kv.put(
@@ -13733,23 +13957,11 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             kv.clone(),
         );
 
-        // Stand up the backend.blob serve loop over the tenant-scoping object store.
-        let server = BackendDataPlaneServer::default().with_blob(plane);
-        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
-        let handle = tokio::runtime::Handle::current();
-        let serve = std::thread::spawn(move || {
-            serve_backend_data_plane_link("blobholder", "to-blob", &server_ep, &server, &handle);
-        });
-
-        // The relayer: holds backend.kv, routes backend.blob over the dedicated endpoint, has the relay
-        // client + the end-principal verifier (public trust root).
-        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
-        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
-            .with_backend_dataplane(BTreeMap::from([(
-                HostAuthority::BackendBlob,
-                "to-blob".to_string(),
-            )]));
-        let relay = BackendDataPlaneClient::new("to-blob".to_string(), client_ep);
+        // The data-holder HOLDS backend.kv + backend.blob → backend.blob routes LOCAL and serves
+        // in-process through the held composite server (held → local; NO relay client / split holder).
+        let gate =
+            MaterializationGate::new(&[HostAuthority::BackendKv, HostAuthority::BackendBlob]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let handler = NodeServeHandler::new(
             router,
             NodeDataPlane::Deploy(store),
@@ -13758,7 +13970,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             ))),
             None,
         )
-        .with_backend_relays(BTreeMap::from([(HostAuthority::BackendBlob, relay)]));
+        .with_local_data_plane(Some(BackendDataPlaneServer::default().with_blob(plane)));
 
         // POSITIVE (tenant A): write "secretA" then read it back ⇒ 200 + ONLY A's bytes.
         let (tok, pop) = mint_dp_cred(
@@ -13909,14 +14121,16 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
 
         drop(handler);
-        let _ = serve.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The full handler path (messaging): the messaging analog of the blob handler test — classify →
-    /// authenticate + authorize → relay → serve under the verified tenant. Covers two-tenant ZERO-leak
-    /// (A publishes+consumes secretA, B consumes its own), an UNAUTHENTICATED request refused (503), and
-    /// a FOREIGN-tenant credential refused.
+    /// The full handler path (messaging), LOCAL-serve (held → local): the messaging analog of the blob
+    /// handler test — classify → authenticate + authorize → serve IN-PROCESS against the HELD composite
+    /// server under the verified tenant. Covers two-tenant ZERO-leak (A publishes+consumes secretA, B
+    /// consumes its own), an UNAUTHENTICATED request refused (503), and a FOREIGN-tenant credential
+    /// refused. (The test's held messaging plane opens its OWN Slatedb index + a `MemoryKv` control
+    /// plane, so there is no intra-process kv-slate conflict here; reusing the node's KV is a stand-up
+    /// detail validated by the live gate.)
     #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p5_messaging_data_plane_handler_authenticates_binds_tenant_and_fails_closed() {
@@ -13926,12 +14140,11 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         use boatramp_core::kv::{KvStore, MemoryKv};
         use boatramp_core::project::DomainOwner;
         use boatramp_server::privsep_authority::ContextVerifier;
-        use boatramp_server::privsep_link::LinkEndpoint;
         use boatramp_storage::FsStorage;
 
         use super::instance_serve::{
-            BackendDataPlaneClient, BackendDataPlaneServer, NodeDataPlane, NodeServeHandler,
-            NodeServeRouter, SelfHostControlPlane, serve_backend_data_plane_link,
+            BackendDataPlaneServer, NodeDataPlane, NodeServeHandler, NodeServeRouter,
+            SelfHostControlPlane,
         };
 
         let (dir, plane) = build_test_messaging_plane("handler").await;
@@ -13957,20 +14170,14 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             kv.clone(),
         );
 
-        let server = BackendDataPlaneServer::default().with_messaging(plane);
-        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
-        let handle = tokio::runtime::Handle::current();
-        let serve = std::thread::spawn(move || {
-            serve_backend_data_plane_link("msgholder", "to-msg", &server_ep, &server, &handle);
-        });
-
-        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
-        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
-            .with_backend_dataplane(BTreeMap::from([(
-                HostAuthority::BackendMessaging,
-                "to-msg".to_string(),
-            )]));
-        let relay = BackendDataPlaneClient::new("to-msg".to_string(), client_ep);
+        // The data-holder HOLDS backend.kv + backend.blob + backend.messaging → backend.messaging routes
+        // LOCAL and serves in-process through the held composite server (held → local; no relay/split).
+        let gate = MaterializationGate::new(&[
+            HostAuthority::BackendKv,
+            HostAuthority::BackendBlob,
+            HostAuthority::BackendMessaging,
+        ]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let handler = NodeServeHandler::new(
             router,
             NodeDataPlane::Deploy(store),
@@ -13979,7 +14186,9 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             ))),
             None,
         )
-        .with_backend_relays(BTreeMap::from([(HostAuthority::BackendMessaging, relay)]));
+        .with_local_data_plane(Some(
+            BackendDataPlaneServer::default().with_messaging(plane),
+        ));
 
         // POSITIVE (tenant A): publish "secretA" then consume ⇒ ONLY A's message.
         let (tok, pop) = mint_dp_cred(
@@ -14130,7 +14339,6 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
 
         drop(handler);
-        let _ = serve.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
