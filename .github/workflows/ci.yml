@@ -2305,12 +2305,11 @@ jobs:
       - name: "privsep live gate (2-instance composition + signer-key unlock + frontend inversion: socketpair link + SCM_RIGHTS splice + per-instance Enforced sandbox + sealer→signer unseal + least-authority frontend; end-to-end 200)"
         run: |
           set -eo pipefail
-          # --test-threads=1: serialize the gates so only ONE `boatramp __root` binds its serve.addr at a
-          # time. Each gate picks a free port (bind :0 → drop → the forked root re-binds) — under parallel
-          # gates on the shared pool that pick-then-rebind races, and a failing gate leaks its __root
-          # (Child drop doesn't kill), cascading into mass EADDRINUSE. Serial binding removes the
-          # self-contention (the fork_root_tolerating_port_race retry remains the cross-job backstop);
-          # slower but reliable (reliability-under-shared-stress: worse-perf is OK, a flake is not).
+          # --test-threads=1 is a CONSERVATIVE belt-and-suspenders. The real port-race fix is in the gate
+          # harness: each gate now binds serve.addr=:0 so the ROOT binds an OS-assigned ephemeral port
+          # ATOMICALLY (no free_port() pick-then-rebind gap a concurrent binder could win → no EADDRINUSE,
+          # under any contention), reading the bound port back from the root's log. Serial execution is no
+          # longer required for correctness; kept for now (slower but quiet) and removable once green.
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp \
             --features sandbox --test privsep_live -- --include-ignored --nocapture --test-threads=1 2>&1 | tee privsep-live.log
           grep -qE 'test result: ok\. 26 passed' privsep-live.log \

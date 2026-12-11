@@ -36,79 +36,97 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Fork `boatramp __root` on `cfg_path` (which binds `serve.addr = "127.0.0.1:<port>"`), TOLERATING the
-/// [`free_port`] pick-then-rebind race under cargo's parallel gates + shared-pool-host contention:
-/// `free_port` picks an ephemeral port and drops its listener, then the forked root RE-binds it — so a
-/// concurrent gate (or a concurrent privsep-live job on the same host) can grab that port in between and
-/// the root exits fast with `binding 127.0.0.1:<port> …: Address in use (os error 98)`. On THAT bind
-/// race this re-picks a fresh [`free_port`], rewrites the serve.addr port in `cfg_path`, and re-forks —
-/// up to 5 attempts with a short backoff. This follows the reliability-under-shared-stress rule: TOLERATE
-/// the contention (retry), never isolate / reduce parallelism.
+/// Fork `boatramp __root` on `cfg_path`, ELIMINATING the [`free_port`] pick-then-rebind race entirely:
+/// rewrite `serve.addr` to `"127.0.0.1:0"` so the ROOT binds an OS-assigned ephemeral port ATOMICALLY —
+/// the kernel hands out a guaranteed-free port with NO gap a concurrent gate / job / leaked listener
+/// could win, so `binding 127.0.0.1:<port> …: Address in use (os error 98)` cannot happen, under ANY
+/// contention. The actually-bound port is read back from the root's own
+/// `bound public listener for instance … at 127.0.0.1:<port>` log line. `picked_port` is ONLY the
+/// serve.addr token to rewrite (the caller's `free_port()` value); its specific value is never bound.
 ///
-/// Returns the stood-up child + the port it ACTUALLY bound — build `127.0.0.1:{port}` from the RETURN,
-/// since a retry changes it. "Stood up" is the POSITIVE signal that `serve.addr` is bound + listening (a
-/// loopback `connect` succeeds); the root's stderr is captured to `stderr_path` so callers can read it
-/// for their assertions / a failure dump. A root that exits for a NON-port reason (a sandbox EPERM, a
-/// bad composition, …) is returned AS-IS, so the caller's own early-exit check surfaces the real fault
-/// with its gate-specific message. The serve.addr rewrite targets the QUOTED token `"127.0.0.1:<port>"`,
+/// This is the reliability-under-shared-stress rule taken to its conclusion: rather than TOLERATE the
+/// race with retries (which still lose under severe contention and churn the port space), REMOVE it.
+///
+/// Returns the stood-up child + the port it ACTUALLY bound — build `127.0.0.1:{port}` from the RETURN.
+/// "Stood up" is the POSITIVE signal that serve.addr is bound + listening (a loopback `connect`
+/// succeeds); the root's stderr is captured to `stderr_path` for the caller's assertions / failure dump.
+/// A root that exits early for a NON-port reason (a sandbox EPERM, a bad composition, …) is returned
+/// AS-IS with port 0, so the caller's own early-exit `try_wait` check surfaces the real fault with its
+/// gate-specific message. The serve.addr rewrite targets the QUOTED token `"127.0.0.1:<picked_port>"`,
 /// so an upstream target like `"http://127.0.0.1:<upstream>/"` (the gateway gate) is never touched.
 fn fork_root_tolerating_port_race(
     bin: &str,
     cfg_path: &std::path::Path,
     stderr_path: &std::path::Path,
     rust_log: &str,
-    mut port: u16,
+    picked_port: u16,
 ) -> (std::process::Child, u16) {
-    for attempt in 0..5u32 {
-        if attempt > 0 {
-            // The pick-then-rebind race was lost — re-pick + rewrite ONLY the serve.addr token.
-            let new_port = free_port();
-            let old_tok = format!("\"127.0.0.1:{port}\"");
-            let new_tok = format!("\"127.0.0.1:{new_port}\"");
-            let cfg = std::fs::read_to_string(cfg_path).expect("re-read the privsep config");
-            std::fs::write(cfg_path, cfg.replace(&old_tok, &new_tok))
-                .expect("rewrite the privsep config with a fresh serve port");
-            port = new_port;
-            std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+    // Rewrite the serve.addr token to the OS-ephemeral :0 (quoted token only — an upstream target has a
+    // different port and the `http://` prefix, so it is untouched).
+    let old_tok = format!("\"127.0.0.1:{picked_port}\"");
+    let cfg = std::fs::read_to_string(cfg_path).expect("re-read the privsep config");
+    assert!(
+        cfg.contains(&old_tok),
+        "the privsep config has no serve.addr token {old_tok} to rewrite to the OS-ephemeral :0"
+    );
+    std::fs::write(cfg_path, cfg.replace(&old_tok, "\"127.0.0.1:0\""))
+        .expect("rewrite serve.addr to the OS-ephemeral :0");
+    let stderr_file = std::fs::File::create(stderr_path).expect("create the root stderr log");
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(cfg_path)
+        .env("RUST_LOG", rust_log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn `boatramp __root`");
+    // Read the OS-assigned port back from the root's `bound public listener … at 127.0.0.1:<port>` log,
+    // then confirm it is accepting (a loopback connect to a not-yet-bound port is refused INSTANTLY).
+    let standup = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(_status)) = root.try_wait() {
+            // A REAL early exit — hand the dead child back for the caller's gate-specific panic.
+            return (root, 0);
         }
-        let stderr_file = std::fs::File::create(stderr_path).expect("create the root stderr log");
-        let mut root = Command::new(bin)
-            .arg("__root")
-            .arg("--config")
-            .arg(cfg_path)
-            .env("RUST_LOG", rust_log)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .expect("spawn `boatramp __root`");
-        let addr = format!("127.0.0.1:{port}");
-        let standup = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(Some(_status)) = root.try_wait() {
-                let log = std::fs::read_to_string(stderr_path).unwrap_or_default();
-                if log.contains("Address in use") || log.contains("os error 98") {
-                    let _ = root.wait();
-                    break; // the pick-then-rebind race — retry with a fresh port
-                }
-                // A REAL early exit — hand the dead child back for the caller's gate-specific panic.
-                return (root, port);
+        if let Some(bound) =
+            parse_bound_public_port(&std::fs::read_to_string(stderr_path).unwrap_or_default())
+        {
+            if std::net::TcpStream::connect(("127.0.0.1", bound)).is_ok() {
+                return (root, bound);
             }
-            // POSITIVE stood-up signal: serve.addr is bound + listening, so the port race is past. A
-            // loopback connect to a not-yet-bound port is refused INSTANTLY (no hang).
-            if std::net::TcpStream::connect(&addr).is_ok() {
-                return (root, port);
+        }
+        if Instant::now() > standup {
+            // Slow standup under load — hand it back with whatever port was logged (0 if none); the
+            // caller's serve loop + early-exit check bound it.
+            let p =
+                parse_bound_public_port(&std::fs::read_to_string(stderr_path).unwrap_or_default())
+                    .unwrap_or(0);
+            return (root, p);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Parse the OS-assigned port from the root's
+/// `bound public listener for instance … at 127.0.0.1:<port>` log line. These gates compose exactly one
+/// public-listen instance (serve.addr), so the first such line is authoritative.
+fn parse_bound_public_port(log: &str) -> Option<u16> {
+    for line in log.lines() {
+        if !line.contains("bound public listener") {
+            continue;
+        }
+        if let Some(idx) = line.rfind("127.0.0.1:") {
+            let digits: String = line[idx + "127.0.0.1:".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(p) = digits.parse::<u16>() {
+                return Some(p);
             }
-            if Instant::now() > standup {
-                // Slow standup under load — hand it back; the caller's serve loop bounds it.
-                return (root, port);
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
-    panic!(
-        "`boatramp __root` lost the free_port() rebind race on all 5 fresh-port attempts — shared-host \
-         ephemeral-port exhaustion or a stuck listener; see fork_root_tolerating_port_race / free_port()"
-    );
+    None
 }
 
 #[test]

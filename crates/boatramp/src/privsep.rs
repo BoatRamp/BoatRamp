@@ -3650,6 +3650,18 @@ mod supervise {
             if let Some(addr) = super::instance_listener_addr(&inst.capabilities, config) {
                 let listener = std::net::TcpListener::bind(addr)
                     .map_err(|e| err(format!("binding {addr} for instance {label:?}: {e}")))?;
+                // Report the ACTUALLY-bound addr. Standard listen-addr observability in production;
+                // it also lets a `serve.addr` port of 0 (an OS-assigned ephemeral) be read back — the
+                // privsep live gates bind `:0` so the kernel hands out a guaranteed-free port
+                // ATOMICALLY, with no pick-then-rebind gap a concurrent binder could win.
+                match listener.local_addr() {
+                    Ok(bound) => tracing::info!(
+                        "[privsep] root: bound public listener for instance {label:?} at {bound}"
+                    ),
+                    Err(e) => tracing::warn!(
+                        "[privsep] root: bound public listener for instance {label:?} (local_addr unavailable: {e})"
+                    ),
+                }
                 listener_by_instance.insert(label.clone(), listener);
             }
         }
