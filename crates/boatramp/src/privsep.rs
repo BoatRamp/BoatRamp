@@ -5638,7 +5638,7 @@ mod instance_serve {
     /// Fail-closed: a data-plane stand-up failure, or a `control.admin-api` holder with no resolvable
     /// public trust root (the compile-enforced missing-verifier refuse), returns `Err` so the caller
     /// exits the instance (FailNodeClosed) — never a data-holder that serves without a verifier.
-    async fn build_self_host_backend_handler(
+    pub(super) async fn build_self_host_backend_handler(
         label: &str,
         gate: &MaterializationGate,
         config: &ServerConfig,
@@ -5676,17 +5676,27 @@ mod instance_serve {
         // surface is INTERNAL-ONLY (only a holder of a valid end-principal credential reaches it).
         let serves_node_own_functions =
             cfg!(feature = "handlers") && gate.may_materialize(HostAuthority::ExecWasmtime);
-        // A data-holder that HOLDS a served data-plane backend local-serves `/_node/{sql,blob,messaging}/*`
-        // in-process (held → local), which is authenticated — so it MUST build the end-principal verifier.
+        // The MANDATORY authenticated surfaces — a holder of ONE of these MUST have a verifier, so a
+        // missing trust root FAILS THE NODE CLOSED: `control.admin-api` mutations, a SPLIT-backend
+        // data-plane RELAYER (`backend_relays`), and `exec.wasmtime` node-own functions.
+        let mandatory_auth = gate.may_materialize(HostAuthority::ControlAdminApi)
+            || !backend_relays.is_empty()
+            || serves_node_own_functions;
+        // A data-holder that HOLDS a served data-plane backend CAN local-serve `/_node/{sql,blob,messaging}/*`
+        // in-process (held → local), an authenticated surface — but the verifier is WANTED, not MANDATORY:
+        // it is built ONLY if a public trust root is configured. If none is (e.g. a read/write/stand-up
+        // composition that holds the backends but never exercises the data plane, like the self-validation
+        // gates), the node does NOT fail closed — it simply does NOT build the LOCAL data plane
+        // (`control == None` ⇒ `local_data_plane == None` below ⇒ a `/_node/*` data-plane request
+        // fail-closes 503 for lack of a verifier). So merely HOLDING a backend never REQUIRES auth config.
+        // The no-unverified-serve discipline is upheld: the local data plane is built ONLY when the
+        // verifier exists (see the `control.is_some()` guard on `build_local_served_backends`).
         let serves_local_data_plane = HostAuthority::ALL
             .iter()
             .copied()
             .any(|a| super::is_served_data_plane_backend(a) && gate.may_materialize(a));
-        let serves_authenticated_surface = gate.may_materialize(HostAuthority::ControlAdminApi)
-            || !backend_relays.is_empty()
-            || serves_local_data_plane
-            || serves_node_own_functions;
-        let control = if serves_authenticated_surface {
+        let control = if mandatory_auth {
+            // MUST have a verifier — a missing trust root fails the node closed (unchanged discipline).
             let trust_root = resolve_trust_root(config, None).map_err(|e| {
                 format!(
                     "node-self-host authenticated surface ({label}): no public trust root to \
@@ -5705,6 +5715,31 @@ mod instance_serve {
                  call (internal-only: an unauthenticated request is refused)"
             );
             Some(SelfHostControlPlane::new(ContextVerifier::new(trust_root)))
+        } else if serves_local_data_plane {
+            // WANTS a verifier to local-serve the held data plane, but it is OPTIONAL: resolve it if a
+            // trust root is configured, else serve the (unauthenticated) read plane only and fail-close
+            // the data plane — NEVER fail the node closed just for HOLDING a backend.
+            match resolve_trust_root(config, None) {
+                Ok(trust_root) => {
+                    tracing::info!(
+                        instance = %label,
+                        "[privsep] node-self-host: end-principal verifier built for the LOCAL served data \
+                         plane (held → local; the /_node/* data plane is default-deny, re-validated every \
+                         call)"
+                    );
+                    Some(SelfHostControlPlane::new(ContextVerifier::new(trust_root)))
+                }
+                Err(e) => {
+                    tracing::info!(
+                        instance = %label,
+                        reason = %e,
+                        "[privsep] node-self-host: a served data-plane backend is HELD but no public trust \
+                         root is configured — the LOCAL /_node/* data plane will NOT be served (it \
+                         fail-closes 503); the unauthenticated read plane still serves"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -5800,9 +5835,18 @@ mod instance_serve {
         // `backend.kv` holder). The storage grouping forces kv+blob+messaging co-resident on the single
         // kv holder, so they are always held → always local-served; only a SPLIT `backend.sql` relays.
         // Built from `&data_plane` (whose KV the messaging bus reuses — never a 2nd kv-slate writer).
+        // Built ONLY when a verifier exists (`control.is_some()`): the local data plane is an
+        // AUTHENTICATED surface, so a holder with NO configured trust root serves NONE of it (a `/_node/*`
+        // data-plane request then fail-closes 503 for lack of a verifier). This is what lets a trio-holder
+        // with no `serve.auth_root_public_key` (a read/stand-up composition — e.g. the self-validation
+        // gates) STAND UP cleanly, serving only the unauthenticated read plane, instead of either failing
+        // closed for holding a backend OR standing up a persistent data plane it has no verifier for.
         #[cfg(feature = "handlers")]
-        let local_data_plane =
-            build_local_served_backends(label, gate, config, &data_plane).await?;
+        let local_data_plane = if control.is_some() {
+            build_local_served_backends(label, gate, config, &data_plane).await?
+        } else {
+            None
+        };
         #[cfg(not(feature = "handlers"))]
         let local_data_plane: Option<BackendDataPlaneServer> = None;
 
@@ -6021,9 +6065,25 @@ mod instance_serve {
         links: &BTreeSet<String>,
     ) -> Result<(), String> {
         use boatramp_core::blob_backends::GlobalBlobBackend;
-        use boatramp_core::kv::KvOpenPolicy;
-        use boatramp_core::messaging::LogMessaging;
-        use boatramp_node::backends::{KvBackend, build_kv};
+
+        // LOW-2: a SPLIT data-plane holder (this serve path) is NEVER a `backend.messaging` holder.
+        // messaging has no own store — its index layers on the control-plane kv-slate and its payloads on
+        // the object store — and MUST co-reside `backend.kv` (`MessagingWithoutKvBlobCoResidency`); a kv
+        // holder is the RELAYER, not a designated split holder (`compute_backend_dataplane_links`'s
+        // kv-XOR), and it serves messaging LOCALLY in-process (held → local), reusing the SHARED
+        // control-plane kv handle — NEVER a second kv-slate writer. So a designated split holder that
+        // somehow holds `backend.messaging` is a composition bug: REFUSE fail-closed here rather than
+        // reach a fresh `build_kv` that would writer-epoch-fence the control plane. (`backend.sql` — no
+        // kv dependency — and `backend.blob` may still legitimately split.)
+        if gate.may_materialize(HostAuthority::BackendMessaging) {
+            return Err(format!(
+                "node-self-host backend-data-plane ({label}): a designated SPLIT data-plane holder must \
+                 NOT hold `backend.messaging` — messaging co-resides `backend.kv` and is served LOCALLY \
+                 on the kv holder (held → local), never split/relayed; refusing fail-closed (the \
+                 MessagingWithoutKvBlobCoResidency lint + the kv-XOR holder discriminator should preclude \
+                 reaching here — never a second kv-slate writer)"
+            ));
+        }
 
         let data_dir = {
             let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -6034,22 +6094,16 @@ mod instance_serve {
             .as_ref()
             .and_then(|h| h.bindings.sql.clone());
         let serve_cfg = config.serve.clone().unwrap_or_default();
-        let sql_kv: Option<crate::config::SqlKvConfig> = config
-            .serve
-            .as_ref()
-            .and_then(|s| s.kv.as_ref())
-            .and_then(|k| k.sql.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("building the Tokio runtime for the data-plane serve: {e}"))?;
-        // Build ONE server holding EVERY served data-plane backend this holder HOLDS (dispatched on the
-        // call's `authority`). Each store opens UNDER this instance's per-capability Landlock grant — the
-        // EXACT resolvers the monolith + the boot self-validations open (single source of truth: SQL via
-        // `build_default_sql_backends`, the object store via `build_blobs`, the message bus as
-        // `LogMessaging` over the SAME blob + KV). A store-open failure fails the node closed (the boot
-        // self-validations already proved each opens, so a failure here is a real fault); bounded by the
-        // same fail-loud 30s timeout as those opens.
+        // Build ONE server holding every SPLITTABLE served data-plane backend this holder HOLDS
+        // (`backend.sql` and/or `backend.blob` — `backend.messaging` is refused above, never split).
+        // Each store opens UNDER this instance's per-capability Landlock grant — the EXACT resolvers the
+        // monolith + the boot self-validations open (SQL via `build_default_sql_backends`, the object
+        // store via `build_blobs`). A store-open failure fails the node closed (the boot self-validations
+        // already proved each opens, so a failure here is a real fault); bounded by a fail-loud 30s timeout.
         let server = rt.block_on(async {
             let mut server = BackendDataPlaneServer::default();
 
@@ -6072,12 +6126,9 @@ mod instance_serve {
                 server = server.with_sql(ServedSqlDataPlane::new(backends));
             }
 
-            // The object store backs BOTH `backend.blob` (guest objects) AND `backend.messaging`
-            // (LogMessaging payloads), so build it once if EITHER is held — via the SAME `build_blobs`
-            // the monolith + the boot self-validations use.
-            let needs_blob_store = gate.may_materialize(HostAuthority::BackendBlob)
-                || gate.may_materialize(HostAuthority::BackendMessaging);
-            let storage = if needs_blob_store {
+            // The object store backs `backend.blob` (guest objects) — build it if blob is held, via the
+            // SAME `build_blobs` the monolith + the boot self-validation use.
+            if gate.may_materialize(HostAuthority::BackendBlob) {
                 let blob_args = boatramp_node::blobs::blob_args_from_serve_config(&serve_cfg);
                 let built = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -6090,47 +6141,9 @@ mod instance_serve {
                         .to_string()
                 })?
                 .map_err(|e| format!("opening the object store under the backend.blob grant: {e}"))?;
-                Some(built.storage)
-            } else {
-                None
-            };
-
-            if gate.may_materialize(HostAuthority::BackendBlob) {
-                let storage = storage
-                    .clone()
-                    .expect("the object store is built when backend.blob is held");
-                server = server
-                    .with_blob(ServedBlobDataPlane::new(Arc::new(GlobalBlobBackend::new(storage))));
-            }
-
-            if gate.may_materialize(HostAuthority::BackendMessaging) {
-                // The default `LogMessaging` has NO own store — its indexes layer on the control-plane KV
-                // (`<data_dir>/kv-slate`, the SAME `build_kv` seam) and its payloads on the object store
-                // above, reached ONLY via the grants this holder has by CO-RESIDENCY with backend.kv +
-                // backend.blob (enforced by the `MessagingWithoutKvBlobCoResidency` composition lint).
-                let storage = storage
-                    .clone()
-                    .expect("the object store is built when backend.messaging is held");
-                let backend = if sql_kv.is_some() {
-                    KvBackend::Sql
-                } else {
-                    KvBackend::Slatedb
-                };
-                let kv = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    build_kv(backend, &data_dir, None, KvOpenPolicy::SelfHeal, sql_kv.as_ref()),
-                )
-                .await
-                .map_err(|_| {
-                    "node-self-host data-plane serve: opening the messaging-index KV under the \
-                     backend.kv Landlock grant timed out after 30s — fail-closed"
-                        .to_string()
-                })?
-                .map_err(|e| format!("opening the messaging-index KV under the backend.kv grant: {e}"))?;
-                server = server
-                    .with_messaging(ServedMessagingDataPlane::new(Arc::new(LogMessaging::new(
-                        storage, kv,
-                    ))));
+                server = server.with_blob(ServedBlobDataPlane::new(Arc::new(GlobalBlobBackend::new(
+                    built.storage,
+                ))));
             }
 
             Ok::<_, String>(server)
@@ -6150,11 +6163,10 @@ mod instance_serve {
             links = links.len(),
             sql = gate.may_materialize(HostAuthority::BackendSql),
             blob = gate.may_materialize(HostAuthority::BackendBlob),
-            messaging = gate.may_materialize(HostAuthority::BackendMessaging),
-            "[privsep] node-self-host backend-data-plane: serving the typed guest data-plane grammar \
-             for the held served backend(s) (tenant re-validated + structurally enforced at the \
-             destination — tenant-qualified DB/RLS/AST for SQL, scoped key-prefix for blob, scoped \
-             topic-prefix + signed_context for messaging; fail-closed, no cross-tenant reach)"
+            "[privsep] node-self-host backend-data-plane (SPLIT holder): serving the typed guest \
+             data-plane grammar for the held split backend(s) (tenant re-validated + structurally \
+             enforced at the destination — tenant-qualified DB/RLS/AST for SQL, scoped key-prefix for \
+             blob; fail-closed, no cross-tenant reach; messaging is never split — it serves LOCALLY)"
         );
         let handle = rt.handle().clone();
         let mut threads = Vec::new();
@@ -14340,6 +14352,82 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
 
         drop(handler);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TRIO-HOLDER STAND-UP (host) — the regression guard for the class that previously surfaced ONLY
+    /// live (seven privsep stand-up gates FailNodeClosed): `build_self_host_backend_handler` must STAND
+    /// UP a data-holder that HOLDS the `backend.kv`+`backend.blob`+`backend.messaging` trio (the shape
+    /// the read/write/sql/blob/messaging/exec/gateway live gates use) in BOTH configs. Runs the REAL
+    /// stand-up (opens the control-plane SlateDB + the fs object store in a tempdir — no sandbox; that
+    /// stays the live gate's job), so it catches BOTH the verifier regression AND a kv double-open
+    /// host-side (the host handler/serve tests inject a `Deploy` over `MemoryKv` + a pre-built plane, so
+    /// they bypass `build_self_host_backend_handler`/`build_local_served_backends` entirely — the gap
+    /// that let this break while the host suite stayed green).
+    ///
+    /// (a) NO `serve.auth_root_public_key`: the holder builds NO verifier and NO local data plane (it
+    ///     serves only the unauthenticated read plane) and STANDS UP — it must NOT fail closed merely for
+    ///     HOLDING the backends (the regression: forcing a trust root on every trio-holder → core exits).
+    /// (b) WITH a trust root: the holder builds the verifier + the LOCAL served data plane, reusing the
+    ///     node's SINGLE control-plane kv handle for the messaging index — a second kv-slate writer would
+    ///     writer-epoch-fence + exceed the 30s store-open bound. It must STAND UP (fast).
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_trio_holder_stands_up_with_and_without_auth_no_kv_double_open() {
+        use boatramp_core::cose::{LocalSigner, Signer, TokenAlg};
+
+        use super::instance_serve::build_self_host_backend_handler;
+
+        let base =
+            std::env::temp_dir().join(format!("boatramp-trio-standup-{}", std::process::id()));
+        let gate = MaterializationGate::new(&[
+            HostAuthority::BackendKv,
+            HostAuthority::BackendBlob,
+            HostAuthority::BackendMessaging,
+        ]);
+
+        // (a) NO trust root → STANDS UP (read plane only; no verifier, no local data plane). Before the
+        // fix this returned Err (serves_authenticated_surface forced resolve_trust_root) → core exited.
+        let dir_a = base.join("noauth");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        std::fs::create_dir_all(&dir_a).expect("create the no-auth trio data dir");
+        let cfg_a = ServerConfig {
+            serve: Some(config::ServeConfig {
+                data_dir: Some(dir_a.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        build_self_host_backend_handler("core", &gate, &cfg_a, None, BTreeMap::new())
+            .await
+            .expect(
+                "a trio-holder with NO serve.auth_root_public_key must STAND UP (read plane only, no \
+                 local data plane) — NEVER fail closed merely for holding the backends",
+            );
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // (b) WITH a trust root → STANDS UP + builds the verifier + the LOCAL data plane, reusing the
+        // SINGLE control-plane kv handle for the messaging index (no second kv-slate writer — a
+        // double-open would writer-epoch-fence and blow the 30s store-open bound).
+        let dir_b = base.join("auth");
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).expect("create the with-auth trio data dir");
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let cfg_b = ServerConfig {
+            serve: Some(config::ServeConfig {
+                data_dir: Some(dir_b.clone()),
+                auth_root_public_key: Some(root.public_key().to_hex()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        build_self_host_backend_handler("core", &gate, &cfg_b, None, BTreeMap::new())
+            .await
+            .expect(
+                "a trio-holder WITH a trust root must STAND UP + build the LOCAL data plane (the \
+                 messaging bus reuses the single control-plane kv handle — NO second kv-slate writer; a \
+                 double-open would fence + time out)",
+            );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// P5-2 LIVE apply-path: a `node-self-host` data-holder holding `backend.kv` serves a real READ
