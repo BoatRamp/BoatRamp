@@ -1060,6 +1060,15 @@ impl PrivsepLink {
         matches!(self.purpose, LinkPurpose::NodeFunctionInvokeServe)
     }
 
+    /// Whether this link is EXPLICITLY purpose-marked as a gateway-route-resolve-serve link (Phase-5
+    /// `listen.gateway` self-host — the node-own reverse-proxy serve, OWNER DECISION D3): it designates
+    /// the `backend.kv` RESOLVER endpoint to answer the TYPED gateway-route-resolve grammar (resolve a
+    /// `Host`+path against the control-plane route set) to a relaying `listen.gateway` FRONTEND peer,
+    /// over a DEDICATED link distinct from any client-fd splice (the client fd never crosses it).
+    pub const fn is_gateway_route_resolve_serve(&self) -> bool {
+        matches!(self.purpose, LinkPurpose::GatewayRouteResolveServe)
+    }
+
     /// Whether this link is EXPLICITLY purpose-marked as a serving-splice relay (frontend→backend).
     pub const fn is_relay(&self) -> bool {
         matches!(self.purpose, LinkPurpose::Relay)
@@ -1144,6 +1153,28 @@ pub enum LinkPurpose {
     /// [`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`],
     /// [`CompositionViolation::NodeFunctionInvokeServeLinkNotSingleExecHolder`]).
     NodeFunctionInvokeServe,
+    /// A GATEWAY-ROUTE-RESOLVE-SERVE link (Phase-5 `listen.gateway` self-host — OWNER DECISION D3
+    /// "control-plane routes only", the node-own reverse-proxy serve): the group-C/B analog of
+    /// [`BackendDataPlaneServe`]. A node-own `listen.gateway` FRONTEND (which holds NO backend of its
+    /// own — the mediated-link invariant, so it cannot read the route set itself) relays a bounded,
+    /// TYPED gateway-route-resolve query — the request's `Host` + path — to the `backend.kv` RESOLVER
+    /// endpoint, which resolves it AUTHORITATIVELY against the CONTROL-PLANE (operator/site) route set it
+    /// reads from its held control plane (D3: ONLY control-plane routes, never a project/guest route) and
+    /// answers a bounded reply (a resolved upstream TARGET string, or a fail-closed refusal — NEVER a
+    /// credential, NEVER guest bytes). The frontend then dials the returned target under the PINNED
+    /// anti-SSRF/anti-rebind gate (`proxy::resolve_target` + `gateway_addr_allowed_for`) and splices.
+    /// It is byte-for-byte the same TOPOLOGY as a client-fd serving splice, so — exactly like
+    /// [`AuthorityServe`] / [`ControlAuthorizeServe`] / [`BackendDataPlaneServe`] /
+    /// [`NodeFunctionInvokeServe`] — an explicit marker is required to designate it (the inference never
+    /// auto-designates a splice-shaped link for a grammar), and it is a DEDICATED link distinct from any
+    /// client-fd splice (typed frames, not spliced fds — the client fd NEVER crosses it; the frontend
+    /// dials the upstream itself). The route-resolve relay is sound ONLY over such a verified endpoint —
+    /// NEVER a raw [`Relay`] splice — so the composition must mark it; the composition-closure lint
+    /// enforces EXACTLY ONE `backend.kv` RESOLVER endpoint AND a `listen.gateway` FRONTEND endpoint (the
+    /// gateway analog of
+    /// [`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`],
+    /// [`CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver`]).
+    GatewayRouteResolveServe,
 }
 
 /// The link transport — a config SHAPE behind one API (design §3.3). WS-A placeholder.
@@ -1686,6 +1717,33 @@ pub enum CompositionViolation {
         /// unauthorizable. Mutually exclusive with an `exec_endpoints.len() != 1` fault.
         relayer_not_kv: bool,
     },
+    /// A link is explicitly purpose-marked [`LinkPurpose::GatewayRouteResolveServe`] (Phase-5
+    /// `listen.gateway` self-host — the node-own reverse-proxy serve, OWNER DECISION D3) but is NOT
+    /// well-formed: the gateway analog of [`Self::BackendDataPlaneServeLinkNotSingleDataHolder`]. A
+    /// gateway-route-resolve-serve link relays a TYPED route-resolve query from the FRONTEND — the
+    /// endpoint holding `listen.gateway` (the node-own reverse-proxy, which holds NO backend and so
+    /// cannot read the route set itself) — to the RESOLVER — the endpoint holding `backend.kv` (it reads
+    /// the CONTROL-PLANE route set and resolves the request's upstream, control-plane routes ONLY). So
+    /// the link is well-formed exactly when EXACTLY ONE endpoint holds `backend.kv` (the resolver; 0 has
+    /// no server, 2 is the ambiguous which-endpoint-resolves shape) AND the OTHER (frontend) endpoint
+    /// holds `listen.gateway` (else the link has no gateway frontend to serve — a resolve query over it
+    /// would come from a non-gateway peer). Fail-closed: a misconfigured marker refuses the node closed
+    /// rather than deriving an unserveable or ambiguous route-resolve relay. No-op under
+    /// `guest-workloads`. (The companion mediated-link invariant — a `listen.gateway` frontend holds NO
+    /// backend in-process — is enforced separately by
+    /// [`Self::SelfHostFrontendHoldsBackendInProcess`].)
+    GatewayRouteResolveServeLinkNotSingleResolver {
+        /// The offending link name.
+        link: String,
+        /// Its endpoints holding `backend.kv` — the RESOLVER discriminator (it reads the control-plane
+        /// route set). EXACTLY ONE is required; 0 or ≥2 is the ambiguous "which endpoint resolves?" fault
+        /// (`frontend_not_gateway` is then `false`).
+        resolver_kv_endpoints: Vec<String>,
+        /// `true` when there IS exactly one `backend.kv` resolver endpoint but the OTHER (frontend)
+        /// endpoint does NOT hold `listen.gateway` — so the link has no node-own gateway frontend to
+        /// serve. Mutually exclusive with a `resolver_kv_endpoints.len() != 1` fault.
+        frontend_not_gateway: bool,
+    },
 }
 
 impl std::fmt::Display for CompositionViolation {
@@ -1963,6 +2021,35 @@ impl std::fmt::Display for CompositionViolation {
                          TWO `exec.wasmtime` endpoints is an ambiguous which-endpoint-invokes shape",
                         exec_endpoints.len(),
                         exec_endpoints.join(", ")
+                    )
+                }
+            }
+            Self::GatewayRouteResolveServeLinkNotSingleResolver {
+                link,
+                resolver_kv_endpoints,
+                frontend_not_gateway,
+            } => {
+                if *frontend_not_gateway {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `gateway-route-resolve-serve` with exactly one \
+                         `backend.kv` resolver endpoint [{}] but its OTHER (frontend) endpoint does NOT \
+                         hold `listen.gateway` — the link has no node-own reverse-proxy frontend to \
+                         serve; the frontend endpoint must hold `listen.gateway`",
+                        resolver_kv_endpoints.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `gateway-route-resolve-serve` but has {} \
+                         `backend.kv` endpoint(s) [{}] — a gateway-route-resolve-serve link must have \
+                         EXACTLY ONE `backend.kv` RESOLVER endpoint (it reads the control-plane route \
+                         set and resolves the request's upstream — control-plane routes only) and one \
+                         `listen.gateway` FRONTEND endpoint (the node-own reverse proxy, which holds no \
+                         backend and relays the resolve query); ZERO or TWO `backend.kv` endpoints is an \
+                         ambiguous which-endpoint-resolves shape",
+                        resolver_kv_endpoints.len(),
+                        resolver_kv_endpoints.join(", ")
                     )
                 }
             }
@@ -2574,6 +2661,67 @@ pub fn check_composition_closure(
                         link: link_name.clone(),
                         exec_endpoints,
                         relayer_not_kv: true,
+                    },
+                );
+            }
+        }
+    }
+
+    // --- Purpose-marker closure (Phase-5 `listen.gateway` self-host, `node-self-host` ONLY, OWNER
+    //     DECISION D3 "control-plane routes only"): a `gateway-route-resolve-serve` link (the node-own
+    //     reverse-proxy serve) must designate EXACTLY ONE `backend.kv` RESOLVER, formalizing the XOR the
+    //     route-resolve relay derivation (`compute_gateway_route_resolve_links` in `boatramp`) relies on
+    //     structurally — the gateway analog of the backend-data-plane-serve single-holder check. The
+    //     RESOLVER (which reads the control-plane route set) is the `backend.kv` endpoint; the FRONTEND
+    //     (the node-own reverse proxy, which holds NO backend and relays the resolve query) is the OTHER
+    //     endpoint and MUST hold `listen.gateway`. So EXACTLY ONE endpoint holds `backend.kv` (0 has no
+    //     resolver, 2 is the ambiguous which-resolves fault), AND the OTHER holds `listen.gateway`. No-op
+    //     under `guest-workloads`. Only meaningful when both endpoints are hosted (an unhosted endpoint
+    //     already reports LinkEndpointUnhosted). The companion frontend-holds-no-backend invariant is
+    //     enforced separately by the `SelfHostFrontendHoldsBackendInProcess` clause above. ---
+    if self_host {
+        for (link_name, link) in &cfg.links {
+            if !link.is_gateway_route_resolve_serve() {
+                continue;
+            }
+            let (Some(from), Some(to)) =
+                (cfg.instances.get(&link.from), cfg.instances.get(&link.to))
+            else {
+                continue;
+            };
+            let holds = |inst: &PrivsepInstanceConfig, a: HostAuthority| -> bool {
+                inst.capabilities.contains(&a)
+            };
+            let resolver_kv_endpoints: Vec<String> = [(&link.from, from), (&link.to, to)]
+                .into_iter()
+                .filter(|(_, inst)| holds(inst, HostAuthority::BackendKv))
+                .map(|(label, _)| label.clone())
+                .collect();
+            if resolver_kv_endpoints.len() != 1 {
+                // Zero or two `backend.kv` resolver endpoints — ambiguous which endpoint resolves.
+                violations.push(
+                    CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver {
+                        link: link_name.clone(),
+                        resolver_kv_endpoints,
+                        frontend_not_gateway: false,
+                    },
+                );
+                continue;
+            }
+            // Exactly one `backend.kv` endpoint = the resolver; the OTHER endpoint is the frontend and
+            // MUST hold `listen.gateway` (the node-own reverse proxy that relays the resolve query), else
+            // the link has no gateway frontend to serve.
+            let frontend = if holds(from, HostAuthority::BackendKv) {
+                to
+            } else {
+                from
+            };
+            if !holds(frontend, HostAuthority::ListenGateway) {
+                violations.push(
+                    CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver {
+                        link: link_name.clone(),
+                        resolver_kv_endpoints,
+                        frontend_not_gateway: true,
                     },
                 );
             }
@@ -3920,6 +4068,123 @@ mod tests {
                 CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
             )),
             "the exactly-one-data-holder clause must be a no-op under guest-workloads"
+        );
+    }
+
+    /// The split-sql composition PLUS a well-formed node-own gateway reverse-proxy serve: a
+    /// `gateway-route-resolve-serve` link from the `backend.kv` RESOLVER (`relayer`) to the
+    /// `listen.gateway` FRONTEND (`aux`). Every authority stays hosted; no other clause fires.
+    fn self_host_gateway_resolve_composition() -> PrivsepConfig {
+        let mut cfg = self_host_split_sql_composition();
+        cfg.links.insert(
+            "to-gw".to_string(),
+            PrivsepLink {
+                from: "relayer".to_string(), // the backend.kv RESOLVER
+                to: "aux".to_string(),       // the listen.gateway FRONTEND
+                transport: LinkTransport::default(),
+                purpose: LinkPurpose::GatewayRouteResolveServe,
+            },
+        );
+        cfg
+    }
+
+    #[test]
+    fn self_host_accepts_a_gateway_resolve_composition() {
+        // A well-formed node-own gateway serve: the resolve link's `backend.kv` endpoint (`relayer`)
+        // resolves control-plane routes, its `listen.gateway` endpoint (`aux`) is the reverse-proxy
+        // frontend — EXACTLY ONE kv resolver + a gateway frontend. Authorized; no new violation.
+        let cfg = self_host_gateway_resolve_composition();
+        check_composition_closure(&cfg, NodeServeMode::NodeSelfHost)
+            .expect("a well-formed gateway-route-resolve-serve composition is authorized");
+        assert!(
+            !has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { .. }
+            )),
+            "a well-formed gateway-route-resolve link must not be flagged"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_gateway_resolve_link_with_two_resolver_endpoints() {
+        // TWO `backend.kv` endpoints on the gateway-resolve link — ambiguous which resolves. Point
+        // `to-gw` at `ops` and give `ops` `backend.kv` too (ops is no listener, so no mediated-link
+        // noise); BOTH endpoints now hold `backend.kv`. Refused under node-self-host.
+        let mut cfg = self_host_gateway_resolve_composition();
+        cfg.links.get_mut("to-gw").unwrap().to = "ops".to_string();
+        cfg.instances
+            .get_mut("ops")
+            .unwrap()
+            .capabilities
+            .push(HostAuthority::BackendKv);
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { link, resolver_kv_endpoints, frontend_not_gateway }
+                    if link == "to-gw" && !*frontend_not_gateway && resolver_kv_endpoints.len() == 2
+            )),
+            "a gateway-route-resolve link with TWO backend.kv resolver endpoints must be refused"
+        );
+        // GUEST-WORKLOADS NO-OP.
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { .. }
+            )),
+            "the single-resolver clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_gateway_resolve_link_with_no_resolver_endpoint() {
+        // ZERO `backend.kv` endpoints — no resolver to read the control-plane route set. Point `to-gw`
+        // at `aux` ↔ `sqlholder` (neither holds `backend.kv`). The valid `to-sql` link stays clean, so
+        // this gateway clause is the SOLE new fault. Refused under node-self-host.
+        let mut cfg = self_host_gateway_resolve_composition();
+        {
+            let l = cfg.links.get_mut("to-gw").unwrap();
+            l.from = "aux".to_string();
+            l.to = "sqlholder".to_string();
+        }
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { link, resolver_kv_endpoints, frontend_not_gateway }
+                    if link == "to-gw" && !*frontend_not_gateway && resolver_kv_endpoints.is_empty()
+            )),
+            "a gateway-route-resolve link with NO backend.kv resolver endpoint must be refused"
+        );
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { .. }
+            )),
+            "the single-resolver clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_gateway_resolve_link_whose_frontend_is_not_a_gateway() {
+        // Exactly one `backend.kv` resolver (`relayer`) but the OTHER endpoint is NOT a `listen.gateway`
+        // frontend: re-point `to-gw` at `sqlholder` (backend.sql, no listen.gateway). The resolver is
+        // unambiguous but the link has no gateway frontend to serve. Refused under node-self-host.
+        let mut cfg = self_host_gateway_resolve_composition();
+        cfg.links.get_mut("to-gw").unwrap().to = "sqlholder".to_string();
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { link, resolver_kv_endpoints, frontend_not_gateway }
+                    if link == "to-gw" && *frontend_not_gateway
+                        && resolver_kv_endpoints == &vec!["relayer".to_string()]
+            )),
+            "a gateway-route-resolve link whose non-kv endpoint is not a listen.gateway frontend must be refused"
+        );
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver { .. }
+            )),
+            "the single-resolver clause must be a no-op under guest-workloads"
         );
     }
 

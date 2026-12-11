@@ -2,9 +2,12 @@
 
 **Status: P5-0 + P5-1 + P5-2 + P5-3 (write-plane SURFACE + served mutation) + P5-4 (cross-instance
 authorize relay + node-own wasm ENGINE stand-up self-validation) IMPLEMENTED on `feat/privsep`.**
-The gateway reverse-proxy serve surface + the node-own-function routing + the persistent `wasmtime-cache`
-grant are surfaced as P5-4 remainder (see §2 P5-4); the egress-decision (P5-5), the `is_wired` flip +
-full Security pass (P5-6) follow.
+The node-own-function routing + the persistent `wasmtime-cache` grant landed (see §2 P5-4). The gateway
+reverse-proxy SERVE surface — the LAST serve surface — is now LANDED too (the listener-fd bind + the
+`GatewayRouteResolveServe` relay: a `listen.gateway` frontend peeks+relays a route-resolve query to the
+`backend.kv` resolver control-plane-routes-only, then dials under the pinned anti-SSRF gate + splices;
+see §2 P5-4, pending Security review). The egress-decision (P5-5), the `is_wired` flip + full Security
+pass (P5-6) follow.
 P5-0 shipped the composition *vocabulary* (`[privsep].node_serve`, `NodeServeMode`) + a fail-closed
 root *gate*. P5-1 added the authority-scoped app-router *seam*. **P5-2 WIRED that seam LIVE** on the
 backend serve path for the READ data plane on the LIGHTWEIGHT substrates (`os-process` / `container`):
@@ -397,16 +400,47 @@ frontend — all-listener — on `vm`), so no new gate is needed.
   `/_node/fn/` path). Exclusivity has teeth: `check_node_own_exec_cache_exclusivity` refuses a
   composition that grants the cache to more than one instance. This remains gated on its own independent
   FS-trust Security review; `is_wired(NodeSelfHost)` stays false (the P5-6 flip is still separate).
-- **The gateway (`listen.gateway`) reverse-proxy serve surface** — `listen.gateway` has no dedicated
-  bound listener fd yet (`instance_listener_addr` binds only `listen.public-tls`/`listen.http-parse`; the
-  other listener binds are a documented follow-on), and the reverse-proxy's upstream DIAL is a real
-  outbound-egress / SSRF surface (`proxy::dispatch_gateway` → `UpstreamClient::dial`, guarded by
-  `gateway_addr_allowed_for` + a pinned, anti-rebind `resolve_target`) whose general case depends on the
-  §3a egress owner decision. Its seccomp profile ALREADY permits outbound `connect()` (`needs_outbound`
-  includes `ListenGateway`), so the syscall surface is open; the remaining work is binding the gateway
-  listener fd + a node-self-host gateway serve surface (classify a proxy request → read the upstream
-  route from `backend.kv` → dial under the SSRF gate). A NEW trust decision (what the node-own gateway
-  dials), deliberately NOT made silently in this cut.
+- **The gateway (`listen.gateway`) reverse-proxy serve surface — LANDED (pending Security review).**
+  *What landed (the node-own gateway reverse-proxy SERVE — the last serve surface, D3 "control-plane
+  routes only"):*
+  - **The `listen.gateway` listener-fd bind.** `instance_listener_addr` now binds `serve.addr` for a
+    `ListenGateway` holder too (the node-own reverse-proxy front door accepts the public client it
+    proxies) — the same root-binds-the-fd mechanism as `listen.public-tls`/`listen.http-parse`. (The
+    remaining `listen.*` binds — mail/overlay/s3ingress/inbound-tcp — stay the documented follow-on.)
+  - **The serve path, shaped as the gateway analog of the `BackendDataPlaneServe` relay.** A node-own
+    `listen.gateway` FRONTEND (which holds NO backend — the mediated-link lint
+    `SelfHostFrontendHoldsBackendInProcess`, so it cannot read the route set itself) accepts the client,
+    PEEKs its `Host`+path (`peek_host_and_target_async`, MSG_PEEK — consumes nothing, so the full
+    request stays queued for the splice), and RELAYS a typed `GatewayRouteResolveCall { host,
+    external_path, request_path }` to the `backend.kv` RESOLVER over a dedicated
+    `LinkPurpose::GatewayRouteResolveServe` link (`GatewayRouteResolveClient`; the route↔client are one
+    derivation — `compute_gateway_route_resolve_links` / `derive_node_gateway_route_resolve_endpoint`).
+    The RESOLVER (`NodeDataPlane::resolve_gateway_route`, served on the `backend.kv` holder's own threads
+    via `serve_gateway_route_resolve_link`, spawned from `run_backend` sharing the SINGLE control-plane
+    store — never a second writer) resolves the request host→owner→SITE and runs
+    `resolve_gateway(None, Some(site_gw), …)` — **the PROJECT tier is withheld (`None`): control-plane
+    routes ONLY (D3)** — and answers `Resolved { target }` or a fail-closed `Refused`. The FRONTEND then
+    DIALS the returned target under the **VERBATIM pinned anti-SSRF/anti-rebind gate**
+    (`boatramp_server::privsep_gateway::serve_gateway_upstream` → the EXACT `proxy::resolve_target` +
+    `gateway_addr_allowed_for` the boot dial-trust self-validation runs — `GatewayTargetPolicy::Operator`,
+    since the route is control-plane/operator-declared) and splices (`copy_bidirectional`). The client fd
+    NEVER crosses the resolve link (only typed frames); the FRONTEND dials over its own
+    outbound-`connect` grant. Fail-closed: no control-plane route / an unroutable/disallowed/unresolvable
+    upstream / a resolve-relay error all return a hard 4xx/5xx to the client — never an open proxy, never
+    a stubbed 200.
+  - **The composition-closure clause.** `CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver`
+    enforces EXACTLY ONE `backend.kv` RESOLVER endpoint + a `listen.gateway` FRONTEND endpoint on a
+    `GatewayRouteResolveServe` link (the gateway analog of the data-plane `…NotSingleDataHolder` XOR);
+    the frontend-holds-no-backend invariant is the existing `SelfHostFrontendHoldsBackendInProcess` clause.
+  *The trust decision D3 — the node-own gateway dials ONLY the node's own control-plane (operator/site)
+  routes — is now wired structurally (project tier withheld at the resolver) + enforced at the dial (the
+  pinned gate). `is_wired(NodeSelfHost)` stays `false` (the P5-6 flip is separate). The HTTP-level
+  strip-prefix / host-header rewrite the monolith `dispatch_gateway` applies, compute-backed upstream
+  pools (live replica resolution), and binding the relayed request to a signed end-principal are the
+  deferred richness (a transparent reverse-proxy splice is this first serve).* Live gate:
+  `privsep_node_self_host_gateway_serve_serves_end_to_end` (marker `PRIVSEP NODE SELF-HOST GATEWAY SERVE
+  OK`) — an allowed loopback control-plane route proxies end-to-end; a control-plane-declared route to
+  169.254.169.254 is REFUSED at the dial.
 
 **P5-data-plane-serve — the SERVED guest `backend.sql` data-plane relay (shared-net substrates). —
 IMPLEMENTED (pending Security review).** The P5-2/P5-3 self-validations proved each `backend.*` data

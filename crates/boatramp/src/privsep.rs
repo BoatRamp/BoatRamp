@@ -1674,9 +1674,18 @@ impl PrivsepChildFds {
 
 /// The public listener address an instance binds, from its capability set + the resolved config
 /// (design §4.1: the root binds the privileged listener + passes the fd, so the frontend's profile
-/// can deny `bind`). Phase 1 wires the PUBLIC listener (`serve.addr`) for a
-/// `listen.public-tls`/`listen.http-parse` holder; the other `listen.*` fd binds (mail / overlay /
-/// s3ingress / inbound-tcp / gateway) are a documented follow-on. Pure (host-testable).
+/// can deny `bind`). The root binds the PUBLIC listener (`serve.addr`) for a
+/// `listen.public-tls`/`listen.http-parse` holder AND for a node-self-host `listen.gateway` holder
+/// (Phase-5 — the node-own reverse-proxy front door, which accepts the public client it proxies). The
+/// remaining `listen.*` fd binds (mail / overlay / s3ingress / inbound-tcp) are a documented follow-on.
+/// Pure (host-testable).
+///
+/// **The gateway binds `serve.addr`.** A node-own gateway serve composition makes `listen.gateway` the
+/// public ingress (the sole public frontend — the composition-closure lint forbids it co-holding any
+/// backend, so it is never the TLS/parse holder too), so it binds the SAME `serve.addr` the public
+/// frontend otherwise would. A composition that also places a separate `listen.public-tls`/
+/// `listen.http-parse` holder would bind-collide on `serve.addr`; that multi-public-frontend topology
+/// is out of this cut (the gateway serve gate uses a gateway-only public frontend).
 fn instance_listener_addr(
     caps: &[HostAuthority],
     config: &ServerConfig,
@@ -1684,7 +1693,9 @@ fn instance_listener_addr(
     let binds_public = caps.iter().any(|a| {
         matches!(
             a,
-            HostAuthority::ListenPublicTls | HostAuthority::ListenHttpParse
+            HostAuthority::ListenPublicTls
+                | HostAuthority::ListenHttpParse
+                | HostAuthority::ListenGateway
         )
     });
     if !binds_public {
@@ -2380,6 +2391,112 @@ fn derive_node_backend_dataplane_endpoints(
         }
     }
     endpoints
+}
+
+/// Compute the per-instance **gateway-route-resolve-serve link** designation the root wires onto each
+/// `backend.kv` RESOLVER (Phase-5 `listen.gateway` self-host — the node-own reverse-proxy serve, OWNER
+/// DECISION D3 "control-plane routes only"): the feature-links on which that `backend.kv` holder should
+/// serve the TYPED gateway-route-resolve grammar (resolve a `Host`+path against the CONTROL-PLANE route
+/// set) to a relaying `listen.gateway` FRONTEND peer. The gateway analog of
+/// [`compute_backend_dataplane_links`], keyed by the RESOLVER label → its route-resolve-serve links.
+/// Secret-blind (link names only).
+///
+/// **The designation rule.** A gateway-route-resolve-serve link is ALWAYS splice-shaped (a relaying
+/// frontend endpoint to the resolver endpoint), so there is no safe inference — it is designated ONLY
+/// by the EXPLICIT [`LinkPurpose::GatewayRouteResolveServe`] marker, with its two endpoints
+/// discriminated by WHO HOLDS `backend.kv`: the RESOLVER (designated here) is the endpoint holding
+/// `backend.kv` (the control-plane source of truth it reads to resolve the request's upstream), and the
+/// FRONTEND is the OTHER endpoint, which holds `listen.gateway` (the node-own reverse proxy — it holds
+/// NO backend, so it cannot read the route set itself; the mediated-link invariant). EXACTLY ONE
+/// endpoint must hold `backend.kv` (XOR) — a link with zero or two is ambiguous (which side resolves?)
+/// and is NOT designated (fail-closed: the resolve is then unreachable and the frontend refuses). The
+/// frontend endpoint must itself hold `listen.gateway`, else there is no gateway frontend to serve. A
+/// [`LinkPurpose::Relay`] / any other purpose link is NEVER designated here. The composition-closure
+/// lint ([`CompositionViolation::GatewayRouteResolveServeLinkNotSingleResolver`]) enforces this shape;
+/// for now a mis-shaped marked link is simply NOT designated (so a resolve over it fails closed). Pure.
+fn compute_gateway_route_resolve_links(
+    config: &ServerConfig,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Some(privsep) = config.privsep.as_ref() else {
+        return out;
+    };
+    let holds = |label: &str, authority: HostAuthority| -> bool {
+        privsep
+            .instances
+            .get(label)
+            .is_some_and(|i| i.capabilities.contains(&authority))
+    };
+    for (link_name, link) in &privsep.links {
+        if link.from == link.to || !link.is_gateway_route_resolve_serve() {
+            continue;
+        }
+        // The RESOLVER is the `backend.kv` holder; the FRONTEND is the other endpoint. EXACTLY ONE
+        // `backend.kv` endpoint (XOR), else ambiguous ⇒ skip fail-closed.
+        let from_kv = holds(&link.from, HostAuthority::BackendKv);
+        let to_kv = holds(&link.to, HostAuthority::BackendKv);
+        let (resolver, frontend) = match (from_kv, to_kv) {
+            (true, false) => (&link.from, &link.to),
+            (false, true) => (&link.to, &link.from),
+            _ => continue,
+        };
+        // The frontend must actually hold `listen.gateway` (else nothing to serve over it).
+        if !holds(frontend, HostAuthority::ListenGateway) {
+            continue;
+        }
+        out.entry(resolver.clone())
+            .or_default()
+            .insert(link_name.clone());
+    }
+    out
+}
+
+/// Derive the node-self-host **gateway-route-resolve endpoint** for one `listen.gateway` FRONTEND
+/// instance (Phase-5 — the node-own reverse-proxy serve): the single link that PROVABLY terminates at
+/// the peer `backend.kv` RESOLVER's gateway-route-resolve grammar endpoint (an explicit
+/// [`LinkPurpose::GatewayRouteResolveServe`] link, per [`compute_gateway_route_resolve_links`]). The
+/// gateway analog of [`derive_node_backend_dataplane_endpoints`], but a SINGLE link (the frontend
+/// relays every route query over the one resolve link).
+///
+/// This is the load-bearing guard for the node-own gateway serve: the frontend (which holds NO backend
+/// and so cannot read the route set itself — the mediated-link invariant) resolves an upstream ONLY by
+/// relaying over such a verified grammar endpoint, NEVER a raw [`LinkPurpose::Relay`] client-fd splice.
+/// [`instance_serve::run_gateway_frontend`] consumes this so a gateway serve with no resolve endpoint
+/// refuses fail-closed (it parks inert rather than serving an unresolved proxy). Pure (host-testable).
+fn derive_node_gateway_route_resolve_endpoint(
+    config: &ServerConfig,
+    label: &str,
+) -> Option<String> {
+    let privsep = config.privsep.as_ref()?;
+    let me = privsep.instances.get(label)?;
+    // Only a `listen.gateway` FRONTEND resolves over this grammar (the resolver SERVES it).
+    if !me.capabilities.contains(&HostAuthority::ListenGateway) {
+        return None;
+    }
+    // REUSED so this endpoint cannot drift from which links actually stand up a resolve serve loop.
+    let serve_links = compute_gateway_route_resolve_links(config);
+    for (link_name, link) in &privsep.links {
+        if link.from == link.to {
+            continue;
+        }
+        let peer = if link.from == label {
+            &link.to
+        } else if link.to == label {
+            &link.from
+        } else {
+            continue;
+        };
+        // The link must TERMINATE at the peer resolver's gateway-route-resolve grammar endpoint (it is
+        // in the peer's `compute_gateway_route_resolve_links` set). A splice / non-resolver peer does
+        // NOT qualify.
+        let peer_serves_grammar_here = serve_links
+            .get(peer)
+            .is_some_and(|links| links.contains(link_name));
+        if peer_serves_grammar_here {
+            return Some(link_name.clone());
+        }
+    }
+    None
 }
 
 /// Compute the per-instance **node-function-invoke-serve link** designation the root wires onto each
@@ -4286,6 +4403,26 @@ mod instance_serve {
             }
         }
 
+        // NODE-SELF-HOST GATEWAY REVERSE-PROXY SERVE (Phase-5 `listen.gateway` self-host — the node-own
+        // reverse-proxy serve, OWNER DECISION D3 "control-plane routes only"): a node-self-host
+        // `listen.gateway` FRONTEND (which holds NO backend — the mediated-link lint) that the
+        // composition wired a gateway-route-resolve link + a bound listener fd SERVES the reverse proxy:
+        // accept a client on its listener, PEEK the Host + path, RELAY a route-resolve query to the
+        // `backend.kv` RESOLVER over the dedicated link (control-plane routes ONLY), and on a resolved
+        // upstream DIAL it under the PINNED anti-SSRF/anti-rebind gate + splice (an unresolved/disallowed
+        // target fail-closes 502/503 — never an open proxy). It INTERCEPTS before the generic
+        // listener-splice path below (a gateway frontend does NOT SCM_RIGHTS-splice its client to a
+        // backend — it dials the upstream itself). The gateway dial-trust self-validation above already
+        // proved the dial path works under the sandbox; this stands up the live serve loop. Gated on
+        // node-self-host + holding `listen.gateway` + a bound listener fd + a designated resolve link; a
+        // missing listener/resolve-link falls through (the holder parks inert, as before this cut).
+        if node_self_host && gate.may_materialize(HostAuthority::ListenGateway) {
+            let resolve_link = super::derive_node_gateway_route_resolve_endpoint(config, label);
+            if let (Some(listener_fd), Some(resolve_link)) = (fds.listener, resolve_link) {
+                return run_gateway_frontend(label, listener_fd, &resolve_link, fds, config);
+            }
+        }
+
         if let Some(listener_fd) = fds.listener {
             let link_fd = *fds.links.values().next().ok_or_else(|| {
                 "a listener instance has no feature-link to forward client connections over \
@@ -4821,6 +4958,188 @@ mod instance_serve {
         }
     }
 
+    /// A node-own GATEWAY FRONTEND (Phase-5 `listen.gateway` self-host — the node-own reverse-proxy
+    /// serve, OWNER DECISION D3 "control-plane routes only"): accept each public client on the inherited
+    /// `listen.gateway` listener fd, PEEK its `Host` + request-target path (MSG_PEEK — consumes nothing,
+    /// so the full request is still queued for the splice), RELAY a typed route-resolve query to the
+    /// `backend.kv` RESOLVER over the dedicated gateway-route-resolve link (the frontend holds NO backend
+    /// — the mediated-link invariant — so the RESOLVER is the sole authority on the control-plane route
+    /// set), and on a resolved upstream DIAL it under the PINNED anti-SSRF/anti-rebind gate + splice
+    /// ([`boatramp_server::privsep_gateway::serve_gateway_upstream`]). This is the node-own reverse-proxy
+    /// counterpart of [`run_frontend`]: it does NOT SCM_RIGHTS-splice the client to a backend — it dials
+    /// the upstream itself (it holds the outbound-`connect` grant), so the client fd NEVER crosses the
+    /// resolve link (only typed frames). Fail-closed: a missing Host/path, no control-plane route, a
+    /// disallowed/unresolvable/unreachable upstream, or a resolve-relay error all return a hard 4xx/5xx
+    /// to the client — NEVER an open proxy, NEVER a stubbed 200. Async (one task per connection so a slow
+    /// peer pins only its own peek). Returns `Err` only on a fatal accept/listener error (→ the instance
+    /// exits → `FailNodeClosed`).
+    fn run_gateway_frontend(
+        label: &str,
+        listener_fd: i32,
+        resolve_link: &str,
+        fds: &PrivsepChildFds,
+        config: &ServerConfig,
+    ) -> Result<(), String> {
+        // The dedicated gateway-route-resolve-serve link fd (to the `backend.kv` resolver). An fd-map
+        // drift (a designated link with no root-wired fd) fails the node closed rather than serving a
+        // gateway that can resolve nothing.
+        let resolve_link_fd = *fds.links.get(resolve_link).ok_or_else(|| {
+            format!(
+                "node-self-host gateway frontend ({label}): the designated gateway-route-resolve link \
+                 {resolve_link:?} has no root-wired fd (composition/fd-map drift) — fail-closed"
+            )
+        })?;
+        // The node's security POSTURE — the operator-tier anti-SSRF gate consults it to admit a
+        // private/loopback control-plane upstream (the node's own upstreams are commonly loopback).
+        // Resolved ONCE at stand-up; a malformed security config fails the node closed.
+        let posture = match config
+            .security
+            .as_ref()
+            .map(boatramp_core::security::SecurityConfig::resolve)
+            .transpose()
+        {
+            Ok(p) => p.unwrap_or_default(),
+            Err(e) => {
+                return Err(format!(
+                    "node-self-host gateway frontend ({label}): the node security posture failed to \
+                     resolve ({e}) — refusing to serve the reverse proxy fail-closed"
+                ));
+            }
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("building the Tokio runtime for the gateway frontend: {e}"))?;
+        let label_owned = label.to_string();
+        let resolve_link_name = resolve_link.to_string();
+        rt.block_on(async move {
+            // SAFETY: `resolve_link_fd` is the fd the root dup'd into this child + named in the fd map;
+            // adopted ONCE. The client's TcpStream NEVER crosses it — only typed route-resolve frames.
+            let resolve_client = GatewayRouteResolveClient::new(resolve_link_name.clone(), unsafe {
+                LinkEndpoint::from_inherited_fd(resolve_link_fd)
+            });
+            // SAFETY: `listener_fd` is the fd the root dup'd into this child + named in the fd map. The
+            // gateway frontend NEVER forks (it holds no `exec.compute`), so no CLOEXEC guard is needed.
+            let std_listener = unsafe { std::net::TcpListener::from_raw_fd(listener_fd) };
+            std_listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("set_nonblocking on the gateway listener: {e}"))?;
+            let listener = tokio::net::TcpListener::from_std(std_listener)
+                .map_err(|e| format!("adopting the gateway listener into Tokio: {e}"))?;
+            let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_TENANT_ROUTING));
+            let posture = Arc::new(posture);
+            tracing::info!(
+                instance = %label_owned,
+                resolve_link = %resolve_link_name,
+                "[privsep] node-self-host gateway frontend: accepting on the listen.gateway fd; peeking \
+                 Host+path, resolving the upstream CONTROL-PLANE-ROUTES-ONLY over the resolver link, \
+                 dialing under the pinned anti-SSRF gate + splicing (fail-closed on refuse)"
+            );
+            loop {
+                let (conn, _peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        return Err::<(), String>(format!("accepting on the gateway listener: {e}"));
+                    }
+                };
+                let Ok(permit) = inflight.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        cap = MAX_INFLIGHT_PER_TENANT_ROUTING,
+                        "[privsep] gateway frontend: at the in-flight cap — dropping a connection \
+                         (fail-closed, no unbounded queue)"
+                    );
+                    drop(conn);
+                    continue;
+                };
+                let resolve_client = resolve_client.clone();
+                let posture = posture.clone();
+                // One task per connection: the peek + resolve + dial run OFF the accept loop, so a
+                // slow/silent peer pins only its own task until the peek deadline.
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_one_gateway_proxy(conn, &resolve_client, &posture).await;
+                });
+            }
+        })
+    }
+
+    /// Serve ONE accepted gateway client: peek Host+path → resolve the upstream control-plane-routes-only
+    /// over the resolver link → dial under the pinned anti-SSRF gate + splice; fail-closed on every
+    /// error path (a hard 4xx/5xx to the client, never an open proxy / stubbed 200).
+    async fn serve_one_gateway_proxy(
+        conn: tokio::net::TcpStream,
+        resolve_client: &GatewayRouteResolveClient,
+        posture: &boatramp_core::security::SecurityPosture,
+    ) {
+        // PEEK the Host + request-target path (MSG_PEEK — consumes nothing, so the full request stays
+        // queued for the splice). No Host / non-origin-form target ⇒ refuse (control-plane-routes-only
+        // needs a host+path to resolve).
+        let Some((host, path)) = peek_host_and_target_async(&conn, PER_TENANT_PEEK_DEADLINE).await
+        else {
+            write_gateway_error(
+                conn,
+                b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+            )
+            .await;
+            return;
+        };
+        // RELAY the route-resolve query to the `backend.kv` RESOLVER. The frontend NEVER chooses a
+        // target — it carries only the peeked Host+path; the resolver answers control-plane-routes-only.
+        let call = GatewayRouteResolveCall {
+            host,
+            external_path: path.clone(),
+            request_path: path,
+        };
+        match resolve_client.resolve(call).await {
+            Ok(GatewayRouteResolveReply::Resolved { target }) => {
+                // DIAL under the PINNED anti-SSRF/anti-rebind gate + splice (the gate is the verbatim
+                // `proxy` policy — a metadata/private/rebind target is refused THERE, even a
+                // control-plane-declared one). Fail-closed: a refusal / dial failure ⇒ a 502 to the
+                // client (we still own `conn` — the serve borrows it), never an open proxy.
+                let mut conn = conn;
+                if let Err(why) = boatramp_server::privsep_gateway::serve_gateway_upstream(
+                    &target, posture, &mut conn,
+                )
+                .await
+                {
+                    tracing::warn!(error = %why, "[privsep] gateway frontend: upstream reverse-proxy hop refused/failed — 502 (fail-closed, no open proxy)");
+                    use tokio::io::AsyncWriteExt;
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                        )
+                        .await;
+                    let _ = conn.shutdown().await;
+                }
+            }
+            Ok(GatewayRouteResolveReply::Refused { reason }) => {
+                tracing::debug!(reason = %reason, "[privsep] gateway frontend: no control-plane route for the request — 503 (control-plane-routes-only)");
+                write_gateway_error(
+                    conn,
+                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "[privsep] gateway frontend: the route-resolve relay failed — 503 (fail-closed)");
+                write_gateway_error(
+                    conn,
+                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Write a fixed fail-closed HTTP response to a gateway client and close it (best-effort). Keeps the
+    /// node-own gateway's refusals a clean 4xx/5xx — never a hang, never a silent drop that reads as a
+    /// proxy success.
+    async fn write_gateway_error(mut conn: tokio::net::TcpStream, response: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let _ = conn.write_all(response).await;
+        let _ = conn.shutdown().await;
+    }
+
     /// A backend: receive the frontend's spliced client fds over the local link and serve each with
     /// the hand-rolled HTTP stack. The received fd is treated as opaque CLIENT bytes conferring no
     /// authority (design F5). A dedicated blocking thread drains the link (the link I/O is
@@ -4896,16 +5215,32 @@ mod instance_serve {
         } else {
             BTreeMap::new()
         };
+        // Phase-5 `listen.gateway` self-host (the node-own reverse-proxy serve, OWNER DECISION D3): the
+        // INBOUND gateway-route-resolve-serve links this `backend.kv` holder is the RESOLVER for — it
+        // SERVES the typed route-resolve grammar (resolve a Host+path against the control-plane route
+        // set, control-plane routes ONLY) to a relaying `listen.gateway` FRONTEND over each. Keyed by the
+        // resolver label; empty unless this holder is wired as a gateway resolver. These are DEDICATED
+        // typed-frame links (the client fd never crosses them) — excluded from the client-splice
+        // selection below and served on their OWN threads (built after the handler, sharing its single
+        // control-plane store — never a second writer).
+        let gateway_resolve_serve_links: BTreeSet<String> = if self_host {
+            super::compute_gateway_route_resolve_links(config)
+                .remove(label)
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         // The INBOUND client-splice link = the first root-wired link that is NEITHER the
         // control-authorize relay link NOR any data-plane-serve relay link NOR any crown-mint relay link
-        // NOR any node-function-invoke relay link (a self-host backend RECEIVES client fds over the
-        // splice and RELAYS authorize / data-plane / mint / node-fn-invoke ops over the dedicated
-        // links). Deterministic (`links` is a `BTreeMap`).
+        // NOR any node-function-invoke relay link NOR any gateway-route-resolve-serve link (a self-host
+        // backend RECEIVES client fds over the splice and RELAYS/SERVES the typed grammars over the
+        // dedicated links). Deterministic (`links` is a `BTreeMap`).
         let is_dedicated_relay_link = |name: &str| -> bool {
             Some(name) == control_link_name.as_deref()
                 || backend_dataplane_links.values().any(|l| l == name)
                 || crown_mint_links.values().any(|l| l == name)
                 || node_fn_invoke_links.values().any(|l| l == name)
+                || gateway_resolve_serve_links.contains(name)
         };
         let (link_name, link_fd) = {
             let (name, fd) = fds
@@ -5010,9 +5345,26 @@ mod instance_serve {
             }
             by_authority
         };
+        // Adopt the INBOUND gateway-route-resolve-serve link endpoints (Phase-5 — the node-own
+        // reverse-proxy serve, OWNER DECISION D3): this `backend.kv` holder is the RESOLVER for each,
+        // answering the typed route-resolve grammar to a relaying `listen.gateway` FRONTEND. Each fd is
+        // adopted EXACTLY ONCE (distinct from the splice / control-authorize / data-plane / crown-mint /
+        // node-fn-invoke fds — a gateway-route-resolve link is `GatewayRouteResolveServe`-purpose-marked,
+        // disjoint). An fd-map drift (a designated link with no root-wired fd) is skipped — that resolve
+        // link simply isn't served, so the frontend's resolve over it fails closed. Served on their OWN
+        // threads below, sharing the handler's SINGLE control-plane store (never a second writer).
+        let gateway_resolve_endpoints: Vec<(String, LinkEndpoint)> = gateway_resolve_serve_links
+            .iter()
+            .filter_map(|name| {
+                fds.links.get(name).map(|&fd| {
+                    // SAFETY: `fd` is a distinct root-dup'd link fd named in the fd map; adopted ONCE.
+                    (name.clone(), unsafe { LinkEndpoint::from_inherited_fd(fd) })
+                })
+            })
+            .collect();
         // SAFETY: `link_fd` is the fd the root dup'd into this child + named in the fd map (the splice,
-        // distinct from the control-authorize / data-plane / crown-mint / node-fn-invoke fds adopted
-        // above).
+        // distinct from the control-authorize / data-plane / crown-mint / node-fn-invoke / gateway-
+        // route-resolve fds adopted above).
         let link = unsafe { LinkEndpoint::from_inherited_fd(link_fd) };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -5039,6 +5391,39 @@ mod instance_serve {
                     "[privsep] backend (node-self-host, P5-2): serving the authority-scoped node app \
                      router LIVE — read surfaces served from the held data plane, all else fail-closed"
                 );
+                // Phase-5 `listen.gateway` self-host (the node-own reverse-proxy serve, OWNER DECISION
+                // D3): if this `backend.kv` holder is wired as a gateway RESOLVER, serve the typed
+                // route-resolve grammar on its OWN thread per link — resolve a Host+path against the
+                // control-plane route set (control-plane routes ONLY) and answer a bounded target/refuse.
+                // It shares THIS handler's single control-plane store (`data_plane()` — never a second
+                // writer), runs concurrently with the client-splice consumer below, and lives for the
+                // instance (detached — the node's teardown closes the links / exits the process).
+                if !gateway_resolve_endpoints.is_empty() {
+                    let BackendHandler::SelfHost(node_handler) = &h else {
+                        // Unreachable: the self_host branch always builds a `SelfHost` handler. Refuse
+                        // fail-closed rather than silently skip the resolver serve.
+                        return Err(format!(
+                            "node-self-host gateway RESOLVER ({label}): the self-host handler was not \
+                             a SelfHost handler — cannot serve the gateway-route-resolve grammar. \
+                             Failing closed."
+                        ));
+                    };
+                    tracing::info!(
+                        instance = %label,
+                        links = gateway_resolve_endpoints.len(),
+                        "[privsep] node-self-host gateway RESOLVER: serving the gateway-route-resolve \
+                         grammar (control-plane-routes-only) to the listen.gateway frontend over the \
+                         dedicated link(s)"
+                    );
+                    for (rname, rlink) in gateway_resolve_endpoints {
+                        let dp = node_handler.data_plane().clone();
+                        let label_owned = label.to_string();
+                        tokio::task::spawn_blocking(move || {
+                            let handle = tokio::runtime::Handle::current();
+                            serve_gateway_route_resolve_link(&label_owned, &rname, &rlink, &dp, &handle);
+                        });
+                    }
+                }
                 h
             } else {
                 tracing::info!(
@@ -7311,6 +7696,124 @@ mod instance_serve {
     }
 
     // =====================================================================================
+    // Phase-5 `listen.gateway` self-host — the node-own GATEWAY ROUTE-RESOLVE relay (OWNER DECISION D3,
+    // "control-plane routes only"). The gateway analog of the served data-plane relay: a node-own
+    // `listen.gateway` FRONTEND (which holds NO backend — the mediated-link invariant, so it cannot
+    // read the route set itself) relays a bounded, TYPED gateway-route-resolve query (the request's
+    // `Host` + path) to a `backend.kv` RESOLVER over a dedicated GatewayRouteResolveServe link; the
+    // resolver reads the CONTROL-PLANE (operator/site) route set from its held control plane, resolves
+    // the upstream (control-plane routes ONLY — never a project/guest route), and answers a bounded
+    // reply (a resolved upstream TARGET string, or a fail-closed refusal). The frontend then dials the
+    // returned target under the PINNED anti-SSRF gate + splices (see
+    // `boatramp_server::privsep_gateway::serve_gateway_upstream`).
+    //
+    // The invariants a Security reviewer checks (honored structurally here):
+    // - CONTROL-PLANE ROUTES ONLY (D3) — the resolver consults ONLY the control-plane (operator/site)
+    //   route set; a project/guest route is NEVER resolved, so the node-own gateway can dial ONLY the
+    //   node's own control-plane upstreams. A host/path with no control-plane route is `Refused`.
+    // - MEDIATED LINK ONLY — the frontend holds NO backend; the client fd NEVER crosses this link (only
+    //   typed frames). The frontend dials the upstream itself (it holds the outbound-connect grant).
+    // - THE SSRF GATE IS NEVER WEAKENED — the dial goes through the verbatim `proxy::resolve_target` +
+    //   `gateway_addr_allowed_for` at the frontend (the dial point), so even a control-plane-declared
+    //   route to a metadata/private/rebind target is refused. The resolve grammar carries only a target
+    //   STRING; the gate binds the dial.
+    // - FAIL-CLOSED — any unroutable/unresolvable/unreachable request is a hard 502/503 at the frontend,
+    //   never a silent open proxy or a stubbed 200.
+    // =====================================================================================
+
+    /// A gateway route-resolve QUERY a node-own `listen.gateway` FRONTEND FORWARDS over a
+    /// [`LinkPurpose::GatewayRouteResolveServe`](boatramp_core::privsep::LinkPurpose::GatewayRouteResolveServe)
+    /// link to the `backend.kv` RESOLVER (Phase-5 — the node-own reverse-proxy serve). It carries the
+    /// request's `Host` + path the frontend PEEKed (never consumed — the client's request stays queued
+    /// for the splice); there is deliberately NO target or route in it — the FRONTEND holds no route set
+    /// (the mediated-link invariant), so the RESOLVER is the sole authority on which control-plane
+    /// upstream (if any) this host+path names. Mirrors the [`BackendDataPlaneCall`] discipline.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct GatewayRouteResolveCall {
+        /// The request `Host` (lowercased, port-stripped) the frontend peeked — the control-plane
+        /// host→owner→site resolution key (NEVER a target the frontend chose).
+        pub host: String,
+        /// The request-target path in the EXTERNAL frame (the operator route is judged here) — the
+        /// frontend peeked it from the request line.
+        pub external_path: String,
+        /// The request-target path in the app frame. Equal to `external_path` in this cut (no base_path
+        /// stripping at the node-own gateway front door yet — the deferred richness); carried as a
+        /// distinct field so the resolver can judge a project-frame route in a later increment.
+        pub request_path: String,
+    }
+
+    /// The bounded reply the `backend.kv` RESOLVER answers a [`GatewayRouteResolveCall`] with (Phase-5).
+    /// EITHER the control-plane-RESOLVED upstream target to dial OR a fail-closed [`Refused`](Self::Refused)
+    /// (no control-plane route for the host+path, an unknown/dangling upstream, an unresolvable site, an
+    /// out-of-scope compute-backed upstream, or a store error) — NEVER a partial/stubbed serve. The
+    /// frontend maps `Resolved` → dial-under-the-SSRF-gate + splice, `Refused` → a hard 502/503 to the
+    /// client. The target is a plain upstream URL string; it carries NO credential and NO guest bytes.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum GatewayRouteResolveReply {
+        /// The host+path resolved to a CONTROL-PLANE (operator/site) upstream — the raw target URL the
+        /// frontend dials under the pinned anti-SSRF gate. Control-plane-routes-only: this is ONLY ever a
+        /// control-plane-declared upstream, never a project/guest route.
+        Resolved { target: String },
+        /// Fail-closed refusal with a non-secret reason (the frontend returns a hard 502/503 — never an
+        /// open proxy, never a stubbed 200).
+        Refused { reason: String },
+    }
+
+    /// The RELAY CLIENT a node-own `listen.gateway` FRONTEND uses to DRIVE a gateway route-resolve query
+    /// over its
+    /// [`LinkPurpose::GatewayRouteResolveServe`](boatramp_core::privsep::LinkPurpose::GatewayRouteResolveServe)
+    /// link to the `backend.kv` RESOLVER (Phase-5 — the gateway analog of [`BackendDataPlaneClient`]).
+    /// Cheaply cloneable (the link is `Arc`-shared) so it is cloned into each connection task; the
+    /// `Mutex` serializes request/response pairs over the one link so concurrent resolves cannot
+    /// interleave frames. It NEVER holds a backend — it forwards the `Host`+path and receives a bounded
+    /// [`GatewayRouteResolveReply`] (a target string, never a credential).
+    #[derive(Clone)]
+    pub(super) struct GatewayRouteResolveClient {
+        link_name: String,
+        link: Arc<std::sync::Mutex<LinkEndpoint>>,
+    }
+
+    impl GatewayRouteResolveClient {
+        pub(super) fn new(link_name: String, link: LinkEndpoint) -> Self {
+            Self {
+                link_name,
+                link: Arc::new(std::sync::Mutex::new(link)),
+            }
+        }
+
+        /// Relay ONE route-resolve query to the resolver and return its typed reply. The link I/O is
+        /// BLOCKING (so it runs on a `spawn_blocking` thread); the bounded read deadline turns a
+        /// dead/stalled resolver into a fail-closed `Err` rather than a hang. A transport / codec failure
+        /// is an `Err` (⇒ the frontend refuses the request closed, a hard 503).
+        pub(super) async fn resolve(
+            &self,
+            call: GatewayRouteResolveCall,
+        ) -> Result<GatewayRouteResolveReply, String> {
+            let link = Arc::clone(&self.link);
+            let link_name = self.link_name.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = link
+                    .lock()
+                    .map_err(|_| "gateway-route-resolve link mutex poisoned".to_string())?;
+                let bytes = serde_json::to_vec(&call)
+                    .map_err(|e| format!("encoding the gateway-route-resolve query: {e}"))?;
+                guard.send_frame(&bytes).map_err(|e| {
+                    format!("relaying the gateway-route-resolve query over {link_name:?}: {e}")
+                })?;
+                let reply = guard
+                    .recv_frame_within(DEFAULT_LINK_READ_DEADLINE)
+                    .map_err(|e| {
+                        format!("reading the gateway-route-resolve reply over {link_name:?}: {e}")
+                    })?;
+                serde_json::from_slice::<GatewayRouteResolveReply>(&reply)
+                    .map_err(|e| format!("decoding the gateway-route-resolve reply: {e}"))
+            })
+            .await
+            .map_err(|e| format!("gateway-route-resolve relay task join: {e}"))?
+        }
+    }
+
+    // =====================================================================================
     // Phase-5 self-host — the SPLIT-exec NODE-OWN-FUNCTION invoke relay (owner decision D4). The
     // group-D analog of the served data-plane relay: a relaying `backend.kv`/control instance (which
     // serves `/_node/fn/*` + AUTHORIZES the end principal at its held control plane — revocation + a
@@ -8163,6 +8666,63 @@ mod instance_serve {
         }
     }
 
+    /// The blocking receiver-side serve loop for ONE gateway-route-resolve-serve link (Phase-5
+    /// `listen.gateway` self-host — the node-own reverse-proxy serve, OWNER DECISION D3): the gateway
+    /// analog of [`serve_backend_data_plane_link`]. Receive a bounded [`GatewayRouteResolveCall`] (the
+    /// request's `Host` + path a `listen.gateway` FRONTEND peeked + relayed), resolve it
+    /// CONTROL-PLANE-ROUTES-ONLY against the held control plane
+    /// ([`NodeDataPlane::resolve_gateway_route`], driven on the handed runtime — the resolution is async
+    /// control-plane I/O, the recv is blocking), and reply a bounded [`GatewayRouteResolveReply`] (a
+    /// resolved upstream TARGET string, or a fail-closed refusal — NEVER a credential, NEVER guest
+    /// bytes). A read deadline bounds an in-progress frame (slowloris); a malformed request is a
+    /// non-secret `Refused`. Loops until the peer closes (EOF) or a transport error. The client fd NEVER
+    /// crosses this link (only typed frames) — the FRONTEND dials the resolved upstream itself.
+    pub(super) fn serve_gateway_route_resolve_link(
+        label: &str,
+        link_name: &str,
+        link: &LinkEndpoint,
+        data_plane: &NodeDataPlane,
+        rt: &tokio::runtime::Handle,
+    ) {
+        loop {
+            let frame = match link.recv_frame_within(DEFAULT_LINK_READ_DEADLINE) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    tracing::debug!(instance = %label, link = %link_name, "[privsep] gateway-route-resolve: peer closed the link (EOF)");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] gateway-route-resolve: link recv ended (fail-closed)");
+                    return;
+                }
+            };
+            let reply = match serde_json::from_slice::<GatewayRouteResolveCall>(&frame) {
+                Ok(call) => rt.block_on(data_plane.resolve_gateway_route(
+                    &call.host,
+                    &call.external_path,
+                    &call.request_path,
+                )),
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] gateway-route-resolve: malformed request — refusing");
+                    GatewayRouteResolveReply::Refused {
+                        reason: "malformed gateway-route-resolve request".to_string(),
+                    }
+                }
+            };
+            let bytes = match serde_json::to_vec(&reply) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] gateway-route-resolve: encoding the reply failed — ending peer");
+                    return;
+                }
+            };
+            if let Err(e) = link.send_frame(&bytes) {
+                tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] gateway-route-resolve: sending the reply failed — ending peer");
+                return;
+            }
+        }
+    }
+
     /// The minimum object age the boot write-plane GC pass uses (LOW-1). The self-host `backend.kv`
     /// holder opens a LOCAL, single-node control-plane store ([`build_routing_deploy_store`] opens
     /// SlateDB on the local FS — `slate_s3: None` — or a SQL KV; a shared/clustered VM/netns data-holder
@@ -8744,6 +9304,15 @@ mod instance_serve {
                 node_fn_relays: BTreeMap::new(),
                 local_data_plane: None,
             }
+        }
+
+        /// The instance's node DATA PLANE (the held `backend.kv` control plane, or `Refusing`). Borrowed
+        /// so the node-own gateway RESOLVER serve (Phase-5 — the reverse-proxy serve) can share THIS
+        /// handler's single control-plane store (never a second writer) to answer gateway-route-resolve
+        /// queries over the dedicated link, concurrently with the client-splice serve. `NodeDataPlane` is
+        /// `Arc`-backed, so the resolve-serve threads clone this to run their blocking loops.
+        pub(super) fn data_plane(&self) -> &NodeDataPlane {
+            &self.data_plane
         }
 
         /// Attach the Phase-5 SERVED guest DATA-PLANE composite server for the backends THIS instance
@@ -10384,6 +10953,115 @@ mod instance_serve {
             }
         }
 
+        /// Resolve a node-own gateway reverse-proxy request's upstream from the held `backend.kv`
+        /// CONTROL PLANE (Phase-5 `listen.gateway` self-host — the node-own reverse-proxy serve, OWNER
+        /// DECISION D3 "control-plane routes only"): the AUTHORITATIVE host→owner→site resolution (the
+        /// SAME [`resolve_site_by_host`](boatramp_core::deploy::DeployStore::resolve_site_by_host) the
+        /// read/data planes use), then the site's CONTROL-PLANE (operator) gateway route set run through
+        /// [`boatramp_core::gateway::resolve_gateway`] with the **project tier explicitly withheld**
+        /// (`project = None`) — so ONLY an operator/control-plane-declared route can match (D3: the
+        /// node-own gateway dials ONLY the node's own control-plane upstreams, never a project/guest
+        /// route). Returns the resolved upstream TARGET string for the frontend to dial under the pinned
+        /// anti-SSRF gate, or a fail-closed [`GatewayRouteResolveReply::Refused`] (no control-plane
+        /// route, an unknown/dangling or compute-backed upstream, an unowned/un-routable host, or a store
+        /// error — never an open proxy).
+        ///
+        /// It carries NO frontend/guest assertion: a compromised frontend can at most NAME a host+path,
+        /// which resolves to whatever control-plane route legitimately exists for it (or nothing). The
+        /// pinned anti-SSRF/anti-rebind gate binds the DIAL at the frontend
+        /// ([`boatramp_server::privsep_gateway::serve_gateway_upstream`]), so even a control-plane route
+        /// to a metadata/private/rebind target is refused there — this method's job is the
+        /// control-plane-routes-only lookup, the frontend's is the SSRF-gated dial.
+        pub(super) async fn resolve_gateway_route(
+            &self,
+            host: &str,
+            external_path: &str,
+            request_path: &str,
+        ) -> GatewayRouteResolveReply {
+            use boatramp_core::gateway::{GatewayResolution, GatewayTier, resolve_gateway};
+            use boatramp_core::project::ProjectRef;
+
+            let refuse = |reason: &str| GatewayRouteResolveReply::Refused {
+                reason: reason.to_string(),
+            };
+            if host.is_empty() {
+                return refuse("no Host in the gateway request (control-plane-routes-only)");
+            }
+            let store = match self {
+                Self::Deploy(store) => store,
+                Self::Refusing => {
+                    return refuse(
+                        "this instance holds no backend.kv control-plane store to resolve the gateway \
+                         route",
+                    );
+                }
+            };
+            // AUTHORITATIVE host→owner (project, site) — the SAME control-plane resolution the read
+            // plane uses. An unowned host has no control-plane routes ⇒ fail-closed.
+            let owner = match store.resolve_site_by_host(host).await {
+                Ok(Some(owner)) => owner,
+                Ok(None) => {
+                    return refuse(
+                        "the Host resolves to no registered control-plane deploy (no routes to serve)",
+                    );
+                }
+                Err(e) => return refuse(&format!("control-plane host resolution failed: {e}")),
+            };
+            // The site's gateway config = the CONTROL-PLANE (operator) route set.
+            let site_cfg = match store
+                .get_site_config(ProjectRef::new(&owner.project), &owner.site)
+                .await
+            {
+                Ok(Some(cfg)) => cfg,
+                Ok(None) => return refuse("the resolved site has no config (no gateway routes)"),
+                Err(e) => return refuse(&format!("control-plane site-config read failed: {e}")),
+            };
+            let Some(site_gw) = site_cfg.gateway.as_ref() else {
+                return refuse(
+                    "the resolved site declares no gateway routes (control-plane-routes-only)",
+                );
+            };
+            // CONTROL-PLANE ROUTES ONLY (D3): the PROJECT tier is explicitly withheld (`None`), so ONLY
+            // an operator/site (control-plane-declared) route can match. A project/guest route is never
+            // consulted here.
+            match resolve_gateway(None, Some(site_gw), external_path, request_path) {
+                GatewayResolution::NoMatch => {
+                    refuse("no control-plane (operator) gateway route matched the request")
+                }
+                GatewayResolution::UnknownUpstream { .. } => {
+                    refuse("the matched control-plane gateway route references an unknown upstream")
+                }
+                GatewayResolution::Matched(m) => {
+                    // The node-own gateway dials ONLY control-plane/operator routes (D3). With the
+                    // project tier withheld, a match is always `Operator`; assert it defensively.
+                    if m.tier != GatewayTier::Operator {
+                        return refuse(
+                            "the matched gateway route is not a control-plane (operator) route — \
+                             control-plane-routes-only",
+                        );
+                    }
+                    // A compute-backed upstream needs the live replica pool (project-scoped) — out of
+                    // scope for this DSN-serve-analog first serve; refuse rather than dial a placeholder.
+                    if m.upstream.compute.is_some() {
+                        return refuse(
+                            "the control-plane upstream is compute-backed (live replica pool) — not \
+                             served by the node-own gateway in this cut",
+                        );
+                    }
+                    let target = m.upstream.target.trim();
+                    if target.is_empty() {
+                        return refuse(
+                            "the control-plane upstream has no raw target (a pool/DNS/compute upstream \
+                             is not served by the node-own gateway in this cut)",
+                        );
+                    }
+                    GatewayRouteResolveReply::Resolved {
+                        target: target.to_string(),
+                    }
+                }
+            }
+        }
+
         /// **P5-3 WRITE-PLANE boot self-validation (the Landlock MUTATION surface).** Exercise the REAL
         /// control-plane store MUTATION path end-to-end against the held `backend.kv` store, UNDER this
         /// instance's per-capability seccomp/Landlock profile, and fail closed on any error. This is the
@@ -11685,6 +12363,75 @@ mod instance_serve {
         tokio::time::timeout(deadline, scan).await.ok().flatten()
     }
 
+    /// Peek BOTH the request-target path (from the request line) AND the `Host` header off ONE accepted
+    /// connection, deadline-bounded, WITHOUT consuming anything (`MSG_PEEK`) — the node-own gateway
+    /// frontend's classify step (Phase-5 `listen.gateway` self-host serve). Returns `(host, path)` where
+    /// `host` is lowercased + port-stripped and `path` is the origin-form request-target with any query
+    /// stripped. `None` when the peer closes, the header block completes without BOTH a complete request
+    /// line and a `Host` (refuse — control-plane-routes-only needs both to resolve), the request is not
+    /// origin-form (absolute/asterisk form — not a reverse-proxy shape), the header block exceeds the
+    /// 8 KiB peek cap, or the deadline fires (slowloris). Plaintext HTTP/1.1 only (the same peek shape
+    /// as [`peek_host_async`]); TLS-SNI / HTTP/2 at the node-own front door is a follow-on.
+    pub(super) async fn peek_host_and_target_async(
+        conn: &tokio::net::TcpStream,
+        deadline: std::time::Duration,
+    ) -> Option<(String, String)> {
+        let scan = async {
+            let mut buf = [0u8; 8192];
+            let mut last_n = 0usize;
+            loop {
+                let n = conn.peek(&mut buf).await.ok()?;
+                if n == 0 {
+                    return None; // peer closed before sending a request
+                }
+                // Both the request line (first CRLF-terminated line) and a complete Host header must be
+                // present. The Host comes AFTER the request line, so if Host parses, the request line
+                // is complete too — but require both explicitly for a clean refuse.
+                if let (Some(path), Some(host)) = (
+                    parse_request_target(&buf[..n]),
+                    parse_host_header(&buf[..n]),
+                ) {
+                    return Some((host, path));
+                }
+                // A complete header block with a missing/unparseable request-line-or-Host ⇒ refuse.
+                if find_subslice(&buf[..n], b"\r\n\r\n").is_some() {
+                    return None;
+                }
+                if n == buf.len() {
+                    return None; // header block larger than the cap — refuse fail-closed
+                }
+                if n == last_n {
+                    // No new bytes since the last peek — yield briefly so a dribbling peer cannot
+                    // busy-loop this task (strictly bounded by the enclosing `deadline`).
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                last_n = n;
+            }
+        };
+        tokio::time::timeout(deadline, scan).await.ok().flatten()
+    }
+
+    /// Parse the ORIGIN-FORM request-target path from the request line (the FIRST CRLF-terminated line:
+    /// `METHOD SP request-target SP HTTP/x.y`). Returns the path with any `?query` stripped; `None` for
+    /// an incomplete request line, a non-origin-form target (absolute/authority/asterisk form — not a
+    /// reverse-proxy request the node-own gateway routes), or a malformed line. Allocation-bounded (the
+    /// peeked header is capped at 8 KiB).
+    fn parse_request_target(buf: &[u8]) -> Option<String> {
+        let eol = find_subslice(buf, b"\r\n")?;
+        let line = std::str::from_utf8(&buf[..eol]).ok()?;
+        let mut parts = line.split(' ');
+        let _method = parts.next()?;
+        let target = parts.next()?;
+        // Reject a missing version token (a malformed/truncated request line).
+        parts.next()?;
+        // Origin-form only: the target is an absolute PATH. Strip any query for route matching.
+        let path = target.split('?').next().unwrap_or(target);
+        if path.is_empty() || !path.starts_with('/') {
+            return None;
+        }
+        Some(path.to_string())
+    }
+
     /// Parse the `Host` header value (lowercased, port stripped) from a COMPLETE header line in `buf`
     /// (one terminated by CRLF, so a partial peek never yields a truncated host). Case-insensitive
     /// header name; returns `None` if the end-of-headers is reached without a complete Host line.
@@ -12410,6 +13157,12 @@ mod tests {
             instance_listener_addr(&[HostAuthority::ListenPublicTls], &cfg),
             Some(addr)
         );
+        // A node-self-host `listen.gateway` holder (the node-own reverse-proxy front door) binds
+        // serve.addr too (Phase-5 — it accepts the public client it proxies).
+        assert_eq!(
+            instance_listener_addr(&[HostAuthority::ListenGateway], &cfg),
+            Some(addr)
+        );
         // A backend / signer / non-public-listener instance binds nothing here (Phase 1).
         assert_eq!(
             instance_listener_addr(&[HostAuthority::BackendKv], &cfg),
@@ -12418,7 +13171,7 @@ mod tests {
         assert_eq!(
             instance_listener_addr(&[HostAuthority::ListenMail], &cfg),
             None,
-            "only the PUBLIC listener is wired in the Phase-1 cut"
+            "only the PUBLIC listener (+ the node-own gateway front door) is wired in this cut"
         );
         // A public holder with no serve.addr configured binds nothing (nothing to pass).
         cfg.serve.as_mut().unwrap().addr = None;
@@ -13718,6 +14471,200 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             super::derive_node_backend_dataplane_endpoints(&cfg2, "relayer").is_empty(),
             "a Relay splice link is NEVER a data-plane-serve endpoint (dedicated marker required)"
         );
+    }
+
+    /// `compute_gateway_route_resolve_links` + `derive_node_gateway_route_resolve_endpoint` (Phase-5
+    /// `listen.gateway` self-host — the node-own reverse-proxy serve): an explicit
+    /// `GatewayRouteResolveServe` link with EXACTLY ONE `backend.kv` RESOLVER + a `listen.gateway`
+    /// FRONTEND designates the resolver; the frontend derives the resolve endpoint over it. The resolver
+    /// derives nothing (it SERVES, never relays). A `Relay` splice between the same pair is NOT
+    /// designated. Pure.
+    #[test]
+    fn p5_gateway_route_resolve_endpoint_derivation() {
+        use boatramp_core::privsep::LinkPurpose;
+
+        // gw (listen.gateway FRONTEND) --GatewayRouteResolveServe--> resolver (backend.kv)
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "gw".to_string(),
+            inst(&[HostAuthority::ListenGateway], &["to-gw"]),
+        );
+        instances.insert(
+            "resolver".to_string(),
+            inst(&[HostAuthority::BackendKv], &["to-gw"]),
+        );
+        let mut links = BTreeMap::new();
+        links.insert(
+            "to-gw".to_string(),
+            PrivsepLink {
+                from: "gw".to_string(),
+                to: "resolver".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::GatewayRouteResolveServe,
+            },
+        );
+        let mut privsep = clean_privsep();
+        privsep.instances = instances;
+        privsep.links = links;
+        let cfg = cfg_with(Some(privsep));
+
+        // The RESOLVER (backend.kv) is designated the serve link; the frontend is not.
+        let serve_links = super::compute_gateway_route_resolve_links(&cfg);
+        assert_eq!(
+            serve_links.get("resolver"),
+            Some(&BTreeSet::from(["to-gw".to_string()])),
+            "the backend.kv resolver is designated the gateway-route-resolve-serve link"
+        );
+        assert!(
+            !serve_links.contains_key("gw"),
+            "the listen.gateway FRONTEND is NOT designated (it SERVES nothing — it relays the query)"
+        );
+        // The FRONTEND derives the resolve endpoint over the serve link.
+        assert_eq!(
+            super::derive_node_gateway_route_resolve_endpoint(&cfg, "gw"),
+            Some("to-gw".to_string()),
+            "the gateway frontend reaches the resolver over the dedicated resolve endpoint"
+        );
+        // The RESOLVER derives nothing (it holds no listen.gateway — it serves the grammar).
+        assert_eq!(
+            super::derive_node_gateway_route_resolve_endpoint(&cfg, "resolver"),
+            None,
+            "the resolver (no listen.gateway) derives no resolve endpoint — it SERVES, never relays"
+        );
+
+        // A `Relay` (splice) link between the same pair is NOT a gateway-route-resolve endpoint.
+        let mut privsep2 = clean_privsep();
+        privsep2.instances = cfg.privsep.as_ref().unwrap().instances.clone();
+        privsep2.links = BTreeMap::from([(
+            "to-gw".to_string(),
+            PrivsepLink {
+                from: "gw".to_string(),
+                to: "resolver".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::Relay,
+            },
+        )]);
+        let cfg2 = cfg_with(Some(privsep2));
+        assert_eq!(
+            super::derive_node_gateway_route_resolve_endpoint(&cfg2, "gw"),
+            None,
+            "a Relay splice link is NEVER a gateway-route-resolve endpoint (dedicated marker required)"
+        );
+        assert!(
+            super::compute_gateway_route_resolve_links(&cfg2).is_empty(),
+            "a Relay splice link designates no resolver"
+        );
+    }
+
+    /// `NodeDataPlane::resolve_gateway_route` (Phase-5 `listen.gateway` self-host — the node-own
+    /// reverse-proxy serve, OWNER DECISION D3 "control-plane routes only"): a host that resolves to a
+    /// control-plane deploy whose SITE declares an operator gateway route to an upstream resolves to that
+    /// upstream's TARGET; an unmatched path REFUSES (no control-plane route); an unowned host REFUSES (no
+    /// deploy); a site with no gateway config REFUSES. The resolver consults ONLY the site (operator)
+    /// route set (control-plane-routes-only — the project tier is withheld structurally). Exercises the
+    /// real control-plane read path over an in-memory store.
+    #[tokio::test]
+    async fn p5_gateway_route_resolve_control_plane_routes_only() {
+        use super::instance_serve::{GatewayRouteResolveReply, NodeDataPlane};
+        use boatramp_core::config::SiteConfig;
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::gateway::{GatewayConfig, GatewayRoute, Upstream};
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_core::project::{DomainOwner, ProjectRef};
+        use boatramp_storage::FsStorage;
+        use std::sync::Arc;
+
+        let dir =
+            std::env::temp_dir().join(format!("boatramp-gw-resolve-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the test blob dir");
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(FsStorage::new(dir.join("blobs"))), kv.clone());
+
+        // A SITE with a CONTROL-PLANE (operator) gateway route: `/app` → upstream `u` (a loopback
+        // target). This is the node's own control-plane route set.
+        let upstream_target = "http://127.0.0.1:12345/";
+        let mut gw = GatewayConfig::default();
+        gw.upstreams.insert(
+            "u".to_string(),
+            Upstream {
+                target: upstream_target.to_string(),
+                ..Default::default()
+            },
+        );
+        gw.routes.push(GatewayRoute {
+            matches: "/app".to_string(),
+            upstream: "u".to_string(),
+        });
+        let site = SiteConfig {
+            gateway: Some(gw),
+            ..Default::default()
+        };
+        store
+            .set_site_config(ProjectRef::new("shop"), "main", &site)
+            .await
+            .expect("persist the site config with a control-plane gateway route");
+        // Register the host→owner control-plane mapping (how the read plane resolves a host).
+        kv.put(
+            "domain/app.example",
+            DomainOwner::new("shop", "main").to_bytes(),
+        )
+        .await
+        .expect("seed the domain owner");
+
+        let plane = NodeDataPlane::Deploy(store);
+
+        // A request to the routed path resolves to the control-plane upstream target.
+        match plane
+            .resolve_gateway_route("app.example", "/app", "/app")
+            .await
+        {
+            GatewayRouteResolveReply::Resolved { target } => assert_eq!(
+                target, upstream_target,
+                "a control-plane route resolves to its upstream target"
+            ),
+            GatewayRouteResolveReply::Refused { reason } => {
+                panic!("the routed request must resolve, got Refused: {reason}")
+            }
+        }
+        // An UNMATCHED path on the same host refuses (no control-plane route for it).
+        assert!(
+            matches!(
+                plane
+                    .resolve_gateway_route("app.example", "/nope", "/nope")
+                    .await,
+                GatewayRouteResolveReply::Refused { .. }
+            ),
+            "an unrouted path must REFUSE (no control-plane route)"
+        );
+        // An UNOWNED host refuses (no control-plane deploy → no routes).
+        assert!(
+            matches!(
+                plane
+                    .resolve_gateway_route("stranger.example", "/app", "/app")
+                    .await,
+                GatewayRouteResolveReply::Refused { .. }
+            ),
+            "an unowned host must REFUSE (no control-plane deploy)"
+        );
+        // An empty host refuses (nothing to resolve).
+        assert!(
+            matches!(
+                plane.resolve_gateway_route("", "/app", "/app").await,
+                GatewayRouteResolveReply::Refused { .. }
+            ),
+            "an empty host must REFUSE"
+        );
+        // A `Refusing` plane (no backend.kv) refuses every route.
+        assert!(
+            matches!(
+                NodeDataPlane::Refusing
+                    .resolve_gateway_route("app.example", "/app", "/app")
+                    .await,
+                GatewayRouteResolveReply::Refused { .. }
+            ),
+            "an instance with no control-plane store must REFUSE"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// REGRESSION (the live-only wiring class the socketpair round-trip test blinded us to): given a

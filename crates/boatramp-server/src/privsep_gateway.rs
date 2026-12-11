@@ -249,6 +249,66 @@ pub async fn validate_node_gateway_plane() -> Result<(), String> {
     Ok(())
 }
 
+/// **Node-own gateway reverse-proxy SERVE — the DIAL + splice half** (Phase-5 `listen.gateway`
+/// self-host serve; OWNER DECISION D3 "control-plane routes only"). Serve ONE accepted client
+/// connection as a reverse-proxy hop to the upstream `target` the `backend.kv` RESOLVER resolved
+/// CONTROL-PLANE-ROUTES-ONLY from its held control plane and relayed back to the gateway frontend over
+/// the dedicated gateway-route-resolve link. This half runs ON the `listen.gateway` FRONTEND — the
+/// only instance that holds BOTH the client fd AND the restricted outbound-`connect` grant — and is
+/// the live-serve counterpart of [`validate_node_gateway_plane`]'s boot dial-trust probe.
+///
+/// **The pinned anti-SSRF/anti-rebind gate is the VERBATIM `proxy` policy, NEVER weakened.** The dial
+/// goes through the EXACT [`resolve_target`] (parse + DNS-pin + [`gateway_addr_allowed_for`] on EVERY
+/// resolved address) that `validate_node_gateway_plane` validates — the single source of truth, not a
+/// reimplementation. So a link-local / cloud-metadata (169.254.169.254, refused in EVERY tier), a
+/// private/loopback-range target not opted in by the posture, or a DNS-rebind target is REFUSED. The
+/// route is control-plane/operator-declared (D3), so the OPERATOR-tier policy
+/// ([`GatewayTargetPolicy::Operator`]) binds it — the SAME tier `validate_node_gateway_plane` uses for
+/// a control-plane-resolved route.
+///
+/// Fail-closed: a refused / unresolvable / unreachable upstream returns `Err` so the caller writes a
+/// 502/503 to the client and closes — NEVER a silent open proxy, NEVER a stubbed 200. The client's
+/// request bytes were MSG_PEEKed non-destructively by the frontend (to extract the `Host` + path it
+/// relayed), so the full request is still queued on the client socket and is spliced through verbatim
+/// (a transparent reverse-proxy hop; the HTTP-level strip-prefix / host-header rewrite the monolith
+/// `dispatch_gateway` applies is the deferred richness, not this first serve).
+pub async fn serve_gateway_upstream(
+    target: &str,
+    posture: &boatramp_core::security::SecurityPosture,
+    client: &mut tokio::net::TcpStream,
+) -> Result<(), String> {
+    // The pinned anti-SSRF/anti-rebind gate — OPERATOR tier (control-plane-routes-only: the node-own
+    // gateway dials ONLY the node's own control-plane upstreams). `resolve_target` parses the target,
+    // resolves it, and runs `gateway_addr_allowed_for` on EVERY resolved address POST-resolution, so a
+    // hostname cannot DNS-rebind to an internal target and the cloud-metadata address is refused in
+    // every tier/posture. This is the SAME call (not a copy) the boot dial-trust self-validation runs.
+    let resolved = resolve_target(target, GatewayTargetPolicy::Operator, posture)
+        .await
+        .map_err(|_| {
+            "the control-plane-resolved upstream was REFUSED by the pinned anti-SSRF gate \
+             (link-local/metadata/private-range/DNS-rebind) — refusing the reverse-proxy hop \
+             fail-closed, never an open proxy"
+                .to_string()
+        })?;
+    // Dial the pinned, SSRF-checked address (no TOCTOU — `resolve_target` pinned + checked it) under
+    // the `listen.gateway` outbound-`connect` grant. A dial failure fails the hop closed.
+    let mut upstream = tokio::net::TcpStream::connect(resolved.addr)
+        .await
+        .map_err(|e| {
+            format!(
+                "dialing the control-plane-resolved upstream {} under the listen.gateway \
+                 outbound-connect grant: {e}",
+                resolved.addr
+            )
+        })?;
+    // Splice the client <-> upstream byte streams (the request head was only PEEKed, so it is still
+    // queued on the client socket and forwarded here).
+    tokio::io::copy_bidirectional(client, &mut upstream)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("splicing the gateway client<->upstream reverse-proxy hop: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +324,109 @@ mod tests {
         validate_node_gateway_plane()
             .await
             .expect("the gateway dial-trust self-validation must pass over loopback (both teeth)");
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The node-own gateway reverse-proxy SERVE path ([`serve_gateway_upstream`]) splices an accepted
+    /// client to a CONTROL-PLANE-RESOLVED loopback upstream end-to-end — the ALLOWED tooth of the serve
+    /// path, with loopback opted in by the `SingleTenant` posture (the node's own control-plane
+    /// upstreams are commonly loopback). Proves the real dial + bidirectional splice, not a stub.
+    #[tokio::test]
+    async fn gateway_serve_splices_an_allowed_loopback_upstream() {
+        // An upstream echo server on loopback (the control-plane-resolved target).
+        let upstream = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the upstream echo listener");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            if let Ok((mut c, _)) = upstream.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = c.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = c.write_all(&buf[..n]).await;
+                    let _ = c.flush().await;
+                }
+            }
+        });
+
+        // A connected client pair: `driver` is the test's end; `client` is the accepted client fd the
+        // gateway frontend would have spliced.
+        let gate_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the client-side listener");
+        let gate_addr = gate_listener.local_addr().expect("client-side addr");
+        let driver_fut = tokio::net::TcpStream::connect(gate_addr);
+        let (driver, accepted) = tokio::join!(driver_fut, gate_listener.accept());
+        let mut driver = driver.expect("driver connect");
+        let (mut client, _) = accepted.expect("accept the client");
+
+        let target = format!("http://{}:{}/", Ipv4Addr::LOCALHOST, upstream_addr.port());
+        // SingleTenant opts loopback in (`allow_site_private_upstreams`), so the operator-declared
+        // loopback upstream passes the pinned anti-SSRF gate — exactly as the boot self-validation.
+        let posture = SecurityProfile::SingleTenant.preset();
+        let serve =
+            tokio::spawn(
+                async move { serve_gateway_upstream(&target, &posture, &mut client).await },
+            );
+
+        driver
+            .write_all(b"ping")
+            .await
+            .expect("write to the gateway");
+        driver.flush().await.expect("flush");
+        let mut echoed = [0u8; 4];
+        driver
+            .read_exact(&mut echoed)
+            .await
+            .expect("read the upstream echo back through the gateway splice");
+        assert_eq!(
+            &echoed, b"ping",
+            "the gateway must splice client<->upstream verbatim"
+        );
+        drop(driver);
+        let _ = serve.await;
+    }
+
+    /// The serve path REFUSES a cloud-metadata (169.254.169.254) upstream even under the operator tier
+    /// + a loopback-permissive posture — the verbatim pinned anti-SSRF gate's defense-in-depth tooth on
+    /// the SERVE path (no open proxy to the metadata endpoint). Fail-closed `Err` BEFORE any dial.
+    #[tokio::test]
+    async fn gateway_serve_refuses_the_cloud_metadata_target() {
+        let (mut client, _keep) = connected_pair().await;
+        let posture = SecurityProfile::SingleTenant.preset();
+        let r = serve_gateway_upstream("http://169.254.169.254/", &posture, &mut client).await;
+        assert!(
+            r.is_err(),
+            "the serve path must REFUSE the cloud-metadata address in every tier/posture"
+        );
+    }
+
+    /// The serve path REFUSES a private/loopback upstream when the posture does NOT opt private
+    /// upstreams in (the strict `MultiTenant` default) — the posture-gated operator-tier SSRF tooth on
+    /// the serve path. Fail-closed `Err` BEFORE any splice.
+    #[tokio::test]
+    async fn gateway_serve_refuses_a_private_target_under_strict_posture() {
+        let (mut client, _keep) = connected_pair().await;
+        let posture = SecurityProfile::MultiTenant.preset();
+        let r = serve_gateway_upstream("http://127.0.0.1:9/", &posture, &mut client).await;
+        assert!(
+            r.is_err(),
+            "the serve path must REFUSE a private/loopback upstream under a strict (no \
+             allow_site_private_upstreams) posture"
+        );
+    }
+
+    /// A throwaway connected loopback TCP pair; returns the end to hand `serve_gateway_upstream` as the
+    /// accepted client plus the other end (kept alive so the pair is not torn down early).
+    async fn connected_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind pair listener");
+        let addr = l.local_addr().expect("pair addr");
+        let a_fut = tokio::net::TcpStream::connect(addr);
+        let (a, b) = tokio::join!(a_fut, l.accept());
+        (b.expect("accept pair").0, a.expect("connect pair"))
     }
 }

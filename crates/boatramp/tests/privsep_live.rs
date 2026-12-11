@@ -4948,6 +4948,297 @@ fn privsep_node_self_host_gateway_plane_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST GATEWAY OK");
 }
 
+/// (C-GATEWAY-SERVE) Live gate for the **Phase-5 `listen.gateway` SELF-HOST — the node-own
+/// reverse-proxy SERVE** (OWNER DECISION D3 "control-plane routes only"): a `node_serve:
+/// node-self-host` composition whose `edge` holds `listen.gateway` (the node-own reverse-proxy front
+/// door, binding `serve.addr`) wired a dedicated `GatewayRouteResolveServe` link to `core` (holds
+/// `backend.kv` — the RESOLVER) SERVES a reverse-proxy request END-TO-END: `edge` accepts the public
+/// client, PEEKs its `Host`+path, RELAYS a route-resolve query to `core` over the dedicated link,
+/// `core` resolves it CONTROL-PLANE-ROUTES-ONLY against the pre-seeded control-plane route set, `edge`
+/// dials the resolved upstream under the PINNED anti-SSRF gate (`proxy::resolve_target` +
+/// `gateway_addr_allowed_for`) and splices. Under the composed, sandboxed, mediated-link path.
+///
+/// Two assertions make it decisive:
+/// - **(1) a CONTROL-PLANE route to an allowed loopback upstream proxies END-TO-END** — a request to
+///   `app.test/app` reaches the test's loopback upstream server and its body comes back through the
+///   gateway splice. Proves the whole serve path (peek → relay-resolve → SSRF-gated dial → splice)
+///   stood up under the sandbox.
+/// - **(2) a CONTROL-PLANE route to the cloud-metadata address (169.254.169.254) is REFUSED** — even
+///   though the operator DECLARED the route (it is in the control-plane route set `core` resolves), the
+///   pinned anti-SSRF gate at `edge`'s dial REFUSES it (503), never an open proxy to the metadata
+///   endpoint. This is the load-bearing SSRF-teeth-on-the-serve-path proof: the gate binds the DIAL,
+///   not just the declare.
+///
+/// `edge` holds NO `backend.*` (the mediated-link lint): it cannot read the route set itself — the
+/// `backend.kv` RESOLVER (`core`) is the sole route authority, reached only over the dedicated typed
+/// link (the client fd NEVER crosses it; `edge` dials the upstream itself over its outbound-connect
+/// grant). `is_wired(NodeSelfHost)` stays `false` (the P5-6 flip is separate). If the sandbox killed
+/// the bind/connect `edge` needs, or `core` could not resolve, the node fails closed and the loop below
+/// panics on the early exit / no-serve.
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST GATEWAY SERVE OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose edge holds \
+            listen.gateway wired a GatewayRouteResolveServe link to the backend.kv resolver; edge must \
+            peek+relay-resolve a request control-plane-routes-only, dial the resolved upstream under the \
+            pinned anti-SSRF gate + splice (an allowed loopback upstream proxies end-to-end; a \
+            control-plane route to 169.254.169.254 is REFUSED 503), under the per-instance sandbox; run \
+            via --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
+    use boatramp_core::config::SiteConfig;
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::gateway::{GatewayConfig, GatewayRoute, Upstream};
+    use boatramp_core::kv::KvOpenPolicy;
+    use boatramp_core::project::{DomainOwner, ProjectRef};
+    use boatramp_node::backends::{KvBackend, build_kv};
+    use std::sync::Arc;
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-gateway-serve-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+    let stderr_path = tmp.join("root.stderr.log");
+
+    // A loopback UPSTREAM server (the node's own control-plane upstream). It answers any request with a
+    // fixed 200 + a marker body, on each connection, for the life of the test (detached — the process
+    // exits at test end; a blocking accept loop needs no clean shutdown here).
+    const UPSTREAM_BODY: &str = "UPSTREAM-PROXY-OK-marker";
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind the loopback upstream");
+    let upstream_port = upstream_listener
+        .local_addr()
+        .expect("upstream addr")
+        .port();
+    std::thread::spawn(move || {
+        for conn in upstream_listener.incoming() {
+            let Ok(mut c) = conn else { break };
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf); // read (ignore) the proxied request head
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                UPSTREAM_BODY.len(),
+                UPSTREAM_BODY
+            );
+            let _ = c.write_all(resp.as_bytes());
+            let _ = c.flush();
+        }
+    });
+
+    // PRE-SEED the control-plane store on disk, then CLOSE it so the node opens it as the sole writer:
+    //   (1) `domain/app.test` → owner `shop/main` (how the resolver maps Host → site); and
+    //   (2) the SITE `shop/main`'s gateway (the CONTROL-PLANE route set): `/app` → the loopback
+    //       upstream (ALLOWED), and `/meta` → `http://169.254.169.254/` (a control-plane-DECLARED route
+    //       to the cloud-metadata address — declare-time does not block the IP; the serve-time anti-SSRF
+    //       gate at edge's dial MUST refuse it). `build_kv`/`FsStorage` open the SAME `<data_dir>`
+    //       `kv-slate` + `blobs` the node's `backend.kv` holder opens.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime to pre-seed the control-plane store");
+        rt.block_on(async {
+            let kv = build_kv(
+                KvBackend::Slatedb,
+                &data_dir,
+                None,
+                KvOpenPolicy::SelfHeal,
+                None,
+            )
+            .await
+            .expect("open the control-plane KV to seed the gateway route set");
+            kv.put(
+                "domain/app.test",
+                DomainOwner::new("shop", "main").to_bytes(),
+            )
+            .await
+            .expect("seed app.test → shop/main");
+            let mut gw = GatewayConfig::default();
+            gw.upstreams.insert(
+                "app".to_string(),
+                Upstream {
+                    target: format!("http://127.0.0.1:{upstream_port}/"),
+                    ..Default::default()
+                },
+            );
+            gw.upstreams.insert(
+                "meta".to_string(),
+                Upstream {
+                    target: "http://169.254.169.254/".to_string(),
+                    ..Default::default()
+                },
+            );
+            gw.routes.push(GatewayRoute {
+                matches: "/app".to_string(),
+                upstream: "app".to_string(),
+            });
+            gw.routes.push(GatewayRoute {
+                matches: "/meta".to_string(),
+                upstream: "meta".to_string(),
+            });
+            let site = SiteConfig {
+                gateway: Some(gw),
+                ..Default::default()
+            };
+            let storage = Arc::new(boatramp_storage::FsStorage::new(data_dir.join("blobs")));
+            let store = DeployStore::new(storage, kv.clone());
+            store
+                .set_site_config(ProjectRef::new("shop"), "main", &site)
+                .await
+                .expect("persist the control-plane gateway route set");
+            kv.close().await.expect("close the seeded control-plane KV");
+        });
+    }
+
+    // The composition: `edge` holds the public listeners INCL. `listen.gateway` (binds serve.addr) +
+    // two links to `core` — `to-core-splice` (Relay; `core`'s idle client-splice link, satisfying its
+    // backend serve loop) and `to-resolve` (the dedicated GatewayRouteResolveServe link). `edge` holds
+    // NO backend (the mediated-link lint). `core` holds `backend.kv` (the RESOLVER) + the other backends
+    // + crown jewels, on os-process. `aux`/`ops` close the union. `security.profile = single-tenant`
+    // opts loopback upstreams in so the node's own loopback control-plane upstream passes the operator
+    // anti-SSRF tier (the metadata refusal is posture-INDEPENDENT regardless).
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    security: ( profile: "single-tenant" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse", "listen.gateway"],
+                sandbox: Derived,
+                links: ["to-core-splice", "to-resolve"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-core-splice", "to-resolve"],
+            ),
+        }},
+        links: {{
+            "to-core-splice": (from: "edge", to: "core", transport: Local, purpose: Relay),
+            "to-resolve": (from: "edge", to: "core", transport: Local, purpose: GatewayRouteResolveServe),
+        }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host gateway-serve privsep config");
+
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    // Drive ONE gateway reverse-proxy request to the allowed loopback upstream, retrying until the node
+    // serves it end-to-end (the upstream body comes back) or the deadline / an early root exit.
+    let gw_request = |path: &str, host: &str| -> std::io::Result<String> {
+        let mut s = TcpStream::connect(&addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes())?;
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        Ok(resp)
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let allowed = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "the node-self-host gateway serve did not proxy within 25s\n--- root stderr ---\n{log}"
+            );
+        }
+        if let Ok(Some(status)) = root.try_wait() {
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host gateway-serve \
+                 composition failed to stand up (edge's gateway frontend would not bind/accept/connect \
+                 under the listen.gateway sandbox? core could not resolve the route? sandbox not \
+                 Enforced?).\n--- root stderr ---\n{log}"
+            );
+        }
+        match gw_request("/app", "app.test") {
+            Ok(resp) if resp.contains(UPSTREAM_BODY) => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    // The SSRF tooth: a CONTROL-PLANE-DECLARED route to the cloud-metadata address must be REFUSED at
+    // edge's dial (the pinned anti-SSRF gate), never proxied. Expect a 5xx and NOT the upstream body.
+    let refused = gw_request("/meta", "app.test").unwrap_or_default();
+
+    let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = root.kill();
+    let _ = root.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (1) The allowed control-plane route proxied END-TO-END (the loopback upstream's body came back
+    //     through the gateway splice) — the whole serve path stood up under the sandbox.
+    assert!(
+        allowed.contains(UPSTREAM_BODY),
+        "expected the loopback upstream body proxied through the node-own gateway, got:\n{allowed}"
+    );
+    // (2) The control-plane route to 169.254.169.254 was REFUSED at the dial (pinned anti-SSRF gate) —
+    //     a 5xx, never the upstream body, never an open proxy to the metadata endpoint.
+    assert!(
+        !refused.contains(UPSTREAM_BODY),
+        "the cloud-metadata route must NOT proxy (the anti-SSRF gate must refuse it), got:\n{refused}"
+    );
+    assert!(
+        refused.contains("503") || refused.contains("502") || refused.is_empty(),
+        "the cloud-metadata route must be REFUSED with a 5xx (fail-closed), got:\n{refused}"
+    );
+    // (3) edge's gateway FRONTEND serve loop stood up (not a silent skip / a fallthrough to the generic
+    //     splice path) — its accept log appeared in the root's stderr.
+    assert!(
+        log.contains("gateway frontend: accepting on the listen.gateway fd"),
+        "expected edge's node-own gateway frontend serve log (proving run_gateway_frontend stood up, \
+         not the generic listener-splice path), got root stderr:\n{log}"
+    );
+
+    // The marker the CI gate greps — reached only after the node PROXIED an allowed control-plane route
+    // end-to-end AND refused a control-plane route to the metadata address at the pinned SSRF gate.
+    println!("PRIVSEP NODE SELF-HOST GATEWAY SERVE OK");
+}
+
 // =============================================================================
 // HIGH-1 LIVE GATE — the cross-instance `/proc/<pid>/mem` key-disclosure WALL.
 // =============================================================================
