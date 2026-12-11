@@ -5238,14 +5238,17 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
         "expected the loopback upstream body proxied through the node-own gateway, got:\n{allowed}"
     );
     // (2) The control-plane route to 169.254.169.254 was REFUSED at the dial (pinned anti-SSRF gate) —
-    //     a 5xx, never the upstream body, never an open proxy to the metadata endpoint.
+    //     403 Forbidden, never the upstream body, never an open proxy to the metadata endpoint. The
+    //     node-own gateway reuses the monolith `dispatch_gateway`, whose `gateway_addr_allowed_for`
+    //     refusal maps to `403 Forbidden` ("gateway upstream not allowed") — see boatramp-server/proxy.
     assert!(
         !refused.contains(UPSTREAM_BODY),
         "the cloud-metadata route must NOT proxy (the anti-SSRF gate must refuse it), got:\n{refused}"
     );
     assert!(
-        refused.contains("503") || refused.contains("502") || refused.is_empty(),
-        "the cloud-metadata route must be REFUSED with a 5xx (fail-closed), got:\n{refused}"
+        refused.contains("403"),
+        "the cloud-metadata route must be REFUSED by the pinned anti-SSRF gate with 403 Forbidden \
+         (dispatch_gateway's gateway_addr_allowed_for refusal — fail-closed, no open proxy), got:\n{refused}"
     );
     // (3) PER-REQUEST / KEEP-ALIVE: request #1 on the keep-alive connection proxied, and request #2 (an
     //     unrouted path) on the SAME connection was RE-RESOLVED + REFUSED 503 — NOT forwarded to request
