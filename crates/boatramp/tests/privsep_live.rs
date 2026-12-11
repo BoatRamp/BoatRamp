@@ -25,14 +25,90 @@ use std::time::{Duration, Instant};
 use boatramp_core::envelope::KeyEnvelope;
 use boatramp_server::envelope::LocalKek;
 
-/// Grab a currently-free loopback port (bind :0, read it back, release it). A small race, fine for
-/// a single live gate.
+/// Grab a currently-free loopback port (bind :0, read it back, release it). A small race (the port is
+/// released between the pick and the forked root's re-bind) — tolerated by
+/// [`fork_root_tolerating_port_race`], which retries a lost rebind.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind an ephemeral port")
         .local_addr()
         .expect("local_addr")
         .port()
+}
+
+/// Fork `boatramp __root` on `cfg_path` (which binds `serve.addr = "127.0.0.1:<port>"`), TOLERATING the
+/// [`free_port`] pick-then-rebind race under cargo's parallel gates + shared-pool-host contention:
+/// `free_port` picks an ephemeral port and drops its listener, then the forked root RE-binds it — so a
+/// concurrent gate (or a concurrent privsep-live job on the same host) can grab that port in between and
+/// the root exits fast with `binding 127.0.0.1:<port> …: Address in use (os error 98)`. On THAT bind
+/// race this re-picks a fresh [`free_port`], rewrites the serve.addr port in `cfg_path`, and re-forks —
+/// up to 5 attempts with a short backoff. This follows the reliability-under-shared-stress rule: TOLERATE
+/// the contention (retry), never isolate / reduce parallelism.
+///
+/// Returns the stood-up child + the port it ACTUALLY bound — build `127.0.0.1:{port}` from the RETURN,
+/// since a retry changes it. "Stood up" is the POSITIVE signal that `serve.addr` is bound + listening (a
+/// loopback `connect` succeeds); the root's stderr is captured to `stderr_path` so callers can read it
+/// for their assertions / a failure dump. A root that exits for a NON-port reason (a sandbox EPERM, a
+/// bad composition, …) is returned AS-IS, so the caller's own early-exit check surfaces the real fault
+/// with its gate-specific message. The serve.addr rewrite targets the QUOTED token `"127.0.0.1:<port>"`,
+/// so an upstream target like `"http://127.0.0.1:<upstream>/"` (the gateway gate) is never touched.
+fn fork_root_tolerating_port_race(
+    bin: &str,
+    cfg_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    rust_log: &str,
+    mut port: u16,
+) -> (std::process::Child, u16) {
+    for attempt in 0..5u32 {
+        if attempt > 0 {
+            // The pick-then-rebind race was lost — re-pick + rewrite ONLY the serve.addr token.
+            let new_port = free_port();
+            let old_tok = format!("\"127.0.0.1:{port}\"");
+            let new_tok = format!("\"127.0.0.1:{new_port}\"");
+            let cfg = std::fs::read_to_string(cfg_path).expect("re-read the privsep config");
+            std::fs::write(cfg_path, cfg.replace(&old_tok, &new_tok))
+                .expect("rewrite the privsep config with a fresh serve port");
+            port = new_port;
+            std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+        }
+        let stderr_file = std::fs::File::create(stderr_path).expect("create the root stderr log");
+        let mut root = Command::new(bin)
+            .arg("__root")
+            .arg("--config")
+            .arg(cfg_path)
+            .env("RUST_LOG", rust_log)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn `boatramp __root`");
+        let addr = format!("127.0.0.1:{port}");
+        let standup = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(Some(_status)) = root.try_wait() {
+                let log = std::fs::read_to_string(stderr_path).unwrap_or_default();
+                if log.contains("Address in use") || log.contains("os error 98") {
+                    let _ = root.wait();
+                    break; // the pick-then-rebind race — retry with a fresh port
+                }
+                // A REAL early exit — hand the dead child back for the caller's gate-specific panic.
+                return (root, port);
+            }
+            // POSITIVE stood-up signal: serve.addr is bound + listening, so the port race is past. A
+            // loopback connect to a not-yet-bound port is refused INSTANTLY (no hang).
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                return (root, port);
+            }
+            if Instant::now() > standup {
+                // Slow standup under load — hand it back; the caller's serve loop bounds it.
+                return (root, port);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    panic!(
+        "`boatramp __root` lost the free_port() rebind race on all 5 fresh-port attempts — shared-host \
+         ephemeral-port exhaustion or a stuck listener; see fork_root_tolerating_port_race / free_port()"
+    );
 }
 
 #[test]
@@ -106,15 +182,9 @@ fn privsep_two_instance_composition_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -297,15 +367,9 @@ fn privsep_sealer_signer_unseal_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -434,15 +498,9 @@ fn privsep_frontend_inversion_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -640,15 +698,9 @@ fn privsep_per_tenant_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -1968,15 +2020,9 @@ fn privsep_node_self_host_vm_data_holder_refused_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the vm-data-holder privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     // The root must REFUSE and exit promptly — it never binds the listener, so a GET never connects.
     // Poll for the exit; past the deadline (or on any served 200) fail LOUD.
@@ -2009,10 +2055,7 @@ fn privsep_node_self_host_vm_data_holder_refused_end_to_end() {
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    let mut stderr = String::new();
-    if let Some(mut e) = root.stderr.take() {
-        let _ = e.read_to_string(&mut stderr);
-    }
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
@@ -2113,15 +2156,9 @@ fn privsep_node_self_host_read_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host serve privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -2260,15 +2297,9 @@ fn privsep_node_self_host_write_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host write privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -2431,15 +2462,9 @@ fn privsep_node_self_host_sql_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host SQL privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -2805,15 +2830,9 @@ fn privsep_node_self_host_sql_data_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host SQL data-plane privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -3110,15 +3129,9 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host blob data-plane privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -3369,15 +3382,9 @@ fn privsep_node_self_host_messaging_data_plane_serves_end_to_end() {
     std::fs::write(&cfg_path, &cfg)
         .expect("write the self-host messaging data-plane privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -3544,15 +3551,9 @@ fn privsep_node_self_host_blob_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host blob privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -3718,15 +3719,9 @@ fn privsep_node_self_host_messaging_plane_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host messaging privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -3943,15 +3938,9 @@ fn privsep_node_self_host_control_mutation_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host control-mutation privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -4219,15 +4208,9 @@ fn privsep_node_self_host_crown_mint_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host crown-mint privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -4485,15 +4468,9 @@ fn privsep_node_self_host_cross_instance_authorize_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the cross-instance-authorize privsep config");
 
-    let mut root_proc = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root_proc, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -4660,16 +4637,8 @@ fn privsep_node_self_host_exec_engine_serves_end_to_end() {
 
     // Redirect the root's stderr to a FILE (not a pipe — a pipe would block the serving root once its
     // buffer filled); the test reads it at the end to assert `aux`'s engine self-validation log.
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -4860,16 +4829,8 @@ fn privsep_node_self_host_gateway_plane_serves_end_to_end() {
 
     // Redirect the root's stderr to a FILE (not a pipe — a pipe would block the serving root once its
     // buffer filled); the test reads it at the end to assert `aux`'s gateway self-validation log.
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -5153,16 +5114,8 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host gateway-serve privsep config");
 
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     // Read ONE complete HTTP/1.1 response (head + Content-Length body) from a stream — so a keep-alive
@@ -5762,16 +5715,8 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host functions privsep config");
 
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     // Poll the node-own function endpoint (AUTHENTICATED, a fresh nonce per attempt) until the
@@ -5940,15 +5885,9 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     );
     std::fs::write(&cfg_path2, &cfg2).expect("write the exclusivity-negative privsep config");
 
-    let mut root2 = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path2)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn `boatramp __root` (exclusivity negative)");
+    let stderr_path2 = tmp2.join("root.stderr.log");
+    let (mut root2, port2) =
+        fork_root_tolerating_port_race(bin, &cfg_path2, &stderr_path2, "boatramp=info", port2);
 
     let deadline2 = Instant::now() + Duration::from_secs(20);
     let status2 = loop {
@@ -5981,10 +5920,7 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
         }
         std::thread::sleep(Duration::from_millis(200));
     };
-    let mut stderr2 = String::new();
-    if let Some(mut e) = root2.stderr.take() {
-        let _ = e.read_to_string(&mut stderr2);
-    }
+    let stderr2 = std::fs::read_to_string(&stderr_path2).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 
@@ -6172,16 +6108,8 @@ fn privsep_node_self_host_fn_relay_serves_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the self-host fn-relay privsep config");
 
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .expect("spawn `boatramp __root`");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     let addr = format!("127.0.0.1:{port}");
     // Poll the node-own function endpoint (AUTHORIZED admin, fresh nonce per attempt) until the SPLIT
@@ -6364,15 +6292,9 @@ fn privsep_messaging_co_residency_mis_split_refused_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the messaging mis-split privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn `boatramp __root` (messaging mis-split)");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     // The root must REFUSE and exit promptly (the composition lint fires before any spawn) — it never
     // binds the listener, so a GET never connects. Poll for the exit; past the deadline (or on any
@@ -6408,10 +6330,7 @@ fn privsep_messaging_co_residency_mis_split_refused_end_to_end() {
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    let mut stderr = String::new();
-    if let Some(mut e) = root.stderr.take() {
-        let _ = e.read_to_string(&mut stderr);
-    }
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
@@ -6542,15 +6461,9 @@ fn privsep_node_self_host_data_plane_serve_xor_refused_end_to_end() {
     );
     std::fs::write(&cfg_path, &cfg).expect("write the data-plane-serve XOR privsep config");
 
-    let mut root = Command::new(bin)
-        .arg("__root")
-        .arg("--config")
-        .arg(&cfg_path)
-        .env("RUST_LOG", "boatramp=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn `boatramp __root` (data-plane-serve XOR)");
+    let stderr_path = tmp.join("root.stderr.log");
+    let (mut root, port) =
+        fork_root_tolerating_port_race(bin, &cfg_path, &stderr_path, "boatramp=info", port);
 
     // The root must REFUSE and exit promptly (the composition lint fires before any spawn) — it never
     // binds the listener, so a GET never connects. Poll for the exit; past the deadline (or on any
@@ -6585,10 +6498,7 @@ fn privsep_node_self_host_data_plane_serve_xor_refused_end_to_end() {
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    let mut stderr = String::new();
-    if let Some(mut e) = root.stderr.take() {
-        let _ = e.read_to_string(&mut stderr);
-    }
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
