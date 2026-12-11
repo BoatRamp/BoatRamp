@@ -2382,6 +2382,129 @@ fn derive_node_backend_dataplane_endpoints(
     endpoints
 }
 
+/// Compute the per-instance **node-function-invoke-serve link** designation the root wires onto each
+/// node-own `exec.wasmtime` HOLDER (Phase-5 self-host — the SPLIT-exec node-own-function serve, owner
+/// decision D4): the feature-links on which that holder should serve the TYPED, ALREADY-AUTHORIZED
+/// node-own-function invoke grammar to a relaying `backend.kv`/control peer. The group-D analog of
+/// [`compute_backend_dataplane_links`], keyed by the EXEC-HOLDER label → its invoke-serve links.
+/// Secret-blind (link names only).
+///
+/// **The designation rule.** A node-function-invoke-serve link is ALWAYS splice-shaped (a relaying
+/// endpoint to the exec-holder endpoint), so there is no safe inference — it is designated ONLY by the
+/// EXPLICIT [`LinkPurpose::NodeFunctionInvokeServe`] marker, with its two endpoints discriminated by
+/// WHO HOLDS `exec.wasmtime`: the HOLDER (designated here) is the `exec.wasmtime` endpoint (the node's
+/// OWN engine, which invokes the function), and the RELAYER is the OTHER endpoint, which serves the
+/// node's `/_node/fn/*` surface and AUTHORIZES the end principal against its held control plane
+/// (revocation + the node-global admin right). EXACTLY ONE endpoint must hold `exec.wasmtime` (XOR) —
+/// a link with zero or two `exec.wasmtime` endpoints is ambiguous (which side invokes?) and is NOT
+/// designated (fail-closed: the function is then unreachable and the relayer's route Refuses). The
+/// RELAYER must itself hold `backend.kv` (its revocation/policy feed — a relayer with no control plane
+/// cannot enforce the gap-1 authz, so a relayed invoke would be unauthorizable), else the link is NOT
+/// designated. A [`LinkPurpose::Relay`] / [`AuthorityServe`] / [`ControlAuthorizeServe`] /
+/// [`BackendDataPlaneServe`] / [`Unspecified`] link is NEVER designated here. The composition-closure
+/// lint enforces this shape ([`CompositionViolation::NodeFunctionInvokeServeLinkNotSingleExecHolder`]);
+/// for robustness a mis-shaped marked link is simply NOT designated here too (so an invoke over it
+/// fails closed — never a partial/ambiguous/unauthorizable serve). Pure.
+fn compute_node_function_invoke_links(config: &ServerConfig) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Some(privsep) = config.privsep.as_ref() else {
+        return out;
+    };
+    let holds = |label: &str, authority: HostAuthority| -> bool {
+        privsep
+            .instances
+            .get(label)
+            .is_some_and(|i| i.capabilities.contains(&authority))
+    };
+    for (link_name, link) in &privsep.links {
+        if link.from == link.to || !link.is_node_function_invoke_serve() {
+            continue;
+        }
+        // The HOLDER is the `exec.wasmtime` endpoint (it invokes the node-own engine); the RELAYER is
+        // the other endpoint. EXACTLY ONE `exec.wasmtime` endpoint (XOR), else ambiguous ⇒ skip
+        // fail-closed.
+        let from_exec = holds(&link.from, HostAuthority::ExecWasmtime);
+        let to_exec = holds(&link.to, HostAuthority::ExecWasmtime);
+        let (holder, relayer) = match (from_exec, to_exec) {
+            (true, false) => (&link.from, &link.to),
+            (false, true) => (&link.to, &link.from),
+            _ => continue,
+        };
+        // The RELAYER must hold `backend.kv` (its control plane — the revocation/policy feed it
+        // authorizes the end principal against); without it a relayed invoke is unauthorizable, so the
+        // link serves nothing and is NOT designated (fail-closed).
+        if !holds(relayer, HostAuthority::BackendKv) {
+            continue;
+        }
+        out.entry(holder.clone())
+            .or_default()
+            .insert(link_name.clone());
+    }
+    out
+}
+
+/// Derive the node-self-host **node-function-invoke endpoint map** for one instance (Phase-5 self-host
+/// — the SPLIT-exec node-own-function serve): the group-D analog of
+/// [`derive_node_backend_dataplane_endpoints`]. For every feature-link incident to `label` that
+/// PROVABLY terminates at the peer exec-holder's node-function-invoke-serve grammar endpoint (an
+/// explicit [`LinkPurpose::NodeFunctionInvokeServe`] link, per [`compute_node_function_invoke_links`]),
+/// `exec.wasmtime` becomes relayable over that link — WHEN this instance does NOT hold `exec.wasmtime`
+/// itself (a HELD `exec.wasmtime` invokes LOCALLY, never relays).
+///
+/// This is the load-bearing guard for the split-exec invoke relay: a `/_node/fn/*` request the serving
+/// `backend.kv` relayer cannot invoke in-process (it does NOT hold `exec.wasmtime`) is relayed ONLY
+/// over such a verified grammar endpoint — NEVER a raw [`LinkPurpose::Relay`] client-fd splice (a typed
+/// invoke relayed to a bare splice would interleave with spliced fds AND bypass the dedicated serve
+/// loop). The [`instance_serve::NodeServeRouter`] consumes this so a non-held `exec.wasmtime` surface
+/// routes to [`instance_serve::NodeRoute::RelayNodeFunction`] ONLY over the endpoint, and the handler
+/// drives the relay ONLY over the matching dedicated link (else fail-closed). It is the SAME
+/// [`compute_node_function_invoke_links`] map the relayer builds its
+/// [`instance_serve::NodeFunctionInvokeClient`] from in `run_backend`, so the ROUTED link and the
+/// CLIENT's `link_name` CANNOT diverge. Pure (host-testable).
+fn derive_node_function_invoke_endpoints(
+    config: &ServerConfig,
+    label: &str,
+) -> BTreeMap<HostAuthority, String> {
+    let mut endpoints: BTreeMap<HostAuthority, String> = BTreeMap::new();
+    let Some(privsep) = config.privsep.as_ref() else {
+        return endpoints;
+    };
+    let Some(me) = privsep.instances.get(label) else {
+        return endpoints;
+    };
+    // An `exec.wasmtime` HOLDER invokes the node-own function LOCALLY — it never relays it.
+    if me.capabilities.contains(&HostAuthority::ExecWasmtime) {
+        return endpoints;
+    }
+    // REUSED so this map cannot drift from which links actually stand up an invoke serve loop.
+    let serve_links = compute_node_function_invoke_links(config);
+    for (link_name, link) in &privsep.links {
+        if link.from == link.to {
+            continue;
+        }
+        let peer = if link.from == label {
+            &link.to
+        } else if link.to == label {
+            &link.from
+        } else {
+            continue;
+        };
+        // The link must TERMINATE at the peer's node-function-invoke-serve grammar endpoint (it is in
+        // the peer's `compute_node_function_invoke_links` set). A splice / relay / non-exec peer does
+        // NOT qualify.
+        let peer_serves_grammar_here = serve_links
+            .get(peer)
+            .is_some_and(|links| links.contains(link_name));
+        if !peer_serves_grammar_here {
+            continue;
+        }
+        endpoints
+            .entry(HostAuthority::ExecWasmtime)
+            .or_insert_with(|| link_name.clone());
+    }
+    endpoints
+}
+
 /// The CODE-FAIL-CLOSED stand-up gate for a LIVE authority serve (Security re-review). Standing up a
 /// live seal/unseal/**mint_token** grammar on a relay→crown-jewel link is refused unless BOTH Phase-3
 /// wiring-gate preconditions hold:
@@ -4137,6 +4260,32 @@ mod instance_serve {
             );
         }
 
+        // NODE-SELF-HOST SPLIT-EXEC NODE-OWN-FUNCTION INVOKE SERVE (Phase-5 self-host — owner decision
+        // D4): a SPLIT `exec.wasmtime` HOLDER (holds `exec.wasmtime`, NOT `backend.kv`) the composition
+        // designated a `NodeFunctionInvokeServe` link SERVES the typed node-own-function invoke grammar
+        // over that link — receiving an ALREADY-AUTHORIZED `NodeFunctionInvokeCall` (the relaying
+        // `backend.kv` holder authorized the end principal — revocation + the node-global admin right) and
+        // invoking the node-scoped engine under its per-capability Landlock/seccomp profile. This holder
+        // NEVER serves `/_node/fn/*` HTTP directly (it holds no revocation/policy feed — the gap-1
+        // invariant: only the `backend.kv` relayer authorizes), so this branch INTERCEPTS it BEFORE the
+        // client-splice `run_backend` path. The boot engine self-validation above already proved the
+        // engine compiles under the sandbox; this branch stands up the invoke serve loop. Gated on
+        // node-self-host + holding `exec.wasmtime` + a designated invoke-serve link (keyed by the
+        // exec-holder label). An empty designation ⇒ skipped (a HELD co-resident exec.wasmtime holder
+        // has no invoke link — it serves `/_node/fn/*` locally via `run_backend` — so it falls through).
+        #[cfg(feature = "handlers")]
+        {
+            let node_fn_invoke_links = super::compute_node_function_invoke_links(config)
+                .remove(label)
+                .unwrap_or_default();
+            if node_self_host
+                && gate.may_materialize(HostAuthority::ExecWasmtime)
+                && !node_fn_invoke_links.is_empty()
+            {
+                return run_node_function_invoke_serve(label, fds, config, &node_fn_invoke_links);
+            }
+        }
+
         if let Some(listener_fd) = fds.listener {
             let link_fd = *fds.links.values().next().ok_or_else(|| {
                 "a listener instance has no feature-link to forward client connections over \
@@ -4734,14 +4883,29 @@ mod instance_serve {
         } else {
             BTreeMap::new()
         };
+        // Phase-5 self-host (the SPLIT-exec node-own-function serve): the OUTBOUND node-function-invoke
+        // endpoint MAP — for `exec.wasmtime` the dedicated link that PROVABLY terminates at the SPLIT
+        // exec holder's node-function-invoke-serve grammar endpoint (the SAME
+        // `derive_node_function_invoke_endpoints` the router routes `RelayNodeFunction` on, so
+        // route↔client cannot diverge). The link is purpose-marked `NodeFunctionInvokeServe` (disjoint
+        // from the control-authorize / data-plane / crown-mint links), so it is DEDICATED — excluded
+        // from the client-splice below and given its OWN relay client; empty when this relayer HOLDS
+        // `exec.wasmtime` (it invokes locally, never relays) or there is no split exec holder.
+        let node_fn_invoke_links: BTreeMap<HostAuthority, String> = if self_host {
+            super::derive_node_function_invoke_endpoints(config, label)
+        } else {
+            BTreeMap::new()
+        };
         // The INBOUND client-splice link = the first root-wired link that is NEITHER the
         // control-authorize relay link NOR any data-plane-serve relay link NOR any crown-mint relay link
-        // (a self-host backend RECEIVES client fds over the splice and RELAYS authorize / data-plane /
-        // mint ops over the dedicated links). Deterministic (`links` is a `BTreeMap`).
+        // NOR any node-function-invoke relay link (a self-host backend RECEIVES client fds over the
+        // splice and RELAYS authorize / data-plane / mint / node-fn-invoke ops over the dedicated
+        // links). Deterministic (`links` is a `BTreeMap`).
         let is_dedicated_relay_link = |name: &str| -> bool {
             Some(name) == control_link_name.as_deref()
                 || backend_dataplane_links.values().any(|l| l == name)
                 || crown_mint_links.values().any(|l| l == name)
+                || node_fn_invoke_links.values().any(|l| l == name)
         };
         let (link_name, link_fd) = {
             let (name, fd) = fds
@@ -4818,8 +4982,37 @@ mod instance_serve {
             }
             by_authority
         };
+        // Build the NODE-FUNCTION-INVOKE relay CLIENT MAP from the OUTBOUND node-function-invoke
+        // endpoint map, the SAME shape as `backend_relays`/`crown_mint_relays`: ONE client per DISTINCT
+        // invoke link (only `exec.wasmtime` relays over it — a single link — but the per-link dedup keeps
+        // the shape uniform), then map `exec.wasmtime` to the client for ITS link. L4 forward obligation:
+        // the router's `RelayNodeFunction` routing and this client are built from ONE derivation
+        // (`derive_node_function_invoke_endpoints`), so a route can never name an invoke link this
+        // relayer built no client for. An fd-map drift (a designated link with no root-wired fd) is
+        // skipped → `exec.wasmtime` gets no client → the handler refuses the invoke fail-closed.
+        let node_fn_relays: BTreeMap<HostAuthority, NodeFunctionInvokeClient> = {
+            let mut by_authority: BTreeMap<HostAuthority, NodeFunctionInvokeClient> =
+                BTreeMap::new();
+            let mut client_by_link: BTreeMap<String, NodeFunctionInvokeClient> = BTreeMap::new();
+            for (&authority, link_name) in &node_fn_invoke_links {
+                let Some(&fd) = fds.links.get(link_name) else {
+                    continue;
+                };
+                let client = client_by_link.entry(link_name.clone()).or_insert_with(|| {
+                    // SAFETY: `fd` is a distinct root-dup'd link fd named in the fd map; adopted ONCE per
+                    // DISTINCT invoke link (the entry guard dedupes), and never the splice /
+                    // control-authorize / data-plane / crown-mint fd (an invoke link is
+                    // `NodeFunctionInvokeServe`-purpose-marked, disjoint from those).
+                    let ep = unsafe { LinkEndpoint::from_inherited_fd(fd) };
+                    NodeFunctionInvokeClient::new(link_name.clone(), ep)
+                });
+                by_authority.insert(authority, client.clone());
+            }
+            by_authority
+        };
         // SAFETY: `link_fd` is the fd the root dup'd into this child + named in the fd map (the splice,
-        // distinct from the control-authorize / data-plane / crown-mint fds adopted above).
+        // distinct from the control-authorize / data-plane / crown-mint / node-fn-invoke fds adopted
+        // above).
         let link = unsafe { LinkEndpoint::from_inherited_fd(link_fd) };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -4837,6 +5030,7 @@ mod instance_serve {
                     control_relay,
                     backend_relays,
                     crown_mint_relays,
+                    node_fn_relays,
                 )
                 .await?;
                 tracing::info!(
@@ -5736,6 +5930,7 @@ mod instance_serve {
         control_relay: Option<ControlAuthorizeClient>,
         backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
         crown_mint_relays: BTreeMap<HostAuthority, CrownMintClient>,
+        node_fn_relays: BTreeMap<HostAuthority, NodeFunctionInvokeClient>,
     ) -> Result<BackendHandler, String> {
         let reachable = super::derive_node_reachability(config, label);
         let authority_serve = super::derive_node_authority_serve_endpoints(config, label);
@@ -5748,8 +5943,16 @@ mod instance_serve {
         // The router routes the served surface to `RelayBackend` over exactly this link, which
         // `backend_relay` relays the typed op over.
         let backend_dataplane = super::derive_node_backend_dataplane_endpoints(config, label);
+        // Phase-5 self-host (the SPLIT-exec serve): the node-function-invoke-endpoint map — a non-held
+        // `exec.wasmtime` reachable over a verified node-function-invoke-serve grammar endpoint (never a
+        // splice). The router routes the non-held `exec.wasmtime` surface to `RelayNodeFunction` over
+        // exactly this link, which the `node_fn_relays` client relays the already-authorized invoke over
+        // (the SAME `derive_node_function_invoke_endpoints` map the relay clients were built from in
+        // `run_backend`, so route↔client cannot diverge).
+        let node_function_invoke = super::derive_node_function_invoke_endpoints(config, label);
         let router = NodeServeRouter::new(gate, reachable, authority_serve, control_authorize)
-            .with_backend_dataplane(backend_dataplane);
+            .with_backend_dataplane(backend_dataplane)
+            .with_node_function_invoke(node_function_invoke);
         let data_plane = build_node_data_plane(label, gate, config).await?;
         // The self-host END-PRINCIPAL verifier (design §4 item 6) — the SINGLE re-validation primitive
         // for EVERY authenticated surface this node serves: `/api/*` control mutations (`control.admin-api`
@@ -5770,10 +5973,13 @@ mod instance_serve {
             cfg!(feature = "handlers") && gate.may_materialize(HostAuthority::ExecWasmtime);
         // The MANDATORY authenticated surfaces — a holder of ONE of these MUST have a verifier, so a
         // missing trust root FAILS THE NODE CLOSED: `control.admin-api` mutations, a SPLIT-backend
-        // data-plane RELAYER (`backend_relays`), and `exec.wasmtime` node-own functions.
+        // data-plane RELAYER (`backend_relays`), a HELD `exec.wasmtime` node-own-function holder, and a
+        // SPLIT-exec node-own-function RELAYER (`node_fn_relays` — it serves + AUTHORIZES `/_node/fn/*`
+        // at this `backend.kv` holder before relaying the invoke, so it MUST have a verifier).
         let mandatory_auth = gate.may_materialize(HostAuthority::ControlAdminApi)
             || !backend_relays.is_empty()
-            || serves_node_own_functions;
+            || serves_node_own_functions
+            || !node_fn_relays.is_empty();
         // A data-holder that HOLDS a served data-plane backend CAN local-serve `/_node/{sql,blob,messaging}/*`
         // in-process (held → local), an authenticated surface — but the verifier is WANTED, not MANDATORY:
         // it is built ONLY if a public trust root is configured. If none is (e.g. a read/write/stand-up
@@ -5945,6 +6151,7 @@ mod instance_serve {
         let handler = NodeServeHandler::new(router, data_plane, control, control_relay)
             .with_backend_relays(backend_relays)
             .with_crown_mint_relays(crown_mint_relays)
+            .with_node_fn_relays(node_fn_relays)
             .with_local_data_plane(local_data_plane);
         #[cfg(feature = "handlers")]
         let handler = handler.with_node_fn_engine(node_fn_engine);
@@ -6304,6 +6511,114 @@ mod instance_serve {
              {label:?}, but this build has NO handler data plane (the `handlers` feature is off). \
              Refusing fail-closed; rebuild with `handlers` (the batteries-included default) or drop the \
              data-plane-serve link."
+        ))
+    }
+
+    /// Serve the Phase-5 self-host NODE-OWN-FUNCTION invoke grammar for a SPLIT `exec.wasmtime` HOLDER
+    /// (owner decision D4 — the SPLIT-exec serve; the group-D analog of [`run_backend_data_plane_serve`]):
+    /// a node-self-host instance that HOLDS `exec.wasmtime` (the node's OWN engine, NOT `backend.kv`) the
+    /// composition designated a [`LinkPurpose::NodeFunctionInvokeServe`](boatramp_core::privsep::LinkPurpose::NodeFunctionInvokeServe)
+    /// link serves the typed invoke grammar over that link — receiving a relayed, ALREADY-AUTHORIZED
+    /// [`NodeFunctionInvokeCall`] (the relaying `backend.kv` holder authorized the end principal:
+    /// revocation + the node-global admin right) and invoking the node-scoped engine under THIS instance's
+    /// per-capability Landlock/seccomp profile, answering a bounded [`NodeFunctionInvokeReply`] (the
+    /// engine's answer, NEVER a credential, NEVER tenant data). This holder NEVER serves `/_node/fn/*`
+    /// HTTP directly (it holds no revocation/policy feed — the gap-1 invariant), so the root dispatch
+    /// INTERCEPTS it here BEFORE the client-splice `run_backend` path. It builds the node-scoped engine
+    /// ONCE (pinned to the EXCLUSIVE `<data_dir>/wasmtime-cache`, as [`build_self_host_backend_handler`]
+    /// does for a held holder) — the engine self-validation already proved the compile path under the
+    /// sandbox. Fail-closed: an engine build failure / a designated link with no root-wired fd returns
+    /// `Err` → the instance exits → the root's `FailNodeClosed`. Each per-link serve loop runs on its own
+    /// blocking thread (the recv is blocking). `is_wired(NodeSelfHost)` stays `false`.
+    #[cfg(feature = "handlers")]
+    fn run_node_function_invoke_serve(
+        label: &str,
+        fds: &PrivsepChildFds,
+        config: &ServerConfig,
+        links: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let data_dir = {
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            super::normalized_data_dir(config, &cwd)
+        };
+        // The node-scoped engine (the node's OWN engine, DISTINCT from per-tenant guest templates),
+        // pinned to the EXCLUSIVE compile cache (`<data_dir>/wasmtime-cache`, granted RW
+        // Landlock-exclusively to this instance — owner decision D5). It MUST be built inside a Tokio
+        // runtime (the engine spawns an epoch ticker), so the rt is built FIRST and kept alive for the
+        // whole serve. Fail-closed: a build failure returns `Err` → the instance exits → FailNodeClosed.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                format!("building the Tokio runtime for the node-function invoke serve: {e}")
+            })?;
+        let engine = {
+            let _guard = rt.enter();
+            let built = boatramp_handlers::HandlerEngine::new_with_cache_dir(
+                boatramp_handlers::Limits::default(),
+                1,
+                Some(&data_dir),
+            )
+            .map_err(|e| {
+                format!(
+                    "node-self-host node-function-invoke ({label}): building the node-scoped \
+                     exec.wasmtime engine for the node's OWN functions failed ({e}). Failing closed so \
+                     the instance exits → FailNodeClosed fires."
+                )
+            })?;
+            NodeOwnFnEngine {
+                engine: std::sync::Arc::new(built),
+            }
+        };
+        tracing::info!(
+            instance = %label,
+            links = links.len(),
+            "[privsep] node-self-host node-function-invoke (SPLIT exec holder): serving the node-own \
+             function invoke grammar for the node's OWN engine (already-authorized invokes relayed from \
+             the backend.kv holder; EXCLUSIVE compile cache under <data_dir>/wasmtime-cache)"
+        );
+        let mut threads = Vec::new();
+        for link_name in links {
+            let Some(link_fd) = fds.links.get(link_name).copied() else {
+                return Err(format!(
+                    "node-self-host node-function-invoke ({label}): the designated \
+                     node-function-invoke-serve link {link_name:?} has no root-wired fd \
+                     (composition/fd-map drift) — fail-closed"
+                ));
+            };
+            // SAFETY: `link_fd` is the fd the root dup'd into this child + named in the fd map.
+            let link = unsafe { LinkEndpoint::from_inherited_fd(link_fd) };
+            let engine = engine.clone();
+            let link_name = link_name.clone();
+            let label = label.to_string();
+            threads.push(std::thread::spawn(move || {
+                serve_node_function_invoke_link(&label, &link_name, &link, &engine);
+            }));
+        }
+        for t in threads {
+            let _ = t.join();
+        }
+        // The runtime (hence the engine's epoch ticker) stays alive in scope for the whole serve; every
+        // peer closed its link — the invoke grammar is done; park (authority held inert, never returns).
+        park();
+    }
+
+    /// Fail-closed stub for a build with NO handler wasm engine (the `handlers` feature off): a
+    /// node-self-host composition that designates a `node-function-invoke-serve` link on a build that
+    /// cannot run a wasm engine is a misconfiguration — refuse rather than stand up a holder that claims
+    /// to invoke node-own functions it has no engine for. Mirrors the data-plane serve stub.
+    #[cfg(not(feature = "handlers"))]
+    fn run_node_function_invoke_serve(
+        label: &str,
+        _fds: &PrivsepChildFds,
+        _config: &ServerConfig,
+        _links: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        Err(format!(
+            "node-self-host composition designates a node-function-invoke-serve link on instance \
+             {label:?}, but this build has NO wasm execution engine (the `handlers` feature is off). \
+             Refusing fail-closed; rebuild with `handlers` (the batteries-included default) or drop the \
+             node-function-invoke-serve link."
         ))
     }
 
@@ -6995,6 +7310,122 @@ mod instance_serve {
         }
     }
 
+    // =====================================================================================
+    // Phase-5 self-host — the SPLIT-exec NODE-OWN-FUNCTION invoke relay (owner decision D4). The
+    // group-D analog of the served data-plane relay: a relaying `backend.kv`/control instance (which
+    // serves `/_node/fn/*` + AUTHORIZES the end principal at its held control plane — revocation + a
+    // node-global admin right) forwards an ALREADY-AUTHORIZED, bounded, TYPED invoke to a SPLIT
+    // `exec.wasmtime` HOLDER over a dedicated NodeFunctionInvokeServe link; the holder (a SEPARATE
+    // isolated instance holding the EXCLUSIVE wasmtime compile cache) invokes the node-scoped engine
+    // under its seccomp/Landlock profile and answers a bounded reply.
+    //
+    // The invariants a Security reviewer checks (honored structurally here):
+    // - MEDIATED LINK ONLY — the relayer NEVER holds the exec engine in-process; it drives a typed
+    //   relay over the dedicated link, and the holder (a SEPARATE instance) invokes.
+    // - AUTHZ AT THE RELAYER (gap-1) — the end principal is re-validated (ctx + PoP + anti-replay +
+    //   revocation + a node-global admin right) at the `backend.kv` relayer BEFORE the relay; the
+    //   invoke call carries NO credential (the relayer already authorized — exactly as the data-plane
+    //   call carries the verified tenant, not the credential). The split holder TRUSTS the relayer's
+    //   authorization (the mediated-link trust model) and NEVER re-authenticates — it has no feed.
+    // - NO SECRET / NO TENANT DATA crosses the link — a node-own function is NODE code; the reply is an
+    //   answer, never a credential or a tenant's bytes.
+    // - FAIL-CLOSED — any unroutable/unheld/unreachable invoke is a hard 5xx (Refused), never a partial
+    //   or stubbed serve.
+    // =====================================================================================
+
+    /// A node-own-function INVOKE relayed to a SPLIT `exec.wasmtime` holder (Phase-5 self-host). It is
+    /// ALREADY AUTHORIZED — the relaying `backend.kv` holder re-validated the end principal (ctx + PoP +
+    /// anti-replay + revocation + a node-global admin right) BEFORE relaying — so there is deliberately
+    /// **NO credential**: the call carries only WHICH node-own function to invoke (the function name
+    /// parsed from the reserved `/_node/fn/<name>` path), exactly as the [`BackendDataPlaneCall`] carries
+    /// the verified tenant (the RESULT of authorization), not the credential. The holder invokes the
+    /// node-scoped engine and answers; it NEVER re-authenticates (it holds no revocation/policy feed —
+    /// the mediated-link trust model, the SAME as the data-plane holder serving under the relayer's
+    /// verified tenant). The node-own function is the node's OWN code (today a fixed in-binary probe;
+    /// serving the node's REAL functions as `wasi:http` components is the owner-gated follow-on), so no
+    /// guest/tenant input ever crosses.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct NodeFunctionInvokeCall {
+        /// The node-own function name (the reserved `/_node/fn/<function>` path segment). Carried for
+        /// forward use + audit; the fixed probe ignores it (it is import-free), but a real node-own
+        /// function engine selects on it. NEVER a guest's bytes — a reserved internal surface.
+        pub function: String,
+    }
+
+    /// The bounded reply the SPLIT `exec.wasmtime` holder answers a [`NodeFunctionInvokeCall`] with
+    /// (Phase-5 self-host). EITHER the node-own function's result (the engine's `answer`) OR a
+    /// fail-closed [`Refused`](Self::Refused) (the engine failed to compile/instantiate/invoke, or the
+    /// request was malformed) — NEVER a partial or stubbed serve, NEVER a credential or tenant data. The
+    /// relayer maps `Invoked` → the response, `Refused` → a hard 503.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum NodeFunctionInvokeReply {
+        /// The node-own function was invoked on the node-scoped engine; the engine's answer.
+        Invoked { answer: i32 },
+        /// Fail-closed refusal with a non-secret reason (the relayer returns a hard 503).
+        Refused { reason: String },
+    }
+
+    /// The RELAY CLIENT a serving `backend.kv`/control instance uses to DRIVE an ALREADY-AUTHORIZED
+    /// node-own-function invoke over its
+    /// [`LinkPurpose::NodeFunctionInvokeServe`](boatramp_core::privsep::LinkPurpose::NodeFunctionInvokeServe)
+    /// link to the SPLIT `exec.wasmtime` holder (Phase-5 self-host — the group-D analog of
+    /// [`BackendDataPlaneClient`]). Cheaply cloneable (the link is `Arc`-shared) so it is cloned into
+    /// each connection task; the `Mutex` serializes request/response pairs over the one link so
+    /// concurrent relays cannot interleave frames. It NEVER holds the exec engine — it forwards the
+    /// invoke and receives a bounded [`NodeFunctionInvokeReply`].
+    #[derive(Clone)]
+    pub(super) struct NodeFunctionInvokeClient {
+        /// The node-function-invoke-serve link name this client relays over (matched against the
+        /// router's [`NodeRoute::RelayNodeFunction`] link so the handler relays over the RIGHT dedicated
+        /// link — the SAME [`super::derive_node_function_invoke_endpoints`] derivation the router routes
+        /// on, so the routed link and the matched client's link cannot diverge).
+        link_name: String,
+        link: Arc<std::sync::Mutex<LinkEndpoint>>,
+    }
+
+    impl NodeFunctionInvokeClient {
+        pub(super) fn new(link_name: String, link: LinkEndpoint) -> Self {
+            Self {
+                link_name,
+                link: Arc::new(std::sync::Mutex::new(link)),
+            }
+        }
+
+        /// The node-function-invoke-serve link name this client relays over.
+        pub(super) fn link_name(&self) -> &str {
+            &self.link_name
+        }
+
+        /// Relay ONE already-authorized invoke to the split exec holder and return its typed reply. The
+        /// link I/O is BLOCKING (so it runs on a `spawn_blocking` thread); the bounded read deadline
+        /// turns a dead/stalled holder into a fail-closed `Err` rather than a hang. A transport / codec
+        /// failure is an `Err` (⇒ the caller fails the request closed, a hard 503).
+        pub(super) async fn invoke(
+            &self,
+            call: NodeFunctionInvokeCall,
+        ) -> Result<NodeFunctionInvokeReply, String> {
+            let link = Arc::clone(&self.link);
+            let link_name = self.link_name.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = link
+                    .lock()
+                    .map_err(|_| "node-function-invoke link mutex poisoned".to_string())?;
+                let bytes = serde_json::to_vec(&call)
+                    .map_err(|e| format!("encoding the node-function invoke call: {e}"))?;
+                guard
+                    .send_frame(&bytes)
+                    .map_err(|e| format!("relaying the invoke over {link_name:?}: {e}"))?;
+                let reply = guard
+                    .recv_frame_within(DEFAULT_LINK_READ_DEADLINE)
+                    .map_err(|e| format!("reading the invoke reply over {link_name:?}: {e}"))?;
+                serde_json::from_slice::<NodeFunctionInvokeReply>(&reply)
+                    .map_err(|e| format!("decoding the invoke reply: {e}"))
+            })
+            .await
+            .map_err(|e| format!("node-function-invoke relay task join: {e}"))?
+        }
+    }
+
     /// The SERVED SQL data plane a `backend.sql` holder answers a [`BackendDataPlaneCall`] from: the
     /// held, tenant-scoping [`SqlBackends`](boatramp_core::sql::SqlBackends) — the EXACT resolver the
     /// monolith + the boot SQL self-validation ([`validate_node_sql_plane`]) reach SQL through, so the
@@ -7661,6 +8092,77 @@ mod instance_serve {
         }
     }
 
+    /// The blocking receiver-side serve loop for ONE node-function-invoke-serve link (Phase-5 self-host
+    /// — the SPLIT-exec serve): the group-D analog of [`serve_backend_data_plane_link`]. Receive a
+    /// relayed, ALREADY-AUTHORIZED [`NodeFunctionInvokeCall`] (the relaying `backend.kv` holder
+    /// re-validated the end principal + revocation + the node-global admin right BEFORE relaying),
+    /// INVOKE the node-scoped [`NodeOwnFnEngine`] (compile + instantiate + call under this holder's
+    /// per-capability Landlock/seccomp profile), and reply a bounded [`NodeFunctionInvokeReply`] (the
+    /// engine's answer, or a non-secret `Refused` — NEVER a credential, NEVER tenant data). This holder
+    /// NEVER re-authenticates (it holds no revocation/policy feed — the mediated-link trust model: it
+    /// trusts the relayer's authorization, exactly as the data-plane holder serves under the relayer's
+    /// verified tenant). A read deadline bounds an in-progress frame (slowloris); a malformed request is
+    /// a non-secret `Refused`. Loops until the peer closes (EOF) or a transport error. The invoke is
+    /// synchronous + CPU-bound; it runs directly on this (dedicated) serve thread.
+    #[cfg(feature = "handlers")]
+    pub(super) fn serve_node_function_invoke_link(
+        label: &str,
+        link_name: &str,
+        link: &LinkEndpoint,
+        engine: &NodeOwnFnEngine,
+    ) {
+        loop {
+            let frame = match link.recv_frame_within(DEFAULT_LINK_READ_DEADLINE) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    tracing::debug!(instance = %label, link = %link_name, "[privsep] node-function-invoke: peer closed the link (EOF)");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] node-function-invoke: link recv ended (fail-closed)");
+                    return;
+                }
+            };
+            let reply = match serde_json::from_slice::<NodeFunctionInvokeCall>(&frame) {
+                Ok(call) => match engine.invoke() {
+                    Ok(answer) => {
+                        tracing::info!(
+                            instance = %label, link = %link_name, function = %call.function, answer,
+                            "[privsep] node-function-invoke (SPLIT holder): invoked the node-own \
+                             function on the node-scoped engine (already authorized at the relayer)"
+                        );
+                        NodeFunctionInvokeReply::Invoked { answer }
+                    }
+                    Err(why) => {
+                        tracing::warn!(instance = %label, link = %link_name, reason = %why, "[privsep] node-function-invoke: the node-scoped engine invoke failed — refusing fail-closed");
+                        NodeFunctionInvokeReply::Refused {
+                            reason: format!(
+                                "node-own function invoke failed on the node-scoped engine ({why})"
+                            ),
+                        }
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] node-function-invoke: malformed request — refusing");
+                    NodeFunctionInvokeReply::Refused {
+                        reason: "malformed node-function-invoke request".to_string(),
+                    }
+                }
+            };
+            let bytes = match serde_json::to_vec(&reply) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] node-function-invoke: encoding the reply failed — ending peer");
+                    return;
+                }
+            };
+            if let Err(e) = link.send_frame(&bytes) {
+                tracing::warn!(instance = %label, link = %link_name, error = %e, "[privsep] node-function-invoke: sending the reply failed — ending peer");
+                return;
+            }
+        }
+    }
+
     /// The minimum object age the boot write-plane GC pass uses (LOW-1). The self-host `backend.kv`
     /// holder opens a LOCAL, single-node control-plane store ([`build_routing_deploy_store`] opens
     /// SlateDB on the local FS — `slate_s3: None` — or a SQL KV; a shared/clustered VM/netns data-holder
@@ -7862,6 +8364,22 @@ mod instance_serve {
             authority: HostAuthority,
             link: String,
         },
+        /// RELAY an ALREADY-AUTHORIZED node-own-function INVOKE to a SPLIT `exec.wasmtime` HOLDER over
+        /// the named link that PROVABLY terminates at its node-function-invoke-serve grammar endpoint
+        /// ([`super::derive_node_function_invoke_endpoints`]) — the group-D analog of
+        /// [`RelayBackend`](Self::RelayBackend) over a dedicated link, for the node's OWN engine split
+        /// onto its own isolated instance (which holds the EXCLUSIVE wasmtime compile cache). The
+        /// relayer has ALREADY authorized the end principal at its held `backend.kv` control plane
+        /// (revocation + the node-global admin right — the gap-1 authz); the holder invokes the
+        /// node-scoped engine under its Landlock/seccomp profile and answers a bounded reply (NEVER a
+        /// credential, NEVER tenant data — a node-own function is NODE code). An `exec.wasmtime`
+        /// reachable only over a raw splice is [`Refuse`](Self::Refuse)d — never relay an invoke to a
+        /// bare backend socket (it would interleave with spliced fds AND bypass the dedicated serve
+        /// loop), exactly as for a crown jewel / control-authorize / served data-plane backend.
+        RelayNodeFunction {
+            authority: HostAuthority,
+            link: String,
+        },
         /// REFUSE fail-closed: the surface's authority is neither HELD nor reachable over any wired
         /// link. The node-self-host composition-closure clause (design §4 item 5) must preclude this,
         /// so a serve-time refusal is a composition bug — it fails the node closed, never degrades.
@@ -7921,6 +8439,20 @@ mod instance_serve {
         /// the client's `link_name` cannot diverge. Defaults empty (set via
         /// [`with_backend_dataplane`](Self::with_backend_dataplane)).
         backend_dataplane: BTreeMap<HostAuthority, String>,
+        /// **Phase-5 node-function-invoke-endpoint map (the SPLIT-exec serve).** The group-D analog of
+        /// [`backend_dataplane`](Self::backend_dataplane): a non-held `exec.wasmtime` authority → the
+        /// named link that PROVABLY terminates at its node-function-invoke-serve grammar endpoint
+        /// ([`super::derive_node_function_invoke_endpoints`]) — the peer holds `exec.wasmtime` AND the
+        /// link is explicitly [`LinkPurpose::NodeFunctionInvokeServe`](boatramp_core::privsep::LinkPurpose::NodeFunctionInvokeServe)-marked,
+        /// NEVER a raw client-fd splice. A node-own-function invoke relay is sound ONLY over such a
+        /// dedicated link (a typed invoke relayed to a bare splice would interleave with spliced fds AND
+        /// bypass the serve loop), so [`route`](Self::route) consults THIS map ONLY for `exec.wasmtime`
+        /// (Refuse if absent — NEVER the generic `reachable` splice fallback), and it is the SAME
+        /// [`super::derive_node_function_invoke_endpoints`] map the relayer builds its
+        /// [`NodeFunctionInvokeClient`] from in `run_backend`, so the routed link and the client's
+        /// `link_name` cannot diverge. Defaults empty (set via
+        /// [`with_node_function_invoke`](Self::with_node_function_invoke)).
+        node_function_invoke: BTreeMap<HostAuthority, String>,
     }
 
     impl NodeServeRouter {
@@ -7943,6 +8475,7 @@ mod instance_serve {
                 authority_serve,
                 control_authorize,
                 backend_dataplane: BTreeMap::new(),
+                node_function_invoke: BTreeMap::new(),
             }
         }
 
@@ -7956,6 +8489,20 @@ mod instance_serve {
             backend_dataplane: BTreeMap<HostAuthority, String>,
         ) -> Self {
             self.backend_dataplane = backend_dataplane;
+            self
+        }
+
+        /// Attach the Phase-5 node-function-invoke-endpoint map (non-held `exec.wasmtime` → the
+        /// dedicated node-function-invoke-serve link reaching the split exec holder,
+        /// [`super::derive_node_function_invoke_endpoints`]). A non-held `exec.wasmtime` surface then
+        /// routes to [`NodeRoute::RelayNodeFunction`] over that verified dedicated link (a HELD
+        /// `exec.wasmtime` still routes [`NodeRoute::Local`] — invoke in-process).
+        #[must_use]
+        pub(super) fn with_node_function_invoke(
+            mut self,
+            node_function_invoke: BTreeMap<HostAuthority, String>,
+        ) -> Self {
+            self.node_function_invoke = node_function_invoke;
             self
         }
 
@@ -8008,6 +8555,25 @@ mod instance_serve {
                 // the live-only mismatch a `reachable` fallthrough would reintroduce).
                 return match self.backend_dataplane.get(&surface) {
                     Some(link) => NodeRoute::RelayBackend {
+                        authority: surface,
+                        link: link.clone(),
+                    },
+                    None => NodeRoute::Refuse(surface),
+                };
+            }
+            if surface == HostAuthority::ExecWasmtime {
+                // Phase-5 self-host (the SPLIT-exec serve): a non-held node-own-function engine is
+                // reachable ONLY over a verified node-function-invoke-serve grammar endpoint — a
+                // dedicated link, NEVER a raw client-fd splice (a typed invoke relayed to a bare splice
+                // would interleave with spliced fds AND bypass the dedicated serve loop), exactly as for
+                // a crown jewel / control-authorize / served data-plane backend above. Consult the
+                // dedicated endpoint map ONLY — the SAME `super::derive_node_function_invoke_endpoints`
+                // map the relayer builds its `NodeFunctionInvokeClient` from in `run_backend`, so the
+                // ROUTED link and the CLIENT's `link_name` CANNOT diverge; `exec.wasmtime` absent from
+                // the dedicated map is `Refuse`d fail-closed (NEVER the generic `reachable` splice
+                // fallback below).
+                return match self.node_function_invoke.get(&surface) {
+                    Some(link) => NodeRoute::RelayNodeFunction {
                         authority: surface,
                         link: link.clone(),
                     },
@@ -8126,6 +8692,20 @@ mod instance_serve {
         /// verified grammar; no key crosses the link). Several crown authorities served by ONE crown
         /// instance over ONE link share ONE client (cheaply `Clone`d).
         crown_mint_relays: BTreeMap<HostAuthority, CrownMintClient>,
+        /// The Phase-5 self-host SPLIT-exec NODE-OWN-FUNCTION invoke relay CLIENT MAP — one entry for
+        /// `exec.wasmtime` when this relaying `backend.kv` instance does NOT hold the node-own engine but
+        /// is wired to a SPLIT `exec.wasmtime` holder over that holder's
+        /// [`LinkPurpose::NodeFunctionInvokeServe`](boatramp_core::privsep::LinkPurpose::NodeFunctionInvokeServe)
+        /// link ([`derive_node_function_invoke_endpoints`] — the SAME derivation
+        /// [`NodeServeRouter::node_function_invoke`] routes on, so the route's
+        /// [`NodeRoute::RelayNodeFunction`] link and the matched client's link cannot diverge). A
+        /// `/_node/fn/*` request whose `exec.wasmtime` surface routes to [`NodeRoute::RelayNodeFunction`]
+        /// is driven over the client FOR `exec.wasmtime` (whose `link_name` MUST match the routed link),
+        /// AFTER the end principal is authorized LOCALLY at this `backend.kv` holder (revocation + a
+        /// node-global admin right — the gap-1 authz); a MISSING client / a link mismatch / a HELD
+        /// engine ([`NodeRoute::Local`]) / a [`NodeRoute::Refuse`] all fail the request closed (the
+        /// relayer NEVER holds the engine in-process — the mediated-link invariant).
+        node_fn_relays: BTreeMap<HostAuthority, NodeFunctionInvokeClient>,
         /// The Phase-5 SERVED guest DATA-PLANE composite server for the backends THIS instance HOLDS —
         /// `Some` iff a data-holder (built at stand-up by [`build_self_host_backend_handler`] for each
         /// held served backend: `backend.sql`/`backend.blob`/`backend.messaging`). A served data-plane
@@ -8161,6 +8741,7 @@ mod instance_serve {
                 node_fn_engine: None,
                 backend_relays: BTreeMap::new(),
                 crown_mint_relays: BTreeMap::new(),
+                node_fn_relays: BTreeMap::new(),
                 local_data_plane: None,
             }
         }
@@ -8201,6 +8782,21 @@ mod instance_serve {
             relays: BTreeMap<HostAuthority, CrownMintClient>,
         ) -> Self {
             self.crown_mint_relays = relays;
+            self
+        }
+
+        /// Attach the Phase-5 self-host SPLIT-exec node-own-function invoke relay client MAP (one entry
+        /// for `exec.wasmtime` when this `backend.kv` relayer is wired to a SPLIT exec holder over its
+        /// node-function-invoke-serve link). A `/_node/fn/*` request whose `exec.wasmtime` surface routes
+        /// to [`NodeRoute::RelayNodeFunction`] then drives the invoke over the client FOR `exec.wasmtime`
+        /// (AFTER local authz); absent for that authority (or a routed-link mismatch), the request fails
+        /// closed (never a local invoke — the relayer holds no engine).
+        #[must_use]
+        pub(super) fn with_node_fn_relays(
+            mut self,
+            relays: BTreeMap<HostAuthority, NodeFunctionInvokeClient>,
+        ) -> Self {
+            self.node_fn_relays = relays;
             self
         }
 
@@ -8551,36 +9147,46 @@ mod instance_serve {
         /// Serve a NODE-OWN FUNCTION surface (Phase-5 self-host — owner decision D4). The owner decided
         /// node-own functions are INTERNAL-ONLY, so the `/_node/fn/*` surface is DEFAULT-DENY
         /// END-PRINCIPAL-AUTHENTICATED (design §4 item 6), exactly like the rest of the `/_node/*`
-        /// namespace. An earlier version served it "authenticated by construction" (the node's OWN fixed
-        /// component), but the surface is reachable from the PUBLIC listener, so an unauthenticated
-        /// external request could invoke it. The gate now REFUSES one.
+        /// namespace, AND served + authorized by the `backend.kv` holder — the full held→local /
+        /// split→relay model the data plane uses.
         ///
         /// Step one, DEFAULT-DENY AUTHENTICATION (requirement #1): the request MUST present a signed
-        /// end-principal credential (bearer context + per-call nonce + PoP), RE-VALIDATED by
-        /// [`authenticate_node_fn`](Self::authenticate_node_fn) — the SAME re-validation the control
-        /// mutation uses (signature + freshness + holder-binding + per-call PoP + anti-replay). An
-        /// absent / invalid / expired / replayed credential refuses fail-closed (503).
+        /// end-principal credential (bearer context + per-call nonce + PoP). An absent one refuses
+        /// fail-closed (503) — the surface is internal-only.
         ///
-        /// Step two, ROUTE + SERVE: route the `exec.wasmtime` surface through the authority-scoped
-        /// [`NodeServeRouter`]. A HELD `exec.wasmtime` is served LOCALLY by invoking the NODE-SCOPED
-        /// engine (built ONCE at stand-up in [`build_self_host_backend_handler`], distinct from any
-        /// per-tenant guest template); every other route — a RELAY to a non-held `exec.wasmtime` holder,
-        /// or a REFUSE — fail-closes (503), never a stubbed 200. Relaying a node-own function to a split
-        /// exec instance (the cross-instance exec relay) is the owner-gated follow-on.
+        /// Step two, AUTHORIZATION AT THE `backend.kv` HOLDER (the gap-1 closure). Drive the SAME
+        /// [`authorize_local`](Self::authorize_local) chain the control-plane mutation + the served data
+        /// plane use — re-validate context + per-call PoP (`cose::verify` + freshness + holder-binding +
+        /// a PoP bound to THIS exact request via [`control_mutation_pop_bytes`] over `(method, path,
+        /// host)`), anti-replay, **TOKEN REVOCATION**, and a DEFAULT-DENY `rights_for` decision requiring
+        /// a NODE-GLOBAL admin right (`System·Admin` — a node-own function is NODE code, NOT per-tenant
+        /// data, so this is a node-admin gate, never inherited from a per-project/per-site mapping; the
+        /// node-global-endpoint-authz rule). This runs at the serving `backend.kv` holder — which holds
+        /// the revocation feed + the policy — so revocation + the node-admin right are ALWAYS enforced
+        /// BEFORE any invoke or relay (closing the earlier exec-only-holder deferral: an exec-only holder
+        /// never serves this surface — it only invokes a relayed, already-authorized call over the
+        /// mediated link). Any failure ⇒ 503 BEFORE any local invoke or relay.
         ///
-        /// Token REVOCATION is checked (in [`authenticate_node_fn`]) ONLY when this serving instance also
-        /// holds `backend.kv`, the revocation-marker authority. An `exec`-ONLY node-own-function holder
-        /// has no revocation store, so for it the revocation check — and a fine-grained node-admin
-        /// `rights_for` decision — is a flagged follow-on needing the cross-instance revocation/authorize
-        /// relay, bounded meanwhile by the tightened freshness window.
+        /// Step three, ROUTE + SERVE (held→local / split→relay, the data-plane discipline). Route the
+        /// `exec.wasmtime` surface through the authority-scoped [`NodeServeRouter`]:
+        /// - A HELD `exec.wasmtime` ([`NodeRoute::Local`]) ⇒ invoke the NODE-SCOPED engine IN-PROCESS
+        ///   (built ONCE at stand-up in [`build_self_host_backend_handler`], distinct from any per-tenant
+        ///   guest template). Held but no engine ⇒ 503 (a stand-up invariant break).
+        /// - A SPLIT `exec.wasmtime` ([`NodeRoute::RelayNodeFunction`], the engine on its OWN isolated
+        ///   instance holding the EXCLUSIVE wasmtime cache) ⇒ RELAY the (already-authorized) invoke over
+        ///   the dedicated node-function-invoke-serve link that matches this handler's
+        ///   [`node_fn_relays`](Self::node_fn_relays) client FOR `exec.wasmtime` (a non-matching link /
+        ///   missing client fails closed; the relayer NEVER holds the engine in-process — the
+        ///   mediated-link invariant, over the dedicated verified endpoint, never a raw splice).
+        /// - A [`NodeRoute::Refuse`] (neither held nor reachable) ⇒ 503.
         async fn serve_node_function(
             &self,
             surface: HostAuthority,
             host: String,
             credential: Option<ControlMutationCredential>,
         ) -> boatramp_http::Response {
-            // (1) DEFAULT-DENY AUTHENTICATION — a node-own function request MUST present + re-validate an
-            // end-principal credential; an absent/invalid one fail-closes (the surface is internal-only).
+            // (1) DEFAULT-DENY AUTHENTICATION — a node-own function request MUST present an end-principal
+            // credential; an absent one fail-closes (the surface is internal-only).
             let Some(cred) = credential else {
                 tracing::warn!(%host, "[privsep] node-self-host node-own function REFUSED: no end-principal credential relayed (default-deny)");
                 return fail_closed_response(
@@ -8589,11 +9195,24 @@ mod instance_serve {
                      /_node/* namespace is internal-only + end-principal-authenticated)",
                 );
             };
-            if let Err(resp) = self.authenticate_node_fn(&cred, &host).await {
-                return resp;
-            }
+            // (2) AUTHORIZATION AT THE backend.kv HOLDER (the gap-1 closure): the SAME authorize_local
+            // chain — ctx + per-call PoP + anti-replay + TOKEN REVOCATION + a DEFAULT-DENY rights_for
+            // decision requiring the NODE-GLOBAL `System·Admin` right (a node-own function is node code,
+            // so it is a node-admin gate, not a per-tenant/per-site right). Revocation is enforced HERE
+            // (this holder has the feed) for BOTH the held-local and split-relay paths, so no exec-only
+            // deferral remains. Any failure ⇒ 503 BEFORE any invoke or relay.
+            let required_right = Right::new(Resource::System, None, Action::Admin);
+            let _principal = match self
+                .authorize_local(&cred, &host, &required_right, "node-own function")
+                .await
+            {
+                Ok(label) => label,
+                Err(resp) => return resp,
+            };
 
-            // (2) ROUTE + SERVE.
+            // (3) ROUTE + SERVE (held→local / split→relay). `exec.wasmtime` HELD ⇒ invoke the node-scoped
+            // engine in-process; SPLIT (on its own isolated instance) ⇒ relay the already-authorized
+            // invoke over the dedicated node-function-invoke-serve link; else fail-closed.
             let route = self.router.route(surface);
             match &route {
                 NodeRoute::Local(authority) if *authority == HostAuthority::ExecWasmtime => {
@@ -8619,18 +9238,12 @@ mod instance_serve {
                             Ok(Ok(answer)) => {
                                 tracing::info!(
                                     answer,
-                                    "[privsep] node-self-host: served a NODE-OWN function through the \
-                                     node-scoped exec.wasmtime engine (compile + instantiate + invoke \
-                                     under the exec.wasmtime Landlock/seccomp profile)"
+                                    "[privsep] node-self-host: served a NODE-OWN function LOCALLY through \
+                                     the node-scoped exec.wasmtime engine (compile + instantiate + invoke \
+                                     under the exec.wasmtime Landlock/seccomp profile; authorized at the \
+                                     backend.kv holder)"
                                 );
-                                boatramp_http::response(
-                                    200,
-                                    format!(
-                                        "boatramp privsep node-self-host node-own function \
-                                         (exec.wasmtime): the node-scoped engine served answer={answer}\n"
-                                    )
-                                    .into_bytes(),
-                                )
+                                node_function_served_response(answer)
                             }
                             Ok(Err(why)) => {
                                 tracing::warn!(reason = %why, "[privsep] node-self-host: node-own function invoke failed — refusing fail-closed");
@@ -8657,17 +9270,66 @@ mod instance_serve {
                         )
                     }
                 }
+                NodeRoute::RelayNodeFunction { authority, link }
+                    if *authority == HostAuthority::ExecWasmtime =>
+                {
+                    // SPLIT ⇒ relay the ALREADY-AUTHORIZED invoke over the dedicated client FOR
+                    // `exec.wasmtime` (keyed on the SAME `derive_node_function_invoke_endpoints` the
+                    // router routes on, so the routed link and the matched client's link cannot diverge).
+                    // A missing/mismatched client fails closed (the relayer NEVER holds the engine
+                    // in-process — the mediated-link invariant).
+                    let Some(relay) = self
+                        .node_fn_relays
+                        .get(&HostAuthority::ExecWasmtime)
+                        .filter(|r| r.link_name() == link)
+                    else {
+                        tracing::warn!(%host, %link, "[privsep] node-self-host node-own function: no invoke relay client for the routed grammar-endpoint link — refusing fail-closed");
+                        return fail_closed_response(
+                            "node-own function refused: the surface routes to a node-function-invoke-serve \
+                             endpoint but this instance has no relay client wired to that link — \
+                             fail-closed (the relayer never holds the engine in-process)",
+                        );
+                    };
+                    // The function name rides the reserved `/_node/fn/<function>` path (the credential's
+                    // PoP-bound path — so a relayer cannot swap it without breaking the PoP the gate just
+                    // verified). The call carries NO credential (already authorized above).
+                    let function = node_own_function_name(&cred.path);
+                    match relay.invoke(NodeFunctionInvokeCall { function }).await {
+                        Ok(NodeFunctionInvokeReply::Invoked { answer }) => {
+                            tracing::info!(
+                                %host, answer,
+                                "[privsep] node-self-host: served a NODE-OWN function by RELAYING the \
+                                 already-authorized invoke to the SPLIT exec.wasmtime holder over the \
+                                 dedicated mediated link (authorized at the backend.kv holder)"
+                            );
+                            node_function_served_response(answer)
+                        }
+                        Ok(NodeFunctionInvokeReply::Refused { reason }) => {
+                            tracing::warn!(%host, %reason, "[privsep] node-self-host node-own function: the split exec holder refused fail-closed");
+                            fail_closed_response(&format!(
+                                "node-own function refused by the split exec.wasmtime holder: {reason}"
+                            ))
+                        }
+                        Err(why) => {
+                            tracing::warn!(%host, reason = %why, "[privsep] node-self-host node-own function: the invoke relay failed (unreachable/stalled holder / transport) — fail-closed");
+                            fail_closed_response(&format!(
+                                "node-own function refused: the invoke relay to the split exec.wasmtime \
+                                 holder failed (an unreachable or unresponsive holder — fail-closed): {why}"
+                            ))
+                        }
+                    }
+                }
                 other => {
                     tracing::info!(
                         surface = %surface.tag(),
                         route = ?other,
-                        "[privsep] node-self-host: node-own function surface not served LOCALLY by this \
-                         instance — refusing fail-closed (the cross-instance exec relay is the owner-gated \
-                         follow-on)"
+                        "[privsep] node-self-host: node-own function surface neither held (local invoke) \
+                         nor reachable over a dedicated node-function-invoke-serve endpoint (relay) — \
+                         refusing fail-closed"
                     );
                     fail_closed_response(&format!(
-                        "node-own function surface {} ({:?}) is not served by this node-self-host \
-                         instance (a HELD exec.wasmtime serves locally; a relay is the follow-on)",
+                        "node-own function surface {} ({:?}) is neither held locally nor reachable over a \
+                         dedicated node-function-invoke-serve endpoint — fail-closed",
                         surface.tag(),
                         other
                     ))
@@ -9262,71 +9924,6 @@ mod instance_serve {
             Ok(principal.principal_id())
         }
 
-        /// Authenticate a NODE-OWN FUNCTION request (`/_node/fn/*`) — the DEFAULT-DENY end-principal gate
-        /// (design §4 item 6), reusing the SAME re-validation primitives as [`authorize_local`] (NOT a
-        /// second scheme): `cose::verify` the context + the per-call PoP (bound to `(op, method, path,
-        /// host)` via [`control_mutation_pop_bytes`]) + the tightened freshness bound + holder-binding,
-        /// then anti-replay on `(cti, nonce)`. A node-own function is the node's OWN code (not per-tenant
-        /// data), so there is no tenant to resolve + no per-tenant `rights_for`; the gate's job is to
-        /// refuse an UNAUTHENTICATED external caller. `Ok(principal_id)` ⇒ a re-validated principal;
-        /// `Err(response)` ⇒ a fail-closed 503. The verifier's ABSENCE fail-closes (no verifier, no serve).
-        ///
-        /// **Token REVOCATION + a fine-grained node-admin `rights_for` decision are a FLAGGED FOLLOW-ON**
-        /// for an `exec`-ONLY node-own-function holder: it has no `backend.kv` revocation-marker / policy
-        /// store (the mediated-link invariant), so enforcing them needs the cross-instance
-        /// revocation/authorize relay (the same owner-gated cross-instance exec relay this surface already
-        /// defers). Meanwhile the tightened freshness bound ([`DEFAULT_CONTEXT_MAX_AGE_SECS`]) bounds a
-        /// revoked-but-still-fresh token's window. When the serving instance ALSO holds `backend.kv` (a
-        /// co-resident composition), revocation IS checked here against the live marker.
-        async fn authenticate_node_fn(
-            &self,
-            cred: &ControlMutationCredential,
-            host: &str,
-        ) -> Result<String, boatramp_http::Response> {
-            let Some(control) = self.control.as_ref() else {
-                return Err(fail_closed_response(
-                    "node-own function refused: this instance has no end-principal authorizer (no public \
-                     trust root resolved to re-validate the end principal) — fail-closed (no verifier, no \
-                     serve)",
-                ));
-            };
-            let now = now_unix();
-            let pop_req_bytes = control_mutation_pop_bytes(&cred.method, &cred.path, host);
-            let binding = AuthorityPopBinding {
-                op: CONTROL_MUTATION_POP_OP,
-                context_token: &cred.token,
-                nonce: cred.nonce,
-                request_bytes: &pop_req_bytes,
-            };
-            let context = AuthorityContext::from_token(cred.token.clone());
-            let principal = match control
-                .verifier
-                .verify_context_and_pop(&context, &cred.pop, now, &binding)
-            {
-                Ok(p) => p,
-                Err(rejection) => {
-                    tracing::warn!(%host, reason = %rejection.reason(), "[privsep] node-self-host node-own function REFUSED: end-principal did not re-validate (fail-closed)");
-                    return Err(fail_closed_response(&format!(
-                        "node-own function refused: end-principal verification failed ({})",
-                        rejection.reason()
-                    )));
-                }
-            };
-            let cti = principal.token().cti.clone();
-            if control.replay.check_and_record(&cti, cred.nonce, now) != ReplayDecision::Fresh {
-                tracing::warn!(%host, "[privsep] node-self-host node-own function REFUSED: anti-replay (duplicate nonce or cache saturated)");
-                return Err(fail_closed_response(
-                    "node-own function refused: anti-replay (duplicate call or cache saturated)",
-                ));
-            }
-            // Token-revocation ONLY when this serving instance holds the backend.kv revocation markers;
-            // an exec-only holder has none (the cross-instance revocation relay is the flagged follow-on).
-            if matches!(self.data_plane, NodeDataPlane::Deploy(_)) {
-                self.check_revocation(&cti, host).await?;
-            }
-            Ok(principal.principal_id())
-        }
-
         /// The P5-4 CROSS-INSTANCE authorize decision (this instance holds `backend.kv` but NOT
         /// `control.admin-api`): DRIVE the relay to the control-authorize grammar endpoint. The end-
         /// principal context + per-call PoP are re-validated AT THE DESTINATION (the authorizer re-runs
@@ -9542,6 +10139,31 @@ mod instance_serve {
             };
             self.serve_request(plan, host, credential, body).await
         }
+    }
+
+    /// The node-own function name from a reserved `/_node/fn/<function>` path (Phase-5 self-host — the
+    /// SPLIT-exec invoke relay). The path is the PoP-bound request path (the gate verified the PoP over
+    /// it, so a relayer cannot swap it), and the bare `/_node/fn` (no trailing slash) yields an empty
+    /// name. Pure.
+    fn node_own_function_name(path: &str) -> String {
+        path.strip_prefix(NODE_OWN_FUNCTION_PATH_PREFIX)
+            .or_else(|| path.strip_prefix(NODE_OWN_FUNCTION_PATH_PREFIX.trim_end_matches('/')))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// The `200` response for a served node-own function (Phase-5 self-host) — SHARED by the held→local
+    /// invoke and the split→relay invoke so both render identically (the greppable `answer=<n>` body the
+    /// live/host gates assert). The node-scoped engine already produced `answer`.
+    fn node_function_served_response(answer: i32) -> boatramp_http::Response {
+        boatramp_http::response(
+            200,
+            format!(
+                "boatramp privsep node-self-host node-own function (exec.wasmtime): the node-scoped \
+                 engine served answer={answer}\n"
+            )
+            .into_bytes(),
+        )
     }
 
     /// A fail-closed response for a surface the P5-2 read plane does not serve (`503`, a clear body,
@@ -12771,6 +13393,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     && !a.is_crown_jewel()
                     && *a != HostAuthority::ControlAdminApi
                     && !super::is_served_data_plane_backend(*a)
+                    && *a != HostAuthority::ExecWasmtime
             })
             .map(|a| (a, "to-peer".to_string()))
             .collect();
@@ -12790,8 +13413,17 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             .filter(|a| !held.contains(a) && super::is_served_data_plane_backend(*a))
             .map(|a| (a, "to-dp-grammar".to_string()))
             .collect();
+        // Phase-5 self-host: a non-held `exec.wasmtime` relays over a VERIFIED node-function-invoke-serve
+        // endpoint (the SPLIT-exec serve) — never the generic splice — so it is not `Refuse` here either.
+        let node_function_invoke: BTreeMap<HostAuthority, String> = HostAuthority::ALL
+            .iter()
+            .copied()
+            .filter(|a| !held.contains(a) && *a == HostAuthority::ExecWasmtime)
+            .map(|a| (a, "to-fn-grammar".to_string()))
+            .collect();
         let router = NodeServeRouter::new(&gate, reachable, authority_serve, control_authorize)
-            .with_backend_dataplane(backend_dataplane);
+            .with_backend_dataplane(backend_dataplane)
+            .with_node_function_invoke(node_function_invoke);
 
         for &a in HostAuthority::ALL {
             let route = router.route(a);
@@ -12829,8 +13461,18 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     NodeRoute::RelayBackend { authority, .. } => {
                         assert!(
                             !authority.is_crown_jewel()
-                                && authority != HostAuthority::ControlAdminApi,
-                            "{}: a backend-request relay is never a crown jewel or control.admin-api",
+                                && authority != HostAuthority::ControlAdminApi
+                                && authority != HostAuthority::ExecWasmtime,
+                            "{}: a backend-request relay is never a crown jewel, control.admin-api, or \
+                             exec.wasmtime (which relays over its own node-function-invoke endpoint)",
+                            a.tag()
+                        );
+                    }
+                    NodeRoute::RelayNodeFunction { authority, .. } => {
+                        assert_eq!(
+                            authority,
+                            HostAuthority::ExecWasmtime,
+                            "{}: a node-function-invoke relay is ONLY for exec.wasmtime",
                             a.tag()
                         );
                     }
@@ -14860,6 +15502,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             None,
             BTreeMap::new(),
             BTreeMap::new(),
+            BTreeMap::new(),
         )
         .await
         .expect(
@@ -14888,6 +15531,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             &gate,
             &cfg_b,
             None,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
         )
@@ -15216,25 +15860,33 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
     }
 
-    /// P5-4 (owner decision D4) node-own-function SERVE routing (host apply path), now DEFAULT-DENY
-    /// END-PRINCIPAL-AUTHENTICATED + INTERNAL-ONLY (design §4 item 6): an UNAUTHENTICATED `/_node/fn/*`
-    /// request is REFUSED (503, default-deny) and a FORGED credential too; an AUTHENTICATED request on a
-    /// HELD `exec.wasmtime` + a node-scoped engine SERVES a node-own function (answer=42, a real compile +
-    /// instantiate + invoke) — NOT a stubbed 200; an AUTHENTICATED request on a HELD `exec.wasmtime` with
-    /// NO engine fail-closes (stand-up invariant); and `exec.wasmtime` NOT held (reachable only as a
-    /// relay) fail-closes (503) — the cross-instance exec relay is the owner-gated follow-on. Whether the
-    /// invoke runs under the real per-capability sandbox is the LIGHTHOUSE live gate's job.
+    /// P5 (owner decision D4) node-own-function SERVE routing — the HELD→LOCAL path with the gap-1
+    /// authz AT THE `backend.kv` HOLDER (host apply path). The serving instance co-holds
+    /// `backend.kv` + `exec.wasmtime`, so it AUTHORIZES the end principal locally (ctx + per-call PoP +
+    /// anti-replay + TOKEN REVOCATION + a NODE-GLOBAL `System·Admin` right — the node-admin gate) and
+    /// then invokes the node-scoped engine IN-PROCESS. Covers: UNAUTHENTICATED → 503 (default-deny,
+    /// internal-only); FORGED principal → 503; AUTHORIZED (`admin`/`System·Admin`) → SERVED (answer=42,
+    /// a real compile + instantiate + invoke, never a stubbed 200); WRONG-RIGHT (a `viewer` scoped role,
+    /// no `System·Admin`) → 503 (the node-admin gate); REVOKED principal → 503 (the gap-1 revocation,
+    /// now ENFORCED for the held-local path); a HELD `exec.wasmtime` with NO engine → 503 (stand-up
+    /// invariant). Whether the invoke runs under the real per-capability sandbox is the LIGHTHOUSE live
+    /// gate's job.
     #[cfg(all(unix, feature = "handlers"))]
     #[tokio::test]
-    async fn p5_4_node_serve_handler_authenticates_and_serves_a_node_own_function() {
-        use boatramp_core::authz::GrantedRole;
+    async fn p5_node_fn_held_local_authorizes_at_kv_holder_and_serves_or_refuses() {
+        use std::sync::Arc;
+
+        use boatramp_core::authz::{GrantedRole, revoked_key};
         use boatramp_core::cose::{
             AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg,
-            mint_authority_pop, mint_delegatable,
+            mint_authority_pop, mint_delegatable, verify,
         };
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::{KvStore, MemoryKv};
         use boatramp_server::privsep_authority::{
             CONTROL_MUTATION_POP_OP, ContextVerifier, control_mutation_pop_bytes,
         };
+        use boatramp_storage::FsStorage;
 
         use super::instance_serve::{
             NodeDataPlane, NodeOwnFnEngine, NodeServeHandler, NodeServeRouter, SelfHostControlPlane,
@@ -15247,19 +15899,20 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         let fn_path = "/_node/fn/console";
         let fn_host = "node.local";
 
-        // Mint a cnf-bound role token + a PoP bound to the node-own-function request (GET + path + host).
-        // The role is irrelevant (a node-own function needs only a valid authenticated principal this
-        // cut — the fine-grained node-admin right is a flagged follow-on), so any cnf role token serves.
+        // Mint a cnf-bound role token + a PoP bound to the node-own-function request (GET + path + host),
+        // with the GIVEN role (so the `rights_for` gate can be exercised — `admin` satisfies the
+        // node-global `System·Admin`; a scoped `viewer` does NOT).
         async fn mint(
             signer: &LocalSigner,
             holder: &LocalSigner,
+            role: GrantedRole,
             nonce: u128,
             now: u64,
             host: &str,
             path: &str,
         ) -> (String, String) {
             let claims = Claims {
-                roles: vec![GrantedRole::scoped("viewer", "any/site")],
+                roles: vec![role],
                 kind: KIND_ROLE.to_string(),
                 ttl_secs: Some(300),
                 now_unix: now,
@@ -15294,13 +15947,23 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             )
             .into_bytes()
         };
-        // Build a HELD-exec.wasmtime handler with an end-principal verifier (as
-        // `build_self_host_backend_handler` builds for a node-own-function holder) + a node-scoped engine.
+        let tmp =
+            std::env::temp_dir().join(format!("boatramp-privsep-nodefn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create the node-fn test dir");
+
+        // A HELD co-resident (backend.kv + exec.wasmtime) handler: a Deploy control plane (the
+        // revocation/policy feed — default RBAC, so `admin` → all rights incl `System·Admin`) + an
+        // end-principal verifier + the node-scoped engine. This is the held→local serve: it authorizes
+        // LOCALLY (the gap-1 authz at the kv holder) then invokes in-process.
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(FsStorage::new(tmp.join("blobs"))), kv.clone());
         let held_handler = || {
-            let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
+            let gate =
+                MaterializationGate::new(&[HostAuthority::BackendKv, HostAuthority::ExecWasmtime]);
             NodeServeHandler::new(
                 NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
-                NodeDataPlane::Refusing,
+                NodeDataPlane::Deploy(store.clone()),
                 Some(SelfHostControlPlane::new(ContextVerifier::new(
                     root.public_key(),
                 ))),
@@ -15308,73 +15971,501 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             )
             .with_node_fn_engine(Some(NodeOwnFnEngine::in_memory_for_test()))
         };
+        let handler = held_handler();
 
         // (a) UNAUTHENTICATED → 503 default-deny (the surface is internal-only, even with a held engine).
-        let resp = p5_2_roundtrip(held_handler(), &get_req(None, 0, None)).await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(None, 0, None)).await;
         assert!(
             resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
             "an UNAUTHENTICATED /_node/fn/* request must be REFUSED 503 (default-deny), got:\n{resp}"
         );
 
         // (b) FORGED principal (not trust-root-signed) → 503.
-        let (ftok, fpop) = mint(&forger, &holder, 1, now, fn_host, fn_path).await;
-        let resp = p5_2_roundtrip(held_handler(), &get_req(Some(&ftok), 1, Some(&fpop))).await;
+        let (ftok, fpop) = mint(
+            &forger,
+            &holder,
+            GrantedRole::global("admin"),
+            1,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&ftok), 1, Some(&fpop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 503") && resp.contains("end-principal verification failed"),
             "a FORGED node-own-function credential must be REFUSED 503, got:\n{resp}"
         );
 
-        // (c) AUTHENTICATED + HELD engine → a node-own function is SERVED (answer=42).
-        let (tok, pop) = mint(&root, &holder, 2, now, fn_host, fn_path).await;
-        let resp = p5_2_roundtrip(held_handler(), &get_req(Some(&tok), 2, Some(&pop))).await;
+        // (c) AUTHENTICATED + AUTHORIZED (`admin` ⇒ node-global `System·Admin`) + HELD engine → SERVED
+        //     (answer=42, a real compile + instantiate + invoke).
+        let (tok, pop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            2,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&tok), 2, Some(&pop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 200")
                 && resp.contains("node-own function")
                 && resp.contains("answer=42"),
-            "an AUTHENTICATED node-own function on a HELD exec.wasmtime with a node-scoped engine must \
-             serve the engine's result (200, answer=42), got:\n{resp}"
+            "an AUTHORIZED (System·Admin) node-own function on a HELD exec.wasmtime with a node-scoped \
+             engine must serve the engine's result (200, answer=42), got:\n{resp}"
         );
         assert!(
             !resp.contains("Phase 1 minimal serve") && !resp.contains("read plane"),
             "a node-own function must not serve the stub body nor the read-plane body, got: {resp}"
         );
 
-        // (d) AUTHENTICATED, HELD exec.wasmtime but NO engine built → 503 (stand-up invariant break).
-        let gate = MaterializationGate::new(&[HostAuthority::ExecWasmtime]);
-        let handler = NodeServeHandler::new(
+        // (d) WRONG-RIGHT: a VALID, authenticated credential whose role lacks the node-global
+        //     `System·Admin` (a scoped `viewer`) → 503 (the node-admin gate — a node-own function is node
+        //     code, gated node-global, never a per-tenant right).
+        let (vtok, vpop) = mint(
+            &root,
+            &holder,
+            GrantedRole::scoped("viewer", "any/site"),
+            3,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&vtok), 3, Some(&vpop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("not authorized"),
+            "a credential lacking the node-global System·Admin right must be REFUSED 503 (the \
+             node-admin gate), got:\n{resp}"
+        );
+
+        // (e) REVOKED: mint a fresh AUTHORIZED credential, write its `authz/revoked/<cti>` marker, send →
+        //     503 (the gap-1 revocation, now ENFORCED at the kv holder for the held-local path).
+        let (rtok, rpop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            4,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let cti = verify(&rtok, &root.public_key(), now)
+            .expect("verify the revoked-negative token to read its cti")
+            .cti;
+        kv.put(&revoked_key(&cti), b"1".to_vec())
+            .await
+            .expect("write the token-revocation marker");
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&rtok), 4, Some(&rpop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("revoked"),
+            "a REVOKED node-own-function principal must be REFUSED 503 (gap-1: revocation enforced at \
+             the kv holder), got:\n{resp}"
+        );
+
+        // (f) AUTHORIZED, HELD exec.wasmtime but NO engine built → 503 (stand-up invariant break). The
+        //     authz passes (admin + not revoked), then the missing engine fail-closes.
+        let gate =
+            MaterializationGate::new(&[HostAuthority::BackendKv, HostAuthority::ExecWasmtime]);
+        let no_engine = NodeServeHandler::new(
             NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
-            NodeDataPlane::Refusing,
+            NodeDataPlane::Deploy(store.clone()),
             Some(SelfHostControlPlane::new(ContextVerifier::new(
                 root.public_key(),
             ))),
             None,
         );
-        let (tok, pop) = mint(&root, &holder, 3, now, fn_host, fn_path).await;
-        let resp = p5_2_roundtrip(handler, &get_req(Some(&tok), 3, Some(&pop))).await;
+        let (tok, pop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            5,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(no_engine, &get_req(Some(&tok), 5, Some(&pop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
-            "an authenticated node-own function with no node-scoped engine must fail closed (503), got: {:?}",
+            "an authorized node-own function with no node-scoped engine must fail closed (503), got: {:?}",
             &resp[..resp.len().min(80)]
         );
 
-        // (e) AUTHENTICATED, exec.wasmtime NOT held — only REACHABLE over a link (relay) → 503 (the
-        //     cross-instance exec relay is the owner-gated follow-on; never a stub).
+        drop(handler);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The MEDIATED node-function invoke relay (Phase-5 self-host, the SPLIT-exec serve): a
+    /// [`NodeFunctionInvokeClient`] ↔ [`serve_node_function_invoke_link`] over a REAL socketpair, the
+    /// server driving an in-memory node-scoped engine. A relayed invoke returns the engine's answer
+    /// (42) across the link — proving the typed invoke relay + serve loop end-to-end (the fork+sandbox
+    /// dimension is the `#[ignore]`d live gate's job).
+    #[cfg(all(unix, feature = "handlers"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_node_fn_invoke_relay_round_trip() {
+        use boatramp_server::privsep_link::LinkEndpoint;
+
+        use super::instance_serve::{
+            NodeFunctionInvokeCall, NodeFunctionInvokeClient, NodeFunctionInvokeReply,
+            NodeOwnFnEngine, serve_node_function_invoke_link,
+        };
+
+        let engine = NodeOwnFnEngine::in_memory_for_test();
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let serve = std::thread::spawn(move || {
+            serve_node_function_invoke_link("fnx", "to-fnx", &server_ep, &engine);
+        });
+
+        let client = NodeFunctionInvokeClient::new("to-fnx".to_string(), client_ep);
+        let reply = client
+            .invoke(NodeFunctionInvokeCall {
+                function: "console".to_string(),
+            })
+            .await
+            .expect("relay the node-own function invoke");
+        assert!(
+            matches!(reply, NodeFunctionInvokeReply::Invoked { answer: 42 }),
+            "the relayed invoke must return the node-scoped engine's answer (42), got {reply:?}"
+        );
+        drop(client); // closes the client end → the serve loop sees EOF and returns
+        let _ = serve.join();
+    }
+
+    /// P5 node-own-function SPLIT→RELAY path (host apply path) — the gap-2 closure WITH the gap-1 authz
+    /// AT THE `backend.kv` RELAYER, asserted EVEN FOR THE RELAY PATH. The relayer holds `backend.kv`
+    /// (NOT `exec.wasmtime`) + the dedicated node-function-invoke endpoint + relay client wired to a
+    /// SPLIT exec holder's serve loop over a real socketpair + an end-principal verifier. It AUTHORIZES
+    /// the end principal LOCALLY (ctx + PoP + anti-replay + TOKEN REVOCATION + node-global `System·Admin`)
+    /// and ONLY THEN relays the already-authorized invoke. Covers: AUTHORIZED (`admin`) → SERVED (200,
+    /// answer=42, via the relay); UNAUTHENTICATED → 503; WRONG-RIGHT (`viewer`) → 503; REVOKED → 503 (the
+    /// gap-1 revocation ENFORCED at the relayer BEFORE any relay — the exec holder never sees a revoked
+    /// call); and a relayer with the endpoint but NO relay client → 503 (the mediated-link invariant).
+    #[cfg(all(unix, feature = "handlers"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_node_fn_split_relay_authorizes_at_kv_holder_and_relays_or_refuses() {
+        use std::sync::Arc;
+
+        use boatramp_core::authz::{GrantedRole, revoked_key};
+        use boatramp_core::cose::{
+            AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg,
+            mint_authority_pop, mint_delegatable, verify,
+        };
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_server::privsep_authority::{
+            CONTROL_MUTATION_POP_OP, ContextVerifier, control_mutation_pop_bytes,
+        };
+        use boatramp_server::privsep_link::LinkEndpoint;
+        use boatramp_storage::FsStorage;
+
+        use super::instance_serve::{
+            NodeDataPlane, NodeFunctionInvokeClient, NodeOwnFnEngine, NodeServeHandler,
+            NodeServeRouter, SelfHostControlPlane, serve_node_function_invoke_link,
+        };
+
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let now = boatramp_core::time::now_unix();
+        let fn_path = "/_node/fn/console";
+        let fn_host = "node.local";
+
+        async fn mint(
+            signer: &LocalSigner,
+            holder: &LocalSigner,
+            role: GrantedRole,
+            nonce: u128,
+            now: u64,
+            host: &str,
+            path: &str,
+        ) -> (String, String) {
+            let claims = Claims {
+                roles: vec![role],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("GET", path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        }
+        let get_req = |token: Option<&str>, nonce: u128, pop: Option<&str>| -> Vec<u8> {
+            let auth = token
+                .map(|t| format!("authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let n = token
+                .map(|_| format!("boatramp-privsep-nonce: {nonce}\r\n"))
+                .unwrap_or_default();
+            let p = pop
+                .map(|p| format!("boatramp-privsep-pop: {p}\r\n"))
+                .unwrap_or_default();
+            format!(
+                "GET {fn_path} HTTP/1.1\r\nHost: {fn_host}\r\n{auth}{n}{p}Connection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "boatramp-privsep-nodefn-relay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create the node-fn-relay test dir");
+
+        // The SPLIT exec holder's serve loop (holds the node-scoped engine), over a socketpair.
+        let engine = NodeOwnFnEngine::in_memory_for_test();
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let serve = std::thread::spawn(move || {
+            serve_node_function_invoke_link("fnx", "to-fnx", &server_ep, &engine);
+        });
+
+        // The RELAYER: holds backend.kv (the revocation/policy feed — default RBAC) + an end-principal
+        // verifier + the dedicated node-function-invoke endpoint ("to-fnx") + the relay client. Its
+        // router routes the non-held `exec.wasmtime` to RelayNodeFunction over "to-fnx".
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(FsStorage::new(tmp.join("blobs"))), kv.clone());
         let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
-        let reachable = BTreeMap::from([(HostAuthority::ExecWasmtime, "to-exec".to_string())]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+            .with_node_function_invoke(BTreeMap::from([(
+                HostAuthority::ExecWasmtime,
+                "to-fnx".to_string(),
+            )]));
+        let relay = NodeFunctionInvokeClient::new("to-fnx".to_string(), client_ep);
         let handler = NodeServeHandler::new(
-            NodeServeRouter::new(&gate, reachable, BTreeMap::new(), BTreeMap::new()),
-            NodeDataPlane::Refusing,
+            router,
+            NodeDataPlane::Deploy(store.clone()),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
+        )
+        .with_node_fn_relays(BTreeMap::from([(HostAuthority::ExecWasmtime, relay)]));
+
+        // (a) AUTHORIZED (admin ⇒ System·Admin) → SERVED via the RELAY (200, answer=42).
+        let (tok, pop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            1,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&tok), 1, Some(&pop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains("answer=42"),
+            "an AUTHORIZED node-own function with a SPLIT exec holder must be SERVED via the relay \
+             (200, answer=42), got:\n{resp}"
+        );
+
+        // (b) UNAUTHENTICATED → 503 (default-deny; refused before any relay).
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(None, 0, None)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "an UNAUTHENTICATED split-relay node-own function must be REFUSED 503, got:\n{resp}"
+        );
+
+        // (c) WRONG-RIGHT (`viewer`, no System·Admin) → 503 (the node-admin gate, at the relayer, before
+        //     any relay).
+        let (vtok, vpop) = mint(
+            &root,
+            &holder,
+            GrantedRole::scoped("viewer", "any/site"),
+            2,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&vtok), 2, Some(&vpop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("not authorized"),
+            "a split-relay credential lacking System·Admin must be REFUSED 503 (node-admin gate), got:\n{resp}"
+        );
+
+        // (d) REVOKED → 503 — THE GAP-1 ASSERTION FOR THE SPLIT/RELAY PATH: revocation is enforced at
+        //     the backend.kv relayer BEFORE any relay, so a revoked principal never reaches the exec
+        //     holder (closing the earlier exec-only-holder deferral).
+        let (rtok, rpop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            3,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let cti = verify(&rtok, &root.public_key(), now)
+            .expect("verify the revoked-negative token to read its cti")
+            .cti;
+        kv.put(&revoked_key(&cti), b"1".to_vec())
+            .await
+            .expect("write the token-revocation marker");
+        let resp = p5_2_roundtrip(handler.clone(), &get_req(Some(&rtok), 3, Some(&rpop))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("revoked"),
+            "a REVOKED split-relay principal must be REFUSED 503 at the kv relayer BEFORE any relay \
+             (gap-1 enforced even for the split-exec/relay path), got:\n{resp}"
+        );
+
+        drop(handler);
+        let _ = serve.join();
+
+        // (e) MEDIATED-LINK INVARIANT: a relayer WITH the endpoint but NO relay client → 503 (refused at
+        //     the relay-client check — the relayer never holds the engine).
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let router = NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+            .with_node_function_invoke(BTreeMap::from([(
+                HostAuthority::ExecWasmtime,
+                "to-fnx".to_string(),
+            )]));
+        let no_relay = NodeServeHandler::new(
+            router,
+            NodeDataPlane::Deploy(store),
             Some(SelfHostControlPlane::new(ContextVerifier::new(
                 root.public_key(),
             ))),
             None,
         );
-        let (tok, pop) = mint(&root, &holder, 4, now, fn_host, fn_path).await;
-        let resp = p5_2_roundtrip(handler, &get_req(Some(&tok), 4, Some(&pop))).await;
+        let (tok, pop) = mint(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            4,
+            now,
+            fn_host,
+            fn_path,
+        )
+        .await;
+        let resp = p5_2_roundtrip(no_relay, &get_req(Some(&tok), 4, Some(&pop))).await;
         assert!(
             resp.starts_with("HTTP/1.1 503"),
-            "a node-own function whose exec.wasmtime is only relay-reachable must fail closed (503), got: {:?}",
-            &resp[..resp.len().min(80)]
+            "a relayer with no node-function invoke relay client must fail closed (mediated-link \
+             invariant), got: {:?}",
+            &resp[..resp.len().min(120)]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The node-function-invoke relay TOPOLOGY→CLIENT reconciliation (Phase-5 self-host): the router's
+    /// `RelayNodeFunction` route and the relay client are built from ONE derivation
+    /// (`derive_node_function_invoke_endpoints` / `compute_node_function_invoke_links`), so the routed
+    /// link and the client's keyed link CANNOT diverge (no route↔client mismatch). Also asserts the
+    /// exec-HOLDER is designated the invoke-serve link and the kv-RELAYER is NOT (it relays, never
+    /// serves), mirroring the data-plane reconciliation test.
+    #[test]
+    fn p5_node_fn_invoke_relay_topology_reconciles_router_and_client() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use boatramp_core::privsep::LinkPurpose;
+
+        use super::instance_serve::{NodeRoute, NodeServeRouter};
+
+        // edge --Relay--> relayer{kv} --NodeFunctionInvokeServe--> fnx{exec.wasmtime}  (link "to-fnx")
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "edge".to_string(),
+            inst(&[HostAuthority::ListenHttpParse], &["to-relayer"]),
+        );
+        instances.insert(
+            "relayer".to_string(),
+            inst(&[HostAuthority::BackendKv], &["to-relayer", "to-fnx"]),
+        );
+        instances.insert(
+            "fnx".to_string(),
+            inst(&[HostAuthority::ExecWasmtime], &["to-fnx"]),
+        );
+        let mut links = BTreeMap::new();
+        links.insert(
+            "to-relayer".to_string(),
+            PrivsepLink {
+                from: "edge".to_string(),
+                to: "relayer".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::Relay,
+            },
+        );
+        links.insert(
+            "to-fnx".to_string(),
+            PrivsepLink {
+                from: "relayer".to_string(),
+                to: "fnx".to_string(),
+                transport: LinkTransport::Local,
+                purpose: LinkPurpose::NodeFunctionInvokeServe,
+            },
+        );
+        let mut privsep = clean_privsep();
+        privsep.instances = instances;
+        privsep.links = links;
+        let cfg = cfg_with(Some(privsep));
+
+        // The relayer's OUTBOUND endpoint map — `exec.wasmtime` → its dedicated invoke link.
+        let eps = super::derive_node_function_invoke_endpoints(&cfg, "relayer");
+        assert_eq!(
+            eps.get(&HostAuthority::ExecWasmtime),
+            Some(&"to-fnx".to_string()),
+            "exec.wasmtime is reachable over its dedicated node-function-invoke link"
+        );
+
+        // The ROUTER (built as `build_self_host_backend_handler`) routes the non-held `exec.wasmtime` to
+        // RelayNodeFunction over the SAME link the client would be keyed on — reconciliation.
+        let gate = MaterializationGate::new(&[HostAuthority::BackendKv]);
+        let router = NodeServeRouter::new(
+            &gate,
+            super::derive_node_reachability(&cfg, "relayer"),
+            super::derive_node_authority_serve_endpoints(&cfg, "relayer"),
+            super::derive_node_control_authorize_endpoints(&cfg, "relayer"),
+        )
+        .with_backend_dataplane(super::derive_node_backend_dataplane_endpoints(
+            &cfg, "relayer",
+        ))
+        .with_node_function_invoke(super::derive_node_function_invoke_endpoints(
+            &cfg, "relayer",
+        ));
+        let routed = router.route(HostAuthority::ExecWasmtime);
+        let NodeRoute::RelayNodeFunction {
+            authority,
+            link: routed_link,
+        } = routed
+        else {
+            panic!("exec.wasmtime must route to RelayNodeFunction, got {routed:?}");
+        };
+        assert_eq!(authority, HostAuthority::ExecWasmtime);
+        assert_eq!(
+            Some(&routed_link),
+            eps.get(&HostAuthority::ExecWasmtime),
+            "the router's routed link MUST equal the relay client's keyed link (reconciled via the SAME \
+             derivation — no route↔client mismatch)"
+        );
+
+        // The exec HOLDER is designated the invoke-serve link; the kv RELAYER is NOT (it relays).
+        let serve_links = super::compute_node_function_invoke_links(&cfg);
+        assert_eq!(
+            serve_links.get("fnx"),
+            Some(&BTreeSet::from(["to-fnx".to_string()]))
+        );
+        assert!(!serve_links.contains_key("relayer"));
+        // A HELD exec.wasmtime invokes LOCALLY — fnx's own endpoint derivation is empty (never relays).
+        assert!(
+            super::derive_node_function_invoke_endpoints(&cfg, "fnx").is_empty(),
+            "an exec.wasmtime HOLDER invokes locally — it derives no invoke relay endpoint"
         );
     }
 

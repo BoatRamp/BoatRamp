@@ -2212,17 +2212,27 @@ jobs:
   # project-RAW-private (posture-independent) cases — with no fail-closed EPERM / killed bind-connect
   # (marker `PRIVSEP NODE SELF-HOST GATEWAY OK`). The gateway holds ONLY listen.gateway (+ the restricted
   # outbound dial) — NO kv-slate/key/crown-jewel grant; and (18, node-own-function serve routing +
-  # exclusive wasmtime cache, OWNER DECISIONS D4 + D5) a node-self-host instance holding ONLY
-  # `exec.wasmtime` (the node's OWN engine, DISTINCT from the per-tenant guest templates) SERVES a
-  # node-own function (`GET /_node/fn/console`) through the NODE-SCOPED engine — classified to the
-  # exec.wasmtime EXECUTION surface, routed Local, served by invoking the node-scoped engine
-  # (compile + instantiate + call under the instance's Landlock/seccomp profile; body carries answer=42)
-  # — with the node-own holder's EXCLUSIVE compile cache (`<data_dir>/wasmtime-cache`, RW
-  # Landlock-exclusive to it — the substitute for the local cache's missing content MAC) live + written;
-  # AND a SECOND fork proves the exclusivity has TEETH — a two-node-own-holder composition is REFUSED
-  # fail-closed before any spawn (the root exits non-zero naming 'compile cache must be EXCLUSIVE'), so
-  # no other instance can be granted/write the MAC-less cache (guest templates are exempt — no shared
-  # cache) (marker `PRIVSEP NODE SELF-HOST FUNCTIONS OK`); and (19, P5-6 precondition — backend.messaging
+  # exclusive wasmtime cache, OWNER DECISIONS D4 + D5 — the HELD→LOCAL path) a node-self-host instance
+  # co-holding `backend.kv` + `exec.wasmtime` (the node's OWN engine, DISTINCT from the per-tenant guest
+  # templates) SERVES a node-own function (`GET /_node/fn/console`) through the NODE-SCOPED engine —
+  # classified to the exec.wasmtime EXECUTION surface, AUTHORIZED at the held backend.kv control plane
+  # (the authorize_local chain: cose::verify + per-call PoP + anti-replay + TOKEN REVOCATION + a
+  # DEFAULT-DENY rights_for requiring the NODE-GLOBAL System·Admin right — a node-own function is NODE
+  # code, a node-admin gate), routed Local, served by invoking the node-scoped engine (compile +
+  # instantiate + call under the instance's Landlock/seccomp profile; body carries answer=42) — with the
+  # node-own holder's EXCLUSIVE compile cache (`<data_dir>/wasmtime-cache`, RW Landlock-exclusive to it —
+  # the substitute for the local cache's missing content MAC) live + written; AND a SECOND fork proves
+  # the exclusivity has TEETH — a two-node-own-holder composition is REFUSED fail-closed before any spawn
+  # (the root exits non-zero naming 'compile cache must be EXCLUSIVE'), so no other instance can be
+  # granted/write the MAC-less cache (guest templates are exempt — no shared cache) (markers `PRIVSEP
+  # NODE SELF-HOST FUNCTIONS OK` + `… FUNCTIONS AUTH OK`); and (18b, the SPLIT→RELAY path — the gap-2
+  # closure) a node-self-host composition that SPLITS `exec.wasmtime` onto its OWN isolated holder reached
+  # over a dedicated `NodeFunctionInvokeServe` link by a relayer holding `backend.kv` (NOT exec.wasmtime —
+  # the mediated-link invariant) SERVES `GET /_node/fn/console` by AUTHORIZING at the relayer (the SAME
+  # authorize_local chain, incl. revocation + System·Admin) and RELAYING the already-authorized invoke to
+  # the split holder, which invokes the node-scoped engine under ITS Landlock/seccomp profile (answer=42);
+  # an UNAUTHENTICATED + a WRONG-RIGHT (non-System·Admin) request are BOTH refused 503 at the relayer
+  # BEFORE any relay (marker `PRIVSEP NODE SELF-HOST FN RELAY OK`); and (19, P5-6 precondition — backend.messaging
   # storage-layer co-residency) a node-self-host composition that places `backend.messaging` on an
   # instance LACKING the co-held `backend.kv` + `backend.blob` grants is REFUSED fail-closed BEFORE any
   # spawn by the structural composition lint (`CompositionViolation::MessagingWithoutKvBlobCoResidency` —
@@ -2278,8 +2288,8 @@ jobs:
           set -eo pipefail
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp \
             --features sandbox --test privsep_live -- --include-ignored --nocapture 2>&1 | tee privsep-live.log
-          grep -qE 'test result: ok\. 24 passed' privsep-live.log \
-            || { echo "::error::privsep live gate did not run all twenty-four tests (silent skip or a failure)" >&2; exit 1; }
+          grep -qE 'test result: ok\. 25 passed' privsep-live.log \
+            || { echo "::error::privsep live gate did not run all twenty-five tests (silent skip or a failure)" >&2; exit 1; }
           grep -q 'PRIVSEP LIVE OK' privsep-live.log \
             || { echo "::error::privsep composition live gate never reached its marker (a WS-C root-spawn / fd-pass / per-instance-sandbox / serving-splice regression)" >&2; exit 1; }
           grep -q 'PRIVSEP PROC-MEM WALL OK' privsep-live.log \
@@ -2319,7 +2329,9 @@ jobs:
           grep -q 'PRIVSEP NODE SELF-HOST FUNCTIONS OK' privsep-live.log \
             || { echo "::error::privsep node-self-host FUNCTIONS gate never reached its marker (Phase-5 node-own-function serve routing + exclusive wasmtime cache, OWNER DECISIONS D4 + D5): under node_serve=node-self-host (a) a node-own instance holding ONLY exec.wasmtime (the node's OWN engine, DISTINCT from the per-tenant guest templates) must SERVE a node-own function (GET /_node/fn/console) through the NODE-SCOPED engine — the frontend splices to it, the request classifies to the exec.wasmtime EXECUTION surface, routes Local, and is served by invoking the node-scoped engine (compile + instantiate + call under the instance's derived per-capability Enforced Landlock/seccomp profile), the body carrying the engine's answer (42); a killed JIT syscall / Landlock wall makes the invoke fail (503) and the node never serves answer=42; AND the node-own holder's EXCLUSIVE compile cache (<data_dir>/wasmtime-cache, granted RW Landlock-exclusively to it — the substitute for the local cache's missing content MAC) is live + written (a non-empty cache dir); AND (b) a SECOND fork proves the exclusivity has TEETH — a composition placing a node-own (non-template) exec.wasmtime holder on TWO instances is REFUSED fail-closed BEFORE any spawn (the root exits non-zero, its stderr naming 'compile cache must be EXCLUSIVE'), so no other instance can be granted/write the MAC-less cache (a second writer is a cross-instance cache-poisoning -> RCE vector); guest per-tenant templates are exempt from the grant (they get no shared cache). A stubbed 200, a weakened exclusivity check, or a silent skip/compile-out fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md" >&2; exit 1; }
           grep -q 'PRIVSEP NODE SELF-HOST FUNCTIONS AUTH OK' privsep-live.log \
-            || { echo "::error::privsep node-self-host FUNCTIONS-AUTH gate never reached its marker (the /_node/fn/* surface is INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED, design §4 item 6): the functions gate asserted that an UNAUTHENTICATED node-own function request (no bearer context token + per-call nonce + PoP) is REFUSED fail-closed (503, default-deny — never the engine's answer), while an AUTHENTICATED request (a trust-root-signed, cnf-bound end-principal credential, re-validated via cose::verify + the per-call PoP + the tightened freshness bound + anti-replay — the SAME machinery as the control-plane mutation path) IS served. A regression that serves an unauthenticated node-own function (the earlier 'authenticated by construction' posture — the surface is reachable from the public listener), or a silent skip/compile-out, fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §4 item 6)" >&2; exit 1; }
+            || { echo "::error::privsep node-self-host FUNCTIONS-AUTH gate never reached its marker (the /_node/fn/* surface is INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED + node-admin-gated, design §4 item 6; gap-1): the functions gate asserted that an UNAUTHENTICATED node-own function request (no bearer context token + per-call nonce + PoP) is REFUSED fail-closed (503, default-deny — never the engine's answer), while an AUTHORIZED request (a trust-root-signed, cnf-bound end-principal credential bearing the NODE-GLOBAL System·Admin right, re-validated via the SAME authorize_local chain as the control-plane mutation — cose::verify + per-call PoP + tightened freshness + anti-replay + revocation + rights_for — at the serving backend.kv holder, held→local) IS served. A regression that serves an unauthenticated/unauthorized node-own function, or a silent skip/compile-out, fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §4 item 6)" >&2; exit 1; }
+          grep -q 'PRIVSEP NODE SELF-HOST FN RELAY OK' privsep-live.log \
+            || { echo "::error::privsep node-self-host FN-RELAY gate never reached its marker (Phase-5 self-host, owner decision D4 — the SPLIT-exec node-own-function invoke relay, the held→local / split→relay model applied to /_node/fn/*): under node_serve=node-self-host the node-own engine is SPLIT onto its OWN isolated instance (holds exec.wasmtime + the EXCLUSIVE wasmtime cache), reached by a relaying backend.kv holder over a dedicated NodeFunctionInvokeServe link — the mediated-link invariant. A /_node/fn/* request spliced inward by the public parser is classified by the relayer, AUTHORIZED at the relayer against its held backend.kv control plane (the SAME authorize_local chain as the control-mutation path: cose::verify + per-call PoP + tightened freshness + anti-replay + TOKEN REVOCATION + a DEFAULT-DENY rights_for requiring the NODE-GLOBAL System·Admin right — a node-own function is NODE code, a node-admin gate, never a per-tenant right), and ONLY THEN relayed (already-authorized) to the split exec holder, which invokes the node-scoped engine under ITS Landlock/seccomp profile and answers the engine's result (42). The relayer NEVER holds the engine in-process; the split holder NEVER serves /_node/fn/* HTTP nor re-authenticates (it trusts the relayer's authorization). The gate serves AUTHORIZED (System·Admin ⇒ answer=42) over the relay AND asserts an UNAUTHENTICATED request is refused 503 AND a WRONG-RIGHT (non-System·Admin) request is refused 503 at the relayer BEFORE any relay (the node-admin authz, incl. the revocation gate, runs at the backend.kv holder — gap-1; the revoked-principal refusal across the relay is mutation-verified in the host unit test). A regression that invokes the engine in the relayer, relays over a raw splice, serves an unauthenticated/unauthorized invoke, authorizes at the exec holder instead of the relayer, or a silent skip/compile-out, fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §2 P5-4)" >&2; exit 1; }
           grep -q 'PRIVSEP MESSAGING CO-RESIDENCY REFUSED OK' privsep-live.log \
             || { echo "::error::privsep messaging-co-residency mis-split gate never reached its marker (P5-6 precondition — backend.messaging storage-layer co-residency: a node-self-host composition that places backend.messaging on an instance LACKING the co-held backend.kv + backend.blob grants MUST be refused fail-closed BEFORE any spawn by the structural composition lint CompositionViolation::MessagingWithoutKvBlobCoResidency — the default LogMessaging has NO own on-disk store, it layers its indexes on backend.kv's kv-slate and its payloads on backend.blob's object store, reached only via the Landlock grants obtained by co-residency; a mis-split used to fail closed only at the runtime boot probe EACCES, this lifts it to the composition gate. The composition is otherwise union==ALL with no other refusal, so the lint is the SOLE fault; a weakened/removed lint — or a silent skip/compile-out — lets it stand up and fails here — see crates/boatramp-types/src/privsep.rs check_composition_closure and crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
           grep -q 'PRIVSEP NODE SELF-HOST GATEWAY OK' privsep-live.log \

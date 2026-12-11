@@ -1051,6 +1051,15 @@ impl PrivsepLink {
         matches!(self.purpose, LinkPurpose::BackendDataPlaneServe)
     }
 
+    /// Whether this link is EXPLICITLY purpose-marked as a node-function-invoke-serve link (Phase-5
+    /// self-host — the SPLIT-exec serve): the group-D analog of [`Self::is_backend_data_plane_serve`].
+    /// It designates the `exec.wasmtime` HOLDER endpoint to serve the node-own-function invoke grammar
+    /// to a relaying `backend.kv`/control peer (which authorizes the end principal), over a DEDICATED
+    /// link distinct from the client-fd splice.
+    pub const fn is_node_function_invoke_serve(&self) -> bool {
+        matches!(self.purpose, LinkPurpose::NodeFunctionInvokeServe)
+    }
+
     /// Whether this link is EXPLICITLY purpose-marked as a serving-splice relay (frontend→backend).
     pub const fn is_relay(&self) -> bool {
         matches!(self.purpose, LinkPurpose::Relay)
@@ -1117,6 +1126,24 @@ pub enum LinkPurpose {
     /// endpoint (the group-B analog of
     /// [`CompositionViolation::ControlAuthorizeServeLinkNotSingleControlApi`]).
     BackendDataPlaneServe,
+    /// A NODE-FUNCTION-INVOKE-SERVE link (Phase-5 self-host — owner decision D4, the SPLIT-exec serve):
+    /// the group-D analog of [`BackendDataPlaneServe`]. A relaying `backend.kv`/control instance (which
+    /// serves the node's own `/_node/fn/*` surface and AUTHORIZES the end principal — revocation + a
+    /// node-global admin right — against its held control plane) relays an ALREADY-AUTHORIZED, bounded,
+    /// TYPED node-own-function INVOKE to a SPLIT `exec.wasmtime` HOLDER endpoint (the node's OWN engine
+    /// on its own isolated instance, which holds the EXCLUSIVE wasmtime compile cache), which invokes
+    /// the node-scoped engine under its per-capability seccomp/Landlock profile and answers a bounded
+    /// reply (NEVER a credential, NEVER guest/tenant data — a node-own function is NODE code). It is
+    /// byte-for-byte the same TOPOLOGY as a client-fd serving splice, so — exactly like
+    /// [`AuthorityServe`] / [`ControlAuthorizeServe`] / [`BackendDataPlaneServe`] — an explicit marker
+    /// is required to designate it (the inference never auto-designates a splice-shaped link for a
+    /// grammar), and it is a DEDICATED link distinct from the client-fd splice (typed frames, not
+    /// spliced fds). The invoke relay is sound ONLY over such a verified endpoint — NEVER a raw
+    /// [`Relay`] splice — so the composition must mark it; the composition-closure lint enforces EXACTLY
+    /// ONE `exec.wasmtime` HOLDER endpoint AND a `backend.kv` RELAYER endpoint (the group-D analog of
+    /// [`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`],
+    /// [`CompositionViolation::NodeFunctionInvokeServeLinkNotSingleExecHolder`]).
+    NodeFunctionInvokeServe,
 }
 
 /// The link transport — a config SHAPE behind one API (design §3.3). WS-A placeholder.
@@ -1633,6 +1660,32 @@ pub enum CompositionViolation {
         /// exclusive with a `relayer_kv_endpoints.len() != 1` fault.
         holder_serves_nothing: bool,
     },
+    /// A link is explicitly purpose-marked [`LinkPurpose::NodeFunctionInvokeServe`] (Phase-5 self-host,
+    /// the SPLIT-exec node-own-function serve) but is NOT well-formed: the group-D analog of
+    /// [`Self::BackendDataPlaneServeLinkNotSingleDataHolder`]. A node-function-invoke-serve link relays
+    /// an ALREADY-AUTHORIZED node-own-function invoke from the RELAYER — the endpoint holding
+    /// `backend.kv` (it serves the `/_node/fn/*` surface and AUTHORIZES the end principal against its
+    /// held control plane: revocation + a node-global admin right) — to the HOLDER — the endpoint
+    /// holding `exec.wasmtime` (the node's OWN engine, which invokes it). So the link is well-formed
+    /// exactly when EXACTLY ONE endpoint holds `exec.wasmtime` (the holder; 0 has no server, 2 is the
+    /// ambiguous which-endpoint-invokes shape) AND the OTHER (relayer) endpoint holds `backend.kv` (the
+    /// revocation/policy feed it authorizes against — a relayer with no control plane cannot enforce
+    /// the gap-1 revocation + node-admin gate, so a mediated invoke it relayed would be unauthorizable).
+    /// Fail-closed: a misconfigured marker refuses the node closed rather than deriving an unserveable,
+    /// ambiguous, or unauthorizable invoke relay. No-op under `guest-workloads`.
+    NodeFunctionInvokeServeLinkNotSingleExecHolder {
+        /// The offending link name.
+        link: String,
+        /// Its endpoints holding `exec.wasmtime` — the HOLDER discriminator (it invokes the node-own
+        /// engine). EXACTLY ONE is required; 0 or ≥2 is the ambiguous "which endpoint invokes?" fault
+        /// (`relayer_not_kv` is then `false`).
+        exec_endpoints: Vec<String>,
+        /// `true` when there IS exactly one `exec.wasmtime` holder endpoint but the OTHER (relayer)
+        /// endpoint does NOT hold `backend.kv` — so it has no control plane to authorize the end
+        /// principal against (revocation + the node-global admin right), making the relayed invoke
+        /// unauthorizable. Mutually exclusive with an `exec_endpoints.len() != 1` fault.
+        relayer_not_kv: bool,
+    },
 }
 
 impl std::fmt::Display for CompositionViolation {
@@ -1880,6 +1933,36 @@ impl std::fmt::Display for CompositionViolation {
                          endpoints is an ambiguous which-endpoint-relays shape",
                         relayer_kv_endpoints.len(),
                         relayer_kv_endpoints.join(", ")
+                    )
+                }
+            }
+            Self::NodeFunctionInvokeServeLinkNotSingleExecHolder {
+                link,
+                exec_endpoints,
+                relayer_not_kv,
+            } => {
+                if *relayer_not_kv {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `node-function-invoke-serve` with exactly one \
+                         `exec.wasmtime` holder endpoint [{}] but its OTHER (relayer) endpoint does NOT \
+                         hold `backend.kv` — the relayer has no control plane to authorize the end \
+                         principal against (revocation + the node-global admin right), so a node-own \
+                         function invoke it relayed would be unauthorizable; the relayer endpoint must \
+                         hold `backend.kv`",
+                        exec_endpoints.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `node-function-invoke-serve` but has {} \
+                         `exec.wasmtime` endpoint(s) [{}] — a node-function-invoke-serve link must have \
+                         EXACTLY ONE `exec.wasmtime` HOLDER endpoint (the node's OWN engine, which \
+                         invokes the already-authorized node-own function) and one `backend.kv` RELAYER \
+                         endpoint (which serves /_node/fn/* and authorizes the end principal); ZERO or \
+                         TWO `exec.wasmtime` endpoints is an ambiguous which-endpoint-invokes shape",
+                        exec_endpoints.len(),
+                        exec_endpoints.join(", ")
                     )
                 }
             }
@@ -2431,6 +2514,66 @@ pub fn check_composition_closure(
                         link: link_name.clone(),
                         relayer_kv_endpoints,
                         holder_serves_nothing: true,
+                    },
+                );
+            }
+        }
+    }
+
+    // --- Purpose-marker closure (Phase-5 self-host, `node-self-host` ONLY): a `node-function-invoke-serve`
+    //     link (the SPLIT-exec node-own-function serve) must designate EXACTLY ONE `exec.wasmtime` HOLDER,
+    //     formalizing the XOR the invoke-relay derivation (`compute_node_function_invoke_links` in
+    //     `boatramp`) relies on structurally — the group-D analog of the backend-data-plane-serve
+    //     single-holder check. The HOLDER (the node's OWN engine) is the `exec.wasmtime` endpoint; the
+    //     RELAYER (which serves /_node/fn/* + authorizes the end principal) is the OTHER endpoint and MUST
+    //     hold `backend.kv` — its revocation/policy feed (the gap-1 authz), without which a relayed invoke
+    //     would be unauthorizable. So EXACTLY ONE endpoint holds `exec.wasmtime` (0 has no server, 2 is the
+    //     ambiguous which-invokes fault), AND the OTHER holds `backend.kv`. No-op under `guest-workloads`.
+    //     Only meaningful when both endpoints are hosted (an unhosted endpoint already reports
+    //     LinkEndpointUnhosted). ---
+    if self_host {
+        for (link_name, link) in &cfg.links {
+            if !link.is_node_function_invoke_serve() {
+                continue;
+            }
+            let (Some(from), Some(to)) =
+                (cfg.instances.get(&link.from), cfg.instances.get(&link.to))
+            else {
+                continue;
+            };
+            let holds = |inst: &PrivsepInstanceConfig, a: HostAuthority| -> bool {
+                inst.capabilities.contains(&a)
+            };
+            let exec_endpoints: Vec<String> = [(&link.from, from), (&link.to, to)]
+                .into_iter()
+                .filter(|(_, inst)| holds(inst, HostAuthority::ExecWasmtime))
+                .map(|(label, _)| label.clone())
+                .collect();
+            if exec_endpoints.len() != 1 {
+                // Zero or two `exec.wasmtime` holder endpoints — ambiguous which endpoint invokes.
+                violations.push(
+                    CompositionViolation::NodeFunctionInvokeServeLinkNotSingleExecHolder {
+                        link: link_name.clone(),
+                        exec_endpoints,
+                        relayer_not_kv: false,
+                    },
+                );
+                continue;
+            }
+            // Exactly one `exec.wasmtime` endpoint = the holder; the OTHER endpoint is the relayer and
+            // MUST hold `backend.kv` (its control plane — the revocation/policy feed it authorizes
+            // against), else a relayed invoke it authorizes nothing is unauthorizable.
+            let relayer = if holds(from, HostAuthority::ExecWasmtime) {
+                to
+            } else {
+                from
+            };
+            if !holds(relayer, HostAuthority::BackendKv) {
+                violations.push(
+                    CompositionViolation::NodeFunctionInvokeServeLinkNotSingleExecHolder {
+                        link: link_name.clone(),
+                        exec_endpoints,
+                        relayer_not_kv: true,
                     },
                 );
             }

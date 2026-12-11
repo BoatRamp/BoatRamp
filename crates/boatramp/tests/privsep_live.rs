@@ -5250,16 +5250,18 @@ fn assert_proc_mem_wall(verdict: ProcMemVerdict) {
 //       holds the same `{exec.wasmtime}` cap set but is exempt from the grant (the lifecycle, not the
 //       cap set, decides), so this gate's node-own engine is the ONLY cache writer.
 //
-// INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6): the owner decided node-own functions
-// are internal-only, and the `/_node/fn/*` surface is reachable from the public listener, so it is now
-// DEFAULT-DENY. `fnx` (the node-own-function holder) re-validates a trust-root-signed, cnf-bound
-// end-principal credential (bearer context + per-call nonce + PoP) via the SAME `cose::verify` + per-call
-// PoP + tightened-freshness + anti-replay machinery as the control-mutation path BEFORE invoking the
-// node-scoped engine. This gate serves AUTHENTICATED (a 42 answer) AND asserts an UNAUTHENTICATED request
-// is REFUSED fail-closed (503). The test holds the PRIVATE trust root; `fnx` gets the PUBLIC half via
-// `serve.auth_root_public_key`. (Follow-on, flagged: token REVOCATION + a fine-grained node-admin
-// `rights_for` for an exec-ONLY holder need the cross-instance revocation/authorize relay — it has no
-// `backend.kv` store; bounded meanwhile by the tightened freshness window.)
+// INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED + AUTHORIZED AT THE kv HOLDER (design §4 item 6; gap-1):
+// the owner decided node-own functions are internal-only, and the `/_node/fn/*` surface is reachable from
+// the public listener, so it is now DEFAULT-DENY AND served + authorized by the `backend.kv` holder (the
+// held→local path). `fnx` co-holds `backend.kv` + `exec.wasmtime`, so it AUTHORIZES the end principal
+// LOCALLY — the SAME `authorize_local` chain as the control-mutation path: `cose::verify` + per-call PoP
+// + tightened-freshness + anti-replay + TOKEN REVOCATION + a DEFAULT-DENY `rights_for` requiring the
+// NODE-GLOBAL `System·Admin` right (a node-own function is NODE code → a node-admin gate, never a
+// per-tenant right) — BEFORE invoking the node-scoped engine IN-PROCESS. This gate serves AUTHORIZED (a
+// `admin`/System·Admin credential, answer=42) AND asserts an UNAUTHENTICATED request is REFUSED
+// fail-closed (503). The test holds the PRIVATE trust root; `fnx` gets the PUBLIC half via
+// `serve.auth_root_public_key`. (The SPLIT-exec path — a kv relayer relaying to a separate exec holder
+// over the invoke relay, with revocation enforced across the relay — is `privsep_node_self_host_fn_relay_…`.)
 //
 // `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
 // job greps `PRIVSEP NODE SELF-HOST FUNCTIONS OK` + `PRIVSEP NODE SELF-HOST FUNCTIONS AUTH OK`.
@@ -5270,8 +5272,9 @@ const FUNCTIONS_MARKER: &str = "PRIVSEP NODE SELF-HOST FUNCTIONS OK";
 
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 #[test]
-#[ignore = "live: forks boatramp __root for a node-self-host composition whose fnx holds ONLY \
-            exec.wasmtime and serves a node-own function through the node-scoped engine under its \
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose fnx co-holds \
+            backend.kv + exec.wasmtime and serves a node-own function LOCALLY (authorized at the kv \
+            holder — System·Admin + revocation) through the node-scoped engine under its \
             Landlock/seccomp profile; a second fork proves the node-own exec cache is EXCLUSIVE (a \
             two-holder composition is refused). Run via --include-ignored in the `live gate (privsep)` job"]
 fn privsep_node_self_host_functions_serves_end_to_end() {
@@ -5283,12 +5286,14 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
 
     // ---- (a) + the live cache grant: the SERVING composition ------------------------------------
     //
-    // The known-valid union==ALL, no-forbidden-co-residency shape, with exec.wasmtime split onto its
-    // OWN static instance `fnx` that RECEIVES the frontend splice (so a node-own function request
-    // reaches the node-scoped engine). `node_serve: NodeSelfHost`.
-    // The `/_node/fn/*` surface is now INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED (design §4 item 6):
-    // `fnx` (the node-own-function holder that receives the splice) re-validates an end-principal
-    // credential before invoking the node-scoped engine. The test holds the PRIVATE trust root; `fnx`
+    // The known-valid union==ALL, no-forbidden-co-residency shape, with exec.wasmtime co-resident on the
+    // `backend.kv` holder `fnx` that RECEIVES the frontend splice (so a node-own function request reaches
+    // the node-scoped engine AND is authorized against the held control plane — the held→local path).
+    // `node_serve: NodeSelfHost`.
+    // The `/_node/fn/*` surface is now INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED + node-admin-gated
+    // (design §4 item 6; gap-1): `fnx` (co-holding backend.kv + exec.wasmtime) authorizes the
+    // end-principal credential (revocation + System·Admin) before invoking the node-scoped engine. The
+    // test holds the PRIVATE trust root; `fnx`
     // gets the PUBLIC half via `serve.auth_root_public_key`. The holder key is the end principal's.
     use boatramp_core::authz::GrantedRole;
     use boatramp_core::cose::{
@@ -5312,13 +5317,15 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    // Mint a cnf-bound role token + a PoP bound to `GET /_node/fn/console` for Host `node.local` (the
-    // role is irrelevant this cut — a node-own function needs only a valid authenticated principal; the
-    // fine-grained node-admin right is a flagged follow-on). A fresh nonce per poll attempt is safe.
+    // Mint a cnf-bound role token + a PoP bound to `GET /_node/fn/console` for Host `node.local`. The
+    // role is `admin` (global) so it satisfies the NODE-GLOBAL `System·Admin` right the node-own
+    // function gate now requires (gap-1: the serving backend.kv holder authorizes the end principal —
+    // revocation + the node-admin right — BEFORE invoking the node-scoped engine). A fresh nonce per
+    // poll attempt is safe.
     let mint = |nonce: u128| -> (String, String) {
         mint_rt.block_on(async {
             let claims = Claims {
-                roles: vec![GrantedRole::scoped("viewer", "any/site")],
+                roles: vec![GrantedRole::global("admin")],
                 kind: KIND_ROLE.to_string(),
                 ttl_secs: Some(300),
                 now_unix: now,
@@ -5354,7 +5361,10 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
                 links: ["to-fn"],
             ),
             "fnx": (
-                capabilities: ["exec.wasmtime"],
+                capabilities: [
+                    "exec.wasmtime",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
                 sandbox: Derived,
                 substrate: OsProcess,
                 links: ["to-fn"],
@@ -5377,7 +5387,6 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
                 capabilities: [
                     "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
                     "s3ingress.root", "cluster.join-signer",
-                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
                 ],
                 sandbox: Derived,
                 substrate: OsProcess,
@@ -5639,6 +5648,263 @@ fn privsep_node_self_host_functions_serves_end_to_end() {
     // The marker the CI gate greps — reached ONLY after (a) a node-own function was served by the
     // node-scoped engine with a live exclusive cache AND (b) a two-holder composition was refused.
     println!("{FUNCTIONS_MARKER}");
+}
+
+// =============================================================================
+// (20) NODE-OWN-FUNCTION SPLIT-EXEC INVOKE RELAY — the gap-2 closure (held→local / split→relay).
+// =============================================================================
+//
+// The node-own-function engine is SPLIT onto its OWN isolated instance `fnx` (holds `exec.wasmtime` +
+// the EXCLUSIVE wasmtime compile cache), reached by a relaying `backend.kv`/control instance `node` over
+// a DEDICATED `NodeFunctionInvokeServe` link — the SAME held→local / split→relay model the data plane
+// uses, applied to `/_node/fn/*`. A node-own function request spliced inward by the public parser is:
+//   (1) CLASSIFIED by `node` to the `exec.wasmtime` EXECUTION surface;
+//   (2) AUTHORIZED at `node` (which holds the `backend.kv` control plane — the revocation/policy feed):
+//       the SAME `authorize_local` chain as the control-mutation path — `cose::verify` + per-call PoP +
+//       tightened freshness + anti-replay + TOKEN REVOCATION + a DEFAULT-DENY `rights_for` requiring the
+//       NODE-GLOBAL `System·Admin` right (gap-1: a node-own function is NODE code → a node-admin gate);
+//   (3) ROUTED `exec.wasmtime` → NOT held by `node` → `RelayNodeFunction` over the dedicated link →
+//       RELAYED (already-authorized) to `fnx`, which invokes the node-scoped engine under ITS
+//       per-capability Landlock/seccomp profile and answers the engine's result (42).
+// The relayer NEVER holds the engine in-process (the mediated-link invariant); `fnx` NEVER serves
+// `/_node/fn/*` HTTP nor re-authenticates (it holds no feed — it trusts the relayer's authorization, the
+// SAME trust model as the data-plane holder). This gate serves AUTHORIZED (admin/System·Admin ⇒
+// answer=42) over the relay AND asserts an UNAUTHENTICATED request is REFUSED (503) AND a WRONG-RIGHT
+// credential (a valid `viewer` lacking `System·Admin`) is REFUSED (503) — the node-admin authz runs AT
+// THE RELAYER (incl. the revocation gate) BEFORE any relay. (The REVOKED-principal refusal is
+// mutation-verified in the HOST unit test `p5_node_fn_split_relay_authorizes_at_kv_holder_and_relays_or_refuses`
+// — which writes an `authz/revoked/<cti>` marker to the relayer's KV and asserts 503 across the relay —
+// because a test-minted token cannot be revoked through the fork's API (`revoke_token` requires stored
+// token-meta) and direct on-disk SlateDB seeding fights the node's single-writer lock; the live gate's
+// WRONG-RIGHT refusal drives the SAME `authorize_local` chain that contains the revocation gate.)
+//
+// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+// job greps `PRIVSEP NODE SELF-HOST FN RELAY OK`.
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose exec.wasmtime is SPLIT \
+            onto fnx reached by the backend.kv relayer `node` over a dedicated NodeFunctionInvokeServe \
+            link; node authorizes the end principal (System·Admin + revocation) then RELAYS the invoke, \
+            and fnx invokes the node-scoped engine under its Landlock/seccomp profile. Run via \
+            --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_fn_relay_serves_end_to_end() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable,
+    };
+    use boatramp_server::privsep_authority::{CONTROL_MUTATION_POP_OP, control_mutation_pop_bytes};
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-fn-relay-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+    let stderr_path = tmp.join("root.stderr.log");
+
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a current-thread runtime for the credential mints");
+    let root_signer = LocalSigner::generate(TokenAlg::Es256);
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Mint a cnf-bound role token + a PoP bound to `GET /_node/fn/console` for Host `node.local`, with
+    // the GIVEN role: `admin` (global) satisfies the NODE-GLOBAL `System·Admin` the gate requires; a
+    // scoped `viewer` does NOT (the wrong-right negative). A fresh nonce per attempt is safe.
+    let mint = |role: GrantedRole, nonce: u128| -> (String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![role],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), &root_signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("GET", "/_node/fn/console", "node.local");
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the PoP");
+            (token, pop)
+        })
+    };
+
+    // The composition: `node` holds backend.* + control.admin-api + exec.compute (serves /_node/fn/* +
+    // AUTHORIZES the end principal against its held control plane, then RELAYS the invoke); `fnx` holds
+    // exec.wasmtime (the node's OWN engine + EXCLUSIVE cache) and serves the invoke grammar on the
+    // `NodeFunctionInvokeServe`-marked `to-fnx` link; `edge` is the public parser splicing inward to
+    // `node`; `core` closes the crown-jewel union (parks inert, no signer config); `aux` the listeners.
+    // Union == ALL; no crown co-resident with a listener/exec/control; exec.wasmtime is the sole node-own
+    // holder (gets the exclusive cache). `node` does NOT hold exec.wasmtime (the SPLIT).
+    let cfg = format!(
+        r#"(
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+    ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-node"],
+            ),
+            "fnx": (
+                capabilities: ["exec.wasmtime"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-fnx"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "core": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: [],
+            ),
+            "node": (
+                capabilities: [
+                    "control.admin-api", "exec.compute",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-node", "to-fnx"],
+            ),
+        }},
+        links: {{
+            "to-node": (from: "edge", to: "node", transport: Local, purpose: Relay),
+            "to-fnx":  (from: "node", to: "fnx", transport: Local, purpose: NodeFunctionInvokeServe),
+        }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        root_pub = root_signer.public_key().to_hex(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host fn-relay privsep config");
+
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create the root stderr log");
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    // Poll the node-own function endpoint (AUTHORIZED admin, fresh nonce per attempt) until the SPLIT
+    // exec holder serves `answer=42` over the relay, or the root exits early (a stand-up fail-close), or
+    // we time out.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut nonce: u128 = 0;
+    let response = loop {
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "the node-self-host node did not serve a node-own function over the SPLIT-exec invoke \
+                 relay within 30s (node authorized + relayed? fnx invoked the node-scoped engine under \
+                 its Landlock/seccomp profile?)\n--- root stderr ---\n{log}"
+            );
+        }
+        if let Ok(Some(status)) = root.try_wait() {
+            let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host fn-relay composition \
+                 failed to stand up (fnx's node-scoped engine would not build/compile under the \
+                 exec.wasmtime Landlock/seccomp profile? node's end-principal verifier could not resolve \
+                 the trust root? the invoke-serve link / relay client was not wired? the exclusive \
+                 wasmtime-cache grant denied? sandbox not Enforced?).\n--- root stderr ---\n{log}"
+            );
+        }
+        nonce += 1;
+        let (token, pop) = mint(GrantedRole::global("admin"), nonce);
+        match try_http_get_path_authed(&addr, "/_node/fn/console", &token, nonce, &pop) {
+            Ok(resp) if resp.contains("answer=42") => break resp,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    // (a0) DEFAULT-DENY: an UNAUTHENTICATED node-own function request is REFUSED (503) — internal-only.
+    let unauth = try_http_get_path(&addr, "/_node/fn/console").unwrap_or_default();
+    // (a1) WRONG-RIGHT: a VALID `viewer` credential lacking the node-global `System·Admin` is REFUSED
+    //      (503) — the node-admin authz (the full authorize_local chain, incl. the revocation gate) runs
+    //      AT THE RELAYER before any relay (gap-1: authz at the backend.kv holder for the relay path).
+    nonce += 1;
+    let (vtok, vpop) = mint(GrantedRole::scoped("viewer", "any/site"), nonce);
+    let wrong_right = try_http_get_path_authed(&addr, "/_node/fn/console", &vtok, nonce, &vpop)
+        .unwrap_or_default();
+
+    let _ = root.kill();
+    let _ = root.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // (a) A real node-own function response served OVER THE RELAY by the split exec holder (answer=42).
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.contains("answer=42"),
+        "expected the SPLIT exec holder's node-own function result over the relay (answer=42), got:\n{response}"
+    );
+    assert!(
+        response.contains("node-own function") && !response.contains("Phase 1 minimal serve"),
+        "the body must be the node-own function result, NOT the guest-workloads stub, got:\n{response}"
+    );
+    // (a0) UNAUTHENTICATED → refused fail-closed (never the engine's answer).
+    assert!(
+        unauth.starts_with("HTTP/1.1 503")
+            && unauth.contains("no end-principal credential")
+            && !unauth.contains("answer=42"),
+        "an UNAUTHENTICATED split-relay node-own function request must be REFUSED 503 (default-deny), \
+         never invoked, got:\n{unauth}"
+    );
+    // (a1) WRONG-RIGHT → refused fail-closed at the relayer (the node-admin gate, before any relay).
+    assert!(
+        wrong_right.starts_with("HTTP/1.1 503")
+            && wrong_right.contains("not authorized")
+            && !wrong_right.contains("answer=42"),
+        "a WRONG-RIGHT (non-System·Admin) split-relay request must be REFUSED 503 at the relayer BEFORE \
+         any relay (the node-admin authz runs at the backend.kv holder), got:\n{wrong_right}"
+    );
+
+    // The marker the CI gate greps — reached ONLY after a node-own function was served END-TO-END over
+    // the SPLIT-exec invoke relay (authorized at the kv holder, invoked at the split exec holder under
+    // its sandbox) AND an unauthenticated + a wrong-right request were both refused fail-closed.
+    println!("PRIVSEP NODE SELF-HOST FN RELAY OK");
 }
 
 // =============================================================================

@@ -294,19 +294,36 @@ SELF-HOST EXEC-ENGINE OK`) is the decisive proof. `is_wired(NodeSelfHost)` stays
 `exec.wasmtime` holder is already refused (`resolve_spawn_backend` admits only a key-free static-parser
 frontend — all-listener — on `vm`), so no new gate is needed.
 
-*What remains (surfaced, NOT this cut):*
-- **The node-own-function SERVE routing — WIRED on `privsep-node-own-functions` (owner decision D4
-  "allow node-own functions"; pending review + a separate Security review).** `classify_request` now
-  recognizes a reserved node-own-function PATH (`NODE_OWN_FUNCTION_PATH_PREFIX = "/_node/fn/"`) FIRST
-  and emits `RequestPlan::NodeFunction(exec.wasmtime)`; `NodeServeHandler::serve_node_function` routes
-  it through the authority-scoped `NodeServeRouter` and, for a HELD `exec.wasmtime`, SERVES it by
-  invoking a NODE-SCOPED engine (`NodeOwnFnEngine`, built ONCE in `build_self_host_backend_handler`,
-  DISTINCT from the per-tenant guest templates — no `PerTenantTemplate` lifecycle, no guest project
-  scope). The node-own function is a fixed, in-binary, import-free component (`HandlerEngine::
-  invoke_node_own_probe` → compile + instantiate + call); a non-held `exec.wasmtime` (relay/refuse)
-  fail-closes (the cross-instance exec relay is the owner-gated follow-on). Serving the node's REAL
-  functions (the dogfood console as a `wasi:http` component + host interfaces) is the remaining
-  follow-on (`// TODO(privsep-p5-6)` on `invoke_node_own_probe`). `is_wired(NodeSelfHost)` stays false.
+*What landed (the node-own-function SERVE — BOTH gaps closed; pending Security review):*
+- **The node-own-function SERVE routing — now the FULL held→local / split→relay model + authz at the
+  kv-holder (owner decision D4 "allow node-own functions"; closes the increment-2 MEDIUM
+  flip-precondition).** `classify_request` recognizes a reserved node-own-function PATH
+  (`NODE_OWN_FUNCTION_PATH_PREFIX = "/_node/fn/"`) FIRST and emits `RequestPlan::NodeFunction(exec.wasmtime)`;
+  `NodeServeHandler::serve_node_function` is served ONLY by the `backend.kv` holder, which:
+  - **(gap 1) AUTHORIZES at the kv-holder.** It re-validates the end-principal credential via the SAME
+    `authorize_local` chain as the control mutation — ctx + per-call PoP + anti-replay + **TOKEN
+    REVOCATION** + a DEFAULT-DENY `rights_for` requiring the NODE-GLOBAL `System·Admin` right (a node-own
+    function is NODE code → a node-admin gate, per the node-global-endpoint-authz rule, NEVER a
+    per-tenant/per-site right). Revocation + the node-admin right are enforced HERE (the holder has the
+    feed) for BOTH the held-local AND the split-relay path, so the earlier exec-only-holder deferral is
+    GONE (an exec-only holder never serves this surface — it only invokes a relayed, already-authorized
+    call over the mediated link).
+  - **(gap 2) held→local / split→relay invocation.** A HELD `exec.wasmtime` is invoked IN-PROCESS on the
+    NODE-SCOPED engine (`NodeOwnFnEngine`, built ONCE in `build_self_host_backend_handler`/
+    `run_node_function_invoke_serve`, DISTINCT from the per-tenant guest templates). A SPLIT `exec.wasmtime`
+    (on its OWN isolated instance holding the EXCLUSIVE wasmtime-cache) is reached by RELAYING the
+    already-authorized invoke over a dedicated `LinkPurpose::NodeFunctionInvokeServe` link (a
+    `NodeFunctionInvokeClient` mirroring `CrownMintClient`/`BackendDataPlaneClient`; the route
+    (`NodeRoute::RelayNodeFunction`) + the client are built from ONE derivation —
+    `derive_node_function_invoke_endpoints` / `compute_node_function_invoke_links` — so route↔client
+    cannot diverge). The split holder runs `run_node_function_invoke_serve` → `serve_node_function_invoke_link`
+    and invokes the engine; it NEVER serves `/_node/fn/*` HTTP nor re-authenticates (the mediated-link
+    trust model). The composition-closure lint `NodeFunctionInvokeServeLinkNotSingleExecHolder` enforces
+    EXACTLY ONE `exec.wasmtime` holder + a `backend.kv` relayer endpoint.
+  The node-own function is still the fixed, in-binary, import-free component (`HandlerEngine::
+  invoke_node_own_probe` → compile + instantiate + call); serving the node's REAL functions (the dogfood
+  console as a `wasi:http` component + host interfaces) is the remaining follow-on
+  (`// TODO(privsep-p5-6)` on `invoke_node_own_probe`). `is_wired(NodeSelfHost)` stays false.
 - **The persistent `wasmtime-cache` Landlock grant — WIRED on `privsep-node-own-functions` (owner
   decision D5; pending review + a separate FS-trust Security review).** The node-own `exec.wasmtime`
   holder is now granted `<data_dir>/wasmtime-cache` RW, Landlock-EXCLUSIVELY to it, via
