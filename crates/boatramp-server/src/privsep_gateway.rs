@@ -44,14 +44,25 @@
 // splice inward over the feature-link. Owner/Security-gated, not this dial-trust cut. The SSRF gate is
 // NEVER weakened by that follow-on — it stays the single pinned `resolve_target`/`gateway_addr_allowed_for`.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 
 use boatramp_core::gateway::{
     GatewayConfig, GatewayResolution, GatewayRoute, Upstream, resolve_gateway,
 };
-use boatramp_core::security::SecurityProfile;
+use boatramp_core::security::{SecurityPosture, SecurityProfile};
+use boatramp_http::{
+    Body as HttpBody, BodyError, Handler, Request as HttpRequest, Response as HttpResponse,
+    response,
+};
+use futures::StreamExt as _;
+use http_body_util::BodyStream;
 
-use crate::proxy::{GatewayTargetPolicy, gateway_addr_allowed_for, resolve_target};
+use crate::proxy::{
+    GatewayTargetPolicy, dispatch_gateway, gateway_addr_allowed_for, resolve_target,
+};
 
 /// The reserved control-plane probe UPSTREAM name. The leading `_` keeps it STRUCTURALLY disjoint from
 /// any operator/project upstream name, so this boot probe can never collide with a real published route.
@@ -249,64 +260,188 @@ pub async fn validate_node_gateway_plane() -> Result<(), String> {
     Ok(())
 }
 
-/// **Node-own gateway reverse-proxy SERVE — the DIAL + splice half** (Phase-5 `listen.gateway`
-/// self-host serve; OWNER DECISION D3 "control-plane routes only"). Serve ONE accepted client
-/// connection as a reverse-proxy hop to the upstream `target` the `backend.kv` RESOLVER resolved
-/// CONTROL-PLANE-ROUTES-ONLY from its held control plane and relayed back to the gateway frontend over
-/// the dedicated gateway-route-resolve link. This half runs ON the `listen.gateway` FRONTEND — the
-/// only instance that holds BOTH the client fd AND the restricted outbound-`connect` grant — and is
-/// the live-serve counterpart of [`validate_node_gateway_plane`]'s boot dial-trust probe.
+/// The CONTROL-PLANE route a node-own gateway frontend resolves for ONE request (Phase-5
+/// `listen.gateway` self-host serve; OWNER DECISION D3 "control-plane routes only"). The gateway
+/// frontend holds NO route set of its own (the mediated-link invariant), so the `backend.kv` RESOLVER
+/// — reached per request over the mediated resolve link — is the SOLE authority on which control-plane
+/// (operator) upstream, if any, a `Host`+path names. A [`Refused`](Self::Refused) is the fail-closed
+/// answer (no control-plane route, an unknown/compute-backed upstream, an unowned host, a store error).
+pub enum GatewayRouteOutcome {
+    /// The request resolved to a CONTROL-PLANE (operator) upstream: the owning `site` (for the
+    /// proxy's per-upstream runtime-state key), the `upstream_name`, and the full [`Upstream`] (its
+    /// `strip_prefix` / `host_header` / rewrites bind the FORWARDED request to the resolved route —
+    /// MEDIUM #3b host-binding, applied by [`dispatch_gateway`]). The frontend NEVER chose this —
+    /// control-plane-routes-only.
+    Resolved {
+        /// The owning site (control-plane host→owner resolution) — the proxy runtime-state key.
+        site: String,
+        /// The matched upstream's name.
+        upstream_name: String,
+        /// The matched upstream (boxed — it is the larger variant). Its `strip_prefix`/`host_header`
+        /// bind the forwarded request to the route inside [`dispatch_gateway`].
+        upstream: Box<Upstream>,
+    },
+    /// Fail-closed: no control-plane route for the request (the frontend returns a hard 502/503 — never
+    /// an open proxy, never a stubbed 200).
+    Refused {
+        /// A non-secret reason (logged; never returned to the client).
+        reason: String,
+    },
+}
+
+/// Resolve a node-own gateway request's upstream, **PER REQUEST**, CONTROL-PLANE-ROUTES-ONLY. The
+/// `listen.gateway` frontend holds no route set, so every request's route is resolved by the
+/// `backend.kv` RESOLVER over the mediated resolve link (implemented in `boatramp::privsep` by the
+/// relay client) — never in-process, never cached across requests. This trait is the seam the
+/// boatramp crate wires its resolve-link relay into, so the gateway serve machinery lives here (with
+/// [`dispatch_gateway`]) while the control-plane store stays in the kv-holder.
+pub trait GatewayRouteResolver: Send + Sync {
+    /// Resolve the `Host` + request `path` to a control-plane route (or a fail-closed refusal). Boxed
+    /// future so the resolver is `dyn`-usable (the handler holds an `Arc<dyn GatewayRouteResolver>`).
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        path: &'a str,
+    ) -> Pin<Box<dyn Future<Output = GatewayRouteOutcome> + Send + 'a>>;
+}
+
+/// The node-own gateway reverse-proxy **PER-REQUEST** serve handler (Phase-5 `listen.gateway`
+/// self-host serve; OWNER DECISION D3 "control-plane routes only"). A [`boatramp_http::Handler`] the
+/// `listen.gateway` frontend serves EACH accepted connection with through
+/// [`boatramp_http::serve_connection`] — so keep-alive + pipelined requests are parsed + dispatched
+/// ONE AT A TIME, and the route resolution + the anti-SSRF gate run **per request** (closing the
+/// per-connection HIGH: a keep-alive request #2 to a different Host/path is re-resolved + re-gated,
+/// never forwarded to request #1's upstream).
 ///
-/// **The pinned anti-SSRF/anti-rebind gate is the VERBATIM `proxy` policy, NEVER weakened.** The dial
-/// goes through the EXACT [`resolve_target`] (parse + DNS-pin + [`gateway_addr_allowed_for`] on EVERY
-/// resolved address) that `validate_node_gateway_plane` validates — the single source of truth, not a
-/// reimplementation. So a link-local / cloud-metadata (169.254.169.254, refused in EVERY tier), a
-/// private/loopback-range target not opted in by the posture, or a DNS-rebind target is REFUSED. The
-/// route is control-plane/operator-declared (D3), so the OPERATOR-tier policy
-/// ([`GatewayTargetPolicy::Operator`]) binds it — the SAME tier `validate_node_gateway_plane` uses for
-/// a control-plane-resolved route.
-///
-/// Fail-closed: a refused / unresolvable / unreachable upstream returns `Err` so the caller writes a
-/// 502/503 to the client and closes — NEVER a silent open proxy, NEVER a stubbed 200. The client's
-/// request bytes were MSG_PEEKed non-destructively by the frontend (to extract the `Host` + path it
-/// relayed), so the full request is still queued on the client socket and is spliced through verbatim
-/// (a transparent reverse-proxy hop; the HTTP-level strip-prefix / host-header rewrite the monolith
-/// `dispatch_gateway` applies is the deferred richness, not this first serve).
-pub async fn serve_gateway_upstream(
-    target: &str,
-    posture: &boatramp_core::security::SecurityPosture,
-    client: &mut tokio::net::TcpStream,
-) -> Result<(), String> {
-    // The pinned anti-SSRF/anti-rebind gate — OPERATOR tier (control-plane-routes-only: the node-own
-    // gateway dials ONLY the node's own control-plane upstreams). `resolve_target` parses the target,
-    // resolves it, and runs `gateway_addr_allowed_for` on EVERY resolved address POST-resolution, so a
-    // hostname cannot DNS-rebind to an internal target and the cloud-metadata address is refused in
-    // every tier/posture. This is the SAME call (not a copy) the boot dial-trust self-validation runs.
-    let resolved = resolve_target(target, GatewayTargetPolicy::Operator, posture)
-        .await
-        .map_err(|_| {
-            "the control-plane-resolved upstream was REFUSED by the pinned anti-SSRF gate \
-             (link-local/metadata/private-range/DNS-rebind) — refusing the reverse-proxy hop \
-             fail-closed, never an open proxy"
-                .to_string()
-        })?;
-    // Dial the pinned, SSRF-checked address (no TOCTOU — `resolve_target` pinned + checked it) under
-    // the `listen.gateway` outbound-`connect` grant. A dial failure fails the hop closed.
-    let mut upstream = tokio::net::TcpStream::connect(resolved.addr)
-        .await
-        .map_err(|e| {
-            format!(
-                "dialing the control-plane-resolved upstream {} under the listen.gateway \
-                 outbound-connect grant: {e}",
-                resolved.addr
-            )
-        })?;
-    // Splice the client <-> upstream byte streams (the request head was only PEEKed, so it is still
-    // queued on the client socket and forwarded here).
-    tokio::io::copy_bidirectional(client, &mut upstream)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("splicing the gateway client<->upstream reverse-proxy hop: {e}"))
+/// Per request it: (1) extracts the SINGLE `Host` (a request with >1 `Host` header is REFUSED 400 — a
+/// request-smuggling vector, MEDIUM #3b) + the origin-form path; (2) stamps the node security posture
+/// into the request extensions (so the proxy's address gate sees the operator posture, not the strict
+/// default); (3) resolves the route CONTROL-PLANE-ROUTES-ONLY via the mediated resolve link
+/// ([`GatewayRouteResolver`]); and (4) on a resolved route drives the monolith's per-request gateway
+/// machinery [`dispatch_gateway`] — which runs the VERBATIM pinned anti-SSRF/anti-rebind gate
+/// ([`resolve_target`] + [`gateway_addr_allowed_for`], never weakened), dials the upstream, and applies
+/// the upstream's `strip_prefix` + `host_header` rewrite (binding the forwarded `Host`+path to the
+/// resolved route — MEDIUM #3b). Fail-closed: a refused route → 503; a bad request → 400; the proxy's
+/// own errors (SSRF-refused / unresolvable / unreachable) → its 403/502/503 — NEVER an open proxy, a
+/// stubbed 200, or a raw byte-splice.
+#[derive(Clone)]
+pub struct NodeGatewayHandler {
+    resolver: Arc<dyn GatewayRouteResolver>,
+    /// The node security posture — the operator-tier address gate consults it (a loopback/private
+    /// control-plane upstream is admitted only when the posture opts it in; metadata/rebind are refused
+    /// regardless). Stamped into each request's extensions so [`dispatch_gateway`] reads it.
+    posture: SecurityPosture,
+    /// The accepted client's peer address — the `client_ip` the proxy feeds the per-upstream LB /
+    /// access logs (per connection; the same for every request on it).
+    peer: SocketAddr,
+}
+
+impl NodeGatewayHandler {
+    /// Build the per-request handler for ONE accepted gateway connection.
+    pub fn new(
+        resolver: Arc<dyn GatewayRouteResolver>,
+        posture: SecurityPosture,
+        peer: SocketAddr,
+    ) -> Self {
+        Self {
+            resolver,
+            posture,
+            peer,
+        }
+    }
+}
+
+/// Convert the proxy's `axum` response into the hand-rolled HTTP codec's response, streaming the body
+/// (mirrors `RouterHandler`'s body bridge — no sendfile/static path for a proxy hop). Preserves a
+/// known `Content-Length` so a proxied known-length download keeps progress/range.
+fn into_codec_response(resp: axum::response::Response) -> HttpResponse {
+    let (parts, body) = resp.into_parts();
+    let content_length = parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let chunks = BodyStream::new(body).filter_map(|frame| {
+        std::future::ready(match frame {
+            Ok(f) => f.into_data().ok().filter(|b| !b.is_empty()).map(Ok),
+            Err(_) => Some(Err(BodyError)),
+        })
+    });
+    match content_length {
+        Some(len) => {
+            axum::http::Response::from_parts(parts, HttpBody::try_stream_sized(len, chunks))
+        }
+        None => axum::http::Response::from_parts(parts, HttpBody::try_stream(chunks)),
+    }
+}
+
+impl Handler for NodeGatewayHandler {
+    async fn handle(&self, req: HttpRequest) -> HttpResponse {
+        use axum::http::header;
+        // (1) The request-smuggling guard (MEDIUM #3b): a request with MORE THAN ONE `Host` header is
+        //     ambiguous (which host routes?) — refuse 400 rather than risk a split-routing desync. A
+        //     missing Host is also refused (control-plane-routes-only needs a host to resolve).
+        let mut hosts = req.headers().get_all(header::HOST).iter();
+        let host = match (hosts.next(), hosts.next()) {
+            (Some(h), None) => match h.to_str() {
+                Ok(h) if !h.trim().is_empty() => h.trim().to_string(),
+                _ => return response(400, b"bad gateway request: empty/invalid Host\n".to_vec()),
+            },
+            (Some(_), Some(_)) => {
+                return response(
+                    400,
+                    b"bad gateway request: multiple Host headers\n".to_vec(),
+                );
+            }
+            (None, _) => return response(400, b"bad gateway request: no Host\n".to_vec()),
+        };
+        // The origin-form request path (query stripped — the resolver matches the path, and it is the
+        // SAME frame fed to `dispatch_gateway` as `request_path`, so route-match and forward agree).
+        let path = req.uri().path().to_string();
+
+        // (2) Bridge the streaming body into an axum body + stamp the node posture into the request
+        //     extensions, so the proxy's address gate (`request_posture`) sees the OPERATOR posture
+        //     rather than the strict multi-tenant default (which would refuse a loopback control-plane
+        //     upstream). `client_ip` is passed to `dispatch_gateway` as a param (the peer's ip).
+        let mut request = req.map(axum::body::Body::new);
+        request.extensions_mut().insert(self.posture);
+
+        // (3) Resolve the route PER REQUEST, control-plane-routes-only, over the mediated resolve link.
+        match self.resolver.resolve(&host, &path).await {
+            GatewayRouteOutcome::Resolved {
+                site,
+                upstream_name,
+                upstream,
+            } => {
+                // (4) Drive the monolith's per-request gateway machinery: it runs the VERBATIM pinned
+                //     anti-SSRF gate (`resolve_target` + `gateway_addr_allowed_for`), dials, and applies
+                //     the upstream's strip_prefix + host_header rewrite (MEDIUM #3b). A non-compute
+                //     operator upstream passes `None` compute pools. The OPERATOR tier binds it
+                //     (control-plane/operator-declared route, D3).
+                let resp = dispatch_gateway(
+                    request,
+                    &site,
+                    None,
+                    &upstream_name,
+                    &upstream,
+                    GatewayTargetPolicy::Operator,
+                    &path,
+                    self.peer.ip(),
+                    None,
+                    None,
+                )
+                .await;
+                into_codec_response(resp)
+            }
+            GatewayRouteOutcome::Refused { reason } => {
+                tracing::debug!(%host, path = %path, reason = %reason, "[privsep] gateway frontend: no control-plane route — 503 (control-plane-routes-only)");
+                response(
+                    503,
+                    b"gateway: no control-plane route for this request\n".to_vec(),
+                )
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -328,105 +463,150 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The node-own gateway reverse-proxy SERVE path ([`serve_gateway_upstream`]) splices an accepted
-    /// client to a CONTROL-PLANE-RESOLVED loopback upstream end-to-end — the ALLOWED tooth of the serve
-    /// path, with loopback opted in by the `SingleTenant` posture (the node's own control-plane
-    /// upstreams are commonly loopback). Proves the real dial + bidirectional splice, not a stub.
-    #[tokio::test]
-    async fn gateway_serve_splices_an_allowed_loopback_upstream() {
-        // An upstream echo server on loopback (the control-plane-resolved target).
-        let upstream = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind the upstream echo listener");
-        let upstream_addr = upstream.local_addr().expect("upstream addr");
-        tokio::spawn(async move {
-            if let Ok((mut c, _)) = upstream.accept().await {
-                let mut buf = [0u8; 64];
-                if let Ok(n) = c.read(&mut buf).await
-                    && n > 0
-                {
-                    let _ = c.write_all(&buf[..n]).await;
-                    let _ = c.flush().await;
+    /// A test [`GatewayRouteResolver`] standing in for the mediated resolve-link relay: `/app` resolves
+    /// to the loopback upstream, `/meta` resolves to the cloud-metadata address (a control-plane-DECLARED
+    /// route whose dial the pinned SSRF gate must still refuse), and every other path is Refused. It is
+    /// consulted PER REQUEST (the handler calls it on each `handle`), which is the whole point of the fix.
+    struct StubResolver {
+        upstream_port: u16,
+    }
+    impl GatewayRouteResolver for StubResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            path: &'a str,
+        ) -> Pin<Box<dyn Future<Output = GatewayRouteOutcome> + Send + 'a>> {
+            let port = self.upstream_port;
+            let path = path.to_string();
+            Box::pin(async move {
+                match path.as_str() {
+                    "/app" => GatewayRouteOutcome::Resolved {
+                        site: "shop".to_string(),
+                        upstream_name: "app".to_string(),
+                        upstream: Box::new(Upstream {
+                            target: format!("http://127.0.0.1:{port}/"),
+                            ..Default::default()
+                        }),
+                    },
+                    "/meta" => GatewayRouteOutcome::Resolved {
+                        site: "shop".to_string(),
+                        upstream_name: "meta".to_string(),
+                        upstream: Box::new(Upstream {
+                            target: "http://169.254.169.254/".to_string(),
+                            ..Default::default()
+                        }),
+                    },
+                    _ => GatewayRouteOutcome::Refused {
+                        reason: "no control-plane route".to_string(),
+                    },
                 }
+            })
+        }
+    }
+
+    /// A loopback HTTP/1.1 upstream that answers EVERY connection with a fixed 200 (the node's own
+    /// control-plane upstream). Detached — the test process exits at the end.
+    async fn spawn_loopback_upstream() -> u16 {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the loopback upstream");
+        let port = listener.local_addr().expect("upstream addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf).await; // read (ignore) the forwarded request
+                    let _ = c
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nOK",
+                        )
+                        .await;
+                    let _ = c.flush().await;
+                });
             }
         });
+        port
+    }
 
-        // A connected client pair: `driver` is the test's end; `client` is the accepted client fd the
-        // gateway frontend would have spliced.
-        let gate_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind the client-side listener");
-        let gate_addr = gate_listener.local_addr().expect("client-side addr");
-        let driver_fut = tokio::net::TcpStream::connect(gate_addr);
-        let (driver, accepted) = tokio::join!(driver_fut, gate_listener.accept());
-        let mut driver = driver.expect("driver connect");
-        let (mut client, _) = accepted.expect("accept the client");
+    fn gw_req(path: &str, host: &str) -> HttpRequest {
+        axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", host)
+            .body(boatramp_http::ReqBody::empty())
+            .expect("build the gateway request")
+    }
 
-        let target = format!("http://{}:{}/", Ipv4Addr::LOCALHOST, upstream_addr.port());
-        // SingleTenant opts loopback in (`allow_site_private_upstreams`), so the operator-declared
-        // loopback upstream passes the pinned anti-SSRF gate — exactly as the boot self-validation.
-        let posture = SecurityProfile::SingleTenant.preset();
-        let serve =
-            tokio::spawn(
-                async move { serve_gateway_upstream(&target, &posture, &mut client).await },
-            );
+    /// The PER-REQUEST handler: an allowed control-plane route PROXIES (200 from the loopback upstream);
+    /// a control-plane-DECLARED route to the cloud-metadata address is REFUSED at the dial by the
+    /// VERBATIM pinned anti-SSRF gate inside `dispatch_gateway` (a 4xx/5xx, never 200 — no open proxy);
+    /// an unrouted path is REFUSED 503. Each is a SEPARATE `handle` call ⇒ route + SSRF run per request
+    /// (the per-connection HIGH is closed by construction — no per-connection cache).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_handler_resolves_and_ssrf_gates_per_request() {
+        let upstream_port = spawn_loopback_upstream().await;
+        let handler = NodeGatewayHandler::new(
+            Arc::new(StubResolver { upstream_port }),
+            // SingleTenant opts loopback in so the loopback control-plane upstream passes the operator
+            // tier; the metadata refusal is posture-INDEPENDENT regardless.
+            SecurityProfile::SingleTenant.preset(),
+            SocketAddr::from(([127, 0, 0, 1], 40000)),
+        );
 
-        driver
-            .write_all(b"ping")
-            .await
-            .expect("write to the gateway");
-        driver.flush().await.expect("flush");
-        let mut echoed = [0u8; 4];
-        driver
-            .read_exact(&mut echoed)
-            .await
-            .expect("read the upstream echo back through the gateway splice");
+        // (1) ALLOWED control-plane route → proxied 200 from the loopback upstream.
+        let allowed = handler.handle(gw_req("/app", "app.test")).await;
         assert_eq!(
-            &echoed, b"ping",
-            "the gateway must splice client<->upstream verbatim"
+            allowed.status().as_u16(),
+            200,
+            "an allowed control-plane route must proxy end-to-end (200 from the upstream)"
         );
-        drop(driver);
-        let _ = serve.await;
-    }
 
-    /// The serve path REFUSES a cloud-metadata (169.254.169.254) upstream even under the operator tier
-    /// + a loopback-permissive posture — the verbatim pinned anti-SSRF gate's defense-in-depth tooth on
-    /// the SERVE path (no open proxy to the metadata endpoint). Fail-closed `Err` BEFORE any dial.
-    #[tokio::test]
-    async fn gateway_serve_refuses_the_cloud_metadata_target() {
-        let (mut client, _keep) = connected_pair().await;
-        let posture = SecurityProfile::SingleTenant.preset();
-        let r = serve_gateway_upstream("http://169.254.169.254/", &posture, &mut client).await;
+        // (2) control-plane-DECLARED metadata route → REFUSED at the dial by the pinned SSRF gate.
+        let ssrf = handler.handle(gw_req("/meta", "app.test")).await;
+        assert_ne!(
+            ssrf.status().as_u16(),
+            200,
+            "a control-plane route to 169.254.169.254 must be REFUSED by the anti-SSRF gate, never proxied"
+        );
         assert!(
-            r.is_err(),
-            "the serve path must REFUSE the cloud-metadata address in every tier/posture"
+            ssrf.status().is_client_error() || ssrf.status().is_server_error(),
+            "the metadata route must fail closed with a 4xx/5xx, got {}",
+            ssrf.status()
+        );
+
+        // (3) an UNROUTED path → Refused 503 (control-plane-routes-only).
+        let refused = handler.handle(gw_req("/nope", "app.test")).await;
+        assert_eq!(
+            refused.status().as_u16(),
+            503,
+            "an unrouted path must be REFUSED 503 (no control-plane route)"
         );
     }
 
-    /// The serve path REFUSES a private/loopback upstream when the posture does NOT opt private
-    /// upstreams in (the strict `MultiTenant` default) — the posture-gated operator-tier SSRF tooth on
-    /// the serve path. Fail-closed `Err` BEFORE any splice.
+    /// MEDIUM #3b: a request with MORE THAN ONE `Host` header is REFUSED 400 (request-smuggling guard),
+    /// BEFORE any route resolution or dial.
     #[tokio::test]
-    async fn gateway_serve_refuses_a_private_target_under_strict_posture() {
-        let (mut client, _keep) = connected_pair().await;
-        let posture = SecurityProfile::MultiTenant.preset();
-        let r = serve_gateway_upstream("http://127.0.0.1:9/", &posture, &mut client).await;
-        assert!(
-            r.is_err(),
-            "the serve path must REFUSE a private/loopback upstream under a strict (no \
-             allow_site_private_upstreams) posture"
+    async fn gateway_handler_refuses_multiple_host_headers() {
+        let handler = NodeGatewayHandler::new(
+            Arc::new(StubResolver { upstream_port: 0 }),
+            SecurityProfile::SingleTenant.preset(),
+            SocketAddr::from(([127, 0, 0, 1], 40000)),
         );
-    }
-
-    /// A throwaway connected loopback TCP pair; returns the end to hand `serve_gateway_upstream` as the
-    /// accepted client plus the other end (kept alive so the pair is not torn down early).
-    async fn connected_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
-        let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind pair listener");
-        let addr = l.local_addr().expect("pair addr");
-        let a_fut = tokio::net::TcpStream::connect(addr);
-        let (a, b) = tokio::join!(a_fut, l.accept());
-        (b.expect("accept pair").0, a.expect("connect pair"))
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/app")
+            .header("host", "a.test")
+            .header("host", "b.test")
+            .body(boatramp_http::ReqBody::empty())
+            .expect("build a 2-Host request");
+        let resp = handler.handle(req).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "a request with >1 Host header must be refused 400 (never routed)"
+        );
     }
 }

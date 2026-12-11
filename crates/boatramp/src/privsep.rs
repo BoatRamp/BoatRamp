@@ -4406,20 +4406,36 @@ mod instance_serve {
         // NODE-SELF-HOST GATEWAY REVERSE-PROXY SERVE (Phase-5 `listen.gateway` self-host — the node-own
         // reverse-proxy serve, OWNER DECISION D3 "control-plane routes only"): a node-self-host
         // `listen.gateway` FRONTEND (which holds NO backend — the mediated-link lint) that the
-        // composition wired a gateway-route-resolve link + a bound listener fd SERVES the reverse proxy:
-        // accept a client on its listener, PEEK the Host + path, RELAY a route-resolve query to the
+        // composition wired a gateway-route-resolve link + a bound listener fd SERVES the reverse proxy
+        // PER REQUEST: `serve_connection` parses each request, RELAYS a route-resolve query to the
         // `backend.kv` RESOLVER over the dedicated link (control-plane routes ONLY), and on a resolved
-        // upstream DIAL it under the PINNED anti-SSRF/anti-rebind gate + splice (an unresolved/disallowed
-        // target fail-closes 502/503 — never an open proxy). It INTERCEPTS before the generic
-        // listener-splice path below (a gateway frontend does NOT SCM_RIGHTS-splice its client to a
-        // backend — it dials the upstream itself). The gateway dial-trust self-validation above already
-        // proved the dial path works under the sandbox; this stands up the live serve loop. Gated on
-        // node-self-host + holding `listen.gateway` + a bound listener fd + a designated resolve link; a
-        // missing listener/resolve-link falls through (the holder parks inert, as before this cut).
+        // upstream SSRF-gates + forwards it via `dispatch_gateway` — re-resolved on EVERY request
+        // (keep-alive-safe). It INTERCEPTS before the generic listener-splice path below (a gateway
+        // frontend does NOT SCM_RIGHTS-splice its client to a backend — it dials the upstream itself).
+        // The gateway dial-trust self-validation above already proved the dial path works under the
+        // sandbox; this stands up the live serve loop.
+        //
+        // LOW (fail-closed, never degrade): a `listen.gateway` holder with a bound listener fd but NO
+        // designated resolve link CANNOT resolve the control-plane route set (the frontend holds no
+        // store) — it MUST NOT fall through to the generic client-fd splice (which would relay raw client
+        // bytes to a backend). Refuse the node closed so the misconfig is loud, never a silent degrade.
         if node_self_host && gate.may_materialize(HostAuthority::ListenGateway) {
             let resolve_link = super::derive_node_gateway_route_resolve_endpoint(config, label);
-            if let (Some(listener_fd), Some(resolve_link)) = (fds.listener, resolve_link) {
-                return run_gateway_frontend(label, listener_fd, &resolve_link, fds, config);
+            match (fds.listener, resolve_link) {
+                (Some(listener_fd), Some(resolve_link)) => {
+                    return run_gateway_frontend(label, listener_fd, &resolve_link, fds, config);
+                }
+                (Some(_), None) => {
+                    return Err(format!(
+                        "node-self-host gateway frontend ({label}): a `listen.gateway` holder with a \
+                         bound listener has NO designated gateway-route-resolve link — it cannot resolve \
+                         the control-plane route set (the frontend holds no backend). Refusing fail-closed \
+                         rather than degrading to a raw client-fd splice; the composition must wire a \
+                         `GatewayRouteResolveServe` link from this frontend to the backend.kv resolver."
+                    ));
+                }
+                // No bound listener fd (not a public-listener holder in this composition) — fall through.
+                (None, _) => {}
             }
         }
 
@@ -4960,19 +4976,23 @@ mod instance_serve {
 
     /// A node-own GATEWAY FRONTEND (Phase-5 `listen.gateway` self-host — the node-own reverse-proxy
     /// serve, OWNER DECISION D3 "control-plane routes only"): accept each public client on the inherited
-    /// `listen.gateway` listener fd, PEEK its `Host` + request-target path (MSG_PEEK — consumes nothing,
-    /// so the full request is still queued for the splice), RELAY a typed route-resolve query to the
-    /// `backend.kv` RESOLVER over the dedicated gateway-route-resolve link (the frontend holds NO backend
-    /// — the mediated-link invariant — so the RESOLVER is the sole authority on the control-plane route
-    /// set), and on a resolved upstream DIAL it under the PINNED anti-SSRF/anti-rebind gate + splice
-    /// ([`boatramp_server::privsep_gateway::serve_gateway_upstream`]). This is the node-own reverse-proxy
-    /// counterpart of [`run_frontend`]: it does NOT SCM_RIGHTS-splice the client to a backend — it dials
-    /// the upstream itself (it holds the outbound-`connect` grant), so the client fd NEVER crosses the
-    /// resolve link (only typed frames). Fail-closed: a missing Host/path, no control-plane route, a
-    /// disallowed/unresolvable/unreachable upstream, or a resolve-relay error all return a hard 4xx/5xx
-    /// to the client — NEVER an open proxy, NEVER a stubbed 200. Async (one task per connection so a slow
-    /// peer pins only its own peek). Returns `Err` only on a fatal accept/listener error (→ the instance
-    /// exits → `FailNodeClosed`).
+    /// `listen.gateway` listener fd and serve it through [`boatramp_http::serve_connection`] with a
+    /// [`NodeGatewayHandler`](boatramp_server::privsep_gateway::NodeGatewayHandler). The handler is
+    /// invoked **ONCE PER REQUEST** (keep-alive + pipelined requests are parsed one at a time), and
+    /// EACH request is resolved CONTROL-PLANE-ROUTES-ONLY over the dedicated resolve link (via
+    /// [`RelayRouteResolver`], the per-request seam into the `backend.kv` RESOLVER), then SSRF-gated +
+    /// forwarded by the monolith's per-request gateway machinery (`dispatch_gateway`). This closes the
+    /// per-connection HIGH: a keep-alive request #2 to a different Host/path is RE-RESOLVED + RE-GATED,
+    /// never forwarded to request #1's upstream (the old byte-splice resolved + gated once per
+    /// connection).
+    ///
+    /// The frontend holds NO backend (the mediated-link invariant), so the RESOLVER is the sole
+    /// authority on the control-plane route set; the client fd NEVER crosses the resolve link (only typed
+    /// frames), and the frontend dials the upstream itself over its own outbound-`connect` grant.
+    /// Fail-closed (inside the handler): a >1-`Host` request → 400; no control-plane route → 503; the
+    /// proxy's SSRF-refused / unresolvable / unreachable → 403/502/503 — NEVER an open proxy, a stubbed
+    /// 200, or a raw byte-splice. Async (one task per connection). Returns `Err` only on a fatal
+    /// accept/listener error (→ the instance exits → `FailNodeClosed`).
     fn run_gateway_frontend(
         label: &str,
         listener_fd: i32,
@@ -5015,9 +5035,14 @@ mod instance_serve {
         rt.block_on(async move {
             // SAFETY: `resolve_link_fd` is the fd the root dup'd into this child + named in the fd map;
             // adopted ONCE. The client's TcpStream NEVER crosses it — only typed route-resolve frames.
-            let resolve_client = GatewayRouteResolveClient::new(resolve_link_name.clone(), unsafe {
-                LinkEndpoint::from_inherited_fd(resolve_link_fd)
-            });
+            // The resolver is PER-REQUEST (`NodeGatewayHandler` calls it on each request), serialized
+            // over the one link by the client's own Mutex (concurrent resolves cannot interleave).
+            let resolver: Arc<dyn boatramp_server::privsep_gateway::GatewayRouteResolver> =
+                Arc::new(RelayRouteResolver {
+                    client: GatewayRouteResolveClient::new(resolve_link_name.clone(), unsafe {
+                        LinkEndpoint::from_inherited_fd(resolve_link_fd)
+                    }),
+                });
             // SAFETY: `listener_fd` is the fd the root dup'd into this child + named in the fd map. The
             // gateway frontend NEVER forks (it holds no `exec.compute`), so no CLOEXEC guard is needed.
             let std_listener = unsafe { std::net::TcpListener::from_raw_fd(listener_fd) };
@@ -5027,13 +5052,12 @@ mod instance_serve {
             let listener = tokio::net::TcpListener::from_std(std_listener)
                 .map_err(|e| format!("adopting the gateway listener into Tokio: {e}"))?;
             let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_PER_TENANT_ROUTING));
-            let posture = Arc::new(posture);
             tracing::info!(
                 instance = %label_owned,
                 resolve_link = %resolve_link_name,
-                "[privsep] node-self-host gateway frontend: accepting on the listen.gateway fd; peeking \
-                 Host+path, resolving the upstream CONTROL-PLANE-ROUTES-ONLY over the resolver link, \
-                 dialing under the pinned anti-SSRF gate + splicing (fail-closed on refuse)"
+                "[privsep] node-self-host gateway frontend: accepting on the listen.gateway fd; serving \
+                 each connection PER REQUEST (keep-alive-safe) — resolve CONTROL-PLANE-ROUTES-ONLY over \
+                 the resolver link + SSRF-gate + forward via dispatch_gateway, every request re-resolved"
             );
             loop {
                 let (conn, _peer) = match listener.accept().await {
@@ -5051,93 +5075,80 @@ mod instance_serve {
                     drop(conn);
                     continue;
                 };
-                let resolve_client = resolve_client.clone();
-                let posture = posture.clone();
-                // One task per connection: the peek + resolve + dial run OFF the accept loop, so a
-                // slow/silent peer pins only its own task until the peek deadline.
+                let peer = conn
+                    .peer_addr()
+                    .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                let handler = boatramp_server::privsep_gateway::NodeGatewayHandler::new(
+                    resolver.clone(),
+                    posture,
+                    peer,
+                );
+                // One task per connection: `serve_connection` runs the keep-alive loop, calling the
+                // handler ONCE PER REQUEST — so the route resolution + the anti-SSRF gate re-run per
+                // request (a keep-alive request #2 is re-resolved, never pinned to request #1's upstream).
                 tokio::spawn(async move {
                     let _permit = permit;
-                    serve_one_gateway_proxy(conn, &resolve_client, &posture).await;
+                    if let Err(e) = boatramp_http::serve_connection(conn, handler).await {
+                        tracing::debug!(error = %e, "[privsep] gateway frontend: connection served with error");
+                    }
                 });
             }
         })
     }
 
-    /// Serve ONE accepted gateway client: peek Host+path → resolve the upstream control-plane-routes-only
-    /// over the resolver link → dial under the pinned anti-SSRF gate + splice; fail-closed on every
-    /// error path (a hard 4xx/5xx to the client, never an open proxy / stubbed 200).
-    async fn serve_one_gateway_proxy(
-        conn: tokio::net::TcpStream,
-        resolve_client: &GatewayRouteResolveClient,
-        posture: &boatramp_core::security::SecurityPosture,
-    ) {
-        // PEEK the Host + request-target path (MSG_PEEK — consumes nothing, so the full request stays
-        // queued for the splice). No Host / non-origin-form target ⇒ refuse (control-plane-routes-only
-        // needs a host+path to resolve).
-        let Some((host, path)) = peek_host_and_target_async(&conn, PER_TENANT_PEEK_DEADLINE).await
-        else {
-            write_gateway_error(
-                conn,
-                b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-            )
-            .await;
-            return;
-        };
-        // RELAY the route-resolve query to the `backend.kv` RESOLVER. The frontend NEVER chooses a
-        // target — it carries only the peeked Host+path; the resolver answers control-plane-routes-only.
-        let call = GatewayRouteResolveCall {
-            host,
-            external_path: path.clone(),
-            request_path: path,
-        };
-        match resolve_client.resolve(call).await {
-            Ok(GatewayRouteResolveReply::Resolved { target }) => {
-                // DIAL under the PINNED anti-SSRF/anti-rebind gate + splice (the gate is the verbatim
-                // `proxy` policy — a metadata/private/rebind target is refused THERE, even a
-                // control-plane-declared one). Fail-closed: a refusal / dial failure ⇒ a 502 to the
-                // client (we still own `conn` — the serve borrows it), never an open proxy.
-                let mut conn = conn;
-                if let Err(why) = boatramp_server::privsep_gateway::serve_gateway_upstream(
-                    &target, posture, &mut conn,
-                )
-                .await
-                {
-                    tracing::warn!(error = %why, "[privsep] gateway frontend: upstream reverse-proxy hop refused/failed — 502 (fail-closed, no open proxy)");
-                    use tokio::io::AsyncWriteExt;
-                    let _ = conn
-                        .write_all(
-                            b"HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                        )
-                        .await;
-                    let _ = conn.shutdown().await;
-                }
-            }
-            Ok(GatewayRouteResolveReply::Refused { reason }) => {
-                tracing::debug!(reason = %reason, "[privsep] gateway frontend: no control-plane route for the request — 503 (control-plane-routes-only)");
-                write_gateway_error(
-                    conn,
-                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                )
-                .await;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "[privsep] gateway frontend: the route-resolve relay failed — 503 (fail-closed)");
-                write_gateway_error(
-                    conn,
-                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                )
-                .await;
-            }
-        }
+    /// The node-own gateway frontend's PER-REQUEST route resolver: wraps the mediated resolve-link relay
+    /// client and implements the boatramp-server
+    /// [`GatewayRouteResolver`](boatramp_server::privsep_gateway::GatewayRouteResolver) seam the
+    /// [`NodeGatewayHandler`](boatramp_server::privsep_gateway::NodeGatewayHandler) calls on EVERY
+    /// request. It NEVER holds a route set — each `resolve` relays a typed query to the `backend.kv`
+    /// RESOLVER (control-plane-routes-only) + maps the bounded reply. A transport error fails the request
+    /// CLOSED (Refused ⇒ the handler returns 503).
+    struct RelayRouteResolver {
+        client: GatewayRouteResolveClient,
     }
 
-    /// Write a fixed fail-closed HTTP response to a gateway client and close it (best-effort). Keeps the
-    /// node-own gateway's refusals a clean 4xx/5xx — never a hang, never a silent drop that reads as a
-    /// proxy success.
-    async fn write_gateway_error(mut conn: tokio::net::TcpStream, response: &[u8]) {
-        use tokio::io::AsyncWriteExt;
-        let _ = conn.write_all(response).await;
-        let _ = conn.shutdown().await;
+    impl boatramp_server::privsep_gateway::GatewayRouteResolver for RelayRouteResolver {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            path: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = boatramp_server::privsep_gateway::GatewayRouteOutcome,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            use boatramp_server::privsep_gateway::GatewayRouteOutcome;
+            let client = self.client.clone();
+            let host = host.to_string();
+            let path = path.to_string();
+            Box::pin(async move {
+                let call = GatewayRouteResolveCall {
+                    host,
+                    external_path: path.clone(),
+                    request_path: path,
+                };
+                match client.resolve(call).await {
+                    Ok(GatewayRouteResolveReply::Resolved {
+                        site,
+                        upstream_name,
+                        upstream,
+                    }) => GatewayRouteOutcome::Resolved {
+                        site,
+                        upstream_name,
+                        upstream,
+                    },
+                    Ok(GatewayRouteResolveReply::Refused { reason }) => {
+                        GatewayRouteOutcome::Refused { reason }
+                    }
+                    Err(e) => GatewayRouteOutcome::Refused {
+                        reason: format!("gateway route-resolve relay failed: {e}"),
+                    },
+                }
+            })
+        }
     }
 
     /// A backend: receive the frontend's spliced client fds over the local link and serve each with
@@ -7746,14 +7757,25 @@ mod instance_serve {
     /// EITHER the control-plane-RESOLVED upstream target to dial OR a fail-closed [`Refused`](Self::Refused)
     /// (no control-plane route for the host+path, an unknown/dangling upstream, an unresolvable site, an
     /// out-of-scope compute-backed upstream, or a store error) — NEVER a partial/stubbed serve. The
-    /// frontend maps `Resolved` → dial-under-the-SSRF-gate + splice, `Refused` → a hard 502/503 to the
-    /// client. The target is a plain upstream URL string; it carries NO credential and NO guest bytes.
+    /// frontend maps `Resolved` → drive the per-request `dispatch_gateway` (SSRF-gate + dial + splice),
+    /// `Refused` → a hard 502/503 to the client. It carries NO credential and NO guest bytes.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) enum GatewayRouteResolveReply {
-        /// The host+path resolved to a CONTROL-PLANE (operator/site) upstream — the raw target URL the
-        /// frontend dials under the pinned anti-SSRF gate. Control-plane-routes-only: this is ONLY ever a
-        /// control-plane-declared upstream, never a project/guest route.
-        Resolved { target: String },
+        /// The host+path resolved to a CONTROL-PLANE (operator/site) upstream. Carries the owning `site`
+        /// (the proxy's per-upstream runtime-state key), the `upstream_name`, and the full resolved
+        /// [`Upstream`](boatramp_core::gateway::Upstream) — its `strip_prefix`/`host_header`/rewrites
+        /// bind the FORWARDED request to the route PER REQUEST inside `dispatch_gateway` (MEDIUM #3b), and
+        /// its `target`/pool is what the pinned anti-SSRF gate re-checks + dials on EVERY request.
+        /// Control-plane-routes-only: ONLY ever a control-plane-declared upstream, never a project/guest
+        /// route.
+        Resolved {
+            /// The owning site (control-plane host→owner resolution).
+            site: String,
+            /// The matched upstream's name.
+            upstream_name: String,
+            /// The matched upstream (full config; serde-serialized over the link).
+            upstream: Box<boatramp_core::gateway::Upstream>,
+        },
         /// Fail-closed refusal with a non-secret reason (the frontend returns a hard 502/503 — never an
         /// open proxy, never a stubbed 200).
         Refused { reason: String },
@@ -11041,22 +11063,28 @@ mod instance_serve {
                         );
                     }
                     // A compute-backed upstream needs the live replica pool (project-scoped) — out of
-                    // scope for this DSN-serve-analog first serve; refuse rather than dial a placeholder.
+                    // scope for this cut; refuse rather than hand the frontend an unresolvable pool.
+                    // A raw / static-pool / DNS-discovery upstream IS forwarded: the frontend drives
+                    // `dispatch_gateway`, which runs the pinned anti-SSRF gate on EVERY resolved backend
+                    // + applies the upstream's strip_prefix/host_header per request.
                     if m.upstream.compute.is_some() {
                         return refuse(
                             "the control-plane upstream is compute-backed (live replica pool) — not \
                              served by the node-own gateway in this cut",
                         );
                     }
-                    let target = m.upstream.target.trim();
-                    if target.is_empty() {
+                    if m.upstream.target.trim().is_empty() && m.upstream.targets.is_empty() {
                         return refuse(
-                            "the control-plane upstream has no raw target (a pool/DNS/compute upstream \
-                             is not served by the node-own gateway in this cut)",
+                            "the control-plane upstream declares no target or pool to dial",
                         );
                     }
+                    // Return the FULL upstream (strip_prefix/host_header/pool/rewrites) + the owning
+                    // site, so the frontend's per-request `dispatch_gateway` binds the forwarded request
+                    // to the resolved route (MEDIUM #3b) and SSRF-gates + dials it per request.
                     GatewayRouteResolveReply::Resolved {
-                        target: target.to_string(),
+                        site: owner.site.clone(),
+                        upstream_name: m.upstream_name.to_string(),
+                        upstream: Box::new(m.upstream.clone()),
                     }
                 }
             }
@@ -12361,75 +12389,6 @@ mod instance_serve {
             }
         };
         tokio::time::timeout(deadline, scan).await.ok().flatten()
-    }
-
-    /// Peek BOTH the request-target path (from the request line) AND the `Host` header off ONE accepted
-    /// connection, deadline-bounded, WITHOUT consuming anything (`MSG_PEEK`) — the node-own gateway
-    /// frontend's classify step (Phase-5 `listen.gateway` self-host serve). Returns `(host, path)` where
-    /// `host` is lowercased + port-stripped and `path` is the origin-form request-target with any query
-    /// stripped. `None` when the peer closes, the header block completes without BOTH a complete request
-    /// line and a `Host` (refuse — control-plane-routes-only needs both to resolve), the request is not
-    /// origin-form (absolute/asterisk form — not a reverse-proxy shape), the header block exceeds the
-    /// 8 KiB peek cap, or the deadline fires (slowloris). Plaintext HTTP/1.1 only (the same peek shape
-    /// as [`peek_host_async`]); TLS-SNI / HTTP/2 at the node-own front door is a follow-on.
-    pub(super) async fn peek_host_and_target_async(
-        conn: &tokio::net::TcpStream,
-        deadline: std::time::Duration,
-    ) -> Option<(String, String)> {
-        let scan = async {
-            let mut buf = [0u8; 8192];
-            let mut last_n = 0usize;
-            loop {
-                let n = conn.peek(&mut buf).await.ok()?;
-                if n == 0 {
-                    return None; // peer closed before sending a request
-                }
-                // Both the request line (first CRLF-terminated line) and a complete Host header must be
-                // present. The Host comes AFTER the request line, so if Host parses, the request line
-                // is complete too — but require both explicitly for a clean refuse.
-                if let (Some(path), Some(host)) = (
-                    parse_request_target(&buf[..n]),
-                    parse_host_header(&buf[..n]),
-                ) {
-                    return Some((host, path));
-                }
-                // A complete header block with a missing/unparseable request-line-or-Host ⇒ refuse.
-                if find_subslice(&buf[..n], b"\r\n\r\n").is_some() {
-                    return None;
-                }
-                if n == buf.len() {
-                    return None; // header block larger than the cap — refuse fail-closed
-                }
-                if n == last_n {
-                    // No new bytes since the last peek — yield briefly so a dribbling peer cannot
-                    // busy-loop this task (strictly bounded by the enclosing `deadline`).
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                last_n = n;
-            }
-        };
-        tokio::time::timeout(deadline, scan).await.ok().flatten()
-    }
-
-    /// Parse the ORIGIN-FORM request-target path from the request line (the FIRST CRLF-terminated line:
-    /// `METHOD SP request-target SP HTTP/x.y`). Returns the path with any `?query` stripped; `None` for
-    /// an incomplete request line, a non-origin-form target (absolute/authority/asterisk form — not a
-    /// reverse-proxy request the node-own gateway routes), or a malformed line. Allocation-bounded (the
-    /// peeked header is capped at 8 KiB).
-    fn parse_request_target(buf: &[u8]) -> Option<String> {
-        let eol = find_subslice(buf, b"\r\n")?;
-        let line = std::str::from_utf8(&buf[..eol]).ok()?;
-        let mut parts = line.split(' ');
-        let _method = parts.next()?;
-        let target = parts.next()?;
-        // Reject a missing version token (a malformed/truncated request line).
-        parts.next()?;
-        // Origin-form only: the target is an absolute PATH. Strip any query for route matching.
-        let path = target.split('?').next().unwrap_or(target);
-        if path.is_empty() || !path.starts_with('/') {
-            return None;
-        }
-        Some(path.to_string())
     }
 
     /// Parse the `Host` header value (lowercased, port stripped) from a COMPLETE header line in `buf`
@@ -14613,15 +14572,23 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
 
         let plane = NodeDataPlane::Deploy(store);
 
-        // A request to the routed path resolves to the control-plane upstream target.
+        // A request to the routed path resolves to the control-plane upstream (full upstream + site).
         match plane
             .resolve_gateway_route("app.example", "/app", "/app")
             .await
         {
-            GatewayRouteResolveReply::Resolved { target } => assert_eq!(
-                target, upstream_target,
-                "a control-plane route resolves to its upstream target"
-            ),
+            GatewayRouteResolveReply::Resolved {
+                site,
+                upstream_name,
+                upstream,
+            } => {
+                assert_eq!(
+                    upstream.target, upstream_target,
+                    "a control-plane route resolves to its upstream target"
+                );
+                assert_eq!(site, "main", "the resolved site is the owning site");
+                assert_eq!(upstream_name, "u", "the resolved upstream name is carried");
+            }
             GatewayRouteResolveReply::Refused { reason } => {
                 panic!("the routed request must resolve, got Refused: {reason}")
             }

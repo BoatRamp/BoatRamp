@@ -5020,8 +5020,11 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
             let Ok(mut c) = conn else { break };
             let mut buf = [0u8; 4096];
             let _ = c.read(&mut buf); // read (ignore) the proxied request head
+            // Content-Length-framed, NO `connection: close` — so the gateway's keep-alive to the CLIENT
+            // is governed by the client's request (the h1 codec reframes hop-by-hop headers), letting the
+            // keep-alive regression send request #2 on the same client connection.
             let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}",
                 UPSTREAM_BODY.len(),
                 UPSTREAM_BODY
             );
@@ -5162,16 +5165,44 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
         .expect("spawn `boatramp __root`");
 
     let addr = format!("127.0.0.1:{port}");
-    // Drive ONE gateway reverse-proxy request to the allowed loopback upstream, retrying until the node
-    // serves it end-to-end (the upstream body comes back) or the deadline / an early root exit.
+    // Read ONE complete HTTP/1.1 response (head + Content-Length body) from a stream — so a keep-alive
+    // connection can be read request-by-request.
+    fn read_one_http_response(s: &mut TcpStream) -> std::io::Result<String> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = s.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let content_length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = s.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+    // ONE request on its OWN connection (Connection: close) — used for the node-up retry + the SSRF
+    // check. The node-up retry loops until the `/app` control-plane route proxies the upstream body.
     let gw_request = |path: &str, host: &str| -> std::io::Result<String> {
         let mut s = TcpStream::connect(&addr)?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes())?;
-        let mut resp = String::new();
-        let _ = s.read_to_string(&mut resp);
-        Ok(resp)
+        read_one_http_response(&mut s)
     };
 
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -5202,8 +5233,27 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
     };
 
     // The SSRF tooth: a CONTROL-PLANE-DECLARED route to the cloud-metadata address must be REFUSED at
-    // edge's dial (the pinned anti-SSRF gate), never proxied. Expect a 5xx and NOT the upstream body.
+    // edge's per-request dial (the pinned anti-SSRF gate), never proxied. Expect a 5xx, NOT the body.
     let refused = gw_request("/meta", "app.test").unwrap_or_default();
+
+    // THE PER-REQUEST / KEEP-ALIVE REGRESSION (the HIGH this rework closes): on ONE keep-alive
+    // connection, request #1 (`/app`) proxies to the control-plane upstream, and request #2 (`/nope`,
+    // an UNROUTED path) on the SAME connection is RE-RESOLVED and REFUSED (503) — NOT forwarded to
+    // request #1's upstream. Under the OLD per-connection byte-splice, request #2 would have reached
+    // request #1's upstream (the bypass). This proves the route + SSRF gate run PER REQUEST.
+    let keepalive = (|| -> std::io::Result<(String, String)> {
+        let mut s = TcpStream::connect(&addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // Request #1: KEEP-ALIVE (no Connection: close) → the connection stays open for request #2.
+        s.write_all(b"GET /app HTTP/1.1\r\nHost: app.test\r\n\r\n")?;
+        let r1 = read_one_http_response(&mut s)?;
+        // Request #2 on the SAME connection: an unrouted path — must be re-resolved + refused, never
+        // forwarded to request #1's upstream.
+        s.write_all(b"GET /nope HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n")?;
+        let r2 = read_one_http_response(&mut s)?;
+        Ok((r1, r2))
+    })()
+    .unwrap_or_else(|e| (format!("<keepalive #1 io error: {e}>"), String::new()));
 
     let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = root.kill();
@@ -5211,7 +5261,7 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
     let _ = std::fs::remove_dir_all(&tmp);
 
     // (1) The allowed control-plane route proxied END-TO-END (the loopback upstream's body came back
-    //     through the gateway splice) — the whole serve path stood up under the sandbox.
+    //     through the gateway) — the whole per-request serve path stood up under the sandbox.
     assert!(
         allowed.contains(UPSTREAM_BODY),
         "expected the loopback upstream body proxied through the node-own gateway, got:\n{allowed}"
@@ -5226,7 +5276,24 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
         refused.contains("503") || refused.contains("502") || refused.is_empty(),
         "the cloud-metadata route must be REFUSED with a 5xx (fail-closed), got:\n{refused}"
     );
-    // (3) edge's gateway FRONTEND serve loop stood up (not a silent skip / a fallthrough to the generic
+    // (3) PER-REQUEST / KEEP-ALIVE: request #1 on the keep-alive connection proxied, and request #2 (an
+    //     unrouted path) on the SAME connection was RE-RESOLVED + REFUSED 503 — NOT forwarded to request
+    //     #1's upstream (the per-connection HIGH is closed).
+    let (ka1, ka2) = keepalive;
+    assert!(
+        ka1.contains(UPSTREAM_BODY),
+        "keep-alive request #1 (/app) must proxy the upstream body, got:\n{ka1}"
+    );
+    assert!(
+        !ka2.contains(UPSTREAM_BODY),
+        "keep-alive request #2 (/nope, unrouted) must NOT reach request #1's upstream — the route is \
+         re-resolved PER REQUEST; got:\n{ka2}"
+    );
+    assert!(
+        ka2.contains("503"),
+        "keep-alive request #2 (an unrouted path) must be REFUSED 503 (re-resolved per request), got:\n{ka2}"
+    );
+    // (4) edge's gateway FRONTEND serve loop stood up (not a silent skip / a fallthrough to the generic
     //     splice path) — its accept log appeared in the root's stderr.
     assert!(
         log.contains("gateway frontend: accepting on the listen.gateway fd"),
@@ -5235,7 +5302,8 @@ fn privsep_node_self_host_gateway_serve_serves_end_to_end() {
     );
 
     // The marker the CI gate greps — reached only after the node PROXIED an allowed control-plane route
-    // end-to-end AND refused a control-plane route to the metadata address at the pinned SSRF gate.
+    // end-to-end, REFUSED a control-plane route to the metadata address at the pinned SSRF gate, AND
+    // RE-RESOLVED + refused a keep-alive request #2 (the per-request / per-connection-HIGH regression).
     println!("PRIVSEP NODE SELF-HOST GATEWAY SERVE OK");
 }
 
