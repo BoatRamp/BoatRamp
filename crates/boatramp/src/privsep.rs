@@ -1690,12 +1690,18 @@ fn instance_listener_addr(
     caps: &[HostAuthority],
     config: &ServerConfig,
 ) -> Option<std::net::SocketAddr> {
+    // Only a PUBLIC TLS / HTTP-parse frontend binds `serve.addr`. A `listen.gateway` holder is NOT
+    // itself a serve.addr binder: the node-own reverse-proxy is served ON the public-tls/http-parse
+    // listener (the gateway frontend co-holds those — e.g. `edge` holds all three), dispatched per
+    // request; a `listen.gateway`-only instance (no public-tls/http-parse) binds no public listener —
+    // it self-validates its dial path on an ephemeral probe listener at boot and otherwise parks. If
+    // `listen.gateway` bound serve.addr on its own, such an instance would (a) collide with the real
+    // public frontend on serve.addr and (b) trip the gateway serve's resolve-link fail-closed with no
+    // listener to serve — see `instance_serve::run_gateway_frontend` (both key on a bound listener fd).
     let binds_public = caps.iter().any(|a| {
         matches!(
             a,
-            HostAuthority::ListenPublicTls
-                | HostAuthority::ListenHttpParse
-                | HostAuthority::ListenGateway
+            HostAuthority::ListenPublicTls | HostAuthority::ListenHttpParse
         )
     });
     if !binds_public {
@@ -13128,10 +13134,20 @@ mod tests {
             instance_listener_addr(&[HostAuthority::ListenPublicTls], &cfg),
             Some(addr)
         );
-        // A node-self-host `listen.gateway` holder (the node-own reverse-proxy front door) binds
-        // serve.addr too (Phase-5 — it accepts the public client it proxies).
+        // A `listen.gateway`-ONLY holder binds NOTHING here: the node-own reverse-proxy is served ON
+        // the public-tls/http-parse listener (a gateway frontend co-holds those), not on a serve.addr
+        // of its own — a gateway-only instance self-validates its dial path on an ephemeral probe
+        // listener at boot and otherwise parks (so it never collides with the real public frontend).
         assert_eq!(
             instance_listener_addr(&[HostAuthority::ListenGateway], &cfg),
+            None
+        );
+        // A gateway FRONTEND that co-holds a public listener still binds serve.addr (via that cap).
+        assert_eq!(
+            instance_listener_addr(
+                &[HostAuthority::ListenHttpParse, HostAuthority::ListenGateway],
+                &cfg
+            ),
             Some(addr)
         );
         // A backend / signer / non-public-listener instance binds nothing here (Phase 1).
