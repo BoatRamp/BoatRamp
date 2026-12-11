@@ -2306,6 +2306,28 @@ pub fn node_own_exec_cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(NODE_OWN_EXEC_CACHE_SUBDIR)
 }
 
+/// The subtree a node-self-host CROWN JEWEL that serves the WS-E authority-API grammar writes its
+/// append-only, receiver-side, principal-keyed authority-AUDIT sink to, and reads its revocation FEED
+/// from (P5-3-serve crown-mint-relay; the `AuthorityServe` doc's precondition 3). The subtree name must
+/// stay in lockstep with `boatramp::privsep::run_authority_serve`'s
+/// `normalized_data_dir(config, &cwd).join("privsep")` — that crate is a layer UP and reads/writes the
+/// `authority-audit.jsonl` + `revoked.json` files INSIDE this subtree, so the grant and the runtime
+/// path cannot drift.
+pub const AUTHORITY_SERVE_STATE_SUBDIR: &str = "privsep";
+
+/// The node-self-host crown-jewel authority-serve STATE directory under `data_dir` (see
+/// [`AUTHORITY_SERVE_STATE_SUBDIR`]) — the audit sink + revocation feed home. A PURE path helper: it
+/// neither creates nor grants the directory. A SIBLING of the backend-state + exec-cache subtrees
+/// (disjoint from `kv-slate`/`handlers-sql`/`blobs`/`messaging`/`wasmtime-cache` and the crown-jewel
+/// key paths), never `data_dir` itself — so granting it RW passes `derive_profile`'s overbroad +
+/// cross-authority leak checks. Used by the P5-3-serve grant derivation
+/// (`build_instance_sandbox_inputs`) as the single source of truth for WHAT it grants, and by the
+/// child pre-create so the RW grant canonicalizes through any symlink.
+#[must_use]
+pub fn authority_serve_state_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(AUTHORITY_SERVE_STATE_SUBDIR)
+}
+
 /// Does THIS instance get the node-own `exec.wasmtime` **exclusive compile-cache grant** (privsep
 /// Phase-5 self-host — owner decision D5)? The grant is the LIVE wiring of the reserved
 /// [`NODE_OWN_EXEC_CACHE_SUBDIR`] subtree: an instance that qualifies is granted `<data_dir>/

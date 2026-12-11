@@ -4022,6 +4022,312 @@ fn privsep_node_self_host_control_mutation_serves_end_to_end() {
     println!("PRIVSEP NODE SELF-HOST CONTROL-MUTATION OK");
 }
 
+/// (D-CROWN) Live gate for **P5-3-serve crown-mint-relay — the SERVED crown-jewel MINT/SIGN** (the
+/// crown jewel, the highest-stakes privsep delta: a client→control-plane MINT driving the SIGNER). This
+/// is the DECISIVE proof that a served control-plane mint RELAYS to a SPLIT `token.signer` over the
+/// INFO-1-verified WS-E `serve_authority` grammar endpoint, that the signer stands up + unlocks its key
+/// + serves + mints UNDER the real sandbox, and that NO key crosses the link.
+///
+/// A `node_serve: node-self-host` composition where `node` holds `control.admin-api` + `backend.kv`
+/// (so it AUTHORIZES the end principal LOCALLY) and RELAYS the crown-jewel `token.signer` mint sub-op
+/// to a SPLIT `signer` instance (the 6 crown jewels, co-resident so it unlocks its sealed signing key
+/// in-process) over a dedicated `AuthorityServe`-marked `to-signer` link — the SAME `run_authority_serve`
+/// serve the WS-E grammar runs. The signer's SEALED key IS the control-plane auth root (so a minted
+/// token verifies against `serve.auth_root_public_key`, and the context tokens are trust-root-signed by
+/// the same key). Proves:
+/// - **(a) POSITIVE:** `POST /api/tokens` with a valid cnf-bound `admin` credential + a per-call
+///   control-mutation PoP (the authorize gate, `Tokens·Admin`) AND the ORIGINATING client's OWN signed
+///   WS-E `AuthorityCall` (a `MintToken`, its PoP signed with the client's holder key — the cross-repo
+///   guest-SDK half, produced in-repo here with the `cose` primitives) in the body ⇒ 200 + a MINTED
+///   token that VERIFIES against the trust root — a RESULT, NEVER the signing key (the `AuthorityResponse`
+///   type forecloses key material). The node served it only after `signer` unlocked + verified its key
+///   AND re-validated the WS-E call AT THE SIGNER (context + PoP + anti-replay + the subset check) under
+///   its crown-jewel Landlock profile.
+/// - **(b) NEGATIVE (503):** an UNAUTHENTICATED mint (no credential) is refused fail-closed (default-deny),
+///   and a FORGED principal (token not trust-root-signed) is refused at the authorize gate.
+///
+/// `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]`; the CI `live gate (privsep)`
+/// job greps `PRIVSEP NODE SELF-HOST CROWN-MINT OK`.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition that SPLITS token.signer onto \
+            its own crown-jewel instance reached over a dedicated AuthorityServe link; a node holding \
+            control.admin-api + backend.kv serves an AUTHORIZED client mint by relaying the WS-E \
+            AuthorityCall to the signer, which mints under its Landlock profile (no key crosses); an \
+            unauthenticated / forged mint is refused 503; run via --include-ignored in the `live gate \
+            (privsep)` job"]
+fn privsep_node_self_host_crown_mint_serves_end_to_end() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{
+        AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg, mint_authority_pop,
+        mint_delegatable, verify_credential,
+    };
+    use boatramp_server::privsep_authority::{
+        AuthorityCall, AuthorityContext, AuthorityRequest, CONTROL_MUTATION_POP_OP,
+        MAX_MINTED_TOKEN_TTL_SECS, control_mutation_pop_bytes,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-crown-mint-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    let secrets_dir = data_dir.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).expect("create the node data + secrets dirs");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // The control-plane auth root IS the `token.signer`'s signing key: the test holds the PRIVATE half
+    // (to mint the end-principal context tokens), SEALS it as the signer's key, and gives the node only
+    // the PUBLIC half via `serve.auth_root_public_key`. So a minted token (signed by the signer's
+    // unlocked key) verifies against the same trust root the context tokens are signed under. A fixed
+    // ed25519 seed makes it reproducible; the holder key (the end principal's `cnf`) is separate — a key
+    // a frontend relay never holds (it signs the control-mutation PoP AND the WS-E mint-request PoP).
+    let signer_spec = format!("ed25519:{}", "11".repeat(32)); // a real 32-byte ed25519 seed
+    let root = LocalSigner::from_private_hex(&signer_spec)
+        .expect("build the auth root from the sealed spec");
+    let holder = LocalSigner::generate(TokenAlg::Es256);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // Pre-seal the signer key exactly as the running co-resident sealer will read it: a `[secrets]`
+    // local KEK file + the signer key spec KEK-wrapped to a blob file (the SAME shape the sealer+signer
+    // unseal gate seals). The signer instance co-resides the sealer, so it unlocks IN-PROCESS.
+    let kek_file = secrets_dir.join("kek");
+    let sealed_file = secrets_dir.join("signer.sealed");
+    {
+        let kek = LocalKek::load_or_generate(&kek_file).expect("create the [secrets] KEK file");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime to drive the async wrap");
+        let sealed = rt
+            .block_on(kek.wrap(signer_spec.as_bytes()))
+            .expect("seal the signer key with the KEK");
+        std::fs::write(&sealed_file, &sealed).expect("write the sealed signer-key blob");
+    }
+
+    let path = "/api/tokens";
+    let transport_host = "node-admin";
+    // A small current-thread runtime drives the async credential + WS-E-call mints (this is a sync test).
+    let mint_rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("build a current-thread runtime for the mints");
+    // Mint, for one call: the end-principal context token (admin, cnf-bound) + its control-mutation PoP
+    // (the authorize gate) + the ORIGINATING client's signed WS-E `AuthorityCall` body (a `MintToken`
+    // for admin, PoP signed with the holder key). `signer` picks the issuer (root = trust root, or a
+    // forger for the negative).
+    let mint = |signer: &LocalSigner, nonce: u128| -> (String, String, String) {
+        mint_rt.block_on(async {
+            let claims = Claims {
+                roles: vec![GrantedRole::global("admin")],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("POST", path, transport_host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, &holder, now)
+                .await
+                .expect("mint the control-mutation PoP");
+            let call = AuthorityCall::signed(
+                AuthorityContext::from_token(token.clone()),
+                AuthorityRequest::MintToken {
+                    requested_roles: vec![GrantedRole::global("admin")],
+                    ttl_secs: MAX_MINTED_TOKEN_TTL_SECS,
+                },
+                &holder,
+                now,
+            )
+            .await
+            .expect("sign the WS-E mint call");
+            let body = serde_json::to_string(&call).expect("serialize the WS-E mint call");
+            (token, pop, body)
+        })
+    };
+
+    // The composition: `node` holds control.admin-api + backend.* + exec.compute (authorizes LOCALLY,
+    // relays the mint), `signer` holds the 6 crown jewels (co-resident sealer ⇒ unlocks its token.signer
+    // key in-process) + serves the WS-E grammar on the `AuthorityServe`-marked `to-signer` link, `edge`
+    // is the public parser splicing inward, `aux` closes the authority union. Union == ALL; no crown
+    // co-resident with a listener/exec/control.
+    let cfg = format!(
+        r#"(
+    serve: (
+        addr: "127.0.0.1:{port}",
+        data_dir: "{data_dir}",
+        auth_root_public_key: "{root_pub}",
+        signer: Sealed(key_ref: "path:{sealed}"),
+    ),
+    secrets: ( envelope: "local", kek_file: "{kek}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: ["to-node"],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "signer": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                ],
+                sandbox: Derived,
+                links: ["to-signer"],
+            ),
+            "node": (
+                capabilities: [
+                    "control.admin-api", "exec.compute",
+                    "backend.kv", "backend.sql", "backend.blob", "backend.messaging",
+                ],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["to-node", "to-signer"],
+            ),
+        }},
+        links: {{
+            "to-node":   (from: "edge", to: "node", transport: Local, purpose: Relay),
+            "to-signer": (from: "node", to: "signer", transport: Local, purpose: AuthorityServe),
+        }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+        root_pub = root.public_key().to_hex(),
+        sealed = sealed_file.display(),
+        kek = kek_file.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the self-host crown-mint privsep config");
+
+    let mut root_proc = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn `boatramp __root`");
+
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    // Poll until the node serves (a read-plane response proves `node` stood up — its boot write-plane
+    // self-validation passed under Landlock, the control-plane verifier built, the crown-mint relay
+    // client wired — and `signer` unlocked + is serving the WS-E grammar).
+    loop {
+        if Instant::now() > deadline {
+            let _ = root_proc.kill();
+            let _ = root_proc.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host crown-mint node did not serve within 25s");
+        }
+        if let Ok(Some(status)) = root_proc.try_wait() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` exited early ({status}) — the node-self-host crown-mint composition \
+                 failed to stand up (the signer could not unlock/serve its key? the authority-serve \
+                 precondition gate refused? a crown-jewel authority-serve Landlock EACCES on the audit \
+                 sink under <data_dir>/privsep? sandbox not Enforced?)"
+            );
+        }
+        match try_http_get(&addr) {
+            Ok(resp) if resp.contains("node-self-host read plane") => break,
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+
+    // --- (a) POSITIVE: an authorized `admin` mints a subset of its OWN roles. Retry on a startup-
+    // transient relay 503 with a FRESH nonce (so a retry does not trip anti-replay on the authorize gate).
+    let mut nonce: u128 = 0;
+    let served = loop {
+        if Instant::now() > deadline {
+            let _ = root_proc.kill();
+            let _ = root_proc.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!("the node-self-host crown mint did not serve a 200 within the deadline");
+        }
+        nonce += 1;
+        let (token, pop, body) = mint(&root, nonce);
+        match try_http_post_body_authed(&addr, path, transport_host, &body, &token, nonce, &pop) {
+            Ok(resp) if resp.starts_with("HTTP/1.1 200") => break resp,
+            // A transient pre-serve 503 while `signer` finishes standing up — retry (fresh nonce).
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+
+    // --- (b) NEGATIVE 1: an UNAUTHENTICATED mint (no credential headers, no body) ⇒ 503 (default-deny).
+    let unauth = try_http_post_body(&addr, path, transport_host, "")
+        .expect("issue the unauthenticated crown mint");
+    // --- (b) NEGATIVE 2: a FORGED principal (token signed by a non-trust-root key) ⇒ 503 at the gate.
+    let forger = LocalSigner::generate(TokenAlg::Es256);
+    nonce += 1;
+    let (ftoken, fpop, fbody) = mint(&forger, nonce);
+    let forged =
+        try_http_post_body_authed(&addr, path, transport_host, &fbody, &ftoken, nonce, &fpop)
+            .expect("issue the forged crown mint");
+
+    let _ = root_proc.kill();
+    let _ = root_proc.wait();
+
+    // Extract the minted token from the positive response (the long no-space line after the marker) and
+    // prove it is a REAL trust-root-signed credential (a RESULT), NEVER key material.
+    let minted = served
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() > 40 && !l.contains(' ') && !l.contains(':'))
+        .unwrap_or("");
+    let minted_ok =
+        !minted.is_empty() && verify_credential(minted, &root.public_key(), now).is_ok();
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Assertions AFTER teardown (so a failure never leaks the forked node / tmp dir).
+    assert!(
+        served.contains("authorized mint served"),
+        "an AUTHORIZED crown-jewel mint must SERVE (200), got:\n{served}"
+    );
+    assert!(
+        minted_ok,
+        "the 200 response must carry a MINTED token that verifies against the trust root (a RESULT — \
+         never the signing key; the AuthorityResponse type forecloses key material), got:\n{served}"
+    );
+    assert!(
+        unauth.starts_with("HTTP/1.1 503") && unauth.contains("no end-principal credential"),
+        "an UNAUTHENTICATED crown mint must be REFUSED fail-closed (503, default-deny), got:\n{unauth}"
+    );
+    assert!(
+        forged.starts_with("HTTP/1.1 503") && forged.contains("end-principal verification failed"),
+        "a FORGED principal must be REFUSED at the authorize gate (503), got:\n{forged}"
+    );
+
+    // The marker the CI gate greps — reached ONLY after the node stood up (its boot write-plane
+    // self-validation passed under Landlock, the control plane + crown-mint relay built, and `signer`
+    // unlocked + served the WS-E grammar under its crown-jewel Landlock profile), an AUTHENTICATED,
+    // end-principal-authorized mint RELAYED to the split signer + returned a VERIFIABLE minted token
+    // (no key crossed the link), AND an unauthenticated + a forged mint were both refused fail-closed.
+    println!("PRIVSEP NODE SELF-HOST CROWN-MINT OK");
+}
+
 /// (E) The P5-4 **cross-instance authorize relay** live gate — the DECISIVE proof of the
 /// cross-instance control-plane authz TRUST decision under REAL Landlock. A host test over a socketpair
 /// proves the wire protocol + decision logic; only a forked composition on a real Landlock kernel

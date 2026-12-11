@@ -1119,6 +1119,17 @@ fn install_privsep_instance_profile(
             tracing::debug!(?cache_dir, error = %e, "[privsep] could not pre-create node-own exec cache dir (will stay lexical)");
         }
     }
+    // P5-3-serve crown-mint-relay: a node-self-host CROWN JEWEL that serves the WS-E authority-API
+    // grammar writes its audit sink + reads its revocation feed under `<data_dir>/privsep/` (granted RW
+    // by `build_instance_sandbox_inputs`). Pre-create it BEFORE the ruleset, exactly as `wasmtime-cache`
+    // above, so the RW grant canonicalizes through any symlink (the same gate the grant keys on:
+    // node-self-host + holds a crown jewel). A parking crown jewel never writes there; the dir is harmless.
+    if node_self_host && held_set.iter().any(|a| a.is_crown_jewel()) {
+        let serve_dir = boatramp_server::sandbox::authority_serve_state_dir(&data_dir);
+        if let Err(e) = std::fs::create_dir_all(&serve_dir) {
+            tracing::debug!(?serve_dir, error = %e, "[privsep] could not pre-create crown-jewel authority-serve state dir (will stay lexical)");
+        }
+    }
     // The per-tenant router (`exec.compute`) re-execs THIS binary to fork per-tenant children, so
     // it needs its own executable Landlock read+EXECUTE-pinned — exactly like the root
     // (`sandbox::root_supervisor_policy`). Resolve it the SAME way the root does
@@ -2409,13 +2420,42 @@ fn check_authority_serve_preconditions(config: &ServerConfig) -> Result<(), Stri
 
 /// Whether a PoP / `cnf` verifier is configured for the authority API (wiring-gate precondition 1).
 ///
-/// **This is the sibling AUTHORITY-LAYER's half of the AND-gate** (the `privsep_authority` / `cose`
-/// PoP/`cnf` verifier, out of this agent's Phase-3 lane). No config surface for one exists yet, so it
-/// is structurally `false` and the stand-up gate stays CLOSED even once the per-link PURPOSE marker
-/// (below) is present — exactly the required invariant: the marker ALONE must never make the serve go
-/// live without PoP. The authority layer flips this when its PoP-verifier config lands.
-fn pop_cnf_verifier_configured(_config: &ServerConfig) -> bool {
-    false
+/// **The host-side PoP/`cnf` verifier is now BUILT** ([`ContextVerifier::verify_call`] REQUIRES and
+/// re-verifies a per-call authority-call proof-of-possession against the context token's own `cnf`,
+/// bound to `(op, context token, nonce, request)` — the mechanism that defeats the ACTIVE-principal
+/// new-call forgery the freshness bound + nonce cache alone do not). What this precondition asks is
+/// whether that verifier is CONFIGURED for the composition about to stand up a live crown-jewel serve.
+///
+/// **Phase-5 node-self-host (THIS increment — P5-3-serve crown-mint-relay).** Under
+/// `node_serve = node-self-host` a public trust root (`serve.auth_root_public_key`) builds the
+/// [`ContextVerifier`] wired onto EVERY authenticated surface — the `/api/*` control plane, the whole
+/// `/_node/*` namespace, AND the crown jewel's own WS-E serve ([`run_authority_serve`] builds it from
+/// the SAME [`resolve_trust_root`]). So a node-self-host composition WITH a configured trust root HAS a
+/// PoP/`cnf` verifier, and the crown-jewel mint/sign serve may stand up (AND-gated with the per-link
+/// [`LinkPurpose::AuthorityServe`] marker below — the marker ALONE still never opens it: a node-self-host
+/// composition with no `auth_root_public_key` has no verifier and stays fail-closed). A trust root is
+/// mandatory for a node-self-host mint anyway — the signer's own re-validation needs it — so this flips
+/// on the real signal, not a new config surface.
+///
+/// **The general frontend→signer path stays CLOSED here** (a non-node-self-host composition returns
+/// `false`): that path's dedicated PoP-verifier config surface is the sibling AUTHORITY-LAYER's lane
+/// and this flip is deliberately scoped to the node-self-host composition this increment serves.
+fn pop_cnf_verifier_configured(config: &ServerConfig) -> bool {
+    // Node-self-host ONLY, and ONLY with a PUBLIC trust root configured (`serve.auth_root_public_key` —
+    // the key the crown-jewel WS-E serve + every authenticated surface build their `ContextVerifier`
+    // from to re-validate every call's context + PoP). A missing trust root ⇒ no verifier ⇒ stays
+    // CLOSED (fail-closed). A pure config-surface check (no key parsing — a malformed key fails loud
+    // LATER at `resolve_trust_root`, fail-closed, when the crown jewel actually builds its verifier).
+    let self_host = config
+        .privsep
+        .as_ref()
+        .is_some_and(|p| p.node_serve.is_node_self_host());
+    let trust_root_configured = config
+        .serve
+        .as_ref()
+        .and_then(|s| s.auth_root_public_key.as_ref())
+        .is_some();
+    self_host && trust_root_configured
 }
 
 /// Whether the composition explicitly PURPOSE-marks at least one authority-serve link (wiring-gate
@@ -3804,11 +3844,12 @@ mod instance_serve {
     use boatramp_core::privsep::HostAuthority;
     use boatramp_core::project::ProjectRef;
     use boatramp_server::privsep_authority::{
-        AuthorityAudit, AuthorityContext, AuthorityRateLimiter, AuthorityRegistry, AuthorityServe,
-        CONTROL_MUTATION_POP_OP, ContextVerifier, DEFAULT_CONTEXT_MAX_AGE_SECS,
-        DEFAULT_LINK_READ_DEADLINE, DEFAULT_MAX_IN_FLIGHT, DurableAudit, FileRevocationList,
-        PreVerifyThrottle, ReplayCache, ReplayDecision, RevocationCheck, SealerHandler,
-        SignerHandler, SourceBucketThrottle, TokenBucketLimiter, control_mutation_pop_bytes,
+        AuthorityAudit, AuthorityCall, AuthorityContext, AuthorityRateLimiter, AuthorityRegistry,
+        AuthorityResponse, AuthorityServe, CONTROL_MUTATION_POP_OP, ContextVerifier,
+        DEFAULT_CONTEXT_MAX_AGE_SECS, DEFAULT_LINK_READ_DEADLINE, DEFAULT_MAX_IN_FLIGHT,
+        DurableAudit, FileRevocationList, PreVerifyThrottle, ReplayCache, ReplayDecision,
+        RevocationCheck, SealerHandler, SignerHandler, SourceBucketThrottle, TokenBucketLimiter,
+        control_mutation_pop_bytes,
     };
     use boatramp_server::privsep_link::LinkEndpoint;
     use boatramp_server::privsep_tenant::{
@@ -4376,9 +4417,12 @@ mod instance_serve {
         // closed if the path is not writable (an audit the caller could evade is not an audit).
         let audit: Arc<dyn AuthorityAudit> = {
             let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-            let path = super::normalized_data_dir(config, &cwd)
-                .join("privsep")
-                .join("authority-audit.jsonl");
+            // The SAME subtree `build_instance_sandbox_inputs` grants this crown jewel RW (the shared
+            // `authority_serve_state_dir` helper — so the grant + the runtime path cannot drift).
+            let path = boatramp_server::sandbox::authority_serve_state_dir(
+                &super::normalized_data_dir(config, &cwd),
+            )
+            .join("authority-audit.jsonl");
             Arc::new(DurableAudit::open(&path).map_err(|e| {
                 format!("opening the durable authority audit sink at {path:?}: {e}")
             })?)
@@ -4398,9 +4442,10 @@ mod instance_serve {
         // Phase-1 residual (no feed) can drop a `NoRevocation`; the default wiring is the file feed.
         let revocation: Arc<dyn RevocationCheck> = {
             let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-            let path = super::normalized_data_dir(config, &cwd)
-                .join("privsep")
-                .join("revoked.json");
+            let path = boatramp_server::sandbox::authority_serve_state_dir(
+                &super::normalized_data_dir(config, &cwd),
+            )
+            .join("revoked.json");
             Arc::new(FileRevocationList::at(path))
         };
         tracing::info!(
@@ -4675,13 +4720,28 @@ mod instance_serve {
         } else {
             BTreeMap::new()
         };
+        // P5-3-serve crown-mint-relay: the OUTBOUND crown-jewel-endpoint MAP — per crown-jewel authority
+        // (`token.signer` + any future group-A signer) the link that PROVABLY terminates at THAT crown
+        // jewel's WS-E `serve_authority` grammar endpoint on a SPLIT holder (the SAME
+        // `derive_node_authority_serve_endpoints` the router routes `RelayCrownJewel` on, so route↔client
+        // cannot diverge). EVERY such link is a DEDICATED relay link — excluded from the client-splice
+        // below and given its OWN relay client — so a served control-plane MINT drives the crown jewel
+        // over its OWN verified link, NEVER the client-splice. A crown-jewel authority-serve link is
+        // purpose-marked `AuthorityServe` (never `BackendDataPlaneServe`/`ControlAuthorizeServe`), so it
+        // is DISJOINT from the control-authorize + data-plane links above (no fd double-adopt).
+        let crown_mint_links: BTreeMap<HostAuthority, String> = if self_host {
+            super::derive_node_authority_serve_endpoints(config, label)
+        } else {
+            BTreeMap::new()
+        };
         // The INBOUND client-splice link = the first root-wired link that is NEITHER the
-        // control-authorize relay link NOR any data-plane-serve relay link (a self-host backend RECEIVES
-        // client fds over the splice and RELAYS authorize / data-plane ops over the dedicated links).
-        // Deterministic (`links` is a `BTreeMap`).
+        // control-authorize relay link NOR any data-plane-serve relay link NOR any crown-mint relay link
+        // (a self-host backend RECEIVES client fds over the splice and RELAYS authorize / data-plane /
+        // mint ops over the dedicated links). Deterministic (`links` is a `BTreeMap`).
         let is_dedicated_relay_link = |name: &str| -> bool {
             Some(name) == control_link_name.as_deref()
                 || backend_dataplane_links.values().any(|l| l == name)
+                || crown_mint_links.values().any(|l| l == name)
         };
         let (link_name, link_fd) = {
             let (name, fd) = fds
@@ -4731,8 +4791,35 @@ mod instance_serve {
             }
             by_authority
         };
+        // Build the CROWN-MINT relay CLIENT MAP from the OUTBOUND crown-jewel-endpoint map, the SAME
+        // shape as `backend_relays`: ONE client per DISTINCT crown link (a crown instance may hold
+        // several crown jewels reached over ONE authority-serve link — adopt each link fd EXACTLY ONCE),
+        // then map EACH crown authority to the client for ITS link. L4 forward obligation: the router's
+        // per-authority `RelayCrownJewel` routing and the per-authority client are built from ONE
+        // derivation (`derive_node_authority_serve_endpoints`), so a route can never name a crown link
+        // this relayer built no client for. An fd-map drift (a designated link with no root-wired fd) is
+        // skipped → that crown authority gets no client → the handler refuses the mint fail-closed.
+        let crown_mint_relays: BTreeMap<HostAuthority, CrownMintClient> = {
+            let mut by_authority: BTreeMap<HostAuthority, CrownMintClient> = BTreeMap::new();
+            let mut client_by_link: BTreeMap<String, CrownMintClient> = BTreeMap::new();
+            for (&authority, link_name) in &crown_mint_links {
+                let Some(&fd) = fds.links.get(link_name) else {
+                    continue;
+                };
+                let client = client_by_link.entry(link_name.clone()).or_insert_with(|| {
+                    // SAFETY: `fd` is a distinct root-dup'd link fd named in the fd map; adopted ONCE per
+                    // DISTINCT crown link (the entry guard dedupes), and never the splice /
+                    // control-authorize / data-plane fd (a crown link is `AuthorityServe`-purpose-marked,
+                    // disjoint from those).
+                    let ep = unsafe { LinkEndpoint::from_inherited_fd(fd) };
+                    CrownMintClient::new(link_name.clone(), ep)
+                });
+                by_authority.insert(authority, client.clone());
+            }
+            by_authority
+        };
         // SAFETY: `link_fd` is the fd the root dup'd into this child + named in the fd map (the splice,
-        // distinct from the control-authorize fd adopted above).
+        // distinct from the control-authorize / data-plane / crown-mint fds adopted above).
         let link = unsafe { LinkEndpoint::from_inherited_fd(link_fd) };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -4749,6 +4836,7 @@ mod instance_serve {
                     config,
                     control_relay,
                     backend_relays,
+                    crown_mint_relays,
                 )
                 .await?;
                 tracing::info!(
@@ -5647,6 +5735,7 @@ mod instance_serve {
         config: &ServerConfig,
         control_relay: Option<ControlAuthorizeClient>,
         backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
+        crown_mint_relays: BTreeMap<HostAuthority, CrownMintClient>,
     ) -> Result<BackendHandler, String> {
         let reachable = super::derive_node_reachability(config, label);
         let authority_serve = super::derive_node_authority_serve_endpoints(config, label);
@@ -5855,6 +5944,7 @@ mod instance_serve {
 
         let handler = NodeServeHandler::new(router, data_plane, control, control_relay)
             .with_backend_relays(backend_relays)
+            .with_crown_mint_relays(crown_mint_relays)
             .with_local_data_plane(local_data_plane);
         #[cfg(feature = "handlers")]
         let handler = handler.with_node_fn_engine(node_fn_engine);
@@ -6592,6 +6682,79 @@ mod instance_serve {
             })
             .await
             .map_err(|e| format!("control-authorize relay task join: {e}"))?
+        }
+    }
+
+    // =====================================================================================
+    // P5-3-serve crown-mint-relay: the CROWN-JEWEL mint/sign relay CLIENT (group A). The
+    // control-plane MINT/SIGN sub-op a served `/api/*` mutation drives (e.g. `POST /api/tokens`),
+    // relayed over the INFO-1-verified `RelayCrownJewel` grammar endpoint to the `token.signer`.
+    // =====================================================================================
+
+    /// The RELAY CLIENT a serving control-plane instance uses to DRIVE a crown-jewel MINT/SIGN over its
+    /// INFO-1-verified `RelayCrownJewel` grammar endpoint (P5-3-serve — the group-A analog of
+    /// [`ControlAuthorizeClient`]; it mints a control-plane token/signature the way the authorize client
+    /// relays a `rights_for` decision). It forwards the ORIGINATING end principal's OWN signed WS-E
+    /// [`AuthorityCall`] VERBATIM (the frontend/relayer holds neither the issuer key nor the holder key,
+    /// so it can neither mint the context nor sign the per-call PoP — exactly the [`AuthorityLink`]
+    /// relay discipline) and receives a bounded [`AuthorityResponse`]. **No key material ever crosses
+    /// the link: the [`AuthorityResponse`] type admits NO key-bearing variant (the compile tripwire);
+    /// the reply is a minted token / a refusal, never the signing key.** Cheaply cloneable (the link is
+    /// `Arc`-shared) so it is cloned into each connection task; the `Mutex` serializes the
+    /// request/response pairs over the one link so concurrent relays cannot interleave frames.
+    #[derive(Clone)]
+    pub(super) struct CrownMintClient {
+        /// The name of the crown-jewel authority-serve link this client relays over (matched against the
+        /// router's [`NodeRoute::RelayCrownJewel`] link so the handler relays over the RIGHT link — the
+        /// SAME [`super::derive_node_authority_serve_endpoints`] derivation the router routes on, so the
+        /// routed link and the matched client's link cannot diverge).
+        link_name: String,
+        link: Arc<std::sync::Mutex<LinkEndpoint>>,
+    }
+
+    impl CrownMintClient {
+        pub(super) fn new(link_name: String, link: LinkEndpoint) -> Self {
+            Self {
+                link_name,
+                link: Arc::new(std::sync::Mutex::new(link)),
+            }
+        }
+
+        /// The crown-jewel authority-serve link name this client relays over.
+        pub(super) fn link_name(&self) -> &str {
+            &self.link_name
+        }
+
+        /// Relay ONE already-signed WS-E [`AuthorityCall`] to the crown jewel and return its typed
+        /// reply. The `call` carries the ORIGINATING client's re-validated end-principal CONTEXT + its
+        /// OWN per-call PoP (bound to the WS-E mint/sign request) — this client NEVER mints the context
+        /// or the PoP (it holds neither key); it forwards the client's signed call VERBATIM, and the
+        /// crown jewel re-validates it AT THE SIGNER ([`AuthorityServe`]'s `verify_call` + anti-replay +
+        /// revocation + the handler's scope/subset check) before minting. The link I/O is BLOCKING (so
+        /// it runs on a `spawn_blocking` thread); the bounded read deadline turns a dead/stalled signer
+        /// into a fail-closed `Err` rather than a hang. A transport / codec failure is an `Err` (⇒ the
+        /// caller fails the mutation closed); an authorization refusal rides back as
+        /// `Ok(`[`AuthorityResponse::Refused`]`)`.
+        pub(super) async fn mint(&self, call: AuthorityCall) -> Result<AuthorityResponse, String> {
+            let link = Arc::clone(&self.link);
+            let link_name = self.link_name.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = link
+                    .lock()
+                    .map_err(|_| "crown-mint link mutex poisoned".to_string())?;
+                let bytes = serde_json::to_vec(&call)
+                    .map_err(|e| format!("encoding the crown-jewel mint call: {e}"))?;
+                guard
+                    .send_frame(&bytes)
+                    .map_err(|e| format!("relaying the mint call over {link_name:?}: {e}"))?;
+                let reply = guard
+                    .recv_frame_within(DEFAULT_LINK_READ_DEADLINE)
+                    .map_err(|e| format!("reading the mint reply over {link_name:?}: {e}"))?;
+                serde_json::from_slice::<AuthorityResponse>(&reply)
+                    .map_err(|e| format!("decoding the mint reply: {e}"))
+            })
+            .await
+            .map_err(|e| format!("crown-mint relay task join: {e}"))?
         }
     }
 
@@ -7950,6 +8113,19 @@ mod instance_serve {
         /// relayer NEVER holds the served backend in-process — the mediated-link invariant). Several
         /// authorities served by ONE holder over ONE link share ONE client (cheaply `Clone`d).
         backend_relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
+        /// The P5-3-serve crown-jewel MINT/SIGN relay CLIENT MAP — one entry PER crown-jewel authority
+        /// (`token.signer` and any future group-A signer) this control-plane instance is wired to over
+        /// that authority's INFO-1-verified WS-E `serve_authority` grammar endpoint
+        /// ([`derive_node_authority_serve_endpoints`] — the SAME derivation
+        /// [`NodeServeRouter::authority_serve`] routes on, so the route's [`NodeRoute::RelayCrownJewel`]
+        /// link and the matched client's link cannot diverge). A served control-plane mutation whose
+        /// crown-jewel `mint`/`sign` sub-op routes to [`NodeRoute::RelayCrownJewel`] is driven over the
+        /// client FOR THAT AUTHORITY (whose `link_name` MUST match the routed link); a MISSING client for
+        /// the authority / a link mismatch / a non-crown route all fail the request closed (the serving
+        /// instance NEVER mints in-process — the crown jewel is a SEPARATE instance reached only over the
+        /// verified grammar; no key crosses the link). Several crown authorities served by ONE crown
+        /// instance over ONE link share ONE client (cheaply `Clone`d).
+        crown_mint_relays: BTreeMap<HostAuthority, CrownMintClient>,
         /// The Phase-5 SERVED guest DATA-PLANE composite server for the backends THIS instance HOLDS —
         /// `Some` iff a data-holder (built at stand-up by [`build_self_host_backend_handler`] for each
         /// held served backend: `backend.sql`/`backend.blob`/`backend.messaging`). A served data-plane
@@ -7984,6 +8160,7 @@ mod instance_serve {
                 #[cfg(feature = "handlers")]
                 node_fn_engine: None,
                 backend_relays: BTreeMap::new(),
+                crown_mint_relays: BTreeMap::new(),
                 local_data_plane: None,
             }
         }
@@ -8010,6 +8187,20 @@ mod instance_serve {
             relays: BTreeMap<HostAuthority, BackendDataPlaneClient>,
         ) -> Self {
             self.backend_relays = relays;
+            self
+        }
+
+        /// Attach the P5-3-serve crown-jewel MINT/SIGN relay client MAP (one entry per crown-jewel
+        /// authority this instance is wired to over its verified WS-E `serve_authority` grammar
+        /// endpoint). A served control-plane mutation whose crown-jewel `mint`/`sign` sub-op routes to
+        /// [`NodeRoute::RelayCrownJewel`] then drives the mint over the client FOR ITS AUTHORITY; absent
+        /// for that authority (or a routed-link mismatch), the mutation fails closed (never a local mint).
+        #[must_use]
+        pub(super) fn with_crown_mint_relays(
+            mut self,
+            relays: BTreeMap<HostAuthority, CrownMintClient>,
+        ) -> Self {
+            self.crown_mint_relays = relays;
             self
         }
 
@@ -8040,7 +8231,7 @@ mod instance_serve {
             match plan {
                 RequestPlan::Read(surface) => self.serve_read(surface, host).await,
                 RequestPlan::ControlMutation(mutation) => {
-                    self.serve_control_mutation(mutation, host, credential)
+                    self.serve_control_mutation(mutation, host, credential, body)
                         .await
                 }
                 RequestPlan::NodeFunction(surface) => {
@@ -8548,10 +8739,14 @@ mod instance_serve {
         ///    (`backend.kv`), and any crown-jewel `mint` sub-op. ANY sub-op routing to `Refuse` fails the
         ///    WHOLE request closed (never a partial serve of the held half). A crown-jewel `mint` sub-op is
         ///    only ever `RelayCrownJewel` over an INFO-1-verified grammar endpoint (see
-        ///    [`NodeServeRouter::route`]); this cut does NOT yet drive the relay (the P5-4 relay client), so
-        ///    a mint op fails closed — but SOUNDLY (the destination is proven a `serve_authority` endpoint
-        ///    or refused). A cross-instance `authorize`/`write` relay is likewise P5-4 — this cut serves
-        ///    only a fully-LOCAL deploy/routing mutation.
+        ///    [`NodeServeRouter::route`]), and is now DRIVEN (P5-3-serve crown-mint-relay) by
+        ///    [`serve_crown_mint`](Self::serve_crown_mint) — a DEDICATED path (a crown-jewel mint has no
+        ///    `backend.kv` write; the minted token/signature IS the result) that re-validates the
+        ///    end-principal at the authorize gate (local or relayed, `Tokens·Admin`) and relays the
+        ///    client's OWN signed WS-E `AuthorityCall` to the crown jewel, which re-validates it AT THE
+        ///    SIGNER and mints (no key crosses the link). The `authorize`/`write` of a non-mint mutation
+        ///    is handled below: `authorize` either LOCAL or over the P5-4 relay; the `write` must be held
+        ///    LOCALLY.
         /// 2. **End-principal verification, DEFAULT-DENY (requirement #1).** The mutation serves ONLY after
         ///    the inbound principal is re-validated via [`ContextVerifier::verify_context_and_pop`]
         ///    (`cose::verify` the role-bearer, alg-pinned to the public trust root, + the tightened
@@ -8573,6 +8768,7 @@ mod instance_serve {
             mutation: ControlMutation,
             host: String,
             credential: Option<ControlMutationCredential>,
+            body: Option<Vec<u8>>,
         ) -> boatramp_http::Response {
             let ControlMutation {
                 authorize,
@@ -8612,18 +8808,26 @@ mod instance_serve {
                 }
             }
 
-            // (1b) The crown-jewel `mint`/`sign` relay CLIENT is the remaining P5-4 work — this cut
-            // DRIVES the `control.admin-api` authorize relay (below) but keeps mint/sign fail-closed.
-            // SOUNDLY: the crown relay route is INFO-1-verified (`RelayCrownJewel` over a verified
-            // serve_authority grammar endpoint), we simply do not yet drive the mint/sign `AuthorityCall`
-            // (its originating-client WS-E PoP half is the cross-repo guest-SDK follow-on).
-            if mint_route.is_some() {
-                return fail_closed_response(
-                    "control-plane mint/sign op refused: the crown-jewel relay (a verified \
-                     serve_authority grammar endpoint — INFO-1) is routable, but DRIVING the mint/sign \
-                     relay (the control.admin-api→crown-jewel AuthorityCall, with the end-principal \
-                     context + PoP on every mint/sign) is the remaining P5-4 work — fail-closed this cut",
-                );
+            // (1b) CROWN-JEWEL MINT/SIGN (P5-3-serve crown-mint-relay): a `mint`/`sign` sub-op is served
+            // by DRIVING the WS-E `AuthorityCall` relay to the crown jewel (the `token.signer`) over the
+            // INFO-1-verified `RelayCrownJewel` grammar endpoint. This is a DEDICATED path: a crown-jewel
+            // mint has NO `backend.kv` write (the minted token/signature IS the result — `CrownMint`'s
+            // `apply_control_op` errors, its `required_right` is the control-plane authorize gate only),
+            // so it NEVER falls through to the `backend.kv` write path below. The `mint` sub-op was
+            // already INFO-2-routed above (a `Refuse` already failed the whole request closed), so a
+            // present `mint_route` here is a sound `RelayCrownJewel` over a verified endpoint.
+            if let Some((mint_authority, mint_decision)) = mint_route {
+                return self
+                    .serve_crown_mint(
+                        mint_authority,
+                        &mint_decision,
+                        &authorize_route,
+                        &op,
+                        host,
+                        credential,
+                        body,
+                    )
+                    .await;
             }
             // The `backend.kv` WRITE must be held LOCALLY (this instance IS the control-plane store
             // owner + its single writer). A cross-instance data-write relay is separate P5-4 work.
@@ -8723,6 +8927,237 @@ mod instance_serve {
                     fail_closed_response(&format!(
                         "control-plane mutation refused: the authorized control-plane write failed \
                          ({why})"
+                    ))
+                }
+            }
+        }
+
+        /// Serve a CROWN-JEWEL MINT/SIGN control-plane mutation (P5-3-serve crown-mint-relay — design §2
+        /// P5-3 "the group-A crown-jewel relay: verified context + PoP on every mint/sign"). A mint op
+        /// (e.g. `POST /api/tokens`) carries NO `backend.kv` write (the minted token/signature IS the
+        /// result), so it is served on a DEDICATED path that never touches the write plane. The fail-
+        /// closed chain, every link of which a Security reviewer checks (crown jewel — strict):
+        ///
+        /// 1. **Crown reach only over the verified grammar (INFO-1).** The `mint` sub-op must route to
+        ///    [`NodeRoute::RelayCrownJewel`] over a link that PROVABLY terminates at the crown jewel's
+        ///    WS-E `serve_authority` grammar endpoint ([`NodeServeRouter::route`] consults the INFO-1
+        ///    `authority_serve` map, NEVER a raw splice). A non-`RelayCrownJewel` decision fails closed
+        ///    (defensive — a crown jewel is NEVER co-resident with the control plane, so `Local` is
+        ///    impossible, and `Refuse` was already caught in [`serve_control_mutation`]'s INFO-2 loop).
+        /// 2. **End-principal credential REQUIRED (default-deny).** A mutation with no bearer + nonce +
+        ///    PoP ⇒ 503 before any work (a frontend RCE cannot mint by naming a host).
+        /// 3. **The op maps to a required control-plane `Right`** (`CrownMint` ⇒ `Tokens·Admin`; else
+        ///    default-deny 503).
+        /// 4. **AUTHORIZE the end principal at the serving instance, re-validated EVERY call** — reusing
+        ///    the increment-2 primitives ([`authorize_local`](Self::authorize_local) when this instance
+        ///    HOLDS `control.admin-api`, else [`authorize_relayed`](Self::authorize_relayed) over the
+        ///    P5-4 control-authorize relay): `cose::verify` the context + the per-call PoP (bound to
+        ///    `(op, method, path, host)`) + the tightened freshness bound + holder-binding + anti-replay +
+        ///    token-revocation + a `rights_for` DEFAULT-DENY decision requiring `Tokens·Admin`. This is
+        ///    the load-bearing guard that a compromised frontend/relayer cannot mint by ASSERTING an
+        ///    authority it cannot prove — NEVER a relay-forwarded assertion. Any failure ⇒ 503 BEFORE the
+        ///    crown jewel is reached.
+        /// 5. **Obtain the ORIGINATING client's OWN signed WS-E [`AuthorityCall`]** from the request body
+        ///    (the client signs the WS-E mint/sign request PoP with its holder (`cnf`) key — the key the
+        ///    frontend does NOT hold; **producing it through the guest SDK is the cross-repo follow-on**,
+        ///    and the in-repo live gate produces it with the `boatramp-core::cose` mint primitives). The
+        ///    serving instance NEVER mints the context or the PoP (it holds neither key) — it forwards the
+        ///    client's signed call. An absent / malformed body ⇒ 503.
+        /// 6. **STRUCTURAL BINDING (no asserted authority).** The forwarded call's `context.token` MUST
+        ///    equal the RE-VALIDATED authorize-gate bearer (`cred.token`) — so the principal the signer
+        ///    will re-validate is EXACTLY the one the authorize gate authorized, never a foreign
+        ///    principal a compromised frontend paired in (and the WS-E PoP must verify against THAT
+        ///    token's own `cnf` at the signer anyway, so a swapped-principal call is refused at the
+        ///    signer too). The request MUST require exactly the routed crown authority
+        ///    (`request.required_authority() == Some(mint_authority)` — a `MintToken` for a `token.signer`
+        ///    endpoint, never some other crown op). Either mismatch ⇒ 503.
+        /// 7. **DRIVE the relay; the crown jewel re-validates AT THE SIGNER and mints.** Relay over the
+        ///    [`CrownMintClient`] FOR the routed authority (whose `link_name` MUST match the routed link —
+        ///    the SAME derivation the router routes on, so no divergence). The crown jewel's
+        ///    [`AuthorityServe`] loop re-validates the WS-E context + per-call PoP + anti-replay +
+        ///    revocation AND the handler's OWN subset check (the minted roles ⊆ the re-validated
+        ///    principal's roles) before minting. **The reply carries NO key material — the
+        ///    [`AuthorityResponse`] type admits no key-bearing variant (the compile tripwire); a
+        ///    `Minted` reply is the token, a `Refused` a non-secret reason.** A missing relay client / a
+        ///    link mismatch / a transport failure / a non-`Minted` reply all fail the mutation closed.
+        #[allow(clippy::too_many_arguments)]
+        async fn serve_crown_mint(
+            &self,
+            mint_authority: HostAuthority,
+            mint_route: &NodeRoute,
+            authorize_route: &NodeRoute,
+            op: &ControlOp,
+            host: String,
+            credential: Option<ControlMutationCredential>,
+            body: Option<Vec<u8>>,
+        ) -> boatramp_http::Response {
+            // (1) Crown reach ONLY over the INFO-1-verified grammar endpoint (a crown jewel is never held
+            // locally by a control-plane instance — crown-jewel-exclusion — so `Local` is impossible, and
+            // a `Refuse` was already caught; a non-`RelayCrownJewel` decision here is a defensive 503).
+            let NodeRoute::RelayCrownJewel { link, .. } = mint_route else {
+                tracing::warn!(%host, route = ?mint_route, "[privsep] node-self-host crown mint REFUSED: the mint sub-op did not route to a verified crown grammar endpoint (fail-closed)");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: the crown-jewel sub-op is not reachable over a \
+                     verified serve_authority grammar endpoint (INFO-1) — fail-closed (no local mint by a \
+                     non-signer instance)",
+                );
+            };
+
+            // (2) DEFAULT-DENY: a mint MUST present an end-principal credential (bearer + nonce + PoP).
+            let Some(cred) = credential else {
+                tracing::warn!(%host, "[privsep] node-self-host crown mint REFUSED: no end-principal credential relayed (default-deny)");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: no end-principal credential relayed (a bearer \
+                     context token, a per-call nonce, and a proof-of-possession are REQUIRED — \
+                     default-deny)",
+                );
+            };
+
+            // (3) The op must map to a served control-plane Right (a mint is `Tokens·Admin`, the monolith
+            // `/api/tokens` gate); an unmapped op is default-deny (never guessed into a mint).
+            let Some(required_right) = op.required_right() else {
+                tracing::warn!(%host, op = ?op, "[privsep] node-self-host crown mint REFUSED: unmapped/unsupported mint op (default-deny)");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: the request path is not a recognized, served \
+                     mint/sign operation (default-deny)",
+                );
+            };
+
+            // (4) AUTHORIZE the end principal at the serving instance (reuse the increment-2 re-validation
+            // — NEVER a relay-forwarded assertion). LOCAL when this instance HOLDS `control.admin-api`,
+            // else over the P5-4 control-authorize relay. Either branch re-validates the context + PoP +
+            // anti-replay + revocation + the `rights_for(Tokens·Admin)` decision; any failure fails the
+            // WHOLE mint closed BEFORE the crown jewel is reached.
+            let principal_label = match authorize_route {
+                NodeRoute::Local(_) => {
+                    match self
+                        .authorize_local(&cred, &host, &required_right, "control-plane mint/sign")
+                        .await
+                    {
+                        Ok(label) => label,
+                        Err(resp) => return resp,
+                    }
+                }
+                NodeRoute::RelayControlAuthority {
+                    link: authz_link, ..
+                } => match self.authorize_relayed(&cred, &host, authz_link).await {
+                    Ok(label) => label,
+                    Err(resp) => return resp,
+                },
+                other => {
+                    tracing::warn!(%host, route = ?other, "[privsep] node-self-host crown mint REFUSED: the authorize sub-op routed to an unexpected decision (fail-closed)");
+                    return fail_closed_response(
+                        "control-plane mint/sign op refused: the control.admin-api authorize sub-op is \
+                         neither held locally nor reachable over a verified control-authorize grammar \
+                         endpoint — fail-closed",
+                    );
+                }
+            };
+
+            // (5) Obtain the ORIGINATING client's OWN signed WS-E `AuthorityCall` from the request body.
+            // The serving instance NEVER mints the context or the per-call PoP (it holds neither the
+            // issuer key nor the holder key) — it forwards the client's signed call VERBATIM. Producing
+            // the WS-E mint-request PoP through the guest SDK is the cross-repo follow-on; absent (the
+            // common case today) ⇒ fail-closed.
+            let Some(raw) = body.filter(|b| !b.is_empty()) else {
+                tracing::warn!(%host, principal = %principal_label, "[privsep] node-self-host crown mint REFUSED: no WS-E mint call relayed in the request body (the guest-SDK mint-request PoP is the cross-repo follow-on) — fail-closed");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: no crown-jewel mint call relayed (the request \
+                     body must carry the originating client's own signed WS-E AuthorityCall — its \
+                     mint-request proof-of-possession, signed with the client's holder key; producing it \
+                     through the guest SDK is the cross-repo follow-on) — fail-closed",
+                );
+            };
+            let call: AuthorityCall = match serde_json::from_slice(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(%host, principal = %principal_label, error = %e, "[privsep] node-self-host crown mint REFUSED: malformed WS-E mint call in the request body (fail-closed)");
+                    return fail_closed_response(
+                        "control-plane mint/sign op refused: the relayed crown-jewel mint call is \
+                         malformed (expected the originating client's signed WS-E AuthorityCall) — \
+                         fail-closed",
+                    );
+                }
+            };
+
+            // (6) STRUCTURAL BINDING — no asserted authority. The forwarded call's context MUST be the
+            // SAME re-validated end-principal bearer the authorize gate validated (so the principal the
+            // signer re-validates is EXACTLY the authorized one, never a foreign principal a compromised
+            // frontend paired in — the signer would reject a PoP that does not match THIS token's `cnf`
+            // anyway, but we refuse the cross-pairing here, before reaching the crown jewel). And the
+            // request MUST require exactly the routed crown authority (a `MintToken` for a `token.signer`).
+            if call.context.token != cred.token {
+                tracing::warn!(%host, principal = %principal_label, "[privsep] node-self-host crown mint REFUSED: the relayed mint call's context is not the re-validated end-principal bearer (cross-pairing) — fail-closed");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: the relayed crown-jewel mint call's context \
+                     token does not match the re-validated end-principal credential — a mint call may \
+                     only be driven for the SAME principal the authorize gate validated (fail-closed)",
+                );
+            }
+            if call.request.required_authority() != Some(mint_authority) {
+                tracing::warn!(%host, principal = %principal_label, requested = ?call.request.required_authority(), routed = %mint_authority.tag(), "[privsep] node-self-host crown mint REFUSED: the relayed mint request does not require the routed crown authority (fail-closed)");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: the relayed crown-jewel request does not require \
+                     the routed crown authority (a POST /api/tokens mint must be a token.signer MintToken) \
+                     — fail-closed",
+                );
+            }
+
+            // (7) DRIVE the relay over the client FOR the routed authority (whose link MUST match the
+            // routed link — the SAME `derive_node_authority_serve_endpoints` the router routes on, so a
+            // route can never name a link this instance built no client for). The crown jewel re-validates
+            // the WS-E context + per-call PoP + anti-replay + revocation AND its OWN subset check AT THE
+            // SIGNER, then mints. No key crosses the link (the `AuthorityResponse` type-foreclosure).
+            let Some(relay) = self
+                .crown_mint_relays
+                .get(&mint_authority)
+                .filter(|r| r.link_name() == link)
+            else {
+                tracing::warn!(%host, principal = %principal_label, %link, authority = %mint_authority.tag(), "[privsep] node-self-host crown mint REFUSED: no crown-mint relay client for the routed grammar-endpoint link (fail-closed)");
+                return fail_closed_response(
+                    "control-plane mint/sign op refused: the mint sub-op routes to a crown-jewel grammar \
+                     endpoint but this instance has no relay client wired to that link — fail-closed",
+                );
+            };
+            match relay.mint(call).await {
+                Ok(AuthorityResponse::Minted { token }) => {
+                    tracing::info!(
+                        %host, principal = %principal_label, authority = %mint_authority.tag(),
+                        "[privsep] node-self-host crown mint SERVED: an authorized control-plane mint \
+                         relayed to the crown jewel + returned a minted token (no key — the \
+                         AuthorityResponse type forecloses key material)"
+                    );
+                    boatramp_http::response(
+                        200,
+                        format!(
+                            "boatramp privsep node-self-host control plane: authorized mint served \
+                             (token.signer)\n{token}\n"
+                        )
+                        .into_bytes(),
+                    )
+                }
+                Ok(AuthorityResponse::Refused { reason }) => {
+                    tracing::warn!(%host, principal = %principal_label, %reason, "[privsep] node-self-host crown mint REFUSED: the crown jewel refused the mint fail-closed");
+                    fail_closed_response(&format!(
+                        "control-plane mint/sign op refused: the crown jewel refused the mint ({reason})"
+                    ))
+                }
+                Ok(_other) => {
+                    // A reply for a MintToken is ONLY `Minted`/`Refused`; any other variant is a protocol
+                    // surprise — refuse fail-closed. CRUCIALLY, NO `AuthorityResponse` variant carries key
+                    // material (the type-level exfiltration foreclosure), so even an unexpected reply can
+                    // never leak the signing key; we simply never serve it.
+                    tracing::warn!(%host, principal = %principal_label, "[privsep] node-self-host crown mint REFUSED: the crown jewel returned an unexpected (non-mint) reply variant — fail-closed (no key can cross: the AuthorityResponse type forecloses it)");
+                    fail_closed_response(
+                        "control-plane mint/sign op refused: the crown jewel returned an unexpected reply \
+                         to the mint request — fail-closed",
+                    )
+                }
+                Err(why) => {
+                    tracing::warn!(%host, principal = %principal_label, reason = %why, "[privsep] node-self-host crown mint REFUSED: the crown-mint relay failed (unreachable/unresponsive signer / transport) — fail-closed");
+                    fail_closed_response(&format!(
+                        "control-plane mint/sign op refused: the crown-jewel mint relay failed (an \
+                         unreachable or unresponsive token.signer — fail-closed): {why}"
                     ))
                 }
             }
@@ -9077,6 +9512,14 @@ mod instance_serve {
             let is_mutation = matches!(&plan, RequestPlan::ControlMutation(_));
             let is_data_plane = matches!(&plan, RequestPlan::BackendDataPlane(_));
             let is_node_function = matches!(&plan, RequestPlan::NodeFunction(_));
+            // A CROWN-JEWEL MINT/SIGN mutation (`POST /api/tokens`) carries the ORIGINATING client's OWN
+            // signed WS-E `AuthorityCall` (its mint-request PoP) in the BODY — the serving instance
+            // forwards it to the crown jewel ([`serve_crown_mint`]). Only the mint shape needs the body;
+            // a routing/revoke mutation does not, so we do not collect it for those.
+            let is_crown_mint = matches!(
+                &plan,
+                RequestPlan::ControlMutation(m) if matches!(m.op, ControlOp::CrownMint)
+            );
             // The end-principal credential gates EVERY AUTHENTICATED surface (design §4 item 6): an
             // `/api/*` control mutation AND the whole `/_node/*` namespace — the served data plane
             // (`/_node/sql/`) and the node-own functions (`/_node/fn/`). Extract it SYNCHRONOUSLY here
@@ -9087,9 +9530,10 @@ mod instance_serve {
             } else {
                 None
             };
-            // A SERVED SQL data-plane op carries its statement in the BODY (collected async). `Parts` is
+            // A SERVED SQL data-plane op carries its statement in the BODY, and a crown-jewel MINT carries
+            // the client's signed WS-E `AuthorityCall` in the BODY (both collected async). `Parts` is
             // `Send`, so splitting the request and awaiting the body holds no `&Request` across the await.
-            let body = if is_data_plane {
+            let body = if is_data_plane || is_crown_mint {
                 let (_parts, body) = req.into_parts();
                 body.collect().await.ok().map(|b| b.to_vec())
             } else {
@@ -9770,7 +10214,16 @@ mod instance_serve {
                 // Token revocation is a NODE-GLOBAL admin op (no per-project target) — matches the
                 // monolith's `/api/tokens/*` gate (`Resource::Tokens`, `None`, `Action::Admin`).
                 Self::TokenRevoke { .. } => Some(Right::new(Resource::Tokens, None, Action::Admin)),
-                Self::CrownMint | Self::Unsupported => None,
+                // A crown-jewel MINT (`POST /api/tokens`) is ALSO gated NODE-GLOBAL `Tokens·Admin` — the
+                // SAME right the monolith's `/api/tokens` POST requires (`Right::required` yields
+                // `Resource::Tokens`, `None`, `Action::Admin`). This is the control-plane authorize gate
+                // the serving instance re-validates the end principal against ([`authorize_local`] /
+                // [`authorize_relayed`]) BEFORE driving the mint relay, so a frontend RCE cannot mint by
+                // asserting an authority it cannot prove — ORTHOGONAL to (and layered with) the signer's
+                // OWN subset check (the minted roles ⊆ the re-validated principal's roles, enforced at the
+                // crown jewel). A per-tenant `Site·*` token is DENIED here, exactly as for a revoke.
+                Self::CrownMint => Some(Right::new(Resource::Tokens, None, Action::Admin)),
+                Self::Unsupported => None,
             }
         }
     }
@@ -14400,12 +14853,19 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             }),
             ..Default::default()
         };
-        build_self_host_backend_handler("core", &gate, &cfg_a, None, BTreeMap::new())
-            .await
-            .expect(
-                "a trio-holder with NO serve.auth_root_public_key must STAND UP (read plane only, no \
-                 local data plane) — NEVER fail closed merely for holding the backends",
-            );
+        build_self_host_backend_handler(
+            "core",
+            &gate,
+            &cfg_a,
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect(
+            "a trio-holder with NO serve.auth_root_public_key must STAND UP (read plane only, no \
+             local data plane) — NEVER fail closed merely for holding the backends",
+        );
         let _ = std::fs::remove_dir_all(&dir_a);
 
         // (b) WITH a trust root → STANDS UP + builds the verifier + the LOCAL data plane, reusing the
@@ -14423,8 +14883,15 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             }),
             ..Default::default()
         };
-        build_self_host_backend_handler("core", &gate, &cfg_b, None, BTreeMap::new())
-            .await
+        build_self_host_backend_handler(
+            "core",
+            &gate,
+            &cfg_b,
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
             .expect(
                 "a trio-holder WITH a trust root must STAND UP + build the LOCAL data plane (the \
                  messaging bus reuses the single control-plane kv handle — NO second kv-slate writer; a \
@@ -15860,6 +16327,402 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             resp.starts_with("HTTP/1.1 503")
                 && resp.contains("neither held nor reachable over a sound link"),
             "a control.admin-api reachable only over a splice must be REFUSED (no bare-socket relay), \
+             got:\n{resp}"
+        );
+    }
+
+    /// **P5-3-serve crown-mint-relay: the CROWN-JEWEL MINT/SIGN relay (the highest-stakes delta — the
+    /// SIGNER).** A control-plane instance holding `control.admin-api` + `backend.kv` (so it authorizes
+    /// the end principal LOCALLY) DRIVES a crown-jewel `mint` over the INFO-1-verified `RelayCrownJewel`
+    /// grammar endpoint to a SPLIT `token.signer` — here the REAL
+    /// [`AuthorityServe`] + [`SignerHandler`] the live gate runs, over a real `socketpair`. Proves:
+    /// - **POSITIVE:** `POST /api/tokens` with (a) a valid cnf-bound trust-root-signed `admin` credential
+    ///   + a per-call control-mutation PoP (the authorize gate, `Tokens·Admin`), and (b) the ORIGINATING
+    ///   client's OWN signed WS-E [`AuthorityCall`] (a `MintToken`, its PoP signed with the client's
+    ///   holder key) in the body ⇒ 200 + a MINTED token that verifies against the trust root — and the
+    ///   response carries NO key material (the [`AuthorityResponse`] type forecloses it).
+    /// - **NEGATIVES (all 503, fail-closed):** no credential (default-deny); a FORGED principal (the
+    ///   authorize gate re-validation fails); a REPLAY of a served nonce (anti-replay); a REVOKED
+    ///   principal (the revocation gate); a MISSING / unverified crown endpoint (the mint routes
+    ///   `Refuse`); and a FRONTEND ASSERTING AUTHORITY IT CANNOT PROVE — a relayed mint call whose
+    ///   context is NOT the re-validated bearer (the structural binding refuses the cross-pairing).
+    ///
+    /// A host test over a socketpair proves the wire protocol + the whole fail-closed chain + the
+    /// subset-bound mint; the fork+sandbox dimension (the signer's key unlocked under Landlock, the
+    /// crown reached over a real `AuthorityServe`-marked link) is the `#[ignore]` live gate's job
+    /// (`PRIVSEP NODE SELF-HOST CROWN-MINT OK`) — [[ignore-gated-tests-not-evidence]].
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p5_3_serve_crown_mint_relay_serves_and_fail_closes() {
+        use std::sync::Arc;
+
+        use boatramp_core::authz::{GrantedRole, revoked_key};
+        use boatramp_core::cose::{
+            AuthorityPopBinding, Claims, KIND_ROLE, LocalSigner, Signer, TokenAlg,
+            mint_authority_pop, mint_delegatable, verify_credential,
+        };
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_core::time::now_unix;
+        use boatramp_server::privsep_authority::{
+            AuthorityCall, AuthorityContext, AuthorityRegistry, AuthorityServe,
+            CONTROL_MUTATION_POP_OP, ContextVerifier, DEFAULT_CONTEXT_MAX_AGE_SECS,
+            DEFAULT_LINK_READ_DEADLINE, DEFAULT_MAX_IN_FLIGHT, NoRevocation, ReplayCache,
+            SignerHandler, TracingAudit, Unlimited, UnthrottledPreVerify,
+            control_mutation_pop_bytes,
+        };
+        use boatramp_server::privsep_authority::{AuthorityRequest, MAX_MINTED_TOKEN_TTL_SECS};
+        use boatramp_server::privsep_link::LinkEndpoint;
+        use boatramp_storage::FsStorage;
+
+        use super::instance_serve::{
+            CrownMintClient, NodeDataPlane, NodeServeHandler, NodeServeRouter, SelfHostControlPlane,
+        };
+
+        // The control-plane auth root is BOTH the token issuer (it signs the end-principal context
+        // tokens) AND the crown jewel's signing key (`SignerHandler` mints with it). The holder key is
+        // the end principal's own (`cnf`) key — the key a frontend relay never holds (it signs both the
+        // control-mutation PoP and the WS-E mint-request PoP). `Arc` because `LocalSigner` is not `Clone`
+        // and the signer handler needs an owned `Arc<dyn Signer>`.
+        let root = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let holder = LocalSigner::generate(TokenAlg::Es256);
+        let now = now_unix();
+        let host = "node-admin";
+        let path = "/api/tokens";
+
+        // --- The SPLIT `token.signer`: the REAL `AuthorityServe` + `SignerHandler` serve loop (the one
+        // the live gate runs), over a real socketpair. It re-validates every relayed WS-E call AT THE
+        // SIGNER (context + per-call PoP + anti-replay) and enforces its OWN subset check (minted roles ⊆
+        // the verified principal's roles) before minting. Detached for the test's lifetime.
+        let (server_ep, client_ep) = LinkEndpoint::socketpair().expect("socketpair");
+        let signer_key: Arc<dyn Signer> = root.clone();
+        let verifier = ContextVerifier::new(root.public_key());
+        std::thread::spawn(move || {
+            let mut registry = AuthorityRegistry::new();
+            registry
+                .register(
+                    HostAuthority::TokenSigner,
+                    Arc::new(SignerHandler::new(signer_key, DEFAULT_CONTEXT_MAX_AGE_SECS)),
+                )
+                .expect("register the token.signer handler");
+            let replay = ReplayCache::with_defaults();
+            let pre_verify = UnthrottledPreVerify;
+            let revocation = NoRevocation;
+            let limiter = Unlimited;
+            let audit = TracingAudit;
+            let max_in_flight = tokio::sync::Semaphore::new(DEFAULT_MAX_IN_FLIGHT);
+            let serve = AuthorityServe {
+                verifier: &verifier,
+                pre_verify: &pre_verify,
+                replay: &replay,
+                revocation: &revocation,
+                limiter: &limiter,
+                audit: &audit,
+                handler: &registry,
+                max_in_flight: &max_in_flight,
+                read_deadline: DEFAULT_LINK_READ_DEADLINE,
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build the signer serve runtime");
+            let _ = rt.block_on(serve.serve("to-signer", &server_ep, now_unix));
+        });
+
+        // --- The SERVING control-plane instance: HOLDS control.admin-api + backend.kv (authorize LOCALLY),
+        // routes the crown-jewel `token.signer` mint sub-op to `RelayCrownJewel` over `to-signer`, and
+        // drives it over the `CrownMintClient` wired to the socketpair's client end. The data plane is a
+        // real `DeployStore` over a SHARED `MemoryKv` (so the revocation negative can seed a live marker).
+        let gate =
+            MaterializationGate::new(&[HostAuthority::ControlAdminApi, HostAuthority::BackendKv]);
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(
+            Arc::new(FsStorage::new(
+                std::env::temp_dir().join("boatramp-p5-3-crown-mint-blobs"),
+            )),
+            kv.clone(),
+        );
+        let authority_serve =
+            BTreeMap::from([(HostAuthority::TokenSigner, "to-signer".to_string())]);
+        let crown_mint_relays = BTreeMap::from([(
+            HostAuthority::TokenSigner,
+            CrownMintClient::new("to-signer".to_string(), client_ep),
+        )]);
+        let handler = NodeServeHandler::new(
+            NodeServeRouter::new(&gate, BTreeMap::new(), authority_serve, BTreeMap::new()),
+            NodeDataPlane::Deploy(store),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
+        )
+        .with_crown_mint_relays(crown_mint_relays);
+
+        // Mint a cnf-bound role token (signed by `signer`) + its per-call control-mutation PoP (the
+        // authorize-gate credential, bound to POST /api/tokens + host).
+        async fn mint_cred(
+            signer: &LocalSigner,
+            holder: &LocalSigner,
+            role: GrantedRole,
+            nonce: u128,
+            now: u64,
+            host: &str,
+            path: &str,
+        ) -> (String, String) {
+            let claims = Claims {
+                roles: vec![role],
+                kind: KIND_ROLE.to_string(),
+                ttl_secs: Some(300),
+                now_unix: now,
+            };
+            let token = mint_delegatable(&claims, &holder.public_key(), signer)
+                .await
+                .expect("mint the role token");
+            let req_bytes = control_mutation_pop_bytes("POST", path, host);
+            let binding = AuthorityPopBinding {
+                op: CONTROL_MUTATION_POP_OP,
+                context_token: &token,
+                nonce,
+                request_bytes: &req_bytes,
+            };
+            let pop = mint_authority_pop(&binding, holder, now)
+                .await
+                .expect("mint the control-mutation PoP");
+            (token, pop)
+        }
+        // Build the ORIGINATING client's OWN signed WS-E `AuthorityCall` (a `MintToken` for the given
+        // roles), its PoP signed with the client's holder key — the cross-repo guest-SDK half, produced
+        // here in-repo with the `cose` primitives so the test drives a REAL authenticated mint.
+        async fn ws_call(
+            context_token: &str,
+            roles: Vec<GrantedRole>,
+            holder: &LocalSigner,
+            now: u64,
+        ) -> Vec<u8> {
+            let call = AuthorityCall::signed(
+                AuthorityContext::from_token(context_token.to_string()),
+                AuthorityRequest::MintToken {
+                    requested_roles: roles,
+                    ttl_secs: MAX_MINTED_TOKEN_TTL_SECS,
+                },
+                holder,
+                now,
+            )
+            .await
+            .expect("sign the WS-E mint call");
+            serde_json::to_vec(&call).expect("serialize the WS-E mint call")
+        }
+        // A raw `POST /api/tokens` with the control-mutation credential headers + the WS-E call body.
+        let post = |token: Option<&str>, nonce: u128, pop: Option<&str>, body: &[u8]| -> Vec<u8> {
+            let auth = token
+                .map(|t| format!("authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let n = token
+                .map(|_| format!("boatramp-privsep-nonce: {nonce}\r\n"))
+                .unwrap_or_default();
+            let p = pop
+                .map(|p| format!("boatramp-privsep-pop: {p}\r\n"))
+                .unwrap_or_default();
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\n{auth}{n}{p}\
+                 content-length: {len}\r\nconnection: close\r\n\r\n",
+                len = body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            req
+        };
+
+        // --- POSITIVE: an authorized `admin` mints a subset of its OWN roles ⇒ 200 + a minted token that
+        // VERIFIES against the trust root — a RESULT, never the signing key.
+        let (token, pop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            1,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let body = ws_call(&token, vec![GrantedRole::global("admin")], &holder, now).await;
+        let resp = p5_2_roundtrip(handler.clone(), &post(Some(&token), 1, Some(&pop), &body)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains("authorized mint served"),
+            "an AUTHORIZED crown-jewel mint must SERVE (200), got:\n{resp}"
+        );
+        // Extract the minted token (the line after the status/marker body) and prove it is a REAL
+        // trust-root-signed credential (a RESULT), NOT key material — and distinct from the input context.
+        let minted = resp
+            .lines()
+            .find(|l| l.starts_with("brt_") || (l.len() > 40 && !l.contains(' ')))
+            .map(str::trim)
+            .unwrap_or("");
+        assert!(
+            !minted.is_empty() && minted != token,
+            "the response must carry a freshly minted token distinct from the context, got:\n{resp}"
+        );
+        assert!(
+            verify_credential(minted, &root.public_key(), now).is_ok(),
+            "the minted token must VERIFY against the trust root (a minted credential — a RESULT, never \
+             the signing key; the AuthorityResponse type forecloses key material), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 1: no credential (no Authorization header) ⇒ 503 (default-deny).
+        let (ntoken, _np) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            2,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let nbody = ws_call(&ntoken, vec![GrantedRole::global("admin")], &holder, now).await;
+        let resp = p5_2_roundtrip(handler.clone(), &post(None, 2, None, &nbody)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("no end-principal credential"),
+            "a crown mint with NO credential must fail closed (503, default-deny), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 2: a FORGED principal (token signed by a non-trust-root key) ⇒ the authorize-gate
+        // re-validation fails ⇒ 503 BEFORE any relay (a compromised frontend cannot mint by asserting
+        // authority it cannot prove).
+        let forger = LocalSigner::generate(TokenAlg::Es256);
+        let (ftoken, fpop) = mint_cred(
+            &forger,
+            &holder,
+            GrantedRole::global("admin"),
+            3,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let fbody = ws_call(&ftoken, vec![GrantedRole::global("admin")], &holder, now).await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post(Some(&ftoken), 3, Some(&fpop), &fbody),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("end-principal verification failed"),
+            "a FORGED principal must be REFUSED at the authorize gate (503), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 3: a REPLAY of the POSITIVE call's (cti, nonce) ⇒ the authorize gate's anti-replay
+        // refuses ⇒ 503 (the serving instance's one node-wide replay cache, shared across clones).
+        let resp = p5_2_roundtrip(handler.clone(), &post(Some(&token), 1, Some(&pop), &body)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("anti-replay"),
+            "a verbatim replay must be refused by the authorize gate (503), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 4: a REVOKED principal ⇒ the revocation gate fires on the live backend.kv marker
+        // ⇒ 503 (even though the role is authorized).
+        let (rtoken, rpop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            4,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let rcti = verify_credential(&rtoken, &root.public_key(), now)
+            .expect("the revoked-negative token verifies")
+            .cti;
+        kv.put(&revoked_key(&rcti), Vec::new())
+            .await
+            .expect("write the revocation marker into the held backend.kv");
+        let rbody = ws_call(&rtoken, vec![GrantedRole::global("admin")], &holder, now).await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post(Some(&rtoken), 4, Some(&rpop), &rbody),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("revoked"),
+            "a REVOKED principal must fail closed at the revocation gate (503), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 5: a FRONTEND ASSERTING AUTHORITY IT CANNOT PROVE — a relayed mint call whose
+        // CONTEXT is NOT the re-validated bearer (a compromised frontend pairs a valid admin credential
+        // with a DIFFERENT principal's WS-E mint call). The structural binding refuses the cross-pairing
+        // ⇒ 503, BEFORE the crown jewel is reached.
+        let (btoken, bpop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            5,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let (other_token, _op) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            6,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let foreign_body = ws_call(
+            &other_token,
+            vec![GrantedRole::global("admin")],
+            &holder,
+            now,
+        )
+        .await;
+        let resp = p5_2_roundtrip(
+            handler.clone(),
+            &post(Some(&btoken), 5, Some(&bpop), &foreign_body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("does not match"),
+            "a mint call whose context is not the re-validated bearer (cross-pairing) must fail closed \
+             (503), got:\n{resp}"
+        );
+
+        // --- NEGATIVE 6: a MISSING / unverified crown endpoint. A SEPARATE handler with NO `authority_serve`
+        // mapping routes the crown-jewel mint sub-op to `Refuse` (a crown jewel reachable over no verified
+        // grammar endpoint — INFO-1) ⇒ the whole mutation fails closed 503 at the INFO-2 routing loop,
+        // BEFORE any credential work. (No local mint by a non-signer instance.)
+        let no_crown = NodeServeHandler::new(
+            NodeServeRouter::new(&gate, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+            NodeDataPlane::Deploy(DeployStore::new(
+                Arc::new(FsStorage::new(
+                    std::env::temp_dir().join("boatramp-p5-3-crown-mint-nocrown-blobs"),
+                )),
+                Arc::new(MemoryKv::new()),
+            )),
+            Some(SelfHostControlPlane::new(ContextVerifier::new(
+                root.public_key(),
+            ))),
+            None,
+        );
+        let (ctoken, cpop) = mint_cred(
+            &root,
+            &holder,
+            GrantedRole::global("admin"),
+            7,
+            now,
+            host,
+            path,
+        )
+        .await;
+        let cbody = ws_call(&ctoken, vec![GrantedRole::global("admin")], &holder, now).await;
+        let resp = p5_2_roundtrip(no_crown, &post(Some(&ctoken), 7, Some(&cpop), &cbody)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503")
+                && resp.contains("neither held nor reachable over a sound link"),
+            "a crown-jewel mint with NO verified grammar endpoint must be REFUSED fail-closed (503), \
              got:\n{resp}"
         );
     }

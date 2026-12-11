@@ -241,13 +241,33 @@ the `backend.kv` per-capability Landlock/seccomp profile.
   the WHOLE request closed (hard 503, INFO-3) if any is `Refuse` — never a partial serve of the held
   half.
 
-*What remains (P5-3-serve):* the SERVED, authorized client mutation. A client PUT still fails closed:
-serving it requires (a) the end-principal `AuthorityContext` + PoP re-validation (design §4 item 6) so a
-frontend RCE cannot assert authority it cannot prove, and (b) the cross-instance `control.admin-api`→
-group-A crown-jewel relay (verified context + PoP on every mint/sign). Both are the next increment. Plus
-the fine-grained `/api/*` method/path → operation map (a mint/sign operation adds a crown-jewel sub-op
-to the decomposition) and the other control-plane authority state (`backend.sql`/`backend.blob`/
-`backend.messaging` mutations, `acme.dns-control`). Still Container/OsProcess (shared net).
+*What landed (P5-3-serve):* the SERVED, authorized client mutation + the group-A crown-jewel relay.
+(a) The end-principal `AuthorityContext` + PoP re-validation (design §4 item 6 — `authorize_local` /
+`authorize_relayed`) gates every served `/api/*` mutation, so a frontend RCE cannot assert authority it
+cannot prove. (b) **The cross-instance `control.admin-api`→group-A crown-jewel MINT/SIGN relay is now
+DRIVEN** (`NodeServeHandler::serve_crown_mint`, replacing the `(1b)` fail-closed): when a served
+mutation needs a crown-jewel mint (`POST /api/tokens` ⇒ `ControlOp::CrownMint` + a `token.signer`
+sub-op, gated `Tokens·Admin` at the authorize step), the serving instance re-validates the end principal
+LOCALLY/relayed, then RELAYS the ORIGINATING client's OWN signed WS-E `AuthorityCall` (`CrownMintClient`,
+the group-A analog of `ControlAuthorizeClient`) over the INFO-1-verified `RelayCrownJewel` grammar
+endpoint to the SPLIT `token.signer` (the SAME `run_authority_serve` WS-E serve). The call's context is
+bound to the re-validated bearer (no cross-pairing); the signer re-validates the WS-E context + per-call
+PoP + anti-replay + revocation AND its OWN subset check (minted roles ⊆ the verified principal's roles)
+AT THE SIGNER and mints — returning a token, NEVER the key (the `AuthorityResponse` type-foreclosure).
+The signer's crown-jewel authority-serve state (`<data_dir>/privsep/` audit sink + revocation feed) is
+granted RW by `build_instance_sandbox_inputs` for a node-self-host crown jewel. The WS-E serve's
+stand-up gate (`check_authority_serve_preconditions`) opens for a node-self-host composition with a
+configured trust root (`pop_cnf_verifier_configured` — the host-side PoP verifier is the trust-root
+`ContextVerifier`; the general frontend→signer flip stays the authority layer's lane). Live gate:
+`privsep_node_self_host_crown_mint_serves_end_to_end` (marker `PRIVSEP NODE SELF-HOST CROWN-MINT OK`).
+
+*What remains:* the ORIGINATING client producing the WS-E mint-request PoP through the **guest SDK**
+(`boatramp-uchron-shim`) — the cross-repo follow-on; today the serving instance forwards the client's
+signed `AuthorityCall` from the request body (the in-repo live gate produces it with the `cose`
+primitives), so a real guest cannot yet drive a mint until the SDK signs the WS-E PoP. Plus the other
+control-plane authority state (`backend.sql`/`backend.blob`/`backend.messaging` mutations,
+`acme.dns-control`) and the full `/api/*` map. Still Container/OsProcess (shared net).
+`is_wired(NodeSelfHost)` stays false (P5-6).
 
 **P5-4 — the gateway + node-own handler engine. The authorize relay + the node-own wasm ENGINE
 stand-up are IMPLEMENTED; the gateway serve surface + the node-own-function routing remain.**

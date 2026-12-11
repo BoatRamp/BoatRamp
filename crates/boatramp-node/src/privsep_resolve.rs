@@ -693,8 +693,8 @@ pub fn needed_secret_env_vars(_caps: &[HostAuthority]) -> std::collections::BTre
 use std::path::{Path, PathBuf};
 
 use boatramp_server::sandbox::{
-    KeyInputPaths, SandboxDerivationInputs, backend_authority_state_dirs,
-    instance_backend_state_grants, node_own_exec_cache_dir,
+    KeyInputPaths, SandboxDerivationInputs, authority_serve_state_dir,
+    backend_authority_state_dirs, instance_backend_state_grants, node_own_exec_cache_dir,
 };
 
 /// The node data directory (`serve.data_dir`, default `./data`) — the single source of truth the
@@ -866,6 +866,28 @@ pub fn build_instance_sandbox_inputs(
         inputs
             .base_read_write
             .push(node_own_exec_cache_dir(&data_dir));
+    }
+
+    // P5-3-serve crown-mint-relay: a node-self-host CROWN JEWEL that stands up the WS-E authority-API
+    // serve (`boatramp::privsep::run_authority_serve`) writes its append-only authority-AUDIT sink +
+    // reads its revocation FEED under `<data_dir>/privsep/` (the `AuthorityServe` doc's precondition 3:
+    // "the composition's sandbox profile must grant the crown jewel WRITE to the audit path"). Grant
+    // that subtree RW — a SIBLING of the backend-state + exec-cache grants (disjoint from
+    // `kv-slate`/.../`wasmtime-cache` + the crown-jewel key paths), never `data_dir` itself, so it
+    // passes `derive_profile`'s overbroad + cross-authority + key-leak checks. Gated on node-self-host
+    // (the composition mode this increment serves) + holding a crown jewel: a non-node-self-host
+    // crown jewel (the frontend→signer path, whose live serve is the authority layer's own lane — see
+    // `pop_cnf_verifier_configured`) does NOT get it, so every pre-existing crown-jewel composition's
+    // profile is UNCHANGED. A crown jewel that parks (no authority-serve link) simply never writes
+    // there — a harmless unused RW grant to an empty sibling subtree. Leak-checked like every grant.
+    let node_self_host = cfg
+        .privsep
+        .as_ref()
+        .is_some_and(|p| p.node_serve.is_node_self_host());
+    if node_self_host && caps.iter().any(|a| a.is_crown_jewel()) {
+        inputs
+            .base_read_write
+            .push(authority_serve_state_dir(&data_dir));
     }
 
     inputs.into_normalized(cwd)
