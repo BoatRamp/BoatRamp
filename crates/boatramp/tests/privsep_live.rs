@@ -5500,3 +5500,180 @@ fn privsep_messaging_co_residency_mis_split_refused_end_to_end() {
     // The marker the CI gate greps — reached only after the root refused the mis-split fail-closed.
     println!("{MESSAGING_CO_RESIDENCY_MARKER}");
 }
+
+// =============================================================================
+// (21, P5-6 precondition) BACKEND-DATA-PLANE-SERVE EXACTLY-ONE-DATA-HOLDER — mis-composition refusal.
+// =============================================================================
+//
+// The served guest data plane (sql/blob/messaging) reaches a SPLIT backend ONLY over a dedicated
+// `backend-data-plane-serve` link (the MEDIATED-LINK invariant): a RELAYER holding `backend.kv` (it reads
+// the control plane to resolve the request's verified tenant) RELAYS a typed request to the ONE
+// data-holder endpoint, which serves it under its own held credential. The data-plane relay derivation
+// (`compute_backend_dataplane_links`) relies STRUCTURALLY on an XOR keyed on `backend.kv`: EXACTLY ONE
+// endpoint holds `backend.kv` (the relayer), the OTHER is the data-holder. Keying on `backend.kv` (not a
+// coarse "holds any served backend" XOR) is load-bearing — the relayer legitimately co-holds
+// backend.blob/backend.messaging (the storage grouping), so both endpoints routinely hold a served
+// backend. This gate proves the new composition-closure clause
+// (`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`, the group-B analog of the
+// control-authorize-serve single-endpoint check) lifts that XOR to a STRUCTURAL, before-spawn refusal:
+// a node-self-host composition whose `backend-data-plane-serve` link has TWO `backend.kv` endpoints (the
+// ambiguous "which endpoint relays?" shape the derivation cannot resolve) is refused fail-closed, the
+// root exiting non-zero BEFORE any spawn, its stderr naming the link + the two kv endpoints — so no node
+// whose data-plane relay cannot pick a relayer/holder is ever stood up.
+//
+// Fully attributable to the NEW clause: the clause has NO pre-existing coverage (unlike the mediated-link
+// clause, which coincides with the always-on least-privilege listener+backend refusal), so a refusal here
+// is the new lint firing end-to-end, not an older one. The composition is otherwise VALID (union == ALL,
+// no other refusal), so the exactly-one-data-holder clause is the SOLE fault, and a weakened/removed lint
+// lets it stand up (RED). `#[cfg(all(target_os = "linux", feature = "sandbox"))]` + `#[ignore]` like the
+// other live gates; the CI `live gate (privsep)` job greps `PRIVSEP NODE SELF-HOST DATA-HOLDER XOR REFUSED OK`.
+
+/// The success marker the CI gate greps.
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+const DATA_HOLDER_XOR_MARKER: &str = "PRIVSEP NODE SELF-HOST DATA-HOLDER XOR REFUSED OK";
+
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+#[test]
+#[ignore = "live: forks boatramp __root for a node-self-host composition whose backend-data-plane-serve \
+            link has TWO backend.kv endpoints (ambiguous — which endpoint relays / resolves the tenant); \
+            the root must refuse fail-closed via the structural composition lint and exit non-zero BEFORE \
+            any spawn, never serving. Run via --include-ignored in the `live gate (privsep)` job"]
+fn privsep_node_self_host_data_plane_serve_xor_refused_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_boatramp");
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "boatramp-privsep-selfhost-dpxor-{}",
+        std::process::id()
+    ));
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("create the node data dir");
+    let port = free_port();
+    let cfg_path = tmp.join("boatramp.cfg");
+
+    // A valid union==ALL composition (no forbidden co-residency), node-self-host, EXCEPT that the
+    // `dup-kv` backend-data-plane-serve link connects `data` (holds backend.kv + sql + blob + messaging)
+    // and `data2` (holds backend.kv + backend.sql) — so BOTH endpoints hold `backend.kv`: the ambiguous
+    // "which endpoint is the relayer?" shape. `data` keeps kv+blob+messaging co-resident (messaging
+    // storage-layer co-residency satisfied); `data2`'s duplicate kv+sql is allowed (non-crown); and the
+    // exactly-one-data-holder lint is the SOLE refusal.
+    let cfg = format!(
+        r#"(
+    serve: ( addr: "127.0.0.1:{port}", data_dir: "{data_dir}" ),
+    privsep: (
+        instances: {{
+            "edge": (
+                capabilities: ["listen.public-tls", "listen.http-parse"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "aux": (
+                capabilities: [
+                    "listen.mail", "listen.overlay",
+                    "listen.s3ingress", "listen.inbound-tcp", "listen.gateway",
+                    "exec.wasmtime", "acme.dns-control",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "ops": (
+                capabilities: ["exec.compute", "control.admin-api"],
+                sandbox: Derived,
+                links: [],
+            ),
+            "jewels": (
+                capabilities: [
+                    "secrets.sealer", "token.signer", "image.signer", "overlay.dial-signer",
+                    "s3ingress.root", "cluster.join-signer",
+                ],
+                sandbox: Derived,
+                links: [],
+            ),
+            "data": (
+                capabilities: ["backend.kv", "backend.sql", "backend.blob", "backend.messaging"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["dup-kv"],
+            ),
+            "data2": (
+                capabilities: ["backend.kv", "backend.sql"],
+                sandbox: Derived,
+                substrate: OsProcess,
+                links: ["dup-kv"],
+            ),
+        }},
+        links: {{
+            "dup-kv": (from: "data", to: "data2", transport: Local, purpose: BackendDataPlaneServe),
+        }},
+        node_serve: NodeSelfHost,
+    ),
+)"#,
+        port = port,
+        data_dir = data_dir.display(),
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write the data-plane-serve XOR privsep config");
+
+    let mut root = Command::new(bin)
+        .arg("__root")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("RUST_LOG", "boatramp=info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `boatramp __root` (data-plane-serve XOR)");
+
+    // The root must REFUSE and exit promptly (the composition lint fires before any spawn) — it never
+    // binds the listener, so a GET never connects. Poll for the exit; past the deadline (or on any
+    // served response) fail LOUD.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Ok(Some(status)) = root.try_wait() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "`boatramp __root` did not refuse a backend-data-plane-serve link with two backend.kv \
+                 endpoints within 20s — the exactly-one-data-holder composition lint regressed (the node \
+                 must fail closed before any spawn, not stand up an ambiguous data-plane relay)"
+            );
+        }
+        if try_http_get(&format!("127.0.0.1:{port}"))
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+        {
+            let _ = root.kill();
+            let _ = root.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            panic!(
+                "a node-self-host composition with an ambiguous backend-data-plane-serve link SERVED — \
+                 the exactly-one-data-holder XOR MUST be refused fail-closed, never stood up"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    let mut stderr = String::new();
+    if let Some(mut e) = root.stderr.take() {
+        let _ = e.read_to_string(&mut stderr);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        !status.success(),
+        "the root must EXIT NON-ZERO refusing an ambiguous data-plane-serve link (it must not stand the \
+         node up), got a success exit.\n--- root stderr ---\n{stderr}"
+    );
+    // The refusal must name the structural exactly-one-data-holder violation (the composition lint's
+    // Display), proving THIS new clause fired — the link name + the `backend-data-plane-serve` grammar.
+    assert!(
+        stderr.contains("dup-kv") && stderr.contains("backend-data-plane-serve"),
+        "the refusal must name the exactly-one-data-holder violation on the `dup-kv` link, got exit \
+         {:?}:\n--- root stderr ---\n{stderr}",
+        status.code(),
+    );
+
+    // The marker the CI gate greps — reached only after the root refused the ambiguous link fail-closed.
+    println!("{DATA_HOLDER_XOR_MARKER}");
+}

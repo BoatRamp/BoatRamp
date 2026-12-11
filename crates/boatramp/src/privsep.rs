@@ -490,7 +490,7 @@ where
     let secret_blind = privsep_resolve::screen_secret_blind(cfg)?;
 
     // 2. Composition-closure (F7) — fail-closed, IN THE ROOT, BEFORE any spawn.
-    let composition = check_composition_closure(privsep)?;
+    let composition = check_composition_closure(privsep, privsep.node_serve)?;
 
     // 2b. Sealed-signer closure (the "signer-key unlock" owner decision): a `[serve.signer]` sealed
     //     key source REQUIRES a `secrets.sealer` reachable from the `token.signer` instance (it
@@ -2226,11 +2226,14 @@ fn derive_node_control_authorize_endpoints(
 /// app/relayer holds in-process to resolve the request's tenant (the P5-2 read plane / host→owner
 /// resolution), NOT a guest data plane relayed to a split holder — so the data-plane-serve link's
 /// data-holder endpoint is distinguished from the relayer (which may hold `backend.kv`). Pure.
+///
+/// This is a thin `fn`-shaped wrapper over [`HostAuthority::is_served_data_plane_backend`] (the SINGLE
+/// source of truth for the served-backend set, in the wasm-clean types layer, which the composition-
+/// closure lint `check_composition_closure` keys the `BackendDataPlaneServeLinkNotSingleDataHolder`
+/// clause off) — kept here so the `.any(is_served_data_plane_backend)` call sites read cleanly, never a
+/// second definition of the set.
 fn is_served_data_plane_backend(authority: HostAuthority) -> bool {
-    matches!(
-        authority,
-        HostAuthority::BackendSql | HostAuthority::BackendBlob | HostAuthority::BackendMessaging
-    )
+    authority.is_served_data_plane_backend()
 }
 
 /// Compute the per-instance **backend-data-plane-serve link** designation the root wires onto each

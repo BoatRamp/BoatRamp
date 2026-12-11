@@ -2237,9 +2237,19 @@ jobs:
   # serving its OWN held backend, like the read plane — the storage grouping forces co-residency, so
   # blob/messaging are always held → always local; only split backend.sql relays), each with a
   # two-tenant ZERO-leak fixture + an UNAUTHENTICATED request refused 503 (markers `PRIVSEP NODE
-  # SELF-HOST BLOB DATA-PLANE OK`/`... AUTH OK`, `... MESSAGING DATA-PLANE OK`/`... AUTH OK`). All
-  # twenty-two are `#[ignore]`d (they fork + sandbox against the live kernel) so `--include-ignored` runs
-  # them. Greps every marker + the pass count so a silent skip / compile-out fails the merge.
+  # SELF-HOST BLOB DATA-PLANE OK`/`... AUTH OK`, `... MESSAGING DATA-PLANE OK`/`... AUTH OK`); and (23,
+  # P5-6 precondition — the composition-closure self-host XOR clause) a node-self-host composition whose
+  # `backend-data-plane-serve` link has TWO `backend.kv` endpoints (the ambiguous "which endpoint relays /
+  # resolves the tenant?" shape the data-plane relay derivation `compute_backend_dataplane_links` cannot
+  # resolve — the relayer is the `backend.kv` holder, the data-holder the other endpoint) is REFUSED
+  # fail-closed BEFORE any spawn by the structural composition lint
+  # `CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder` (the group-B analog of the
+  # control-authorize-serve single-endpoint check — EXACTLY ONE `backend.kv` endpoint, the non-kv holder
+  # holding a served backend); otherwise union==ALL with no other refusal, so the lint is the SOLE fault
+  # and a weakened/removed lint lets it stand up RED (marker `PRIVSEP NODE SELF-HOST DATA-HOLDER XOR
+  # REFUSED OK`). All twenty-three are `#[ignore]`d (they fork + sandbox against the live kernel) so
+  # `--include-ignored` runs them. Greps every marker + the pass count so a silent skip / compile-out
+  # fails the merge.
   live-gate-privsep:
     name: live gate (privsep)
     runs-on: ubuntu-latest
@@ -2260,8 +2270,8 @@ jobs:
           set -eo pipefail
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp \
             --features sandbox --test privsep_live -- --include-ignored --nocapture 2>&1 | tee privsep-live.log
-          grep -qE 'test result: ok\. 22 passed' privsep-live.log \
-            || { echo "::error::privsep live gate did not run all twenty-two tests (silent skip or a failure)" >&2; exit 1; }
+          grep -qE 'test result: ok\. 23 passed' privsep-live.log \
+            || { echo "::error::privsep live gate did not run all twenty-three tests (silent skip or a failure)" >&2; exit 1; }
           grep -q 'PRIVSEP LIVE OK' privsep-live.log \
             || { echo "::error::privsep composition live gate never reached its marker (a WS-C root-spawn / fd-pass / per-instance-sandbox / serving-splice regression)" >&2; exit 1; }
           grep -q 'PRIVSEP PROC-MEM WALL OK' privsep-live.log \
@@ -2316,6 +2326,8 @@ jobs:
             || { echo "::error::privsep node-self-host MESSAGING DATA-PLANE serve gate never reached its marker (Phase-5 served guest messaging data plane, HELD -> LOCAL serve): under node_serve=node-self-host a core holding backend.kv + backend.blob + backend.messaging (co-resident — the default LogMessaging layers its index on kv-slate + its payloads on blobs) must SERVE /_node/messaging/{publish,consume}/<topic> IN-PROCESS — the data-holder serving its OWN held backend, NOT a relay; core resolves the request's VERIFIED tenant from its held control plane and serves under that tenant through LogMessaging over the SAME object store + the node's EXISTING control-plane KV (no second kv-slate writer — the monolith's shared-kv pattern), confined to a scoped topic prefix (nodedp-msg/<project>/<site>/<tenant>/bus/<topic>) + the verified tenant stamped as the per-message signed_context. The TWO-TENANT fixture seeds two domain tenant tags; each tenant publishes+consumes the SAME topic orders, and tenant-a.test must consume ONLY msgA and tenant-b.test ONLY msgB (ZERO foreign-tenant messages). The node serves only after core's boot messaging self-validation constructed the bus under its co-resident backend.kv+backend.blob Landlock profile. A regression that serves an unscoped/cross-tenant topic, opens a second kv-slate writer, or a silent skip/compile-out fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
           grep -q 'PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE AUTH OK' privsep-live.log \
             || { echo "::error::privsep node-self-host MESSAGING DATA-PLANE-AUTH gate never reached its marker (the /_node/messaging/* data plane is INTERNAL-ONLY + END-PRINCIPAL-AUTHENTICATED, design §4 item 6): the messaging data-plane gate asserted that an UNAUTHENTICATED /_node/messaging/* request is REFUSED fail-closed (503, default-deny — never served any tenant's message), while the served publish/consume are AUTHENTICATED (the SAME authorize_local chain: cose::verify + per-call PoP bound to HOST+method+path + tightened freshness + anti-replay + revocation + rights_for Site·{Read,Write}). A regression that serves an unauthenticated messaging op, derives the tenant solely from Host, or a silent skip/compile-out, fails here — see crates/boatramp/DESIGN-privsep-phase5-selfhost.md §4 item 6)" >&2; exit 1; }
+          grep -q 'PRIVSEP NODE SELF-HOST DATA-HOLDER XOR REFUSED OK' privsep-live.log \
+            || { echo "::error::privsep node-self-host DATA-HOLDER-XOR refusal gate never reached its marker (P5-6 precondition — the composition-closure self-host clause CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder, the group-B analog of the control-authorize-serve single-endpoint check): a node_serve=node-self-host composition whose backend-data-plane-serve link has TWO backend.kv endpoints — the ambiguous 'which endpoint relays / resolves the tenant?' shape the data-plane relay derivation (compute_backend_dataplane_links) cannot resolve — MUST be refused fail-closed BEFORE any spawn by the structural composition lint (the XOR: EXACTLY ONE endpoint holds backend.kv as the relayer, the other being the non-kv data-holder that must hold a served backend). Keying on backend.kv (not a coarse 'holds any served backend' XOR) is load-bearing — the relayer co-holds backend.blob/messaging. The composition is otherwise union==ALL with no other refusal, so the lint is the SOLE fault; a weakened/removed lint — or a silent skip/compile-out — lets it stand up and fails here — see crates/boatramp-types/src/privsep.rs check_composition_closure and crates/boatramp/DESIGN-privsep-phase5-selfhost.md)" >&2; exit 1; }
 
   # cap-req #31 RUNTIME per-tenant DNS-credential gate (marker `DNS-PUBLISH TENANT-CREDS LIVE OK`). One
   # end-to-end run over the REAL `TenantDnsCredStore` (sealing envelope) + a FAKE provider factory (no

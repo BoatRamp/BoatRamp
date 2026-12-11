@@ -4526,7 +4526,8 @@ mod tests {
         );
 
         // The fail-closed authorization gate PASSES this least-authority composition cleanly.
-        let report = check_composition_closure(&privsep).expect("valid composition authorized");
+        let report = check_composition_closure(&privsep, privsep.node_serve)
+            .expect("valid composition authorized");
         assert!(
             report.warnings.is_empty(),
             "no flags: {:?}",

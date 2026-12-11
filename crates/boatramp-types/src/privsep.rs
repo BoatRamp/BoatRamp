@@ -256,6 +256,22 @@ impl HostAuthority {
         matches!(self.group(), AuthorityGroup::Backend)
     }
 
+    /// A **served guest data-plane backend** (Phase-5 self-host): one of the backends the node serves
+    /// to a relaying frontend/app over a [`LinkPurpose::BackendDataPlaneServe`] link — `backend.sql`,
+    /// `backend.blob`, `backend.messaging`. `backend.kv` is EXCLUDED: it is the control-plane
+    /// source-of-truth store (site config, deploy manifests, tokens-at-rest, sealed-cred ciphertext),
+    /// NOT part of the typed guest data-plane grammar the backend-data-plane-serve link carries (the
+    /// `BackendDataPlaneServe` grammar is SQL/blob/messaging, design §Phase-5). This is the anchor of
+    /// the exactly-one-served-data-holder clause
+    /// ([`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`]) — the group-B analog of
+    /// [`HostAuthority::ControlAdminApi`] anchoring the control-authorize-serve single-endpoint check.
+    pub const fn is_served_data_plane_backend(self) -> bool {
+        matches!(
+            self,
+            Self::BackendSql | Self::BackendBlob | Self::BackendMessaging
+        )
+    }
+
     /// An untrusted-byte listener authority (group C).
     pub const fn is_listener(self) -> bool {
         matches!(self.group(), AuthorityGroup::Listener)
@@ -1545,6 +1561,78 @@ pub enum CompositionViolation {
         /// whenever this fires — one or both).
         missing: Vec<HostAuthority>,
     },
+    /// **(Phase-5 self-host — the MEDIATED-LINK clause; fires ONLY under
+    /// [`NodeServeMode::NodeSelfHost`].)** An instance holds BOTH an untrusted-byte `listen.*` FRONTEND
+    /// authority (group C) AND a `backend.*` data-plane credential (group B) in the SAME address space.
+    /// The node's OWN serve topology (design §4 item 5) routes the untrusted edge parser to the
+    /// data-holder ONLY over a mediated [`LinkPurpose::BackendDataPlaneServe`] link — a frontend must
+    /// NEVER reach a backend in-process, so a frontend-parser RCE cannot touch data directly (it can
+    /// only relay a bounded, typed request the data-holder serves under the request's verified tenant).
+    /// This formalizes, as a composition lint gated on the self-host serve topology, the invariant the
+    /// served data plane (kv+sql+blob+messaging) relies on. Fail-closed, naming the offending instance
+    /// + the co-resident listener(s) and backend(s).
+    ///
+    /// **A `backend.*` DATA-HOLDER that serves its OWN held backends over a link is NOT a frontend** (it
+    /// holds no `listen.*`), so this clause is specifically listener+backend co-residency — never a
+    /// held→local data-holder.
+    ///
+    /// NB this is the self-host-topology sibling of (and under node-self-host coincides on the
+    /// listener+backend predicate with) the always-on least-privilege refusal
+    /// [`Self::PublicListenerWithSpawnControlOrBackend`] (whose forbidden set is `backend.* ∪
+    /// {exec.compute, control.admin-api}`): the two enforce DISTINCT invariants (that one = a fuzzed
+    /// parser holds the least authority, in EVERY mode; this one = the self-host serve path reaches
+    /// each backend only over a mediated link, under node-self-host ONLY), so each stays
+    /// independently named and provable.
+    SelfHostFrontendHoldsBackendInProcess {
+        /// The offending instance label.
+        instance: String,
+        /// The untrusted-byte `listen.*` frontend authority(ies) it holds (non-empty whenever this
+        /// fires) — the parser surface that must reach a backend only over a mediated link.
+        listeners: Vec<HostAuthority>,
+        /// The `backend.*` data-plane credential(s) it co-resides in-process with the listener(s)
+        /// (non-empty whenever this fires) — the authorities to move onto a separate data-holder
+        /// instance reached over a `backend-data-plane-serve` link.
+        backends: Vec<HostAuthority>,
+    },
+    /// **(Phase-5 self-host — the EXACTLY-ONE-served-data-holder clause; the group-B analog of
+    /// [`Self::ControlAuthorizeServeLinkNotSingleControlApi`]; fires ONLY under
+    /// [`NodeServeMode::NodeSelfHost`].)** A link purpose-marked [`LinkPurpose::BackendDataPlaneServe`]
+    /// does NOT have EXACTLY ONE endpoint holding a served guest data-plane backend
+    /// (`backend.sql`/`backend.blob`/`backend.messaging` — see
+    /// [`HostAuthority::is_served_data_plane_backend`]). The typed guest data-plane grammar is answered
+    /// ONLY by the data-holder endpoint against its OWN held credential under the request's verified
+    /// tenant, so ZERO data-holder endpoints has no server (the relay reaches nothing), and TWO is an
+    /// ambiguous holder↔holder shape (the data-plane relay derivation cannot pick a server). Fail-closed:
+    /// this formalizes, as a lint, the XOR the data-plane relay derivation currently relies on
+    /// structurally (design §Phase-5) — exactly like the sibling authority-serve
+    /// ([`Self::AuthorityServeLinkNotSingleCrownJewel`]) / control-authorize-serve
+    /// ([`Self::ControlAuthorizeServeLinkNotSingleControlApi`]) single-endpoint checks. A misconfigured
+    /// marker refuses the node closed rather than deriving an unserveable or ambiguous data-plane relay.
+    ///
+    /// **The XOR keys on `backend.kv`, not on "holds any served backend".** The data-plane relay
+    /// derivation (`compute_backend_dataplane_links` in `boatramp`) discriminates the two endpoints by
+    /// WHO HOLDS `backend.kv`: the RELAYER is the `backend.kv` holder (it reads the control plane to
+    /// resolve the request's verified tenant and runs the serve router), and the DATA-HOLDER is the OTHER
+    /// endpoint (it serves the typed op under its own held credential). This is LOAD-BEARING: a relaying
+    /// trio-core legitimately CO-HOLDS `backend.blob`/`backend.messaging` (the default `LogMessaging` has
+    /// no own store — it layers on `backend.kv`'s kv-slate and `backend.blob`'s object store, so the three
+    /// MUST co-reside), so BOTH endpoints routinely hold a served backend and a coarse "holds any served
+    /// backend" XOR would mis-fire; `backend.kv` is the unambiguous relayer discriminator. The link is
+    /// well-formed exactly when EXACTLY ONE endpoint holds `backend.kv` (the relayer) AND the OTHER
+    /// (data-holder) endpoint holds ≥1 served guest data-plane backend (else the link serves nothing).
+    BackendDataPlaneServeLinkNotSingleDataHolder {
+        /// The offending link name.
+        link: String,
+        /// Its endpoints holding `backend.kv` — the RELAYER discriminator (the relayer resolves the
+        /// request's verified tenant from the control plane). EXACTLY ONE is required; 0 or ≥2 is the
+        /// ambiguous "which endpoint relays?" fault (`holder_serves_nothing` is then `false`).
+        relayer_kv_endpoints: Vec<String>,
+        /// `true` when there IS exactly one `backend.kv` relayer endpoint but the OTHER (data-holder)
+        /// endpoint holds NO served guest data-plane backend
+        /// (`backend.sql`/`backend.blob`/`backend.messaging`) — the link serves nothing. Mutually
+        /// exclusive with a `relayer_kv_endpoints.len() != 1` fault.
+        holder_serves_nothing: bool,
+    },
 }
 
 impl std::fmt::Display for CompositionViolation {
@@ -1750,6 +1838,51 @@ impl std::fmt::Display for CompositionViolation {
                  already holds `backend.kv` + `backend.blob`",
                 tags(missing)
             ),
+            Self::SelfHostFrontendHoldsBackendInProcess {
+                instance,
+                listeners,
+                backends,
+            } => write!(
+                f,
+                "instance {instance:?} holds an untrusted-byte listener frontend [{}] co-resident \
+                 in-process with backend data-plane credential(s) [{}] — under `node_serve = \
+                 node-self-host` a `listen.*` frontend must reach each backend ONLY over a mediated \
+                 `backend-data-plane-serve` link, NEVER in-process (a frontend-parser RCE must not \
+                 touch data directly); move the backend(s) onto a separate data-holder instance the \
+                 frontend relays to over a `backend-data-plane-serve` link",
+                tags(listeners),
+                tags(backends)
+            ),
+            Self::BackendDataPlaneServeLinkNotSingleDataHolder {
+                link,
+                relayer_kv_endpoints,
+                holder_serves_nothing,
+            } => {
+                if *holder_serves_nothing {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `backend-data-plane-serve` with exactly one \
+                         `backend.kv` relayer endpoint [{}] but its OTHER (data-holder) endpoint holds \
+                         NO served guest data-plane backend \
+                         (`backend.sql`/`backend.blob`/`backend.messaging`) — the link serves nothing; \
+                         the data-holder endpoint must hold a served backend it serves under its OWN \
+                         credential for the relayer's verified tenant",
+                        relayer_kv_endpoints.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "link {link:?} is purpose-marked `backend-data-plane-serve` but has {} \
+                         `backend.kv` endpoint(s) [{}] — a backend-data-plane-serve link must have \
+                         EXACTLY ONE `backend.kv` RELAYER endpoint (it resolves the request's verified \
+                         tenant from the control plane) and one non-kv DATA-HOLDER endpoint (which \
+                         serves the relayed op under its own credential); ZERO or TWO `backend.kv` \
+                         endpoints is an ambiguous which-endpoint-relays shape",
+                        relayer_kv_endpoints.len(),
+                        relayer_kv_endpoints.join(", ")
+                    )
+                }
+            }
         }
     }
 }
@@ -1882,7 +2015,22 @@ fn tags(authorities: &[HostAuthority]) -> String {
 ///   ([`CompositionViolation::ExecWasmtimeOutsidePerTenantTemplate`]) — once templates exist the
 ///   guest runtime lives ONLY on per-tenant templates, so a shared cross-tenant wasmtime is refused;
 ///   strictly subsumes the exec.wasmtime-on-scheduler case of the rule above, and likewise gated on
-///   template presence (pre-Phase-4 byte-compatible).
+///   template presence (pre-Phase-4 byte-compatible);
+/// - **(Phase-5 self-host — `node_serve == node-self-host` ONLY)** an instance co-residing a `listen.*`
+///   FRONTEND with ANY `backend.*` in-process
+///   ([`CompositionViolation::SelfHostFrontendHoldsBackendInProcess`] — the MEDIATED-LINK clause: the
+///   node's own serve path reaches each backend only over a mediated `backend-data-plane-serve` link,
+///   never in-process in a frontend, design §4 item 5);
+/// - **(Phase-5 self-host — `node_serve == node-self-host` ONLY)** a [`LinkPurpose::BackendDataPlaneServe`]
+///   link that does NOT designate EXACTLY ONE served-data-holder endpoint
+///   ([`CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder`] — the group-B analog of the
+///   control-authorize-serve single-endpoint check; formalizes the XOR the data-plane relay derivation
+///   relies on structurally). Both Phase-5 clauses are NO-OPs under [`NodeServeMode::GuestWorkloads`]
+///   (the default), so every pre-Phase-5 composition is byte-unchanged.
+///
+/// `node_serve` is the EFFECTIVE serve mode for this composition (the root threads
+/// [`PrivsepConfig::node_serve`]); it is passed explicitly so the two Phase-5 clauses' gating is
+/// visible at every call site and in every test, rather than read implicitly from the config.
 ///
 /// It FLAGS (returns `Ok` with [`CompositionWarning`]s) on:
 /// - a crown jewel held by >1 instance (duplication widens exposure);
@@ -1897,9 +2045,15 @@ fn tags(authorities: &[HostAuthority]) -> String {
 /// and before the first `fork`+`exec`, failing the node closed on `Err`.
 pub fn check_composition_closure(
     cfg: &PrivsepConfig,
+    node_serve: NodeServeMode,
 ) -> Result<CompositionReport, CompositionError> {
     let mut violations = Vec::new();
     let mut warnings = Vec::new();
+
+    // Phase-5 self-host: the two mediated-link / exactly-one-data-holder clauses fire ONLY when the
+    // node is composing its OWN serve path (`node-self-host`). Under `guest-workloads` (the default)
+    // they are NO-OPs, so every pre-Phase-5 composition is byte-unchanged.
+    let self_host = node_serve.is_node_self_host();
 
     // Phase-4 WS-A: does the composition define a per-tenant template at all? The exec.compute ×
     // exec.wasmtime co-residency refusal is gated on this (a composition with no template schedules
@@ -2029,6 +2183,30 @@ pub fn check_composition_closure(
                         instance: name.clone(),
                         listeners,
                         forbidden,
+                    },
+                );
+            }
+        }
+
+        // Phase-5 self-host MEDIATED-LINK clause (REFUSE, `node-self-host` ONLY): a `listen.*` FRONTEND
+        // must hold NO `backend.*` in-process — the node's own serve path reaches each backend only over
+        // a mediated `backend-data-plane-serve` link (design §4 item 5), so a frontend-parser RCE cannot
+        // touch data directly. A `backend.*` DATA-HOLDER that serves its own held backends over a link is
+        // NOT a frontend (it holds no `listen.*`), so this is specifically listener+backend co-residency.
+        // No-op under `guest-workloads`. (Under self-host this coincides on the listener+backend predicate
+        // with the always-on PublicListenerWithSpawnControlOrBackend refusal; both fire, each a distinct
+        // named invariant — see the variant docs.)
+        if self_host {
+            let fe_listeners: Vec<HostAuthority> =
+                held.iter().copied().filter(|a| a.is_listener()).collect();
+            let fe_backends: Vec<HostAuthority> =
+                held.iter().copied().filter(|a| a.is_backend()).collect();
+            if !fe_listeners.is_empty() && !fe_backends.is_empty() {
+                violations.push(
+                    CompositionViolation::SelfHostFrontendHoldsBackendInProcess {
+                        instance: name.clone(),
+                        listeners: fe_listeners,
+                        backends: fe_backends,
                     },
                 );
             }
@@ -2191,6 +2369,71 @@ pub fn check_composition_closure(
                     control_endpoints,
                 },
             );
+        }
+    }
+
+    // --- Purpose-marker closure (Phase-5 self-host, `node-self-host` ONLY): a `backend-data-plane-serve`
+    //     link must designate EXACTLY ONE data-holder, formalizing the XOR the data-plane relay
+    //     derivation (`compute_backend_dataplane_links` in `boatramp`) relies on structurally — the
+    //     group-B analog of the control-authorize-serve single-endpoint check. The RELAYER is the
+    //     `backend.kv` holder (it resolves the request's verified tenant from the control plane); the
+    //     DATA-HOLDER is the OTHER endpoint. So EXACTLY ONE endpoint must hold `backend.kv` (0 or 2 is the
+    //     ambiguous "which endpoint relays?" fault), AND the non-kv data-holder endpoint must hold ≥1
+    //     served guest data-plane backend (else the link serves nothing). Keying on `backend.kv` (not a
+    //     coarse "holds any served backend" XOR) is LOAD-BEARING: the relayer legitimately CO-HOLDS
+    //     backend.blob/backend.messaging (the storage-layer grouping), so both endpoints routinely hold a
+    //     served backend; `backend.kv` is the unambiguous relayer discriminator. No-op under
+    //     `guest-workloads` (byte-unchanged for every pre-Phase-5 composition). Only meaningful when both
+    //     endpoints are hosted (an unhosted endpoint already reports LinkEndpointUnhosted). ---
+    if self_host {
+        for (link_name, link) in &cfg.links {
+            if !link.is_backend_data_plane_serve() {
+                continue;
+            }
+            let (Some(from), Some(to)) =
+                (cfg.instances.get(&link.from), cfg.instances.get(&link.to))
+            else {
+                continue;
+            };
+            let holds = |inst: &PrivsepInstanceConfig, a: HostAuthority| -> bool {
+                inst.capabilities.contains(&a)
+            };
+            let relayer_kv_endpoints: Vec<String> = [(&link.from, from), (&link.to, to)]
+                .into_iter()
+                .filter(|(_, inst)| holds(inst, HostAuthority::BackendKv))
+                .map(|(label, _)| label.clone())
+                .collect();
+            if relayer_kv_endpoints.len() != 1 {
+                // Zero or two `backend.kv` relayer endpoints — ambiguous which endpoint relays.
+                violations.push(
+                    CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder {
+                        link: link_name.clone(),
+                        relayer_kv_endpoints,
+                        holder_serves_nothing: false,
+                    },
+                );
+                continue;
+            }
+            // Exactly one `backend.kv` endpoint = the relayer; the OTHER endpoint is the data-holder and
+            // must itself hold a served guest data-plane backend, else the link serves nothing.
+            let holder = if holds(from, HostAuthority::BackendKv) {
+                to
+            } else {
+                from
+            };
+            let holder_serves = holder
+                .capabilities
+                .iter()
+                .any(|a| a.is_served_data_plane_backend());
+            if !holder_serves {
+                violations.push(
+                    CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder {
+                        link: link_name.clone(),
+                        relayer_kv_endpoints,
+                        holder_serves_nothing: true,
+                    },
+                );
+            }
         }
     }
 
@@ -2837,7 +3080,8 @@ mod tests {
 
     #[test]
     fn valid_least_authority_composition_passes_clean() {
-        let report = check_composition_closure(&clean_composition()).expect("valid composition");
+        let report = check_composition_closure(&clean_composition(), NodeServeMode::GuestWorkloads)
+            .expect("valid composition");
         assert!(
             report.warnings.is_empty(),
             "the clean composition must raise no flags, got {:?}",
@@ -2859,7 +3103,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ExecCompute);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -2879,7 +3123,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::BackendKv);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -2900,7 +3144,7 @@ mod tests {
             .unwrap()
             .capabilities
             .extend([HostAuthority::BackendKv, HostAuthority::ExecCompute]);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         let forbidden = err.violations.iter().find_map(|v| match v {
             CompositionViolation::PublicListenerWithSpawnControlOrBackend {
                 instance,
@@ -2929,7 +3173,7 @@ mod tests {
                 HostAuthority::BackendKv,
             ]),
         );
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -2954,7 +3198,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ControlAdminApi);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -2976,7 +3220,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::BackendSql);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -2999,7 +3243,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::BackendBlob);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(
             err.violations.iter().any(|v| matches!(
                 v,
@@ -3025,7 +3269,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ExecWasmtime);
-        let report = check_composition_closure(&cfg).expect(
+        let report = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).expect(
             "a public parser with exec.wasmtime (no spawn/control/backend) is the allowed inverted frontend",
         );
         // It trips no Finding-2 refusal and raises no F8 flag on the parser either.
@@ -3049,7 +3293,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ListenHttpParse);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::CrownJewelCoResident { instance, conflicts, .. }
@@ -3071,7 +3315,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ExecCompute);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::CrownJewelCoResident { conflicts, .. }
@@ -3093,7 +3337,7 @@ mod tests {
             .unwrap()
             .capabilities
             .push(HostAuthority::ControlAdminApi);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::CrownJewelCoResident { conflicts, .. }
@@ -3110,7 +3354,7 @@ mod tests {
             .unwrap()
             .capabilities
             .retain(|a| *a != HostAuthority::AcmeDnsControl);
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::UnhostedCapabilities { missing }
@@ -3122,7 +3366,7 @@ mod tests {
     fn refuses_zero_capability_instance() {
         let mut cfg = clean_composition();
         cfg.instances.insert("ghost".to_string(), inst(&[]));
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::ZeroCapabilityInstance { instance } if instance == "ghost"
@@ -3141,7 +3385,7 @@ mod tests {
                 purpose: LinkPurpose::Unspecified,
             },
         );
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::LinkEndpointUnhosted { endpoint, .. } if endpoint == "ghost"
@@ -3156,7 +3400,7 @@ mod tests {
             .unwrap()
             .links
             .push("nope".to_string());
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.iter().any(|v| matches!(
             v,
             CompositionViolation::InstanceLinkUnknown { instance, link }
@@ -3170,7 +3414,8 @@ mod tests {
         // A second signer also holds token.signer (union still == ALL; no co-residency).
         cfg.instances
             .insert("signer2".to_string(), inst(&[HostAuthority::TokenSigner]));
-        let report = check_composition_closure(&cfg).expect("duplication is a flag, not a refusal");
+        let report = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("duplication is a flag, not a refusal");
         assert!(report.warnings.iter().any(|w| matches!(
             w,
             CompositionWarning::CrownJewelDuplicated { authority, instances }
@@ -3234,7 +3479,8 @@ mod tests {
             per_tenant: PerTenantPolicy::default(),
             node_serve: NodeServeMode::default(),
         };
-        let report = check_composition_closure(&cfg).expect("F8 is a flag, not a refusal");
+        let report = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("F8 is a flag, not a refusal");
         assert!(report.warnings.iter().any(|w| matches!(
             w,
             CompositionWarning::BackendCoResidentWithExposed { instance, .. } if instance == "fat-edge"
@@ -3297,6 +3543,287 @@ mod tests {
         )));
     }
 
+    // ---- Phase-5 self-host composition-closure clauses (fire ONLY under `node_serve = node-self-host`):
+    //      (1) the MEDIATED-LINK clause — a `listen.*` frontend holds no `backend.*` in-process; and
+    //      (2) the EXACTLY-ONE-served-data-holder clause — a `backend-data-plane-serve` link serves the
+    //      split, each served backend held by exactly one endpoint. Both NO-OPs under guest-workloads. ----
+
+    /// The canonical self-host SPLIT-SQL composition the live gates use (design §Phase-5): an `edge`
+    /// parser FRONTEND (listeners, NO backend) relaying over `to-relayer` to a `relayer`/trio-core that
+    /// HOLDS kv+blob+messaging (served HELD→local) and RELAYS SQL over a dedicated
+    /// `backend-data-plane-serve` link `to-sql` to a `sqlholder` holding ONLY `backend.sql`; plus
+    /// `aux`/`ops`/`jewels` closing the union. Union == ALL; no listener co-resides a backend (clause 1
+    /// clean); each served backend (sql on sqlholder; blob/messaging on relayer) is held by exactly ONE
+    /// endpoint of the serve link (clause 2 clean).
+    fn self_host_split_sql_composition() -> PrivsepConfig {
+        let with_links = |caps: &[HostAuthority], links: &[&str]| {
+            let mut i = inst(caps);
+            i.links = links.iter().map(|s| s.to_string()).collect();
+            i
+        };
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "edge".to_string(),
+            with_links(
+                &[
+                    HostAuthority::ListenPublicTls,
+                    HostAuthority::ListenHttpParse,
+                ],
+                &["to-relayer"],
+            ),
+        );
+        instances.insert(
+            "relayer".to_string(),
+            with_links(
+                &[
+                    HostAuthority::BackendKv,
+                    HostAuthority::BackendBlob,
+                    HostAuthority::BackendMessaging,
+                ],
+                &["to-relayer", "to-sql"],
+            ),
+        );
+        instances.insert(
+            "sqlholder".to_string(),
+            with_links(&[HostAuthority::BackendSql], &["to-sql"]),
+        );
+        instances.insert(
+            "aux".to_string(),
+            inst(&[
+                HostAuthority::ListenMail,
+                HostAuthority::ListenOverlay,
+                HostAuthority::ListenS3Ingress,
+                HostAuthority::ListenInboundTcp,
+                HostAuthority::ListenGateway,
+                HostAuthority::ExecWasmtime,
+                HostAuthority::AcmeDnsControl,
+            ]),
+        );
+        instances.insert(
+            "ops".to_string(),
+            inst(&[HostAuthority::ExecCompute, HostAuthority::ControlAdminApi]),
+        );
+        instances.insert(
+            "jewels".to_string(),
+            inst(&[
+                HostAuthority::SecretsSealer,
+                HostAuthority::TokenSigner,
+                HostAuthority::ImageSigner,
+                HostAuthority::OverlayDialSigner,
+                HostAuthority::S3IngressRoot,
+                HostAuthority::ClusterJoinSigner,
+            ]),
+        );
+        let link = |from: &str, to: &str, purpose: LinkPurpose| PrivsepLink {
+            from: from.to_string(),
+            to: to.to_string(),
+            transport: LinkTransport::default(),
+            purpose,
+        };
+        let mut links = BTreeMap::new();
+        links.insert(
+            "to-relayer".to_string(),
+            link("edge", "relayer", LinkPurpose::Relay),
+        );
+        links.insert(
+            "to-sql".to_string(),
+            link("relayer", "sqlholder", LinkPurpose::BackendDataPlaneServe),
+        );
+        PrivsepConfig {
+            instances,
+            links,
+            supervisor: None,
+            per_tenant: PerTenantPolicy::default(),
+            node_serve: NodeServeMode::NodeSelfHost,
+        }
+    }
+
+    #[test]
+    fn self_host_accepts_the_canonical_split_sql_composition() {
+        // The trio-core + edge-parser + split-sql shape the live gates use is AUTHORIZED under
+        // node-self-host: no listener holds a backend in-process (clause 1), and the `to-sql`
+        // backend-data-plane-serve link serves the split cleanly — sql on `sqlholder`, blob/messaging on
+        // `relayer`, each held by exactly one endpoint (clause 2). No warnings either.
+        let cfg = self_host_split_sql_composition();
+        let report = check_composition_closure(&cfg, NodeServeMode::NodeSelfHost).expect(
+            "the canonical split-sql self-host composition (trio-core + edge-parser + split-sql) is authorized",
+        );
+        assert!(
+            report.warnings.is_empty(),
+            "no flags, got {:?}",
+            report.warnings
+        );
+        // And byte-identical under guest-workloads (the two Phase-5 clauses are the only mode-dependent
+        // checks, and neither fires on this shape in either mode).
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("the split-sql shape is valid under guest-workloads too");
+    }
+
+    #[test]
+    fn self_host_refuses_a_frontend_holding_a_backend_in_process() {
+        // Clause 1 (mediated-link): add `backend.sql` to `edge` (a listener FRONTEND). Under
+        // node-self-host the mediated-link refusal names `edge` + the co-resident listener(s) + backend(s).
+        let mut cfg = self_host_split_sql_composition();
+        cfg.instances
+            .get_mut("edge")
+            .unwrap()
+            .capabilities
+            .push(HostAuthority::BackendSql);
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::SelfHostFrontendHoldsBackendInProcess { instance, listeners, backends }
+                    if instance == "edge"
+                        && listeners.contains(&HostAuthority::ListenHttpParse)
+                        && backends.contains(&HostAuthority::BackendSql)
+            )),
+            "a listener frontend holding a backend in-process must be refused under node-self-host"
+        );
+        // GUEST-WORKLOADS NO-OP: the mediated-link clause itself does NOT fire (Phase-5 self-host only).
+        // (The always-on least-privilege lint still refuses this shape in both modes — a DISTINCT variant.)
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::SelfHostFrontendHoldsBackendInProcess { .. }
+            )),
+            "the mediated-link clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_data_plane_serve_link_with_two_relayer_endpoints() {
+        // Clause 2 (MULTIPLE — ambiguous relayer): give `sqlholder` `backend.kv` too, so BOTH endpoints
+        // of the `to-sql` serve link hold `backend.kv` — ambiguous which endpoint relays (resolves the
+        // request's tenant). Refused under node-self-host, naming the link + the two kv endpoints.
+        let mut cfg = self_host_split_sql_composition();
+        cfg.instances
+            .get_mut("sqlholder")
+            .unwrap()
+            .capabilities
+            .push(HostAuthority::BackendKv);
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { link, relayer_kv_endpoints, holder_serves_nothing }
+                    if link == "to-sql" && !*holder_serves_nothing && relayer_kv_endpoints.len() == 2
+            )),
+            "a backend-data-plane-serve link with TWO backend.kv relayer endpoints must be refused"
+        );
+        // GUEST-WORKLOADS NO-OP.
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
+            )),
+            "the exactly-one-data-holder clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_data_plane_serve_link_with_no_relayer_endpoint() {
+        // Clause 2 (ZERO — ambiguous relayer): a `backend-data-plane-serve` link where NEITHER endpoint
+        // holds `backend.kv` has no relayer to resolve the tenant. Add such a link (`sqlholder` ↔ `aux`,
+        // neither holding `backend.kv`); the valid `to-sql` link stays clean, so this is the SOLE clause-2
+        // fault. Refused under node-self-host.
+        let mut cfg = self_host_split_sql_composition();
+        cfg.links.insert(
+            "no-relayer".to_string(),
+            PrivsepLink {
+                from: "sqlholder".to_string(),
+                to: "aux".to_string(),
+                transport: LinkTransport::default(),
+                purpose: LinkPurpose::BackendDataPlaneServe,
+            },
+        );
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { link, relayer_kv_endpoints, holder_serves_nothing }
+                    if link == "no-relayer" && !*holder_serves_nothing && relayer_kv_endpoints.is_empty()
+            )),
+            "a backend-data-plane-serve link with NO backend.kv relayer endpoint must be refused"
+        );
+        // GUEST-WORKLOADS NO-OP: the link is ignored, the composition is otherwise clean.
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
+            )),
+            "the exactly-one-data-holder clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn self_host_refuses_a_data_plane_serve_link_whose_holder_serves_nothing() {
+        // Clause 2 (holder serves nothing): exactly one `backend.kv` relayer (`relayer`), but the OTHER
+        // (data-holder) endpoint holds no served backend. Re-point `to-sql` at `ops` (exec.compute +
+        // control, no served backend) — the relayer is unambiguous but the holder has nothing to serve.
+        // Refused under node-self-host.
+        let mut cfg = self_host_split_sql_composition();
+        cfg.links.get_mut("to-sql").unwrap().to = "ops".to_string();
+        assert!(
+            has_violation_self_host(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { link, relayer_kv_endpoints, holder_serves_nothing }
+                    if link == "to-sql" && *holder_serves_nothing
+                        && relayer_kv_endpoints == &vec!["relayer".to_string()]
+            )),
+            "a backend-data-plane-serve link whose data-holder holds no served backend must be refused"
+        );
+        // GUEST-WORKLOADS NO-OP.
+        assert!(
+            !has_violation(&cfg, |v| matches!(
+                v,
+                CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
+            )),
+            "the exactly-one-data-holder clause must be a no-op under guest-workloads"
+        );
+    }
+
+    #[test]
+    fn both_phase5_clauses_are_noops_under_guest_workloads() {
+        // A composition that trips BOTH Phase-5 clauses under node-self-host: `edge` holds a listener +
+        // a backend in-process (clause 1), AND the `to-sql` link gets a SECOND `backend.kv` endpoint
+        // (clause 2 — ambiguous relayer). Under guest-workloads NEITHER Phase-5 variant appears — the
+        // mode gate is byte-for-byte.
+        let mut cfg = self_host_split_sql_composition();
+        cfg.instances
+            .get_mut("edge")
+            .unwrap()
+            .capabilities
+            .push(HostAuthority::BackendBlob);
+        cfg.instances
+            .get_mut("sqlholder")
+            .unwrap()
+            .capabilities
+            .push(HostAuthority::BackendKv);
+        // node-self-host: both Phase-5 variants fire.
+        assert!(has_violation_self_host(&cfg, |v| matches!(
+            v,
+            CompositionViolation::SelfHostFrontendHoldsBackendInProcess { .. }
+        )));
+        assert!(has_violation_self_host(&cfg, |v| matches!(
+            v,
+            CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
+        )));
+        // guest-workloads: NEITHER Phase-5 variant appears (whatever else the base lints say).
+        let gw_had_phase5 = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .err()
+            .is_some_and(|e| {
+                e.violations.iter().any(|v| {
+                    matches!(
+                        v,
+                        CompositionViolation::SelfHostFrontendHoldsBackendInProcess { .. }
+                            | CompositionViolation::BackendDataPlaneServeLinkNotSingleDataHolder { .. }
+                    )
+                })
+            });
+        assert!(
+            !gw_had_phase5,
+            "neither Phase-5 clause may fire under guest-workloads"
+        );
+    }
+
     #[test]
     fn collects_every_violation_at_once() {
         // A zero-cap instance + a bad link → both reported in one error.
@@ -3311,7 +3838,7 @@ mod tests {
                 purpose: LinkPurpose::Unspecified,
             },
         );
-        let err = check_composition_closure(&cfg).unwrap_err();
+        let err = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).unwrap_err();
         assert!(err.violations.len() >= 2);
         assert!(
             err.violations
@@ -3556,14 +4083,16 @@ mod tests {
             node_serve: NodeServeMode::default(),
         };
         let authorityserve_fault = |cfg: &PrivsepConfig| {
-            check_composition_closure(cfg).err().is_some_and(|e| {
-                e.violations.iter().any(|v| {
-                    matches!(
-                        v,
-                        CompositionViolation::AuthorityServeLinkNotSingleCrownJewel { .. }
-                    )
+            check_composition_closure(cfg, NodeServeMode::GuestWorkloads)
+                .err()
+                .is_some_and(|e| {
+                    e.violations.iter().any(|v| {
+                        matches!(
+                            v,
+                            CompositionViolation::AuthorityServeLinkNotSingleCrownJewel { .. }
+                        )
+                    })
                 })
-            })
         };
         assert!(
             !authorityserve_fault(&cfg),
@@ -3623,14 +4152,16 @@ mod tests {
             node_serve: NodeServeMode::default(),
         };
         let control_fault = |cfg: &PrivsepConfig| {
-            check_composition_closure(cfg).err().is_some_and(|e| {
-                e.violations.iter().any(|v| {
+            check_composition_closure(cfg, NodeServeMode::GuestWorkloads)
+                .err()
+                .is_some_and(|e| {
+                    e.violations.iter().any(|v| {
                     matches!(
                         v,
                         CompositionViolation::ControlAuthorizeServeLinkNotSingleControlApi { .. }
                     )
                 })
-            })
+                })
         };
         assert!(
             !control_fault(&cfg),
@@ -3779,7 +4310,18 @@ mod tests {
     }
 
     fn has_violation(cfg: &PrivsepConfig, pred: impl Fn(&CompositionViolation) -> bool) -> bool {
-        check_composition_closure(cfg)
+        check_composition_closure(cfg, NodeServeMode::GuestWorkloads)
+            .err()
+            .is_some_and(|e| e.violations.iter().any(pred))
+    }
+
+    /// Like [`has_violation`] but under [`NodeServeMode::NodeSelfHost`] — for the two Phase-5 clauses
+    /// that fire ONLY when the node composes its own serve path.
+    fn has_violation_self_host(
+        cfg: &PrivsepConfig,
+        pred: impl Fn(&CompositionViolation) -> bool,
+    ) -> bool {
+        check_composition_closure(cfg, NodeServeMode::NodeSelfHost)
             .err()
             .is_some_and(|e| e.violations.iter().any(pred))
     }
@@ -3821,8 +4363,11 @@ mod tests {
 
     #[test]
     fn valid_wasm_template_composition_passes_clean() {
-        let report =
-            check_composition_closure(&phase4_template_composition()).expect("valid composition");
+        let report = check_composition_closure(
+            &phase4_template_composition(),
+            NodeServeMode::GuestWorkloads,
+        )
+        .expect("valid composition");
         assert!(
             report.warnings.is_empty(),
             "the valid template composition must raise no flags, got {:?}",
@@ -3839,7 +4384,7 @@ mod tests {
         // `os-process` passes clean, proving the refusal is the substrate's.
         let mut cfg = phase4_template_composition();
         assert!(
-            check_composition_closure(&cfg).is_ok(),
+            check_composition_closure(&cfg, NodeServeMode::GuestWorkloads).is_ok(),
             "the template composition is clean on the default os-process substrate"
         );
         cfg.instances.get_mut("tenant-wasm").unwrap().substrate = InstanceSubstrate::Container;
@@ -3954,7 +4499,8 @@ mod tests {
                 .values()
                 .any(|i| i.lifecycle.is_per_tenant_template())
         );
-        let report = check_composition_closure(&cfg).expect("pre-Phase-4 composition is unchanged");
+        let report = check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("pre-Phase-4 composition is unchanged");
         assert!(report.warnings.is_empty());
         // Explicitly: no co-residency violation can arise without a template.
         assert!(!has_violation(&cfg, |v| matches!(
@@ -3970,7 +4516,8 @@ mod tests {
         // control}; `data`={backend.*}; `signer`={6 crown jewels}} is authorized — exec.wasmtime lives
         // ONLY on the per-tenant template.
         let mut cfg = phase4_template_composition();
-        check_composition_closure(&cfg).expect("the canonical Phase-4 composition is authorized");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("the canonical Phase-4 composition is authorized");
 
         // Now add exec.wasmtime to the STATIC `data` instance. Rule (a) does not apply (data is not a
         // template) and rule (b) does not fire (data holds no exec.compute), yet this stands up a
@@ -4005,7 +4552,8 @@ mod tests {
                 .capabilities
                 .contains(&HostAuthority::ExecWasmtime)
         );
-        check_composition_closure(&cfg).expect("a no-template composition is unchanged");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("a no-template composition is unchanged");
         assert!(!has_violation(&cfg, |v| matches!(
             v,
             CompositionViolation::ExecWasmtimeOutsidePerTenantTemplate { .. }
@@ -4022,7 +4570,8 @@ mod tests {
         for inst in cfg.instances.values() {
             assert_eq!(inst.lifecycle, InstanceLifecycle::Static);
         }
-        check_composition_closure(&cfg).expect("the pre-Phase-4 clean composition is unchanged");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("the pre-Phase-4 clean composition is unchanged");
     }
 
     #[test]
@@ -4415,7 +4964,8 @@ mod tests {
         set_substrate(&mut cfg, "signer", InstanceSubstrate::Vm);
         check_vm_secret_blindness_closure(&cfg, true)
             .expect("a co-located sealer+signer in one VM is self-sufficient (P1)");
-        check_composition_closure(&cfg).expect("the base composition-closure lint still passes");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("the base composition-closure lint still passes");
     }
 
     #[test]
@@ -4426,7 +4976,8 @@ mod tests {
         set_substrate(&mut cfg, "parser", InstanceSubstrate::Vm);
         check_vm_secret_blindness_closure(&cfg, true)
             .expect("a key-free VM parser frontend is allowed (P3)");
-        check_composition_closure(&cfg).expect("the base composition-closure lint still passes");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("the base composition-closure lint still passes");
     }
 
     #[test]
@@ -4442,7 +4993,8 @@ mod tests {
             );
         }
         // The existing closure checks are unmodified and keep passing.
-        check_composition_closure(&clean_composition()).expect("base composition lint unchanged");
+        check_composition_closure(&clean_composition(), NodeServeMode::GuestWorkloads)
+            .expect("base composition lint unchanged");
         check_sealed_signer_closure(&split_signer_composition(), true)
             .expect("sealed-signer lint unchanged");
     }
@@ -4583,7 +5135,8 @@ mod tests {
             other => panic!("wrong variant / wrong reason: {other:?}"),
         }
         // The base composition-closure lint is unaffected by substrate — still valid (no regression).
-        check_composition_closure(&cfg).expect("base composition lint still passes");
+        check_composition_closure(&cfg, NodeServeMode::GuestWorkloads)
+            .expect("base composition lint still passes");
     }
 
     #[test]
