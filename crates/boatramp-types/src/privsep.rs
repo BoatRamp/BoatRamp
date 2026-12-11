@@ -3558,7 +3558,7 @@ mod tests {
     fn self_host_split_sql_composition() -> PrivsepConfig {
         let with_links = |caps: &[HostAuthority], links: &[&str]| {
             let mut i = inst(caps);
-            i.links = links.iter().map(|s| s.to_string()).collect();
+            i.links = links.iter().copied().map(String::from).collect();
             i
         };
         let mut instances = BTreeMap::new();
