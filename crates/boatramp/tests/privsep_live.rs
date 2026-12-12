@@ -3471,7 +3471,11 @@ fn privsep_node_self_host_messaging_data_plane_serves_end_to_end() {
     let mut nonce: u128 = 0;
     let mut serve = |path: &str, host: &str, body: &str| -> Option<String> {
         nonce += 1;
-        let (token, pop) = mint(nonce, path, host);
+        // The PoP binds `cred.path = req.uri().path()` (query EXCLUDED), so SIGN the bare path (before
+        // any `?query`) but SEND the full path+query — a publish variant's `?delay-ms=`/`?ttl-ms=`/
+        // `?priority=` rides the query without breaking the PoP (mirrors the blob LIST gate).
+        let sign_path = path.split('?').next().unwrap_or(path);
+        let (token, pop) = mint(nonce, sign_path, host);
         try_http_post_body_authed(&addr, path, host, body, &token, nonce, &pop).ok()
     };
     loop {
@@ -3508,6 +3512,20 @@ fn privsep_node_self_host_messaging_data_plane_serves_end_to_end() {
     )
     .expect("issue the unauthenticated messaging consume");
 
+    // OP-COMPLETENESS (monolith guest-WIT parity): a publish VARIANT (delayed — `?delay-ms=` rides the
+    // query, PoP binds the bare path) + the read-only stats gauges (topic-stats + groups) each SERVE
+    // end-to-end under the real sandbox + end-principal auth.
+    let variant = serve(
+        "/_node/messaging/publish/orders?delay-ms=50",
+        "tenant-a.test",
+        "msgDelayed",
+    )
+    .expect("publish a delayed-variant message");
+    let stats_a = serve("/_node/messaging/stats/orders", "tenant-a.test", "")
+        .expect("read tenant-a's topic-stats gauges");
+    let groups_a = serve("/_node/messaging/groups/orders", "tenant-a.test", "")
+        .expect("read tenant-a's consumer-group gauges");
+
     let _ = root_proc.kill();
     let _ = root_proc.wait();
 
@@ -3531,10 +3549,25 @@ fn privsep_node_self_host_messaging_data_plane_serves_end_to_end() {
         "an UNAUTHENTICATED /_node/messaging/* request must be REFUSED fail-closed (503, default-deny), \
          got:\n{unauth}"
     );
+    assert!(
+        variant.starts_with("HTTP/1.1 200") && variant.contains("published=1"),
+        "a publish VARIANT (delayed — `?delay-ms=`) must SERVE 200 + publish under the tenant's scoped \
+         topic (the serve relays to publish_delayed_ctx), got:\n{variant}"
+    );
+    assert!(
+        stats_a.starts_with("HTTP/1.1 200") && stats_a.contains("backlog="),
+        "tenant-a's topic-stats must SERVE 200 with the read-only gauges (dead_letter/backlog/in_flight) \
+         for its scoped topic, got:\n{stats_a}"
+    );
+    assert!(
+        groups_a.starts_with("HTTP/1.1 200") && groups_a.contains("groups="),
+        "tenant-a's consumer-group gauges must SERVE 200 for its scoped topic, got:\n{groups_a}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 
     println!("PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE AUTH OK");
+    println!("PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE OPS OK");
     println!("PRIVSEP NODE SELF-HOST MESSAGING DATA-PLANE OK");
 }
 

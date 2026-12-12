@@ -7593,21 +7593,62 @@ mod instance_serve {
         pub list_after: Option<String>,
     }
 
+    /// The exact bus operation a [`MessagingDataPlaneOp`] carries — monolith guest-WIT parity (the
+    /// `boatramp_core::messaging::Messaging` trait + the guest messaging shim / `messaging-stats`
+    /// capability). WRITE-class ops (every publish variant) require `Site·Write`; READ-class ops
+    /// (`Consume`/`TopicStats`/`Groups`) require `Site·Read` — [`is_read_class`](Self::is_read_class)
+    /// is the SINGLE SOURCE OF TRUTH so the required right can never desync from the op.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum MessagingOpKind {
+        /// Publish `payload` to the tenant-scoped topic (write) — `publish_ctx`.
+        Publish,
+        /// Publish with a visibility DELAY (write) — `publish_delayed_ctx`.
+        PublishDelayed { delay_ms: u64 },
+        /// Publish with a TTL — dead-lettered if unconsumed in time (write) — `publish_with_ttl_ctx`.
+        PublishWithTtl { ttl_ms: u64 },
+        /// Publish with a delivery PRIORITY (write) — `publish_with_priority_ctx`.
+        PublishWithPriority { priority: u8 },
+        /// Consume: a NON-destructive tenant-scoped backlog peek (read).
+        Consume,
+        /// Read-only topic gauges: dead-letter / backlog / in-flight (`messaging-stats` get).
+        TopicStats,
+        /// Read-only per-consumer-group gauges (`messaging-stats` groups).
+        Groups,
+    }
+
+    impl MessagingOpKind {
+        /// READ-class (⇒ `Site·Read`) iff a consume/peek or a read-only gauge; every publish variant is
+        /// WRITE-class (⇒ `Site·Write`). The SINGLE SOURCE OF TRUTH for the required right.
+        pub(super) fn is_read_class(&self) -> bool {
+            matches!(self, Self::Consume | Self::TopicStats | Self::Groups)
+        }
+    }
+
     /// A MESSAGING (bus) op relayed to the `backend.messaging` holder's guest data plane (Phase-5). The
     /// `topic` is the guest's topic; it is NEVER reached verbatim — the serving holder prepends the
     /// VERIFIED `(project, site, tenant)` scope prefix (structural topic-namespace confinement) AND
     /// stamps the VERIFIED tenant as the per-message `signed_context` (host-stamped from the verified
     /// credential, NEVER guest-asserted — the signed_context model, memory bus-publish-tenant-propagation)
-    /// BEFORE any bus reach. A PUBLISH (`publish == true`) publishes the `payload`; a CONSUME (`publish ==
-    /// false`) reads the tenant-scoped backlog NON-destructively.
+    /// BEFORE any bus reach. A publish variant publishes the `payload`; a consume/stats op reads the
+    /// tenant-scoped backlog or gauges NON-destructively.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) struct MessagingDataPlaneOp {
         /// The guest topic — scope-prefixed + traversal-validated at the holder, never verbatim.
         pub topic: String,
-        /// A publish (of `payload`) vs a consume (a non-destructive tenant-scoped backlog read).
-        pub publish: bool,
-        /// The message payload for a publish (the request body); `None` (ignored) for a consume.
+        /// The exact bus op (publish variant / consume / topic-stats / groups).
+        pub kind: MessagingOpKind,
+        /// The message payload for a publish variant (the request body); `None` (ignored) otherwise.
         pub payload: Option<Vec<u8>>,
+    }
+
+    /// A per-consumer-group gauge (the self-host analog of the guest `messaging-stats` `group-stats`):
+    /// the group name + its in-flight (leased-unacked) count + its lag (queued-beyond-hwm). Confined to
+    /// the tenant's scoped topic (the group registry is keyed under the scoped-topic prefix).
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) struct MessagingGroupStat {
+        pub group: String,
+        pub in_flight: u64,
+        pub lag: u64,
     }
 
     /// The authority-specific operation a [`BackendDataPlaneCall`] carries (parameterized over the served
@@ -7702,6 +7743,17 @@ mod instance_serve {
         /// A consume's tenant-scoped message payloads (a NON-destructive backlog read — zero foreign
         /// messages by the scoped-topic confinement).
         Messages(Vec<Vec<u8>>),
+        /// Read-only topic gauges for the tenant's scoped topic (dead-letter / backlog / in-flight) —
+        /// the ALREADY-computed `messaging-stats` gauges, read under the scoped topic (zero foreign
+        /// tenant by the scoped-topic confinement).
+        TopicStats {
+            dead_letter_count: u64,
+            backlog: u64,
+            in_flight: u64,
+        },
+        /// Read-only per-consumer-group gauges for the tenant's scoped topic (empty for a work-queue
+        /// topic) — only the scoped topic's own groups (zero foreign tenant by the scoped-topic prefix).
+        Groups(Vec<MessagingGroupStat>),
     }
 
     /// The bounded reply the `backend.*` holder answers a [`BackendDataPlaneCall`] with (Phase-5). It is
@@ -8572,39 +8624,118 @@ mod instance_serve {
             // resolves THIS verified tenant, which the SQL binding injects into RLS as `app.tenant_id`).
             let signed_context = format!("{}/{}/{}", call.project, call.site, call.tenant);
 
-            if op.publish {
-                let payload = op.payload.clone().unwrap_or_default();
-                match self
-                    .bus
-                    .publish_ctx(&scoped_topic, &payload, Some(&signed_context))
-                    .await
-                {
-                    Ok(()) => {
-                        BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1))
+            // Map a publish-variant bus Result the SAME way for every variant.
+            let published = |r: Result<(), boatramp_core::messaging::MessagingError>| match r {
+                Ok(()) => BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1)),
+                Err(e) => BackendDataPlaneReply::Refused {
+                    reason: format!(
+                        "served messaging data plane refused: publishing to the tenant-scoped topic \
+                         failed ({e})"
+                    ),
+                },
+            };
+            let payload = op.payload.clone().unwrap_or_default();
+            match &op.kind {
+                MessagingOpKind::Publish => published(
+                    self.bus
+                        .publish_ctx(&scoped_topic, &payload, Some(&signed_context))
+                        .await,
+                ),
+                MessagingOpKind::PublishDelayed { delay_ms } => published(
+                    self.bus
+                        .publish_delayed_ctx(
+                            &scoped_topic,
+                            &payload,
+                            std::time::Duration::from_millis(*delay_ms),
+                            Some(&signed_context),
+                        )
+                        .await,
+                ),
+                MessagingOpKind::PublishWithTtl { ttl_ms } => published(
+                    self.bus
+                        .publish_with_ttl_ctx(
+                            &scoped_topic,
+                            &payload,
+                            std::time::Duration::from_millis(*ttl_ms),
+                            Some(&signed_context),
+                        )
+                        .await,
+                ),
+                MessagingOpKind::PublishWithPriority { priority } => published(
+                    self.bus
+                        .publish_with_priority_ctx(
+                            &scoped_topic,
+                            &payload,
+                            *priority,
+                            Some(&signed_context),
+                        )
+                        .await,
+                ),
+                MessagingOpKind::Consume => {
+                    // CONSUME = a NON-destructive backlog peek on the tenant-scoped work-queue topic (no
+                    // lease taken, no attempt charged). Destructive `claim`/`ack` is NOT a guest-facing
+                    // monolith op (the host manages ack internally) — deliberately not served.
+                    match self.bus.peek(&scoped_topic, Self::CONSUME_MAX_BATCH).await {
+                        Ok(msgs) => {
+                            BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Messages(
+                                msgs.into_iter().map(|m| m.payload).collect(),
+                            ))
+                        }
+                        Err(e) => BackendDataPlaneReply::Refused {
+                            reason: format!(
+                                "served messaging data plane refused: reading the tenant-scoped backlog \
+                                 failed ({e})"
+                            ),
+                        },
                     }
-                    Err(e) => BackendDataPlaneReply::Refused {
-                        reason: format!(
-                            "served messaging data plane refused: publishing to the tenant-scoped topic \
-                             failed ({e})"
-                        ),
-                    },
                 }
-            } else {
-                // CONSUME = a NON-destructive backlog peek on the tenant-scoped work-queue topic (no
-                // lease taken, no attempt charged). Destructive `claim`/`ack` + consumer-group offset
-                // tracking are the flagged follow-on (owner/Security eye — see the hand-back).
-                match self.bus.peek(&scoped_topic, Self::CONSUME_MAX_BATCH).await {
-                    Ok(msgs) => {
-                        BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Messages(
-                            msgs.into_iter().map(|m| m.payload).collect(),
-                        ))
+                MessagingOpKind::TopicStats => {
+                    // ALREADY-computed read-only gauges for the tenant's SCOPED topic — the SAME trait
+                    // methods the guest `messaging-stats` capability reads; zero foreign tenant by the
+                    // scoped-topic prefix (every method is topic-prefix-keyed).
+                    match (
+                        self.bus.dead_letter_count(&scoped_topic).await,
+                        self.bus.backlog(&scoped_topic).await,
+                        self.bus.in_flight_count(&scoped_topic).await,
+                    ) {
+                        (Ok(dead_letter_count), Ok(backlog), Ok(in_flight)) => {
+                            BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::TopicStats {
+                                dead_letter_count: dead_letter_count as u64,
+                                backlog: backlog as u64,
+                                in_flight: in_flight as u64,
+                            })
+                        }
+                        _ => BackendDataPlaneReply::Refused {
+                            reason:
+                                "served messaging data plane refused: reading the tenant-scoped \
+                                     topic gauges failed"
+                                    .to_string(),
+                        },
                     }
-                    Err(e) => BackendDataPlaneReply::Refused {
-                        reason: format!(
-                            "served messaging data plane refused: reading the tenant-scoped backlog \
-                             failed ({e})"
-                        ),
-                    },
+                }
+                MessagingOpKind::Groups => {
+                    // Per-consumer-group gauges for the tenant's SCOPED topic (`list_groups` is keyed on
+                    // the scoped-topic KV prefix — only this tenant's groups, never another's).
+                    match self.bus.list_groups(&scoped_topic).await {
+                        Ok(groups) => {
+                            BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Groups(
+                                groups
+                                    .into_iter()
+                                    .map(|g| MessagingGroupStat {
+                                        group: g.group,
+                                        in_flight: g.in_flight as u64,
+                                        lag: g.lag as u64,
+                                    })
+                                    .collect(),
+                            ))
+                        }
+                        Err(e) => BackendDataPlaneReply::Refused {
+                            reason: format!(
+                                "served messaging data plane refused: reading the tenant-scoped \
+                                 consumer-group gauges failed ({e})"
+                            ),
+                        },
+                    }
                 }
             }
         }
@@ -9832,11 +9963,21 @@ mod instance_serve {
                     })
                 }
                 HostAuthority::BackendMessaging => {
-                    // The TOPIC rides the reserved path; the body is the payload (publish only).
+                    // The TOPIC rides the reserved path; the body is the payload (publish variants only).
+                    // `messaging_kind` is the exact op (the classifier pinned the verb; classify_request
+                    // refined a publish variant from the query). `None` ⇒ a malformed/ambiguous publish
+                    // variant query ⇒ refuse fail-closed.
+                    let Some(kind) = route.messaging_kind.clone() else {
+                        return fail_closed_response(
+                            "messaging data plane refused: malformed or ambiguous publish variant query \
+                             (use at most one of ?delay-ms= / ?ttl-ms= / ?priority= with a numeric value)",
+                        );
+                    };
+                    let is_publish = !kind.is_read_class();
                     BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
                         topic: route.resource.clone(),
-                        publish: !route.read_only,
-                        payload: if route.read_only { None } else { body },
+                        kind,
+                        payload: if is_publish { body } else { None },
                     })
                 }
                 other => {
@@ -11038,6 +11179,33 @@ mod instance_serve {
                 }
                 boatramp_http::response(200, body.into_bytes())
             }
+            MessagingDataPlaneResult::TopicStats {
+                dead_letter_count,
+                backlog,
+                in_flight,
+            } => boatramp_http::response(
+                200,
+                format!(
+                    "# boatramp privsep node-self-host messaging data plane (backend.messaging): \
+                     read-only gauges for the tenant-scoped topic (tenant-confined)\n\
+                     dead_letter_count={dead_letter_count}\nbacklog={backlog}\nin_flight={in_flight}\n"
+                )
+                .into_bytes(),
+            ),
+            MessagingDataPlaneResult::Groups(groups) => {
+                let mut body = String::from(
+                    "# boatramp privsep node-self-host messaging data plane (backend.messaging): \
+                     per-consumer-group gauges for the tenant-scoped topic (tenant-confined)\n",
+                );
+                body.push_str(&format!("groups={}\n", groups.len()));
+                for g in groups {
+                    body.push_str(&format!(
+                        "group={} in_flight={} lag={}\n",
+                        g.group, g.in_flight, g.lag
+                    ));
+                }
+                boatramp_http::response(200, body.into_bytes())
+            }
         }
     }
 
@@ -11657,6 +11825,12 @@ mod instance_serve {
         pub list_limit: Option<u32>,
         /// Blob `List` ONLY: the opaque resume cursor from the `?after=` query; `None` otherwise.
         pub list_after: Option<String>,
+        /// For a `backend.messaging` route ONLY: the exact bus op the reserved verb selected
+        /// (`publish`/`consume`/`stats`/`groups`) — messaging has FOUR verbs, so `read_only` alone
+        /// cannot name it (consume/stats/groups are all read). A base `Publish` is UPGRADED to a
+        /// delayed/ttl/priority variant in `classify_request` from the `?delay-ms=`/`?ttl-ms=`/
+        /// `?priority=` query (which the classifier, having no uri, cannot see). `None` for sql/blob.
+        pub messaging_kind: Option<MessagingOpKind>,
     }
 
     /// The decomposed sub-ops + parsed operation of a control-plane [`RequestPlan::ControlMutation`].
@@ -11838,23 +12012,41 @@ mod instance_serve {
                 // (which has the uri); the path classifier sees no query.
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             });
         }
-        // SQL + MESSAGING: a binary read/write class. (prefix, authority, read-class, write-class).
-        const TABLE: [(&str, HostAuthority, &str, &str); 2] = [
-            (
-                SQL_DATA_PLANE_PATH_PREFIX,
-                HostAuthority::BackendSql,
-                "read",
-                "write",
-            ),
-            (
-                MESSAGING_DATA_PLANE_PATH_PREFIX,
-                HostAuthority::BackendMessaging,
-                "consume",
-                "publish",
-            ),
-        ];
+        // MESSAGING has FOUR reserved verbs: `publish` (write) + `consume`/`stats`/`groups` (read) —
+        // monolith guest-WIT parity (the `messaging` publish variants + the read-only `messaging-stats`
+        // gauges). The class is pinned by the segment; a base `Publish` is UPGRADED to a delayed/ttl/
+        // priority variant in `classify_request` from the `?delay-ms=`/`?ttl-ms=`/`?priority=` query.
+        if let Some(rest) = path.strip_prefix(MESSAGING_DATA_PLANE_PATH_PREFIX) {
+            let (class, resource) = rest.split_once('/').unwrap_or((rest, ""));
+            let kind = match class {
+                "publish" => MessagingOpKind::Publish,
+                "consume" => MessagingOpKind::Consume,
+                "stats" => MessagingOpKind::TopicStats,
+                "groups" => MessagingOpKind::Groups,
+                _ => return None,
+            };
+            return Some(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendMessaging,
+                // DERIVE the auth class from the op (SINGLE SOURCE OF TRUTH): consume/stats/groups are
+                // read, every publish variant is write.
+                read_only: kind.is_read_class(),
+                resource: resource.to_string(),
+                blob_kind: None,
+                list_limit: None,
+                list_after: None,
+                messaging_kind: Some(kind),
+            });
+        }
+        // SQL: a binary read/write class. (prefix, authority, read-class, write-class).
+        const TABLE: [(&str, HostAuthority, &str, &str); 1] = [(
+            SQL_DATA_PLANE_PATH_PREFIX,
+            HostAuthority::BackendSql,
+            "read",
+            "write",
+        )];
         for (prefix, authority, read_seg, write_seg) in TABLE {
             let Some(rest) = path.strip_prefix(prefix) else {
                 continue;
@@ -11875,6 +12067,7 @@ mod instance_serve {
                 blob_kind: None,
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             });
         }
         None
@@ -11900,6 +12093,38 @@ mod instance_serve {
             }
         }
         (limit, after)
+    }
+
+    /// Parse a messaging publish's OPTIONAL delivery-mode query into the exact publish variant. The WIT
+    /// modes are MUTUALLY EXCLUSIVE, so: no mode param ⇒ plain [`MessagingOpKind::Publish`]; EXACTLY ONE
+    /// recognized param with a valid numeric value ⇒ its variant (`?delay-ms=` ⇒ delayed, `?ttl-ms=` ⇒
+    /// ttl, `?priority=` ⇒ priority); MORE THAN ONE mode param (ambiguous) or a non-numeric/out-of-range
+    /// value ⇒ `None` (the op construction refuses fail-closed). Unknown params are ignored. Values are
+    /// plain integers (no percent-decode). Pure (host-testable).
+    fn parse_messaging_publish_variant(query: Option<&str>) -> Option<MessagingOpKind> {
+        let mut found: Option<MessagingOpKind> = None;
+        for pair in query.unwrap_or("").split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let variant = match k {
+                "delay-ms" => MessagingOpKind::PublishDelayed {
+                    delay_ms: v.parse::<u64>().ok()?,
+                },
+                "ttl-ms" => MessagingOpKind::PublishWithTtl {
+                    ttl_ms: v.parse::<u64>().ok()?,
+                },
+                "priority" => MessagingOpKind::PublishWithPriority {
+                    priority: v.parse::<u8>().ok()?,
+                },
+                _ => continue, // ignore unknown params
+            };
+            if found.is_some() {
+                return None; // more than one mutually-exclusive mode param — ambiguous, fail closed
+            }
+            found = Some(variant);
+        }
+        Some(found.unwrap_or(MessagingOpKind::Publish))
     }
 
     /// Classify a request into its per-authority [`RequestPlan`] decomposition + the recognized
@@ -11931,6 +12156,13 @@ mod instance_serve {
                 let (limit, after) = parse_blob_list_query(req.uri().query());
                 route.list_limit = limit;
                 route.list_after = after;
+            }
+            // A messaging PUBLISH may select a delayed/ttl/priority variant via the query (the modes are
+            // mutually exclusive — at most ONE). `None` ⇒ a malformed/ambiguous variant query, carried as
+            // `messaging_kind = None` so the op construction refuses fail-closed. consume/stats/groups
+            // ignore the query (they are never `Publish` here).
+            if matches!(route.messaging_kind, Some(MessagingOpKind::Publish)) {
+                route.messaging_kind = parse_messaging_publish_variant(req.uri().query());
             }
             return RequestPlan::BackendDataPlane(route);
         }
@@ -14525,6 +14757,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     blob_kind: None,
                     list_limit: None,
                     list_after: None,
+                    messaging_kind: None,
                 }),
                 "{m} /_node/sql/read/.. is a read-only SQL data-plane op"
             );
@@ -14539,6 +14772,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: None,
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "POST /_node/sql/write/.. is a read-write SQL data-plane op"
         );
@@ -14564,7 +14798,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 .expect("build a test request");
             classify_request(&req)
         };
-        use super::instance_serve::BlobOpKind;
+        use super::instance_serve::{BlobOpKind, MessagingOpKind};
         // `/_node/blob/read/<key>` ⇒ a read-only blob GET whose resource is the object key (incl. slashes).
         assert_eq!(
             classify("GET", "/_node/blob/read/dir/obj.bin"),
@@ -14575,6 +14809,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::Get),
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "GET /_node/blob/read/<key> is a read-only blob GET carrying the object key"
         );
@@ -14588,6 +14823,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::Put),
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "POST /_node/blob/write/<key> is a write blob PUT"
         );
@@ -14601,6 +14837,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::Head),
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "GET /_node/blob/head/<key> is a read-class blob HEAD"
         );
@@ -14614,6 +14851,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::Delete),
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "POST /_node/blob/delete/<key> is a write-class blob DELETE"
         );
@@ -14627,6 +14865,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::List),
                 list_limit: None,
                 list_after: None,
+                messaging_kind: None,
             }),
             "GET /_node/blob/list/<prefix> is a read-class blob LIST"
         );
@@ -14640,6 +14879,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: Some(BlobOpKind::List),
                 list_limit: Some(5),
                 list_after: Some("abc123".to_string()),
+                messaging_kind: None,
             }),
             "a blob LIST query ?limit=&after= parses pagination into the route"
         );
@@ -14653,6 +14893,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: None,
                 list_limit: None,
                 list_after: None,
+                messaging_kind: Some(MessagingOpKind::Publish),
             }),
             "POST /_node/messaging/publish/<topic> is a publish messaging op"
         );
@@ -14666,6 +14907,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 blob_kind: None,
                 list_limit: None,
                 list_after: None,
+                messaging_kind: Some(MessagingOpKind::Consume),
             }),
             "GET /_node/messaging/consume/<topic> is a consume messaging op"
         );
@@ -16166,7 +16408,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
     async fn p5_messaging_data_plane_server_confines_each_tenant_zero_leak() {
         use super::instance_serve::{
             BackendDataPlaneOp, BackendDataPlaneReply, MessagingDataPlaneOp,
-            MessagingDataPlaneResult,
+            MessagingDataPlaneResult, MessagingOpKind,
         };
 
         let (dir, server) = build_test_messaging_plane("server").await;
@@ -16179,7 +16421,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 tenant: tenant.to_string(),
                 op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
                     topic: topic.to_string(),
-                    publish: true,
+                    kind: super::instance_serve::MessagingOpKind::Publish,
                     payload: Some(payload.as_bytes().to_vec()),
                 }),
             }
@@ -16191,7 +16433,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             tenant: tenant.to_string(),
             op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
                 topic: topic.to_string(),
-                publish: false,
+                kind: super::instance_serve::MessagingOpKind::Consume,
                 payload: None,
             }),
         };
@@ -16242,6 +16484,110 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         mismatched.authority = HostAuthority::BackendSql;
         assert!(matches!(
             server.serve(&mismatched).await,
+            BackendDataPlaneReply::Refused { .. }
+        ));
+
+        // OP-COMPLETENESS (monolith guest-WIT parity) — publish variants + read-only stats gauges.
+        let msg_call =
+            |tenant: &str, topic: &str, kind: MessagingOpKind, payload: Option<Vec<u8>>| {
+                super::instance_serve::BackendDataPlaneCall {
+                    authority: HostAuthority::BackendMessaging,
+                    project: "shop".to_string(),
+                    site: "main".to_string(),
+                    tenant: tenant.to_string(),
+                    op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                        topic: topic.to_string(),
+                        kind,
+                        payload,
+                    }),
+                }
+            };
+        // (a) Every publish VARIANT (delayed / ttl / priority) is accepted + published under the
+        //     tenant's scoped topic — the serve relays each to the matching `publish_*_ctx`.
+        for kind in [
+            MessagingOpKind::PublishDelayed { delay_ms: 50 },
+            MessagingOpKind::PublishWithTtl { ttl_ms: 60_000 },
+            MessagingOpKind::PublishWithPriority { priority: 7 },
+        ] {
+            assert!(
+                matches!(
+                    server
+                        .serve(&msg_call("A", "variants", kind, Some(b"v".to_vec())))
+                        .await,
+                    BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Published(1))
+                ),
+                "a publish variant must be accepted + published under the tenant's scoped topic"
+            );
+        }
+        // (b) TopicStats gauges are TENANT-CONFINED: A publishes 2 to "gauged", B publishes 3 — each
+        //     tenant's backlog reflects ONLY its OWN scoped topic (never a shared/global count of 5).
+        for _ in 0..2 {
+            let _ = server
+                .serve(&msg_call(
+                    "A",
+                    "gauged",
+                    MessagingOpKind::Publish,
+                    Some(b"a".to_vec()),
+                ))
+                .await;
+        }
+        for _ in 0..3 {
+            let _ = server
+                .serve(&msg_call(
+                    "B",
+                    "gauged",
+                    MessagingOpKind::Publish,
+                    Some(b"b".to_vec()),
+                ))
+                .await;
+        }
+        let backlog = |reply: BackendDataPlaneReply| -> u64 {
+            match reply {
+                BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::TopicStats {
+                    backlog,
+                    ..
+                }) => backlog,
+                other => panic!("expected TopicStats, got {other:?}"),
+            }
+        };
+        let backlog_a = backlog(
+            server
+                .serve(&msg_call("A", "gauged", MessagingOpKind::TopicStats, None))
+                .await,
+        );
+        let backlog_b = backlog(
+            server
+                .serve(&msg_call("B", "gauged", MessagingOpKind::TopicStats, None))
+                .await,
+        );
+        assert_eq!(
+            backlog_a, 2,
+            "tenant A's topic gauge must count ONLY A's 2 messages (never a shared/global 5)"
+        );
+        assert_eq!(
+            backlog_b, 3,
+            "tenant B's topic gauge must count ONLY B's 3 messages (zero foreign-tenant)"
+        );
+        // (c) Groups gauges are confined to the tenant's scoped topic — the group registry is keyed
+        //     under the scoped-topic prefix (structurally identical to the backlog confinement above),
+        //     so a tenant can never read another's groups; a work-queue topic simply has none.
+        match server
+            .serve(&msg_call("A", "gauged", MessagingOpKind::Groups, None))
+            .await
+        {
+            BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Groups(g)) => {
+                assert!(
+                    g.is_empty(),
+                    "a work-queue topic has no consumer groups, got {g:?}"
+                )
+            }
+            other => panic!("expected Groups, got {other:?}"),
+        }
+        // A read-class stats op under a MISMATCHED authority still fails closed.
+        let mut mismatched_stats = msg_call("A", "gauged", MessagingOpKind::TopicStats, None);
+        mismatched_stats.authority = HostAuthority::BackendBlob;
+        assert!(matches!(
+            server.serve(&mismatched_stats).await,
             BackendDataPlaneReply::Refused { .. }
         ));
 
@@ -16326,7 +16672,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         use super::instance_serve::{
             BackendDataPlaneCall, BackendDataPlaneClient, BackendDataPlaneOp,
             BackendDataPlaneReply, BackendDataPlaneServer, MessagingDataPlaneOp,
-            MessagingDataPlaneResult, serve_backend_data_plane_link,
+            MessagingDataPlaneResult, MessagingOpKind, serve_backend_data_plane_link,
         };
 
         let (dir, plane) = build_test_messaging_plane("relay").await;
@@ -16338,20 +16684,22 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         });
 
         let client = BackendDataPlaneClient::new("to-msg".to_string(), client_ep);
-        let call = |publish: bool, payload: Option<Vec<u8>>| BackendDataPlaneCall {
+        let call = |kind: MessagingOpKind, payload: Option<Vec<u8>>| BackendDataPlaneCall {
             authority: HostAuthority::BackendMessaging,
             project: "shop".to_string(),
             site: "main".to_string(),
             tenant: "A".to_string(),
             op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
                 topic: "orders".to_string(),
-                publish,
+                kind,
                 payload,
             }),
         };
         assert!(
             matches!(
-                client.serve(call(true, Some(b"m1".to_vec()))).await,
+                client
+                    .serve(call(MessagingOpKind::Publish, Some(b"m1".to_vec())))
+                    .await,
                 Ok(BackendDataPlaneReply::Messaging(
                     MessagingDataPlaneResult::Published(1)
                 ))
@@ -16359,7 +16707,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             "the relayed publish must be accepted over the mediated link"
         );
         match client
-            .serve(call(false, None))
+            .serve(call(MessagingOpKind::Consume, None))
             .await
             .expect("relay the consume")
         {
