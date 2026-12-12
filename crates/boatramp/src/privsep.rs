@@ -12101,7 +12101,7 @@ mod instance_serve {
     /// ttl, `?priority=` ⇒ priority); MORE THAN ONE mode param (ambiguous) or a non-numeric/out-of-range
     /// value ⇒ `None` (the op construction refuses fail-closed). Unknown params are ignored. Values are
     /// plain integers (no percent-decode). Pure (host-testable).
-    fn parse_messaging_publish_variant(query: Option<&str>) -> Option<MessagingOpKind> {
+    pub(super) fn parse_messaging_publish_variant(query: Option<&str>) -> Option<MessagingOpKind> {
         let mut found: Option<MessagingOpKind> = None;
         for pair in query.unwrap_or("").split('&') {
             let Some((k, v)) = pair.split_once('=') else {
@@ -14919,6 +14919,39 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
     }
 
+    /// `parse_messaging_publish_variant`: the publish delivery-mode query — no mode ⇒ plain `Publish`,
+    /// EXACTLY ONE valid param ⇒ its variant, and (fail-closed) MORE THAN ONE mode param (the modes are
+    /// mutually exclusive) or a non-numeric / out-of-range value ⇒ `None` (⇒ the op construction
+    /// refuses 503). Unknown params are ignored. Pure.
+    #[test]
+    fn parse_messaging_publish_variant_is_mutually_exclusive_and_fail_closed() {
+        use super::instance_serve::{MessagingOpKind, parse_messaging_publish_variant as parse};
+        // No mode param ⇒ plain Publish (unknown params ignored).
+        assert_eq!(parse(None), Some(MessagingOpKind::Publish));
+        assert_eq!(parse(Some("")), Some(MessagingOpKind::Publish));
+        assert_eq!(parse(Some("foo=bar")), Some(MessagingOpKind::Publish));
+        // Exactly one valid param ⇒ its variant.
+        assert_eq!(
+            parse(Some("delay-ms=50")),
+            Some(MessagingOpKind::PublishDelayed { delay_ms: 50 })
+        );
+        assert_eq!(
+            parse(Some("ttl-ms=60000")),
+            Some(MessagingOpKind::PublishWithTtl { ttl_ms: 60000 })
+        );
+        assert_eq!(
+            parse(Some("priority=7")),
+            Some(MessagingOpKind::PublishWithPriority { priority: 7 })
+        );
+        // >1 mutually-exclusive mode param ⇒ None (refuse fail-closed).
+        assert_eq!(parse(Some("delay-ms=5&ttl-ms=5")), None);
+        assert_eq!(parse(Some("delay-ms=5&priority=1")), None);
+        // Non-numeric / out-of-range / empty value ⇒ None (refuse).
+        assert_eq!(parse(Some("delay-ms=abc")), None);
+        assert_eq!(parse(Some("priority=300")), None); // > u8::MAX
+        assert_eq!(parse(Some("delay-ms=")), None);
+    }
+
     /// The router routes a served data-plane backend (`backend.sql`) to `RelayBackend` ONLY over the
     /// dedicated backend-data-plane endpoint; absent it, it falls through to `reachable`/`Refuse`
     /// (never served locally). Plus the derivation designates EXACTLY ONE data-holder endpoint. Pure.
@@ -16115,6 +16148,22 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         std::path::PathBuf,
         super::instance_serve::ServedMessagingDataPlane,
     ) {
+        let (dir, plane, _bus) = build_test_messaging_plane_with_bus(tag).await;
+        (dir, plane)
+    }
+
+    /// Like [`build_test_messaging_plane`] but ALSO returns the SHARED bus `Arc` the served plane wraps,
+    /// so a test can drive the bus DIRECTLY — e.g. a grouped `claim_grouped` to establish consumer-group
+    /// state (hwm / in_flight / lag) that the served Groups op then reads back (the self-host consume is
+    /// a non-destructive peek and never creates a group, so the group state must be seeded on the bus).
+    #[allow(dead_code)]
+    async fn build_test_messaging_plane_with_bus(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        super::instance_serve::ServedMessagingDataPlane,
+        std::sync::Arc<dyn boatramp_core::messaging::Messaging>,
+    ) {
         use boatramp_core::kv::KvOpenPolicy;
         use boatramp_core::messaging::LogMessaging;
         use boatramp_node::backends::{KvBackend, build_kv};
@@ -16131,10 +16180,10 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         let kv = build_kv(KvBackend::Slatedb, &dir, None, KvOpenPolicy::SelfHeal, None)
             .await
             .expect("build the default Slatedb KV (messaging indices)");
-        let plane = super::instance_serve::ServedMessagingDataPlane::new(std::sync::Arc::new(
-            LogMessaging::new(built.storage, kv),
-        ));
-        (dir, plane)
+        let bus: std::sync::Arc<dyn boatramp_core::messaging::Messaging> =
+            std::sync::Arc::new(LogMessaging::new(built.storage, kv));
+        let plane = super::instance_serve::ServedMessagingDataPlane::new(bus.clone());
+        (dir, plane, bus)
     }
 
     /// THE tenancy-critical host test (blob): the served blob data plane serves EACH tenant's object
@@ -16592,6 +16641,117 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         ));
 
         drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GROUPS gauge zero-leak: two tenants each run a NAMED consumer group on the SAME topic name, so
+    /// their scoped topics differ ONLY by the tenant segment. Each tenant's served `/groups/` must
+    /// return ONLY its OWN group — never the other's, never a merged/global set — proving the per-group
+    /// gauge is tenant-confined by the scoped-topic prefix. This exercises the ENUMERATION-leak path an
+    /// empty work-queue groups set is blind to (tenancy-gate-needs-multi-tenant-fixture). Group state is
+    /// seeded by a grouped `claim_grouped` DIRECTLY on the shared bus (the self-host consume is a
+    /// non-destructive peek + never creates a group).
+    #[cfg(all(unix, feature = "handlers", feature = "fs", feature = "slatedb"))]
+    #[tokio::test]
+    async fn p5_messaging_groups_gauge_confines_each_tenant_zero_leak() {
+        use super::instance_serve::{
+            BackendDataPlaneCall, BackendDataPlaneOp, BackendDataPlaneReply, MessagingDataPlaneOp,
+            MessagingDataPlaneResult, MessagingGroupStat, MessagingOpKind,
+            SELF_HOST_MESSAGING_DATA_PLANE_ROOT,
+        };
+        use boatramp_core::messaging::StartPosition;
+        use std::time::Duration;
+
+        let (dir, plane, bus) = build_test_messaging_plane_with_bus("groups").await;
+
+        // The scoped topic the served plane builds for (shop, main, {tenant}) on guest topic "orders".
+        let scoped = |tenant: &str| {
+            format!("{SELF_HOST_MESSAGING_DATA_PLANE_ROOT}/shop/main/{tenant}/bus/orders")
+        };
+        // Seed each tenant's scoped topic with a NAMED consumer group that has PARTIALLY consumed (a
+        // non-trivial in_flight), directly on the shared bus. The FIRST claim_grouped REGISTERS the
+        // group + turns on retention, so events must flow AFTER registration (StartPosition::Latest —
+        // the "workers deployed before events" shape): register, publish, then claim-without-ack.
+        let lease = Duration::from_secs(30);
+        for (tenant, group, n) in [("A", "a-workers", 4usize), ("B", "b-workers", 3usize)] {
+            let topic = scoped(tenant);
+            let initial = bus
+                .claim_grouped(&topic, group, StartPosition::Latest, lease, 2, 5)
+                .await
+                .expect("the first grouped claim registers the group + turns on retention");
+            assert!(
+                initial.is_empty(),
+                "no messages are retained before the group registers"
+            );
+            for i in 0..n {
+                bus.publish_ctx(
+                    &topic,
+                    format!("{tenant}{i}").as_bytes(),
+                    Some(&format!("shop/main/{tenant}")),
+                )
+                .await
+                .expect("seed a message on the tenant's scoped topic");
+            }
+            let claimed = bus
+                .claim_grouped(&topic, group, StartPosition::Latest, lease, 2, 5)
+                .await
+                .expect("grouped claim seeds the consumer-group state (lease, no ack)");
+            assert_eq!(
+                claimed.len(),
+                2,
+                "the grouped claim must lease 2 to seed in_flight"
+            );
+        }
+
+        let groups_call = |tenant: &str| BackendDataPlaneCall {
+            authority: HostAuthority::BackendMessaging,
+            project: "shop".to_string(),
+            site: "main".to_string(),
+            tenant: tenant.to_string(),
+            op: BackendDataPlaneOp::Messaging(MessagingDataPlaneOp {
+                topic: "orders".to_string(),
+                kind: MessagingOpKind::Groups,
+                payload: None,
+            }),
+        };
+        let read_groups = |reply: BackendDataPlaneReply| -> Vec<MessagingGroupStat> {
+            match reply {
+                BackendDataPlaneReply::Messaging(MessagingDataPlaneResult::Groups(g)) => g,
+                other => panic!("expected Groups, got {other:?}"),
+            }
+        };
+
+        let a_groups = read_groups(plane.serve(&groups_call("A")).await);
+        let b_groups = read_groups(plane.serve(&groups_call("B")).await);
+
+        // Tenant A sees EXACTLY its own group, with its OWN gauges, and NEVER tenant B's — the groups
+        // analog of the backlog zero-leak.
+        assert_eq!(
+            a_groups.len(),
+            1,
+            "tenant A must see EXACTLY its own one group, got {a_groups:?}"
+        );
+        assert_eq!(a_groups[0].group, "a-workers");
+        assert!(
+            a_groups[0].in_flight >= 1,
+            "A's group must show its in-flight lease, got {a_groups:?}"
+        );
+        assert!(
+            a_groups.iter().all(|g| g.group != "b-workers"),
+            "tenant A must NEVER see tenant B's consumer group (zero-leak), got {a_groups:?}"
+        );
+        assert_eq!(
+            b_groups.len(),
+            1,
+            "tenant B must see EXACTLY its own one group, got {b_groups:?}"
+        );
+        assert_eq!(b_groups[0].group, "b-workers");
+        assert!(
+            b_groups.iter().all(|g| g.group != "a-workers"),
+            "tenant B must NEVER see tenant A's consumer group (zero-leak), got {b_groups:?}"
+        );
+
+        drop(plane);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
