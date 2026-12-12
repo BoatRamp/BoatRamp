@@ -7554,8 +7554,18 @@ mod instance_serve {
         Delete,
         /// LIST the tenant's objects under the scoped prefix `key` (read); returns GUEST-FACING keys
         /// (the internal `nodedp-blob/{p}/{s}/{tenant}/` prefix is STRIPPED — a guest never sees the
-        /// scope prefix, and a tenant only ever enumerates its OWN prefix).
+        /// scope prefix, and a tenant only ever enumerates its OWN prefix). BOUNDED + paginated
+        /// (`list_page`), resumed by an opaque cursor — never an unbounded whole-keyspace drain.
         List,
+    }
+
+    impl BlobOpKind {
+        /// The auth class this op requires — the SINGLE SOURCE OF TRUTH for the required right so the
+        /// route's `read_only` can never desync from the op: `Get`/`Head`/`List` are READ (Site·Read),
+        /// `Put`/`Delete` are WRITE (Site·Write).
+        pub(super) fn is_read_class(self) -> bool {
+            matches!(self, Self::Get | Self::Head | Self::List)
+        }
     }
 
     /// A BLOB (object-store) op relayed to the `backend.blob` holder's guest data plane (Phase-5). The
@@ -7573,6 +7583,14 @@ mod instance_serve {
         pub kind: BlobOpKind,
         /// The object body for a `Put` (the request body); `None` (ignored) for every other op.
         pub body: Option<Vec<u8>>,
+        /// `List` ONLY: the requested page size (clamped to `[1, SELF_HOST_BLOB_LIST_MAX_PAGE]` at the
+        /// holder); `None` ⇒ the max page. Ignored for every other op.
+        pub list_limit: Option<u32>,
+        /// `List` ONLY: the opaque resume cursor from a prior page's `next_cursor` (`list_page`'s
+        /// `after`); `None` ⇒ the first page. The cursor is scope-CONFINED: `list_page` always filters
+        /// by the tenant's scoped prefix, so an attacker-supplied cursor can only resume WITHIN the
+        /// tenant's own scope, never escape it. Ignored for every other op.
+        pub list_after: Option<String>,
     }
 
     /// A MESSAGING (bus) op relayed to the `backend.messaging` holder's guest data plane (Phase-5). The
@@ -7664,10 +7682,14 @@ mod instance_serve {
         },
         /// A DELETE succeeded (the tenant's OWN scoped object was removed — idempotent at the store).
         Deleted,
-        /// A LIST's GUEST-FACING object keys under the tenant's scoped prefix (the internal
-        /// `nodedp-blob/{p}/{s}/{tenant}/` prefix STRIPPED — zero foreign-tenant keys by the prefix
-        /// confinement; a tenant only ever enumerates its OWN scope).
-        List(Vec<String>),
+        /// A LIST's BOUNDED page of GUEST-FACING object keys under the tenant's scoped prefix (the
+        /// internal `nodedp-blob/{p}/{s}/{tenant}/` prefix STRIPPED — zero foreign-tenant keys by the
+        /// prefix confinement; a tenant only ever enumerates its OWN scope), plus an opaque
+        /// `next_cursor` (`None` once the listing is exhausted) to resume with `list_after`.
+        List {
+            keys: Vec<String>,
+            next_cursor: Option<String>,
+        },
     }
 
     /// A served MESSAGING data-plane result (the holder's answer to a [`MessagingDataPlaneOp`]). The
@@ -8221,6 +8243,12 @@ mod instance_serve {
     /// traversal-validated guest key), never a parseable text marker.
     pub(super) const SELF_HOST_BLOB_DATA_PLANE_ROOT: &str = "nodedp-blob";
 
+    /// The max objects a single blob `List` page returns — matches the guest blob shim's
+    /// `MAX_LIST_PAGE` (`crates/boatramp-server/src/blob_shim.rs`), so the node data plane is no more
+    /// capable (nor more hazardous) than the guest's own list. The clamp caps the relayed reply so a
+    /// broad LIST cannot exceed the relay frame cap / buffer the whole keyspace on the shared holder.
+    pub(super) const SELF_HOST_BLOB_LIST_MAX_PAGE: u32 = 1000;
+
     /// The reserved topic ROOT the served MESSAGING data plane confines every guest topic under
     /// (Phase-5) — the messaging analog of [`SELF_HOST_BLOB_DATA_PLANE_ROOT`], disjoint from every
     /// `{project}/bus/…` guest namespace, keyed by the VERIFIED `(project, site, tenant)`.
@@ -8419,29 +8447,44 @@ mod instance_serve {
                         ),
                     },
                 },
-                BlobOpKind::List => match store.list(&scoped_key).await {
-                    // LIST enumerates ONLY within the tenant's scope prefix and STRIPS it, so a guest sees
-                    // only its OWN guest-facing keys. The `strip_prefix` filter is a belt-and-suspenders
-                    // leak-guard: any key the store returns that is NOT under this tenant's scope prefix
-                    // (which cannot happen for a `list(scope_prefix + guest_prefix)`) is DROPPED, never
-                    // leaked — zero foreign-tenant keys by construction.
-                    Ok(metas) => {
-                        let keys = metas
-                            .into_iter()
-                            .filter_map(|m| {
-                                m.key
-                                    .strip_prefix(scope_prefix.as_str())
-                                    .map(str::to_string)
+                BlobOpKind::List => {
+                    // BOUNDED + paginated (monolith parity — the guest blob list is `list_page`, NOT an
+                    // unbounded whole-keyspace drain). The clamped page caps the reply so a broad LIST
+                    // cannot exceed the relay's MAX_FRAME_LEN / buffer the whole keyspace on the shared
+                    // holder. The cursor stays SCOPE-CONFINED: `list_page` always filters by `scoped_key`
+                    // (= scope_prefix + the guest prefix), so an attacker-supplied `after` can only
+                    // resume WITHIN this tenant's scope. We STILL strip the scope prefix from every key
+                    // (belt-and-suspenders leak-guard: any key not under it is DROPPED).
+                    let limit = op
+                        .list_limit
+                        .unwrap_or(SELF_HOST_BLOB_LIST_MAX_PAGE)
+                        .clamp(1, SELF_HOST_BLOB_LIST_MAX_PAGE);
+                    match store
+                        .list_page(&scoped_key, op.list_after.as_deref(), limit)
+                        .await
+                    {
+                        Ok(page) => {
+                            let keys = page
+                                .metas
+                                .into_iter()
+                                .filter_map(|m| {
+                                    m.key
+                                        .strip_prefix(scope_prefix.as_str())
+                                        .map(str::to_string)
+                                })
+                                .collect();
+                            BackendDataPlaneReply::Blob(BlobDataPlaneResult::List {
+                                keys,
+                                next_cursor: page.cursor,
                             })
-                            .collect();
-                        BackendDataPlaneReply::Blob(BlobDataPlaneResult::List(keys))
+                        }
+                        Err(e) => BackendDataPlaneReply::Refused {
+                            reason: format!(
+                                "served blob data plane refused: listing the tenant-scoped objects failed ({e})"
+                            ),
+                        },
                     }
-                    Err(e) => BackendDataPlaneReply::Refused {
-                        reason: format!(
-                            "served blob data plane refused: listing the tenant-scoped objects failed ({e})"
-                        ),
-                    },
-                },
+                }
             }
         }
     }
@@ -9782,6 +9825,10 @@ mod instance_serve {
                         } else {
                             None
                         },
+                        // Pagination the classifier parsed from the query — `List` only (clamped at the
+                        // holder); ignored for every other op.
+                        list_limit: route.list_limit,
+                        list_after: route.list_after.clone(),
                     })
                 }
                 HostAuthority::BackendMessaging => {
@@ -10942,14 +10989,18 @@ mod instance_serve {
                     .as_bytes()
                     .to_vec(),
             ),
-            // LIST: the tenant's OWN guest-facing object keys (scope prefix STRIPPED), one per line —
-            // zero foreign-tenant keys by the holder's scoped-prefix confinement.
-            BlobDataPlaneResult::List(keys) => {
+            // LIST: ONE bounded page of the tenant's OWN guest-facing object keys (scope prefix STRIPPED),
+            // one per line, plus a `cursor=<opaque>` line to resume (absent once exhausted) — zero
+            // foreign-tenant keys by the holder's scoped-prefix confinement.
+            BlobDataPlaneResult::List { keys, next_cursor } => {
                 let mut body = String::from(
-                    "# boatramp privsep node-self-host blob data plane (backend.blob): listed the \
-                     tenant-scoped objects (tenant-confined, guest-facing keys)\n",
+                    "# boatramp privsep node-self-host blob data plane (backend.blob): listed one \
+                     tenant-scoped page (tenant-confined, guest-facing keys)\n",
                 );
                 body.push_str(&format!("keys={}\n", keys.len()));
+                if let Some(cursor) = next_cursor {
+                    body.push_str(&format!("cursor={cursor}\n"));
+                }
                 for k in keys {
                     body.push_str(k);
                     body.push('\n');
@@ -11601,6 +11652,11 @@ mod instance_serve {
         /// so `read_only` alone cannot name it (`get`/`head`/`list` are all read; `put`/`delete` both
         /// write). `None` for sql/messaging (their binary read/write class suffices).
         pub blob_kind: Option<BlobOpKind>,
+        /// Blob `List` ONLY: the page size from the `?limit=` query (parsed in `classify_request`, which
+        /// has the uri); `None` for every other route/op. Clamped at the holder.
+        pub list_limit: Option<u32>,
+        /// Blob `List` ONLY: the opaque resume cursor from the `?after=` query; `None` otherwise.
+        pub list_after: Option<String>,
     }
 
     /// The decomposed sub-ops + parsed operation of a control-plane [`RequestPlan::ControlMutation`].
@@ -11763,19 +11819,25 @@ mod instance_serve {
         // Site·Write. `list`'s resource is a (possibly-empty) object PREFIX; the rest an object KEY.
         if let Some(rest) = path.strip_prefix(BLOB_DATA_PLANE_PATH_PREFIX) {
             let (class, resource) = rest.split_once('/').unwrap_or((rest, ""));
-            let (kind, read_only) = match class {
-                "read" => (BlobOpKind::Get, true),
-                "write" => (BlobOpKind::Put, false),
-                "head" => (BlobOpKind::Head, true),
-                "delete" => (BlobOpKind::Delete, false),
-                "list" => (BlobOpKind::List, true),
+            let kind = match class {
+                "read" => BlobOpKind::Get,
+                "write" => BlobOpKind::Put,
+                "head" => BlobOpKind::Head,
+                "delete" => BlobOpKind::Delete,
+                "list" => BlobOpKind::List,
                 _ => return None,
             };
             return Some(BackendDataPlaneRoute {
                 authority: HostAuthority::BackendBlob,
-                read_only,
+                // DERIVE the auth class from the op — the SINGLE SOURCE OF TRUTH (L2), so a future verb
+                // edit cannot desync `read_only` from `blob_kind`.
+                read_only: kind.is_read_class(),
                 resource: resource.to_string(),
                 blob_kind: Some(kind),
+                // `List` pagination is parsed from the `?limit=&after=` query by `classify_request`
+                // (which has the uri); the path classifier sees no query.
+                list_limit: None,
+                list_after: None,
             });
         }
         // SQL + MESSAGING: a binary read/write class. (prefix, authority, read-class, write-class).
@@ -11811,9 +11873,33 @@ mod instance_serve {
                 read_only,
                 resource: resource.to_string(),
                 blob_kind: None,
+                list_limit: None,
+                list_after: None,
             });
         }
         None
+    }
+
+    /// Parse a blob `List`'s `?limit=&after=` query into `(limit, after)` — the SAME shape as the guest
+    /// blob shim's `ListQuery` (`crates/boatramp-server/src/blob_shim.rs`): `limit` an optional page size
+    /// (clamped at the holder), `after` an optional opaque resume cursor. A malformed/absent `limit` ⇒
+    /// `None` (the holder uses the max page); an empty `after` ⇒ `None` (the first page); unknown params
+    /// are ignored. The cursor the node emits is hex (`encode_list_cursor` ⇒ `hex::encode`), so it is
+    /// URL-safe and round-trips through plain `&`/`=` splitting with no percent-decoding. (A future cloud
+    /// backend with a non-hex `list_page` cursor would need percent-decoding here — flagged follow-on.)
+    /// Pure.
+    fn parse_blob_list_query(query: Option<&str>) -> (Option<u32>, Option<String>) {
+        let mut limit = None;
+        let mut after = None;
+        for pair in query.unwrap_or("").split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "limit" => limit = v.parse::<u32>().ok(),
+                "after" if !v.is_empty() => after = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        (limit, after)
     }
 
     /// Classify a request into its per-authority [`RequestPlan`] decomposition + the recognized
@@ -11835,8 +11921,17 @@ mod instance_serve {
         // before the GET⇒Read fallback (a `GET /_node/sql/read/…` is a SQL read op, a
         // `GET /_node/blob/read/…` a blob GET, etc., not a control-plane host read).
         if is_data_plane_path(req.uri().path())
-            && let Some(route) = classify_data_plane_path(req.uri().path())
+            && let Some(mut route) = classify_data_plane_path(req.uri().path())
         {
+            // A blob LIST is BOUNDED + paginated: parse `?limit=&after=` from the uri here (the only
+            // place with the query — serve_request holds no &Request). Mirrors the guest blob shim's
+            // `ListQuery`; the holder clamps the limit + the cursor stays scope-confined by `list_page`'s
+            // prefix filter. Non-list / non-blob routes ignore the query.
+            if matches!(route.blob_kind, Some(BlobOpKind::List)) {
+                let (limit, after) = parse_blob_list_query(req.uri().query());
+                route.list_limit = limit;
+                route.list_after = after;
+            }
             return RequestPlan::BackendDataPlane(route);
         }
         let method = req.method().as_str();
@@ -14428,6 +14523,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     read_only: true,
                     resource: "x".to_string(),
                     blob_kind: None,
+                    list_limit: None,
+                    list_after: None,
                 }),
                 "{m} /_node/sql/read/.. is a read-only SQL data-plane op"
             );
@@ -14440,6 +14537,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: false,
                 resource: "x".to_string(),
                 blob_kind: None,
+                list_limit: None,
+                list_after: None,
             }),
             "POST /_node/sql/write/.. is a read-write SQL data-plane op"
         );
@@ -14474,6 +14573,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: true,
                 resource: "dir/obj.bin".to_string(),
                 blob_kind: Some(BlobOpKind::Get),
+                list_limit: None,
+                list_after: None,
             }),
             "GET /_node/blob/read/<key> is a read-only blob GET carrying the object key"
         );
@@ -14485,6 +14586,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: false,
                 resource: "obj".to_string(),
                 blob_kind: Some(BlobOpKind::Put),
+                list_limit: None,
+                list_after: None,
             }),
             "POST /_node/blob/write/<key> is a write blob PUT"
         );
@@ -14496,6 +14599,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: true,
                 resource: "obj".to_string(),
                 blob_kind: Some(BlobOpKind::Head),
+                list_limit: None,
+                list_after: None,
             }),
             "GET /_node/blob/head/<key> is a read-class blob HEAD"
         );
@@ -14507,6 +14612,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: false,
                 resource: "obj".to_string(),
                 blob_kind: Some(BlobOpKind::Delete),
+                list_limit: None,
+                list_after: None,
             }),
             "POST /_node/blob/delete/<key> is a write-class blob DELETE"
         );
@@ -14518,8 +14625,23 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: true,
                 resource: "dir".to_string(),
                 blob_kind: Some(BlobOpKind::List),
+                list_limit: None,
+                list_after: None,
             }),
             "GET /_node/blob/list/<prefix> is a read-class blob LIST"
+        );
+        // A blob LIST with `?limit=&after=` parses pagination into the route (bounded + resumable).
+        assert_eq!(
+            classify("GET", "/_node/blob/list/dir?limit=5&after=abc123"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: true,
+                resource: "dir".to_string(),
+                blob_kind: Some(BlobOpKind::List),
+                list_limit: Some(5),
+                list_after: Some("abc123".to_string()),
+            }),
+            "a blob LIST query ?limit=&after= parses pagination into the route"
         );
         // `/_node/messaging/publish/<topic>` ⇒ a write-class (publish) messaging op.
         assert_eq!(
@@ -14529,6 +14651,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: false,
                 resource: "orders.created".to_string(),
                 blob_kind: None,
+                list_limit: None,
+                list_after: None,
             }),
             "POST /_node/messaging/publish/<topic> is a publish messaging op"
         );
@@ -14540,6 +14664,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 read_only: true,
                 resource: "orders.created".to_string(),
                 blob_kind: None,
+                list_limit: None,
+                list_after: None,
             }),
             "GET /_node/messaging/consume/<topic> is a consume messaging op"
         );
@@ -15794,6 +15920,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     key: key.to_string(),
                     kind,
                     body,
+                    list_limit: None,
+                    list_after: None,
                 }),
             }
         };
@@ -15804,15 +15932,33 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         let head = |tenant: &str, key: &str| op(tenant, key, BlobOpKind::Head, None);
         let delete = |tenant: &str, key: &str| op(tenant, key, BlobOpKind::Delete, None);
         let list = |tenant: &str, prefix: &str| op(tenant, prefix, BlobOpKind::List, None);
+        // A paginated LIST: a bounded page size + an opaque resume cursor.
+        let list_page = |tenant: &str, prefix: &str, limit: Option<u32>, after: Option<String>| {
+            super::instance_serve::BackendDataPlaneCall {
+                authority: HostAuthority::BackendBlob,
+                project: "shop".to_string(),
+                site: "main".to_string(),
+                tenant: tenant.to_string(),
+                op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
+                    key: prefix.to_string(),
+                    kind: BlobOpKind::List,
+                    body: None,
+                    list_limit: limit,
+                    list_after: after,
+                }),
+            }
+        };
         let object = |reply: BackendDataPlaneReply| -> Vec<u8> {
             match reply {
                 BackendDataPlaneReply::Blob(BlobDataPlaneResult::Object(b)) => b,
                 other => panic!("expected a served object, got {other:?}"),
             }
         };
-        let listed = |reply: BackendDataPlaneReply| -> Vec<String> {
+        let listed = |reply: BackendDataPlaneReply| -> (Vec<String>, Option<String>) {
             match reply {
-                BackendDataPlaneReply::Blob(BlobDataPlaneResult::List(k)) => k,
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::List { keys, next_cursor }) => {
+                    (keys, next_cursor)
+                }
                 other => panic!("expected a served list, got {other:?}"),
             }
         };
@@ -15872,14 +16018,14 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             server.serve(&write("B", "dir/b2", "B2")).await,
             BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(2))
         ));
-        let mut a_keys = listed(server.serve(&list("A", "")).await);
+        let (mut a_keys, _) = listed(server.serve(&list("A", "")).await);
         a_keys.sort();
         assert_eq!(
             a_keys,
             vec!["dir/a2".to_string(), "doc".to_string()],
             "tenant A must list ONLY its own guest-facing keys (prefix stripped, zero foreign keys)"
         );
-        let mut b_keys = listed(server.serve(&list("B", "")).await);
+        let (mut b_keys, _) = listed(server.serve(&list("B", "")).await);
         b_keys.sort();
         assert_eq!(
             b_keys,
@@ -15888,9 +16034,40 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
         );
         // A prefixed list stays confined within the tenant's own scope.
         assert_eq!(
-            listed(server.serve(&list("A", "dir")).await),
+            listed(server.serve(&list("A", "dir")).await).0,
             vec!["dir/a2".to_string()],
             "a prefixed list returns ONLY the tenant's own keys under that prefix"
+        );
+        // PAGINATION (monolith list_page parity): a limit-1 LIST returns ONE key + a resume cursor;
+        // resuming returns the next key then EXHAUSTS (next_cursor None). The pages together cover A's
+        // OWN keys (dir/a2, doc) and NONE of B's — zero foreign-tenant keys ACROSS pages.
+        let (p1_keys, p1_cursor) = listed(server.serve(&list_page("A", "", Some(1), None)).await);
+        assert_eq!(
+            p1_keys.len(),
+            1,
+            "a limit-1 LIST returns a BOUNDED single-key page, got {p1_keys:?}"
+        );
+        assert!(
+            p1_cursor.is_some(),
+            "a non-exhausted page carries an opaque resume cursor"
+        );
+        let (p2_keys, p2_cursor) =
+            listed(server.serve(&list_page("A", "", Some(1), p1_cursor)).await);
+        assert_eq!(
+            p2_keys.len(),
+            1,
+            "resuming the cursor returns the next bounded page"
+        );
+        assert!(
+            p2_cursor.is_none(),
+            "the listing is EXHAUSTED after both keys (no further cursor)"
+        );
+        let mut paged: Vec<String> = p1_keys.into_iter().chain(p2_keys).collect();
+        paged.sort();
+        assert_eq!(
+            paged,
+            vec!["dir/a2".to_string(), "doc".to_string()],
+            "the pages together cover A's OWN keys and NONE of B's (zero foreign keys across pages)"
         );
 
         // DELETE: a tenant deletes its OWN object; the OTHER tenant's same-key object is UNTOUCHED.
@@ -15946,6 +16123,34 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 BackendDataPlaneReply::Refused { .. }
             ),
             "a non-backend.blob call must be refused by the blob server (authority mismatch)"
+        );
+
+        // L1 — SUBSTRING-ADJACENT tenant boundary (tenancy-gate-needs-multi-tenant-fixture): two tenants
+        // in the SAME project/site whose tags are substring-adjacent (`x` is a prefix of `xy`). The
+        // trailing `/` on the scope prefix (`nodedp-blob/shop/main/x/` vs `.../xy/`) + `validate_key_segment`
+        // (no `/` in a tag) must keep `x` from ever listing/heading/deleting `xy`'s objects (no substring
+        // climb). (Tags are `x`/`xy`, NOT the literal `a`/`ab`, so the LOWER-case tag cannot case-fold onto
+        // this fixture's earlier UPPER-case `A` tenant on a case-insensitive host filesystem — CI/Linux is
+        // case-sensitive, so the boundary under test is identical.)
+        let _ = server.serve(&write("x", "k1", "X-ONLY")).await;
+        let _ = server.serve(&write("xy", "k2", "XY-ONLY")).await;
+        assert_eq!(
+            listed(server.serve(&list("x", "")).await).0,
+            vec!["k1".to_string()],
+            "tenant `x` must list ONLY its own key — NEVER substring-adjacent tenant `xy`'s k2"
+        );
+        assert!(
+            matches!(
+                server.serve(&head("x", "k2")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "tenant `x` must NOT see substring-adjacent tenant `xy`'s object via HEAD"
+        );
+        let _ = server.serve(&delete("x", "k2")).await;
+        assert_eq!(
+            object(server.serve(&read("xy", "k2")).await),
+            b"XY-ONLY".to_vec(),
+            "tenant `xy`'s object must survive substring-adjacent tenant `x`'s delete (trailing-/ boundary)"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -16080,6 +16285,8 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     super::instance_serve::BlobOpKind::Get
                 },
                 body,
+                list_limit: None,
+                list_after: None,
             }),
         };
         assert!(

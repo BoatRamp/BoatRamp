@@ -3156,10 +3156,13 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
     let mut nonce: u128 = 0;
     // One AUTHENTICATED data-plane POST (a fresh nonce per attempt so a startup-transient retry does not
     // trip anti-replay). The classifier keys the read/write class on the reserved path, not the method,
-    // so POST serves a read too (empty body).
+    // so POST serves a read too (empty body). The PoP binds the request PATH only (the server's
+    // `cred.path = req.uri().path()`, query EXCLUDED), so SIGN the path WITHOUT the `?query` but SEND the
+    // full path+query — a blob LIST's `?limit=&after=` pagination rides the query without breaking the PoP.
     let mut serve = |path: &str, host: &str, body: &str| -> Option<String> {
         nonce += 1;
-        let (token, pop) = mint(nonce, path, host);
+        let sign_path = path.split('?').next().unwrap_or(path);
+        let (token, pop) = mint(nonce, sign_path, host);
         try_http_post_body_authed(&addr, path, host, body, &token, nonce, &pop).ok()
     };
     // Write tenant-a's object (loop until the node is up — it serves only after core's boot blob
@@ -3201,6 +3204,11 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
     let head_a =
         serve("/_node/blob/head/doc", "tenant-a.test", "").expect("head tenant-a's object");
     let list_a = serve("/_node/blob/list/", "tenant-a.test", "").expect("list tenant-a's objects");
+    // BOUNDED/paginated LIST (monolith list_page parity): a limit-1 page (tenant-a has doc + dir/a2) must
+    // return ONE key + a resume cursor — proving the paginated serve path works under the sandbox (NOT an
+    // unbounded whole-keyspace drain). `?limit=1` rides the query; the PoP binds only the path.
+    let list_page1 = serve("/_node/blob/list/?limit=1", "tenant-a.test", "")
+        .expect("paginated (limit=1) list of tenant-a's objects");
     let delete_a =
         serve("/_node/blob/delete/doc", "tenant-a.test", "").expect("delete tenant-a's object");
     let read_a_gone = serve("/_node/blob/read/doc", "tenant-a.test", "")
@@ -3245,6 +3253,13 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
             && !list_a.contains("dir/b2"),
         "tenant-a LIST must enumerate ONLY its own guest-facing keys (doc + dir/a2) and NEVER tenant-b's \
          dir/b2 (ZERO foreign-tenant keys — a cross-tenant enumeration leak would show here), got:\n{list_a}"
+    );
+    assert!(
+        list_page1.starts_with("HTTP/1.1 200")
+            && list_page1.contains("keys=1")
+            && list_page1.contains("cursor="),
+        "a limit-1 LIST must return a BOUNDED single-key page + a resume cursor (paginated list_page, \
+         NOT an unbounded whole-keyspace drain), got:\n{list_page1}"
     );
     assert!(
         delete_a.starts_with("HTTP/1.1 200") && delete_a.contains("deleted=true"),
