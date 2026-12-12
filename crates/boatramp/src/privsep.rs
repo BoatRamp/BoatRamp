@@ -7538,20 +7538,40 @@ mod instance_serve {
         pub read_only: bool,
     }
 
+    /// Which object-store operation a [`BlobDataPlaneOp`] performs (monolith-parity with the
+    /// `boatramp_core::Storage` trait + the guest blob shim: get/put/head/delete/list). Read-class ops
+    /// (`Get`/`Head`/`List`) require `Site·Read`; write-class ops (`Put`/`Delete`) require `Site·Write` —
+    /// the auth class is pinned by the request path at the classifier, NOT by this field.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub(super) enum BlobOpKind {
+        /// GET the scoped object (read).
+        Get,
+        /// PUT the `body` under the scoped key (write).
+        Put,
+        /// HEAD the scoped object — existence + metadata, NO body (read).
+        Head,
+        /// DELETE the scoped object (write, destructive — only the tenant's own object).
+        Delete,
+        /// LIST the tenant's objects under the scoped prefix `key` (read); returns GUEST-FACING keys
+        /// (the internal `nodedp-blob/{p}/{s}/{tenant}/` prefix is STRIPPED — a guest never sees the
+        /// scope prefix, and a tenant only ever enumerates its OWN prefix).
+        List,
+    }
+
     /// A BLOB (object-store) op relayed to the `backend.blob` holder's guest data plane (Phase-5). The
-    /// `key` is the guest's object name; it is NEVER reached verbatim — the serving holder prepends the
-    /// VERIFIED `(project, site, tenant)` scope prefix (structural key-namespace confinement, the SAME
-    /// isolation primitive the guest blob shim uses: a trusted prefix built from re-validated slugs +
-    /// [`validate_object_key`](boatramp_core::project::validate_object_key) rejecting traversal) BEFORE
-    /// any object reach. A READ (`write == false`) GETs the scoped object; a WRITE (`write == true`) PUTs
-    /// the `body` under it.
+    /// `key` is the guest's object name (or, for `List`, the guest prefix); it is NEVER reached verbatim
+    /// — the serving holder prepends the VERIFIED `(project, site, tenant)` scope prefix (structural
+    /// key-namespace confinement, the SAME isolation primitive the guest blob shim uses: a trusted prefix
+    /// built from re-validated slugs + [`validate_object_key`](boatramp_core::project::validate_object_key)
+    /// rejecting traversal) BEFORE any object reach.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub(super) struct BlobDataPlaneOp {
-        /// The guest object name — scope-prefixed + traversal-validated at the holder, never verbatim.
+        /// The guest object name (or guest prefix for `List`) — scope-prefixed + traversal-validated at
+        /// the holder, never verbatim.
         pub key: String,
-        /// A write (PUT the `body`) vs a read (GET the scoped object).
-        pub write: bool,
-        /// The object body for a write (the request body); `None` (ignored) for a read.
+        /// The object-store operation to perform (get/put/head/delete/list).
+        pub kind: BlobOpKind,
+        /// The object body for a `Put` (the request body); `None` (ignored) for every other op.
         pub body: Option<Vec<u8>>,
     }
 
@@ -7636,6 +7656,18 @@ mod instance_serve {
         Object(Vec<u8>),
         /// A write's stored byte count (tenant-confined — the write landed ONLY under the tenant's scope).
         Written(u64),
+        /// A HEAD's metadata (the tenant's OWN object exists): size + content type, NO body (mirrors
+        /// `boatramp_core::ObjectMeta`'s `size`/`content_type`, both `Option` when the backend omits them).
+        Head {
+            size: Option<u64>,
+            content_type: Option<String>,
+        },
+        /// A DELETE succeeded (the tenant's OWN scoped object was removed — idempotent at the store).
+        Deleted,
+        /// A LIST's GUEST-FACING object keys under the tenant's scoped prefix (the internal
+        /// `nodedp-blob/{p}/{s}/{tenant}/` prefix STRIPPED — zero foreign-tenant keys by the prefix
+        /// confinement; a tenant only ever enumerates its OWN scope).
+        List(Vec<String>),
     }
 
     /// A served MESSAGING data-plane result (the holder's answer to a [`MessagingDataPlaneOp`]). The
@@ -8289,44 +8321,57 @@ mod instance_serve {
                         .to_string(),
                 };
             }
-            if op.key.is_empty() || validate_object_key(&op.key).is_err() {
+            // `List` takes a (possibly-empty) guest PREFIX; every other op takes a non-empty object key.
+            // A non-empty key/prefix is traversal-validated (never verbatim).
+            let is_list = matches!(op.kind, BlobOpKind::List);
+            if !is_list && op.key.is_empty() {
                 return BackendDataPlaneReply::Refused {
-                    reason: "served blob data plane refused: the guest object key is empty or not a \
-                             valid object key (traversal/absolute/reserved — fail-closed, never verbatim)"
+                    reason: "served blob data plane refused: the guest object key is empty (fail-closed)"
                         .to_string(),
                 };
             }
+            if !op.key.is_empty() && validate_object_key(&op.key).is_err() {
+                return BackendDataPlaneReply::Refused {
+                    reason:
+                        "served blob data plane refused: the guest object key/prefix is not valid \
+                             (traversal/absolute/reserved — fail-closed, never verbatim)"
+                            .to_string(),
+                };
+            }
 
-            // STRUCTURAL confinement: the ONLY key the store ever sees is this trusted prefix joined with
-            // the validated guest key, reached through the per-project resolver. A `tenant-A` call can
-            // only ever name `nodedp-blob/<p>/<s>/A/<key>` — never `.../B/…`.
-            let scoped_key = format!(
-                "{SELF_HOST_BLOB_DATA_PLANE_ROOT}/{}/{}/{}/{}",
-                call.project, call.site, call.tenant, op.key
+            // STRUCTURAL confinement: the ONLY keyspace the store ever sees is this trusted scope prefix
+            // joined with the validated guest key, reached through the per-project resolver. A `tenant-A`
+            // call can only ever name `nodedp-blob/<p>/<s>/A/…` — never `.../B/…`. The scope prefix is
+            // ALSO what `List` enumerates within and STRIPS from the keys it returns.
+            let scope_prefix = format!(
+                "{SELF_HOST_BLOB_DATA_PLANE_ROOT}/{}/{}/{}/",
+                call.project, call.site, call.tenant
             );
+            let scoped_key = format!("{scope_prefix}{}", op.key);
             let store = self
                 .backends
                 .backend(boatramp_core::project::ProjectRef::new(&call.project));
 
-            if op.write {
-                let body_bytes = op.body.clone().unwrap_or_default();
-                let n = body_bytes.len() as u64;
-                let stream: boatramp_core::ByteStream =
-                    futures::stream::once(async move { Ok(bytes::Bytes::from(body_bytes)) })
-                        .boxed();
-                match store
-                    .put(&scoped_key, stream, boatramp_core::PutMeta::default())
-                    .await
-                {
-                    Ok(_) => BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(n)),
-                    Err(e) => BackendDataPlaneReply::Refused {
-                        reason: format!(
-                            "served blob data plane refused: putting the tenant-scoped object failed ({e})"
-                        ),
-                    },
+            match op.kind {
+                BlobOpKind::Put => {
+                    let body_bytes = op.body.clone().unwrap_or_default();
+                    let n = body_bytes.len() as u64;
+                    let stream: boatramp_core::ByteStream =
+                        futures::stream::once(async move { Ok(bytes::Bytes::from(body_bytes)) })
+                            .boxed();
+                    match store
+                        .put(&scoped_key, stream, boatramp_core::PutMeta::default())
+                        .await
+                    {
+                        Ok(_) => BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(n)),
+                        Err(e) => BackendDataPlaneReply::Refused {
+                            reason: format!(
+                                "served blob data plane refused: putting the tenant-scoped object failed ({e})"
+                            ),
+                        },
+                    }
                 }
-            } else {
-                match store.get(&scoped_key).await {
+                BlobOpKind::Get => match store.get(&scoped_key).await {
                     Ok(obj) => {
                         let mut body = obj.body;
                         let mut buf = Vec::new();
@@ -8353,7 +8398,50 @@ mod instance_serve {
                              could not be read ({e})"
                         ),
                     },
-                }
+                },
+                BlobOpKind::Head => match store.head(&scoped_key).await {
+                    Ok(meta) => BackendDataPlaneReply::Blob(BlobDataPlaneResult::Head {
+                        size: meta.size,
+                        content_type: meta.content_type,
+                    }),
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served blob data plane refused: the tenant-scoped object was not found or \
+                             could not be headed ({e})"
+                        ),
+                    },
+                },
+                BlobOpKind::Delete => match store.delete(&scoped_key).await {
+                    Ok(()) => BackendDataPlaneReply::Blob(BlobDataPlaneResult::Deleted),
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served blob data plane refused: deleting the tenant-scoped object failed ({e})"
+                        ),
+                    },
+                },
+                BlobOpKind::List => match store.list(&scoped_key).await {
+                    // LIST enumerates ONLY within the tenant's scope prefix and STRIPS it, so a guest sees
+                    // only its OWN guest-facing keys. The `strip_prefix` filter is a belt-and-suspenders
+                    // leak-guard: any key the store returns that is NOT under this tenant's scope prefix
+                    // (which cannot happen for a `list(scope_prefix + guest_prefix)`) is DROPPED, never
+                    // leaked — zero foreign-tenant keys by construction.
+                    Ok(metas) => {
+                        let keys = metas
+                            .into_iter()
+                            .filter_map(|m| {
+                                m.key
+                                    .strip_prefix(scope_prefix.as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect();
+                        BackendDataPlaneReply::Blob(BlobDataPlaneResult::List(keys))
+                    }
+                    Err(e) => BackendDataPlaneReply::Refused {
+                        reason: format!(
+                            "served blob data plane refused: listing the tenant-scoped objects failed ({e})"
+                        ),
+                    },
+                },
             }
         }
     }
@@ -9679,11 +9767,21 @@ mod instance_serve {
                     })
                 }
                 HostAuthority::BackendBlob => {
-                    // The object KEY rides the reserved path; the body is the object (write only).
+                    // The object KEY (or, for `list`, the PREFIX) rides the reserved path; the body is
+                    // the object for a PUT only. The exact op is the verb the classifier pinned.
+                    let kind = route.blob_kind.unwrap_or(if route.read_only {
+                        BlobOpKind::Get
+                    } else {
+                        BlobOpKind::Put
+                    });
                     BackendDataPlaneOp::Blob(BlobDataPlaneOp {
                         key: route.resource.clone(),
-                        write: !route.read_only,
-                        body: if route.read_only { None } else { body },
+                        kind,
+                        body: if matches!(kind, BlobOpKind::Put) {
+                            body
+                        } else {
+                            None
+                        },
                     })
                 }
                 HostAuthority::BackendMessaging => {
@@ -10825,6 +10923,39 @@ mod instance_serve {
                 )
                 .into_bytes(),
             ),
+            // HEAD: the tenant's OWN object exists — its size + content type, NO body.
+            BlobDataPlaneResult::Head { size, content_type } => boatramp_http::response(
+                200,
+                format!(
+                    "# boatramp privsep node-self-host blob data plane (backend.blob): headed the \
+                     tenant-scoped object (tenant-confined)\nexists=true\nsize={}\ncontent_type={}\n",
+                    size.map(|n| n.to_string()).unwrap_or_default(),
+                    content_type.as_deref().unwrap_or("")
+                )
+                .into_bytes(),
+            ),
+            // DELETE: the tenant's OWN scoped object was removed.
+            BlobDataPlaneResult::Deleted => boatramp_http::response(
+                200,
+                "# boatramp privsep node-self-host blob data plane (backend.blob): deleted the \
+                 tenant-scoped object (tenant-confined)\ndeleted=true\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            // LIST: the tenant's OWN guest-facing object keys (scope prefix STRIPPED), one per line —
+            // zero foreign-tenant keys by the holder's scoped-prefix confinement.
+            BlobDataPlaneResult::List(keys) => {
+                let mut body = String::from(
+                    "# boatramp privsep node-self-host blob data plane (backend.blob): listed the \
+                     tenant-scoped objects (tenant-confined, guest-facing keys)\n",
+                );
+                body.push_str(&format!("keys={}\n", keys.len()));
+                for k in keys {
+                    body.push_str(k);
+                    body.push('\n');
+                }
+                boatramp_http::response(200, body.into_bytes())
+            }
         }
     }
 
@@ -11460,10 +11591,16 @@ mod instance_serve {
         /// shape. Drives the required `Site·{Read,Write}` right AND the op's read/write/publish/consume
         /// mode. (`read_only == true` ⇒ a SQL read-only txn / a blob GET / a messaging CONSUME.)
         pub read_only: bool,
-        /// The path-derived RESOURCE name: the object KEY for blob, the TOPIC for messaging (the part
-        /// after the reserved `/_node/<backend>/<class>/` prefix). Scope-prefixed + traversal-validated
-        /// at the HOLDER, never reached verbatim. Ignored for SQL (the statement rides the body).
+        /// The path-derived RESOURCE name: the object KEY (or, for a blob `list`, the object PREFIX)
+        /// for blob, the TOPIC for messaging (the part after the reserved `/_node/<backend>/<class>/`
+        /// prefix). Scope-prefixed + traversal-validated at the HOLDER, never reached verbatim. Ignored
+        /// for SQL (the statement rides the body).
         pub resource: String,
+        /// For a `backend.blob` route ONLY: the exact object-store op (`get`/`put`/`head`/`delete`/
+        /// `list`) the reserved verb segment selected — blob has FIVE verbs (monolith `Storage` parity),
+        /// so `read_only` alone cannot name it (`get`/`head`/`list` are all read; `put`/`delete` both
+        /// write). `None` for sql/messaging (their binary read/write class suffices).
+        pub blob_kind: Option<BlobOpKind>,
     }
 
     /// The decomposed sub-ops + parsed operation of a control-plane [`RequestPlan::ControlMutation`].
@@ -11621,17 +11758,31 @@ mod instance_serve {
     /// fail-closed for an unmapped surface). The class is chosen by the RESERVED segment, NEVER by the
     /// op's shape. Pure (host-testable).
     fn classify_data_plane_path(path: &str) -> Option<BackendDataPlaneRoute> {
-        // (prefix, authority, read-class segment, write-class segment).
-        const TABLE: [(&str, HostAuthority, &str, &str); 3] = [
+        // BLOB has FIVE reserved verbs (monolith `Storage` parity). The class is chosen by the RESERVED
+        // segment, NEVER by op shape: `read`/`head`/`list` are Site·Read; `write`/`delete` are
+        // Site·Write. `list`'s resource is a (possibly-empty) object PREFIX; the rest an object KEY.
+        if let Some(rest) = path.strip_prefix(BLOB_DATA_PLANE_PATH_PREFIX) {
+            let (class, resource) = rest.split_once('/').unwrap_or((rest, ""));
+            let (kind, read_only) = match class {
+                "read" => (BlobOpKind::Get, true),
+                "write" => (BlobOpKind::Put, false),
+                "head" => (BlobOpKind::Head, true),
+                "delete" => (BlobOpKind::Delete, false),
+                "list" => (BlobOpKind::List, true),
+                _ => return None,
+            };
+            return Some(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only,
+                resource: resource.to_string(),
+                blob_kind: Some(kind),
+            });
+        }
+        // SQL + MESSAGING: a binary read/write class. (prefix, authority, read-class, write-class).
+        const TABLE: [(&str, HostAuthority, &str, &str); 2] = [
             (
                 SQL_DATA_PLANE_PATH_PREFIX,
                 HostAuthority::BackendSql,
-                "read",
-                "write",
-            ),
-            (
-                BLOB_DATA_PLANE_PATH_PREFIX,
-                HostAuthority::BackendBlob,
                 "read",
                 "write",
             ),
@@ -11659,6 +11810,7 @@ mod instance_serve {
                 authority,
                 read_only,
                 resource: resource.to_string(),
+                blob_kind: None,
             });
         }
         None
@@ -14275,6 +14427,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                     authority: HostAuthority::BackendSql,
                     read_only: true,
                     resource: "x".to_string(),
+                    blob_kind: None,
                 }),
                 "{m} /_node/sql/read/.. is a read-only SQL data-plane op"
             );
@@ -14286,6 +14439,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 authority: HostAuthority::BackendSql,
                 read_only: false,
                 resource: "x".to_string(),
+                blob_kind: None,
             }),
             "POST /_node/sql/write/.. is a read-write SQL data-plane op"
         );
@@ -14311,25 +14465,61 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 .expect("build a test request");
             classify_request(&req)
         };
-        // `/_node/blob/read/<key>` ⇒ a read-only blob op whose resource is the object key (incl. slashes).
+        use super::instance_serve::BlobOpKind;
+        // `/_node/blob/read/<key>` ⇒ a read-only blob GET whose resource is the object key (incl. slashes).
         assert_eq!(
             classify("GET", "/_node/blob/read/dir/obj.bin"),
             RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
                 authority: HostAuthority::BackendBlob,
                 read_only: true,
                 resource: "dir/obj.bin".to_string(),
+                blob_kind: Some(BlobOpKind::Get),
             }),
-            "GET /_node/blob/read/<key> is a read-only blob op carrying the object key"
+            "GET /_node/blob/read/<key> is a read-only blob GET carrying the object key"
         );
-        // `/_node/blob/write/<key>` ⇒ a write blob op.
+        // `/_node/blob/write/<key>` ⇒ a write blob PUT.
         assert_eq!(
             classify("POST", "/_node/blob/write/obj"),
             RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
                 authority: HostAuthority::BackendBlob,
                 read_only: false,
                 resource: "obj".to_string(),
+                blob_kind: Some(BlobOpKind::Put),
             }),
-            "POST /_node/blob/write/<key> is a write blob op"
+            "POST /_node/blob/write/<key> is a write blob PUT"
+        );
+        // `/_node/blob/head/<key>` ⇒ a read-class blob HEAD (metadata, no body).
+        assert_eq!(
+            classify("GET", "/_node/blob/head/obj"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: true,
+                resource: "obj".to_string(),
+                blob_kind: Some(BlobOpKind::Head),
+            }),
+            "GET /_node/blob/head/<key> is a read-class blob HEAD"
+        );
+        // `/_node/blob/delete/<key>` ⇒ a write-class (destructive) blob DELETE.
+        assert_eq!(
+            classify("POST", "/_node/blob/delete/obj"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: false,
+                resource: "obj".to_string(),
+                blob_kind: Some(BlobOpKind::Delete),
+            }),
+            "POST /_node/blob/delete/<key> is a write-class blob DELETE"
+        );
+        // `/_node/blob/list/<prefix>` ⇒ a read-class blob LIST over a (possibly-empty) object prefix.
+        assert_eq!(
+            classify("GET", "/_node/blob/list/dir"),
+            RequestPlan::BackendDataPlane(BackendDataPlaneRoute {
+                authority: HostAuthority::BackendBlob,
+                read_only: true,
+                resource: "dir".to_string(),
+                blob_kind: Some(BlobOpKind::List),
+            }),
+            "GET /_node/blob/list/<prefix> is a read-class blob LIST"
         );
         // `/_node/messaging/publish/<topic>` ⇒ a write-class (publish) messaging op.
         assert_eq!(
@@ -14338,6 +14528,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 authority: HostAuthority::BackendMessaging,
                 read_only: false,
                 resource: "orders.created".to_string(),
+                blob_kind: None,
             }),
             "POST /_node/messaging/publish/<topic> is a publish messaging op"
         );
@@ -14348,6 +14539,7 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
                 authority: HostAuthority::BackendMessaging,
                 read_only: true,
                 resource: "orders.created".to_string(),
+                blob_kind: None,
             }),
             "GET /_node/messaging/consume/<topic> is a consume messaging op"
         );
@@ -15587,37 +15779,41 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
     async fn p5_blob_data_plane_server_confines_each_tenant_zero_leak() {
         use super::instance_serve::{
             BackendDataPlaneOp, BackendDataPlaneReply, BlobDataPlaneOp, BlobDataPlaneResult,
+            BlobOpKind,
         };
 
         let (dir, server) = build_test_blob_plane("server").await;
 
-        let write =
-            |tenant: &str, key: &str, body: &str| super::instance_serve::BackendDataPlaneCall {
+        let op = |tenant: &str, key: &str, kind: BlobOpKind, body: Option<Vec<u8>>| {
+            super::instance_serve::BackendDataPlaneCall {
                 authority: HostAuthority::BackendBlob,
                 project: "shop".to_string(),
                 site: "main".to_string(),
                 tenant: tenant.to_string(),
                 op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
                     key: key.to_string(),
-                    write: true,
-                    body: Some(body.as_bytes().to_vec()),
+                    kind,
+                    body,
                 }),
-            };
-        let read = |tenant: &str, key: &str| super::instance_serve::BackendDataPlaneCall {
-            authority: HostAuthority::BackendBlob,
-            project: "shop".to_string(),
-            site: "main".to_string(),
-            tenant: tenant.to_string(),
-            op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
-                key: key.to_string(),
-                write: false,
-                body: None,
-            }),
+            }
         };
+        let write = |tenant: &str, key: &str, body: &str| {
+            op(tenant, key, BlobOpKind::Put, Some(body.as_bytes().to_vec()))
+        };
+        let read = |tenant: &str, key: &str| op(tenant, key, BlobOpKind::Get, None);
+        let head = |tenant: &str, key: &str| op(tenant, key, BlobOpKind::Head, None);
+        let delete = |tenant: &str, key: &str| op(tenant, key, BlobOpKind::Delete, None);
+        let list = |tenant: &str, prefix: &str| op(tenant, prefix, BlobOpKind::List, None);
         let object = |reply: BackendDataPlaneReply| -> Vec<u8> {
             match reply {
                 BackendDataPlaneReply::Blob(BlobDataPlaneResult::Object(b)) => b,
                 other => panic!("expected a served object, got {other:?}"),
+            }
+        };
+        let listed = |reply: BackendDataPlaneReply| -> Vec<String> {
+            match reply {
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::List(k)) => k,
+                other => panic!("expected a served list, got {other:?}"),
             }
         };
 
@@ -15648,6 +15844,76 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             "tenant B must read back ONLY its own object (zero foreign-tenant bytes)"
         );
 
+        // HEAD: each tenant's OWN object exists (tenant-confined like a read); a HEAD of a key the tenant
+        // never wrote is a fail-closed miss (never another tenant's object).
+        assert!(
+            matches!(
+                server.serve(&head("A", "doc")).await,
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::Head { .. })
+            ),
+            "tenant A must HEAD its own object (exists)"
+        );
+        assert!(
+            matches!(
+                server.serve(&head("A", "never-written")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "a HEAD of a key the tenant never wrote is a fail-closed miss"
+        );
+
+        // LIST: seed a second key per tenant, then each tenant enumerates ONLY its own guest-facing keys
+        // (the internal scope prefix STRIPPED) — ZERO foreign-tenant keys (a single-tenant fixture would
+        // be blind to a cross-tenant enumeration leak).
+        assert!(matches!(
+            server.serve(&write("A", "dir/a2", "A2")).await,
+            BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(2))
+        ));
+        assert!(matches!(
+            server.serve(&write("B", "dir/b2", "B2")).await,
+            BackendDataPlaneReply::Blob(BlobDataPlaneResult::Written(2))
+        ));
+        let mut a_keys = listed(server.serve(&list("A", "")).await);
+        a_keys.sort();
+        assert_eq!(
+            a_keys,
+            vec!["dir/a2".to_string(), "doc".to_string()],
+            "tenant A must list ONLY its own guest-facing keys (prefix stripped, zero foreign keys)"
+        );
+        let mut b_keys = listed(server.serve(&list("B", "")).await);
+        b_keys.sort();
+        assert_eq!(
+            b_keys,
+            vec!["dir/b2".to_string(), "doc".to_string()],
+            "tenant B must list ONLY its own keys — NONE of tenant A's (zero foreign-tenant keys)"
+        );
+        // A prefixed list stays confined within the tenant's own scope.
+        assert_eq!(
+            listed(server.serve(&list("A", "dir")).await),
+            vec!["dir/a2".to_string()],
+            "a prefixed list returns ONLY the tenant's own keys under that prefix"
+        );
+
+        // DELETE: a tenant deletes its OWN object; the OTHER tenant's same-key object is UNTOUCHED.
+        assert!(
+            matches!(
+                server.serve(&delete("A", "doc")).await,
+                BackendDataPlaneReply::Blob(BlobDataPlaneResult::Deleted)
+            ),
+            "tenant A must delete its own object"
+        );
+        assert!(
+            matches!(
+                server.serve(&read("A", "doc")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "tenant A's object is gone after delete (fail-closed miss)"
+        );
+        assert_eq!(
+            object(server.serve(&read("B", "doc")).await),
+            b"secretB".to_vec(),
+            "tenant B's same-key object is UNTOUCHED by tenant A's delete (zero cross-tenant reach)"
+        );
+
         // Fail-closed: an empty (unverifiable) tenant tag is REFUSED.
         assert!(
             matches!(
@@ -15656,13 +15922,20 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             ),
             "an empty tenant tag must be refused fail-closed"
         );
-        // Fail-closed: a traversal key is REFUSED (never reached verbatim).
+        // Fail-closed: a traversal key is REFUSED (never reached verbatim) — for a read AND a delete.
         assert!(
             matches!(
                 server.serve(&read("A", "../../etc/passwd")).await,
                 BackendDataPlaneReply::Refused { .. }
             ),
             "a traversal object key must be refused fail-closed"
+        );
+        assert!(
+            matches!(
+                server.serve(&delete("A", "../../etc/passwd")).await,
+                BackendDataPlaneReply::Refused { .. }
+            ),
+            "a traversal delete key must be refused fail-closed"
         );
         // Fail-closed: an authority mismatch (a blob op tagged backend.sql) is REFUSED.
         let mut mismatched = read("A", "doc");
@@ -15801,7 +16074,11 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
             tenant: "A".to_string(),
             op: BackendDataPlaneOp::Blob(BlobDataPlaneOp {
                 key: "k".to_string(),
-                write,
+                kind: if write {
+                    super::instance_serve::BlobOpKind::Put
+                } else {
+                    super::instance_serve::BlobOpKind::Get
+                },
                 body,
             }),
         };

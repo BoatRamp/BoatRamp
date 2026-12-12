@@ -3190,6 +3190,23 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
         serve("/_node/blob/write/doc", "tenant-b.test", "blobB").expect("write tenant-b's object");
     let read_b =
         serve("/_node/blob/read/doc", "tenant-b.test", "").expect("read tenant-b's object");
+    // OP-COMPLETENESS (monolith `Storage` parity): HEAD + LIST (read-class) + DELETE (write-class), all
+    // under the SAME end-principal auth + tenant confinement. Seed a 2nd key per tenant so LIST is a
+    // known set AND a cross-tenant enumeration leak would show (tenant-a must NEVER list tenant-b's
+    // `dir/b2`). All issued while the node is up (before the kill below); asserted after.
+    let _ = serve("/_node/blob/write/dir/a2", "tenant-a.test", "A2")
+        .expect("write tenant-a's 2nd object");
+    let _ = serve("/_node/blob/write/dir/b2", "tenant-b.test", "B2")
+        .expect("write tenant-b's 2nd object");
+    let head_a =
+        serve("/_node/blob/head/doc", "tenant-a.test", "").expect("head tenant-a's object");
+    let list_a = serve("/_node/blob/list/", "tenant-a.test", "").expect("list tenant-a's objects");
+    let delete_a =
+        serve("/_node/blob/delete/doc", "tenant-a.test", "").expect("delete tenant-a's object");
+    let read_a_gone = serve("/_node/blob/read/doc", "tenant-a.test", "")
+        .expect("re-read tenant-a's deleted object");
+    let read_b_after = serve("/_node/blob/read/doc", "tenant-b.test", "")
+        .expect("re-read tenant-b's object after tenant-a's delete");
     // DEFAULT-DENY: an UNAUTHENTICATED read is REFUSED fail-closed (never a served object).
     let unauth = try_http_post_body(&addr, "/_node/blob/read/doc", "tenant-a.test", "")
         .expect("issue the unauthenticated blob read");
@@ -3216,8 +3233,38 @@ fn privsep_node_self_host_blob_data_plane_serves_end_to_end() {
         "an UNAUTHENTICATED /_node/blob/* request must be REFUSED fail-closed (503, default-deny), got:\n{unauth}"
     );
 
+    // OP-COMPLETENESS, tenant-confined end-to-end under the sandbox:
+    assert!(
+        head_a.starts_with("HTTP/1.1 200") && head_a.contains("exists=true"),
+        "tenant-a HEAD must confirm its OWN object exists, got:\n{head_a}"
+    );
+    assert!(
+        list_a.starts_with("HTTP/1.1 200")
+            && list_a.contains("doc")
+            && list_a.contains("dir/a2")
+            && !list_a.contains("dir/b2"),
+        "tenant-a LIST must enumerate ONLY its own guest-facing keys (doc + dir/a2) and NEVER tenant-b's \
+         dir/b2 (ZERO foreign-tenant keys — a cross-tenant enumeration leak would show here), got:\n{list_a}"
+    );
+    assert!(
+        delete_a.starts_with("HTTP/1.1 200") && delete_a.contains("deleted=true"),
+        "tenant-a DELETE must succeed on its OWN object, got:\n{delete_a}"
+    );
+    assert!(
+        read_a_gone.starts_with("HTTP/1.1 503"),
+        "tenant-a's object must be GONE after its own delete (fail-closed miss), got:\n{read_a_gone}"
+    );
+    assert!(
+        read_b_after.starts_with("HTTP/1.1 200") && read_b_after.contains("blobB"),
+        "tenant-b's same-key object must be UNTOUCHED by tenant-a's delete (zero cross-tenant reach), \
+         got:\n{read_b_after}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 
+    // The OPS marker the CI gate greps — reached only after HEAD/LIST/DELETE served tenant-confined,
+    // with a cross-tenant enumeration-leak check (tenant-a never lists tenant-b's key) + delete isolation.
+    println!("PRIVSEP NODE SELF-HOST BLOB DATA-PLANE OPS OK");
     // The AUTH marker the CI gate greps — reached only after an UNAUTHENTICATED request was REFUSED AND
     // AUTHENTICATED, end-principal-authorized reads served tenant-confined objects.
     println!("PRIVSEP NODE SELF-HOST BLOB DATA-PLANE AUTH OK");
