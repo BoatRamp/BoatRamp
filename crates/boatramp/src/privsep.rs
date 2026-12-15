@@ -7839,8 +7839,8 @@ mod instance_serve {
     // resolver reads the CONTROL-PLANE (operator/site) route set from its held control plane, resolves
     // the upstream (control-plane routes ONLY — never a project/guest route), and answers a bounded
     // reply (a resolved upstream TARGET string, or a fail-closed refusal). The frontend then dials the
-    // returned target under the PINNED anti-SSRF gate + splices (see
-    // `boatramp_server::privsep_gateway::serve_gateway_upstream`).
+    // returned target PER REQUEST under the PINNED anti-SSRF gate (see
+    // `boatramp_server::privsep_gateway::NodeGatewayHandler`).
     //
     // The invariants a Security reviewer checks (honored structurally here):
     // - CONTROL-PLANE ROUTES ONLY (D3) — the resolver consults ONLY the control-plane (operator/site)
@@ -10991,6 +10991,14 @@ mod instance_serve {
             nonce,
             pop,
             method: req.method().as_str().to_string(),
+            // THREAT-MODEL NOTE: the PoP binds the PATH ONLY (`uri().path()`), NOT the query string.
+            // The op class + the target resource (blob key / messaging topic) + the Host all ride the
+            // PoP-bound path, so authz and the destination tenant/scope cannot be tampered via the query.
+            // The query carries only within-scope knobs — blob `?limit=/?after=` pagination and the
+            // messaging `?delay-ms/?ttl-ms/?priority` publish variant — which at most alter the
+            // pagination or delivery timing of the tenant's OWN already-authorized request to its OWN
+            // scoped resource (no cross-tenant effect, no authz change; an ambiguous/invalid query fails
+            // closed). Confirmed intentional in the blob + messaging op-completeness Security reviews.
             path: req.uri().path().to_string(),
         })
     }
@@ -11358,8 +11366,8 @@ mod instance_serve {
         ///
         /// It carries NO frontend/guest assertion: a compromised frontend can at most NAME a host+path,
         /// which resolves to whatever control-plane route legitimately exists for it (or nothing). The
-        /// pinned anti-SSRF/anti-rebind gate binds the DIAL at the frontend
-        /// ([`boatramp_server::privsep_gateway::serve_gateway_upstream`]), so even a control-plane route
+        /// pinned anti-SSRF/anti-rebind gate binds the DIAL per request at the frontend
+        /// ([`boatramp_server::privsep_gateway::NodeGatewayHandler`]), so even a control-plane route
         /// to a metadata/private/rebind target is refused there — this method's job is the
         /// control-plane-routes-only lookup, the frontend's is the SSRF-gated dial.
         pub(super) async fn resolve_gateway_route(
