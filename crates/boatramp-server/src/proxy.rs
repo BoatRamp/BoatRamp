@@ -2450,6 +2450,11 @@ mod tests {
     /// local keep-alive upstream (TCP_NODELAY on, so any stall is on *our* client
     /// leg) and measure warm per-request latency. A Nagle / delayed-ACK / flush
     /// stall shows as tens of ms; healthy loopback is well under 10 ms.
+    ///
+    /// The bound is on the MEDIAN warm latency, not the worst: a Nagle/flush stall is
+    /// systematic (it delays EVERY small request by the ~40 ms delayed-ACK), so it lifts
+    /// the median, while a contended shared runner only adds sporadic scheduler spikes to
+    /// a few iterations — slower is fine, a red gate from a lone spike is a test bug.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn upstream_client_small_request_is_prompt() {
         use axum::serve::ListenerExt;
@@ -2471,7 +2476,7 @@ mod tests {
 
         let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
         let uri = format!("http://127.0.0.1:{}/", addr.port());
-        let mut worst = 0f64;
+        let mut warm = Vec::new();
         for i in 0..30 {
             let req = Request::builder()
                 .method(Method::GET)
@@ -2490,12 +2495,14 @@ mod tests {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             eprintln!("iter {i}: {ms:.2}ms");
             if i > 1 {
-                worst = worst.max(ms); // skip the first couple (cold connect)
+                warm.push(ms); // skip the first couple (cold connect)
             }
         }
+        warm.sort_by(f64::total_cmp);
+        let median = warm[warm.len() / 2];
         assert!(
-            worst < 15.0,
-            "warm upstream request latency {worst:.1}ms — Nagle/flush stall on the native upstream client"
+            median < 15.0,
+            "median warm upstream request latency {median:.1}ms — Nagle/flush stall on the native upstream client"
         );
     }
 
