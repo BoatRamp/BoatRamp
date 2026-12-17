@@ -4525,6 +4525,7 @@ const DEFAULT_MESH_PORT: u16 = 7000;
 
 /// The Raft peer-mesh address a flag-only cluster bring-up (`--cluster-init` / `--cluster-join`, no
 /// `[cluster]` section) binds: the default mesh port on the same host as `serve.addr`.
+#[cfg(feature = "cluster")]
 fn synthesized_mesh_listen(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip(), DEFAULT_MESH_PORT)
 }
@@ -4532,6 +4533,10 @@ fn synthesized_mesh_listen(addr: SocketAddr) -> SocketAddr {
 /// The Raft peer-mesh address this node will bind when it runs as a cluster member: `[cluster].listen`
 /// when configured; for a flag-only bring-up (`cluster_flags`), the [synthesized](synthesized_mesh_listen)
 /// default; `None` on a single node.
+///
+/// A build WITHOUT the `cluster` feature never binds a mesh listener (a `[cluster]` section is refused
+/// with `Error::NoClusterSupport` and the cluster flags have no runtime), so it is always `None` there.
+#[cfg(feature = "cluster")]
 fn effective_mesh_listen(
     cluster: Option<&crate::config::ClusterConfig>,
     cluster_flags: bool,
@@ -4541,6 +4546,17 @@ fn effective_mesh_listen(
         Some(c) => Some(c.listen),
         None => cluster_flags.then(|| synthesized_mesh_listen(addr)),
     }
+}
+
+/// Non-`cluster` build: no Raft peer mesh is ever bound, so there is no mesh listener to
+/// collision-check (see the `cluster` variant).
+#[cfg(not(feature = "cluster"))]
+fn effective_mesh_listen(
+    _cluster: Option<&crate::config::ClusterConfig>,
+    _cluster_flags: bool,
+    _addr: SocketAddr,
+) -> Option<SocketAddr> {
+    None
 }
 
 /// Every OTHER listener this node binds, as `(description, addr)`, for the `[serve.control_listen]`
@@ -6456,9 +6472,14 @@ mod tests {
         control_plane_tls_uses_alpn01, on_demand_tls_uses_alpn01,
         tls_alpn01_entrypoints_refused_under_cluster,
     };
+    use boatramp_core::deploy::DeployStore;
     use boatramp_core::kv::WriterModel;
     use boatramp_node::backends::KvBackend;
     use boatramp_node::config::SqlKvConfig;
+    // The `[serve.control_listen]` / s3-ingress-container tests run in EVERY tier (incl. the
+    // non-`cluster` lean lane), so they cannot lean on the cluster-only `use super::*` glob.
+    use std::net::SocketAddr;
+    use std::sync::Arc;
 
     /// AC-2: `--tls acme` (TLS-ALPN-01) is refused ONLY in a clustered/Anycast posture;
     /// every Anycast-safe mode (and single-node `--tls acme`) is unaffected.
@@ -8082,6 +8103,7 @@ mod tests {
     /// SYNTHESIZED Raft mesh listener (`addr.ip():DEFAULT_MESH_PORT`). It must be in the control-listen
     /// collision set, so a control listener on that port is refused at startup instead of racing the
     /// mesh for it.
+    #[cfg(feature = "cluster")]
     #[test]
     fn l5_flag_only_cluster_mesh_listener_is_collision_checked() {
         let addr: SocketAddr = "10.0.0.2:443".parse().unwrap();
@@ -8118,5 +8140,25 @@ mod tests {
             super::effective_mesh_listen(Some(&configured), true, addr),
             Some("10.0.0.2:7100".parse().unwrap())
         );
+    }
+
+    /// A build WITHOUT `cluster` binds no Raft mesh, so neither a `[cluster]` section nor the cluster
+    /// flags put a (phantom) mesh listener into the `[serve.control_listen]` collision set — and the
+    /// helper must compile without the cluster-only `DEFAULT_MESH_PORT` (lean-lane build regression).
+    #[cfg(not(feature = "cluster"))]
+    #[test]
+    fn l5_non_cluster_build_has_no_mesh_listener() {
+        let addr: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        assert!(super::effective_mesh_listen(None, true, addr).is_none());
+        assert!(super::effective_mesh_listen(None, false, addr).is_none());
+        let configured = crate::config::ClusterConfig {
+            listen: "10.0.0.2:7100".parse().unwrap(),
+            root_pubkeys: Vec::new(),
+            seeds: Vec::new(),
+            join_token: None,
+            store_dir: None,
+            mesh: None,
+        };
+        assert!(super::effective_mesh_listen(Some(&configured), true, addr).is_none());
     }
 }
