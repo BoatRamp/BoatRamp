@@ -2554,7 +2554,9 @@
               memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 # An offline Docker-Hub mirror: a native registry (no image needed) that the
                 # daemon consults FIRST for every docker.io pull — so the driver's
                 # `run_ephemeral` pull of `pgvector/pgvector:pg16` / `mysql:8.0` / `postgres:16`
@@ -2809,7 +2811,9 @@
               memoryMB = 4096;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";
@@ -3034,7 +3038,9 @@
               memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";
@@ -3316,7 +3322,9 @@
               memoryMB = 4096;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";
