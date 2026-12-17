@@ -1,10 +1,75 @@
 // @boatramp/sdk — the boatramp handler-authoring SDK for JavaScript/TypeScript.
 //
-// Status: P0 (scaffolding). This release carries the typed function-manifest format; the handler
-// API (`handler`/`app`), `Request`/`Response`, and the capability modules (`@boatramp/sdk/orm`,
-// `/sql`, ...) arrive from P1 on. The package also ships the exact host WIT of its boatramp
-// release under `wit/` and generated low-level typings for the `boatramp:handlers/*` module
-// specifiers under `types/`.
+//   import { handler, json } from "@boatramp/sdk";
+//   import * as sql from "@boatramp/sdk/sql";
+//
+//   handler({ route: "GET /count" }, () => {
+//     const db = sql.open();
+//     return json({ n: db.queryOne("SELECT count(*) AS n FROM hits").int("n") });
+//   });
+//
+// Handlers register when their module is imported; `boatramp function build` bundles the entry,
+// checks every declared handler registered, derives the component's imports and `requires` from
+// what the bundle actually uses, componentizes it and stamps the route table into its manifest.
+//
+// Capability modules are subpath exports, so a handler bundles (and its component imports) only
+// what it uses: `@boatramp/sdk/sql`, `/orm`, `/env`, `/id`, `/log`, `/lanes`.
+// The package also ships the exact host WIT of its boatramp release under `wit/` and generated
+// low-level typings for the `boatramp:handlers/*` module specifiers under `types/`.
+
+export {
+  Ctx,
+  dispatch,
+  type EventSink,
+  eventStream,
+  handler,
+  type HandlerDef,
+  type HandlerFn,
+  type HandlerOptions,
+  type HandlerResult,
+  http,
+  json,
+  registered,
+  type RoutedRequest,
+  serve,
+  setPolicy,
+  text,
+  toResponse,
+} from "./app.js";
+export {
+  type Authenticator,
+  Caller,
+  type Claims,
+  type Criterion,
+  type Decision,
+  DefaultPolicy,
+  decide,
+  httpCaller,
+  type Lane,
+  parseCriterion,
+  type Policy,
+  STREAM_PRINCIPAL_HEADER,
+  streamPrincipal,
+  VERIFIED_CLAIMS_HEADER,
+} from "./caller.js";
+export { HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
+export { Row, Rows } from "./rows.js";
+export { methodMatches, Pattern } from "./router.js";
+export {
+  blob,
+  bool,
+  DecodeError,
+  float,
+  fromValue,
+  int,
+  json as jsonValue,
+  jsonText,
+  NULL,
+  text as textValue,
+  toValue,
+  type Value,
+  type ValueLike,
+} from "./value.js";
 export * as manifest from "./manifest.js";
 export { SECTION, toLine, payload } from "./manifest.js";
-export type { ManifestLine, Trigger } from "./manifest.js";
+export type { HandlerInfo, ManifestLine, Trigger } from "./manifest.js";

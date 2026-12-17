@@ -1,5 +1,7 @@
 // Stage the canonical host WIT into this package's gitignored `wit/` (ratified decision D2) —
-// the npm twin of crates/boatramp-sdk/build.rs:
+// the npm twin of crates/boatramp-sdk/build.rs — and the SDK's committed WASI deps + worlds
+// (`crates/boatramp-sdk/sdk-wit/`) into the gitignored `sdk-wit/` the JS build composes a
+// component's WIT from. Both follow the same rules:
 //   - neighbour present (in the boatramp repo): copy when `wit/` is missing, re-copy when it is
 //     stale (differs), otherwise do nothing;
 //   - neighbour missing, `wit/` present: do nothing;
@@ -10,8 +12,6 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkg = join(dirname(fileURLToPath(import.meta.url)), "..");
-const wit = join(pkg, "wit");
-const neighbour = join(pkg, "../../crates/boatramp-handlers/wit");
 
 function files(root, dir = root, out = new Map()) {
   for (const name of readdirSync(dir).sort()) {
@@ -33,18 +33,25 @@ function same(a, b) {
   return true;
 }
 
-if (existsSync(join(neighbour, "world.wit"))) {
-  if (!existsSync(join(wit, "world.wit")) || !same(neighbour, wit)) {
-    rmSync(wit, { recursive: true, force: true });
-    cpSync(neighbour, wit, { recursive: true });
-    console.error(`staged ${relative(pkg, wit)}/ from crates/boatramp-handlers/wit`);
+function stage(dirName, neighbourRel) {
+  const target = join(pkg, dirName);
+  const neighbour = join(pkg, "../..", neighbourRel);
+  if (existsSync(join(neighbour, "world.wit"))) {
+    if (!existsSync(join(target, "world.wit")) || !same(neighbour, target)) {
+      rmSync(target, { recursive: true, force: true });
+      cpSync(neighbour, target, { recursive: true });
+      console.error(`staged ${relative(pkg, target)}/ from ${neighbourRel}`);
+    }
+  } else if (!existsSync(join(target, "world.wit"))) {
+    console.error(
+      `@boatramp/sdk: ${dirName}/ is missing.\n` +
+        `Expected ${join(target, "world.wit")} (the gitignored copy of ${neighbourRel}/).\n` +
+        `Stage it first: rm -rf packages/sdk/${dirName} && cp -R ${neighbourRel} packages/sdk/${dirName}\n` +
+        "(`just sdk-stage-wit` does this for you).",
+    );
+    process.exit(1);
   }
-} else if (!existsSync(join(wit, "world.wit"))) {
-  console.error(
-    "@boatramp/sdk: the host WIT is missing.\n" +
-      `Expected ${join(wit, "world.wit")} (the gitignored copy of crates/boatramp-handlers/wit/).\n` +
-      "Stage it first: rm -rf packages/sdk/wit && cp -R crates/boatramp-handlers/wit packages/sdk/wit\n" +
-      "(`just sdk-stage-wit` does this for you).",
-  );
-  process.exit(1);
 }
+
+stage("wit", "crates/boatramp-handlers/wit");
+stage("sdk-wit", "crates/boatramp-sdk/sdk-wit");
