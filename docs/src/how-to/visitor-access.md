@@ -8,8 +8,9 @@ before any content is read, so a blocked request never stalls a response in
 flight.
 
 Requests pass the controls in order — **WAF → IP rules → rate limit → basic
-auth** — and the first to reject wins. This page covers public-facing access
-only. To publish a private upstream or tune the SSRF guard, see
+auth** — and the first to reject wins. A handler route can additionally require a
+**verified caller** ([below](#verify-the-caller-of-a-handler-verify_caller)). This
+page covers public-facing access only. To publish a private upstream or tune the SSRF guard, see
 [Load-balance & proxy upstreams](./gateway.md); to manage control-plane operators
 and tokens, see [Bootstrap authentication](./auth-bootstrap.md).
 
@@ -95,3 +96,70 @@ limit with `boatramp access rate-limit disable`.
 The web-application firewall is the outermost filter in the ordering above. Its
 signals are part of the site's access policy; a request the WAF rejects is
 answered `403` before any other check runs.
+
+## Verify the caller of a handler (`verify_caller`)
+
+**For: app developers and operators**
+
+Use this when a handler needs to know **who is calling** — the signed-in user of
+your app — and you want boatramp, not your guest code, to check the token. The host
+verifies the bearer before your handler runs and hands it the result. Your handler
+never parses or verifies a JWT, and never sees a request from an unverified caller.
+
+Declare it on the handler's route in `project.cfg`, naming your identity
+provider's issuer and its public keys (JWKS). Here the JWKS comes from a host
+environment variable the operator sets (`jwks_url` fetches it instead):
+
+```ron
+routing: (
+    handlers: [
+        ( route: "/orders", methods: ["POST"], component: "dist/orders.wasm",
+          imports: ["sql"],
+          verify_caller: ( issuer: "https://id.example.com", jwks_env: "APP_JWKS" ) ),
+    ],
+),
+```
+
+What the host then does for every request to that route:
+
+| Request | Result |
+| --- | --- |
+| No `Authorization: Bearer …` header | `401`, the guest does not run |
+| A token that fails verification (signature, `iss`, `exp`/`nbf`, optional `aud`) | `401`, the guest does not run |
+| A valid token | the guest runs with the token's claims in `x-boatramp-verified-claims` (compact JSON, e.g. `{"sub":"u42","tid":"acme","role":"staff",…}`) |
+
+The `x-boatramp-verified-claims` header is **written only by the host**. A copy a
+client sends is removed before any handler runs — for every route, whether or not
+it declares `verify_caller` — and so is one a guest passes to another function
+through `invoke`. A handler can therefore trust the header whenever it is present.
+
+Without `verify_caller` nothing changes: the guest receives the raw
+`Authorization` header and verifies it itself, if it wants to. Verification needs a
+server built with the `oidc` feature (on in the default build); without it a route
+that declares `verify_caller` is refused `503` rather than served unverified.
+
+### Reading the caller in the handler
+
+With the [SDK](./author-with-the-sdk.md), the verified caller is
+`ctx.caller()`, and a route can require one or an authorization rule before the
+handler body runs:
+
+```rust
+#[handler(route = "POST /orders/:id/pay", caller = required, authorize = "role(staff)")]
+fn pay(ctx: Ctx, req: Request) -> Result<Response> {
+    let who = ctx.require_caller()?.sub();
+    // …
+}
+```
+
+`caller = required` answers `401` when there is no verified caller;
+`authorize = "role(staff)"` answers `401` (no caller) or `403` (not allowed) —
+both before the handler runs. Any criterion the policy does not understand is
+denied. Without the SDK, read the header yourself and parse it as JSON.
+
+The other lanes carry the caller differently: a consumer on the async lane reads
+the host-sealed principal (`tenancy.current-principal()`, SDK
+`caller::async_principal()`), and a stream authorizer receives
+`x-boatramp-stream-principal`. Only the `x-boatramp-verified-claims` header is
+stripped from client requests, so read `x-boatramp-stream-principal` only in a
+function deployed as a stream authorizer.

@@ -622,13 +622,24 @@ Scaffold a new function project from a language template
 
 ### `boatramp function build`
 
-Build a function project to a `wasi:http` component (`cargo build --release --target wasm32-wasip2`). Prints the produced `.wasm` path
+Build a function project to a `wasi:http` component (`cargo build --release --target wasm32-wasip2`), check that every SDK `#[handler]` is registered in it, and stamp its `requires` (derived from what it uses). Prints the produced `.wasm` path
 
 **Usage:** `boatramp function build [OPTIONS]`
 
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
 | `--dir <DIR>` | — | — | — | The project directory (default: cwd) |
+
+### `boatramp function routes`
+
+List the handlers a built component registers (route, methods, source, caller/authorize, streaming) with a completeness column, plus its derived `requires`
+
+**Usage:** `boatramp function routes [OPTIONS] [COMPONENT]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `[COMPONENT]` | — | — | — | The component `.wasm` (default: the release build of the project in `--dir`) |
+| `--dir <DIR>` | — | — | — | The project directory (default: cwd), when no component is given |
 
 ### `boatramp function test`
 

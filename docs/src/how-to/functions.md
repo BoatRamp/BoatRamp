@@ -31,6 +31,7 @@ scaffolded greeter in ./greeter
 
 $ cd greeter && boatramp function build
 built target/wasm32-wasip2/release/greeter.wasm
+  requires: (none)
   deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/greeter.wasm
 ```
 
@@ -47,6 +48,13 @@ detecting the language from the project files:
 - **`--lang python`** — a Python component built with
   [`componentize-py`](https://github.com/bytecodealliance/componentize-py) (run
   version-pinned via `uvx`, so only `uv` is required; `nix develop` provides it).
+
+After compiling, `function build` stamps the component's `requires` — the capability
+features it needs, derived from what it actually imports and uses — so a server that
+lacks one refuses the deploy with a clear message instead of failing later (see the
+[function manifest](../reference/function-manifest.md)). For a component written with the
+[SDK](./author-with-the-sdk.md) it also checks that every `#[handler]` made it into the
+build; `boatramp function routes` lists them.
 
 The produced `.wasm` is a portable WASI component in every case — deploy it with
 `function deploy`, and it runs on the same engine. Note the JS and Python

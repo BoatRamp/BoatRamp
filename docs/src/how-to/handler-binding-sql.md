@@ -308,19 +308,21 @@ nothing is injected. (Pre-0.4 you called `open(..).scoped(col, value)`; that gue
 gone — see [tenant isolation](./tenant-isolation.md#migrating-from-pre-04).)
 
 ```rust
-// Same database + transaction as `sql.open("")`; the host folds the tenant scope into every
+use boatramp_sdk::orm::{self, and, col, or};
+
+// Same database + transaction as `sql::open("")`; the host folds the tenant scope into every
 // query (when the site declares scoped tenancy) — the guest never names it.
 let db = orm::open("")?;
 
-let rows = db.query("work_order")
-    .select([col("id"), col("state")])
+let rows = orm::select("work_order")
+    .columns([col("id"), col("state")])
     .filter(and([
         col("project_id").eq(project_id),
         or([col("priority").ge(3), col("escalated").eq(true)]),
     ]))
-    .order_by_desc("created_at")
+    .order_by_desc(col("created_at"))
     .limit(20)
-    .run()?;
+    .rows(&db)?;
 // Under scoped tenancy the host prepends the tenant predicate:
 // SELECT id, state FROM work_order
 // WHERE tenant_id = ?1 AND (project_id = ?2 AND (priority >= ?3 OR escalated = ?4))
@@ -332,16 +334,20 @@ read of a two-layer table — a shared **base** row (`tenant_id IS NULL`) plus a
 **override** — you often want *the tenant's own row if present, else the base*. Because the tenant
 column is host-injected and hidden, you can't write `ORDER BY (tenant_id IS NOT NULL)`. Instead
 `own_first()` sorts own rows ahead of base ones without naming the column, so the base-vs-override
-lookup is just `db.query("t").filter(key_pred).own_first().limit(1)`. The host lowers it, using the
+lookup is just `orm::select("t").filter(key_pred).own_first().limit(1)`. The host lowers it, using the
 same resolved tenant it injects for the scope, to `ORDER BY (CASE WHEN <own> THEN 1 ELSE 0 END)
 DESC`. `is_own()` is the underlying `0`/`1` expression (usable in `select`, or `is_own().eq(1)` to
 keep only overrides). It **fails closed** without an own-tenant (`own`/`own+null`) read, and needs
-the experimental **`orm-own-pref`** capability — declare `requires = ["orm-own-pref"]`.
+the experimental **`orm-own-pref`** capability.
 
-The builder is provided by the authoring kit's `compat::orm` module behind its
-off-by-default `orm` cargo feature — turn it on only against a boatramp that ships
-the `orm` interface. See that kit's authoring guide for the full surface (inserts,
-upserts, `RETURNING`, JSON, subqueries, `UNION`, `CASE`, expressions, `own_first`).
+The builder is the SDK's `boatramp_sdk::orm` module, with a typed layer
+(`#[derive(Table)]` — a mismatched comparison type does not compile) and rows decoded by
+column name (`#[derive(FromRow)]`); see [Write handlers with the SDK](./author-with-the-sdk.md#query-the-database).
+The capabilities a query needs (`orm-subquery`, `orm-own-pref`, `count-distinct`,
+`orm-vector`, `sql-json`) are **derived from what your code uses** by `boatramp function
+build` — you never declare them. A component written against the raw `orm` interface without
+the SDK declares them itself in its [function manifest](../reference/function-manifest.md)
+`requires`.
 
 See the [boatramp.cfg schema](../reference/boatramp-cfg.md#external-sql-databases)
 for the full field list and [Cargo features](../reference/features.md) for the

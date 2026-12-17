@@ -1,0 +1,238 @@
+# Write handlers with the SDK
+
+**For: app developers**
+
+The boatramp SDK is the first-party way to write a handler in Rust. It gives you
+routing, a verified caller, typed database queries and raw SQL on top of boatramp's
+native capabilities, and it works out which capabilities your component needs from
+what your code actually uses — you never declare `requires` by hand. (A
+TypeScript SDK, `@boatramp/sdk`, follows the same design.)
+
+This page covers the Rust crate, `boatramp-sdk`. For the raw interfaces underneath
+it, see [Use handler bindings](./handler-bindings.md).
+
+## Set up a project
+
+A handler is a `cdylib` crate built for `wasm32-wasip2` that depends on the SDK.
+Use the SDK release that matches your boatramp version (they are versioned
+together):
+
+```sh
+cargo new --lib orders && cd orders
+cargo add boatramp-sdk
+cargo add serde --features derive
+```
+
+```toml
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+```
+
+You need no WIT files and no `wit-bindgen` call: the SDK carries the host's
+interfaces and implements the `wasi:http` export for you.
+
+## Declare handlers
+
+Put `#[handler]` on each function that serves a route. Handlers register
+themselves — there is no list to keep in sync:
+
+```rust
+use boatramp_sdk::{handler, Ctx, Request, Response, Result};
+
+#[handler(route = "GET /orders/:id")]
+fn get_order(_ctx: Ctx, req: Request) -> Result<Response> {
+    let id = req.param("id").unwrap_or_default();
+    Ok(Response::text(format!("order {id}\n")))
+}
+
+#[handler(route = "POST /orders", caller = required)]
+fn create_order(ctx: Ctx, req: Request) -> Result<Response> {
+    let owner = ctx.require_caller()?.sub().unwrap_or_default().to_owned();
+    // …
+    Ok(Response::new(201))
+}
+```
+
+- `route` uses boatramp's route patterns — `:name` captures one segment
+  (`req.param("name")`), `*` matches within a segment, `**` matches the rest
+  (`req.splat()`). Prefix a method (`"POST /orders"`) or list several with
+  `methods = ["GET", "HEAD"]`. When several routes match, the most specific wins;
+  a path that matches with the wrong method gets `405` (with `allow`), no match
+  `404`.
+- The context comes first. A handler takes `(ctx: Ctx)` or `(ctx: Ctx, req:
+  Request)` and returns anything that converts into a response: `Response`,
+  `String`, `(status, body)`, or a `Result` of those. An `Error::Http` keeps its
+  status and message; any other error becomes `500 internal error` (the detail goes
+  to your logs, never to the client).
+- `Response` headers are appended, never replaced, so several `set-cookie` headers
+  survive.
+
+The host still decides which URLs reach your component: map them in `project.cfg`
+(for example one `route: "/orders/**"` entry, or one entry per route when they
+need different settings such as `verify_caller` or `streaming`). The SDK then
+routes inside the component.
+
+For a component with a single entry point, use `#[http]` instead: that function
+receives every request, with no routing.
+
+### Stream a response
+
+Add `stream` and take a `&mut ResponseStream`; every write is flushed to the
+client. Configure the host route with `streaming = true` so it runs on the
+streaming lane:
+
+```rust
+#[handler(route = "GET /orders/:id/events", stream)]
+fn events(_ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> {
+    out.append_header("content-type", "text/event-stream");
+    out.send_event(Some("status"), "open")?;
+    Ok(())
+}
+```
+
+## Know the caller and authorize
+
+Declare [`verify_caller`](./visitor-access.md#verify-the-caller-of-a-handler-verify_caller)
+on the route and the host verifies the bearer before your component runs.
+`ctx.caller()` is then the verified caller (`sub()`, `tenant()`, `claim(..)`,
+`has_role(..)`); it is `None` on a route without `verify_caller`.
+
+Two arguments run **before** your handler body:
+
+- `caller = required` — no verified caller ⇒ `401`.
+- `authorize = "<criterion>"` — the component's policy decides; denied ⇒ `401` (no
+  caller) or `403`. The built-in policy understands `public`, `authenticated` and
+  `role(<name>)` (from the `role` / `roles` claim). **Any other criterion is
+  denied.**
+
+Inside a handler, `ctx.can("role(staff)")` asks the same policy. To use your own
+rules, implement `Policy` and register it once with
+`boatramp_sdk::register_policy!`; it must deny what it does not understand. If your
+app verifies its own tokens, implement `Authenticator` and call
+`ctx.authenticate(..)`.
+
+## Query the database
+
+The `orm` module builds queries the host compiles to injection-safe SQL for your
+database's engine. Derive `Table` for typed columns — comparing a column with a
+value of the wrong type does not compile — and `FromRow` to decode rows by column
+name:
+
+```rust
+use boatramp_sdk::orm::{self, Table, col, related_count};
+use boatramp_sdk::FromRow;
+
+#[derive(Table, FromRow, serde::Serialize)]
+#[table(name = "orders")]
+struct Order {
+    #[column(generated)] // not written on insert
+    id: i64,
+    customer: String,
+    total: f64,
+    status: String,
+}
+
+let db = orm::open_default()?;
+let open: Vec<Order> = Order::select()
+    .filter(Order::STATUS.eq("open"))
+    .order_by_desc(Order::TOTAL)
+    .limit(20)
+    .fetch(&db)?;
+Order::update().set(Order::STATUS, "paid").filter(Order::ID.eq(7)).execute(&db)?;
+```
+
+The untyped builder (`orm::select("orders").columns([col("id")]).filter(col("total").gt(100))`)
+covers the same ground plus joins, grouping, `CASE`, JSON paths, one-level
+`UNION`, upserts (`on_conflict_update` with `excluded("col")`), `INSERT … SELECT`,
+and correlated roll-ups such as `related_count(..)`. `update` and `delete` require
+a filter. You never pass the tenant scope: the host injects it. `own_first()`
+ranks the caller's own rows ahead of shared base rows on a tenancy-scoped route —
+see [Use the sql & orm bindings](./handler-binding-sql.md).
+
+For raw SQL, use the `sql` module with numbered placeholders, which the host
+adapts to every engine:
+
+```rust
+use boatramp_sdk::{params, sql};
+
+let db = sql::open("")?;
+db.execute("INSERT INTO hits (path) VALUES (?1)", params![req.path()])?;
+let (n,): (i64,) = db.query_one("SELECT count(*) FROM hits", params![])?;
+```
+
+Rows decode into tuples by position or `#[derive(FromRow)]` structs by name.
+Times use [jiff](https://docs.rs/jiff) (`jiff::Timestamp`, `jiff::civil::Date`).
+`orm` and `sql` share the invocation's transaction.
+
+## Build, check, and deploy
+
+Build with the CLI:
+
+```sh
+boatramp function build
+```
+
+```text
+built target/wasm32-wasip2/release/orders.wasm
+  handlers: 7 registered (all declared handlers present)
+  requires: orm-own-pref, orm-subquery, streaming
+```
+
+Besides compiling, `function build` does two things:
+
+- **It works out what the component needs.** It reads the built component's
+  imports and the SDK's usage markers (a correlated roll-up needs `orm-subquery`,
+  `own_first` needs `orm-own-pref`, a streamed route needs `streaming`, …) and
+  records them as the component's `requires`. A server that lacks one of those
+  features refuses the deploy with a message naming it, instead of failing on the
+  first request. Nothing you do not use is required.
+- **It checks every handler made it in.** Each `#[handler]` must be registered in
+  the built component; one that is declared but was not linked (for example a
+  handler in a dependency crate the linker dropped) fails the build, naming the
+  handler and its source line.
+
+`boatramp function deploy` does the same stamping for a component built some other
+way (a bare `cargo build`). To see what a component serves:
+
+```sh
+boatramp function routes
+```
+
+```text
+component: target/wasm32-wasip2/release/orders.wasm
+  ROUTE               METHODS  HANDLER                     CALLER    AUTHORIZE    STREAM  REGISTERED
+  /orders             POST     orders::create  src/lib.rs:98   required  -            -       ✓
+  /orders             GET      orders::list  src/lib.rs:76     optional  -            -       ✓
+  /orders/:id/events  GET      orders::events  src/lib.rs:159  optional  -            stream  ✓
+  /orders/:id/pay     POST     orders::pay  src/lib.rs:145     required  role(staff)  -       ✓
+✓ every declared handler is registered (4/4)
+requires (derived): orm-subquery, streaming
+requires (stamped): orm-subquery, streaming
+```
+
+The format of what gets stamped is in the
+[function manifest reference](../reference/function-manifest.md).
+
+## Test handlers off-host
+
+`boatramp_sdk::testing::call` runs a request through your component's real router
+in a normal `cargo test` — routing, the caller/authorization checks and error
+mapping included. Host calls (databases and so on) return `Error::OffHost` there;
+test those on a node.
+
+```rust
+#[test]
+fn staff_only() {
+    use boatramp_sdk::{Request, caller::VERIFIED_CLAIMS_HEADER, testing::call};
+    let user = r#"{"sub":"u1","role":"user"}"#;
+    let r = call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user));
+    assert_eq!(r.status(), 403);
+}
+```
+
+A complete example lives in `examples/handlers/orders` in the boatramp repository.

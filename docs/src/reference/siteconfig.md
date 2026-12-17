@@ -98,6 +98,11 @@ A handler that requests an import not in `allow_imports`, or exceeds a cap, is
 rejected at activation — not at request time. See
 [Handler host bindings](../how-to/handler-bindings.md).
 
+Caller verification is per route, not per site: a handler's
+[`verify_caller`](./routing.md#handlers) makes the host verify the request's bearer
+before the guest runs and pass the verified claims in `x-boatramp-verified-claims`
+(see [Verify the caller of a handler](../how-to/visitor-access.md#verify-the-caller-of-a-handler-verify_caller)).
+
 ### `handlers.cache`
 
 Host-level **response cache**: a cacheable `GET`/`HEAD` response is served for a
