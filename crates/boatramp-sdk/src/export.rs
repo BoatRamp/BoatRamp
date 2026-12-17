@@ -18,7 +18,13 @@ crate::raw::export!(SdkHttp with_types_in crate::raw);
 
 impl Guest for SdkHttp {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
-        let req = read_request(request);
+        let Some(req) = read_request(request) else {
+            send(
+                response_out,
+                Response::text("the request body could not be read\n").with_status(400),
+            );
+            return;
+        };
         let defs = router::registered();
         let mut out = Some(response_out);
         let reply = router::dispatch(&defs, req, || {
@@ -49,7 +55,9 @@ fn method_name(m: Method) -> String {
     }
 }
 
-fn read_request(request: IncomingRequest) -> Request {
+/// The request, or `None` when its body could not be read completely (never dispatched on a
+/// truncated body).
+fn read_request(request: IncomingRequest) -> Option<Request> {
     let mut req = Request::new(
         method_name(request.method()),
         request.path_with_query().unwrap_or_else(|| "/".into()),
@@ -64,14 +72,14 @@ fn read_request(request: IncomingRequest) -> Request {
                 match stream.blocking_read(64 * 1024) {
                     Ok(chunk) => body.extend_from_slice(&chunk),
                     Err(StreamError::Closed) => break,
-                    Err(StreamError::LastOperationFailed(_)) => break,
+                    Err(StreamError::LastOperationFailed(_)) => return None,
                 }
             }
             drop(stream);
         }
         let _ = crate::raw::wasi::http::types::IncomingBody::finish(incoming);
     }
-    req.with_body(body)
+    Some(req.with_body(body))
 }
 
 fn head(status: u16, headers: &[(String, Vec<u8>)]) -> OutgoingResponse {

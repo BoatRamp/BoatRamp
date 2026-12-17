@@ -47,6 +47,9 @@ pub struct ManifestLine {
     /// routes` prints. Ignored by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<HandlerInfo>,
+    /// A `register_policy!` registration (`module::NAME`). Ignored by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
     /// This line was appended by the build tool (`boatramp function build` / `deploy`) from the
     /// derivation — re-stamping replaces it instead of adding another.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

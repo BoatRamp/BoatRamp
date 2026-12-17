@@ -32,23 +32,32 @@ pub(super) async fn build_project(dir: Option<std::path::PathBuf>) -> Result<std
 /// cargo's own build messages (`--message-format=json`), so a custom `CARGO_TARGET_DIR` or a
 /// workspace target directory is honoured.
 async fn build_rust(dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    let output = tokio::process::Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--target",
-            "wasm32-wasip2",
-            "--message-format=json-render-diagnostics",
-        ])
-        .current_dir(dir)
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .await?;
+    let mut cmd = tokio::process::Command::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "--target",
+        "wasm32-wasip2",
+        "--message-format=json-render-diagnostics",
+    ])
+    .current_dir(dir);
+    let output = stdout_only(cmd).await?;
     if !output.status.success() {
         return Err(FunctionError::BuildFailed);
     }
     let manifest = std::fs::canonicalize(dir.join("Cargo.toml")).ok();
     rust_artifact(&output.stdout, manifest.as_deref()).ok_or(FunctionError::NoComponent)
+}
+
+/// Run `cmd` capturing only its stdout; stderr (cargo's rendered diagnostics) stays inherited so
+/// the user sees them live. (`Command::output()` would pipe — and swallow — stderr regardless.)
+async fn stdout_only(mut cmd: tokio::process::Command) -> std::io::Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?
+        .wait_with_output()
+        .await
 }
 
 /// The `.wasm` cdylib cargo reported building (`compiler-artifact` messages): the one of the
@@ -232,7 +241,19 @@ pub(super) async fn locate_rust_component(dir: &std::path::Path) -> Result<std::
 
 #[cfg(test)]
 mod tests {
-    use super::rust_artifact;
+    use super::{rust_artifact, stdout_only};
+
+    /// Only stdout is captured: stderr (where cargo writes a failing build's errors) is passed
+    /// through to the user, not swallowed into the captured output.
+    #[tokio::test]
+    async fn the_build_captures_stdout_and_passes_stderr_through() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let out = stdout_only(cmd).await.unwrap();
+        assert_eq!(out.stdout, b"out\n");
+        assert!(out.stderr.is_empty(), "stderr is inherited, not captured");
+        assert_eq!(out.status.code(), Some(3));
+    }
 
     #[test]
     fn the_cdylib_artifact_is_read_from_cargo_messages() {

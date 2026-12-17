@@ -171,7 +171,21 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
     let parser = Punctuated::<Arg, Token![,]>::parse_terminated;
     let list = syn::parse::Parser::parse(parser, attr)?;
     let mut out = HandlerArgs::default();
+    let mut seen = std::collections::BTreeSet::new();
     for arg in list {
+        let key = match &arg {
+            Arg::Route(_) => "route",
+            Arg::Methods(_) => "methods",
+            Arg::Caller(_) => "caller",
+            Arg::Authorize(_) => "authorize",
+            Arg::Stream => "stream",
+        };
+        if !seen.insert(key) {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                format!("`{key}` is given more than once"),
+            ));
+        }
         match arg {
             Arg::Stream => out.stream = true,
             Arg::Route(l) => {

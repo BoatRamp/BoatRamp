@@ -18,7 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use boatramp_sdk::manifest::{self, HandlerInfo, ManifestLine};
-use boatramp_sdk::requires::{HANDLER_MARKER_PREFIX, MARKER_PREFIX, Source, TABLE};
+use boatramp_sdk::requires::{
+    HANDLER_MARKER_PREFIX, MARKER_PREFIX, POLICY_MARKER_PREFIX, Source, TABLE,
+};
 
 /// What a component carries.
 #[derive(Debug, Default)]
@@ -33,6 +35,8 @@ pub(crate) struct Inspection {
     pub markers: BTreeSet<String>,
     /// Handler registration markers (`module::fn`).
     pub registered: BTreeSet<String>,
+    /// Policy registration markers (`module::NAME`).
+    pub policies: BTreeSet<String>,
     /// Every manifest line (from every section, component- and module-level).
     pub lines: Vec<ManifestLine>,
 }
@@ -117,6 +121,7 @@ pub(crate) fn inspect(bytes: &[u8]) -> Result<Inspection, String> {
     }
     out.markers = scan_markers(bytes, MARKER_PREFIX);
     out.registered = scan_markers(bytes, HANDLER_MARKER_PREFIX);
+    out.policies = scan_markers(bytes, POLICY_MARKER_PREFIX);
     out.lines = manifest_payloads(bytes)
         .iter()
         .flat_map(|p| parse_tolerant(p))
@@ -200,6 +205,50 @@ impl Inspection {
                     .to_string(),
             );
         }
+        // Two routes of the same shape (captures normalized) whose methods overlap: which one
+        // serves a request would depend on handler names, not on anything the author wrote.
+        let routes: Vec<&HandlerInfo> = declared.values().filter(|h| !h.http).copied().collect();
+        for (i, a) in routes.iter().enumerate() {
+            for b in &routes[i + 1..] {
+                let (Some(ra), Some(rb)) = (&a.route, &b.route) else {
+                    continue;
+                };
+                let any = |m: &[String]| m.is_empty() || m.iter().any(|x| x == "*");
+                let overlap = any(&a.methods)
+                    || any(&b.methods)
+                    || a.methods
+                        .iter()
+                        .any(|m| b.methods.iter().any(|n| n.eq_ignore_ascii_case(m)));
+                if overlap && route_shape(ra) == route_shape(rb) {
+                    problems.push(format!(
+                        "ambiguous routes: {} ({ra}) and {} ({rb}) match the same requests — \
+                         make one more specific or give them disjoint methods",
+                        a.function, b.function
+                    ));
+                }
+            }
+        }
+        // A policy whose registration was not linked would silently fall back to DefaultPolicy.
+        let policies: BTreeSet<&str> = self
+            .lines
+            .iter()
+            .filter_map(|l| l.policy.as_deref())
+            .collect();
+        for p in &policies {
+            if !self.policies.contains(*p) {
+                problems.push(format!(
+                    "policy {p} is declared (register_policy!) but its registration was not \
+                     linked — authorization would fall back to DefaultPolicy; register it in the \
+                     component's own crate"
+                ));
+            }
+        }
+        if policies.len() > 1 {
+            problems.push(format!(
+                "{} policies are registered; a component has at most one",
+                policies.len()
+            ));
+        }
         Completeness {
             missing,
             undeclared,
@@ -259,6 +308,27 @@ impl Completeness {
         }
         m
     }
+}
+
+/// A route pattern with every `:name` capture normalized (two routes of the same shape match the
+/// same paths).
+fn route_shape(route: &str) -> String {
+    let mut out = String::new();
+    let mut chars = route.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' {
+            while chars
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_')
+            {
+                chars.next();
+            }
+            out.push(':');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub(crate) fn method_list(methods: &[String]) -> String {
@@ -449,6 +519,60 @@ mod tests {
         let check = inspect(&renamed).unwrap().completeness();
         assert_eq!(check.undeclared, ["boatramp_example_orders::get"]);
         assert_eq!(check.missing[0].function, "boatramp_example_orders::gex");
+    }
+
+    #[test]
+    fn route_shapes_normalize_captures() {
+        assert_eq!(route_shape("/orders/:id/lines/:line"), "/orders/:/lines/:");
+        assert_eq!(route_shape("/orders/:order_id"), route_shape("/orders/:id"));
+        assert_ne!(route_shape("/orders/:id"), route_shape("/orders/*"));
+    }
+
+    /// Two handlers on the same route shape with overlapping methods fail the check.
+    #[test]
+    fn ambiguous_routes_are_flagged() {
+        // A second GET handler on `get`'s route shape (`/orders/:id` vs `/orders/:order`).
+        let mut insp = inspect(ORDERS).unwrap();
+        assert!(insp.completeness().problems.is_empty());
+        let dup = insp
+            .lines
+            .iter()
+            .find(|l| {
+                l.handler
+                    .as_ref()
+                    .is_some_and(|h| h.function.ends_with("::get"))
+            })
+            .cloned()
+            .unwrap();
+        let mut clone = dup.clone();
+        let mut h = clone.handler.take().unwrap();
+        h.function = "boatramp_example_orders::get_again".into();
+        h.route = Some("/orders/:order".into());
+        clone.handler = Some(h);
+        insp.lines.push(clone);
+        insp.registered
+            .insert("boatramp_example_orders::get_again".into());
+        let problems = insp.completeness().problems;
+        assert!(
+            problems.iter().any(|p| p.contains("ambiguous routes")),
+            "{problems:?}"
+        );
+    }
+
+    /// A declared policy whose registration marker is missing fails the check.
+    #[test]
+    fn a_dropped_policy_registration_is_flagged() {
+        let mut insp = inspect(ORDERS).unwrap();
+        let mut line = ManifestLine::new();
+        line.policy = Some("app::POLICY".into());
+        insp.lines.push(line);
+        let problems = insp.completeness().problems;
+        assert!(
+            problems.iter().any(|p| p.contains("policy app::POLICY")),
+            "{problems:?}"
+        );
+        insp.policies.insert("app::POLICY".into());
+        assert!(insp.completeness().problems.is_empty());
     }
 
     #[test]

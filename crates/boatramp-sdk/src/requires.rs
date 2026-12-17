@@ -108,6 +108,10 @@ pub const MARKER_PREFIX: &str = "\0BRREQ:";
 /// handlers the component's manifest declares (the build-time completeness check).
 pub const HANDLER_MARKER_PREFIX: &str = "\0BRHANDLER:";
 
+/// The prefix of a `register_policy!` registration marker (`"\0BRPOLICY:<path>\0"`), kept only
+/// when the registration is linked (the build-time check compares it with the `policy` line).
+pub const POLICY_MARKER_PREFIX: &str = "\0BRPOLICY:";
+
 /// A usage marker: a static whose bytes are `"\0BRREQ:<token>\0"`. Referencing it from a
 /// function keeps it in the final component exactly when that function is linked (wasm-ld
 /// `--gc-sections` drops it otherwise — `SPIKES.md` (c)).

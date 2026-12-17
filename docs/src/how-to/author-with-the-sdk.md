@@ -112,7 +112,9 @@ Two arguments run **before** your handler body:
 
 Inside a handler, `ctx.can("role(staff)")` asks the same policy. To use your own
 rules, implement `Policy` and register it once with
-`boatramp_sdk::register_policy!`; it must deny what it does not understand. If your
+`boatramp_sdk::register_policy!` in the component's own crate; it must deny what it
+does not understand. `function build` fails if a registered policy did not make it
+into the build (authorization would otherwise fall back to the default policy). If your
 app verifies its own tokens, implement `Authenticator` and call
 `ctx.authenticate(..)`.
 
