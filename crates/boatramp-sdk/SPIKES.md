@@ -144,6 +144,16 @@ would be byte-identical, as verified with `diff -r`.
   componentize-js 0.19.3 because this component requests Preview 2 WASI packages older than
   0.2.10`). Moving the WASI packages to ≥ 0.2.10 would also mean bumping the canonical
   `deps/io@0.2.3`, which is a host-WIT change. P0 works fine on the fallback.
+- **Resolved (owner decision: bump WASI now).** The guest-facing WASI WIT is now **0.2.10**: the
+  canonical `deps/io`, the `sdk-wit/deps/*` packages and the JS template's `wit/` (verbatim from
+  WebAssembly/WASI `v0.2.10`). Why 0.2.10 and not higher: every current ComponentizeJS (0.23.0, the
+  one jco 1.43.0 resolves, and 0.25.0) bakes StarlingMonkey's imports at exactly `@0.2.10`; with a
+  0.2.12 WIT the build succeeds but `-d stdio` no longer strips `wasi:cli/{stdin,stdout}` (the
+  feature-disable is keyed on the baked version). wasmtime 50's `wasmtime-wasi`/`-wasi-http` serve
+  **0.2.12**, and its component `Linker` resolves any `0.2.x` import semver-compatibly
+  (`wasmtime-environ` `alternate_lookup_key`: `@0.2.N` → `@0.2`), so guests built against 0.2.0/0.2.3
+  keep linking. `function build` pins jco 1.43.0 + componentize-js 0.23.0 and passes `-d stdio`; the
+  JS live gate fails if jco prints the fallback warning.
 
 ## (g) Handler auto-collection on wasm32-wasip2
 
