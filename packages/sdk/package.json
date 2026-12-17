@@ -37,7 +37,8 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "@bytecodealliance/jco": "1.25.2",
+    "@bytecodealliance/componentize-js": "0.23.0",
+    "@bytecodealliance/jco": "1.43.0",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   }
