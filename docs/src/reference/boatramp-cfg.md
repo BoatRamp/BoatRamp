@@ -123,13 +123,16 @@ Two variants:
   **Inside a Linux user namespace** (a rootless container, a build sandbox) whose uid
   map is incomplete, a directory owned by a host user that isn't mapped into the
   namespace shows up as the kernel overflow uid (usually `65534`) — `/` owned by
-  host root, for instance. Such a directory is also accepted, *provided* it is not
-  group/other-writable (unless sticky) and the overflow uid is not itself a user
-  inside the namespace. The trade-off: from inside the namespace host root can't be
-  told apart from another host user, so the gate trusts any unmapped owner of a
-  non-writable directory (only that host principal could change it, which is outside
-  the namespace's own boundary). If you need the stricter guarantee, place the
-  socket under a directory owned by the node's own uid. Outside a user namespace the
+  host root, for instance. **Unmapped owners are trusted only for the rootfs
+  prefix**: such directories are accepted only as a contiguous run starting at `/`,
+  above the first directory owned by root or the node's uid. Below that point every
+  directory must be root- or node-owned, and the socket's own directory always must
+  be. They must also not be group/other-writable (unless sticky), the overflow uid
+  must not itself be a user inside the namespace, and `/proc` must be a real procfs
+  mount (otherwise the rule stays strict). An unmapped owner can be another
+  workload's host uid, not only host root, so a shared or host-mounted directory
+  owned by one (e.g. `/run/boatramp` from another workload) is refused. **Place the
+  socket under a directory owned by the node's uid.** Outside a user namespace the
   rule stays strict: root or the node's uid only. The socket is bound inside a
   private `0700` staging directory, given its group and mode there, and atomically
   `rename()`d into place, so it never appears at `path` with a looser mode (even under

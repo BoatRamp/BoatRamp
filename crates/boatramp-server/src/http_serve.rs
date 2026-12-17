@@ -962,7 +962,7 @@ pub async fn bind_control_unix(
 }
 
 /// How this process's user namespace maps uids — the input to the control-socket directory-chain
-/// OWNER rule ([`chain_component_verdict`]).
+/// OWNER rule ([`chain_verdict`]).
 ///
 /// Inside a Linux user namespace whose uid map does not cover every host uid (a rootless container, the
 /// nix build sandbox, our own privsep namespaces), files owned by a host uid that is NOT mapped into the
@@ -972,9 +972,9 @@ pub async fn bind_control_unix(
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UserNsView {
-    /// `true` ONLY when the uid map is incomplete AND the overflow uid is not itself mapped into the
-    /// namespace — so an `overflow_uid` owner can only be an UNMAPPED host principal, never a user that
-    /// exists inside the namespace.
+    /// `true` ONLY when `/proc` is a real procfs, the uid map is incomplete, AND the overflow uid is not
+    /// itself mapped into the namespace — so an `overflow_uid` owner can only be an UNMAPPED host
+    /// principal, never a user that exists inside the namespace.
     trust_overflow_owner: bool,
     /// The kernel overflow uid unmapped owners appear as.
     overflow_uid: u32,
@@ -986,26 +986,34 @@ impl UserNsView {
     const DEFAULT_OVERFLOW_UID: u32 = 65534;
 
     /// The strict view: no overflow owner is trusted (the initial user namespace, a non-Linux platform,
-    /// or an undeterminable mapping).
+    /// a `/proc` that isn't procfs, or an undeterminable mapping).
     const STRICT: Self = Self {
         trust_overflow_owner: false,
         overflow_uid: Self::DEFAULT_OVERFLOW_UID,
     };
 
-    /// The current process's view, from `/proc/self/uid_map` + `/proc/sys/kernel/overflowuid`. No uid
-    /// map (macOS/BSD, or no procfs) ⇒ strict.
+    /// The current process's view, from `/proc/self/uid_map` + `/proc/sys/kernel/overflowuid` — trusted
+    /// only if `/proc` really is procfs (a bind-mounted or forged `/proc` could fake a partial map).
     fn current() -> Self {
+        let procfs = proc_is_procfs();
         let uid_map = std::fs::read_to_string("/proc/self/uid_map").ok();
         let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok();
-        Self::from_proc(uid_map.as_deref(), overflow.as_deref())
+        Self::from_proc(procfs, uid_map.as_deref(), overflow.as_deref())
     }
 
-    /// Build the view from the raw `/proc/self/uid_map` (`inside outside count` per line) and
-    /// `/proc/sys/kernel/overflowuid` contents. Fail-CLOSED: an absent or unparseable map is strict; a
-    /// map whose ranges cover the full 32-bit uid space (the initial namespace's `0 0 4294967295`) has no
-    /// unmapped owners and is strict; and if the overflow uid is itself mapped into the namespace, an
-    /// overflow-owned file may belong to a real in-namespace user, so it is strict too.
-    pub(crate) fn from_proc(uid_map: Option<&str>, overflowuid: Option<&str>) -> Self {
+    /// Build the view from whether `/proc` is procfs plus the raw `/proc/self/uid_map`
+    /// (`inside outside count` per line) and `/proc/sys/kernel/overflowuid` contents. Fail-CLOSED: a
+    /// non-procfs `/proc`, an absent or unparseable map, a map whose ranges cover the full 32-bit uid
+    /// space (the initial namespace's `0 0 4294967295`), or a map in which the overflow uid is itself
+    /// mapped (an overflow-owned file may then belong to a real in-namespace user) are all strict.
+    pub(crate) fn from_proc(
+        proc_is_procfs: bool,
+        uid_map: Option<&str>,
+        overflowuid: Option<&str>,
+    ) -> Self {
+        if !proc_is_procfs {
+            return Self::STRICT;
+        }
         let overflow_uid = overflowuid
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(Self::DEFAULT_OVERFLOW_UID);
@@ -1040,46 +1048,85 @@ impl UserNsView {
     }
 }
 
-/// The verdict for ONE directory on the control socket's resolved path (pure; the gate calls it for
-/// every component from the socket's parent up to `/`):
+/// Whether `/proc` is a real procfs mount (`statfs` magic `PROC_SUPER_MAGIC`), so its uid map can be
+/// trusted. Anything else (including a failed `statfs`) is `false`, which keeps the gate strict.
+#[cfg(target_os = "linux")]
+fn proc_is_procfs() -> bool {
+    const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+    // SAFETY: a zeroed `statfs` is a valid out-buffer; the path is a NUL-terminated literal.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c"/proc".as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    // `f_type`'s integer type differs between libcs (signed long on glibc, unsigned on musl).
+    #[allow(clippy::unnecessary_cast)]
+    let magic = st.f_type as i64;
+    magic == PROC_SUPER_MAGIC
+}
+
+/// Not Linux: there is no user-namespace uid map to consult — always strict.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_is_procfs() -> bool {
+    false
+}
+
+/// The verdict for the control socket's WHOLE resolved directory chain (pure). `chain` is ordered
+/// TOP-DOWN — `/` first, the socket's own directory last — as `(dir, owner uid, mode)`:
 ///
-/// 1. it must not be group/other-writable unless it carries the sticky bit — for EVERY owner;
-/// 2. its owner must be root, the node's effective uid, or — only inside a user namespace with an
-///    incomplete uid map in which the overflow uid is not itself mapped ([`UserNsView`]) — the overflow
-///    uid.
+/// 1. every component must not be group/other-writable unless it carries the sticky bit — for EVERY
+///    owner (root, the node's uid, or an unmapped host principal);
+/// 2. a component owned by root or the node's effective uid is trusted;
+/// 3. a component owned by the overflow uid is trusted ONLY inside a user namespace whose uid map is
+///    incomplete and does not map the overflow uid itself ([`UserNsView`]) AND only as part of a
+///    CONTIGUOUS PREFIX starting at `/` — once a root/euid-owned component has been seen, every component
+///    below it must be root/euid-owned too;
+/// 4. the socket's own directory (the last component) must be root/euid-owned — i.e. the prefix of
+///    unmapped owners must end before the chain does.
 ///
-/// Why (2)'s namespace case is acceptable: an overflow-owned component is owned by a HOST principal the
-/// namespace has no identity for (typically host root — e.g. `/` in a container or the nix sandbox). No
-/// process inside the namespace can act as it, and (by rule 1) it isn't group/other-writable, so only
-/// that host principal could modify it — which is outside the namespace's threat boundary, exactly like
-/// host root. The trade-off: inside such a namespace the gate cannot tell host root from another host
-/// user, so it trusts any unmapped owner of a non-group/other-writable component. Operators who need the
-/// stricter guarantee should put the socket under a directory owned by the node's own uid.
+/// Why: an unmapped owner can be host root (e.g. `/` in a container or the nix sandbox) — outside the
+/// namespace's threat boundary — but it can just as well be a PEER (another tenant's container uid
+/// range, another user-namespaced pod, an ordinary host user), and that owner can chmod or swap its own
+/// directory from outside regardless of the mode bits. Limiting unmapped owners to the rootfs prefix
+/// above the first directory the node (or namespace root) owns means a peer-owned directory DEEPER in the
+/// path (a shared/hostPath `/run/boatramp`) is refused, and rule 4 means the socket always lives in a
+/// directory the node controls. The remaining trade-off: a peer owning a top-level rootfs directory is
+/// indistinguishable from host root. Operators who need more should place the socket under a directory
+/// owned by the node's uid on a path whose ancestors are all root/node-owned.
 #[cfg(unix)]
-pub(crate) fn chain_component_verdict(
-    dir: &std::path::Path,
-    owner: u32,
-    mode: u32,
+pub(crate) fn chain_verdict(
+    chain: &[(&std::path::Path, u32, u32)],
     euid: u32,
     userns: &UserNsView,
 ) -> std::io::Result<()> {
-    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "control socket directory chain: {} is group/other-writable without the sticky bit \
-                 (mode {:#o}) — another user could replace a path component; every directory on the \
-                 socket path must be writable only by the node's user (or root)",
-                dir.display(),
-                mode & 0o7777
-            ),
-        ));
-    }
-    let trusted_owner = owner == 0
-        || owner == euid
-        || (userns.trust_overflow_owner && owner == userns.overflow_uid);
-    if !trusted_owner {
-        let hint = if owner == userns.overflow_uid {
+    let mut in_unmapped_prefix = true;
+    for &(dir, owner, mode) in chain {
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "control socket directory chain: {} is group/other-writable without the sticky \
+                     bit (mode {:#o}) — whoever else can write it could replace a path component; no \
+                     directory on the socket path may be group/other-writable (unless sticky), \
+                     whatever its owner (root, the node's uid, or an owner unmapped in this user \
+                     namespace)",
+                    dir.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+        if owner == 0 || owner == euid {
+            in_unmapped_prefix = false;
+            continue;
+        }
+        let unmapped = userns.trust_overflow_owner && owner == userns.overflow_uid;
+        if unmapped && in_unmapped_prefix {
+            continue;
+        }
+        let hint = if unmapped {
+            " — an owner unmapped in this user namespace is only trusted for the top-level prefix of \
+             the path, never BELOW a directory owned by root or the node's uid (it could be another \
+             workload's host uid)"
+        } else if owner == userns.overflow_uid {
             " — this is the kernel overflow uid (an owner not mapped into this user namespace); it is \
              only trusted inside a user namespace whose uid map is incomplete and does not map the \
              overflow uid itself"
@@ -1095,23 +1142,34 @@ pub(crate) fn chain_component_verdict(
             ),
         ));
     }
+    if in_unmapped_prefix {
+        let dir = chain
+            .last()
+            .map(|(d, _, _)| d.display().to_string())
+            .unwrap_or_default();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "control socket directory {dir} is not owned by root or this node's uid {euid} — the \
+                 socket must live in a directory the node controls (owners unmapped in this user \
+                 namespace are only trusted for the path's top-level prefix)"
+            ),
+        ));
+    }
     Ok(())
 }
 
 /// The directory-chain gate for the control socket (M1 + N3). Resolves `parent` to its canonical,
-/// symlink-free path and checks EVERY directory on it, from the socket's parent up to `/`: each must be
-/// a real directory owned by root or by this process's user, and none may be group/other-writable unless
-/// it carries the sticky bit (like `/tmp`). Checking only the immediate parent — by a path that follows
+/// symlink-free path and checks EVERY directory on it, from `/` down to the socket's parent: each must
+/// be a real directory, none may be group/other-writable unless it carries the sticky bit (like `/tmp`),
+/// and the owners must satisfy [`chain_verdict`] (root or this process's user; inside a user namespace
+/// with an incomplete uid map, unmapped host owners only for the top-level prefix; the socket's own
+/// directory always root/node-owned). Checking only the immediate parent — by a path that follows
 /// symlinks — would let a principal who controls an ancestor (or a symlink on the way) swap the
 /// directory out between the check and the bind; with the whole resolved chain trusted, nobody else can
 /// change any component, so subsequent path-based operations on the canonical path are race-free. As a
 /// final pin the parent is opened `O_DIRECTORY|O_NOFOLLOW` and its `fstat` `(dev, ino)` must match the
 /// directory that was checked. Returns the canonical parent.
-///
-/// Inside a Linux user namespace with an incomplete uid map, a component owned by an UNMAPPED host
-/// principal (shown as the overflow uid — e.g. `/` owned by host root in a container or the nix
-/// sandbox) is also accepted when it is not group/other-writable; see [`chain_component_verdict`] for
-/// the rule and its trade-off.
 #[cfg(unix)]
 pub(crate) fn trusted_control_socket_dir(
     parent: &std::path::Path,
@@ -1129,6 +1187,8 @@ pub(crate) fn trusted_control_socket_dir(
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let userns = UserNsView::current();
+    // Collect the chain top-down (`/` first) — the owner rule depends on position.
+    let mut chain: Vec<(&std::path::Path, u32, u32)> = Vec::new();
     for dir in canonical.ancestors() {
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.file_type().is_dir() {
@@ -1140,10 +1200,12 @@ pub(crate) fn trusted_control_socket_dir(
                 ),
             ));
         }
-        chain_component_verdict(dir, meta.uid(), meta.permissions().mode(), euid, &userns)?;
         // Mode bits don't show a macOS extended ACL that grants access; refuse such a component.
         control_dir_acl_check(dir)?;
+        chain.push((dir, meta.uid(), meta.permissions().mode()));
     }
+    chain.reverse();
+    chain_verdict(&chain, euid, &userns)?;
     // Identity pin: open the (now symlink-free) parent WITHOUT following and compare its fstat identity
     // with the directory we just checked.
     let checked = std::fs::symlink_metadata(&canonical)?;
@@ -1991,16 +2053,22 @@ mod control_unix_tests {
         use super::UserNsView;
         let ov = Some("65534\n");
         // The initial namespace (full identity map) ⇒ strict.
-        let initial = UserNsView::from_proc(Some("         0          0 4294967295\n"), ov);
+        let initial = UserNsView::from_proc(true, Some("         0          0 4294967295\n"), ov);
         assert!(!initial.trust_overflow_owner);
         // No procfs / non-Linux ⇒ strict.
-        assert_eq!(UserNsView::from_proc(None, ov), UserNsView::STRICT);
+        assert_eq!(UserNsView::from_proc(true, None, ov), UserNsView::STRICT);
         // The nix build sandbox (one uid mapped) ⇒ unmapped owners (host root of `/`) show as 65534.
-        let sandbox = UserNsView::from_proc(Some("      1000      30001          1\n"), ov);
+        let sandbox = UserNsView::from_proc(true, Some("      1000      30001          1\n"), ov);
         assert!(sandbox.trust_overflow_owner);
         assert_eq!(sandbox.overflow_uid, 65534);
+        // …but NOT if `/proc` isn't a real procfs (a bind-mounted / forged `/proc` could fake the map).
+        assert_eq!(
+            UserNsView::from_proc(false, Some("1000 30001 1\n"), ov),
+            UserNsView::STRICT
+        );
         // Rootless podman maps 0..65537 — the overflow uid IS a real in-namespace user ⇒ strict.
         let podman = UserNsView::from_proc(
+            true,
             Some("         0       1000          1\n         1     100000      65536\n"),
             ov,
         );
@@ -2008,51 +2076,93 @@ mod control_unix_tests {
         // Unparseable / empty maps fail closed (strict).
         for bad in ["x y z\n", "1000 30001\n", "", "1000 30001 1 9\n"] {
             assert!(
-                !UserNsView::from_proc(Some(bad), ov).trust_overflow_owner,
+                !UserNsView::from_proc(true, Some(bad), ov).trust_overflow_owner,
                 "{bad:?}"
             );
         }
         // A non-default overflow uid is honoured; an unreadable one falls back to the kernel default.
-        let custom = UserNsView::from_proc(Some("1000 30001 1\n"), Some("65000\n"));
+        let custom = UserNsView::from_proc(true, Some("1000 30001 1\n"), Some("65000\n"));
         assert_eq!(custom.overflow_uid, 65000);
         assert_eq!(
-            UserNsView::from_proc(Some("1000 30001 1\n"), None).overflow_uid,
+            UserNsView::from_proc(true, Some("1000 30001 1\n"), None).overflow_uid,
             65534
         );
     }
 
-    /// The per-component verdict: strict outside a partial user namespace; inside one, an
-    /// overflow-owned component is accepted ONLY when not group/other-writable (unless sticky), and no
-    /// other foreign owner is ever accepted.
+    /// The whole-chain verdict (top-down): unmapped (overflow) owners are trusted ONLY as a contiguous
+    /// prefix from `/`, never below a root/node-owned directory, and the socket's own directory must be
+    /// root/node-owned; the mode rule applies to every owner; outside a partial user namespace it's
+    /// strict.
     #[test]
-    fn chain_component_verdict_owner_and_mode_rules() {
-        use super::{UserNsView, chain_component_verdict as v};
-        let d = std::path::Path::new("/x");
-        let euid = 1000;
-        let strict = UserNsView::from_proc(Some("0 0 4294967295\n"), Some("65534\n"));
-        let sandbox = UserNsView::from_proc(Some("1000 30001 1\n"), Some("65534\n"));
-        // Initial namespace: an overflow-owned component is refused (it could be a real `nobody`).
-        let e = v(d, 65534, 0o755, euid, &strict).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+    fn chain_verdict_trusts_unmapped_owners_only_as_the_rootfs_prefix() {
+        use super::{UserNsView, chain_verdict};
+        use std::path::Path;
+        const OV: u32 = 65534;
+        const EUID: u32 = 1000;
+        let strict = UserNsView::from_proc(true, Some("0 0 4294967295\n"), Some("65534\n"));
+        let sandbox = UserNsView::from_proc(true, Some("1000 30001 1\n"), Some("65534\n"));
+        let ok =
+            |chain: &[(&Path, u32, u32)], v: &UserNsView| chain_verdict(chain, EUID, v).is_ok();
+        let (root, build, sock_dir) = (Path::new("/"), Path::new("/build"), Path::new("/build/s"));
+
+        // The nix sandbox shape: `/` unmapped → `/build` node-owned → socket dir node-owned ⇒ accepted.
+        let nix = [
+            (root, OV, 0o755),
+            (build, EUID, 0o700),
+            (sock_dir, EUID, 0o700),
+        ];
+        assert!(ok(&nix, &sandbox));
+        // …but strict outside a partial user namespace (the overflow uid could be a real `nobody`).
+        let e = chain_verdict(&nix, EUID, &strict).unwrap_err();
         assert!(e.to_string().contains("overflow uid"), "{e}");
-        // Partial namespace: accepted when not group/other-writable …
-        assert!(v(d, 65534, 0o755, euid, &sandbox).is_ok());
+
+        // A PREFIX of several unmapped top-level dirs, then node-owned ⇒ accepted.
+        let deep_prefix = [
+            (Path::new("/"), OV, 0o755),
+            (Path::new("/var"), OV, 0o755),
+            (Path::new("/var/lib"), OV, 0o755),
+            (Path::new("/var/lib/node"), EUID, 0o700),
+        ];
+        assert!(ok(&deep_prefix, &sandbox));
+
+        // An unmapped owner BELOW a root/node-owned directory ⇒ refused (the shared/hostPath
+        // `/run/boatramp` owned by another workload's host uid).
+        let peer_below_root = [
+            (Path::new("/"), 0, 0o755),
+            (Path::new("/run"), 0, 0o755),
+            (Path::new("/run/boatramp"), OV, 0o755),
+        ];
+        let e = chain_verdict(&peer_below_root, EUID, &sandbox).unwrap_err();
+        assert!(e.to_string().contains("BELOW"), "{e}");
+        let peer_below_node = [
+            (Path::new("/"), OV, 0o755),
+            (Path::new("/srv"), EUID, 0o755),
+            (Path::new("/srv/shared"), OV, 0o755),
+            (Path::new("/srv/shared/s"), EUID, 0o700),
+        ];
+        assert!(!ok(&peer_below_node, &sandbox));
+
+        // The socket's OWN directory must be root/node-owned: an all-unmapped chain is refused.
+        let all_unmapped = [(Path::new("/"), OV, 0o755), (Path::new("/run"), OV, 0o755)];
+        let e = chain_verdict(&all_unmapped, EUID, &sandbox).unwrap_err();
+        assert!(e.to_string().contains("directory the node controls"), "{e}");
+
+        // The mode rule applies to unmapped owners too (and the message says so).
+        let writable_prefix = [(root, OV, 0o777), (build, EUID, 0o700)];
+        let e = chain_verdict(&writable_prefix, EUID, &sandbox).unwrap_err();
         assert!(
-            v(d, 65534, 0o1777, euid, &sandbox).is_ok(),
+            e.to_string().contains("unmapped in this user namespace"),
+            "{e}"
+        );
+        assert!(
+            ok(&[(root, OV, 0o1777), (build, EUID, 0o700)], &sandbox),
             "sticky like /tmp"
         );
-        // … refused when group/other-writable without the sticky bit.
-        assert!(v(d, 65534, 0o777, euid, &sandbox).is_err());
-        assert!(v(d, 65534, 0o775, euid, &sandbox).is_err());
-        // Any OTHER foreign owner is refused in both views.
-        assert!(v(d, 12345, 0o755, euid, &sandbox).is_err());
-        assert!(v(d, 12345, 0o755, euid, &strict).is_err());
-        // Root and the node's own uid are trusted everywhere (subject to the mode rule).
-        for view in [&strict, &sandbox] {
-            assert!(v(d, 0, 0o755, euid, view).is_ok());
-            assert!(v(d, euid, 0o700, euid, view).is_ok());
-            assert!(v(d, euid, 0o777, euid, view).is_err());
-        }
+
+        // Any OTHER foreign owner is refused everywhere; root/node owners always pass (mode allowing).
+        assert!(!ok(&[(root, 0, 0o755), (build, 12345, 0o755)], &sandbox));
+        assert!(ok(&[(root, 0, 0o755), (build, EUID, 0o700)], &strict));
+        assert!(!ok(&[(root, 0, 0o755), (build, EUID, 0o777)], &strict));
     }
 
     /// M2: the control listener's own drain deadline is STRICTLY inside the public serve path's outer
