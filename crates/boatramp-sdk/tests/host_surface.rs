@@ -32,7 +32,7 @@ struct Surface {
 /// Every named interface imported / exported by any world of `package` (by its `ns:name`).
 fn surface(resolve: &Resolve, package: &str) -> Surface {
     let mut s = Surface::default();
-    for (_, world) in resolve.worlds.iter() {
+    for (_, world) in &resolve.worlds {
         let Some(pkg) = world.package else { continue };
         let p = &resolve.packages[pkg].name;
         if format!("{}:{}", p.namespace, p.name) != package {
