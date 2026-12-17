@@ -12,6 +12,10 @@ mod bindings;
 pub mod concurrency;
 #[cfg(feature = "engine")]
 mod engine;
+/// Host-authority `x-boatramp-*` request headers: the reserved set, the typed host-assertion side
+/// channel, and the guest-boundary [`seal`](host_headers::seal) every guest-bound request passes.
+#[cfg(feature = "engine")]
+pub mod host_headers;
 /// Host-side observability for the wasm component instance lifecycle (warm/cold/evict + durations).
 #[cfg(feature = "engine")]
 pub mod instance_stats;

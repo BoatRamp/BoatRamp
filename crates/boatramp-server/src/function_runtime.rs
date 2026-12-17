@@ -1811,16 +1811,14 @@ fn prepare_invoke_request(mut request: Request) -> Request {
     request
         .headers_mut()
         .insert(header::HOST, HeaderValue::from_static(INVOKE_AUTHORITY));
-    // The host is the SOLE writer of the verified-caller header
-    // ([`crate::handler_dispatch::VERIFIED_CLAIMS_HEADER`], PLAN-handler-verified-caller): a
-    // caller/guest-supplied value on an invoke request must NEVER reach the function guest, so strip
-    // it here — the invoke-path analog of the dispatch-entry strip, keeping the sole-writer invariant
-    // true platform-wide (external `/api/functions/<name>/invoke` AND every internal invoke, since
-    // the internal path funnels through here too). The invoke lane never SETS the trusted value, so
-    // this is strip-only (unlike the dispatch lane, which verifies and sets it).
-    request
-        .headers_mut()
-        .remove(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER);
+    // The host is the SOLE writer of every host-authority header
+    // ([`boatramp_handlers::host_headers::RESERVED`]: verified-claims, stream-principal, trigger,
+    // egress-depth): a caller/guest-supplied value on an invoke request must NEVER reach the function
+    // guest. The engine's guest-boundary `seal` is the authoritative strip for every lane; stripping
+    // here too (the same definition) keeps host-side invoke logic from observing a forgery. A value
+    // the HOST asserts (e.g. the stream authorizer's verified principal) rides the typed
+    // `HostAssertions` request extension, which this leaves untouched.
+    boatramp_handlers::host_headers::strip_reserved(request.headers_mut());
     request
 }
 
@@ -1916,7 +1914,7 @@ impl FunctionInvoker {
 
     /// The concrete scoped [`FunctionInvoker`] behind [`scoped_with_pass`] — factored out so a test
     /// can drive the SAME construction (and the [`FnTenant`] it later builds) rather than a copy.
-    fn make_scoped(
+    pub(crate) fn make_scoped(
         &self,
         project: ProjectRef<'_>,
         caller_tenant: Vec<boatramp_handlers::ScopeFact>,
@@ -1965,13 +1963,20 @@ fn apply_gateway_pass(
 }
 
 #[cfg(feature = "handlers")]
-#[async_trait::async_trait]
-impl boatramp_handlers::Invoker for FunctionInvoker {
-    async fn invoke(
+impl FunctionInvoker {
+    /// [`Invoker::invoke`](boatramp_handlers::Invoker::invoke) plus HOST-asserted header values
+    /// (`assertions`) delivered over the trusted channel: they are attached to the callee request as
+    /// a typed [`HostAssertions`](boatramp_handlers::host_headers::HostAssertions) extension (never a
+    /// raw header a guest/client could also write), and the engine's guest-boundary `seal`
+    /// materialises them AFTER stripping any forged copy. The guest-reachable trait `invoke` is this
+    /// with NO assertions, so a guest-originated invoke can never assert anything. Used by the
+    /// guest-mediated stream authorizer lane to hand the authorizer its verified principal.
+    pub(crate) async fn invoke_asserted(
         &self,
         target: &str,
         request: boatramp_handlers::InvokeRequest,
         depth: u32,
+        assertions: boatramp_handlers::host_headers::HostAssertions,
     ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
         use boatramp_handlers::InvokeError;
         let Some(inner) = self.runtime.upgrade() else {
@@ -1992,10 +1997,13 @@ impl boatramp_handlers::Invoker for FunctionInvoker {
             return Err(InvokeError::NotFound);
         };
         let bytes_in = request.body.len() as u64;
-        let axum_request = match build_internal_request(request) {
+        let mut axum_request = match build_internal_request(request) {
             Ok(req) => req,
             Err(err) => return Err(InvokeError::Failed(err)),
         };
+        if !assertions.is_empty() {
+            assertions.attach_to(&mut axum_request);
+        }
         // Rate-limit the callee against its own quota, as an external call would.
         // A rejection is the callee's response (429), surfaced to the caller.
         if let Err(response) = admit_by_quota(&inner, &self.deploy, project, &function).await {
@@ -2026,6 +2034,27 @@ impl boatramp_handlers::Invoker for FunctionInvoker {
         };
         record_metering(&inner, &self.deploy, project, &function.name, &sample).await;
         Ok(invoke_response)
+    }
+}
+
+#[cfg(feature = "handlers")]
+#[async_trait::async_trait]
+impl boatramp_handlers::Invoker for FunctionInvoker {
+    async fn invoke(
+        &self,
+        target: &str,
+        request: boatramp_handlers::InvokeRequest,
+        depth: u32,
+    ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
+        // A guest-reachable invoke asserts NOTHING (any reserved header it sent is dropped by
+        // `build_internal_request` and the engine's `seal`).
+        self.invoke_asserted(
+            target,
+            request,
+            depth,
+            boatramp_handlers::host_headers::HostAssertions::new(),
+        )
+        .await
     }
 
     async fn invoke_target(
@@ -2168,12 +2197,12 @@ fn build_internal_request(request: boatramp_handlers::InvokeRequest) -> Result<R
         .uri(format!("http://{INVOKE_AUTHORITY}{path}"));
     for (name, value) in &request.headers {
         // The host is set by `prepare_invoke_request`; a guest-supplied one is
-        // dropped so it can't spoof the authority. The verified-caller header is the host's to
-        // set, never the guest's — drop any guest-supplied one so it can't spoof the caller identity
-        // (defense-in-depth with `prepare_invoke_request`'s strip; the sole-writer invariant).
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER)
-        {
+        // dropped so it can't spoof the authority. Every host-authority header (verified-claims,
+        // stream-principal, trigger, egress-depth) is the host's to set, never the guest's — drop any
+        // guest-supplied one so it can't spoof an identity/provenance (defense-in-depth with the
+        // engine's guest-boundary `seal`; the sole-writer invariant). A host-asserted value travels
+        // as a typed `HostAssertions` extension instead (see [`FunctionInvoker::invoke_asserted`]).
+        if name.eq_ignore_ascii_case("host") || boatramp_handlers::host_headers::is_reserved(name) {
             continue;
         }
         builder = builder.header(name.as_str(), value.as_slice());
@@ -4644,7 +4673,51 @@ mod blobstore_dimension0_tests {
 mod verify_caller_invoke_strip_tests {
     use super::*;
 
-    const VC: &str = crate::handler_dispatch::VERIFIED_CLAIMS_HEADER;
+    const VC: &str = boatramp_handlers::host_headers::VERIFIED_CLAIMS;
+
+    /// Every host-authority header (not just verified-claims) is stripped on BOTH invoke builders,
+    /// in any case — a forged `x-boatramp-stream-principal` / `-trigger` / `-egress-depth` included.
+    #[test]
+    fn invoke_builders_strip_every_reserved_host_header() {
+        // Hard-coded (NOT the implementation's `RESERVED`): shrinking the reserved set must go RED.
+        for name in [
+            "x-boatramp-verified-claims",
+            "x-boatramp-stream-principal",
+            "x-boatramp-trigger",
+            "x-boatramp-egress-depth",
+        ] {
+            for spelled in [name.to_string(), name.to_ascii_uppercase()] {
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/functions/f/invoke")
+                    .header(spelled.as_str(), "forged")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                assert!(
+                    prepare_invoke_request(request)
+                        .headers()
+                        .get(name)
+                        .is_none(),
+                    "external invoke: a client-supplied {spelled} must be stripped"
+                );
+                let invoke = boatramp_handlers::InvokeRequest {
+                    method: "GET".to_string(),
+                    path: "/x".to_string(),
+                    headers: vec![(spelled.clone(), b"forged".to_vec())],
+                    body: Vec::new(),
+                };
+                assert!(
+                    build_internal_request(invoke)
+                        .expect("builds")
+                        .headers()
+                        .get(name)
+                        .is_none(),
+                    "internal invoke: a guest-supplied {spelled} must be dropped"
+                );
+            }
+        }
+        println!("HOST-HEADER INVOKE-STRIP OK");
+    }
 
     #[test]
     fn prepare_invoke_request_strips_a_client_supplied_verified_claims_header() {

@@ -53,9 +53,19 @@ impl Guest for Component {
                 };
                 let vc = get("x-boatramp-verified-claims");
                 let auth = get("authorization");
+                // Every OTHER host-authority header too, so the host tests can assert the
+                // guest-boundary seal on each one (stripped when forged, present only when the
+                // host asserted it).
+                let sp = get("x-boatramp-stream-principal");
+                let trigger = get("x-boatramp-trigger");
+                let depth = get("x-boatramp-egress-depth");
                 respond(
                     outparam,
-                    format!("verified-claims={vc}\nauthorization={auth}\n").as_bytes(),
+                    format!(
+                        "verified-claims={vc}\nauthorization={auth}\nstream-principal={sp}\n\
+                         trigger={trigger}\negress-depth={depth}\n"
+                    )
+                    .as_bytes(),
                 );
             }
             _ => respond(outparam, b"hello from boatramp handler\n"),

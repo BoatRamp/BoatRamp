@@ -11,14 +11,43 @@ wit_bindgen::generate!({
 });
 
 use boatramp::handlers::invoke;
-use boatramp::handlers::invoke_types::{Error, InvokeRequest};
+use boatramp::handlers::invoke_types::{Error, Header, InvokeRequest};
 use exports::wasi::http::incoming_handler::Guest;
 use wasi::http::types::{Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam};
 
 struct Component;
 
 impl Guest for Component {
-    fn handle(_request: IncomingRequest, outparam: ResponseOutparam) {
+    fn handle(request: IncomingRequest, outparam: ResponseOutparam) {
+        // Forwarding mode (host-authority header gate): when the caller names an `x-invoke-target`,
+        // invoke THAT function at `x-invoke-path` (default `/`), forwarding every
+        // `x-invoke-hdr-<name>` request header as `<name>` — so a test can make a GUEST send an
+        // arbitrary (e.g. forged `x-boatramp-*`) header on the in-process invoke lane.
+        let headers = request.headers().entries();
+        let find = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
+        };
+        if let Some(target) = find("x-invoke-target") {
+            let path = find("x-invoke-path").unwrap_or_else(|| "/".to_string());
+            let forwarded: Vec<Header> = headers
+                .iter()
+                .filter_map(|(n, v)| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.strip_prefix("x-invoke-hdr-").map(|rest| Header {
+                        name: rest.to_string(),
+                        value: v.clone(),
+                    })
+                })
+                .collect();
+            match call(&target, &path, forwarded) {
+                Ok(body) => respond(outparam, 200, &body),
+                Err(message) => respond(outparam, 500, message.as_bytes()),
+            }
+            return;
+        }
         match call_greeter() {
             Ok(body) => respond(outparam, 200, &body),
             // A binding failure (capability not granted, target not allowed, the
@@ -38,6 +67,19 @@ fn call_greeter() -> Result<Vec<u8>, String> {
     let response = invoke::invoke("greeter", &request).map_err(describe)?;
     // Prefix the callee's body so the composition is visible in the response.
     let mut body = format!("greeter said ({}): ", response.status).into_bytes();
+    body.extend_from_slice(&response.body);
+    Ok(body)
+}
+
+fn call(target: &str, path: &str, headers: Vec<Header>) -> Result<Vec<u8>, String> {
+    let request = InvokeRequest {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        headers,
+        body: Vec::new(),
+    };
+    let response = invoke::invoke(target, &request).map_err(describe)?;
+    let mut body = format!("{target} said ({}): ", response.status).into_bytes();
     body.extend_from_slice(&response.body);
     Ok(body)
 }

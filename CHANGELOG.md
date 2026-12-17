@@ -5,6 +5,23 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [Unreleased]
+
+### Security
+
+- **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
+  `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer receives was never
+  stripped from client- or guest-originated requests, so anyone who could reach the authorizer
+  function — a site route proxying to it, `POST /api/functions/<name>/invoke`, or another guest's
+  in-process `invoke` — could hand it a forged principal. The same gap held for the cron
+  `x-boatramp-trigger: cron` marker, and the nonce-stamped `x-boatramp-egress-depth` marker leaked
+  its per-process nonce to a self-called guest (enough to forge a re-entrant depth and skip serve
+  admission). The host is now the SOLE writer of every reserved header
+  (`boatramp_handlers::host_headers::RESERVED`): the engine's single guest-boundary choke point
+  (`serve_lane`, which every guest-bound request passes) strips all of them and re-inserts only
+  values the host attached over a typed, unforgeable request-extension channel
+  (`HostAssertions`). The guest ABI is unchanged (still a plain request header).
+
 ## [0.77.3] — 2026-12-03
 
 ### Added

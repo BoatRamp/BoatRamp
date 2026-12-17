@@ -1586,6 +1586,29 @@ pub(super) async fn run_scheduler_tick(
     Ok((acked, cron_handles))
 }
 
+/// The synthetic request a cron fire serves: `GET <route>` carrying the HOST-asserted provenance
+/// `x-boatramp-trigger: cron` over the trusted [`HostAssertions`](boatramp_handlers::host_headers::HostAssertions)
+/// channel — never a raw header — so a guest can trust the marker: the engine's guest-boundary `seal`
+/// strips a client-forged `x-boatramp-trigger` on every other lane. `None` on an unbuildable URI.
+#[cfg(feature = "handlers")]
+fn cron_request(
+    route: &str,
+) -> Option<axum::http::Request<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>> {
+    use boatramp_handlers::host_headers::{HostAssertions, HostHeader};
+    let mut request = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("http://localhost{route}"))
+        .body(boatramp_handlers::empty_body())
+        .ok()?;
+    HostAssertions::new()
+        .with(
+            HostHeader::Trigger,
+            axum::http::HeaderValue::from_static("cron"),
+        )
+        .attach_to(&mut request);
+    Some(request)
+}
+
 /// Fire one cron: dispatch the declared handler route in-process (loopback,
 /// never a network hop) with a synthetic `GET`, scoped to the deployment's
 /// namespace. The response is drained and discarded — a cron has no caller.
@@ -1737,14 +1760,8 @@ async fn fire_cron(
         &site_handlers.allow_imports,
     );
     let limits = effective_limits(site_handlers, handler);
-    let request = match axum::http::Request::builder()
-        .method("GET")
-        .uri(format!("http://localhost{}", cron.route))
-        .header("x-boatramp-trigger", "cron")
-        .body(boatramp_handlers::empty_body())
-    {
-        Ok(request) => request,
-        Err(_) => return,
+    let Some(request) = cron_request(&cron.route) else {
+        return;
     };
     let start = std::time::Instant::now();
     let result = inner
@@ -2015,5 +2032,61 @@ mod consumer_scope_gate {
         );
         assert_eq!(consumer, "hblob/mailroom-prod/mailroom/mail/");
         println!("CONSUMER SITE BLOB CONTAINER OK");
+    }
+}
+
+/// HOST-AUTHORITY HEADER GATE — the cron lane asserts `x-boatramp-trigger: cron` over the TRUSTED
+/// channel: a REAL guest (`http-200` `/echo-header`) served the production [`cron_request`] sees
+/// `trigger=cron`, while the same guest served a client-built request forging the header sees it
+/// ABSENT (the engine's guest-boundary seal). Pre-fix the cron set a raw header and a client could
+/// forge it on the HTTP lane. Mutation: drop the assertion in `cron_request` ⇒ `trigger=ABSENT` ⇒ RED.
+#[cfg(all(test, feature = "handlers"))]
+mod cron_trigger_gate {
+    use http_body_util::BodyExt;
+
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+
+    async fn echo(
+        engine: &boatramp_handlers::HandlerEngine,
+        req: axum::http::Request<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>>,
+    ) -> String {
+        let resp = engine
+            .serve(
+                "http-200",
+                HTTP_200,
+                req,
+                boatramp_handlers::Bindings::new("t"),
+            )
+            .await
+            .expect("serves");
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cron_trigger_is_host_asserted_and_unforgeable() {
+        let engine =
+            boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 4).unwrap();
+        let cron = super::cron_request("/echo-header").expect("builds");
+        assert!(
+            cron.headers().get("x-boatramp-trigger").is_none(),
+            "the cron marker rides the trusted extension, not a raw header"
+        );
+        let body = echo(&engine, cron).await;
+        assert!(
+            body.contains("trigger=cron"),
+            "a cron fire is marked cron: {body}"
+        );
+
+        let forged = axum::http::Request::builder()
+            .uri("http://localhost/echo-header")
+            .header("x-boatramp-trigger", "cron")
+            .body(boatramp_handlers::empty_body())
+            .unwrap();
+        let body = echo(&engine, forged).await;
+        assert!(
+            body.contains("trigger=ABSENT"),
+            "a client-forged trigger never reaches the guest: {body}"
+        );
+        println!("CRON TRIGGER HOST-ASSERTED OK");
     }
 }

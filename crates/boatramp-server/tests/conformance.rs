@@ -12471,7 +12471,112 @@ async fn verify_caller_strip_and_forward_are_visible_to_the_guest() {
         "the raw bearer reaches the non-opting guest unchanged: {body}"
     );
 
+    const HOST_AUTHORITY_HEADERS: [&str; 4] = [
+        "x-boatramp-verified-claims",
+        "x-boatramp-stream-principal",
+        "x-boatramp-trigger",
+        "x-boatramp-egress-depth",
+    ];
+    // (4) HOST-AUTHORITY SWEEP on the HTTP serve lane: a client forging EVERY reserved
+    // `x-boatramp-*` header (any case) — on a non-opting AND an opting route — gets none of them to
+    // the guest; on the opting route ONLY the host's verified claims arrive.
+    let forge_all = |site: &str, bearer: Option<String>| {
+        let uri = format!("/_sites/{site}/echo-header");
+        let app = app.clone();
+        async move {
+            let mut b = Request::builder().method("GET").uri(uri);
+            if let Some(t) = bearer {
+                b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            // Hard-coded (NOT the implementation's `RESERVED`), so shrinking the reserved set is
+            // caught here rather than silently shrinking the forgery too.
+            for name in HOST_AUTHORITY_HEADERS {
+                b = b
+                    .header(name, r#"{"sub":"attacker"}"#)
+                    .header(name.to_ascii_uppercase(), r#"{"sub":"attacker2"}"#);
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    let (st, body) = forge_all("vc-plain", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    for field in [
+        "verified-claims",
+        "stream-principal",
+        "trigger",
+        "egress-depth",
+    ] {
+        assert!(
+            body.contains(&format!("{field}=ABSENT")),
+            "HTTP lane: a client-forged {field} must never reach the guest: {body}"
+        );
+    }
+    assert!(!body.contains("attacker"), "{body}");
+    let (st, body) = forge_all("vc-secure", Some(valid.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        body.contains(r#""sub":"u42""#),
+        "verified claims forwarded: {body}"
+    );
+    for field in ["stream-principal", "trigger", "egress-depth"] {
+        assert!(
+            body.contains(&format!("{field}=ABSENT")),
+            "HTTP lane (opting): a client-forged {field} must never reach the guest: {body}"
+        );
+    }
+    assert!(!body.contains("attacker"), "{body}");
+
     println!("VERIFY-CALLER HEADER-VISIBILITY OK");
+}
+
+/// HOST-AUTHORITY HEADER GATE — the EXTERNAL invoke lane (`POST /api/functions/<name>/invoke`): a
+/// caller forging `x-boatramp-stream-principal` (any case, repeated) at the REAL `stream-authz`
+/// authorizer (which trusts the header and grants `principal/<sub>/events` for it) gets NO principal
+/// to the guest — the grant carries no `principal/` topic. Pre-fix the forged principal reached the
+/// authorizer verbatim (it granted `principal/mallory/events`).
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn external_invoke_cannot_forge_a_stream_principal() {
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const STREAM_AUTHZ: &[u8] = include_bytes!("fixtures/stream-authz.wasm");
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    deploy_test_function(&deploy, "stream-authz", STREAM_AUTHZ, Vec::new()).await;
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    let app = router(deploy, Auth::disabled(), runtime);
+
+    let mut req = invoke_request("stream-authz", None, None);
+    for (name, sub) in [
+        ("x-boatramp-stream-principal", "mallory"),
+        ("X-Boatramp-Stream-Principal", "mallory2"),
+    ] {
+        req.headers_mut().append(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(&format!(r#"{{"sub":"{sub}"}}"#)).unwrap(),
+        );
+    }
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body =
+        String::from_utf8_lossy(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert!(
+        body.contains("shared//events"),
+        "the authorizer ran: {body}"
+    );
+    assert!(
+        !body.contains("principal/") && !body.contains("mallory"),
+        "external invoke: a caller-forged stream principal must never reach the authorizer: {body}"
+    );
+    println!("STREAM-PRINCIPAL EXTERNAL-INVOKE STRIP OK");
 }
 
 // ---- 0.2.0 project-scoped API ---------------------------------------------
