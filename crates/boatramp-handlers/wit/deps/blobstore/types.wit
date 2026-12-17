@@ -1,9 +1,10 @@
 // Types used by blobstore
 // Vendored from WebAssembly/wasi-blobstore (0.2.0-draft); the only change is the
-// wasi:io version pin (0.2.2 -> 0.2.3) so it matches the wasi:io the host
-// (wasmtime-wasi 30) provides, letting host and guest share one stream type.
+// wasi:io version pin (0.2.2 -> 0.2.10) so it matches the WASI version the canonical
+// deps/io carries (the wasmtime-wasi host serves 0.2.12; 0.2.x imports resolve semver-compatibly),
+// letting host and guest share one stream type.
 interface types {
-  use wasi:io/streams@0.2.3.{input-stream, output-stream};
+  use wasi:io/streams@0.2.10.{input-stream, output-stream};
 
   // name of a container, a collection of objects.
   // The container name may be any valid UTF-8 string.

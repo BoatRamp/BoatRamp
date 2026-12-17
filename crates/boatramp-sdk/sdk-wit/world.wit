@@ -3,12 +3,15 @@
 // The host surface itself is NOT here: it is the gitignored `../wit/` — a copy of the canonical
 // `crates/boatramp-handlers/wit/` staged by `build.rs` (in-repo) or by the release path (publish).
 // `generate!` reads both directories (`path: ["wit", "sdk-wit"]`, canonical first so its
-// `wasi:io@0.2.3` is already resolved when this package's `wasi:http@0.2.3` closure needs it).
+// `wasi:io@0.2.10` is already resolved when this package's `wasi:http@0.2.10` closure needs it).
 //
-// `deps/` vendors the standard WASI 0.2.3 packages the canonical tree does not carry
-// (http, cli, clocks, random, sockets, filesystem — verbatim from WebAssembly/wasi-http v0.2.3's
-// `wit/` closure; its `wasi:io@0.2.3` is byte-identical to the canonical `deps/io`, so `io` is
-// deliberately NOT duplicated here).
+// `deps/` vendors the standard WASI 0.2.10 packages the canonical tree does not carry
+// (http, cli, clocks, random, sockets, filesystem — the `.wit` files verbatim from
+// WebAssembly/WASI v0.2.10 `proposals/<pkg>/wit/`; its `wasi:io@0.2.10` is byte-identical to the
+// canonical `deps/io`, so `io` is deliberately NOT duplicated here). 0.2.10 is the WASI version
+// ComponentizeJS (StarlingMonkey) bakes in, so a JS guest builds on the current componentize-js
+// without jco's 0.19.3 fallback; the wasmtime-wasi host serves 0.2.12 and resolves every 0.2.x
+// import semver-compatibly (guests built against older 0.2.x keep linking).
 package boatramp:sdk;
 
 /// Every capability import a boatramp guest may use: the whole guest-facing import surface of
@@ -16,10 +19,10 @@ package boatramp:sdk;
 /// against this MAXIMAL set (ratified D3: no capability feature flags); the final component keeps
 /// only what the guest actually calls (spike (a), `SPIKES.md`).
 world imports {
-  include wasi:http/imports@0.2.3;
+  include wasi:http/imports@0.2.10;
   include wasi:keyvalue/imports@0.2.0-draft;
   include wasi:blobstore/imports@0.2.0-draft;
-  import wasi:cli/environment@0.2.3;
+  import wasi:cli/environment@0.2.10;
   import wasi:logging/logging;
 
   import boatramp:handlers/sql-query;
@@ -51,7 +54,7 @@ world imports {
 /// An HTTP handler component (the `wasi:http/proxy` shape).
 world handler {
   include imports;
-  export wasi:http/incoming-handler@0.2.3;
+  export wasi:http/incoming-handler@0.2.10;
 }
 
 /// A messaging consumer component.

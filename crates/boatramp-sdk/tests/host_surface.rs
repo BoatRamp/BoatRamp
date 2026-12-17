@@ -18,7 +18,7 @@ fn canonical_dir() -> PathBuf {
     crate_dir().join("../boatramp-handlers/wit")
 }
 
-/// `wasi:io/streams@0.2.3` → `wasi:io/streams`.
+/// `wasi:io/streams@0.2.10` → `wasi:io/streams`.
 fn unversioned(id: &str) -> String {
     id.split('@').next().unwrap_or(id).to_string()
 }

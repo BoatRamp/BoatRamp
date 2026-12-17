@@ -5,7 +5,7 @@
 // jco takes ONE WIT directory, so this assembles a merged tree in a temp dir: the SDK's own worlds
 // (`crates/boatramp-sdk/sdk-wit/world.wit`, the maximal `boatramp:sdk/handler` world) at the root,
 // and as `deps/` the staged canonical package (`wit/world.wit` → `deps/handlers/`, plus its
-// `deps/*`) and the SDK's vendored WASI 0.2.3 packages.
+// `deps/*`) and the SDK's vendored WASI 0.2.10 packages.
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";

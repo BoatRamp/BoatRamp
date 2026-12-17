@@ -1508,9 +1508,9 @@ interface tcp-connection-types {
 /// conn-lane permit for the connection — bounded by the lane ceiling, the listener `max_conns`, and
 /// idle + max-duration timeouts (NOT the per-invocation epoch deadline).
 interface tcp-connection-handler {
-  // wasi:io version-pinned (0.2.3) so it matches the wasi:io the host serves (the same pin the
+  // wasi:io version-pinned (0.2.10) so it matches the wasi:io the host serves (the same pin the
   // vendored wasi:blobstore uses) — an unversioned `wasi:io/streams` does not resolve the deps tree.
-  use wasi:io/streams@0.2.3.{input-stream, output-stream};
+  use wasi:io/streams@0.2.10.{input-stream, output-stream};
   use tcp-connection-types.{connection-error};
 
   /// Handle one accepted connection. `peer` is the remote address (`ip:port`, informational only —
@@ -1596,10 +1596,10 @@ interface tcp-egress-types {
 ///   `connection` in place (the relay/STARTTLS path, where `opportunistic` verification becomes
 ///   available).
 interface tcp-egress {
-  // wasi:io version-pinned (0.2.3) so it matches the wasi:io the host serves — the SAME pin
+  // wasi:io version-pinned (0.2.10) so it matches the wasi:io the host serves — the SAME pin
   // `tcp-connection-handler` uses, so a component holding streams from EITHER surface sees the same
   // resource type.
-  use wasi:io/streams@0.2.3.{input-stream, output-stream};
+  use wasi:io/streams@0.2.10.{input-stream, output-stream};
   use tcp-egress-types.{verify-mode, egress-error};
 
   /// One host-dialed outbound connection — either already TLS-terminated (`connect-tls`) or, before
