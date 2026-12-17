@@ -2446,63 +2446,83 @@ where
 mod tests {
     use super::*;
 
-    /// Repro for the proxy small-response stall: drive `cached_client` against a
-    /// local keep-alive upstream (TCP_NODELAY on, so any stall is on *our* client
-    /// leg) and measure warm per-request latency. A Nagle / delayed-ACK / flush
-    /// stall shows as tens of ms; healthy loopback is well under 10 ms.
+    /// Guard for the proxy small-request stall (cd35bf72): without `TCP_NODELAY` on the upstream
+    /// leg, Nagle holds a request's SECOND write (the body after the head) until the first is ACKed,
+    /// and the upstream's delayed-ACK timer (40 ms minimum on Linux) makes every such request pay a
+    /// ~40 ms+ stall. Two checks, both robust to a contended host:
     ///
-    /// The bound is on the MEDIAN warm latency, not the worst: a Nagle/flush stall is
-    /// systematic (it delays EVERY small request by the ~40 ms delayed-ACK), so it lifts
-    /// the median, while a contended shared runner only adds sporadic scheduler spikes to
-    /// a few iterations — slower is fine, a red gate from a lone spike is a test bug.
+    /// 1. STRUCTURAL (deterministic, every OS): a dialed upstream socket has `TCP_NODELAY` set — the
+    ///    root-cause property itself, independent of timing.
+    /// 2. BEHAVIORAL (end to end): the MEDIAN of many warm write-write-read requests (a small POST:
+    ///    head write, body write, read — exactly the pattern Nagle + delayed ACK stalls) stays below
+    ///    [`STALL_FLOOR_MS`]. A reintroduced stall hits EVERY request, so the median sits at ≥ 40 ms;
+    ///    host contention only inflates some requests, which the median ignores — unlike the old
+    ///    `worst < 15 ms` bound, which one preempted request on a loaded host could fail. (macOS
+    ///    loopback ACKs immediately, so there the structural check is the guard.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn upstream_client_small_request_is_prompt() {
-        use axum::serve::ListenerExt;
-        use std::time::Instant;
+        /// Half the 40 ms minimum delayed-ACK stall: a stalled median is ≥ 40 ms, a healthy one on
+        /// a heavily loaded host is a few ms.
+        const STALL_FLOOR_MS: f64 = 20.0;
+        const WARM_REQUESTS: usize = 41;
 
         let app = axum::Router::new().route(
             "/",
-            axum::routing::get(|| async { axum::body::Bytes::from(vec![7u8; 1024]) }),
+            axum::routing::post(|body: axum::body::Bytes| async move { body }),
         );
-        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = raw.local_addr().unwrap();
-        let listener = raw.tap_io(|s| {
-            let _ = s.set_nodelay(true);
-        });
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
+        let addr = spawn_upstream(app).await;
         let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+
+        // (1) Structural: the upstream leg disables Nagle.
+        let conn = client.dial().await.expect("dial the upstream");
+        match conn.into_parts().0 {
+            Upstream::Plain(tcp) => assert!(
+                tcp.nodelay().expect("read TCP_NODELAY"),
+                "the upstream socket must have TCP_NODELAY (Nagle on ⇒ ~40 ms delayed-ACK stall \
+                 on every write-write-read request)"
+            ),
+            Upstream::Tls(_) => unreachable!("plaintext upstream"),
+        }
+
+        // (2) Behavioral: median warm write-write-read latency.
         let uri = format!("http://127.0.0.1:{}/", addr.port());
-        let mut warm = Vec::new();
-        for i in 0..30 {
+        let payload = vec![b'x'; 64];
+        let mut samples = Vec::with_capacity(WARM_REQUESTS);
+        for i in 0..WARM_REQUESTS + 2 {
             let req = Request::builder()
-                .method(Method::GET)
+                .method(Method::POST)
                 .uri(&uri)
-                .body(Body::empty())
+                .header(header::CONTENT_LENGTH, payload.len())
+                .body(Body::from(payload.clone()))
                 .unwrap();
-            let start = Instant::now();
-            let resp = match client.send(req).await {
-                Ok(resp) => resp,
-                Err(err) => panic!("send failed at iter {i}: {err:?}"),
-            };
+            let start = std::time::Instant::now();
+            // Generous per-request ceiling: a flush stall (request never fully written) fails here
+            // instead of hanging the suite.
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(30), client.send(req))
+                .await
+                .unwrap_or_else(|_| panic!("request {i} never completed (flush stall)"))
+                .unwrap_or_else(|_| panic!("request {i} failed"));
             let body = axum::body::to_bytes(Body::from_stream(resp.into_body()), 1 << 20)
                 .await
                 .unwrap();
-            assert_eq!(body.len(), 1024);
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            eprintln!("iter {i}: {ms:.2}ms");
-            if i > 1 {
-                warm.push(ms); // skip the first couple (cold connect)
+            assert_eq!(body.as_ref(), payload.as_slice());
+            if i >= 2 {
+                // skip the first couple (cold connect)
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
         }
-        warm.sort_by(f64::total_cmp);
-        let median = warm[warm.len() / 2];
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "warm write-write-read latency over {} requests: min {:.2} ms, median {median:.2} ms, max {:.2} ms",
+            samples.len(),
+            samples[0],
+            samples[samples.len() - 1]
+        );
         assert!(
-            median < 15.0,
-            "median warm upstream request latency {median:.1}ms — Nagle/flush stall on the native upstream client"
+            median < STALL_FLOOR_MS,
+            "median warm upstream request latency {median:.1} ms ≥ {STALL_FLOOR_MS} ms — the \
+             Nagle/delayed-ACK stall signature on the native upstream client"
         );
     }
 
