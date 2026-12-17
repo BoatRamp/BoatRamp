@@ -2619,6 +2619,26 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     // it; the `Readiness` handle in `options` is already shared with the router's `/readyz`.
     options.drain_delay = resolve_drain_delay(&args, &serve_cfg);
 
+    // Opt-in dedicated control-plane `/api` listener (PLAN-control-listener). Translate the node-config
+    // `[serve.control_listen]` enum into the server-side `ControlListenTarget` carried on `options`, so
+    // the ONE shared serve tail — BOTH the plaintext (`serve_with`) and TLS (`serve_router_over_tls`)
+    // paths, single-node AND cluster — serves `/api` on the dedicated listener and removes it from the
+    // public listener. Absent ⇒ `None` (merged onto the public listener, unchanged). The `Unix` mode
+    // string was validated as octal `<= 0o777` at config load; absent ⇒ the 0600 (owner-only) default.
+    options.control_listen = serve_cfg.control_listen.as_ref().map(|c| match c {
+        crate::config::ControlListen::Tcp(addr) => boatramp_server::ControlListenTarget::Tcp(*addr),
+        crate::config::ControlListen::Unix { path, mode, group } => {
+            boatramp_server::ControlListenTarget::Unix {
+                path: path.clone(),
+                mode: mode
+                    .as_deref()
+                    .and_then(crate::config::parse_octal_mode)
+                    .unwrap_or(crate::config::DEFAULT_CONTROL_SOCKET_MODE),
+                group: group.clone(),
+            }
+        }
+    });
+
     // Cluster-wide rate limiting (already resolved per path to the right store).
     if let Some(rl_kv) = cluster_rate_limit_kv {
         options.cluster_rate_limit_kv = Some(rl_kv);
@@ -5844,18 +5864,43 @@ async fn serve_router_over_tls(
     // QUIC-CID steering keeps clients on HTTP/2 over TCP (only consulted when an endpoint is served).
     #[cfg(feature = "http3")] advertise_h3: bool,
 ) -> Result<()> {
-    let (deploy, auth, handlers, options) = serve;
+    let (deploy, auth, handlers, mut options) = serve;
     // AC-1: the drain flag (shared with the router's `/readyz`) + the drain hold, captured before
     // `options` moves into the router. The serve loops below use a drain-aware shutdown future so a
     // SIGTERM flips `/readyz` to 503 and holds the listener(s) open until the LB withdraws this node.
     let readiness = options.readiness.clone();
     let drain_delay = options.drain_delay;
+    // Opt-in dedicated control-plane `/api` listener (PLAN-control-listener), taken out of `options`
+    // before the router is built. `None` ⇒ `/api` is merged onto the public TLS listener (today). `Some`
+    // ⇒ serve the PUBLIC (no-`/api`) router on `addr` and the standalone `/api` router on a SEPARATE
+    // listener with the SAME transport (TLS with this node's reloadable cert for a `Tcp` target; a `Unix`
+    // target is always plaintext, gated by the socket's filesystem permissions).
+    let control_listen = options.control_listen.take();
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).
     #[cfg(feature = "handlers")]
     let scheduler = handlers.spawn_scheduler(deploy.clone());
-    let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
+    let (app, fast) = match control_listen {
+        None => boatramp_server::router_with_fast(deploy, auth, handlers, options),
+        Some(target) => {
+            let (public, control, fast) =
+                boatramp_server::router_with_fast_split(deploy, auth, handlers, options);
+            // FAIL-CLOSED: bind the control listener NOW (before serving the public listener below); a
+            // bind/chmod/chown error propagates so the node refuses to serve rather than leaving `/api`
+            // silently merged on the public edge. A `Tcp` target shares this node's reloadable TLS cert;
+            // a `Unix` target ignores it (always plaintext).
+            boatramp_server::spawn_control_listener(
+                target,
+                control,
+                Some(tls.clone()),
+                boatramp_server::shutdown_signal(),
+            )
+            .await
+            .map_err(|e| Error::Serve(e.into()))?;
+            (public, fast)
+        }
+    };
     // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and — unless
     // advertisement is disabled (AC-3) — advertise it (`Alt-Svc`) on the HTTPS responses so clients
     // upgrade to h3; without the header the h3 listener is never discovered and clients stay on

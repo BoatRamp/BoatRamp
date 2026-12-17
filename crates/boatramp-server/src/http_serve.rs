@@ -426,3 +426,370 @@ async fn drain(inflight: &AtomicUsize) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
+
+/// WHERE the opt-in dedicated control-plane `/api` listener binds — the server-side analog of the
+/// node-config `ControlListen` enum (boatramp-server does not depend on boatramp-node, so the bin
+/// crate translates one into the other). Threaded on [`ServerOptions`](crate::ServerOptions) and
+/// consumed by [`spawn_control_listener`].
+#[derive(Debug, Clone)]
+pub enum ControlListenTarget {
+    /// A dedicated TCP address. Served with the SAME transport as the public listener (TLS with the
+    /// node cert when the node serves TLS, else plaintext).
+    Tcp(SocketAddr),
+    /// A local unix-domain socket (always PLAINTEXT — the filesystem permissions are the access gate).
+    Unix {
+        /// Absolute socket path to bind. Its directory must already exist.
+        path: std::path::PathBuf,
+        /// Resolved octal socket file mode (owner-only `0o600` by default). Fail-closed on chmod error.
+        mode: u32,
+        /// Optional group name to `chown` the socket to. Fail-closed if it does not exist or chown fails.
+        group: Option<String>,
+    },
+}
+
+/// Bind the control-plane listener NOW and spawn its serve loop, returning the spawned task's handle.
+///
+/// **FAIL-CLOSED**: the bind (and, for a unix socket, the chmod/chown) happens synchronously here and
+/// any error is returned to the caller, so a caller that `?`s this NEVER starts serving the public
+/// listener while the control listener silently failed. This is the exact guard against re-exposing
+/// `/api` on the public edge: if the dedicated listener cannot come up, the node refuses to serve.
+///
+/// `control` is the standalone control-plane `/api` router (no fast path). `tls` selects the transport
+/// for a [`Tcp`](ControlListenTarget::Tcp) target — `Some` ⇒ serve TLS with that (reloadable) config,
+/// `None` ⇒ plaintext; a [`Unix`](ControlListenTarget::Unix) target is ALWAYS plaintext (`tls` ignored).
+pub async fn spawn_control_listener<S>(
+    target: ControlListenTarget,
+    control: impl Into<ServeInput>,
+    tls: Option<ReloadableTls>,
+    shutdown: S,
+) -> std::io::Result<tokio::task::JoinHandle<()>>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
+    let control = control.into();
+    match target {
+        ControlListenTarget::Tcp(addr) => {
+            // Bind BEFORE serving the public listener: a bind error (addr in use, perms) is returned so
+            // the node refuses to serve rather than leaving `/api` on the public edge.
+            let listener = TcpListener::bind(addr).await?;
+            match tls {
+                Some(tls) => {
+                    tracing::info!(%addr, "serving control-plane /api on a dedicated TLS listener");
+                    Ok(tokio::spawn(async move {
+                        if let Err(err) = serve_tls_listener(listener, tls, control, shutdown).await
+                        {
+                            tracing::error!(%addr, %err, "control-plane TLS listener failed");
+                        }
+                    }))
+                }
+                None => {
+                    tracing::info!(%addr, "serving control-plane /api on a dedicated plaintext listener");
+                    Ok(tokio::spawn(async move {
+                        if let Err(err) =
+                            serve_plaintext_listener(listener, control, shutdown).await
+                        {
+                            tracing::error!(%addr, %err, "control-plane plaintext listener failed");
+                        }
+                    }))
+                }
+            }
+        }
+        #[cfg(unix)]
+        ControlListenTarget::Unix { path, mode, group } => {
+            // Bind + chmod + (optional) chown BEFORE serving the public listener; any error is returned.
+            let listener = bind_control_unix(&path, mode, group.as_deref())?;
+            tracing::info!(
+                path = %path.display(), mode = format_args!("{mode:#o}"),
+                "serving control-plane /api on a dedicated unix-domain socket (plaintext; fs-perms gated)"
+            );
+            Ok(tokio::spawn(async move {
+                if let Err(err) =
+                    serve_plaintext_unix(listener, path.clone(), control, shutdown).await
+                {
+                    tracing::error!(path = %path.display(), %err, "control-plane unix listener failed");
+                }
+            }))
+        }
+        #[cfg(not(unix))]
+        ControlListenTarget::Unix { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unix-domain control listener is only supported on unix platforms",
+        )),
+    }
+}
+
+/// Bind a unix-domain [`UnixListener`](tokio::net::UnixListener) for the control plane at `path`, set
+/// its file `mode`, and optionally `chown` it to `group`. **FAIL-CLOSED** throughout:
+///
+/// - If a SOCKET already exists at `path` it is unlinked (a stale socket from a prior run); a
+///   pre-existing NON-socket (regular file, dir, symlink) is NEVER unlinked — this returns an error so
+///   the node never clobbers unrelated data and never serves from an unexpected path.
+/// - After `bind`, `set_permissions(mode)` runs; **if the chmod fails the error is returned** so the
+///   caller refuses to serve rather than exposing an over-permissioned admin socket.
+/// - If `group` is set, the gid is looked up and the socket `chown`ed to it; a missing group or a
+///   failed chown is likewise returned as an error.
+///
+/// The containing directory must already exist (the node does not create it).
+#[cfg(unix)]
+pub fn bind_control_unix(
+    path: &std::path::Path,
+    mode: u32,
+    group: Option<&str>,
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    // Unlink a stale socket (only if it IS a socket); refuse any other pre-existing node.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(path)?;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "control socket path {} already exists and is not a socket — refusing to \
+                         replace it",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    // FAIL-CLOSED: an over-permissioned admin socket must never be served. If the chmod fails, unlink
+    // what we just bound (best effort) and return the error so the caller refuses to serve.
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    if let Some(group) = group {
+        let chown = control_socket_gid(group).and_then(|gid| chown_to_group(path, gid));
+        if let Err(e) = chown {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+    }
+    Ok(listener)
+}
+
+/// Look up a group's numeric gid by name (startup-only; fail-closed if the group does not exist).
+#[cfg(unix)]
+fn control_socket_gid(name: &str) -> std::io::Result<u32> {
+    let c = std::ffi::CString::new(name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "group name contains a NUL byte",
+        )
+    })?;
+    // SAFETY: `getgrnam` returns a pointer into static storage; we read `gr_gid` out immediately and
+    // copy it. This runs once at startup before the serve loops spin up.
+    let grp = unsafe { libc::getgrnam(c.as_ptr()) };
+    if grp.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("control socket group {name:?} not found"),
+        ));
+    }
+    Ok(unsafe { (*grp).gr_gid } as u32)
+}
+
+/// `chown` `path`'s group to `gid`, leaving the owner unchanged. Fail-closed on error.
+#[cfg(unix)]
+fn chown_to_group(path: &std::path::Path, gid: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path contains a NUL byte",
+        )
+    })?;
+    // `(uid_t)-1` leaves the owner unchanged; only the group is set.
+    let rc = unsafe { libc::chown(c.as_ptr(), u32::MAX as libc::uid_t, gid as libc::gid_t) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`serve_plaintext_listener`] over a unix-domain socket (the control-plane listener). Mirrors the
+/// TCP accept loop + bounded drain, with two differences a UDS requires: no `disable_nagle` (TCP-only),
+/// and a synthesized loopback `peer` (`127.0.0.1:0`) since a unix socket carries no `SocketAddr` — the
+/// control handlers only use `peer` for logging / XFF / per-IP rate-limit, which are moot for a local
+/// fs-gated socket, so a loopback sentinel is correct. On shutdown the socket file is removed
+/// best-effort so a stale socket is not left behind.
+#[cfg(unix)]
+pub async fn serve_plaintext_unix<S>(
+    listener: tokio::net::UnixListener,
+    path: std::path::PathBuf,
+    serve: impl Into<ServeInput>,
+    shutdown: S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send,
+{
+    // A unix socket has no network peer; the control handlers only log it / gate per-IP, which is moot
+    // for a local fs-gated socket, so a loopback sentinel is correct.
+    const UDS_PEER: SocketAddr =
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+    let serve = serve.into();
+    let inflight = Arc::new(AtomicUsize::new(0));
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let uds = match accepted {
+                    Ok((uds, _addr)) => uds,
+                    Err(err) => {
+                        tracing::debug!(%err, "control unix serve: accept error");
+                        continue;
+                    }
+                };
+                let serve = serve.clone();
+                let inflight = inflight.clone();
+                inflight.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    serve_router_conn(uds, UDS_PEER, serve).await;
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+    drain(&inflight).await;
+    // Don't leave a stale socket behind (best-effort; only if it is still our socket).
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod control_unix_tests {
+    //! PLAN-control-listener (UDS leg): the dedicated control-plane `/api` listener on a unix-domain
+    //! socket. Proves the fail-closed filesystem gate (default 0600; refuse a non-socket; group lookup
+    //! fails closed) and that the control `/api` router is served + auth-gated over the socket.
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use boatramp_core::cose::Signer as _;
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::kv::MemoryKv;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::{bind_control_unix, serve_plaintext_unix};
+    use crate::{Auth, HandlerRuntime, ServerOptions};
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// Fail-closed bind semantics: the default mode is 0600; a pre-existing NON-socket is refused; a
+    /// stale socket is unlinked and rebound; an unknown group fails closed.
+    #[tokio::test]
+    async fn bind_control_unix_is_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("api.sock");
+
+        // Default 0600 (owner-only) is applied to the bound socket.
+        let listener = bind_control_unix(&sock, 0o600, None).expect("bind owner-only socket");
+        assert_eq!(
+            mode_of(&sock),
+            0o600,
+            "default control socket mode must be 0600"
+        );
+        drop(listener);
+
+        // A stale socket file (left after the listener dropped) is unlinked + rebound.
+        assert!(
+            sock.exists(),
+            "the socket file persists after the listener drops"
+        );
+        let listener =
+            bind_control_unix(&sock, 0o660, None).expect("rebind unlinks the stale socket");
+        assert_eq!(mode_of(&sock), 0o660, "an operator-set mode is honoured");
+        drop(listener);
+
+        // A pre-existing NON-socket (a regular file) is NEVER clobbered — fail closed.
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"i am a regular file").unwrap();
+        let err = bind_control_unix(&regular, 0o600, None)
+            .expect_err("binding over a regular file must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err:?}");
+        assert!(regular.exists(), "the regular file must NOT be removed");
+
+        // An unknown group fails closed (chown path). The socket we just tried to bind is cleaned up.
+        let grouped = dir.path().join("grouped.sock");
+        let err = bind_control_unix(&grouped, 0o660, Some("boatramp-no-such-group-zzq"))
+            .expect_err("an unknown group must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err:?}");
+    }
+
+    /// The control `/api` router is served over the unix socket AND is auth-gated: an unauthenticated
+    /// `GET /api/sites` over the socket is challenged 401. Also asserts the socket is 0600 and is removed
+    /// on shutdown.
+    #[tokio::test]
+    async fn serves_auth_gated_api_over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("api.sock");
+
+        let deploy = DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(std::env::temp_dir())),
+            Arc::new(MemoryKv::new()),
+        );
+        let signer =
+            boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256);
+        let auth = Auth::with_key(signer.public_key(), Arc::new(MemoryKv::new()));
+        let (_public, control, _fast) = crate::router_with_fast_split(
+            deploy,
+            auth,
+            HandlerRuntime::disabled(),
+            ServerOptions::default(),
+        );
+
+        let listener = bind_control_unix(&sock, 0o600, None).expect("bind control socket");
+        assert_eq!(mode_of(&sock), 0o600);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let serve = {
+            let sock = sock.clone();
+            tokio::spawn(async move {
+                serve_plaintext_unix(listener, sock, control, async move {
+                    let _ = rx.await;
+                })
+                .await
+            })
+        };
+
+        // Connect over the socket and issue an unauthenticated request.
+        let mut stream = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("connect uds");
+        stream
+            .write_all(b"GET /api/sites HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 401") || resp.contains(" 401 "),
+            "an unauthenticated /api request over the control socket must be 401; got:\n{resp}"
+        );
+
+        // Shut the listener down and confirm the socket file is cleaned up.
+        let _ = tx.send(());
+        serve.await.unwrap().unwrap();
+        assert!(
+            !sock.exists(),
+            "the socket file must be removed on graceful shutdown"
+        );
+    }
+}

@@ -169,6 +169,18 @@ pub enum ConfigError {
         /// A trailing remediation hint.
         cure: &'static str,
     },
+    /// The `[serve.control_listen]` dedicated control-plane `/api` listener is invalid: a `Tcp` address
+    /// equal to the public `serve.addr` (the whole point is a DIFFERENT listener), a `Unix` path that is
+    /// blank or not absolute, or a `Unix.mode` that is not octal or exceeds `0o777`. Refused at config
+    /// load (fail-closed, boot-LOUD) rather than binding a listener that would silently mislead the
+    /// operator about the control-plane exposure boundary.
+    #[error("control listener: {reason}{cure}")]
+    InvalidControlListen {
+        /// Why it was rejected.
+        reason: String,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
     #[error("inbound TCP listener {name:?}: {reason}{cure}")]
     InvalidListener {
         /// The offending listener key (the `listeners` map key).
@@ -467,6 +479,7 @@ impl ServerConfig {
         config.validate_control_plane_tls()?;
         config.validate_cert_sources()?;
         config.validate_s3_ingress_containers()?;
+        config.validate_control_listen()?;
         config.validate_serve_limits()?;
         Ok(config)
     }
@@ -947,6 +960,78 @@ impl ServerConfig {
                     reason: "duplicate (project, site, container) triple (ambiguous policy)",
                     cure: " — declare at most one policy per container",
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.control_listen]` (the opt-in dedicated control-plane `/api` listener). Fail
+    /// CLOSED at config load rather than binding a listener that would mislead the operator about the
+    /// control-plane exposure boundary:
+    /// - a `Tcp` control address EQUAL to the public `serve.addr` is refused — the whole point is to
+    ///   serve `/api` on a DIFFERENT listener; an equal address would be a no-op (or an outright bind
+    ///   clash) that silently leaves `/api` where it was.
+    /// - a `Unix` path must be non-blank and ABSOLUTE (the node binds exactly this path; a relative one
+    ///   is ambiguous against the process CWD).
+    /// - a `Unix.mode`, if set, must parse as octal and be `<= 0o777` (a mode is 9 permission bits).
+    ///
+    /// Boot-LOUD. (The directory-exists / bind / chown checks are serve-time, fail-closed there too.)
+    fn validate_control_listen(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        let Some(control) = serve.control_listen.as_ref() else {
+            return Ok(());
+        };
+        match control {
+            ControlListen::Tcp(ctrl_addr) => {
+                if serve.addr == Some(*ctrl_addr) {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: format!(
+                            "`control_listen` Tcp address {ctrl_addr} equals the public `serve.addr` — \
+                             the dedicated control listener must bind a DIFFERENT address"
+                        ),
+                        cure: " — bind it to a separate (e.g. mesh/private) address, or a unix socket",
+                    });
+                }
+            }
+            ControlListen::Unix { path, mode, .. } => {
+                if path.as_os_str().is_empty() {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: "`control_listen` Unix `path` is blank".to_string(),
+                        cure: " — set it to an absolute socket path (e.g. \"/run/boatramp/api.sock\")",
+                    });
+                }
+                if !path.is_absolute() {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: format!(
+                            "`control_listen` Unix `path` {} is not absolute",
+                            path.display()
+                        ),
+                        cure: " — use an absolute path (e.g. \"/run/boatramp/api.sock\")",
+                    });
+                }
+                if let Some(mode) = mode {
+                    match parse_octal_mode(mode) {
+                        None => {
+                            return Err(ConfigError::InvalidControlListen {
+                                reason: format!(
+                                    "`control_listen` Unix `mode` {mode:?} is not a valid octal file mode"
+                                ),
+                                cure: " — express it as octal, e.g. \"0600\" or \"0660\"",
+                            });
+                        }
+                        Some(m) if m > 0o777 => {
+                            return Err(ConfigError::InvalidControlListen {
+                                reason: format!(
+                                    "`control_listen` Unix `mode` {mode:?} (= {m:#o}) exceeds 0o777"
+                                ),
+                                cure: " — a file mode is 9 permission bits; use e.g. \"0600\" or \"0660\"",
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
         }
         Ok(())
@@ -2974,6 +3059,17 @@ impl AuthSignerConfig {
 pub struct ServeConfig {
     /// Bind address (e.g. `0.0.0.0:8080`).
     pub addr: Option<SocketAddr>,
+    /// `[serve.control_listen]` — OPT-IN dedicated listener for the control-plane `/api` sub-router
+    /// (PLAN-control-listener). Absent (the default) ⇒ **byte-for-byte current behaviour**: `/api` is
+    /// merged onto the public `addr` listener (token-gated, same transport). When set, `/api` is
+    /// **REMOVED** from the public listener (a `/api/...` request there falls through to host routing
+    /// → 404/vhost, not a filtered 403) and served ONLY on this dedicated listener — a mesh/private TCP
+    /// address ([`ControlListen::Tcp`]) or a local unix-domain socket ([`ControlListen::Unix`]). The
+    /// node REFUSES to serve if this listener cannot bind (fail-closed: it never silently re-exposes
+    /// `/api` on the public edge). File-only (no flat-env encoding — an enum has no sensible flat env
+    /// form), mirroring `dns_providers`/`control_plane_tls`. See [`ControlListen`].
+    #[serde(default)]
+    pub control_listen: Option<ControlListen>,
     /// Data directory for filesystem backends.
     pub data_dir: Option<PathBuf>,
     /// Base directory for **resumable** project export/import (T3). When set, `boatramp
@@ -3244,6 +3340,71 @@ pub struct ServeConfig {
     /// `false` behind a plain Anycast VIP without QUIC-aware CID steering so clients
     /// stay on HTTP/2 over TCP.
     pub http3_advertise: Option<bool>,
+}
+
+/// Default unix-domain control-socket file mode when `[serve.control_listen]`'s `Unix.mode` is absent:
+/// `0600` (owner read/write only). The socket's filesystem permissions ARE the access gate for the
+/// plaintext control plane, so the default is the most restrictive — an operator widens it explicitly
+/// (e.g. `0660` + a `group`) for a local sidecar.
+pub const DEFAULT_CONTROL_SOCKET_MODE: u32 = 0o600;
+
+/// Parse an operator-supplied octal file-mode string (e.g. `"0600"`, `"660"`, or `"0o640"`) into its
+/// numeric value. Operators think in octal for file modes, and a RON integer literal cannot carry the
+/// octal intent unambiguously, so the mode is expressed as a STRING parsed here as base-8. An optional
+/// `0o`/`0O` prefix is accepted; a leading `0` is fine (it is just base-8). Returns `None` on empty
+/// input or a non-octal digit — the caller turns that into a fail-closed config error.
+pub fn parse_octal_mode(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let digits = t
+        .strip_prefix("0o")
+        .or_else(|| t.strip_prefix("0O"))
+        .unwrap_or(t);
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok()
+}
+
+/// `[serve.control_listen]` — WHERE the opt-in dedicated control-plane `/api` listener binds. A tagged
+/// enum (RON: `control_listen: Tcp("10.0.0.2:9000")` or `control_listen: Unix(path: "/run/boatramp/api.sock")`).
+/// Setting EITHER variant removes `/api` from the public `addr` listener and serves it only here; the
+/// node fails closed (refuses to serve) if this listener cannot bind. File-only (no flat-env encoding).
+///
+/// Two use-cases:
+/// - [`Tcp`](ControlListen::Tcp): bind `/api` to a SEPARATE address — typically a private/mesh IP — so
+///   the control plane is reachable only from the mesh while the public gateway keeps serving `:443`.
+///   Same transport as the public listener (TLS with the node cert if the node serves TLS, else plaintext).
+/// - [`Unix`](ControlListen::Unix): bind `/api` to a LOCAL unix-domain socket (always plaintext — the
+///   filesystem permissions are the access gate), for a co-located admin sidecar/CLI with no network
+///   exposure at all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlListen {
+    /// Serve the control-plane `/api` on a dedicated TCP address (e.g. a mesh IP), REMOVED from the
+    /// public listener. Same transport as the public listener: TLS with the node cert if the node
+    /// serves TLS, plaintext otherwise. Must NOT equal `serve.addr` (the whole point is a different
+    /// listener) — an equal address is refused at config load (fail-closed, boot-LOUD).
+    Tcp(SocketAddr),
+    /// Serve the control-plane `/api` on a unix-domain socket (local-only, PLAINTEXT; the filesystem
+    /// permissions are the access gate). REMOVED from the public listener. The containing directory
+    /// must already exist (the node does not create it).
+    Unix {
+        /// Absolute path of the socket file to bind. A relative or blank path is refused at config load.
+        /// A pre-existing SOCKET at this path is unlinked (stale from a prior run); a pre-existing
+        /// NON-socket (regular file/dir) is NEVER unlinked — the node fails closed instead.
+        path: PathBuf,
+        /// Socket file mode, as an OCTAL STRING (e.g. `"0600"`, `"0660"`). Default `0600` (owner-only)
+        /// when absent — see [`DEFAULT_CONTROL_SOCKET_MODE`]. This is the access gate: set it (with
+        /// `group` below) to the least privilege a local sidecar needs, e.g. `"0660"`. Parsed as base-8
+        /// and validated `<= 0o777` at config load (fail-closed). Expressed as a string because a RON
+        /// integer cannot carry the octal intent unambiguously.
+        #[serde(default)]
+        mode: Option<String>,
+        /// Optional group name to `chown` the socket to (pairs with a group-readable `mode` like
+        /// `"0660"`). Absent ⇒ the socket keeps its creating-process group. A group that does not exist,
+        /// or a `chown` failure, is fail-closed at serve time (the node refuses to serve).
+        #[serde(default)]
+        group: Option<String>,
+    },
 }
 
 /// `[serve.on_demand_tls]` — on-demand per-SNI TLS issuance (cap-req 03). Off unless `enabled`. When
@@ -7081,6 +7242,112 @@ mod tests {
             err.is_err(),
             "unknown s3_ingress_containers field must be rejected"
         );
+    }
+
+    #[test]
+    fn control_listen_config_parses_and_validates() {
+        use super::{ControlListen, DEFAULT_CONTROL_SOCKET_MODE, parse_octal_mode};
+
+        // Absent ⇒ None (back-compat: `/api` stays merged on the public listener).
+        let cfg = ServerConfig::parse(r#"( serve: ( addr: "0.0.0.0:8080" ) )"#)
+            .expect("no control_listen is fine");
+        assert!(cfg.serve.unwrap().control_listen.is_none());
+
+        // A valid Tcp control address (DIFFERENT from `addr`) parses.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( addr: "0.0.0.0:443", control_listen: Tcp("10.0.0.2:9000") ) )"#,
+        )
+        .expect("a valid Tcp control_listen parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Tcp(a) => assert_eq!(a, "10.0.0.2:9000".parse().unwrap()),
+            other => panic!("expected Tcp, got {other:?}"),
+        }
+
+        // A valid Unix control socket WITHOUT a mode parses (default 0600 applies at serve time).
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/boatramp/api.sock") ) )"#,
+        )
+        .expect("a valid Unix control_listen (no mode) parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Unix { path, mode, group } => {
+                assert_eq!(path, std::path::PathBuf::from("/run/boatramp/api.sock"));
+                assert!(
+                    mode.is_none(),
+                    "absent mode ⇒ the 0600 default at serve time"
+                );
+                assert!(group.is_none());
+            }
+            other => panic!("expected Unix, got {other:?}"),
+        }
+        // The default-mode constant is owner-only 0600.
+        assert_eq!(DEFAULT_CONTROL_SOCKET_MODE, 0o600);
+
+        // A valid Unix control socket WITH an octal mode + group parses.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/boatramp/api.sock", mode: "0660", group: "boatramp") ) )"#,
+        )
+        .expect("a valid Unix control_listen (mode + group) parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Unix { mode, group, .. } => {
+                assert_eq!(parse_octal_mode(&mode.unwrap()), Some(0o660));
+                assert_eq!(group.as_deref(), Some("boatramp"));
+            }
+            other => panic!("expected Unix, got {other:?}"),
+        }
+
+        // A Tcp control address EQUAL to `addr` ⇒ refused (the listener must be different).
+        let err = ServerConfig::parse(
+            r#"( serve: ( addr: "0.0.0.0:443", control_listen: Tcp("0.0.0.0:443") ) )"#,
+        )
+        .expect_err("control_listen == addr must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A relative Unix path ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( control_listen: Unix(path: "api.sock") ) )"#)
+            .expect_err("a relative Unix path must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A blank Unix path ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( control_listen: Unix(path: "") ) )"#)
+            .expect_err("a blank Unix path must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A non-octal mode ⇒ refused.
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/x.sock", mode: "9999") ) )"#,
+        )
+        .expect_err("a non-octal mode must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A mode > 0o777 ⇒ refused.
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/x.sock", mode: "1000") ) )"#,
+        )
+        .expect_err("a mode > 0o777 must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // The octal parser accepts the common operator spellings.
+        assert_eq!(parse_octal_mode("0600"), Some(0o600));
+        assert_eq!(parse_octal_mode("600"), Some(0o600));
+        assert_eq!(parse_octal_mode("0o640"), Some(0o640));
+        assert_eq!(parse_octal_mode("777"), Some(0o777));
+        assert_eq!(parse_octal_mode(""), None);
+        assert_eq!(parse_octal_mode("8"), None); // 8 is not an octal digit
     }
 
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON

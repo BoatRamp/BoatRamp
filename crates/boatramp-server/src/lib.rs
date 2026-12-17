@@ -291,9 +291,12 @@ mod splice;
 // connection through boatramp-http's own h1+h2 stack (replaced hyper/axum_server).
 mod http_serve;
 pub use http_serve::{
-    ReloadableTls, ServeInput, alpn_h1_h2, serve_plaintext, serve_plaintext_listener,
-    serve_router_conn, serve_tls, serve_tls_listener,
+    ControlListenTarget, ReloadableTls, ServeInput, alpn_h1_h2, serve_plaintext,
+    serve_plaintext_listener, serve_router_conn, serve_tls, serve_tls_listener,
+    spawn_control_listener,
 };
+#[cfg(unix)]
+pub use http_serve::{bind_control_unix, serve_plaintext_unix};
 // Only the `handlers`-gated websocket-upgrade path in the serve pipeline uses it.
 #[cfg(feature = "handlers")]
 pub(crate) use proxy::is_upgrade_request;
@@ -305,7 +308,7 @@ mod project_scope;
 pub(crate) use project_scope::{OriginalPath, ProjectContext, project_scope};
 mod ratelimit;
 mod routes;
-pub use routes::{router, router_with, router_with_fast};
+pub use routes::{router, router_with, router_with_fast, router_with_fast_split};
 #[cfg(feature = "mcp")]
 mod mcp_http;
 #[cfg(feature = "handlers")]
@@ -3264,6 +3267,13 @@ pub struct ServerOptions {
     /// embedder) ⇒ no hold (prior timing). `boatramp serve` sets it from
     /// `[serve] drain_delay_secs` / `--drain-delay` (default 5s).
     pub drain_delay: Duration,
+    /// OPT-IN dedicated control-plane `/api` listener target ([`ControlListenTarget`]). `None` (the
+    /// default) ⇒ `/api` is merged onto the public `addr` listener (current behaviour). When set,
+    /// `serve` builds the split routers ([`router_with_fast_split`](crate::router_with_fast_split)),
+    /// serves the PUBLIC (no-`/api`) router on `addr`, and binds the standalone `/api` router on this
+    /// dedicated listener — failing closed (refusing to serve) if that listener cannot bind, so `/api`
+    /// is never silently re-exposed on the public edge. `serve` sets it from `[serve.control_listen]`.
+    pub control_listen: Option<ControlListenTarget>,
 }
 
 /// Backend + derived-coordination description for `GET /api/kv-status` (kv-sql WS4, Architect C7).
@@ -3850,7 +3860,7 @@ pub async fn serve_with(
     deploy: DeployStore,
     auth: Auth,
     handlers: HandlerRuntime,
-    options: ServerOptions,
+    mut options: ServerOptions,
 ) -> Result<(), ServeError> {
     let tcp = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, auth = !auth.is_disabled(), "boatramp server listening");
@@ -3881,9 +3891,26 @@ pub async fn serve_with(
     // the listener closes. Captured before `options` moves into the router.
     let readiness = options.readiness.clone();
     let drain_delay = options.drain_delay;
+    // Opt-in dedicated control-plane `/api` listener (PLAN-control-listener). Taken out of `options`
+    // before the router is built. `None` (default) ⇒ `/api` is merged onto this public listener (today's
+    // behaviour). `Some` ⇒ serve the PUBLIC (no-`/api`) router here and the standalone `/api` router on a
+    // SEPARATE listener — this is the `--tls off` plaintext path, so the control listener is plaintext
+    // too (a UDS uses its filesystem permissions as the gate). The control listener is bound BEFORE the
+    // public listener is served; a bind/chmod/chown failure fails CLOSED (the node refuses to serve)
+    // rather than silently leaving `/api` on the public edge.
+    let control_listen = options.control_listen.take();
     // Connect-info make-service so handlers can see the peer address (for IP
     // rules / rate limiting / access logs).
-    let (router, fast) = router_with_fast(deploy, auth, handlers, options);
+    let (router, fast) = match control_listen {
+        None => router_with_fast(deploy, auth, handlers, options),
+        Some(target) => {
+            let (public, control, fast) = router_with_fast_split(deploy, auth, handlers, options);
+            // FAIL-CLOSED: bind (and, for a UDS, chmod/chown) the control listener NOW; `?` propagates
+            // any error so the public listener below is never served with `/api` silently re-exposed.
+            let _control = spawn_control_listener(target, control, None, shutdown_signal()).await?;
+            (public, fast)
+        }
+    };
 
     // The graceful drain begins when the OS signal fires; `signalled` flips when the
     // drain-aware shutdown future resolves (i.e. after the AC-1 drain delay), so the

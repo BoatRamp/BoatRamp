@@ -112,3 +112,26 @@ security: (
 
 Each named profile is a set of overrides layered over the strict multi-tenant
 baseline.
+
+## Move the control plane off the public edge
+
+The control-plane `/api` is token-gated, but you can also keep it off the public
+listener entirely — reachable only from your mesh, or only from a local admin
+socket. Set [`[serve].control_listen`](../reference/boatramp-cfg.md#servecontrol_listen)
+and `/api` is **removed** from the public `addr` listener and served **only** on a
+dedicated one:
+
+```ron
+// bind /api to a private/mesh IP; public :443 keeps serving vhosts without /api
+serve: ( addr: "0.0.0.0:443", control_listen: Tcp("10.0.0.2:9000") )
+
+// or bind /api to a local unix socket (plaintext; fs-permissions are the gate)
+serve: ( addr: "0.0.0.0:443", control_listen: Unix(path: "/run/boatramp/api.sock", mode: "0660", group: "boatramp-admin") )
+```
+
+A `/api/...` request on the public listener then falls through to host routing
+(404/vhost) — removed, not a filtered 403. This is **fail-closed**: if the
+dedicated listener can't bind, the node refuses to serve rather than silently
+re-exposing `/api` on the public edge. See the
+[config reference](../reference/boatramp-cfg.md#servecontrol_listen) for the TLS
+transport, the socket permission model, and the console/`/mcp` interaction.
