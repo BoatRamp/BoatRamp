@@ -1,0 +1,58 @@
+# The boatramp handler-authoring SDK (PLAN-first-party-ergonomic-sdk): one ergonomic Rust layer
+# over every native `boatramp:handlers` capability. A guest is a `cdylib` built for
+# `wasm32-wasip2` that depends on this crate; the wasm-only half is gated on
+# `cfg(target_arch = "wasm32")` so the native half (the manifest type, the `requires` table,
+# off-host stubs) builds, tests and clippies with the rest of the workspace.
+#
+# WIT IS COPIED AT PUBLISH (ratified decision D2). The canonical host surface is
+# `crates/boatramp-handlers/wit/`. This crate's `wit/` is a GITIGNORED copy of it:
+#   - in-repo builds: `build.rs` copies it from the neighbour when missing (or stale);
+#   - release: `just publish` / `just publish-dry` re-stage it (`rm -rf` + `cp -R`) right before
+#     packaging, so the published crate always carries the exact host WIT of the release;
+#   - `include` below forces the gitignored `wit/` into the package (with `include` set, cargo
+#     does not consult `.gitignore`); the merge-gate CI job asserts the `cargo package --list`
+#     contents and builds the packaged crate in isolation for wasm32-wasip2.
+# The SDK's own worlds + the standard WASI deps the canonical tree does not vendor live in the
+# COMMITTED `sdk-wit/`.
+[package]
+name = "boatramp-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/boatramp-sdk"
+readme = "README.md"
+description = "The boatramp handler-authoring SDK: ergonomic Rust bindings for every native boatramp:handlers capability (wasm32-wasip2 components)."
+keywords = ["boatramp", "wasm", "component", "sdk", "serverless"]
+categories = ["wasm", "web-programming::http-server", "api-bindings"]
+include = [
+  "src/**",
+  "build.rs",
+  "Cargo.toml",
+  "README.md",
+  "wit/**",
+  "sdk-wit/**",
+]
+
+[lib]
+
+[dependencies]
+boatramp-sdk-macros = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# The generated host bindings exist only on the guest target. wit-bindgen 0.46 matches every
+# in-repo guest that is proven on the host engine today (examples/handlers/*).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = "0.46"
+
+[dev-dependencies]
+# The consistency tests (tests/host_surface.rs) parse the CANONICAL host WIT straight from the
+# neighbouring crates/boatramp-handlers/wit at test time — no committed copy (§3.5).
+wit-parser = { workspace = true }
+
+[lints]
+workspace = true

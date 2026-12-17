@@ -7,6 +7,16 @@ examples/**/target
 # committed — only the build dir is ignored.
 tools/**/target
 
+# The SDK packages' copy of the canonical host WIT (crates/boatramp-handlers/wit/). NEVER committed:
+# staged by build.rs / the npm prepack in-repo, and re-staged fresh by the release path right before
+# packaging (PLAN-first-party-ergonomic-sdk D2). Cargo `include` / npm `files` force it into the
+# published artifact regardless of this ignore.
+/crates/boatramp-sdk/wit/
+/packages/sdk/wit/
+/packages/sdk/types/
+/packages/sdk/dist/
+/packages/sdk/node_modules/
+
 # Node (the Connect Web/TS client codegen toolchain, clients/ts). node_modules is restored with
 # `npm ci` from the committed package-lock.json; the generated client (clients/ts/generated/) and
 # the lockfile ARE committed.

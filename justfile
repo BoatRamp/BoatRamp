@@ -292,13 +292,20 @@ bump-version version:
 
 # The workspace crates in dependency (publish) order — leaf crates first, so each
 # crate's internal deps are already on crates.io by the time it publishes.
-crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
+crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
+
+# Stage the canonical host WIT into the SDK packages (PLAN-first-party-ergonomic-sdk D2): the SDK's
+# `wit/` is gitignored and never committed, so the release path copies it FRESH (rm + cp, never
+# trusting an existing copy) right before packaging. `publish` / `publish-dry` call this first; the
+# Cargo `include` / npm `files` lists force the gitignored copy into the published artifact.
+sdk-stage-wit:
+    rm -rf crates/boatramp-sdk/wit && cp -R crates/boatramp-handlers/wit crates/boatramp-sdk/wit
 
 # Dry-run the release packaging of every workspace crate (no upload). `cargo` can't
 # validate a dependent crate until its internal deps are actually on crates.io, so
 # those are reported DEFERRED (not a failure — they're validated for real when
 # published in order); only a genuine packaging problem is a FAIL. Safe anytime.
-publish-dry:
+publish-dry: sdk-stage-wit
     #!/usr/bin/env bash
     set -uo pipefail
     rc=0
@@ -343,6 +350,9 @@ publish:
       exit 1
     fi
     ua="boatramp-publish (info@giacomocariello.com)"
+    # The SDK packages carry a COPY of the canonical host WIT (gitignored, never committed):
+    # re-stage it fresh from this exact tag before anything is packaged (D2).
+    just sdk-stage-wit
     for c in {{ crate_order }}; do
       code="$(curl -s -A "$ua" -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$c/$ver" || echo 000)"
       if [[ "$code" == "200" ]]; then

@@ -1,0 +1,33 @@
+# Procedural macros for the boatramp handler-authoring SDK (`boatramp-sdk`). Not meant to be
+# depended on directly: `boatramp-sdk` re-exports every macro, and the generated code names
+# `::boatramp_sdk` paths. Published in lockstep with `boatramp-sdk` (see the justfile
+# `crate_order`: `boatramp-sdk-macros` publishes first).
+#
+# P0 (scaffolding): carries only `manifest!`, the compile-time-validated emitter of one
+# `boatramp:function-manifest` NDJSON line. The handler macros (`#[handler]`, `export_handlers!`,
+# `#[http]`, ...) land in P1 (PLAN-first-party-ergonomic-sdk §4.1).
+[package]
+name = "boatramp-sdk-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/boatramp-sdk-macros"
+description = "Procedural macros for boatramp-sdk, the boatramp handler-authoring SDK. Use boatramp-sdk, which re-exports them."
+keywords = ["boatramp", "wasm", "component", "sdk", "macros"]
+categories = ["wasm", "development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1355,4 +1355,128 @@ mod tests {
         // Garbage bytes are handled gracefully (best-effort parse).
         assert!(!component_declares_subgraph(b"not a wasm module"));
     }
+
+    // ---- boatramp-sdk ⇄ host contract (PLAN-first-party-ergonomic-sdk §3.4 / §3.5) -------------
+
+    use boatramp_sdk::manifest::{self as sdk_manifest, ManifestLine, Trigger};
+
+    /// `\0asm` + the core-module version, then the SDK-encoded section(s) appended verbatim.
+    fn core_module_with(sections: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        for s in sections {
+            m.extend_from_slice(s);
+        }
+        m
+    }
+
+    /// The SDK writes manifest lines; the host's three readers of `boatramp:function-manifest` read
+    /// them back. Covers a multi-route component, a second (appended) section carrying only derived
+    /// `requires` — how `function build` stamps a built component — and the union semantics.
+    #[test]
+    fn sdk_written_manifest_round_trips_through_the_host_readers() {
+        let routes = sdk_manifest::custom_section(&[
+            ManifestLine::new()
+                .with_name("create_order")
+                .with_trigger(Trigger::http("POST /orders"))
+                .with_authorize("role(staff)"),
+            ManifestLine::new()
+                .with_name("watch")
+                .with_trigger(Trigger::http("GET /orders/watch"))
+                .with_streaming(true)
+                .with_requires(["streaming"]),
+            ManifestLine::new()
+                .with_name("schema")
+                .with_trigger(Trigger::http("POST /graphql"))
+                .with_subgraph(true),
+        ]);
+        let stamped = sdk_manifest::custom_section(&[ManifestLine::requires([
+            "orm-subquery",
+            "tenancy-persona",
+            "streaming",
+        ])]);
+
+        let module = core_module_with(&[routes.clone(), stamped.clone()]);
+        assert_eq!(
+            component_requires(&module),
+            vec!["orm-subquery", "streaming", "tenancy-persona"],
+            "requires is the deduped, sorted union of every line of every section"
+        );
+        assert!(component_declares_streaming_route(&module, "/orders/watch"));
+        assert!(
+            !component_declares_streaming_route(&module, "/orders"),
+            "a non-streaming route stays non-streaming"
+        );
+        assert!(component_declares_subgraph(&module));
+
+        // The same sections appended to a COMPONENT (layer 1) preamble: the stamping tool appends at
+        // the component level, and the host scans component-level custom sections too.
+        let mut component = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        component.extend_from_slice(&stamped);
+        assert_eq!(
+            component_requires(&component),
+            vec!["orm-subquery", "streaming", "tenancy-persona"]
+        );
+
+        // Without the routes section: no streaming route, no subgraph.
+        let only_stamp = core_module_with(&[stamped]);
+        assert!(!component_declares_streaming_route(
+            &only_stamp,
+            "/orders/watch"
+        ));
+        assert!(!component_declares_subgraph(&only_stamp));
+
+        // And the payload the host reads parses back strictly into the SDK type.
+        let lines =
+            sdk_manifest::parse_lines(&sdk_manifest::payload(&[ManifestLine::requires(["run"])]))
+                .unwrap();
+        assert_eq!(lines, vec![ManifestLine::requires(["run"])]);
+    }
+
+    /// Whether the cargo feature that gates an SDK-derivable token is compiled into THIS host
+    /// build — `None` for a token the handler engine always advertises.
+    fn token_gate(token: &str) -> Option<bool> {
+        match token {
+            "session" => Some(cfg!(feature = "session")),
+            "blob-upload" => Some(cfg!(feature = "blob-upload")),
+            "orm-subquery" => Some(cfg!(feature = "orm-subquery")),
+            "tcp-listener" | "tcp-connection-context" => Some(cfg!(feature = "tcp-listener")),
+            "tcp-egress" | "dns-resolve" | "http-egress" => Some(cfg!(feature = "tcp-egress")),
+            "dns-publish" => Some(cfg!(feature = "dns-publish")),
+            "egress-register" => Some(cfg!(feature = "egress-register")),
+            "run" => Some(cfg!(feature = "run-streaming")),
+            _ => None,
+        }
+    }
+
+    /// The SDK's `requires` derivation table names only tokens this host can advertise, and every
+    /// non-base host feature is derivable by the SDK. A new host feature token without an SDK table
+    /// row (or a renamed one) fails here, in the same change.
+    #[test]
+    fn sdk_requires_table_matches_host_features() {
+        let host = host_capability_features();
+        let sdk = boatramp_sdk::requires::tokens();
+        for token in &sdk {
+            match token_gate(token) {
+                Some(true) | None => assert!(
+                    host.contains(token),
+                    "SDK token `{token}` is not advertised by this host build"
+                ),
+                Some(false) => assert!(
+                    !host.contains(token),
+                    "`{token}` is advertised although its gating cargo feature is off — \
+                     update token_gate()"
+                ),
+            }
+        }
+        let base = boatramp_core::config::known_imports();
+        for feature in &host {
+            if base.contains(feature) && !sdk.contains(feature) {
+                continue; // a base interface grant: enforced at link, not via `requires`
+            }
+            assert!(
+                sdk.contains(feature),
+                "host feature `{feature}` has no row in boatramp_sdk::requires::TABLE"
+            );
+        }
+    }
 }

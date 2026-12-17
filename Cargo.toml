@@ -10,6 +10,11 @@ members = [
   # the `boatramp-connect` serving shim. Built on the shared frame crate; a thin transport trait +
   # a std plaintext transport + the generic unary / server-stream call primitives.
   "crates/boatramp-connect-client",
+  # The handler-authoring SDK (PLAN-first-party-ergonomic-sdk): the guest library + its
+  # proc-macros. Members so `--workspace` builds/tests/clippies the native half; the wasm half
+  # builds in the `sdk-wasm` CI job (`cargo build -p boatramp-sdk --target wasm32-wasip2`).
+  "crates/boatramp-sdk-macros",
+  "crates/boatramp-sdk",
   # Generic attenuable COSE_Sign1/CWT capability-credential engine (ES256/Ed25519
   # Signer + offline chain-walk with engine-enforced monotonic narrowing). The
   # vocabulary-free core under boatramp-core's `cose` module. Publishes BEFORE
@@ -177,6 +182,10 @@ boatramp-connect-frame = { path = "crates/boatramp-connect-frame", version = "0.
 # is only a dev-dependency of the server here (the client e2e gate + generated-client examples), so
 # it never enters the published control-plane binary unless a caller opts in.
 boatramp-connect-client = { path = "crates/boatramp-connect-client", version = "0.77.3" }
+# The handler-authoring SDK (guest library + proc-macros). Published right after
+# `boatramp-connect-frame` in the justfile `crate_order` (macros first).
+boatramp-sdk-macros = { path = "crates/boatramp-sdk-macros", version = "0.77.3" }
+boatramp-sdk = { path = "crates/boatramp-sdk", version = "0.77.3" }
 # Protobuf runtime for the Connect/gRPC-web message types (the client shim + generated code). PINNED
 # EXACT to match the `boatramp-connect` serving shim + the Nix-pinned `prost-build` codegen, so the
 # generated message bytes are reproducible across both repos (PLAN-connect-grpc §11.3).

@@ -1,0 +1,73 @@
+// The boatramp SDK's own worlds (COMMITTED; PLAN-first-party-ergonomic-sdk §3.2).
+//
+// The host surface itself is NOT here: it is the gitignored `../wit/` — a copy of the canonical
+// `crates/boatramp-handlers/wit/` staged by `build.rs` (in-repo) or by the release path (publish).
+// `generate!` reads both directories (`path: ["wit", "sdk-wit"]`, canonical first so its
+// `wasi:io@0.2.3` is already resolved when this package's `wasi:http@0.2.3` closure needs it).
+//
+// `deps/` vendors the standard WASI 0.2.3 packages the canonical tree does not carry
+// (http, cli, clocks, random, sockets, filesystem — verbatim from WebAssembly/wasi-http v0.2.3's
+// `wit/` closure; its `wasi:io@0.2.3` is byte-identical to the canonical `deps/io`, so `io` is
+// deliberately NOT duplicated here).
+package boatramp:sdk;
+
+/// Every capability import a boatramp guest may use: the whole guest-facing import surface of
+/// `boatramp:handlers` plus the standard WASI capability interfaces the host serves. The SDK binds
+/// against this MAXIMAL set (ratified D3: no capability feature flags); the final component keeps
+/// only what the guest actually calls (spike (a), `SPIKES.md`).
+world imports {
+  include wasi:http/imports@0.2.3;
+  include wasi:keyvalue/imports@0.2.0-draft;
+  include wasi:blobstore/imports@0.2.0-draft;
+  import wasi:cli/environment@0.2.3;
+  import wasi:logging/logging;
+
+  import boatramp:handlers/sql-query;
+  import boatramp:handlers/orm;
+  import boatramp:handlers/messaging-producer;
+  import boatramp:handlers/messaging-stats;
+  import boatramp:handlers/tenant-secrets;
+  import boatramp:handlers/sealed-state;
+  import boatramp:handlers/invoke;
+  import boatramp:handlers/graphql;
+  import boatramp:handlers/email-sender;
+  import boatramp:handlers/capability-minter;
+  import boatramp:handlers/blob-upload;
+  import boatramp:handlers/blob-list;
+  import boatramp:handlers/target-context;
+  import boatramp:handlers/tenancy;
+  import boatramp:handlers/admin;
+  import boatramp:handlers/migrate-ddl;
+  import boatramp:handlers/session;
+  import boatramp:handlers/tcp-egress;
+  import boatramp:handlers/tcp-connection-context;
+  import boatramp:handlers/dns-resolve;
+  import boatramp:handlers/http-egress;
+  import boatramp:handlers/dns-publish;
+  import boatramp:handlers/egress-register;
+  import boatramp:handlers/run;
+}
+
+/// An HTTP handler component (the `wasi:http/proxy` shape).
+world handler {
+  include imports;
+  export wasi:http/incoming-handler@0.2.3;
+}
+
+/// A messaging consumer component.
+world consumer {
+  include imports;
+  export boatramp:handlers/messaging-handler;
+}
+
+/// A session handler component (re-entered per message).
+world session {
+  include imports;
+  export boatramp:handlers/session-handler;
+}
+
+/// A host-owned inbound-TCP listener's connection handler.
+world tcp-listener {
+  include imports;
+  export boatramp:handlers/tcp-connection-handler;
+}
