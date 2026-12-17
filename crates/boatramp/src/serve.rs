@@ -2658,8 +2658,47 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     )
     .await?;
     configure_oidc(&args, &mut options).await?;
-    // Fail-closed: don't expose an unauthenticated control plane on a public bind.
-    boatramp_node::auth::enforce_auth_bind(addr, &auth, &options.posture)?;
+    // `[serve.control_listen]` serve-time validation (L5) against the RESOLVED addresses: `addr` here
+    // is the flag/env/config-resolved public bind, which config-load validation cannot see. A dedicated
+    // TCP control address must not collide (wildcard-aware) with any other listener this node binds.
+    {
+        let mut others: Vec<(String, SocketAddr)> = Vec::new();
+        if let Some(a) = serve_cfg.s3_ingress_addr {
+            others.push(("`serve.s3_ingress_addr` (S3-ingress face)".to_string(), a));
+        }
+        #[cfg(feature = "tls")]
+        if !matches!(args.tls, TlsMode::Off)
+            && let Some(a) = serve_cfg.http_redirect_addr
+        {
+            others.push(("`serve.http_redirect_addr`".to_string(), a));
+        }
+        if let Some(cluster) = config.cluster.as_ref() {
+            others.push((
+                "`cluster.listen` (Raft peer mesh)".to_string(),
+                cluster.listen,
+            ));
+        }
+        for (name, listener) in &serve_cfg.listeners {
+            if let Some(bind) = listener.bind {
+                others.push((format!("`serve.listeners.{name}`"), bind));
+            }
+        }
+        boatramp_node::control_listen::validate_control_listen_runtime(
+            addr,
+            options.control_listen.as_ref(),
+            &others,
+            !matches!(args.tls, TlsMode::Off),
+        )?;
+    }
+    // Fail-closed (H1): don't expose an unauthenticated control surface on a public bind. Checked where
+    // the control surface ACTUALLY lives — the public `addr` when merged, the dedicated TCP address or
+    // the socket mode when `[serve.control_listen]` splits it off.
+    boatramp_node::control_listen::enforce_control_surface_bind(
+        addr,
+        options.control_listen.as_ref(),
+        &auth,
+        &options.posture,
+    )?;
     // Cluster mesh control hook (`POST /api/cluster/join` + `/rotate-key`): built from the
     // post-`configure_auth` root signer (`options.issuer`), so the cluster hands in a builder closure.
     if let Some(build_mesh_control) = mesh_control_builder {
@@ -5882,24 +5921,41 @@ async fn serve_router_over_tls(
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).
     #[cfg(feature = "handlers")]
     let scheduler = handlers.spawn_scheduler(deploy.clone());
-    let (app, fast) = match control_listen {
-        None => boatramp_server::router_with_fast(deploy, auth, handlers, options),
+    // ONE drain-aware shutdown drives both the public listener and the dedicated control listener: the
+    // public listener's shutdown future flips `fired` once the AC-1 drain hold has elapsed, and the
+    // control listener stops on the same flip (`shutdown_when_fired`).
+    let (fired_tx, fired_rx) = tokio::sync::watch::channel(false);
+    let (app, fast, control_task) = match control_listen {
+        None => {
+            let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
+            (app, fast, None)
+        }
         Some(target) => {
             let (public, control, fast) =
-                boatramp_server::router_with_fast_split(deploy, auth, handlers, options);
+                boatramp_server::router_with_fast_split(deploy, auth, handlers, options, &target);
             // FAIL-CLOSED: bind the control listener NOW (before serving the public listener below); a
             // bind/chmod/chown error propagates so the node refuses to serve rather than leaving the
             // control surface silently merged on the public edge. A `Tcp` target shares this node's
-            // reloadable TLS cert; a `Unix` target ignores it (always plaintext).
-            boatramp_server::spawn_control_listener(
+            // reloadable TLS cert; a `Unix` target ignores it (always plaintext). The task is
+            // SUPERVISED below (an early exit fails the node; its drain completes before we return).
+            match boatramp_server::spawn_control_listener(
                 target,
                 control,
                 Some(tls.clone()),
-                boatramp_server::shutdown_signal(),
+                boatramp_server::shutdown_when_fired(fired_rx.clone()),
             )
             .await
-            .map_err(|e| Error::Serve(e.into()))?;
-            (public, fast)
+            {
+                Ok(task) => (public, fast, Some(task)),
+                Err(e) => {
+                    // Refusing to serve: quiesce the already-spawned scheduler before returning (Part A).
+                    #[cfg(feature = "handlers")]
+                    if let Some(handle) = scheduler {
+                        handle.quiesce().await;
+                    }
+                    return Err(Error::Serve(e.into()));
+                }
+            }
         }
     };
     // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and — unless
@@ -5933,11 +5989,16 @@ async fn serve_router_over_tls(
     } else {
         (app, fast)
     };
-    let serve_result = boatramp_server::serve_tls(
-        addr,
-        tls,
-        (app, fast),
-        boatramp_server::drain_aware_shutdown(readiness, drain_delay),
+    let public_shutdown = async move {
+        boatramp_server::drain_aware_shutdown(readiness, drain_delay).await;
+        let _ = fired_tx.send(true);
+    };
+    // Supervise the optional control listener alongside the public TLS serve (M2): an early control
+    // exit fails the node; on shutdown both drains finish before the store is closed.
+    let serve_result = boatramp_server::run_with_control_listener(
+        boatramp_server::serve_tls(addr, tls, (app, fast), public_shutdown),
+        control_task,
+        fired_rx,
     )
     .await;
     // Fully quiesce the background scheduler (delivery drainer + blob watchers + in-flight crons)

@@ -29,6 +29,30 @@ pub enum Error {
          security profile / `allow_unauthenticated_public_bind` for local dev"
     )]
     UnauthenticatedPublicBind { addr: std::net::SocketAddr },
+    /// Refusing to serve an UNAUTHENTICATED control surface on a unix-domain control socket whose
+    /// mode grants group/other access (H1): with control-plane auth disabled, the socket mode is the
+    /// only gate, so a group/other-accessible socket would hand the control plane to other local
+    /// principals. Owner-only (`0600`) is permitted; widening needs auth keys or the posture opt-in.
+    #[error(
+        "refusing to serve an unauthenticated control surface on unix socket {path:?} with mode \
+         {mode:#o}: control-plane auth is disabled, so group/other bits would expose the control \
+         plane to other local users. Configure auth keys, use an owner-only mode (\"0600\"), or set \
+         the `dev` security profile / `allow_unauthenticated_public_bind` for local dev"
+    )]
+    UnauthenticatedControlSocket { path: std::path::PathBuf, mode: u32 },
+    /// The `[serve.control_listen]` TCP address collides with another listener the node binds — the
+    /// same port on the same IP, or on an overlapping wildcard (`0.0.0.0` / `[::]`) (L5). Checked at
+    /// serve time against the RESOLVED addresses (CLI/env can supply `serve.addr`), fail-closed.
+    #[error(
+        "control listener {control} collides with {other} ({other_addr}): the dedicated control \
+         listener must bind a distinct address/port (a wildcard IP overlaps every specific IP on the \
+         same port)"
+    )]
+    ControlListenCollision {
+        control: std::net::SocketAddr,
+        other: String,
+        other_addr: std::net::SocketAddr,
+    },
 
     /// A handler `sql` binding named an env var that is not set.
     #[cfg(feature = "handlers")]

@@ -942,6 +942,27 @@ impl ServerConfig {
                     cure: " — set each to the container's (project, site, container) triple",
                 });
             }
+            // Identity terms are joined with `/` into the face's policy key (and the CORS matcher splits
+            // it back on `/`), so a `/` inside a term would collide two distinct triples. Surrounding
+            // whitespace would silently never match the credential's scope. Refuse both.
+            for term in [&entry.project, &entry.site, &entry.container] {
+                if term.contains('/') {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason: "`project`/`site`/`container` must not contain `/` (it is the policy-key \
+                                 separator — a `/` would collide two distinct triples)",
+                        cure: " — use the plain project, site and container names",
+                    });
+                }
+                if term.trim() != term.as_str() {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason: "`project`/`site`/`container` must not have leading/trailing whitespace \
+                                 (it would never match a credential's scope)",
+                        cure: " — remove the surrounding whitespace",
+                    });
+                }
+            }
             if entry.cors_allowed_origins.iter().any(|o| o.trim() == "*") {
                 return Err(ConfigError::InvalidS3IngressContainer {
                     scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
@@ -949,6 +970,18 @@ impl ServerConfig {
                              wildcard Origin on this credentialed write endpoint",
                     cure: " — list each exact origin (e.g. \"https://app.example.com\")",
                 });
+            }
+            // Each origin must be an exact serialized web origin, because the face compares it
+            // byte-for-byte against the browser's `Origin` header (lower-case scheme + host, no path).
+            for origin in &entry.cors_allowed_origins {
+                if let Err(reason) = validate_cors_origin(origin) {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason,
+                        cure: " — use an exact origin like \"https://app.example.com\" or \
+                               \"http://localhost:3000\" (lower-case, no path or trailing slash)",
+                    });
+                }
             }
             if !seen.insert((
                 entry.project.clone(),
@@ -3064,7 +3097,7 @@ pub struct ServeConfig {
     /// with the public vhosts (PLAN-control-listener). Absent (the default) ⇒ **byte-for-byte current
     /// behaviour**: the control surface rides the public `addr` listener (token-gated, same transport).
     /// When set, the control surface is **REMOVED** from the public listener (a `/api/...`, `/mcp`, or
-    /// console request there falls through to host routing → 404/vhost, not a filtered 403) and served
+    /// console request there gets a fixed terminal 404, never handed to host routing) and served
     /// ONLY on this dedicated listener — a separate TCP address, e.g. a mesh/private IP
     /// ([`ControlListen::Tcp`]), or a local unix-domain socket ([`ControlListen::Unix`]). The node
     /// REFUSES to serve if this listener cannot bind (fail-closed; a configured split that can't bind
@@ -3367,6 +3400,66 @@ pub fn parse_octal_mode(s: &str) -> Option<u32> {
     u32::from_str_radix(digits, 8).ok()
 }
 
+/// Validate one `[serve.s3_ingress_containers]` CORS origin as an exact serialized web origin
+/// (`scheme://host[:port]`). The face compares it byte-for-byte against a browser's `Origin` header,
+/// which is always lower-case scheme + host with no path, so anything else would either never match or
+/// (for `null`/wildcards) match too much. Rules: `http`/`https` only; no surrounding whitespace; a
+/// non-empty lower-case host with no wildcard, userinfo, path, query, fragment, or trailing slash; an
+/// optional numeric port `1..=65535`; and never the opaque `null` origin.
+pub fn validate_cors_origin(origin: &str) -> Result<(), &'static str> {
+    if origin != origin.trim() {
+        return Err("a `cors_allowed_origins` entry has leading/trailing whitespace");
+    }
+    if origin.eq_ignore_ascii_case("null") {
+        return Err(
+            "`cors_allowed_origins` must never be `null` (an opaque origin any sandboxed \
+                    document can present)",
+        );
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Err("a `cors_allowed_origins` entry is not a `scheme://host[:port]` origin");
+    };
+    if scheme != "https" && scheme != "http" {
+        return Err("a `cors_allowed_origins` entry must use `https` or `http` (lower-case)");
+    }
+    if rest.contains(['/', '?', '#', '@']) {
+        return Err(
+            "a `cors_allowed_origins` entry must not carry a path, trailing slash, query, \
+                    fragment, or userinfo",
+        );
+    }
+    if rest.contains('*') {
+        return Err("a `cors_allowed_origins` entry must not contain a wildcard");
+    }
+    // Split an optional port (bracketed IPv6 literals keep their inner colons).
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((h, tail)) => (h, tail.strip_prefix(':')),
+            None => return Err("a `cors_allowed_origins` entry has an unterminated IPv6 literal"),
+        }
+    } else {
+        match rest.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("a `cors_allowed_origins` entry has an empty host");
+    }
+    if host.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err(
+            "a `cors_allowed_origins` entry must use a lower-case host (browsers send the \
+                    `Origin` host lower-cased, so an upper-case entry would never match)",
+        );
+    }
+    if let Some(p) = port
+        && !matches!(p.parse::<u32>(), Ok(n) if (1..=65535).contains(&n))
+    {
+        return Err("a `cors_allowed_origins` entry has an invalid port (must be 1-65535)");
+    }
+    Ok(())
+}
+
 /// `[serve.control_listen]` — WHERE the opt-in dedicated control-surface listener binds. A tagged enum
 /// (RON: `control_listen: Tcp("10.0.0.2:9000")` or `control_listen: Unix(path: "/run/boatramp/api.sock")`).
 /// Setting EITHER variant serves the whole control surface — `/api`, the embedded console, and `/mcp` —
@@ -3391,12 +3484,16 @@ pub enum ControlListen {
     Tcp(SocketAddr),
     /// Serve the control surface (`/api` + console + `/mcp`) on a unix-domain socket (local-only,
     /// PLAINTEXT; the filesystem permissions are the access gate). REMOVED from the public listener. The
-    /// containing directory must already exist (the node does not create it). (A browser cannot reach a
-    /// console over a unix socket — use the `Tcp` variant for a browsable split console.)
+    /// containing directory must already exist (the node does not create it), be owned by root or the
+    /// node's user, and not be group/other-writable without the sticky bit — the directory's
+    /// permissions are the portable gate (BSD/macOS do not enforce socket-file modes on connect). (A
+    /// browser cannot reach a console over a unix socket — use the `Tcp` variant for a browsable split
+    /// console.)
     Unix {
         /// Absolute path of the socket file to bind. A relative or blank path is refused at config load.
-        /// A pre-existing SOCKET at this path is unlinked (stale from a prior run); a pre-existing
-        /// NON-socket (regular file/dir) is NEVER unlinked — the node fails closed instead.
+        /// A pre-existing SOCKET is probed: a LIVE one (another instance) is refused, only a DEAD one is
+        /// replaced. The socket is staged in a private dir and renamed in with its final mode. A
+        /// pre-existing NON-socket (regular file/dir) is NEVER unlinked — the node fails closed instead.
         path: PathBuf,
         /// Socket file mode, as an OCTAL STRING (e.g. `"0600"`, `"0660"`). Default `0600` (owner-only)
         /// when absent — see [`DEFAULT_CONTROL_SOCKET_MODE`]. This is the access gate: set it (with
@@ -7248,6 +7345,67 @@ mod tests {
             err.is_err(),
             "unknown s3_ingress_containers field must be rejected"
         );
+    }
+
+    /// L3: a `/` in an identity term (policy-key collision), surrounding whitespace, and any CORS origin
+    /// that is not an exact lower-case `scheme://host[:port]` are refused at load; good origins pass.
+    #[test]
+    fn s3_ingress_containers_rejects_key_collisions_and_bad_origins() {
+        let parse = |project: &str, site: &str, container: &str, origin: &str| {
+            ServerConfig::parse(&format!(
+                r#"( serve: ( s3_ingress_containers: [
+                    ( project: "{project}", site: "{site}", container: "{container}",
+                      cors_allowed_origins: [ "{origin}" ] ) ] ) )"#
+            ))
+        };
+        let ok = "https://app.example.com";
+        // Identity: `/` (the policy-key separator) and surrounding whitespace are refused.
+        for (p, s, c) in [
+            ("a/b", "main", "photos"),
+            ("blog", "ma/in", "photos"),
+            ("blog", "main", "pho/tos"),
+            (" blog", "main", "photos"),
+            ("blog", "main ", "photos"),
+        ] {
+            let err = parse(p, s, c, ok).expect_err(&format!("{p}/{s}/{c} must be refused"));
+            assert!(
+                matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+                "{err:?}"
+            );
+        }
+        // Origins that are not an exact serialized origin are refused.
+        for bad in [
+            "null",
+            "NULL",
+            "https://*.example.com",
+            "https://app.example.com/",
+            "https://app.example.com/path",
+            "https://App.Example.com",
+            "ftp://app.example.com",
+            "app.example.com",
+            " https://app.example.com",
+            "https://user@app.example.com",
+            "https://app.example.com:0",
+            "https://app.example.com:99999",
+            "https://",
+        ] {
+            let err = parse("blog", "main", "photos", bad)
+                .expect_err(&format!("origin {bad:?} must be refused"));
+            assert!(
+                matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+                "{bad:?}: {err:?}"
+            );
+        }
+        // Good origins pass.
+        for good in [
+            "https://app.example.com",
+            "http://localhost:3000",
+            "https://[::1]:8443",
+            "http://127.0.0.1:5173",
+        ] {
+            parse("blog", "main", "photos", good)
+                .unwrap_or_else(|e| panic!("origin {good:?} should be accepted: {e}"));
+        }
     }
 
     #[test]

@@ -85,43 +85,82 @@ embedded web console, and the in-serve `/mcp` endpoint — on a **separate liste
 instead of merged with the public vhosts. By default the control surface is merged
 onto the public `addr` listener (token-gated, same transport). Set `control_listen`
 and the control surface is **served only on the dedicated listener** and **removed
-from the public one** (a request to `/api/...`, `/mcp`, or the console path on the
-public listener matches no route and falls through to host routing → 404/vhost —
-removed, not a filtered 403). The public listener keeps serving the vhosts/sites,
-`/healthz`, `/readyz`, `/_deploy` previews, and webhooks; both listeners keep their
-own `/healthz` + `/readyz`.
+from the public one**. On the public listener, `/api`, `/api/*`, `/mcp`, `/mcp/*`
+and the console path (+ its subpaths) answer a fixed terminal **`404`** — they are
+never handed to host routing, so a stale client that still sends its bearer token,
+PoP proof, bootstrap secret, or join token to the old base URL can never reach a
+tenant handler, a default site, or a proxied upstream. The public listener keeps
+serving the vhosts/sites, `/healthz`, `/readyz`, `/_deploy` previews, webhooks, and
+`/.well-known/boatramp-bootstrap-identity`. The dedicated listener serves the
+control surface plus its own `/healthz`, `/readyz`, and
+`/.well-known/boatramp-bootstrap-identity` (so `boatramp cluster join` and the
+`auth` pin fetch work against a split seed — they read it from the same base URL as
+`/api`).
 
 Two variants:
 
 - **`Tcp(<addr>)`** — serve the control surface on a separate address. The dedicated
   listener uses the **same transport** as the public one: TLS with the node's
-  certificate when the node serves TLS, plaintext otherwise. The address must differ
-  from `addr` (refused at load). One application: bind it to a **private / mesh IP**
-  so the control surface is reachable only from the mesh while the public gateway
-  keeps serving `:443`.
+  certificate when the node serves TLS, plaintext otherwise (a **non-loopback
+  plaintext** control listener logs a startup **warning** — bearer tokens would cross
+  the network in clear text). One application: bind it to a **private / mesh IP** so
+  the control surface is reachable only from the mesh while the public gateway keeps
+  serving `:443`.
 - **`Unix(path: <path>, …)`** — serve the control surface on a local **unix-domain
-  socket** (always **plaintext**; the socket's **filesystem permissions are the
-  access gate**) for a co-located admin sidecar/CLI. The default mode is **`0600`**
-  (owner-only); widen it (with `group`) only as far as a local sidecar needs, e.g.
-  `0660`. The socket's directory must already exist; a stale socket is reused
-  (unlinked + rebound), but a pre-existing **non-socket** at the path is never
-  clobbered. **Console caveat:** a browser cannot reach a console served over a unix
-  socket, so with a `Unix` listener the console is effectively not browser-reachable
-  (an accepted consequence — use the `Tcp` variant if you want a browsable console on
-  the split listener). The console simply follows the control surface to the listener.
+  socket** (always **plaintext**) for a co-located admin sidecar/CLI. The default
+  mode is **`0600`** (owner-only); widen it (with `group`) only as far as a local
+  sidecar needs, e.g. `0660` (a mode with *other* bits logs a warning). **The parent
+  directory's permissions are the portable access gate**: some platforms (BSD/macOS)
+  do not enforce the socket file's own mode on `connect()`, so put the socket in a
+  directory only the intended principals can traverse. The node therefore requires
+  the parent directory to exist, be owned by root or the node's user, and not be
+  group/other-writable unless it has the sticky bit. The socket is bound inside a
+  private `0700` staging directory, given its group and mode there, and atomically
+  `rename()`d into place, so it never appears at `path` with a looser mode (even under
+  a permissive umask). A pre-existing socket is probed first: if another instance is
+  **live** on it (a second instance / blue-green peer) the node refuses to start;
+  only a **dead** socket is replaced. A pre-existing **non-socket** is never touched.
+  On shutdown the node removes the path only if it is still *its* socket. The control
+  router reports the listener as plaintext, so with `require_channel_bound_tokens`
+  holder-bound (channel-bound) tokens are **refused over the socket** — there is no
+  TLS client key to bind. **Console caveat:** a browser cannot reach a console served
+  over a unix socket, so with a `Unix` listener the console is effectively not
+  browser-reachable (use `Tcp` for a browsable console on the split listener).
 
-**Fail-closed:** if the dedicated listener cannot bind (address in use, missing
-socket directory, chmod/chown failure, unknown `group`), the node **refuses to
-serve** — a configured split that can't bind never silently falls back to merging
-the control surface onto the public listener. File-only (no flat-env encoding — an
-enum has no sensible flat env form), like [`dns_providers`](#servedns_providers).
+**Fail-closed:** if the dedicated listener cannot bind (address in use, missing or
+unsafe socket directory, a live socket at the path, chmod/chown failure, unknown
+`group`), the node **refuses to serve** — a configured split that can't bind never
+silently falls back to merging the control surface onto the public listener. The
+control listener is supervised: if it exits while the node is serving, the node
+fails; on shutdown both listeners drain (one shared drain-aware shutdown) before
+the store is closed.
+
+**Checks at startup** (against the *resolved* addresses, so a `--addr` /
+`BOATRAMP_ADDR` override is covered):
+
+- A `Tcp` control address must not collide with the public `addr`, the S3-ingress
+  face (`s3_ingress_addr`), the HTTP→HTTPS redirect (`http_redirect_addr`), the
+  cluster mesh (`cluster.listen`), or any `[serve.listeners]` bind. A wildcard
+  (`0.0.0.0` / `[::]`) overlaps every specific IP on the same port. (Config load
+  also refuses a `Tcp` address literally equal to `addr`.)
+- With control-plane **auth disabled**, the unauthenticated-bind guard applies where
+  the control surface actually lives: a non-loopback `Tcp` control address is refused
+  (whatever `addr` is), and a `Unix` socket mode with any group/other bit is refused
+  — unless the posture sets `allow_unauthenticated_public_bind` (the `dev` profile).
+
+File-only (no flat-env encoding — an enum has no sensible flat env form), like
+[`dns_providers`](#servedns_providers).
+
+> **Recovery mode** (`serve` after a fatal control-plane KV open) is a separate,
+> minimal diagnostic listener: it always binds the public `addr` and serves
+> `GET /api/kv-status` there, regardless of `control_listen`.
 
 | Variant | Field | Type | Default | Description |
 | --- | --- | --- | --- | --- |
-| `Tcp` | (addr) | socket address | — | Dedicated TCP bind for the control surface (e.g. a mesh IP). Must differ from `addr`. Same transport as the public listener. |
-| `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist. |
-| `Unix` | `mode` | octal string | `"0600"` | Socket file mode (the access gate), as an **octal string** — e.g. `"0600"` (owner-only) or `"0660"` (owner+group). Validated `<= 0o777` at load. |
-| `Unix` | `group` | string | — | Group to `chown` the socket to (pairs with a group-readable `mode`). Absent ⇒ the creating-process group. |
+| `Tcp` | (addr) | socket address | — | Dedicated TCP bind for the control surface (e.g. a mesh IP). Must not collide with any other listener. Same transport as the public listener. |
+| `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist, be owned by root or the node's user, and not be group/other-writable without the sticky bit. Keep the full path short (unix socket paths are limited to ~104 bytes). |
+| `Unix` | `mode` | octal string | `"0600"` | Socket file mode, as an **octal string** — e.g. `"0600"` (owner-only) or `"0660"` (owner+group). Validated `<= 0o777` at load. Group/other bits are refused when auth is disabled. |
+| `Unix` | `group` | string | — | Group to set on the socket (pairs with a group-readable `mode`). Absent ⇒ the creating-process group. |
 
 ```ron
 // (a) separate address (here a mesh IP) — control surface off the public :443,
@@ -136,7 +175,7 @@ serve: (
 serve: (
     addr: "0.0.0.0:443",
     control_listen: Unix(
-        path: "/run/boatramp/api.sock",
+        path: "/run/boatramp/api.sock", // /run/boatramp: root/node-owned, not world-writable
         mode: "0660",            // owner+group rw (octal string; default "0600")
         group: "boatramp-admin", // a local admin sidecar's group
     ),
@@ -324,17 +363,23 @@ a list-of-struct has no flat-env encoding. This block does **not** apply to a
 browser talks to the real store, so you set the **bucket's own** CORS.
 
 Validated at config load (fail-closed, boot-LOUD): `project`/`site`/`container`
-are all required; a `cors_allowed_origins` member equal to `"*"` is **refused**
-(the face must never echo a wildcard `Origin` on this credentialed write
-endpoint — it only ever echoes an exact listed origin); and a duplicate
-`(project, site, container)` triple is refused (ambiguous).
+are all required and may not contain `/` (the policy-key separator) or surrounding
+whitespace; a duplicate `(project, site, container)` triple is refused (ambiguous);
+and each `cors_allowed_origins` member must be an **exact serialized origin** —
+`https://` or `http://`, a lower-case host, an optional port `1-65535`, and no path,
+trailing slash, query, userinfo, or wildcard. `"*"`, `"null"`, and wildcard hosts
+are **refused** (the face must never echo a wildcard or opaque `Origin` on this
+credentialed write endpoint — it only ever echoes an exact listed origin). The face
+echoes an allowed origin on the preflight **and** on every actual response
+(success and error), with `Vary: Origin` and `Access-Control-Expose-Headers: ETag,
+x-amz-version-id`; see [CORS (browser uploads)](../how-to/blob-ingress.md#cors-browser-uploads).
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `project` | string | — | The policy's project — the first term of the `(project, site, container)` scope triple. **Required.** |
 | `site` | string | — | The policy's site — the second term of the scope triple. **Required.** |
 | `container` | string | — | The policy's container — the third term of the scope triple. **Required.** |
-| `cors_allowed_origins` | list | `[]` | The exact origins the CORS preflight/actual-request may echo. **Never `*`** (refused at load) and an arbitrary `Origin` is never reflected. Empty ⇒ same-origin only (no cross-origin browser PUT). |
+| `cors_allowed_origins` | list | `[]` | The exact origins (`scheme://host[:port]`, lower-case, no path) the CORS preflight and actual responses may echo. **Never `*`, `null`, or a wildcard** (refused at load) and an arbitrary `Origin` is never reflected. Empty ⇒ same-origin only (no cross-origin browser PUT). |
 | `max_object_bytes` | int | global | Per-container object-size ceiling (bytes). Absent ⇒ the global default. |
 | `max_concurrent_uploads` | int | global | Cap on simultaneously-open multipart uploads for this container. Absent ⇒ the global default. |
 | `staging_gc_ttl_secs` | int | global | Staging-GC TTL (seconds) for this container's incomplete multipart uploads. Absent ⇒ the global default. |

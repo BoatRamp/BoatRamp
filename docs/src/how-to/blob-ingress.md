@@ -373,13 +373,43 @@ serve: (
 )
 ```
 
+What the face sends for an allowed origin:
+
+- **Preflight (`OPTIONS`)** — `Access-Control-Allow-Origin: <origin>`,
+  `Access-Control-Allow-Methods: PUT, POST, DELETE, HEAD` (a preflight for any other
+  method is refused), `Access-Control-Allow-Headers` echoing the requested headers
+  that are acceptable — the SigV4 set, `content-type`/`content-length`/`content-md5`,
+  and any `x-amz-*` / `amz-sdk-*` header the AWS JS SDK sends (e.g.
+  `amz-sdk-invocation-id`, `amz-sdk-request`, `x-amz-user-agent`,
+  `x-amz-checksum-*`) — and `Access-Control-Max-Age: 600`.
+- **Every actual response** (PutObject, UploadPart, Create/Complete/Abort multipart,
+  HeadObject, **and error responses**) — `Access-Control-Allow-Origin: <origin>`,
+  `Vary: Origin`, and `Access-Control-Expose-Headers: ETag, x-amz-version-id` (the SDK
+  must read each part's `ETag` to complete a multipart upload).
+
+A disallowed or absent `Origin` gets no CORS headers at all.
+
 The preflight arrives **before** auth (a browser preflight carries no credential),
 so the face unions the allow-lists of every policy for that **container name** when
 deciding whether to echo the origin; the caps are applied on the authenticated
-write. Validated fail-closed at config load: identity is required, a `"*"` origin
-is refused, and a duplicate `(project, site, container)` triple is refused. See
+write. Validated fail-closed at config load: identity is required and may not
+contain `/` or surrounding whitespace; a duplicate `(project, site, container)`
+triple is refused; and each origin must be an **exact serialized origin** —
+`https://` or `http://`, a lower-case host, an optional port, and **no** path,
+trailing slash, query, userinfo, or wildcard (`"*"`, `"null"`, and
+`"https://*.example.com"` are all refused). See
 [`serve.s3_ingress_containers`](../reference/boatramp-cfg.md#serves3_ingress_containers)
 in the config reference.
+
+> **Note — the preflight union crosses tenants.** Because the unauthenticated
+> preflight is keyed by container **name**, an origin allowed for
+> `(project A, site, photos)` also passes the *preflight* for a same-named `photos`
+> container in project B. This is accepted: the allow-lists are operator-configured
+> (not tenant-controlled), the preflight grants no access by itself, and every
+> actual request is still SigV4-authenticated against a credential scoped to one
+> `(project, site, container)` — the browser holds no ambient credential the face
+> would honour. If that bleed matters for your deployment, give containers distinct
+> names across projects.
 
 On a **cloud** target you instead set the **bucket's own** CORS (the browser talks
 to the real store, not the local face; the mint/CLI warns when a cloud target lacks
