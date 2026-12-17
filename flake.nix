@@ -3160,6 +3160,9 @@
                     "ORM TENANT-OR-SESSION DISJUNCT OK [mysql]",
                     "ORM JSONB LITERAL OK [postgres]",
                     "ORM UPSERT GUARD OK [postgres]",
+                    "ORM UPSERT GUARD OK [mysql]",
+                    "ORM UPSERT/RETURNING DIALECT OK [postgres]",
+                    "ORM UPSERT/RETURNING DIALECT OK [mysql]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [postgres]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [mysql]",
                 ], "orm-tenancy")

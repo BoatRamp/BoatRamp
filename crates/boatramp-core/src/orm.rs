@@ -1674,6 +1674,14 @@ impl Delete {
 /// Why compilation failed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum OrmError {
+    /// A construct the target SQL dialect cannot express (e.g. `RETURNING` on MySQL). Refused at
+    /// compile time — never silently dropped or rendered into SQL the engine would reject.
+    #[error("{feature} is not supported on the {dialect:?} dialect: {hint}")]
+    DialectUnsupported {
+        feature: &'static str,
+        dialect: Dialect,
+        hint: &'static str,
+    },
     /// An identifier was not a plain `[A-Za-z_][A-Za-z0-9_]*` (optionally `table.column`) name.
     #[error("invalid identifier: {0:?}")]
     InvalidIdentifier(String),
@@ -1844,21 +1852,47 @@ fn same_col(a: &str, b: &str) -> bool {
     base(a) == base(b)
 }
 
-/// Accumulates the parameter list and mints `?N` placeholders in order.
+/// Accumulates the parameter list and mints `?N` placeholders in order. Also carries the one piece
+/// of render CONTEXT a sub-expression can't see from its own shape: whether it sits in a MySQL
+/// `ON DUPLICATE KEY UPDATE` value, where the proposed row's `excluded.<col>` (the Postgres/SQLite
+/// pseudo-relation the ORM exposes) must render as MySQL's `VALUES(<col>)`.
 #[derive(Default)]
-struct Params(Vec<SqlValue>);
+struct Params(Vec<SqlValue>, bool);
 
 impl Params {
     fn bind(&mut self, v: SqlValue) -> String {
         self.0.push(v);
         format!("?{}", self.0.len())
     }
+
+    /// Render `f` with `excluded.<col>` lowered to MySQL `VALUES(<col>)` (restored afterwards, on
+    /// error too).
+    fn with_mysql_excluded<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.1, true);
+        let out = f(self);
+        self.1 = prev;
+        out
+    }
 }
+
+/// The ORM's name for the proposed (would-be-inserted) row inside an upsert's update arm — the
+/// Postgres/SQLite `excluded` pseudo-relation.
+const EXCLUDED: &str = "excluded";
 
 /// Render a scalar expression, binding any literals.
 fn render_expr(e: &Expr, params: &mut Params, dialect: Dialect) -> Result<String, OrmError> {
     Ok(match e {
-        Expr::Column(name) => ident(name)?.to_string(),
+        Expr::Column(name) => {
+            let name = ident(name)?;
+            match name.split_once('.') {
+                // Inside a MySQL `ON DUPLICATE KEY UPDATE` value: the proposed row is `VALUES(col)`
+                // (MySQL + MariaDB portable; MySQL has no `excluded` relation).
+                Some((rel, col)) if params.1 && rel.eq_ignore_ascii_case(EXCLUDED) => {
+                    format!("VALUES({col})")
+                }
+                _ => name.to_string(),
+            }
+        }
         Expr::Value(v) => params.bind(v.clone()),
         Expr::Star => {
             return Err(OrmError::BadExpr(
@@ -2248,7 +2282,11 @@ fn render_select_items(
     Ok(parts?.join(", "))
 }
 
-/// Render a `RETURNING` clause, if any.
+/// Render a `RETURNING` clause, if any. MySQL has no `RETURNING` (on any statement), so a write
+/// carrying one is REFUSED there with a typed [`OrmError::DialectUnsupported`] — never silently
+/// dropped (the caller would then read back nothing and misbehave quietly). Emulating it (e.g.
+/// `LAST_INSERT_ID()`) would only cover a single-row auto-increment INSERT returning its key, so the
+/// honest contract is: re-read with a SELECT.
 fn render_returning(
     items: &[SelectItem],
     params: &mut Params,
@@ -2256,6 +2294,12 @@ fn render_returning(
 ) -> Result<String, OrmError> {
     if items.is_empty() {
         Ok(String::new())
+    } else if dialect == Dialect::Mysql {
+        Err(OrmError::DialectUnsupported {
+            feature: "RETURNING",
+            dialect,
+            hint: "MySQL has no RETURNING clause; re-read the written row(s) with a SELECT",
+        })
     } else {
         Ok(format!(
             " RETURNING {}",
@@ -2564,14 +2608,14 @@ impl Insert {
     }
 }
 
-/// Render an `ON CONFLICT (...) DO NOTHING|UPDATE SET ...` clause (empty when `None`). The
-/// DO UPDATE assignments bind params, so it takes the shared [`Params`].
+/// Render an upsert clause (empty when `None`): `ON CONFLICT (...) DO NOTHING|UPDATE SET ...` on
+/// Postgres/SQLite, `ON DUPLICATE KEY UPDATE ...` on MySQL (see [`render_duplicate_key_update`]). The
+/// update assignments bind params, so it takes the shared [`Params`].
 ///
-/// Under a tenant scope with a stampable value (own/null — `all` bounds nothing), the DO UPDATE is
+/// Under a tenant scope with a stampable value (own/null — `all` bounds nothing), the update is
 /// **bounded to the tenant's own rows** so a guest upsert can't overwrite another tenant's row via
 /// a conflict on a non-tenant-partitioned key, and any assignment targeting the scope column is
-/// **dropped** so the tenant of an existing row is never reassigned. MySQL's `ON DUPLICATE KEY
-/// UPDATE` can't carry that bound, so a scoped upsert on MySQL is refused (fail-closed).
+/// **dropped** so the tenant of an existing row is never reassigned.
 fn render_conflict(
     conflict: Option<&OnConflict>,
     table: &str,
@@ -2590,22 +2634,22 @@ fn render_conflict(
     // The resolved write stamp `(column, value)` that must bound the upsert (own/session/null →
     // a predicate; `all` / no-scope → `None`, nothing to guard).
     let guard = stamp;
-    let do_nothing = || format!(" ON CONFLICT ({}) DO NOTHING", conflict_cols.join(", "));
-    if oc.update.is_empty() {
-        return Ok(do_nothing());
-    }
-    if guard.is_some() && matches!(dialect, Dialect::Mysql) {
-        return Err(OrmError::BadExpr(
-            "a tenant-scoped upsert (ON CONFLICT DO UPDATE) is unsupported on MySQL \
-             (ON DUPLICATE KEY UPDATE cannot be bounded to the tenant's rows)",
-        ));
-    }
     // Drop any assignment to the stamped (tenant/session) column: a guest upsert never reassigns an
     // existing row's owning axis. If that leaves nothing to update, degrade to DO NOTHING.
-    let sets = oc
+    let kept: Vec<&Assignment> = oc
         .update
         .iter()
         .filter(|a| guard.is_none_or(|(col, _)| !same_col(&a.column, col)))
+        .collect();
+    if dialect == Dialect::Mysql {
+        return render_duplicate_key_update(table, &conflict_cols, &kept, guard, params);
+    }
+    let do_nothing = || format!(" ON CONFLICT ({}) DO NOTHING", conflict_cols.join(", "));
+    if kept.is_empty() {
+        return Ok(do_nothing());
+    }
+    let sets = kept
+        .iter()
         .map(|a| {
             let c = ident(&a.column)?;
             Ok::<String, OrmError>(format!("{c} = {}", render_expr(&a.value, params, dialect)?))
@@ -2620,33 +2664,109 @@ fn render_conflict(
         sets.join(", ")
     );
     if let Some((col, value)) = guard {
-        ident(col)?;
         // Bound the DO UPDATE to the actor's own partition (Postgres/SQLite support a trailing
         // WHERE), keyed on the stamped column — `= value`, or `IS NULL` for the null baseline.
-        // **Qualify with the target table** (`<table>.<col>`): inside `DO UPDATE` the target table
-        // and the `excluded` pseudo-relation both expose the tenant column, so a bare `<col>` is
-        // ambiguous on Postgres (`column reference "<col>" is ambiguous`) and the whole upsert fails.
-        // `excluded` is never the guard's subject — the guard bounds the row being *updated* — so
-        // target-qualifying is always correct. (The target table is `ident`-validated by the caller.)
-        let col_expr = Expr::Column(format!("{table}.{col}"));
-        let pred = if matches!(value, SqlValue::Null) {
-            Predicate::Null {
-                expr: col_expr,
-                negated: false,
-            }
-        } else {
-            Predicate::Cmp {
-                left: col_expr,
-                op: CmpOp::Eq,
-                right: Expr::Value(value.clone()),
-            }
-        };
         clause.push_str(&format!(
             " WHERE {}",
-            render_pred(&pred, params, false, dialect)?
+            render_pred(
+                &upsert_guard_pred(table, col, value)?,
+                params,
+                false,
+                dialect
+            )?
         ));
     }
     Ok(clause)
+}
+
+/// The predicate bounding an upsert's update arm to the actor's own partition: `<table>.<col> = v`,
+/// or `<table>.<col> IS NULL` for the null baseline. **Qualified with the target table**: inside
+/// Postgres `DO UPDATE` the target table and the `excluded` pseudo-relation both expose the tenant
+/// column, so a bare `<col>` is ambiguous (`column reference "<col>" is ambiguous`) and the whole
+/// upsert fails. `excluded` is never the guard's subject — the guard bounds the row being *updated*
+/// (the EXISTING row) — so target-qualifying is always correct, on MySQL too (where a bare column in
+/// `ON DUPLICATE KEY UPDATE` also means the existing row). The target table is `ident`-validated by
+/// the caller.
+fn upsert_guard_pred(table: &str, col: &str, value: &SqlValue) -> Result<Predicate, OrmError> {
+    ident(col)?;
+    let col_expr = Expr::Column(format!("{table}.{col}"));
+    Ok(if matches!(value, SqlValue::Null) {
+        Predicate::Null {
+            expr: col_expr,
+            negated: false,
+        }
+    } else {
+        Predicate::Cmp {
+            left: col_expr,
+            op: CmpOp::Eq,
+            right: Expr::Value(value.clone()),
+        }
+    })
+}
+
+/// The MySQL upsert: `ON DUPLICATE KEY UPDATE …` (MySQL has no `ON CONFLICT`).
+///
+/// - **Proposed row.** The ORM's `excluded.<col>` renders as `VALUES(<col>)` — the form both MySQL
+///   (all 8.0.x; deprecated-but-supported since 8.0.20) and MariaDB accept, for `VALUES` AND
+///   `INSERT … SELECT` sources alike (the 8.0.19+ `AS new` row alias works on neither MariaDB nor an
+///   `INSERT … SELECT`).
+/// - **DO NOTHING** (no assignments, or only the dropped owning-axis one) renders as a no-op
+///   self-assignment of the first conflict column (`ON DUPLICATE KEY UPDATE id = t.id`) — NOT
+///   `INSERT IGNORE`, which would also downgrade unrelated errors (NOT NULL, FK, truncation, a
+///   CHECK) to warnings and silently skip the row.
+/// - **Tenant bound.** `ON DUPLICATE KEY UPDATE` takes no `WHERE`, so under a stampable scope each
+///   assignment is guarded in-line: `col = IF(<table>.<tenant> = ?, <new>, <table>.col)` — a conflict on
+///   another tenant's row keeps every column unchanged (a no-op, exactly like the Postgres
+///   `DO UPDATE … WHERE` skipping it). The guard reads only the owning-axis column, which no
+///   assignment may touch (dropped above), so MySQL's left-to-right assignment evaluation can't flip
+///   it mid-row.
+///
+/// Note MySQL fires `ON DUPLICATE KEY` on a conflict with ANY unique key (it can't target the named
+/// conflict columns); the guard keeps that broader match from ever writing a foreign row.
+fn render_duplicate_key_update(
+    table: &str,
+    conflict_cols: &[String],
+    kept: &[&Assignment],
+    guard: Option<(&str, &SqlValue)>,
+    params: &mut Params,
+) -> Result<String, OrmError> {
+    let dialect = Dialect::Mysql;
+    // The EXISTING row's value of `c`, target-qualified: in an `INSERT … SELECT` a bare column on the
+    // right of `ON DUPLICATE KEY UPDATE` is ambiguous with the source's same-named column.
+    let existing = |c: &str| {
+        if c.contains('.') {
+            c.to_string()
+        } else {
+            format!("{table}.{c}")
+        }
+    };
+    if kept.is_empty() {
+        let c = conflict_cols.first().ok_or(OrmError::Empty(
+            "upsert has no conflict columns (DO NOTHING needs one for the MySQL no-op update)",
+        ))?;
+        return Ok(format!(" ON DUPLICATE KEY UPDATE {c} = {}", existing(c)));
+    }
+    let mut sets = Vec::with_capacity(kept.len());
+    for a in kept {
+        let c = ident(&a.column)?;
+        // Textual order == bind order: the guard (when present) renders before the new value.
+        let g = guard
+            .map(|(col, value)| {
+                render_pred(
+                    &upsert_guard_pred(table, col, value)?,
+                    params,
+                    false,
+                    dialect,
+                )
+            })
+            .transpose()?;
+        let v = params.with_mysql_excluded(|p| render_expr(&a.value, p, dialect))?;
+        sets.push(match g {
+            Some(g) => format!("{c} = IF({g}, {v}, {})", existing(c)),
+            None => format!("{c} = {v}"),
+        });
+    }
+    Ok(format!(" ON DUPLICATE KEY UPDATE {}", sets.join(", ")))
 }
 
 impl Update {
@@ -3778,11 +3898,168 @@ mod tests {
             vec![t("k"), t("OWN"), SqlValue::Integer(999), t("OWN")]
         );
         assert!(!params.contains(&t("VICTIM")));
-        // The same scoped upsert is refused on MySQL (no bounded DO UPDATE).
-        assert!(matches!(
-            ins.compile(Dialect::Mysql),
-            Err(OrmError::BadExpr(_))
+        // The same scoped upsert on MySQL: `ON DUPLICATE KEY UPDATE` (no WHERE) bounded IN-LINE —
+        // each assignment keeps the existing value unless the conflicting row is OWN's; the
+        // respelled TENANT_ID reassignment is still dropped and VICTIM never binds.
+        let (sql, params) = ins.compile(Dialect::Mysql).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO orders (id, tenant_id) VALUES (?1, ?2) \
+             ON DUPLICATE KEY UPDATE total = IF(orders.tenant_id = ?3, ?4, orders.total)"
+        );
+        assert_eq!(
+            params,
+            vec![t("k"), t("OWN"), t("OWN"), SqlValue::Integer(999)]
+        );
+        assert!(!params.contains(&t("VICTIM")));
+    }
+
+    /// BUG (MySQL upsert/RETURNING): the compiler rendered Postgres-only `ON CONFLICT … DO
+    /// UPDATE/NOTHING` and `RETURNING` for the MySQL dialect — SQL MySQL rejects. MySQL now gets
+    /// `ON DUPLICATE KEY UPDATE` (proposed row = `VALUES(col)`), DO NOTHING = a no-op self-assignment
+    /// (never `INSERT IGNORE`), and `RETURNING` is refused with a typed error. Postgres/SQLite output
+    /// is byte-for-byte unchanged. (Executed against a REAL MySQL in
+    /// `boatramp-storage/tests/orm_tenant_isolation_sqlx_live.rs`.)
+    #[test]
+    fn mysql_upsert_and_returning_render_valid_mysql() {
+        let ins = |update: Vec<Assignment>, returning: Vec<SelectItem>| Insert {
+            table: "kv".into(),
+            rows: vec![RowValues {
+                cells: vec![
+                    Assignment {
+                        column: "k".into(),
+                        value: Expr::val(SqlValue::Text("a".into())),
+                    },
+                    Assignment {
+                        column: "v".into(),
+                        value: Expr::val(SqlValue::Integer(1)),
+                    },
+                ],
+            }],
+            conflict: Some(OnConflict {
+                conflict_columns: vec!["k".into()],
+                update,
+            }),
+            scope: None,
+            returning,
+            from_select: None,
+        };
+        let do_update = vec![Assignment {
+            column: "v".into(),
+            // `v = kv.v + excluded.v` — both the existing row and the proposed row (qualified:
+            // a bare `v` is ambiguous on Postgres, and on MySQL under INSERT … SELECT).
+            value: Expr::Binary(
+                BinOp::Add,
+                Box::new(Expr::col("kv.v")),
+                Box::new(Expr::col("excluded.v")),
+            ),
+        }];
+
+        // DO UPDATE.
+        let (sql, params) = ins(do_update.clone(), vec![])
+            .compile(Dialect::Mysql)
+            .unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE v = (kv.v + VALUES(v))"
+        );
+        assert_eq!(params.len(), 2);
+        // Postgres/SQLite unchanged.
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                ins(do_update.clone(), vec![]).compile(d).unwrap().0,
+                "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = (kv.v + excluded.v)"
+            );
+        }
+        // `EXCLUDED.v` (any case) is the proposed row too.
+        let upper = vec![Assignment {
+            column: "v".into(),
+            value: Expr::col("EXCLUDED.v"),
+        }];
+        assert_eq!(
+            ins(upper, vec![]).compile(Dialect::Mysql).unwrap().0,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE v = VALUES(v)"
+        );
+
+        // DO NOTHING → a no-op self-assignment of the conflict column (not INSERT IGNORE).
+        let (sql, _) = ins(vec![], vec![]).compile(Dialect::Mysql).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE k = kv.k"
+        );
+        assert!(!sql.contains("IGNORE") && !sql.contains("ON CONFLICT"));
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                ins(vec![], vec![]).compile(d).unwrap().0,
+                "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO NOTHING"
+            );
+        }
+
+        // RETURNING on MySQL → a typed refusal (never silently dropped), for INSERT, UPDATE, DELETE.
+        let ret = vec![SelectItem {
+            expr: Expr::col("v"),
+            alias: None,
+        }];
+        let refused = |r: Result<Compiled, OrmError>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(OrmError::DialectUnsupported {
+                        feature: "RETURNING",
+                        dialect: Dialect::Mysql,
+                        ..
+                    })
+                ),
+                "{r:?}"
+            );
+        };
+        refused(ins(do_update.clone(), ret.clone()).compile(Dialect::Mysql));
+        let filter = Predicate::Cmp {
+            left: Expr::col("k"),
+            op: CmpOp::Eq,
+            right: Expr::val(SqlValue::Text("a".into())),
+        };
+        let upd = Update {
+            table: "kv".into(),
+            set: vec![Assignment {
+                column: "v".into(),
+                value: Expr::val(SqlValue::Integer(2)),
+            }],
+            filter: filter.clone(),
+            scope: None,
+            returning: ret.clone(),
+        };
+        refused(upd.compile(Dialect::Mysql));
+        let del = Delete {
+            table: "kv".into(),
+            filter,
+            scope: None,
+            returning: ret.clone(),
+        };
+        refused(del.compile(Dialect::Mysql));
+        // Postgres/SQLite still render RETURNING.
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert!(
+                ins(do_update.clone(), ret.clone())
+                    .compile(d)
+                    .unwrap()
+                    .0
+                    .ends_with(" RETURNING v")
+            );
+            assert!(upd.compile(d).unwrap().0.ends_with(" RETURNING v"));
+            assert!(del.compile(d).unwrap().0.ends_with(" RETURNING v"));
+        }
+
+        // INSERT … SELECT upsert on MySQL: `VALUES(col)` is valid there too.
+        let mut from_sel = ins(do_update, vec![]);
+        from_sel.from_select = Some((
+            vec!["k".into(), "v".into()],
+            Box::new(Select::from("staging")),
         ));
+        assert_eq!(
+            from_sel.compile(Dialect::Mysql).unwrap().0,
+            "INSERT INTO kv (k, v) SELECT * FROM staging ON DUPLICATE KEY UPDATE v = (kv.v + VALUES(v))"
+        );
     }
 
     // ---- #503: scoped writes to global tables (write-global + per-route allowlist) --------------

@@ -884,11 +884,14 @@ async fn run_session_disjunct_battery(
 /// bare, it is ambiguous inside `DO UPDATE` on Postgres (the target table and the `excluded`
 /// pseudo-relation both expose the column) and the whole upsert errors — which broke every
 /// tenant-scoped upsert on PG. SQLite tolerates the bare form, so this can ONLY be proven on a real
-/// Postgres engine. Postgres-only: a scoped upsert is refused at compile on MySQL (fail-closed,
-/// unit-tested), so there is nothing to execute there.
-#[cfg(feature = "sql-postgres")]
-async fn run_upsert_guard_battery(backend: Arc<dyn SqlBackend>, engine: &str) {
-    let dialect = Dialect::Postgres;
+/// Postgres engine.
+///
+/// **MySQL** runs the SAME two-tenant battery: there the upsert is `ON DUPLICATE KEY UPDATE` (MySQL
+/// has no `ON CONFLICT`), which takes no `WHERE`, so the host bounds each assignment in-line
+/// (`enabled = IF(module_config.tenant_id = ?, VALUES(enabled), enabled)`) — acme's conflict on
+/// globex's row must still be a no-op (zero foreign write), and its own key must still flip. Before
+/// the fix the compiler rendered Postgres-only `ON CONFLICT` for MySQL (or refused the scoped form).
+async fn run_upsert_guard_battery(backend: Arc<dyn SqlBackend>, dialect: Dialect, engine: &str) {
     // `module` is a shared (non-tenant) unique key: two tenants contend for the same key, so the
     // DO UPDATE guard is the ONLY thing keeping tenant A off tenant B's row.
     {
@@ -955,7 +958,7 @@ async fn run_upsert_guard_battery(backend: Arc<dyn SqlBackend>, engine: &str) {
         let mut tx = backend.begin().await.unwrap();
         tx.execute(&sql, &params)
             .await
-            .expect("scoped upsert must execute on Postgres (guard column must be qualified)");
+            .expect("scoped upsert must execute (PG: guard column qualified; MySQL: valid ON DUPLICATE KEY UPDATE)");
         let row = tx
             .query(
                 "SELECT tenant_id, enabled FROM module_config WHERE module = 'mod_shared'",
@@ -992,10 +995,342 @@ async fn run_upsert_guard_battery(backend: Arc<dyn SqlBackend>, engine: &str) {
         tx.commit().await.unwrap();
     }
 
+    // 3) Scoped DO NOTHING on globex's key: no insert, no clobber (MySQL: the no-op self-assignment).
+    {
+        let mut ins = Insert {
+            table: "module_config".into(),
+            rows: vec![RowValues {
+                cells: vec![
+                    Assignment {
+                        column: "module".into(),
+                        value: Expr::val(t("mod_shared")),
+                    },
+                    Assignment {
+                        column: "enabled".into(),
+                        value: Expr::val(t("zzz")),
+                    },
+                ],
+            }],
+            conflict: Some(boatramp_core::orm::OnConflict {
+                conflict_columns: vec!["module".into()],
+                update: vec![],
+            }),
+            scope: None,
+            returning: vec![],
+            from_select: None,
+        };
+        ins.force_scope(
+            Some(&scope(ScopeMode::Own, "acme")),
+            Some(&scope(ScopeMode::Own, "acme")),
+        )
+        .unwrap();
+        let (sql, params) = ins.compile(dialect).unwrap();
+        let mut tx = backend.begin().await.unwrap();
+        tx.execute(&sql, &params)
+            .await
+            .expect("scoped DO NOTHING must execute");
+        let row = tx
+            .query(
+                "SELECT tenant_id, enabled FROM module_config WHERE module = 'mod_shared'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (row.rows[0][0].clone(), row.rows[0][1].clone()),
+            (t("globex"), t("on")),
+            "[{engine}] acme's DO NOTHING on globex's key must leave globex's row untouched"
+        );
+        tx.commit().await.unwrap();
+    }
+
     println!(
-        "ORM UPSERT GUARD OK [{engine}]: a tenant-scoped ON CONFLICT DO UPDATE executes on Postgres \
-         (the own-guard column is target-qualified, not ambiguous); acme's upsert on a shared \
-         non-tenant key cannot clobber globex's row; acme's upsert on its own key flips on conflict"
+        "ORM UPSERT GUARD OK [{engine}]: a tenant-scoped upsert executes ({dialect:?}: PG ON CONFLICT \
+         with a target-qualified own-guard / MySQL ON DUPLICATE KEY UPDATE with an in-line IF \
+         own-guard); acme's upsert or DO NOTHING on a shared non-tenant key cannot clobber globex's \
+         row; acme's upsert on its own key flips on conflict"
+    );
+}
+
+/// The ORM's **unscoped upsert + RETURNING** surface on each real engine (the MySQL dialect bug):
+/// the compiler used to render Postgres-only `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for
+/// MySQL — statements MySQL rejects. Proves, by EXECUTING the compiled SQL:
+/// - DO UPDATE with the proposed row (`excluded.v` ⇒ MySQL `VALUES(v)`) accumulates on conflict;
+/// - DO NOTHING keeps the existing row and inserts a fresh one, yet (unlike `INSERT IGNORE`) does NOT
+///   swallow an unrelated error — a NULL into a NOT NULL column still fails;
+/// - an `INSERT … SELECT` upsert works;
+/// - `RETURNING` returns the written rows on Postgres and is REFUSED at compile on MySQL with the
+///   typed `DialectUnsupported` error (never silently dropped).
+async fn run_upsert_returning_battery(
+    backend: Arc<dyn SqlBackend>,
+    dialect: Dialect,
+    engine: &str,
+) {
+    use boatramp_core::orm::{BinOp, OnConflict, OrmError};
+    {
+        let mut tx = backend.begin().await.unwrap();
+        for ddl in [
+            "DROP TABLE IF EXISTS upsert_kv",
+            "DROP TABLE IF EXISTS upsert_staging",
+            "CREATE TABLE upsert_kv (k VARCHAR(64) PRIMARY KEY, v INTEGER NOT NULL, note VARCHAR(64) NOT NULL)",
+            "CREATE TABLE upsert_staging (k VARCHAR(64), v INTEGER, note VARCHAR(64))",
+        ] {
+            tx.execute(ddl, &[]).await.unwrap();
+        }
+        tx.execute(
+            "INSERT INTO upsert_kv (k, v, note) VALUES ('a', 1, 'orig')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO upsert_staging (k, v, note) VALUES ('a', 100, 'staged'), ('s', 7, 'staged')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let row = |k: &str, v: SqlValue, note: Option<&str>| RowValues {
+        cells: {
+            let mut c = vec![
+                Assignment {
+                    column: "k".into(),
+                    value: Expr::val(t(k)),
+                },
+                Assignment {
+                    column: "v".into(),
+                    value: Expr::val(v),
+                },
+            ];
+            if let Some(n) = note {
+                c.push(Assignment {
+                    column: "note".into(),
+                    value: Expr::val(t(n)),
+                });
+            }
+            c
+        },
+    };
+    let accumulate = vec![Assignment {
+        column: "v".into(),
+        value: Expr::Binary(
+            BinOp::Add,
+            // Target-qualified: a bare `v` is ambiguous on Postgres (target vs `excluded`) and on
+            // MySQL under INSERT … SELECT (target vs source).
+            Box::new(Expr::col("upsert_kv.v")),
+            Box::new(Expr::col("excluded.v")),
+        ),
+    }];
+    let upsert =
+        |rows: Vec<RowValues>, update: Vec<Assignment>, returning: Vec<SelectItem>| Insert {
+            table: "upsert_kv".into(),
+            rows,
+            conflict: Some(OnConflict {
+                conflict_columns: vec!["k".into()],
+                update,
+            }),
+            scope: None,
+            returning,
+            from_select: None,
+        };
+    let read = |k: &'static str| {
+        let backend = backend.clone();
+        async move {
+            let mut tx = backend.begin().await.unwrap();
+            let r = tx
+                .query("SELECT v, note FROM upsert_kv WHERE k = ?1", &[t(k)])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            r.rows.first().map(|r| (r[0].clone(), r[1].clone()))
+        }
+    };
+    let exec = |sql: String, params: Vec<SqlValue>| {
+        let backend = backend.clone();
+        async move {
+            let mut tx = backend.begin().await.unwrap();
+            let r = tx.execute(&sql, &params).await.map(|_| ());
+            if r.is_ok() {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+            r
+        }
+    };
+
+    // 1) DO UPDATE with the proposed row: a = 1 + 41 = 42 on conflict.
+    let (sql, params) = upsert(
+        vec![row("a", SqlValue::Integer(41), Some("new"))],
+        accumulate.clone(),
+        vec![],
+    )
+    .compile(dialect)
+    .unwrap();
+    assert!(
+        !sql.contains("ON CONFLICT") || dialect != Dialect::Mysql,
+        "[{engine}] {sql}"
+    );
+    exec(sql.clone(), params)
+        .await
+        .unwrap_or_else(|e| panic!("[{engine}] DO UPDATE upsert must execute: {e} -- {sql}"));
+    assert_eq!(
+        read("a").await,
+        Some((SqlValue::Integer(42), t("orig"))),
+        "[{engine}] DO UPDATE accumulated v with the proposed row; note untouched"
+    );
+
+    // 2) DO NOTHING: conflict keeps the existing row; a fresh key inserts.
+    let (sql, params) = upsert(
+        vec![
+            row("a", SqlValue::Integer(999), Some("dup")),
+            row("b", SqlValue::Integer(2), Some("fresh")),
+        ],
+        vec![],
+        vec![],
+    )
+    .compile(dialect)
+    .unwrap();
+    assert!(
+        !sql.contains("IGNORE"),
+        "[{engine}] never INSERT IGNORE: {sql}"
+    );
+    exec(sql.clone(), params)
+        .await
+        .unwrap_or_else(|e| panic!("[{engine}] DO NOTHING upsert must execute: {e} -- {sql}"));
+    assert_eq!(
+        read("a").await,
+        Some((SqlValue::Integer(42), t("orig"))),
+        "[{engine}] DO NOTHING kept a"
+    );
+    assert_eq!(
+        read("b").await,
+        Some((SqlValue::Integer(2), t("fresh"))),
+        "[{engine}] DO NOTHING inserted b"
+    );
+
+    // 2b) …but DO NOTHING must NOT swallow an unrelated error (what INSERT IGNORE would do): a NULL
+    //     into the NOT NULL `note` still fails, and nothing is written.
+    let (sql, params) = upsert(
+        vec![RowValues {
+            cells: vec![
+                Assignment {
+                    column: "k".into(),
+                    value: Expr::val(t("c")),
+                },
+                Assignment {
+                    column: "v".into(),
+                    value: Expr::val(SqlValue::Integer(3)),
+                },
+                Assignment {
+                    column: "note".into(),
+                    value: Expr::val(SqlValue::Null),
+                },
+            ],
+        }],
+        vec![],
+        vec![],
+    )
+    .compile(dialect)
+    .unwrap();
+    assert!(
+        exec(sql, params).await.is_err(),
+        "[{engine}] DO NOTHING must not swallow a NOT NULL violation"
+    );
+    assert_eq!(
+        read("c").await,
+        None,
+        "[{engine}] the failing row was not written"
+    );
+
+    // 3) INSERT … SELECT upsert: staged `a` accumulates (42 + 100), staged `s` inserts.
+    let mut from_sel = upsert(vec![], accumulate.clone(), vec![]);
+    from_sel.from_select = Some((
+        vec!["k".into(), "v".into(), "note".into()],
+        Box::new(Select::from("upsert_staging")),
+    ));
+    let (sql, params) = from_sel.compile(dialect).unwrap();
+    exec(sql.clone(), params)
+        .await
+        .unwrap_or_else(|e| panic!("[{engine}] INSERT…SELECT upsert must execute: {e} -- {sql}"));
+    assert_eq!(
+        read("a").await,
+        Some((SqlValue::Integer(142), t("orig"))),
+        "[{engine}] staged a accumulated"
+    );
+    assert_eq!(
+        read("s").await,
+        Some((SqlValue::Integer(7), t("staged"))),
+        "[{engine}] staged s inserted"
+    );
+
+    // 4) RETURNING: Postgres returns the written row; MySQL refuses at compile (typed), and nothing
+    //    is executed.
+    let ret_ins = upsert(
+        vec![row("r", SqlValue::Integer(5), Some("ret"))],
+        accumulate,
+        vec![item(Expr::col("k"))],
+    );
+    let filter = Predicate::Cmp {
+        left: Expr::col("k"),
+        op: CmpOp::Eq,
+        right: Expr::val(t("r")),
+    };
+    let ret_upd = Update {
+        table: "upsert_kv".into(),
+        set: vec![Assignment {
+            column: "note".into(),
+            value: Expr::val(t("upd")),
+        }],
+        filter: filter.clone(),
+        scope: None,
+        returning: vec![item(Expr::col("k"))],
+    };
+    let ret_del = Delete {
+        table: "upsert_kv".into(),
+        filter,
+        scope: None,
+        returning: vec![item(Expr::col("k"))],
+    };
+    if dialect == Dialect::Mysql {
+        for r in [
+            ret_ins.compile(dialect),
+            ret_upd.compile(dialect),
+            ret_del.compile(dialect),
+        ] {
+            assert!(
+                matches!(
+                    r,
+                    Err(OrmError::DialectUnsupported {
+                        feature: "RETURNING",
+                        ..
+                    })
+                ),
+                "[{engine}] RETURNING must be refused (typed), never dropped: {r:?}"
+            );
+        }
+    } else {
+        for (label, compiled) in [
+            ("insert", ret_ins.compile(dialect).unwrap()),
+            ("update", ret_upd.compile(dialect).unwrap()),
+            ("delete", ret_del.compile(dialect).unwrap()),
+        ] {
+            let mut tx = backend.begin().await.unwrap();
+            let got = run_query(&mut *tx, &compiled.0, &compiled.1).await;
+            tx.commit().await.unwrap();
+            assert_eq!(got, vec!["r".to_string()], "[{engine}] {label} RETURNING k");
+        }
+    }
+
+    println!(
+        "ORM UPSERT/RETURNING DIALECT OK [{engine}]: DO UPDATE (proposed row) / DO NOTHING (no \
+         error swallowing) / INSERT…SELECT upserts execute on the real engine; RETURNING {}",
+        if dialect == Dialect::Mysql {
+            "is refused at compile with a typed DialectUnsupported error"
+        } else {
+            "returns the written rows"
+        }
     );
 }
 
@@ -1291,7 +1626,8 @@ async fn postgres_orm_scope_isolates_on_a_real_engine() {
     run_pertable_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_session_disjunct_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_unscoped_write_battery(backend.clone(), Dialect::Postgres, "postgres").await;
-    run_upsert_guard_battery(backend.clone(), "postgres").await;
+    run_upsert_guard_battery(backend.clone(), Dialect::Postgres, "postgres").await;
+    run_upsert_returning_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_json_jsonb_battery(backend, "postgres").await;
 }
 
@@ -1306,5 +1642,7 @@ async fn mysql_orm_scope_isolates_on_a_real_engine() {
     run_battery(backend.clone(), Dialect::Mysql, "mysql").await;
     run_pertable_battery(backend.clone(), Dialect::Mysql, "mysql").await;
     run_session_disjunct_battery(backend.clone(), Dialect::Mysql, "mysql").await;
-    run_unscoped_write_battery(backend, Dialect::Mysql, "mysql").await;
+    run_unscoped_write_battery(backend.clone(), Dialect::Mysql, "mysql").await;
+    run_upsert_guard_battery(backend.clone(), Dialect::Mysql, "mysql").await;
+    run_upsert_returning_battery(backend, Dialect::Mysql, "mysql").await;
 }

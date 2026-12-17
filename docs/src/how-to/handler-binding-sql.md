@@ -287,7 +287,11 @@ you can mix the two freely, and `orm.open` on an ungranted name fails closed exa
 It covers the shapes an app realistically uses without dropping to raw SQL: `SELECT`, `INSERT`
 (multi-row), `UPDATE`, and `DELETE`; nested `AND`/`OR`/`NOT`, joins with aliases, aggregates with
 `GROUP BY`/`HAVING`, `BETWEEN`/`IN`/`LIKE`/`IS NULL`, `ORDER BY`, `LIMIT`/`OFFSET`; arithmetic + a
-portable function set; `RETURNING`; `ON CONFLICT` upserts; `UNION`; `CASE` (and a boolean/comparison
+portable function set; `RETURNING` (Postgres/SQLite — MySQL has none, so a write carrying it is
+refused with a typed error rather than silently dropped: re-read with a `SELECT`); `ON CONFLICT`
+upserts (on MySQL the host renders `ON DUPLICATE KEY UPDATE`, with `excluded.<col>` as `VALUES(<col>)`
+and `DO NOTHING` as a no-op update — note MySQL matches a conflict on *any* unique key, and a
+tenant-scoped upsert stays bounded to the tenant's own rows); `UNION`; `CASE` (and a boolean/comparison
 `ORDER BY` via `CASE`); `DISTINCT ON` (Postgres, fails closed elsewhere); JSON — static-key-path
 extract, a bound-key `->>`, and jsonb `||` merge; a narrow correlated roll-up
 (`related-aggregate`), a narrow scalar subquery, and an `IN`-subquery (all single-named-table,

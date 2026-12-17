@@ -22,6 +22,21 @@ versions.
   values the host attached over a typed, unforgeable request-extension channel
   (`HostAssertions`). The guest ABI is unchanged (still a plain request header).
 
+### Fixed
+
+- **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only
+  `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for the MySQL dialect, so every ORM upsert or
+  returning write against an external MySQL failed with a syntax error. MySQL now gets
+  `INSERT … ON DUPLICATE KEY UPDATE` (the proposed row `excluded.<col>` renders as `VALUES(<col>)` —
+  the MySQL-8.0 + MariaDB portable form, valid for `INSERT … SELECT` too); `DO NOTHING` renders as a
+  no-op self-assignment of the conflict column (never `INSERT IGNORE`, which would also swallow
+  NOT NULL / FK / truncation errors); a tenant-scoped upsert — previously refused on MySQL — is now
+  bounded in-line (`col = IF(<table>.<tenant> = ?, <new>, <table>.col)`), so a conflict on another
+  tenant's row is a no-op exactly like the Postgres `DO UPDATE … WHERE`. `RETURNING` on MySQL (which
+  has none) is refused at compile time with the new typed `OrmError::DialectUnsupported` instead of
+  emitting invalid SQL. Postgres/SQLite output is unchanged. (`OrmError` gains a variant — an
+  exhaustive `match` on it outside this workspace needs a new arm.)
+
 ## [0.77.3] — 2026-12-03
 
 ### Added
