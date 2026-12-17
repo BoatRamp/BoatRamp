@@ -681,14 +681,21 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 "config": serde_json::Value::Object(cfg),
                 "lifecycle": "independent",
             });
-            let f: StoredFunction = http
+            let resp = http
                 .put(format!("{server}/api/{seg}/{name}"))
                 .json(&body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            // A refusal (e.g. a capability the host does not implement) carries the host's own
+            // explanation: surface it instead of a bare HTTP status.
+            if resp.status().is_client_error() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(FunctionError::Client(client::ClientError::Refused(
+                    format!("deploy refused ({status}): {}", text.trim()),
+                )));
+            }
+            let f: StoredFunction = resp.error_for_status()?.json().await?;
             FunctionOutput::Deployed {
                 name: f.name,
                 runtime: f.config.runtime,
