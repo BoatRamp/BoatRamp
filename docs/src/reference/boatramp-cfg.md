@@ -119,7 +119,18 @@ Two variants:
   published at that resolved location. On macOS, where an extended ACL can grant
   access the mode bits don't show, any directory on that path whose ACL has an
   **allow** entry is refused (deny-only ACLs, like the default `everyone deny delete`
-  on a home directory, are fine), and an ACL that can't be read fails closed. The socket is bound inside a
+  on a home directory, are fine), and an ACL that can't be read fails closed.
+  **Inside a Linux user namespace** (a rootless container, a build sandbox) whose uid
+  map is incomplete, a directory owned by a host user that isn't mapped into the
+  namespace shows up as the kernel overflow uid (usually `65534`) — `/` owned by
+  host root, for instance. Such a directory is also accepted, *provided* it is not
+  group/other-writable (unless sticky) and the overflow uid is not itself a user
+  inside the namespace. The trade-off: from inside the namespace host root can't be
+  told apart from another host user, so the gate trusts any unmapped owner of a
+  non-writable directory (only that host principal could change it, which is outside
+  the namespace's own boundary). If you need the stricter guarantee, place the
+  socket under a directory owned by the node's own uid. Outside a user namespace the
+  rule stays strict: root or the node's uid only. The socket is bound inside a
   private `0700` staging directory, given its group and mode there, and atomically
   `rename()`d into place, so it never appears at `path` with a looser mode (even under
   a permissive umask). A pre-existing socket is probed first: if another instance is
