@@ -3059,15 +3059,17 @@ impl AuthSignerConfig {
 pub struct ServeConfig {
     /// Bind address (e.g. `0.0.0.0:8080`).
     pub addr: Option<SocketAddr>,
-    /// `[serve.control_listen]` — OPT-IN dedicated listener for the control-plane `/api` sub-router
-    /// (PLAN-control-listener). Absent (the default) ⇒ **byte-for-byte current behaviour**: `/api` is
-    /// merged onto the public `addr` listener (token-gated, same transport). When set, `/api` is
-    /// **REMOVED** from the public listener (a `/api/...` request there falls through to host routing
-    /// → 404/vhost, not a filtered 403) and served ONLY on this dedicated listener — a mesh/private TCP
-    /// address ([`ControlListen::Tcp`]) or a local unix-domain socket ([`ControlListen::Unix`]). The
-    /// node REFUSES to serve if this listener cannot bind (fail-closed: it never silently re-exposes
-    /// `/api` on the public edge). File-only (no flat-env encoding — an enum has no sensible flat env
-    /// form), mirroring `dns_providers`/`control_plane_tls`. See [`ControlListen`].
+    /// `[serve.control_listen]` — OPT-IN: serve the whole CONTROL SURFACE (the `/api` sub-router, the
+    /// embedded web console, and the in-serve `/mcp` endpoint) on a SEPARATE listener instead of merged
+    /// with the public vhosts (PLAN-control-listener). Absent (the default) ⇒ **byte-for-byte current
+    /// behaviour**: the control surface rides the public `addr` listener (token-gated, same transport).
+    /// When set, the control surface is **REMOVED** from the public listener (a `/api/...`, `/mcp`, or
+    /// console request there falls through to host routing → 404/vhost, not a filtered 403) and served
+    /// ONLY on this dedicated listener — a separate TCP address, e.g. a mesh/private IP
+    /// ([`ControlListen::Tcp`]), or a local unix-domain socket ([`ControlListen::Unix`]). The node
+    /// REFUSES to serve if this listener cannot bind (fail-closed; a configured split that can't bind
+    /// never silently falls back to merged). File-only (no flat-env encoding — an enum has no sensible
+    /// flat env form), mirroring `dns_providers`/`control_plane_tls`. See [`ControlListen`].
     #[serde(default)]
     pub control_listen: Option<ControlListen>,
     /// Data directory for filesystem backends.
@@ -3365,28 +3367,32 @@ pub fn parse_octal_mode(s: &str) -> Option<u32> {
     u32::from_str_radix(digits, 8).ok()
 }
 
-/// `[serve.control_listen]` — WHERE the opt-in dedicated control-plane `/api` listener binds. A tagged
-/// enum (RON: `control_listen: Tcp("10.0.0.2:9000")` or `control_listen: Unix(path: "/run/boatramp/api.sock")`).
-/// Setting EITHER variant removes `/api` from the public `addr` listener and serves it only here; the
+/// `[serve.control_listen]` — WHERE the opt-in dedicated control-surface listener binds. A tagged enum
+/// (RON: `control_listen: Tcp("10.0.0.2:9000")` or `control_listen: Unix(path: "/run/boatramp/api.sock")`).
+/// Setting EITHER variant serves the whole control surface — `/api`, the embedded console, and `/mcp` —
+/// ONLY here and removes it from the public `addr` listener (which keeps serving the public vhosts); the
 /// node fails closed (refuses to serve) if this listener cannot bind. File-only (no flat-env encoding).
 ///
-/// Two use-cases:
-/// - [`Tcp`](ControlListen::Tcp): bind `/api` to a SEPARATE address — typically a private/mesh IP — so
-///   the control plane is reachable only from the mesh while the public gateway keeps serving `:443`.
-///   Same transport as the public listener (TLS with the node cert if the node serves TLS, else plaintext).
-/// - [`Unix`](ControlListen::Unix): bind `/api` to a LOCAL unix-domain socket (always plaintext — the
-///   filesystem permissions are the access gate), for a co-located admin sidecar/CLI with no network
-///   exposure at all.
+/// Two variants:
+/// - [`Tcp`](ControlListen::Tcp): bind the control surface to a SEPARATE address. One application is a
+///   private/mesh IP so the control surface is reachable only from the mesh while the public gateway
+///   keeps serving `:443`. Same transport as the public listener (TLS with the node cert if the node
+///   serves TLS, else plaintext).
+/// - [`Unix`](ControlListen::Unix): bind the control surface to a LOCAL unix-domain socket (always
+///   plaintext — the filesystem permissions are the access gate), for a co-located admin sidecar/CLI.
+///   NOTE: a browser cannot reach a console over a unix socket, so the console is effectively not
+///   browser-reachable under a `Unix` listener (use `Tcp` for a browsable split console).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlListen {
-    /// Serve the control-plane `/api` on a dedicated TCP address (e.g. a mesh IP), REMOVED from the
-    /// public listener. Same transport as the public listener: TLS with the node cert if the node
-    /// serves TLS, plaintext otherwise. Must NOT equal `serve.addr` (the whole point is a different
-    /// listener) — an equal address is refused at config load (fail-closed, boot-LOUD).
+    /// Serve the control surface (`/api` + console + `/mcp`) on a dedicated TCP address (e.g. a mesh IP),
+    /// REMOVED from the public listener. Same transport as the public listener: TLS with the node cert
+    /// if the node serves TLS, plaintext otherwise. Must NOT equal `serve.addr` (the whole point is a
+    /// different listener) — an equal address is refused at config load (fail-closed, boot-LOUD).
     Tcp(SocketAddr),
-    /// Serve the control-plane `/api` on a unix-domain socket (local-only, PLAINTEXT; the filesystem
-    /// permissions are the access gate). REMOVED from the public listener. The containing directory
-    /// must already exist (the node does not create it).
+    /// Serve the control surface (`/api` + console + `/mcp`) on a unix-domain socket (local-only,
+    /// PLAINTEXT; the filesystem permissions are the access gate). REMOVED from the public listener. The
+    /// containing directory must already exist (the node does not create it). (A browser cannot reach a
+    /// console over a unix socket — use the `Tcp` variant for a browsable split console.)
     Unix {
         /// Absolute path of the socket file to bind. A relative or blank path is refused at config load.
         /// A pre-existing SOCKET at this path is unlinked (stale from a prior run); a pre-existing

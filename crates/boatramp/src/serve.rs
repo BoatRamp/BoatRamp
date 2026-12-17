@@ -2619,12 +2619,12 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     // it; the `Readiness` handle in `options` is already shared with the router's `/readyz`.
     options.drain_delay = resolve_drain_delay(&args, &serve_cfg);
 
-    // Opt-in dedicated control-plane `/api` listener (PLAN-control-listener). Translate the node-config
+    // Opt-in dedicated control-surface listener (PLAN-control-listener). Translate the node-config
     // `[serve.control_listen]` enum into the server-side `ControlListenTarget` carried on `options`, so
     // the ONE shared serve tail — BOTH the plaintext (`serve_with`) and TLS (`serve_router_over_tls`)
-    // paths, single-node AND cluster — serves `/api` on the dedicated listener and removes it from the
-    // public listener. Absent ⇒ `None` (merged onto the public listener, unchanged). The `Unix` mode
-    // string was validated as octal `<= 0o777` at config load; absent ⇒ the 0600 (owner-only) default.
+    // paths, single-node AND cluster — serves the control surface (`/api` + console + `/mcp`) on the
+    // dedicated listener and removes it from the public listener. Absent ⇒ `None` (merged onto the public
+    // listener, unchanged). The `Unix` mode string was validated octal `<= 0o777` at load; absent ⇒ 0600.
     options.control_listen = serve_cfg.control_listen.as_ref().map(|c| match c {
         crate::config::ControlListen::Tcp(addr) => boatramp_server::ControlListenTarget::Tcp(*addr),
         crate::config::ControlListen::Unix { path, mode, group } => {
@@ -5870,11 +5870,12 @@ async fn serve_router_over_tls(
     // SIGTERM flips `/readyz` to 503 and holds the listener(s) open until the LB withdraws this node.
     let readiness = options.readiness.clone();
     let drain_delay = options.drain_delay;
-    // Opt-in dedicated control-plane `/api` listener (PLAN-control-listener), taken out of `options`
-    // before the router is built. `None` ⇒ `/api` is merged onto the public TLS listener (today). `Some`
-    // ⇒ serve the PUBLIC (no-`/api`) router on `addr` and the standalone `/api` router on a SEPARATE
-    // listener with the SAME transport (TLS with this node's reloadable cert for a `Tcp` target; a `Unix`
-    // target is always plaintext, gated by the socket's filesystem permissions).
+    // Opt-in dedicated control-surface listener (PLAN-control-listener), taken out of `options` before
+    // the router is built. `None` ⇒ the control surface (`/api` + console + `/mcp`) is merged onto the
+    // public TLS listener (today). `Some` ⇒ serve the PUBLIC router (vhosts + health, no control surface)
+    // on `addr` and the control-surface router on a SEPARATE listener with the SAME transport (TLS with
+    // this node's reloadable cert for a `Tcp` target; a `Unix` target is always plaintext, gated by the
+    // socket's filesystem permissions).
     let control_listen = options.control_listen.take();
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
@@ -5887,9 +5888,9 @@ async fn serve_router_over_tls(
             let (public, control, fast) =
                 boatramp_server::router_with_fast_split(deploy, auth, handlers, options);
             // FAIL-CLOSED: bind the control listener NOW (before serving the public listener below); a
-            // bind/chmod/chown error propagates so the node refuses to serve rather than leaving `/api`
-            // silently merged on the public edge. A `Tcp` target shares this node's reloadable TLS cert;
-            // a `Unix` target ignores it (always plaintext).
+            // bind/chmod/chown error propagates so the node refuses to serve rather than leaving the
+            // control surface silently merged on the public edge. A `Tcp` target shares this node's
+            // reloadable TLS cert; a `Unix` target ignores it (always plaintext).
             boatramp_server::spawn_control_listener(
                 target,
                 control,

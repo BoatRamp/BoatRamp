@@ -113,25 +113,33 @@ security: (
 Each named profile is a set of overrides layered over the strict multi-tenant
 baseline.
 
-## Move the control plane off the public edge
+## Serve the control surface on a separate listener
 
-The control-plane `/api` is token-gated, but you can also keep it off the public
-listener entirely — reachable only from your mesh, or only from a local admin
-socket. Set [`[serve].control_listen`](../reference/boatramp-cfg.md#servecontrol_listen)
-and `/api` is **removed** from the public `addr` listener and served **only** on a
-dedicated one:
+The control surface — the `/api` sub-router, the embedded console, and the `/mcp`
+endpoint — rides the public `addr` listener by default. You can instead configure it
+to serve on a **separate listener**: set
+[`[serve].control_listen`](../reference/boatramp-cfg.md#servecontrol_listen) and the
+whole control surface is served **only** on a dedicated listener (a separate TCP
+address, or a local unix socket) and **removed** from the public one, which keeps
+serving the public vhosts.
 
 ```ron
-// bind /api to a private/mesh IP; public :443 keeps serving vhosts without /api
+// a separate address (here a mesh IP): control surface reachable only on the private
+// interface; the public :443 keeps serving vhosts without it
 serve: ( addr: "0.0.0.0:443", control_listen: Tcp("10.0.0.2:9000") )
 
-// or bind /api to a local unix socket (plaintext; fs-permissions are the gate)
+// or a local unix socket (plaintext; the socket's fs-permissions are the access gate)
 serve: ( addr: "0.0.0.0:443", control_listen: Unix(path: "/run/boatramp/api.sock", mode: "0660", group: "boatramp-admin") )
 ```
 
-A `/api/...` request on the public listener then falls through to host routing
-(404/vhost) — removed, not a filtered 403. This is **fail-closed**: if the
-dedicated listener can't bind, the node refuses to serve rather than silently
-re-exposing `/api` on the public edge. See the
+A request to `/api/...`, `/mcp`, or the console path on the public listener then
+falls through to host routing (404/vhost) — removed, not a filtered 403. This is
+**fail-closed**: if the dedicated listener can't bind, the node refuses to serve
+rather than silently falling back to merging the control surface onto the public
+listener. A common application is keeping the control surface off the public edge
+entirely — reachable only from a mesh IP, or only from a co-located admin socket —
+but the mechanism is a plain configurable split, not a fixed posture. (A browser
+cannot reach a console over a unix socket, so use the `Tcp` variant if you want a
+browsable console on the split listener.) See the
 [config reference](../reference/boatramp-cfg.md#servecontrol_listen) for the TLS
-transport, the socket permission model, and the console/`/mcp` interaction.
+transport and the socket permission model.

@@ -38,7 +38,7 @@ Top-level sections, all optional:
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `addr` | socket address | `127.0.0.1:8080` | Bind address. Env `BOATRAMP_ADDR`. |
-| `control_listen` | enum | — | Opt-in **dedicated listener for the control-plane `/api`** (a mesh TCP address or a local unix socket), **removed** from the public `addr` listener. Absent ⇒ `/api` stays on the public listener (unchanged). Fails closed if the dedicated listener can't bind. File-only. See [`serve.control_listen`](#servecontrol_listen). |
+| `control_listen` | enum | — | Opt-in: serve the whole **control surface** (`/api` + the console + `/mcp`) on a **separate listener** (a dedicated TCP address, e.g. a mesh IP, or a local unix socket) instead of merged with the public vhosts. Absent ⇒ the control surface stays on the public `addr` listener (unchanged). Fails closed if the dedicated listener can't bind. File-only. See [`serve.control_listen`](#servecontrol_listen). |
 | `data_dir` | path | `./data` | Root for the filesystem blob + KV backends. Env `BOATRAMP_DATA_DIR`. |
 | `auth_root_private_key` | `"<alg>:<hex>"` | — | Root signing key: this node verifies **and** mints tokens. Env `BOATRAMP_AUTH_ROOT_PRIVATE_KEY`. |
 | `auth_root_public_key` | `"<alg>:<hex>"` | — | Root verify key: this node verifies only, cannot mint. Env `BOATRAMP_AUTH_ROOT_PUBLIC_KEY`. |
@@ -80,52 +80,59 @@ Top-level sections, all optional:
 
 ### `serve.control_listen`
 
-Moves the **control-plane `/api`** off the public listener onto a **dedicated**
-one. By default `/api` is merged onto the public `addr` listener (token-gated, same
-transport). Set `control_listen` and `/api` is **removed from the public listener**
-(a `/api/...` request there matches no route and falls through to host routing →
-404/vhost — removed, not a filtered 403) and served **only** on the dedicated
-listener. Everything else on the public listener (vhost/site serving, `/healthz`,
-`/readyz`, `/_deploy` previews, webhooks, the embedded console, `/mcp`) is
-unchanged. Both listeners keep their own `/healthz` + `/readyz`.
+Optionally serves the whole **control surface** — the `/api` sub-router, the
+embedded web console, and the in-serve `/mcp` endpoint — on a **separate listener**
+instead of merged with the public vhosts. By default the control surface is merged
+onto the public `addr` listener (token-gated, same transport). Set `control_listen`
+and the control surface is **served only on the dedicated listener** and **removed
+from the public one** (a request to `/api/...`, `/mcp`, or the console path on the
+public listener matches no route and falls through to host routing → 404/vhost —
+removed, not a filtered 403). The public listener keeps serving the vhosts/sites,
+`/healthz`, `/readyz`, `/_deploy` previews, and webhooks; both listeners keep their
+own `/healthz` + `/readyz`.
 
-Two uses:
+Two variants:
 
-- **`Tcp(<addr>)`** — bind `/api` to a separate address, typically a **private /
-  mesh IP**, so the control plane is reachable only from the mesh while the public
-  gateway keeps serving `:443`. The dedicated listener uses the **same transport**
-  as the public one: TLS with the node's certificate when the node serves TLS,
-  plaintext otherwise. The address must differ from `addr` (refused at load).
-- **`Unix(path: <path>, …)`** — bind `/api` to a local **unix-domain socket**
-  (always **plaintext**; the socket's **filesystem permissions are the access
-  gate**) for a co-located admin sidecar/CLI with no network exposure at all. The
-  default mode is **`0600`** (owner-only); widen it (with `group`) only as far as a
-  local sidecar needs, e.g. `0660`. The socket's directory must already exist; a
-  stale socket is reused (unlinked + rebound), but a pre-existing **non-socket** at
-  the path is never clobbered.
+- **`Tcp(<addr>)`** — serve the control surface on a separate address. The dedicated
+  listener uses the **same transport** as the public one: TLS with the node's
+  certificate when the node serves TLS, plaintext otherwise. The address must differ
+  from `addr` (refused at load). One application: bind it to a **private / mesh IP**
+  so the control surface is reachable only from the mesh while the public gateway
+  keeps serving `:443`.
+- **`Unix(path: <path>, …)`** — serve the control surface on a local **unix-domain
+  socket** (always **plaintext**; the socket's **filesystem permissions are the
+  access gate**) for a co-located admin sidecar/CLI. The default mode is **`0600`**
+  (owner-only); widen it (with `group`) only as far as a local sidecar needs, e.g.
+  `0660`. The socket's directory must already exist; a stale socket is reused
+  (unlinked + rebound), but a pre-existing **non-socket** at the path is never
+  clobbered. **Console caveat:** a browser cannot reach a console served over a unix
+  socket, so with a `Unix` listener the console is effectively not browser-reachable
+  (an accepted consequence — use the `Tcp` variant if you want a browsable console on
+  the split listener). The console simply follows the control surface to the listener.
 
 **Fail-closed:** if the dedicated listener cannot bind (address in use, missing
 socket directory, chmod/chown failure, unknown `group`), the node **refuses to
-serve** — it never silently falls back to merging `/api` onto the public listener.
-This is the whole point: a misconfiguration can never re-expose the admin plane on
-the public edge. File-only (no flat-env encoding — an enum has no sensible flat env
-form), like [`dns_providers`](#servedns_providers).
+serve** — a configured split that can't bind never silently falls back to merging
+the control surface onto the public listener. File-only (no flat-env encoding — an
+enum has no sensible flat env form), like [`dns_providers`](#servedns_providers).
 
 | Variant | Field | Type | Default | Description |
 | --- | --- | --- | --- | --- |
-| `Tcp` | (addr) | socket address | — | Dedicated TCP bind for `/api` (e.g. a mesh IP). Must differ from `addr`. Same transport as the public listener. |
+| `Tcp` | (addr) | socket address | — | Dedicated TCP bind for the control surface (e.g. a mesh IP). Must differ from `addr`. Same transport as the public listener. |
 | `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist. |
 | `Unix` | `mode` | octal string | `"0600"` | Socket file mode (the access gate), as an **octal string** — e.g. `"0600"` (owner-only) or `"0660"` (owner+group). Validated `<= 0o777` at load. |
 | `Unix` | `group` | string | — | Group to `chown` the socket to (pairs with a group-readable `mode`). Absent ⇒ the creating-process group. |
 
 ```ron
-// (a) mesh IP — /api reachable only on the private interface; public :443 unchanged
+// (a) separate address (here a mesh IP) — control surface off the public :443,
+//     reachable only on the private interface; public vhosts unchanged
 serve: (
     addr: "0.0.0.0:443",
     control_listen: Tcp("10.0.0.2:9000"),
 )
 
-// (b) local admin socket — /api off the network entirely, fs-perms gated
+// (b) local admin socket — control surface off the network entirely, fs-perms gated
+//     (console not browser-reachable here; use Tcp for a browsable console)
 serve: (
     addr: "0.0.0.0:443",
     control_listen: Unix(
@@ -135,12 +142,6 @@ serve: (
     ),
 )
 ```
-
-> The embedded web console (if enabled) and `/mcp` stay on the public listener.
-> `/mcp` still reaches the full `/api` surface in-process (it is a separate
-> token-gated endpoint); the browser console's same-origin `/api` calls, however,
-> target the public listener — point the console at the control listener, or reach
-> `/api` directly there, when `control_listen` is set.
 
 ### `serve.signer`
 
