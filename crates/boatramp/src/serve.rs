@@ -2643,9 +2643,6 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     if let Some(rl_kv) = cluster_rate_limit_kv {
         options.cluster_rate_limit_kv = Some(rl_kv);
     }
-    // SIGHUP force-reloads the daemon config (the cluster ApplyObserver already handles replicated
-    // `daemon/*` writes; this is the manual override). Both paths set `options.daemon_runtime` above.
-    spawn_sighup_reload(kv.clone(), options.daemon_runtime.clone());
     // Control-plane auth. The only per-path difference is `shared_authz` (multi-writer single-node vs
     // `None` everywhere else), carried as a field.
     let auth = boatramp_node::auth::configure_auth(
@@ -2657,7 +2654,6 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
         shared_authz,
     )
     .await?;
-    configure_oidc(&args, &mut options).await?;
     // `[serve.control_listen]` serve-time validation (L5) against the RESOLVED addresses: `addr` here
     // is the flag/env/config-resolved public bind, which config-load validation cannot see. A dedicated
     // TCP control address must not collide (wildcard-aware) with any other listener this node binds.
@@ -2688,6 +2684,25 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
         &auth,
         &options.posture,
     )?;
+    // THE single fail-early point for `[serve.control_listen]`: BIND the dedicated control listener NOW
+    // — after the pure validation + auth guards above, and BEFORE any background work this tail starts
+    // (the SIGHUP reloader, the OIDC JWKS refresher, node assembly, `[serve.listeners]`, the HTTP→HTTPS
+    // redirect, the S3-ingress face, the ACME / ACME-DNS machinery the TLS variants start, the
+    // scheduler). A bind/chmod/chown failure therefore returns here with nothing to tear down, and the
+    // node never serves with the control surface silently re-merged onto the public edge. The bound
+    // listener rides `options.control_bound` down to whichever serve tail runs it (`serve_with` /
+    // `serve_router_over_tls`), which serves it without binding again.
+    if let Some(target) = options.control_listen.as_ref() {
+        let bound = boatramp_server::bind_control_listener(target)
+            .await
+            .map_err(|e| Error::Serve(e.into()))?;
+        options.control_bound = boatramp_server::PreboundControlListener::new(bound);
+    }
+    // SIGHUP force-reloads the daemon config (the cluster ApplyObserver already handles replicated
+    // `daemon/*` writes; this is the manual override). Both paths set `options.daemon_runtime` above.
+    spawn_sighup_reload(kv.clone(), options.daemon_runtime.clone());
+    // OIDC → token exchange verifier (starts its background JWKS refresher).
+    configure_oidc(&args, &mut options).await?;
     // Cluster mesh control hook (`POST /api/cluster/join` + `/rotate-key`): built from the
     // post-`configure_auth` root signer (`options.issuer`), so the cluster hands in a builder closure.
     if let Some(build_mesh_control) = mesh_control_builder {
@@ -5955,17 +5970,15 @@ async fn serve_router_over_tls(
     // this node's reloadable cert for a `Tcp` target; a `Unix` target is always plaintext, gated by the
     // socket's filesystem permissions).
     let control_listen = options.control_listen.take();
-    // FAIL-CLOSED + N1: BIND the dedicated control listener first — before the scheduler (or anything
-    // else) is spawned — so a bind/chmod/chown failure refuses to serve with nothing to quiesce, and the
-    // control surface is never silently re-merged onto the public edge.
-    let control_bound = match &control_listen {
-        Some(target) => Some(
-            boatramp_server::bind_control_listener(target)
-                .await
-                .map_err(|e| Error::Serve(e.into()))?,
-        ),
-        None => None,
-    };
+    // The dedicated control listener was BOUND by `serve_assembled` before ANY background work started
+    // (the single fail-early point); take it here. (An embedder that bound nothing gets a fresh bind —
+    // still before this tail spawns the scheduler — fail-closed.)
+    let control_bound = boatramp_server::take_or_bind_control_listener(
+        control_listen.as_ref(),
+        &options.control_bound,
+    )
+    .await
+    .map_err(|e| Error::Serve(e.into()))?;
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).

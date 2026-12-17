@@ -89,6 +89,9 @@ fn socket_dir_chain_is_private(dir: &std::path::Path) -> std::io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let canonical = std::fs::canonicalize(dir)?;
     for d in canonical.ancestors() {
+        // A macOS extended ACL can grant traversal the mode bits don't show: a checked component with
+        // a granting (or undeterminable) ACL fails the check closed.
+        boatramp_server::control_dir_acl_check(d)?;
         if std::fs::metadata(d)?.permissions().mode() & 0o011 == 0 {
             return Ok(true);
         }
@@ -295,6 +298,82 @@ mod tests {
         // A missing directory fails closed.
         let missing = unix_at(base.path().join("nope/api.sock"), 0o600);
         assert!(enforce_control_surface_bind(public, Some(&missing), &disabled, &strict).is_err());
+    }
+
+    /// Item 2 (macOS): with auth disabled, a socket directory that is "private" by its mode (0700) but
+    /// carries an extended ACL GRANTING access fails the traversal check (mode bits can't show the ACL);
+    /// a DENY-only ACL is fine. The ACL is set in-process (no `chmod +a` child process).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn item2_macos_granting_acl_defeats_a_private_mode() {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn acl_from_text(text: *const c_char) -> *mut c_void;
+            fn acl_set_link_np(path: *const c_char, ty: c_int, acl: *mut c_void) -> c_int;
+            fn acl_free(obj: *mut c_void) -> c_int;
+        }
+        // Returns false when the filesystem can't hold extended ACLs.
+        fn set_acl(path: &std::path::Path, text: &str) -> bool {
+            let p = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let t = CString::new(text).unwrap();
+            // SAFETY: valid C strings; the ACL handle is freed after use.
+            unsafe {
+                let acl = acl_from_text(t.as_ptr());
+                assert!(!acl.is_null(), "acl_from_text");
+                let rc = acl_set_link_np(p.as_ptr(), 0x100, acl);
+                acl_free(acl);
+                rc == 0
+            }
+        }
+        const EVERYONE: &str = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C";
+        let disabled = boatramp_server::Auth::disabled();
+        let strict = SecurityProfile::MultiTenant.preset();
+        let public = a("0.0.0.0:443");
+
+        let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        set_mode(base.path(), 0o755);
+        let granting = base.path().join("granting");
+        let deny_only = base.path().join("deny-only");
+        for d in [&granting, &deny_only] {
+            std::fs::create_dir(d).unwrap();
+            set_mode(d, 0o700);
+        }
+        if !(set_acl(
+            &granting,
+            &format!("!#acl 1\ngroup:{EVERYONE}:everyone:12:allow:read\n"),
+        ) && set_acl(
+            &deny_only,
+            &format!("!#acl 1\ngroup:{EVERYONE}:everyone:12:deny:delete\n"),
+        )) {
+            eprintln!(
+                "SKIP: no extended-ACL support here; the decision is unit-tested in boatramp-server \
+                 (acl_gate_decision_is_fail_closed)"
+            );
+            return;
+        }
+        assert!(
+            matches!(
+                enforce_control_surface_bind(
+                    public,
+                    Some(&unix_at(granting.join("api.sock"), 0o600)),
+                    &disabled,
+                    &strict
+                ),
+                Err(Error::UnauthenticatedControlSocketDir { .. })
+            ),
+            "a granting ACL must defeat the private 0700 mode"
+        );
+        assert!(
+            enforce_control_surface_bind(
+                public,
+                Some(&unix_at(deny_only.join("api.sock"), 0o600)),
+                &disabled,
+                &strict
+            )
+            .is_ok(),
+            "a deny-only ACL keeps the directory private"
+        );
     }
 
     /// L5: collisions are wildcard-aware and checked against every other listener.

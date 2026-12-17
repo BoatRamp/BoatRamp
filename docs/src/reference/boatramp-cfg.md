@@ -116,7 +116,10 @@ Two variants:
   the parent to its real (symlink-free) path and requires **every directory on that
   path**, from `/` down, to be owned by root or the node's user and not
   group/other-writable unless it has the sticky bit (like `/tmp`); the socket is then
-  published at that resolved location. The socket is bound inside a
+  published at that resolved location. On macOS, where an extended ACL can grant
+  access the mode bits don't show, any directory on that path whose ACL has an
+  **allow** entry is refused (deny-only ACLs, like the default `everyone deny delete`
+  on a home directory, are fine), and an ACL that can't be read fails closed. The socket is bound inside a
   private `0700` staging directory, given its group and mode there, and atomically
   `rename()`d into place, so it never appears at `path` with a looser mode (even under
   a permissive umask). A pre-existing socket is probed first: if another instance is
@@ -133,7 +136,10 @@ Two variants:
 unsafe socket directory, a live socket at the path, chmod/chown failure, unknown
 `group`), the node **refuses to serve** — a configured split that can't bind never
 silently falls back to merging the control surface onto the public listener. The
-control listener is bound before anything else is started. It is then supervised:
+control listener is bound right after the configuration and auth checks — before
+any background work starts (the SIGHUP reloader, the OIDC key refresher, node
+assembly, `[serve.listeners]`, the HTTP→HTTPS redirect, the S3-ingress face, ACME),
+so a bind failure stops startup with nothing to undo. It is then supervised:
 if it exits while the node is serving, the public listener is stopped and drained
 and the node fails; if the public listener ends on its own, the control listener is
 stopped and drained too; on a normal shutdown both drain (one shared drain-aware

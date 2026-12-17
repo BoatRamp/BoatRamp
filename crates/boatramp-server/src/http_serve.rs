@@ -500,6 +500,50 @@ pub enum BoundControlListener {
     Unix(BoundControlSocket),
 }
 
+/// A control listener bound EARLY by the serve entry point and handed down to whichever serve tail
+/// runs it, through [`ServerOptions::control_bound`](crate::ServerOptions::control_bound). Take-once
+/// (the first [`take`](Self::take) gets it); cheap to clone (clones share the slot), so it rides the
+/// `Clone` `ServerOptions` unchanged. Empty (the default) ⇒ the tail binds the target itself.
+#[derive(Clone, Default)]
+pub struct PreboundControlListener(Arc<std::sync::Mutex<Option<BoundControlListener>>>);
+
+impl PreboundControlListener {
+    /// Wrap an already-bound control listener for hand-off.
+    pub fn new(bound: BoundControlListener) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(bound))))
+    }
+
+    /// Take the bound listener (once); `None` if empty or already taken.
+    pub fn take(&self) -> Option<BoundControlListener> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl std::fmt::Debug for PreboundControlListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let held = self.0.lock().map(|s| s.is_some()).unwrap_or(false);
+        f.debug_struct("PreboundControlListener")
+            .field("held", &held)
+            .finish()
+    }
+}
+
+/// The control listener a serve tail should run for `target`: the one bound earlier by the serve
+/// entry point (taken from `prebound`), or — for an embedder that bound nothing — a fresh bind now
+/// (fail-closed). `target = None` ⇒ `None` (no split).
+pub async fn take_or_bind_control_listener(
+    target: Option<&ControlListenTarget>,
+    prebound: &PreboundControlListener,
+) -> std::io::Result<Option<BoundControlListener>> {
+    match target {
+        None => Ok(None),
+        Some(target) => match prebound.take() {
+            Some(bound) => Ok(Some(bound)),
+            None => Ok(Some(bind_control_listener(target).await?)),
+        },
+    }
+}
+
 /// Bind the control-surface listener described by `target`. **FAIL-CLOSED**: any error (address in
 /// use, unsafe/missing socket directory, live socket at the path, chmod/chown failure) is returned so
 /// the caller refuses to serve — the control surface is never silently re-merged onto the public edge.
@@ -977,6 +1021,8 @@ pub(crate) fn trusted_control_socket_dir(
                 ),
             ));
         }
+        // Mode bits don't show a macOS extended ACL that grants access; refuse such a component.
+        control_dir_acl_check(dir)?;
     }
     // Identity pin: open the (now symlink-free) parent WITHOUT following and compare its fstat identity
     // with the directory we just checked.
@@ -993,6 +1039,155 @@ pub(crate) fn trusted_control_socket_dir(
         )));
     }
     Ok(canonical)
+}
+
+/// The extended-ACL gate for one directory on the control socket's path: refuse a directory whose ACL
+/// GRANTS access to anyone (mode bits alone don't reveal it), and fail CLOSED if the ACL can't be
+/// determined.
+///
+/// - macOS: extended ACLs are separate from the mode bits, so the directory-chain gate and the
+///   auth-disabled traversal check would otherwise be blind to e.g. `everyone allow search`. Any ALLOW
+///   entry refuses; DENY-only ACLs (like the default `group:everyone deny delete` on a home directory)
+///   only remove rights and are accepted.
+/// - Linux: a POSIX ACL's grants are already reflected in the group mode bits (the ACL mask), which the
+///   chain gate checks, so there is nothing extra to probe.
+pub fn control_dir_acl_check(dir: &std::path::Path) -> std::io::Result<()> {
+    acl_gate(dir, extended_acl_grants_access(dir))
+}
+
+/// The ACL gate DECISION for one directory, given the probe result: no granting ACL ⇒ OK; a granting
+/// ACL ⇒ refuse; the probe failed ⇒ refuse (fail-closed — an undeterminable ACL is not trusted).
+pub(crate) fn acl_gate(
+    dir: &std::path::Path,
+    grants: std::io::Result<bool>,
+) -> std::io::Result<()> {
+    match grants {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "control socket directory {} carries an extended ACL that GRANTS access — mode bits \
+                 cannot gate it; remove the ACL (`chmod -N`) or use another directory",
+                dir.display()
+            ),
+        )),
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "could not determine the extended ACL of control socket directory {} ({e}) — \
+                 refusing (fail-closed)",
+                dir.display()
+            ),
+        )),
+    }
+}
+
+/// Whether `path` carries an extended ACL with any ALLOW entry (macOS). `Ok(false)` when it has no
+/// extended ACL or only DENY entries; an error (including an entry that can't be classified) when the
+/// ACL can't be determined.
+#[cfg(target_os = "macos")]
+pub fn extended_acl_grants_access(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    // SAFETY: `c` is a valid NUL-terminated path; a non-null result is owned and freed below.
+    let acl = unsafe { macos_acl::acl_get_link_np(c.as_ptr(), macos_acl::ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        // ENOENT from `acl_get_link_np` on an existing path means "no extended ACL".
+        return if err.raw_os_error() == Some(libc::ENOENT) && path.exists() {
+            Ok(false)
+        } else {
+            Err(err)
+        };
+    }
+    let mut verdict: std::io::Result<bool> = Ok(false);
+    let mut entry: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut which = macos_acl::ACL_FIRST_ENTRY;
+    // SAFETY: `acl` is a valid ACL handle; `entry`/`tag` are out-params written by libSystem.
+    while unsafe { macos_acl::acl_get_entry(acl, which, &mut entry) } == 0 {
+        which = macos_acl::ACL_NEXT_ENTRY;
+        let mut tag: std::ffi::c_int = 0;
+        if unsafe { macos_acl::acl_get_tag_type(entry, &mut tag) } != 0 {
+            verdict = Err(std::io::Error::last_os_error());
+            break;
+        }
+        match tag {
+            macos_acl::ACL_EXTENDED_ALLOW => {
+                verdict = Ok(true);
+                break;
+            }
+            macos_acl::ACL_EXTENDED_DENY => {}
+            other => {
+                verdict = Err(std::io::Error::other(format!(
+                    "unrecognised extended ACL entry tag {other}"
+                )));
+                break;
+            }
+        }
+    }
+    // SAFETY: `acl` came from `acl_get_link_np` and is freed exactly once.
+    unsafe { macos_acl::acl_free(acl) };
+    verdict
+}
+
+/// Non-macOS: no extended-ACL probe is needed (see [`control_dir_acl_check`]).
+#[cfg(not(target_os = "macos"))]
+pub fn extended_acl_grants_access(_path: &std::path::Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// The macOS (libSystem) extended-ACL API (`<sys/acl.h>`).
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::{c_char, c_int, c_void};
+
+    pub(super) const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    pub(super) const ACL_FIRST_ENTRY: c_int = 0;
+    pub(super) const ACL_NEXT_ENTRY: c_int = -1;
+    pub(super) const ACL_EXTENDED_ALLOW: c_int = 1;
+    pub(super) const ACL_EXTENDED_DENY: c_int = 2;
+
+    unsafe extern "C" {
+        pub(super) fn acl_get_link_np(path: *const c_char, ty: c_int) -> *mut c_void;
+        pub(super) fn acl_get_entry(
+            acl: *mut c_void,
+            entry_id: c_int,
+            entry: *mut *mut c_void,
+        ) -> c_int;
+        pub(super) fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        pub(super) fn acl_free(obj: *mut c_void) -> c_int;
+        #[cfg(test)]
+        pub(super) fn acl_from_text(text: *const c_char) -> *mut c_void;
+        #[cfg(test)]
+        pub(super) fn acl_set_link_np(path: *const c_char, ty: c_int, acl: *mut c_void) -> c_int;
+    }
+}
+
+/// Test support: set an extended ACL (in `acl_to_text` form) on `path` IN-PROCESS (no `chmod +a`
+/// subprocess — a child would inherit other tests' listening sockets; see the M1 test notes). `Ok(false)`
+/// if this filesystem doesn't support extended ACLs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_set_extended_acl(path: &std::path::Path, text: &str) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let t = std::ffi::CString::new(text).unwrap();
+    // SAFETY: valid C strings; the ACL handle is freed after use.
+    let acl = unsafe { macos_acl::acl_from_text(t.as_ptr()) };
+    if acl.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = unsafe { macos_acl::acl_set_link_np(p.as_ptr(), macos_acl::ACL_TYPE_EXTENDED, acl) };
+    let err = std::io::Error::last_os_error();
+    unsafe { macos_acl::acl_free(acl) };
+    if rc == 0 {
+        Ok(true)
+    } else if err.raw_os_error() == Some(libc::ENOTSUP) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
 }
 
 /// Look up a group's numeric gid by name (startup-only; fail-closed if the group does not exist).
@@ -1552,6 +1747,121 @@ mod control_unix_tests {
             "expected an address-in-use refusal, got: {err}"
         );
         drop(taken);
+    }
+
+    /// Item 1 (single fail-early point): the serve tails (`serve_with`, `serve_router_over_tls`) get their
+    /// control listener from `take_or_bind_control_listener`, which must hand back the listener the entry
+    /// point bound EARLIER rather than binding the target again (a re-bind would fail "address in use",
+    /// since the pre-bound listener holds the address). With nothing pre-bound (an embedder), it binds.
+    /// (Deliberately not driven through the real serve loop: that installs process-wide SIGINT/SIGTERM
+    /// handlers, which would change how the whole test binary reacts to cancellation.)
+    #[tokio::test]
+    async fn serve_tails_take_the_prebound_control_listener_instead_of_rebinding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = crate::ControlListenTarget::Tcp(addr);
+        let prebound =
+            crate::PreboundControlListener::new(super::BoundControlListener::Tcp(listener));
+        match super::take_or_bind_control_listener(Some(&target), &prebound).await {
+            Ok(Some(super::BoundControlListener::Tcp(l))) => {
+                assert_eq!(
+                    l.local_addr().unwrap(),
+                    addr,
+                    "the pre-bound listener is reused"
+                );
+            }
+            Ok(_) => panic!("expected the pre-bound TCP listener"),
+            Err(e) => panic!("must not re-bind the pre-bound address: {e}"),
+        }
+        // Nothing pre-bound ⇒ bind now (an embedder calling `serve_with` directly).
+        let fresh = crate::ControlListenTarget::Tcp("127.0.0.1:0".parse().unwrap());
+        let empty = crate::PreboundControlListener::default();
+        assert!(matches!(
+            super::take_or_bind_control_listener(Some(&fresh), &empty).await,
+            Ok(Some(super::BoundControlListener::Tcp(_)))
+        ));
+        // No split ⇒ nothing.
+        assert!(
+            super::take_or_bind_control_listener(None, &empty)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The take-once hand-off: the first `take` gets the listener; clones share the slot.
+    #[tokio::test]
+    async fn prebound_control_listener_is_take_once() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prebound = crate::PreboundControlListener::new(super::BoundControlListener::Tcp(l));
+        let clone = prebound.clone();
+        assert!(clone.take().is_some());
+        assert!(prebound.take().is_none(), "a clone shares the one slot");
+        assert!(crate::PreboundControlListener::default().take().is_none());
+    }
+
+    /// Item 2: the ACL gate decision — no granting ACL passes; a granting ACL is refused; an
+    /// undeterminable ACL is refused (fail-closed).
+    #[test]
+    fn acl_gate_decision_is_fail_closed() {
+        let dir = std::path::Path::new("/some/dir");
+        assert!(super::acl_gate(dir, Ok(false)).is_ok());
+        let e = super::acl_gate(dir, Ok(true)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("ACL"), "{e}");
+        let e = super::acl_gate(dir, Err(std::io::Error::other("probe failed"))).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("fail-closed"), "{e}");
+    }
+
+    /// Item 2 (macOS): a directory on the socket path whose extended ACL GRANTS access is refused by the
+    /// chain gate even though its mode is a private 0700; a DENY-only ACL (like the default one on a
+    /// home directory) is accepted. The ACLs are set IN-PROCESS (no `chmod +a` child).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_granting_acl_on_the_chain_is_refused_deny_only_is_accepted() {
+        const EVERYONE: &str = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C";
+        let dir = private_dir();
+        let plain = dir.path().join("plain");
+        let granting = dir.path().join("granting");
+        let deny_only = dir.path().join("deny-only");
+        for d in [&plain, &granting, &deny_only] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let set_grant = super::test_set_extended_acl(
+            &granting,
+            &format!("!#acl 1\ngroup:{EVERYONE}:everyone:12:allow:read\n"),
+        )
+        .expect("set a granting ACL");
+        let set_deny = super::test_set_extended_acl(
+            &deny_only,
+            &format!("!#acl 1\ngroup:{EVERYONE}:everyone:12:deny:delete\n"),
+        )
+        .expect("set a deny-only ACL");
+        if !(set_grant && set_deny) {
+            eprintln!(
+                "SKIP: this filesystem does not support extended ACLs; the decision function is \
+                 covered by acl_gate_decision_is_fail_closed"
+            );
+            return;
+        }
+        assert!(!super::extended_acl_grants_access(&plain).unwrap());
+        assert!(super::extended_acl_grants_access(&granting).unwrap());
+        assert!(!super::extended_acl_grants_access(&deny_only).unwrap());
+
+        let err = bind_control_unix(&granting.join("api.sock"), 0o600, None)
+            .await
+            .err()
+            .expect("a granting ACL on the chain must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
+        assert!(err.to_string().contains("ACL"), "{err}");
+        bind_control_unix(&deny_only.join("api.sock"), 0o600, None)
+            .await
+            .expect("a deny-only ACL is accepted");
+        bind_control_unix(&plain.join("api.sock"), 0o600, None)
+            .await
+            .expect("no ACL is accepted");
     }
 
     /// M2: the control listener's own drain deadline is STRICTLY inside the public serve path's outer

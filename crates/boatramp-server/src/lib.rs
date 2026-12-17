@@ -291,13 +291,15 @@ mod splice;
 // connection through boatramp-http's own h1+h2 stack (replaced hyper/axum_server).
 mod http_serve;
 pub use http_serve::{
-    BoundControlListener, ControlListenTarget, ControlListenerTask, ReloadableTls, ServeInput,
-    alpn_h1_h2, bind_control_listener, run_with_control_listener, serve_bound_control_listener,
-    serve_plaintext, serve_plaintext_listener, serve_router_conn, serve_tls, serve_tls_listener,
-    shutdown_when_any, shutdown_when_fired, spawn_control_listener,
+    BoundControlListener, ControlListenTarget, ControlListenerTask, PreboundControlListener,
+    ReloadableTls, ServeInput, alpn_h1_h2, bind_control_listener, run_with_control_listener,
+    serve_bound_control_listener, serve_plaintext, serve_plaintext_listener, serve_router_conn,
+    serve_tls, serve_tls_listener, shutdown_when_any, shutdown_when_fired, spawn_control_listener,
+    take_or_bind_control_listener,
 };
 #[cfg(unix)]
 pub use http_serve::{BoundControlSocket, bind_control_unix, serve_plaintext_unix};
+pub use http_serve::{control_dir_acl_check, extended_acl_grants_access};
 // Only the `handlers`-gated websocket-upgrade path in the serve pipeline uses it.
 #[cfg(feature = "handlers")]
 pub(crate) use proxy::is_upgrade_request;
@@ -3277,6 +3279,11 @@ pub struct ServerOptions {
     /// bind, so the control surface is never silently re-exposed on the public edge. `serve` sets it
     /// from `[serve.control_listen]`.
     pub control_listen: Option<ControlListenTarget>,
+    /// The control listener for [`control_listen`](Self::control_listen), ALREADY BOUND by the serve
+    /// entry point (`boatramp serve` binds it before starting any background work, so a bind failure
+    /// returns with nothing to tear down). Empty (the default — e.g. an embedder calling
+    /// [`serve_with`] directly) ⇒ the serve tail binds it itself, still before spawning anything.
+    pub control_bound: PreboundControlListener,
 }
 
 /// Backend + derived-coordination description for `GET /api/kv-status` (kv-sql WS4, Architect C7).
@@ -3871,15 +3878,14 @@ pub async fn serve_with(
     // onto this public listener (today's behaviour). `Some` ⇒ the PUBLIC router (vhosts + health, no
     // control surface) is served here and the control-surface router on a SEPARATE listener — this is
     // the `--tls off` plaintext path, so the control listener is plaintext too (a UDS uses its
-    // filesystem permissions as the gate). FAIL-CLOSED + N1: the control listener is BOUND HERE, before
-    // the scheduler, the gateway prober, or anything else is spawned — a bind/chmod/chown failure
-    // returns with nothing to quiesce, and the public listener is never served with the control surface
-    // silently re-merged onto it.
+    // filesystem permissions as the gate). FAIL-CLOSED + N1: the control listener is taken from
+    // `options.control_bound` (bound earlier by the serve entry point) or, for an embedder that bound
+    // nothing, BOUND HERE — either way before the scheduler, the gateway prober, or anything else is
+    // spawned — so a bind/chmod/chown failure returns with nothing to quiesce, and the public listener
+    // is never served with the control surface silently re-merged onto it.
     let control_listen = options.control_listen.take();
-    let control_bound = match &control_listen {
-        Some(target) => Some(bind_control_listener(target).await?),
-        None => None,
-    };
+    let control_bound =
+        take_or_bind_control_listener(control_listen.as_ref(), &options.control_bound).await?;
     tracing::info!(%addr, auth = !auth.is_disabled(), "boatramp server listening");
     // The splice fast-path, the router, and the console must all read ONE daemon-config runtime (the
     // console mount + `default_site` are live values): materialise it now if the embedder did not
