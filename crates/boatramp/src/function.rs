@@ -41,6 +41,10 @@ pub enum FunctionError {
     /// `function init` target directory already exists.
     #[error("{0} already exists")]
     AlreadyExists(std::path::PathBuf),
+    /// The `@boatramp/sdk` JS/TS build (bundle → completeness check → derived world →
+    /// componentize → `requires` stamp) refused the project; the message says why.
+    #[error("{0}")]
+    JsBuild(String),
     /// `function build` (the language's componentize invocation) failed.
     #[error("build failed (Rust: wasm32-wasip2 target; JS: node/npx; Python: uv/componentize-py)")]
     BuildFailed,
