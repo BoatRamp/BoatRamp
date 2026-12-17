@@ -1,0 +1,121 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": "lines",
+          "expr": 3
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "order_lines.order_id"
+        },
+        {
+          "column": "orders.id"
+        },
+        {
+          "related-aggregate": {
+            "agg": "count",
+            "arg": null,
+            "filter": 0,
+            "table": "order_lines"
+          }
+        },
+        {
+          "column": "order_lines.order_id"
+        },
+        {
+          "column": "orders.id"
+        },
+        {
+          "related-aggregate": {
+            "agg": "count",
+            "arg": null,
+            "filter": 1,
+            "table": "order_lines"
+          }
+        },
+        {
+          "literal": {
+            "integer": 0
+          }
+        }
+      ],
+      "filter": 2,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 1,
+            "op": "eq",
+            "right": 2
+          }
+        },
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        },
+        {
+          "compare": {
+            "left": 6,
+            "op": "gt",
+            "right": 7
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").columns([col(\"id\")]).column_as(related_count(\"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))), \"lines\").filter(related_count(\"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))).gt(0))",
+  "description": "a correlated roll-up in a column and a filter — needs orm-subquery",
+  "name": "select_related_count",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT id, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) > ?1"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT id, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) > ?1"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT id, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) > ?1"
+    }
+  }
+}

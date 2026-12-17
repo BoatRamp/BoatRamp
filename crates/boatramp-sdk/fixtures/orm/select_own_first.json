@@ -1,0 +1,138 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        },
+        {
+          "alias": "own",
+          "expr": 2
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "key"
+        },
+        {
+          "column": "value"
+        },
+        "is-own",
+        "is-own"
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 3
+        }
+      ],
+      "preds": [],
+      "scope": null,
+      "table": "settings",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"settings\").columns([col(\"key\"), col(\"value\")]).column_as(is_own(), \"own\").own_first()",
+  "description": "base-vs-override read: own-tenant rows first — needs orm-own-pref; compiled under an own-or-null scope",
+  "name": "select_own_first",
+  "scope": {
+    "column": "tenant_id",
+    "mode": "own-or-null",
+    "tenant": "acme"
+  },
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value, (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?1 THEN ?2 ELSE ?3 END) AS own FROM settings WHERE tenant_id = ?4 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?5 THEN ?6 ELSE ?7 END) DESC"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value, (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?1 THEN ?2 ELSE ?3 END) AS own FROM settings WHERE tenant_id = ?4 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?5 THEN ?6 ELSE ?7 END) DESC"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value, (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?1 THEN ?2 ELSE ?3 END) AS own FROM settings WHERE tenant_id = ?4 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?5 THEN ?6 ELSE ?7 END) DESC"
+    }
+  }
+}

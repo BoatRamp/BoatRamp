@@ -1,0 +1,123 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": null,
+      "exprs": [
+        {
+          "literal": {
+            "text": "ada"
+          }
+        },
+        {
+          "literal": {
+            "float": 9.5
+          }
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "literal": "null"
+        },
+        {
+          "literal": {
+            "text": "2026-01-02T03:04:05Z"
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "customer",
+              "value": 0
+            },
+            {
+              "column": "total",
+              "value": 1
+            },
+            {
+              "column": "status",
+              "value": 2
+            },
+            {
+              "column": "note",
+              "value": 3
+            },
+            {
+              "column": "created_at",
+              "value": 4
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "orders"
+    }
+  },
+  "builder": "Order::insert(&Order { id: 0, customer: \"ada\".into(), total: 9.5, status: \"open\".into(), note: None, created: ts })",
+  "description": "Table::insert(&row) writes every non-generated column",
+  "name": "typed_insert",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "open"
+        },
+        "null",
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "open"
+        },
+        "null",
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "open"
+        },
+        "null",
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+    }
+  }
+}

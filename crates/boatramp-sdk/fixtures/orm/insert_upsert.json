@@ -1,0 +1,100 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": {
+        "conflict-columns": [
+          "sku"
+        ],
+        "update": [
+          {
+            "column": "qty",
+            "value": 4
+          }
+        ]
+      },
+      "exprs": [
+        {
+          "literal": {
+            "text": "A1"
+          }
+        },
+        {
+          "literal": {
+            "integer": 5
+          }
+        },
+        {
+          "column": "stock.qty"
+        },
+        {
+          "column": "excluded.qty"
+        },
+        {
+          "binary": {
+            "left": 2,
+            "op": "add",
+            "right": 3
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "sku",
+              "value": 0
+            },
+            {
+              "column": "qty",
+              "value": 1
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "stock"
+    }
+  },
+  "builder": "insert(\"stock\").value(\"sku\", \"A1\").value(\"qty\", 5).on_conflict_update([\"sku\"], [(\"qty\", col(\"stock.qty\") + excluded(\"qty\"))])",
+  "description": "ON CONFLICT DO UPDATE from the excluded row",
+  "name": "insert_upsert",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "A1"
+        },
+        {
+          "integer": 5
+        }
+      ],
+      "sql": "INSERT INTO stock (sku, qty) VALUES (?1, ?2) ON CONFLICT (sku) DO UPDATE SET qty = (stock.qty + excluded.qty)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "A1"
+        },
+        {
+          "integer": 5
+        }
+      ],
+      "sql": "INSERT INTO stock (sku, qty) VALUES (?1, ?2) ON CONFLICT (sku) DO UPDATE SET qty = (stock.qty + excluded.qty)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "A1"
+        },
+        {
+          "integer": 5
+        }
+      ],
+      "sql": "INSERT INTO stock (sku, qty) VALUES (?1, ?2) ON CONFLICT (sku) DO UPDATE SET qty = (stock.qty + excluded.qty)"
+    }
+  }
+}

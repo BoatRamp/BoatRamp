@@ -1,0 +1,68 @@
+{
+  "arena": {
+    "op": "delete-returning",
+    "query": {
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "literal": {
+            "integer": 3
+          }
+        },
+        {
+          "column": "payload"
+        }
+      ],
+      "filter": 0,
+      "preds": [
+        {
+          "compare": {
+            "left": 0,
+            "op": "eq",
+            "right": 1
+          }
+        }
+      ],
+      "returning": [
+        {
+          "alias": null,
+          "expr": 2
+        }
+      ],
+      "scope": null,
+      "table": "jobs"
+    }
+  },
+  "builder": "delete(\"jobs\").filter(col(\"id\").eq(3)).returning([col(\"payload\")])",
+  "description": "DELETE … RETURNING (consume-and-read)",
+  "name": "delete_returning",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "DELETE FROM jobs WHERE id = ?1 RETURNING payload"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "DELETE FROM jobs WHERE id = ?1 RETURNING payload"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "DELETE FROM jobs WHERE id = ?1 RETURNING payload"
+    }
+  }
+}

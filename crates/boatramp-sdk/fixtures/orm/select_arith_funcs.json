@@ -1,0 +1,270 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": "x",
+          "expr": 4
+        },
+        {
+          "alias": "y",
+          "expr": 11
+        },
+        {
+          "alias": "lc",
+          "expr": 13
+        },
+        {
+          "alias": "uc",
+          "expr": 16
+        },
+        {
+          "alias": "len",
+          "expr": 18
+        },
+        {
+          "alias": "r",
+          "expr": 21
+        },
+        {
+          "alias": "note",
+          "expr": 24
+        },
+        {
+          "alias": "at",
+          "expr": 25
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 2
+          }
+        },
+        {
+          "binary": {
+            "left": 0,
+            "op": "mul",
+            "right": 1
+          }
+        },
+        {
+          "literal": {
+            "integer": 1
+          }
+        },
+        {
+          "binary": {
+            "left": 2,
+            "op": "sub",
+            "right": 3
+          }
+        },
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 4
+          }
+        },
+        {
+          "binary": {
+            "left": 5,
+            "op": "div",
+            "right": 6
+          }
+        },
+        {
+          "column": "tax"
+        },
+        {
+          "literal": {
+            "integer": 3
+          }
+        },
+        {
+          "binary": {
+            "left": 8,
+            "op": "modulo",
+            "right": 9
+          }
+        },
+        {
+          "binary": {
+            "left": 7,
+            "op": "add",
+            "right": 10
+          }
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "call": {
+            "args": [
+              12
+            ],
+            "which": "lower-case"
+          }
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "call": {
+            "args": [
+              14
+            ],
+            "which": "upper-case"
+          }
+        },
+        {
+          "call": {
+            "args": [
+              15
+            ],
+            "which": "trim"
+          }
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "call": {
+            "args": [
+              17
+            ],
+            "which": "length"
+          }
+        },
+        {
+          "column": "delta"
+        },
+        {
+          "call": {
+            "args": [
+              19
+            ],
+            "which": "abs"
+          }
+        },
+        {
+          "call": {
+            "args": [
+              20
+            ],
+            "which": "round"
+          }
+        },
+        {
+          "column": "note"
+        },
+        {
+          "literal": {
+            "text": "none"
+          }
+        },
+        {
+          "call": {
+            "args": [
+              22,
+              23
+            ],
+            "which": "coalesce"
+          }
+        },
+        {
+          "call": {
+            "args": [],
+            "which": "now"
+          }
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").column_as((col(\"total\") * 2) - 1, \"x\").column_as(col(\"total\") / 4 + col(\"tax\") % 3, \"y\").column_as(col(\"customer\").lower(), \"lc\").column_as(col(\"customer\").upper().trim(), \"uc\").column_as(col(\"customer\").length(), \"len\").column_as(col(\"delta\").abs().round(), \"r\").column_as(coalesce([col(\"note\"), val(\"none\")]), \"note\").column_as(now(), \"at\")",
+  "description": "arithmetic and scalar functions",
+  "name": "select_arith_funcs",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 2
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 4
+        },
+        {
+          "integer": 3
+        },
+        {
+          "text": "none"
+        }
+      ],
+      "sql": "SELECT ((total * ?1) - ?2) AS x, ((total / ?3) + (tax % ?4)) AS y, lower(customer) AS lc, trim(upper(customer)) AS uc, length(customer) AS len, round(abs(delta)) AS r, coalesce(note, ?5) AS note, current_timestamp AS at FROM orders"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 2
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 4
+        },
+        {
+          "integer": 3
+        },
+        {
+          "text": "none"
+        }
+      ],
+      "sql": "SELECT ((total * ?1) - ?2) AS x, ((total / ?3) + (tax % ?4)) AS y, lower(customer) AS lc, trim(upper(customer)) AS uc, length(customer) AS len, round(abs(delta)) AS r, coalesce(note, ?5) AS note, current_timestamp AS at FROM orders"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 2
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 4
+        },
+        {
+          "integer": 3
+        },
+        {
+          "text": "none"
+        }
+      ],
+      "sql": "SELECT ((total * ?1) - ?2) AS x, ((total / ?3) + (tax % ?4)) AS y, lower(customer) AS lc, trim(upper(customer)) AS uc, length(customer) AS len, round(abs(delta)) AS r, coalesce(note, ?5) AS note, current_timestamp AS at FROM orders"
+    }
+  }
+}

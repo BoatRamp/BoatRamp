@@ -1,0 +1,113 @@
+{
+  "arena": {
+    "op": "update",
+    "query": {
+      "exprs": [
+        {
+          "literal": {
+            "text": "paid"
+          }
+        },
+        {
+          "literal": {
+            "text": "ok"
+          }
+        },
+        {
+          "column": "id"
+        },
+        {
+          "literal": {
+            "integer": 7
+          }
+        },
+        {
+          "column": "note"
+        }
+      ],
+      "filter": 2,
+      "preds": [
+        {
+          "compare": {
+            "left": 2,
+            "op": "eq",
+            "right": 3
+          }
+        },
+        {
+          "is-null": {
+            "expr": 4,
+            "negated": false
+          }
+        },
+        {
+          "conj": [
+            0,
+            1
+          ]
+        }
+      ],
+      "returning": [],
+      "scope": null,
+      "set": [
+        {
+          "column": "status",
+          "value": 0
+        },
+        {
+          "column": "note",
+          "value": 1
+        }
+      ],
+      "table": "orders"
+    }
+  },
+  "builder": "Order::update().set(Order::STATUS, \"paid\").set(Order::NOTE, \"ok\").filter(Order::ID.eq(7).and(Order::NOTE.is_null()))",
+  "description": "typed update; typed nullable comparison",
+  "name": "typed_update_delete",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "text": "ok"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, note = ?2 WHERE id = ?3 AND note IS NULL"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "text": "ok"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, note = ?2 WHERE id = ?3 AND note IS NULL"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "text": "ok"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, note = ?2 WHERE id = ?3 AND note IS NULL"
+    }
+  }
+}

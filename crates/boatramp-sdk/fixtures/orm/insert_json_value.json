@@ -1,0 +1,77 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": null,
+      "exprs": [
+        {
+          "literal": {
+            "text": "created"
+          }
+        },
+        {
+          "literal": {
+            "json": "{\"id\":7,\"tags\":[\"a\"]}"
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "kind",
+              "value": 0
+            },
+            {
+              "column": "payload",
+              "value": 1
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "events"
+    }
+  },
+  "builder": "insert(\"events\").value(\"kind\", \"created\").value(\"payload\", json!({\"id\": 7, \"tags\": [\"a\"]}))",
+  "description": "a bound JSON document — needs sql-json",
+  "name": "insert_json_value",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "created"
+        },
+        {
+          "json": "{\"id\":7,\"tags\":[\"a\"]}"
+        }
+      ],
+      "sql": "INSERT INTO events (kind, payload) VALUES (?1, ?2)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "created"
+        },
+        {
+          "json": "{\"id\":7,\"tags\":[\"a\"]}"
+        }
+      ],
+      "sql": "INSERT INTO events (kind, payload) VALUES (?1, ?2)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "created"
+        },
+        {
+          "json": "{\"id\":7,\"tags\":[\"a\"]}"
+        }
+      ],
+      "sql": "INSERT INTO events (kind, payload) VALUES (?1, ?2)"
+    }
+  }
+}

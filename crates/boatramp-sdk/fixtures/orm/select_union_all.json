@@ -1,0 +1,131 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 1,
+            "op": "eq",
+            "right": 2
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": {
+        "all": true,
+        "body": {
+          "columns": [
+            {
+              "alias": null,
+              "expr": 0
+            }
+          ],
+          "distinct": false,
+          "distinct-on": [],
+          "exprs": [
+            {
+              "column": "id"
+            },
+            {
+              "column": "year"
+            },
+            {
+              "literal": {
+                "integer": 2025
+              }
+            }
+          ],
+          "filter": 0,
+          "group-by": [],
+          "having": null,
+          "joins": [],
+          "limit": null,
+          "offset": null,
+          "order": [],
+          "preds": [
+            {
+              "compare": {
+                "left": 1,
+                "op": "eq",
+                "right": 2
+              }
+            }
+          ],
+          "scope": null,
+          "table": "archived_orders",
+          "table-alias": null
+        }
+      }
+    }
+  },
+  "builder": "select(\"orders\").columns([col(\"id\")]).filter(col(\"status\").eq(\"open\")).union_all(select(\"archived_orders\").columns([col(\"id\")]).filter(col(\"year\").eq(2025)))",
+  "description": "one-level UNION ALL; each side keeps its own arenas",
+  "name": "select_union_all",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 2025
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE status = ?1 UNION ALL SELECT id FROM archived_orders WHERE year = ?2"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 2025
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE status = ?1 UNION ALL SELECT id FROM archived_orders WHERE year = ?2"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 2025
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE status = ?1 UNION ALL SELECT id FROM archived_orders WHERE year = ?2"
+    }
+  }
+}

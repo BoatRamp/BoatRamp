@@ -1,0 +1,197 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": "n",
+          "expr": 2
+        },
+        {
+          "alias": "spent",
+          "expr": 4
+        },
+        {
+          "alias": "mean",
+          "expr": 6
+        },
+        {
+          "alias": "lo",
+          "expr": 8
+        },
+        {
+          "alias": "hi",
+          "expr": 10
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "o.customer"
+        },
+        "star",
+        {
+          "aggregate": {
+            "agg": "count",
+            "arg": 1
+          }
+        },
+        {
+          "column": "o.total"
+        },
+        {
+          "aggregate": {
+            "agg": "sum",
+            "arg": 3
+          }
+        },
+        {
+          "column": "o.total"
+        },
+        {
+          "aggregate": {
+            "agg": "avg",
+            "arg": 5
+          }
+        },
+        {
+          "column": "o.total"
+        },
+        {
+          "aggregate": {
+            "agg": "min",
+            "arg": 7
+          }
+        },
+        {
+          "column": "o.total"
+        },
+        {
+          "aggregate": {
+            "agg": "max",
+            "arg": 9
+          }
+        },
+        {
+          "column": "c.id"
+        },
+        {
+          "column": "o.customer"
+        },
+        {
+          "column": "refunds.order_id"
+        },
+        {
+          "column": "o.id"
+        },
+        {
+          "column": "o.customer"
+        },
+        "star",
+        {
+          "aggregate": {
+            "agg": "count",
+            "arg": 16
+          }
+        },
+        {
+          "literal": {
+            "integer": 1
+          }
+        },
+        {
+          "column": "o.customer"
+        }
+      ],
+      "filter": null,
+      "group-by": [
+        15
+      ],
+      "having": 2,
+      "joins": [
+        {
+          "alias": "c",
+          "kind": "inner",
+          "on": 0,
+          "table": "customers"
+        },
+        {
+          "alias": null,
+          "kind": "left-join",
+          "on": 1,
+          "table": "refunds"
+        }
+      ],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "asc",
+          "expr": 19
+        }
+      ],
+      "preds": [
+        {
+          "compare": {
+            "left": 11,
+            "op": "eq",
+            "right": 12
+          }
+        },
+        {
+          "compare": {
+            "left": 13,
+            "op": "eq",
+            "right": 14
+          }
+        },
+        {
+          "compare": {
+            "left": 17,
+            "op": "gt",
+            "right": 18
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": "o",
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").alias(\"o\").column(col(\"o.customer\")).column_as(count_star(), \"n\").column_as(sum(col(\"o.total\")), \"spent\").column_as(avg(col(\"o.total\")), \"mean\").column_as(min(col(\"o.total\")), \"lo\").column_as(max(col(\"o.total\")), \"hi\").join_as(\"customers\", \"c\", col(\"c.id\").eq(col(\"o.customer\"))).left_join(\"refunds\", col(\"refunds.order_id\").eq(col(\"o.id\"))).group_by([col(\"o.customer\")]).having(count_star().gt(1)).order_by(col(\"o.customer\"))",
+  "description": "inner + left join with aliases, aggregates, group by, having, column alias",
+  "name": "select_join_group_having",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 1
+        }
+      ],
+      "sql": "SELECT o.customer, count(*) AS n, sum(o.total) AS spent, avg(o.total) AS mean, min(o.total) AS lo, max(o.total) AS hi FROM orders AS o JOIN customers AS c ON c.id = o.customer LEFT JOIN refunds ON refunds.order_id = o.id GROUP BY o.customer HAVING count(*) > ?1 ORDER BY o.customer ASC"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 1
+        }
+      ],
+      "sql": "SELECT o.customer, count(*) AS n, sum(o.total) AS spent, avg(o.total) AS mean, min(o.total) AS lo, max(o.total) AS hi FROM orders AS o JOIN customers AS c ON c.id = o.customer LEFT JOIN refunds ON refunds.order_id = o.id GROUP BY o.customer HAVING count(*) > ?1 ORDER BY o.customer ASC"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 1
+        }
+      ],
+      "sql": "SELECT o.customer, count(*) AS n, sum(o.total) AS spent, avg(o.total) AS mean, min(o.total) AS lo, max(o.total) AS hi FROM orders AS o JOIN customers AS c ON c.id = o.customer LEFT JOIN refunds ON refunds.order_id = o.id GROUP BY o.customer HAVING count(*) > ?1 ORDER BY o.customer ASC"
+    }
+  }
+}

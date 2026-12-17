@@ -1,0 +1,123 @@
+{
+  "arena": {
+    "op": "update",
+    "query": {
+      "exprs": [
+        {
+          "literal": {
+            "text": "paid"
+          }
+        },
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "float": 0.9
+          }
+        },
+        {
+          "binary": {
+            "left": 1,
+            "op": "mul",
+            "right": 2
+          }
+        },
+        {
+          "column": "id"
+        },
+        {
+          "literal": {
+            "integer": 7
+          }
+        },
+        {
+          "column": "id"
+        },
+        {
+          "column": "total"
+        }
+      ],
+      "filter": 0,
+      "preds": [
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        }
+      ],
+      "returning": [
+        {
+          "alias": null,
+          "expr": 6
+        },
+        {
+          "alias": null,
+          "expr": 7
+        }
+      ],
+      "scope": null,
+      "set": [
+        {
+          "column": "status",
+          "value": 0
+        },
+        {
+          "column": "total",
+          "value": 3
+        }
+      ],
+      "table": "orders"
+    }
+  },
+  "builder": "update(\"orders\").set(\"status\", \"paid\").set(\"total\", col(\"total\") * 0.9).filter(col(\"id\").eq(7)).returning([col(\"id\"), col(\"total\")])",
+  "description": "UPDATE … SET … WHERE … RETURNING",
+  "name": "update_basic",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "float": 0.9
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, total = (total * ?2) WHERE id = ?3 RETURNING id, total"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "float": 0.9
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, total = (total * ?2) WHERE id = ?3 RETURNING id, total"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "float": 0.9
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1, total = (total * ?2) WHERE id = ?3 RETURNING id, total"
+    }
+  }
+}

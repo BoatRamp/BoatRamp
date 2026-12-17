@@ -101,6 +101,51 @@ pub const TABLE: &[Entry] = &[
 /// The prefix of every SDK usage marker string embedded in a guest's data.
 pub const MARKER_PREFIX: &str = "\0BRREQ:";
 
+/// The prefix of the per-handler registration marker `#[handler]`/`#[http]` embed:
+/// `"\0BRHANDLER:<module path>::<fn>\0"`. It is referenced ONLY from the handler's dispatch entry
+/// (the function the `inventory` registration points at), so it survives in the built component
+/// iff that registration is linked — `boatramp function build` compares these markers with the
+/// handlers the component's manifest declares (the build-time completeness check).
+pub const HANDLER_MARKER_PREFIX: &str = "\0BRHANDLER:";
+
+/// A usage marker: a static whose bytes are `"\0BRREQ:<token>\0"`. Referencing it from a
+/// function keeps it in the final component exactly when that function is linked (wasm-ld
+/// `--gc-sections` drops it otherwise — `SPIKES.md` (c)).
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct Marker(&'static str);
+
+impl Marker {
+    /// The token this marker stands for.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        self.0
+            .strip_prefix(MARKER_PREFIX)
+            .and_then(|t| t.strip_suffix('\0'))
+            .unwrap_or("")
+    }
+}
+
+/// `orm` subquery nodes (`related-*`, `in-subquery`).
+pub static ORM_SUBQUERY: Marker = Marker("\0BRREQ:orm-subquery\0");
+/// The `orm` `is-own` own-vs-base rank.
+pub static ORM_OWN_PREF: Marker = Marker("\0BRREQ:orm-own-pref\0");
+/// The `count-distinct` aggregate.
+pub static COUNT_DISTINCT: Marker = Marker("\0BRREQ:count-distinct\0");
+/// pgvector `distance` / `vector-literal`.
+pub static ORM_VECTOR: Marker = Marker("\0BRREQ:orm-vector\0");
+/// A bound JSON document value (`sql-types.value.json`).
+pub static SQL_JSON: Marker = Marker("\0BRREQ:sql-json\0");
+/// A streaming HTTP route.
+pub static STREAMING: Marker = Marker("\0BRREQ:streaming\0");
+
+/// Record that the calling code needs `m`'s token. Free at runtime (an opaque read of a pointer);
+/// its only effect is keeping the marker in the component when the caller is linked.
+#[inline]
+pub fn mark(m: &'static Marker) {
+    std::hint::black_box(m.0.as_ptr());
+}
+
 /// The marker string for `token` as it appears in a core module's data: `"\0BRREQ:<token>\0"`.
 #[must_use]
 pub fn marker_string(token: &str) -> String {
@@ -134,5 +179,34 @@ mod tests {
     #[test]
     fn marker_strings_are_nul_delimited() {
         assert_eq!(marker_string("orm-vector"), "\0BRREQ:orm-vector\0");
+    }
+
+    /// Every value-level (`Marker`) row of the table has its marker static, spelled exactly as
+    /// `marker_string` (which the build tool scans for), and every static names a table token.
+    #[test]
+    fn every_marker_row_has_a_static() {
+        let statics = [
+            &ORM_SUBQUERY,
+            &ORM_OWN_PREF,
+            &COUNT_DISTINCT,
+            &ORM_VECTOR,
+            &SQL_JSON,
+            &STREAMING,
+        ];
+        let rows: Vec<_> = TABLE
+            .iter()
+            .filter(|e| e.source == Source::Marker)
+            .map(|e| e.token)
+            .collect();
+        for m in statics {
+            assert_eq!(m.0, marker_string(m.token()));
+            assert!(rows.contains(&m.token()), "{} has no table row", m.token());
+        }
+        for t in rows {
+            assert!(
+                statics.iter().any(|m| m.token() == t),
+                "table marker `{t}` has no static"
+            );
+        }
     }
 }

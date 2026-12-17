@@ -1,0 +1,125 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": null,
+      "exprs": [
+        {
+          "literal": {
+            "text": "ada"
+          }
+        },
+        {
+          "literal": {
+            "float": 9.5
+          }
+        },
+        {
+          "literal": {
+            "text": "bob"
+          }
+        },
+        {
+          "literal": {
+            "integer": 3
+          }
+        },
+        {
+          "column": "id"
+        }
+      ],
+      "returning": [
+        {
+          "alias": null,
+          "expr": 4
+        }
+      ],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "customer",
+              "value": 0
+            },
+            {
+              "column": "total",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "column": "customer",
+              "value": 2
+            },
+            {
+              "column": "total",
+              "value": 3
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "orders"
+    }
+  },
+  "builder": "insert(\"orders\").row([(\"customer\", val(\"ada\")), (\"total\", val(9.5))]).row([(\"customer\", val(\"bob\")), (\"total\", val(3))]).returning([col(\"id\")])",
+  "description": "a multi-row insert with RETURNING",
+  "name": "insert_rows",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "bob"
+        },
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total) VALUES (?1, ?2), (?3, ?4) RETURNING id"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "bob"
+        },
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total) VALUES (?1, ?2), (?3, ?4) RETURNING id"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "ada"
+        },
+        {
+          "float": 9.5
+        },
+        {
+          "text": "bob"
+        },
+        {
+          "integer": 3
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total) VALUES (?1, ?2), (?3, ?4) RETURNING id"
+    }
+  }
+}

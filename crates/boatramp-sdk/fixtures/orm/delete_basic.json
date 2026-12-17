@@ -1,0 +1,90 @@
+{
+  "arena": {
+    "op": "delete",
+    "query": {
+      "exprs": [
+        {
+          "column": "expires"
+        },
+        {
+          "literal": {
+            "integer": 100
+          }
+        },
+        {
+          "column": "revoked"
+        },
+        {
+          "literal": {
+            "boolean": true
+          }
+        }
+      ],
+      "filter": 2,
+      "preds": [
+        {
+          "compare": {
+            "left": 0,
+            "op": "lt",
+            "right": 1
+          }
+        },
+        {
+          "compare": {
+            "left": 2,
+            "op": "eq",
+            "right": 3
+          }
+        },
+        {
+          "disj": [
+            0,
+            1
+          ]
+        }
+      ],
+      "returning": [],
+      "scope": null,
+      "table": "sessions"
+    }
+  },
+  "builder": "delete(\"sessions\").filter(or([col(\"expires\").lt(100), col(\"revoked\").eq(true)]))",
+  "description": "DELETE … WHERE",
+  "name": "delete_basic",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "DELETE FROM sessions WHERE expires < ?1 OR revoked = ?2"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "DELETE FROM sessions WHERE expires < ?1 OR revoked = ?2"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "DELETE FROM sessions WHERE expires < ?1 OR revoked = ?2"
+    }
+  }
+}

@@ -1,0 +1,172 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        },
+        {
+          "alias": null,
+          "expr": 2
+        },
+        {
+          "alias": null,
+          "expr": 3
+        },
+        {
+          "alias": null,
+          "expr": 4
+        },
+        {
+          "alias": null,
+          "expr": 5
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "column": "note"
+        },
+        {
+          "column": "created_at"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "created_at"
+        },
+        {
+          "literal": {
+            "text": "2026-01-02T03:04:05Z"
+          }
+        },
+        {
+          "column": "total"
+        }
+      ],
+      "filter": 3,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": 3,
+      "offset": null,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 11
+        }
+      ],
+      "preds": [
+        {
+          "compare": {
+            "left": 6,
+            "op": "eq",
+            "right": 7
+          }
+        },
+        {
+          "matches": {
+            "expr": 8,
+            "insensitive": false,
+            "negated": false,
+            "pattern": "a%"
+          }
+        },
+        {
+          "compare": {
+            "left": 9,
+            "op": "ge",
+            "right": 10
+          }
+        },
+        {
+          "conj": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "Order::select().filter(Order::STATUS.eq(\"open\")).filter(Order::CUSTOMER.like(\"a%\")).filter(Order::CREATED.ge(ts)).order_by_desc(Order::TOTAL).limit(3)",
+  "description": "the typed layer: #[derive(Table)] columns + typed comparisons",
+  "name": "typed_select",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, note, created_at FROM orders WHERE status = ?1 AND customer LIKE ?2 AND created_at >= ?3 ORDER BY total DESC LIMIT 3"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, note, created_at FROM orders WHERE status = ?1 AND customer LIKE ?2 AND created_at >= ?3 ORDER BY total DESC LIMIT 3"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "2026-01-02T03:04:05Z"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, note, created_at FROM orders WHERE status = ?1 AND customer LIKE ?2 AND created_at >= ?3 ORDER BY total DESC LIMIT 3"
+    }
+  }
+}

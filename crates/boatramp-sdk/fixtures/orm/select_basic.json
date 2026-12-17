@@ -1,0 +1,93 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "column": "created_at"
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": 10,
+      "offset": 20,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 4
+        }
+      ],
+      "preds": [
+        {
+          "compare": {
+            "left": 2,
+            "op": "eq",
+            "right": 3
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").columns([col(\"id\"), col(\"total\")]).filter(col(\"status\").eq(\"open\")).order_by_desc(col(\"created_at\")).limit(10).offset(20)",
+  "description": "columns, one filter, order by desc, limit/offset",
+  "name": "select_basic",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, total FROM orders WHERE status = ?1 ORDER BY created_at DESC LIMIT 10 OFFSET 20"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, total FROM orders WHERE status = ?1 ORDER BY created_at DESC LIMIT 10 OFFSET 20"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, total FROM orders WHERE status = ?1 ORDER BY created_at DESC LIMIT 10 OFFSET 20"
+    }
+  }
+}

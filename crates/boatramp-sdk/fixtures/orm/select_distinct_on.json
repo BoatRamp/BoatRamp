@@ -1,0 +1,60 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [],
+      "distinct": false,
+      "distinct-on": [
+        0
+      ],
+      "exprs": [
+        {
+          "column": "customer"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "created_at"
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "asc",
+          "expr": 1
+        },
+        {
+          "dir": "desc",
+          "expr": 2
+        }
+      ],
+      "preds": [],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").distinct_on([col(\"customer\")]).order_by(col(\"customer\")).order_by_desc(col(\"created_at\"))",
+  "description": "DISTINCT ON (Postgres-only; refused elsewhere)",
+  "name": "select_distinct_on",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "error": "Error::Syntax(\"bad expression: DISTINCT ON is Postgres-only\")"
+    },
+    "postgres": {
+      "params": [],
+      "sql": "SELECT DISTINCT ON (customer) * FROM orders ORDER BY customer ASC, created_at DESC"
+    },
+    "sqlite": {
+      "error": "Error::Syntax(\"bad expression: DISTINCT ON is Postgres-only\")"
+    }
+  }
+}

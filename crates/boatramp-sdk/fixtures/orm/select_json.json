@@ -1,0 +1,107 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": "city",
+          "expr": 1
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "meta"
+        },
+        {
+          "json-extract": {
+            "base": 0,
+            "path": [
+              "shipping",
+              "city"
+            ]
+          }
+        },
+        {
+          "column": "meta"
+        },
+        {
+          "json-extract": {
+            "base": 2,
+            "path": [
+              "priority"
+            ]
+          }
+        },
+        {
+          "literal": {
+            "text": "high"
+          }
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 3,
+            "op": "eq",
+            "right": 4
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").column_as(col(\"meta\").json([\"shipping\", \"city\"]), \"city\").filter(col(\"meta\").json([\"priority\"]).eq(\"high\"))",
+  "description": "JSON path extract + a JSON-path filter",
+  "name": "select_json",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "$.shipping.city"
+        },
+        {
+          "text": "$.priority"
+        },
+        {
+          "text": "high"
+        }
+      ],
+      "sql": "SELECT json_extract(meta, ?1) AS city FROM orders WHERE json_extract(meta, ?2) = ?3"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "high"
+        }
+      ],
+      "sql": "SELECT (meta) #>> '{shipping,city}' AS city FROM orders WHERE (meta) #>> '{priority}' = ?1"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "$.shipping.city"
+        },
+        {
+          "text": "$.priority"
+        },
+        {
+          "text": "high"
+        }
+      ],
+      "sql": "SELECT json_extract(meta, ?1) AS city FROM orders WHERE json_extract(meta, ?2) = ?3"
+    }
+  }
+}

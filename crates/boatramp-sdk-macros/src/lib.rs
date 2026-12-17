@@ -2,16 +2,30 @@
 //!
 //! Do not depend on this crate directly; use the re-exports from `boatramp-sdk`.
 //!
-//! P0 ships one macro, [`manifest!`], the low-level emitter the P1 handler macros build on.
+//! - [`macro@handler`] / [`macro@http`] — declare HTTP handlers (they register themselves);
+//! - [`derive@Table`] / [`derive@FromRow`] — the typed query layer;
+//! - [`manifest!`] — embed one raw `boatramp:function-manifest` line.
 
 use proc_macro::TokenStream;
-use quote::quote;
-use syn::{LitStr, parse_macro_input};
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::{
+    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, Token, Type, parse_macro_input,
+};
 
 /// The custom-section name the host scans for function manifests
 /// (`boatramp-server` `scan_manifest_sections`). Kept in sync with
 /// `boatramp_sdk::manifest::SECTION` by a test in `boatramp-sdk`.
 const SECTION: &str = "boatramp:function-manifest";
+
+/// The per-handler registration marker prefix (`boatramp_sdk::requires::HANDLER_MARKER_PREFIX`,
+/// kept in sync by a test in `boatramp-sdk`).
+const HANDLER_MARKER: &str = "\0BRHANDLER:";
+
+/// A placeholder spliced with `module_path!()` when the manifest line is emitted.
+const MODULE: &str = "@@BOATRAMP_MODULE_PATH@@";
 
 /// Embed one `boatramp:function-manifest` NDJSON line in the guest's core module.
 ///
@@ -61,4 +75,662 @@ pub fn manifest(input: TokenStream) -> TokenStream {
         };
     }
     .into()
+}
+
+// ---- #[handler] / #[http] -----------------------------------------------------------------------
+
+#[derive(Default)]
+struct HandlerArgs {
+    route: Option<(String, Span)>,
+    methods: Vec<String>,
+    caller_required: bool,
+    authorize: Option<(String, Span)>,
+    stream: bool,
+}
+
+enum Arg {
+    Route(LitStr),
+    Methods(Vec<LitStr>),
+    Caller(Ident),
+    Authorize(LitStr),
+    Stream,
+}
+
+impl Parse for Arg {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        match key.to_string().as_str() {
+            "stream" => Ok(Self::Stream),
+            "route" => {
+                input.parse::<Token![=]>()?;
+                Ok(Self::Route(input.parse()?))
+            }
+            "authorize" => {
+                input.parse::<Token![=]>()?;
+                Ok(Self::Authorize(input.parse()?))
+            }
+            "caller" => {
+                input.parse::<Token![=]>()?;
+                let v: Ident = input.parse()?;
+                match v.to_string().as_str() {
+                    "required" | "optional" => Ok(Self::Caller(v)),
+                    _ => Err(syn::Error::new(
+                        v.span(),
+                        "`caller` is `required` or `optional`",
+                    )),
+                }
+            }
+            "methods" => {
+                input.parse::<Token![=]>()?;
+                let content;
+                syn::bracketed!(content in input);
+                let list: Punctuated<LitStr, Token![,]> = content
+                    .parse_terminated(syn::parse::ParseBuffer::parse::<LitStr>, Token![,])?;
+                Ok(Self::Methods(list.into_iter().collect()))
+            }
+            other => Err(syn::Error::new(
+                key.span(),
+                format!(
+                    "unknown #[handler] argument `{other}` (expected route, methods, caller, \
+                     authorize, stream)"
+                ),
+            )),
+        }
+    }
+}
+
+fn method_ok(m: &str) -> bool {
+    m == "*" || (!m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// The SDK's criterion grammar (`boatramp_sdk::Criterion::parse`): `name` or `name(arg, …)`.
+fn criterion_ok(s: &str) -> bool {
+    let s = s.trim();
+    let ident_ok = |n: &str| {
+        !n.is_empty()
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    };
+    match s.split_once('(') {
+        None => ident_ok(s),
+        Some((name, rest)) => {
+            let Some(inner) = rest.strip_suffix(')') else {
+                return false;
+            };
+            ident_ok(name.trim())
+                && !inner.contains(['(', ')'])
+                && inner.split(',').map(str::trim).all(|a| {
+                    a.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+                })
+        }
+    }
+}
+
+fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
+    let parser = Punctuated::<Arg, Token![,]>::parse_terminated;
+    let list = syn::parse::Parser::parse(parser, attr)?;
+    let mut out = HandlerArgs::default();
+    for arg in list {
+        match arg {
+            Arg::Stream => out.stream = true,
+            Arg::Route(l) => {
+                let v = l.value();
+                let (method, path) = match v.split_once(char::is_whitespace) {
+                    Some((m, p)) => (Some(m.trim().to_string()), p.trim().to_string()),
+                    None => (None, v.trim().to_string()),
+                };
+                if !path.starts_with('/') {
+                    return Err(syn::Error::new(
+                        l.span(),
+                        "a route is `\"/path\"` or `\"METHOD /path\"` (the path starts with `/`)",
+                    ));
+                }
+                if let Some(m) = method {
+                    if !method_ok(&m) {
+                        return Err(syn::Error::new(l.span(), format!("bad method `{m}`")));
+                    }
+                    out.methods.push(m);
+                }
+                out.route = Some((path, l.span()));
+            }
+            Arg::Methods(ms) => {
+                for m in ms {
+                    let v = m.value();
+                    if !method_ok(&v) {
+                        return Err(syn::Error::new(m.span(), format!("bad method `{v}`")));
+                    }
+                    out.methods.push(v);
+                }
+            }
+            Arg::Caller(v) => out.caller_required = v == "required",
+            Arg::Authorize(l) => {
+                if !criterion_ok(&l.value()) {
+                    return Err(syn::Error::new(
+                        l.span(),
+                        "an `authorize` criterion is `name` or `name(arg, …)` (e.g. `role(staff)`)",
+                    ));
+                }
+                out.authorize = Some((l.value(), l.span()));
+            }
+        }
+    }
+    out.methods.dedup();
+    Ok(out)
+}
+
+fn is_response_stream(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) => {
+            r.mutability.is_some()
+                && matches!(&*r.elem, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "ResponseStream"))
+        }
+        _ => false,
+    }
+}
+
+/// Split a JSON text on the module placeholder and splice `module_path!()` back in.
+fn concat_with_module(json: &str) -> TokenStream2 {
+    let parts: Vec<&str> = json.split(MODULE).collect();
+    let mut toks = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            toks.push(quote!(::core::module_path!()));
+        }
+        toks.push(quote!(#p));
+    }
+    quote!(::core::concat!(#(#toks),*))
+}
+
+fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Result<TokenStream2> {
+    let sig = &func.sig;
+    if sig.asyncness.is_some() {
+        return Err(syn::Error::new_spanned(
+            sig.asyncness,
+            "handlers are synchronous (`fn`, not `async fn`)",
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "a handler cannot be generic",
+        ));
+    }
+    let ident = &sig.ident;
+    let nargs = sig.inputs.len();
+    if sig.inputs.iter().any(|a| matches!(a, FnArg::Receiver(_))) {
+        return Err(syn::Error::new_spanned(
+            &sig.inputs,
+            "a handler is a free function",
+        ));
+    }
+    let stream = args.stream;
+    if stream {
+        let ok = nargs == 3
+            && matches!(sig.inputs.last(), Some(FnArg::Typed(t)) if is_response_stream(&t.ty));
+        if !ok {
+            return Err(syn::Error::new_spanned(
+                &sig.inputs,
+                "a `stream` handler is `fn(ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()>`",
+            ));
+        }
+    } else if !(1..=2).contains(&nargs) {
+        return Err(syn::Error::new_spanned(
+            &sig.inputs,
+            "a handler is `fn(ctx: Ctx)` or `fn(ctx: Ctx, req: Request)` (the context comes first)",
+        ));
+    }
+    if catch_all && (args.route.is_some() || !args.methods.is_empty()) {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "#[http] receives every request; use #[handler(route = …)] for routing",
+        ));
+    }
+    let (path, route_span) = match (&args.route, catch_all) {
+        (Some((p, s)), _) => (p.clone(), *s),
+        (None, true) => (String::new(), Span::call_site()),
+        (None, false) => {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "#[handler] needs `route = \"/path\"` or `route = \"METHOD /path\"`",
+            ));
+        }
+    };
+    if !catch_all {
+        validate_pattern(&path).map_err(|e| syn::Error::new(route_span, e))?;
+    }
+
+    let site = ident.span().unwrap();
+    let file = site.file();
+    let line = u32::try_from(site.line()).unwrap_or(0);
+    let fn_name = ident.to_string();
+    let qualified = format!("{MODULE}::{fn_name}");
+
+    // The manifest line: the host reads `triggers` / `streaming`; `handler` is the SDK's own
+    // record (what `boatramp function build` checks and `boatramp function routes` prints).
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), qualified.clone().into());
+    if !catch_all {
+        let triggers: Vec<serde_json::Value> = if args.methods.is_empty() {
+            vec![serde_json::json!({"on": "http", "route": path})]
+        } else {
+            args.methods
+                .iter()
+                .map(|m| serde_json::json!({"on": "http", "route": format!("{m} {path}")}))
+                .collect()
+        };
+        obj.insert("triggers".into(), triggers.into());
+    }
+    if stream {
+        obj.insert("streaming".into(), true.into());
+    }
+    if let Some((a, _)) = &args.authorize {
+        obj.insert("authorize".into(), a.clone().into());
+    }
+    let mut info = serde_json::Map::new();
+    info.insert("fn".into(), qualified.into());
+    info.insert("file".into(), file.clone().into());
+    info.insert("line".into(), line.into());
+    if catch_all {
+        info.insert("http".into(), true.into());
+    } else {
+        info.insert("route".into(), path.clone().into());
+        info.insert("methods".into(), args.methods.clone().into());
+    }
+    info.insert(
+        "caller".into(),
+        if args.caller_required {
+            "required"
+        } else {
+            "optional"
+        }
+        .into(),
+    );
+    obj.insert("handler".into(), serde_json::Value::Object(info));
+    let mut line_json = serde_json::Value::Object(obj).to_string();
+    line_json.push('\n');
+    let manifest_concat = concat_with_module(&line_json);
+
+    let marker_concat = concat_with_module(&format!("{HANDLER_MARKER}{MODULE}::{fn_name}\0"));
+    let name_concat = concat_with_module(&format!("{MODULE}::{fn_name}"));
+
+    let entry_ident = format_ident!("__boatramp_handler_entry_{}", ident);
+    let marker_ident = format_ident!("__BOATRAMP_HANDLER_MARKER_{}", ident);
+    let methods = &args.methods;
+    let caller = if args.caller_required {
+        quote!(::boatramp_sdk::CallerRule::Required)
+    } else {
+        quote!(::boatramp_sdk::CallerRule::Optional)
+    };
+    let authorize = match &args.authorize {
+        Some((a, _)) => quote!(::core::option::Option::Some(#a)),
+        None => quote!(::core::option::Option::None),
+    };
+
+    let (entry_fn, entry_variant) = if stream {
+        (
+            quote! {
+                #[doc(hidden)]
+                #[allow(non_snake_case)]
+                fn #entry_ident(
+                    ctx: ::boatramp_sdk::Ctx,
+                    req: ::boatramp_sdk::Request,
+                    out: &mut ::boatramp_sdk::ResponseStream,
+                ) -> ::boatramp_sdk::Result<()> {
+                    ::boatramp_sdk::__private::mark_handler(#marker_ident);
+                    ::boatramp_sdk::__private::mark_streaming();
+                    ::core::result::Result::map_err(#ident(ctx, req, out), ::core::convert::Into::into)
+                }
+            },
+            quote!(::boatramp_sdk::__private::Entry::Stream(#entry_ident)),
+        )
+    } else {
+        let call = if nargs == 1 {
+            quote!(#ident(ctx))
+        } else {
+            quote!(#ident(ctx, req))
+        };
+        let unused = if nargs == 1 {
+            quote!(let _ = req;)
+        } else {
+            quote!()
+        };
+        (
+            quote! {
+                #[doc(hidden)]
+                #[allow(non_snake_case)]
+                fn #entry_ident(
+                    ctx: ::boatramp_sdk::Ctx,
+                    req: ::boatramp_sdk::Request,
+                ) -> ::boatramp_sdk::Response {
+                    ::boatramp_sdk::__private::mark_handler(#marker_ident);
+                    #unused
+                    ::boatramp_sdk::__private::respond(#call)
+                }
+            },
+            quote!(::boatramp_sdk::__private::Entry::Plain(#entry_ident)),
+        )
+    };
+
+    Ok(quote! {
+        #func
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        static #marker_ident: &str = #marker_concat;
+
+        #entry_fn
+
+        ::boatramp_sdk::__private::inventory::submit! {
+            ::boatramp_sdk::HandlerDef {
+                route: #path,
+                methods: &[#(#methods),*],
+                name: #name_concat,
+                caller: #caller,
+                authorize: #authorize,
+                entry: #entry_variant,
+                catch_all: #catch_all,
+                file: #file,
+                line: #line,
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            const __LINE: &str = #manifest_concat;
+            #[unsafe(link_section = #SECTION)]
+            #[used]
+            static __BOATRAMP_HANDLER_MANIFEST: [u8; __LINE.len()] =
+                ::boatramp_sdk::__private::bytes::<{ __LINE.len() }>(__LINE);
+        };
+    })
+}
+
+/// The route grammar (`boatramp_sdk::Pattern::compile`): a `:` names a segment, `**` at most once.
+fn validate_pattern(p: &str) -> Result<(), String> {
+    let b = p.as_bytes();
+    let mut splat = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'*' if b.get(i + 1) == Some(&b'*') => {
+                if splat {
+                    return Err("at most one `**` per route".into());
+                }
+                splat = true;
+                i += 2;
+            }
+            b':' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                if j == start {
+                    return Err("`:` must be followed by a name".into());
+                }
+                if &p[start..j] == "splat" {
+                    return Err("`:splat` is reserved; use `**`".into());
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Declare an HTTP handler. It registers itself — there is no list to maintain.
+///
+/// ```ignore
+/// #[boatramp_sdk::handler(route = "POST /orders", caller = required, authorize = "role(staff)")]
+/// fn create_order(ctx: Ctx, req: Request) -> Result<Response> { … }
+///
+/// #[boatramp_sdk::handler(route = "GET /orders/:id/events", stream)]
+/// fn watch(ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> { … }
+/// ```
+///
+/// Arguments:
+/// - `route = "/path"` or `"METHOD /path"` — boatramp's route globs (`:name`, `*`, `**`);
+/// - `methods = ["GET", "POST"]` — instead of / in addition to a method in `route`;
+/// - `caller = required` — `401` before the handler runs without a host-verified caller;
+/// - `authorize = "<criterion>"` — evaluated by the component's policy before the handler runs;
+/// - `stream` — the handler writes a [`ResponseStream`]; the route is declared streaming in the
+///   manifest (configure the host route with `streaming = true`).
+///
+/// The handler returns anything implementing `IntoResponse` (e.g. `Result<Response>`); an error
+/// becomes its HTTP status or a sanitized `500`. Each handler also emits its manifest line (the
+/// route, `streaming`, `authorize`) and a registration marker `boatramp function build` checks.
+#[proc_macro_attribute]
+pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = match parse_handler_args(attr) {
+        Ok(a) => a,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let func = parse_macro_input!(item as ItemFn);
+    expand_handler(args, func, false)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Declare the single HTTP handler of a one-function component: it receives every request (no
+/// routing, no `404`/`405`).
+///
+/// ```ignore
+/// #[boatramp_sdk::http]
+/// fn handle(ctx: Ctx, req: Request) -> Result<Response> { … }
+/// ```
+///
+/// Accepts `caller = required` and `authorize = "…"` like [`macro@handler`].
+#[proc_macro_attribute]
+pub fn http(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = match parse_handler_args(attr) {
+        Ok(a) => a,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    if args.stream {
+        return syn::Error::new(
+            Span::call_site(),
+            "#[http] is a plain handler; use #[handler(route = …, stream)] to stream",
+        )
+        .to_compile_error()
+        .into();
+    }
+    let func = parse_macro_input!(item as ItemFn);
+    expand_handler(args, func, true)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+// ---- #[derive(Table)] / #[derive(FromRow)] ------------------------------------------------------
+
+#[derive(Default)]
+struct ColumnAttr {
+    name: Option<String>,
+    generated: bool,
+}
+
+fn column_attr(field: &syn::Field) -> syn::Result<ColumnAttr> {
+    let mut out = ColumnAttr::default();
+    for attr in &field.attrs {
+        if !attr.path().is_ident("column") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                out.name = Some(meta.value()?.parse::<LitStr>()?.value());
+                Ok(())
+            } else if meta.path.is_ident("generated") {
+                out.generated = true;
+                Ok(())
+            } else {
+                Err(meta.error("expected `name = \"…\"` or `generated`"))
+            }
+        })?;
+    }
+    Ok(out)
+}
+
+fn ident_name(i: &Ident) -> String {
+    let s = i.to_string();
+    s.strip_prefix("r#").map_or(s.clone(), str::to_string)
+}
+
+fn snake_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Derive `boatramp_sdk::orm::Table`: typed `Col<T>` constants (`Order::STATUS`), the table name
+/// (`#[table(name = "orders")]`, default the snake-cased type name), its columns, and the cells an
+/// `insert(&row)` writes. Field options: `#[column(name = "db_name")]`, `#[column(generated)]`
+/// (not written on insert — an auto-increment id, a defaulted timestamp).
+#[proc_macro_derive(Table, attributes(table, column))]
+pub fn derive_table(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_table_impl(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn named_fields(input: &DeriveInput, what: &str) -> syn::Result<Vec<syn::Field>> {
+    match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(n) => Ok(n.named.iter().cloned().collect()),
+            _ => Err(syn::Error::new_spanned(
+                &input.ident,
+                format!("#[derive({what})] needs a struct with named fields"),
+            )),
+        },
+        _ => Err(syn::Error::new_spanned(
+            &input.ident,
+            format!("#[derive({what})] needs a struct"),
+        )),
+    }
+}
+
+fn derive_table_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let fields = named_fields(&input, "Table")?;
+    let mut table = snake_case(&input.ident.to_string());
+    for attr in &input.attrs {
+        if attr.path().is_ident("table") {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    table = meta.value()?.parse::<LitStr>()?.value();
+                    Ok(())
+                } else {
+                    Err(meta.error("expected `name = \"…\"`"))
+                }
+            })?;
+        }
+    }
+    let ty = &input.ident;
+    let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
+    let mut consts = Vec::new();
+    let mut columns = Vec::new();
+    let mut cells = Vec::new();
+    for f in &fields {
+        let ident = f.ident.as_ref().expect("named");
+        let attr = column_attr(f)?;
+        let column = attr.name.unwrap_or_else(|| ident_name(ident));
+        let const_ident = format_ident!("{}", ident_name(ident).to_ascii_uppercase());
+        let fty = &f.ty;
+        let doc = format!("The `{column}` column.");
+        consts.push(quote! {
+            #[doc = #doc]
+            pub const #const_ident: ::boatramp_sdk::orm::Col<#fty> =
+                ::boatramp_sdk::orm::Col::new(#column);
+        });
+        columns.push(column.clone());
+        if !attr.generated {
+            cells.push(quote! {
+                (::std::string::String::from(#column),
+                 ::boatramp_sdk::value::ToValue::to_value(&self.#ident))
+            });
+        }
+    }
+    Ok(quote! {
+        impl #impl_g #ty #ty_g #where_g {
+            #(#consts)*
+        }
+        impl #impl_g ::boatramp_sdk::orm::Table for #ty #ty_g #where_g {
+            const NAME: &'static str = #table;
+            const COLUMNS: &'static [&'static str] = &[#(#columns),*];
+            fn insert_cells(&self) -> ::std::vec::Vec<(::std::string::String, ::boatramp_sdk::value::Value)> {
+                ::std::vec![#(#cells),*]
+            }
+        }
+    })
+}
+
+/// Derive `boatramp_sdk::FromRow`: decode a row **by column name** into the struct's fields
+/// (`#[column(name = "db_name")]` to rename). Each field type implements `FromValue` (integers,
+/// floats, `bool`, `String`, `Vec<u8>`, `Option<T>`, `serde_json::Value`, jiff time types).
+#[proc_macro_derive(FromRow, attributes(column))]
+pub fn derive_from_row(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_from_row_impl(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn derive_from_row_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let fields = named_fields(&input, "FromRow")?;
+    let ty = &input.ident;
+    let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
+    let mut inits = Vec::new();
+    for f in &fields {
+        let ident = f.ident.as_ref().expect("named");
+        let column = column_attr(f)?.name.unwrap_or_else(|| ident_name(ident));
+        inits.push(quote!(#ident: row.get(#column)?));
+    }
+    Ok(quote! {
+        impl #impl_g ::boatramp_sdk::FromRow for #ty #ty_g #where_g {
+            fn from_row(row: &::boatramp_sdk::Row<'_>)
+                -> ::core::result::Result<Self, ::boatramp_sdk::value::DecodeError>
+            {
+                ::core::result::Result::Ok(Self { #(#inits),* })
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn criteria_and_patterns_validate() {
+        assert!(criterion_ok("role(staff)"));
+        assert!(criterion_ok("authenticated"));
+        assert!(criterion_ok("scope(orders:write, x)"));
+        assert!(!criterion_ok("role(staff"));
+        assert!(!criterion_ok("a b"));
+        assert!(validate_pattern("/orders/:id/**").is_ok());
+        assert!(validate_pattern("/**/**").is_err());
+        assert!(validate_pattern("/:").is_err());
+        assert!(validate_pattern("/:splat").is_err());
+    }
+
+    #[test]
+    fn module_paths_are_spliced() {
+        let t = concat_with_module(&format!("a{MODULE}b{MODULE}c")).to_string();
+        assert_eq!(t.matches("module_path").count(), 2, "{t}");
+    }
+
+    #[test]
+    fn snake_cases_type_names() {
+        assert_eq!(snake_case("WorkOrder"), "work_order");
+        assert_eq!(snake_case("Order"), "order");
+    }
 }

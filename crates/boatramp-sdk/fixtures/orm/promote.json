@@ -1,0 +1,58 @@
+{
+  "arena": {
+    "op": "promote",
+    "query": "carts"
+  },
+  "builder": "db.promote(\"carts\")",
+  "description": "claim the visitor's anonymous-session rows for their tenant",
+  "name": "promote",
+  "scope": {
+    "column": "tenant_id",
+    "mode": "own",
+    "session": "s-1",
+    "tables": {
+      "carts": {
+        "tenant-or-session": {
+          "session": "session_id",
+          "tenant": "tenant_id"
+        }
+      }
+    },
+    "tenant": "acme"
+  },
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "s-1"
+        }
+      ],
+      "sql": "UPDATE carts SET tenant_id = ?1 WHERE session_id = ?2 AND tenant_id IS NULL"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "s-1"
+        }
+      ],
+      "sql": "UPDATE carts SET tenant_id = ?1 WHERE session_id = ?2 AND tenant_id IS NULL"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "s-1"
+        }
+      ],
+      "sql": "UPDATE carts SET tenant_id = ?1 WHERE session_id = ?2 AND tenant_id IS NULL"
+    }
+  }
+}

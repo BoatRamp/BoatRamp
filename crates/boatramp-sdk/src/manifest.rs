@@ -42,6 +42,42 @@ pub struct ManifestLine {
     /// The authorization criterion the entry declares. Informational to the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize: Option<String>,
+    /// The SDK's record of the handler this line declares (`#[handler]` / `#[http]`): what
+    /// `boatramp function build` checks against the registration markers and `boatramp function
+    /// routes` prints. Ignored by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<HandlerInfo>,
+    /// This line was appended by the build tool (`boatramp function build` / `deploy`) from the
+    /// derivation — re-stamping replaces it instead of adding another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
+}
+
+/// A handler as `#[handler]` / `#[http]` declared it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HandlerInfo {
+    /// `module::fn`.
+    #[serde(rename = "fn")]
+    pub function: String,
+    /// The source file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// The source line.
+    #[serde(default)]
+    pub line: u32,
+    /// The route path pattern (absent for `#[http]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The allowed methods (empty = any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// `required` / `optional`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller: String,
+    /// An `#[http]` single-function handler (receives every request).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http: bool,
 }
 
 /// What fires a manifest entry. Serialized as `{"on": "<kind>", ...}`.
@@ -128,6 +164,19 @@ impl ManifestLine {
     #[must_use]
     pub fn with_authorize(mut self, criterion: impl Into<String>) -> Self {
         self.authorize = Some(criterion.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_handler(mut self, handler: HandlerInfo) -> Self {
+        self.handler = Some(handler);
+        self
+    }
+
+    /// Mark the line as build-tool-derived (see [`ManifestLine::derived`]).
+    #[must_use]
+    pub fn with_derived(mut self, derived: bool) -> Self {
+        self.derived = derived;
         self
     }
 
