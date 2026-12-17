@@ -7,8 +7,15 @@ use super::{FunctionError, Result};
 /// The pinned `componentize-py` version `function build` runs via `uvx` for Python.
 const COMPONENTIZE_PY_VERSION: &str = "0.25.0";
 
-/// The jco version `function build` pins for JS components (validated round-trip).
-const JCO_VERSION: &str = "1.25.2";
+/// The jco version `function build` pins for JS components (validated round-trip:
+/// `js_template_serve_live` deploys + serves the built template on a real node).
+const JCO_VERSION: &str = "1.43.0";
+
+/// The ComponentizeJS (StarlingMonkey) version `function build` pins alongside jco, so the
+/// engine baked into a JS component never floats inside jco's `^0.23` range. It bakes in WASI
+/// 0.2.10 — the version the template's `wit/` carries — so jco does NOT fall back to
+/// componentize-js 0.19.3 (which it does for any `wasi:http` older than 0.2.10).
+const COMPONENTIZE_JS_VERSION: &str = "0.23.0";
 
 /// Build a function project to a component and return the produced `.wasm` path.
 /// The language is detected from the project files: `Cargo.toml` ⇒ Rust
@@ -59,16 +66,26 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
         .and_then(|n| n.to_str())
         .unwrap_or("function");
     let out = format!("{name}.wasm");
+    // `-p jco -p componentize-js` installs both pinned packages into one npx env, so jco resolves
+    // the pinned componentize-js. `-d stdio` drops StarlingMonkey's `wasi:filesystem` + stdin/
+    // stdout imports (the host's interface policy refuses `wasi:filesystem`; stderr stays, so
+    // `console.error` still reaches the node log) — SPIKES.md (b).
     let status = tokio::process::Command::new("npx")
         .args([
             "--yes",
+            "-p",
             &format!("@bytecodealliance/jco@{JCO_VERSION}"),
+            "-p",
+            &format!("@bytecodealliance/componentize-js@{COMPONENTIZE_JS_VERSION}"),
+            "jco",
             "componentize",
             "handler.js",
             "--wit",
             "wit",
             "-n",
             "wasi:http/proxy",
+            "-d",
+            "stdio",
             "-o",
             &out,
         ])
@@ -142,4 +159,31 @@ fn which(cmd: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION};
+
+    /// The scaffolded JS template's own `npm run build` must use the SAME pinned toolchain and the
+    /// SAME `-d stdio` as `function build`, so a user building with npm gets the component the
+    /// served-on-a-node gate (`js_template_serve_live`) validated — not a drifted jco/engine.
+    #[test]
+    fn js_template_pins_match_function_build() {
+        let pkg = include_str!("../../templates/js/package.json.tmpl");
+        assert!(
+            pkg.contains(&format!("\"@bytecodealliance/jco\": \"{JCO_VERSION}\"")),
+            "templates/js/package.json.tmpl must pin jco {JCO_VERSION}"
+        );
+        assert!(
+            pkg.contains(&format!(
+                "\"@bytecodealliance/componentize-js\": \"{COMPONENTIZE_JS_VERSION}\""
+            )),
+            "templates/js/package.json.tmpl must pin componentize-js {COMPONENTIZE_JS_VERSION}"
+        );
+        assert!(
+            pkg.contains("-n wasi:http/proxy -d stdio -o"),
+            "templates/js/package.json.tmpl's build script must pass `-d stdio`"
+        );
+    }
 }

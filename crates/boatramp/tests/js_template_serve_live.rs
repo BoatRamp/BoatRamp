@@ -161,12 +161,18 @@ fn js_template_component_deploys_and_serves_on_a_real_node() {
 
     // 2. Componentize it with the pinned jco.
     let started = Instant::now();
-    run_ok(
+    let build_out = run_ok(
         boatramp()
             .args(["function", "build", "--dir"])
             .arg(&proj)
             .current_dir(&proj),
         "function build (jco componentize)",
+    );
+    // The template's WASI (0.2.10) is what the CURRENT componentize-js bakes in: jco must build
+    // with it, never fall back to componentize-js 0.19.3 (its path for `wasi:http` < 0.2.10).
+    assert!(
+        !build_out.contains("Falling back to componentize-js"),
+        "jco fell back to an old componentize-js — the template's WASI version regressed:\n{build_out}"
     );
     let wasm = component_path(&proj);
     let size = std::fs::metadata(&wasm)

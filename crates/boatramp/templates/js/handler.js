@@ -7,7 +7,7 @@ import {
   OutgoingBody,
   OutgoingResponse,
   ResponseOutparam,
-} from "wasi:http/types@0.2.0";
+} from "wasi:http/types@0.2.10";
 
 export const incomingHandler = {
   handle(_request, responseOut) {
