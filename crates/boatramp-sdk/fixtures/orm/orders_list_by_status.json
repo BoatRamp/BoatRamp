@@ -1,0 +1,106 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        },
+        {
+          "alias": null,
+          "expr": 2
+        },
+        {
+          "alias": null,
+          "expr": 3
+        },
+        {
+          "alias": "lines",
+          "expr": 6
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "column": "order_lines.order_id"
+        },
+        {
+          "column": "orders.id"
+        },
+        {
+          "related-aggregate": {
+            "agg": "count",
+            "arg": null,
+            "filter": 0,
+            "table": "order_lines"
+          }
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "column": "id"
+        }
+      ],
+      "filter": 1,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 9
+        }
+      ],
+      "preds": [
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        },
+        {
+          "compare": {
+            "left": 7,
+            "op": "eq",
+            "right": 8
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "Order::select().column_as(related_count(\"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))), \"lines\").order_by_desc(Order::ID).filter(Order::STATUS.eq(\"open\"))",
+  "description": "orders example GET /orders?status=open: the roll-up plus a typed status filter",
+  "name": "orders_list_by_status",
+  "scope": null
+}

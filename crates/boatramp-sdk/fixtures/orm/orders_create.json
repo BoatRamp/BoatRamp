@@ -1,0 +1,51 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": null,
+      "exprs": [
+        {
+          "literal": {
+            "text": "u1"
+          }
+        },
+        {
+          "literal": {
+            "float": 12.5
+          }
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "customer",
+              "value": 0
+            },
+            {
+              "column": "total",
+              "value": 1
+            },
+            {
+              "column": "status",
+              "value": 2
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "orders"
+    }
+  },
+  "builder": "Order::insert(&Order { id: 0, customer: \"u1\".into(), total: 12.5, status: \"open\".into() })",
+  "description": "orders example POST /orders: typed insert of a new open order (generated id left out)",
+  "name": "orders_create",
+  "scope": null
+}

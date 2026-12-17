@@ -1,0 +1,60 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "sku"
+        },
+        {
+          "column": "order_id"
+        },
+        {
+          "literal": {
+            "integer": 7
+          }
+        },
+        {
+          "column": "id"
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "asc",
+          "expr": 3
+        }
+      ],
+      "preds": [
+        {
+          "compare": {
+            "left": 1,
+            "op": "eq",
+            "right": 2
+          }
+        }
+      ],
+      "scope": null,
+      "table": "order_lines",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "orm::select(\"order_lines\").columns([col(\"sku\")]).filter(col(\"order_id\").eq(7)).order_by(col(\"id\"))",
+  "description": "orders example GET /orders/:id/events: the order's line skus in id order",
+  "name": "orders_event_lines",
+  "scope": null
+}
