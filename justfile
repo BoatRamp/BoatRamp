@@ -288,6 +288,8 @@ bump-version version:
     # The npm half of the SDK (@boatramp/sdk) is version-locked to the workspace: package.json +
     # its package-lock.json root entries (sdk-package-check asserts they match).
     perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' packages/sdk/package.json packages/sdk/package-lock.json
+    # The JS SDK examples link the in-repo package (`file:`); their lockfiles record its version.
+    perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*-js/package-lock.json
     # Refresh the lockfiles' workspace-member versions.
     cargo update --workspace
     ( cd crates/boatramp-console && cargo update --workspace )
@@ -304,6 +306,7 @@ crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk
 sdk-stage-wit:
     rm -rf crates/boatramp-sdk/wit && cp -R crates/boatramp-handlers/wit crates/boatramp-sdk/wit
     rm -rf packages/sdk/wit && cp -R crates/boatramp-handlers/wit packages/sdk/wit
+    rm -rf packages/sdk/sdk-wit && cp -R crates/boatramp-sdk/sdk-wit packages/sdk/sdk-wit
 
 # The SDK packages are self-contained as published (D2): package-content checks for the crate and the
 # npm tarball + an isolated wasm32-wasip2 build of the packaged crate. The CI `sdk-package` job.
