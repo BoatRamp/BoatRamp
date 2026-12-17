@@ -234,8 +234,6 @@ bundler = ["dep:rolldown", "dep:lightningcss"]
 # is pulled so tests can synthesize fixture components without a guest toolchain.
 handlers = [
   "boatramp-node/handlers",
-  "dep:wit-component",
-  "dep:wit-parser",
   "dep:boatramp-handlers",
   "boatramp-handlers/engine",
   "boatramp-server/handlers",
@@ -505,10 +503,14 @@ arc-swap = { version = "1", optional = true }
 rolldown = { workspace = true, optional = true }
 lightningcss = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
-wit-component = { workspace = true, optional = true, features = [
-  "dummy-module",
-] }
-wit-parser = { workspace = true, optional = true }
+# Component inspection: `sync`-time handler validation (with `handlers`), and — always —
+# `function build`/`deploy`/`routes`, which read a built component's actual imports to derive its
+# `requires` (PLAN-first-party-ergonomic-sdk §3.3) and check its SDK handler registrations.
+wit-component = { workspace = true, features = ["dummy-module"] }
+wit-parser = { workspace = true }
+# The handler-authoring SDK's manifest format + `requires` derivation table (the same types the
+# guest SDK emits), for `function build`/`deploy`/`routes`.
+boatramp-sdk = { workspace = true }
 # The in-binary Kubernetes operator (`operator` feature).
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
