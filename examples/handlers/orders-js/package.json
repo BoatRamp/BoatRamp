@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-orders-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A multi-route order service on @boatramp/sdk (TypeScript): the twin of examples/handlers/orders.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}
