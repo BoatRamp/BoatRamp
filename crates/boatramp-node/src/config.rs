@@ -1184,12 +1184,14 @@ const JWKS_ENV_VARS: &[&str] = &[
 ];
 
 /// The `[handlers]` concurrency-lane env levers (per-component serve-admission gate + the global
-/// sync/async lane ceilings), mirroring the `serve_concurrency` / `sync_max_concurrency` /
-/// `async_max_concurrency` fields on [`HandlersConfig`]. Kept in sync by the forgot-a-knob guard test.
+/// sync/async lane ceilings + the serve-path cold-compile cap), mirroring the `serve_concurrency` /
+/// `sync_max_concurrency` / `async_max_concurrency` / `serve_compile_concurrency` fields on
+/// [`HandlersConfig`]. Kept in sync by the forgot-a-knob guard test.
 const HANDLER_CONCURRENCY_ENV_VARS: &[&str] = &[
     "BOATRAMP_HANDLERS_SERVE_CONCURRENCY",
     "BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY",
     "BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY",
+    "BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY",
 ];
 
 /// The `[handlers]` serve-path blob-read env levers (fetch-tail cut + read-through cache), mirroring the
@@ -2277,6 +2279,15 @@ pub struct HandlersConfig {
     /// global sync lane is a required safety ceiling, so a configured `0` is rejected (falls back to
     /// the host default, with a loud WARN at startup).
     pub sync_max_concurrency: Option<usize>,
+    /// Node-wide cap on CONCURRENT **serve-path cold compiles** — the cranelift compile a request pays
+    /// when its component is not yet warm (after a deploy, restart, or eviction). Concurrent requests
+    /// for the SAME component already share ONE compile; this bounds how many DISTINCT components
+    /// compile at once, so a mass cold start (a fresh replica serving many components) can't spawn one
+    /// compile thread + working set per component. Separate from the bulk precompile path, so a live
+    /// request never queues behind an apply's precompiles. Absent ⇒ the host's available parallelism;
+    /// `0` is floored to 1. Read once at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_compile_concurrency: Option<usize>,
     /// Emit the per-phase `Server-Timing` RESPONSE HEADER to clients. Default **off** (absent ⇒
     /// `false`): the per-phase breakdown always goes to the structured phase-timing LOG (operator
     /// observability), but putting it on the wire exposes internal phase structure + a timing
@@ -6008,16 +6019,19 @@ mod tests {
             ("BOATRAMP_HANDLERS_SERVE_CONCURRENCY", "0"),
             ("BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY", "128"),
             ("BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY", "16"),
+            ("BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY", "3"),
         ]))
         .expect("valid env overrides apply");
         let h = cfg.handlers.expect("handlers materialised from env");
         assert_eq!(h.serve_concurrency, Some(0), "0 = disable must round-trip");
         assert_eq!(h.sync_max_concurrency, Some(128));
         assert_eq!(h.async_max_concurrency, Some(16));
+        assert_eq!(h.serve_compile_concurrency, Some(3));
         for var in [
             "BOATRAMP_HANDLERS_SERVE_CONCURRENCY",
             "BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY",
             "BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY",
+            "BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY",
         ] {
             assert!(
                 HANDLER_CONCURRENCY_ENV_VARS.contains(&var),
