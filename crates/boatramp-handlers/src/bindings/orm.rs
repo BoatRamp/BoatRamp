@@ -924,6 +924,13 @@ pub fn add_to_linker<T: Send + 'static>(
     wit::add_to_linker::<T, LinkData>(linker, host)
 }
 
+/// The golden-lowering harness: the SDK's cross-language fixtures through the host's real arena
+/// rebuild + SQL compiler (PLAN-first-party-ergonomic-sdk §3.5). A test-only seam — it reaches the
+/// private `to_core_*` rebuild directly, so nothing is made public for it.
+#[cfg(test)]
+#[path = "orm_golden.rs"]
+mod golden;
+
 #[cfg(test)]
 mod tests {
     use super::wit::{Host, HostDatabase};
