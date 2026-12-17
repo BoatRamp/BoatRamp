@@ -290,13 +290,14 @@ mod splice;
 // The unified serving front door: TLS + plaintext accept loops that drive every
 // connection through boatramp-http's own h1+h2 stack (replaced hyper/axum_server).
 mod http_serve;
+pub use http_serve::{
+    BoundControlListener, ControlListenTarget, ControlListenerTask, ReloadableTls, ServeInput,
+    alpn_h1_h2, bind_control_listener, run_with_control_listener, serve_bound_control_listener,
+    serve_plaintext, serve_plaintext_listener, serve_router_conn, serve_tls, serve_tls_listener,
+    shutdown_when_any, shutdown_when_fired, spawn_control_listener,
+};
 #[cfg(unix)]
 pub use http_serve::{BoundControlSocket, bind_control_unix, serve_plaintext_unix};
-pub use http_serve::{
-    ControlListenTarget, ControlListenerTask, ReloadableTls, ServeInput, alpn_h1_h2,
-    run_with_control_listener, serve_plaintext, serve_plaintext_listener, serve_router_conn,
-    serve_tls, serve_tls_listener, shutdown_when_fired, spawn_control_listener,
-};
 // Only the `handlers`-gated websocket-upgrade path in the serve pipeline uses it.
 #[cfg(feature = "handlers")]
 pub(crate) use proxy::is_upgrade_request;
@@ -3865,12 +3866,32 @@ pub async fn serve_with(
     mut options: ServerOptions,
 ) -> Result<(), ServeError> {
     let tcp = tokio::net::TcpListener::bind(addr).await?;
+    // Opt-in dedicated control-surface listener (PLAN-control-listener), taken out of `options` before
+    // the router is built. `None` (default) ⇒ the control surface (`/api` + console + `/mcp`) is merged
+    // onto this public listener (today's behaviour). `Some` ⇒ the PUBLIC router (vhosts + health, no
+    // control surface) is served here and the control-surface router on a SEPARATE listener — this is
+    // the `--tls off` plaintext path, so the control listener is plaintext too (a UDS uses its
+    // filesystem permissions as the gate). FAIL-CLOSED + N1: the control listener is BOUND HERE, before
+    // the scheduler, the gateway prober, or anything else is spawned — a bind/chmod/chown failure
+    // returns with nothing to quiesce, and the public listener is never served with the control surface
+    // silently re-merged onto it.
+    let control_listen = options.control_listen.take();
+    let control_bound = match &control_listen {
+        Some(target) => Some(bind_control_listener(target).await?),
+        None => None,
+    };
     tracing::info!(%addr, auth = !auth.is_disabled(), "boatramp server listening");
+    // The splice fast-path, the router, and the console must all read ONE daemon-config runtime (the
+    // console mount + `default_site` are live values): materialise it now if the embedder did not
+    // supply one — exactly what the router would otherwise build for itself — so the splice classifier
+    // can never disagree with the router about what the console owns (N2).
+    if options.daemon_runtime.is_none() {
+        options.daemon_runtime = Some(Arc::new(DaemonRuntime::new(config_baseline(&options))));
+    }
     // Context for the Linux `splice()` reverse-proxy fast-path: the store, the
     // resolved posture (SSRF gate), and a live read of the catch-all `default_site`
-    // (so host resolution matches the serving pipeline). The daemon runtime is the
-    // one `serve` supplies (shared with the router); absent it, the fast-path just
-    // falls back for default-site hosts.
+    // (so host resolution matches the serving pipeline) — the SAME daemon runtime the
+    // router uses.
     let splice_ctx = splice::SpliceCtx {
         deploy: deploy.clone(),
         posture: options.posture,
@@ -3893,49 +3914,43 @@ pub async fn serve_with(
     // the listener closes. Captured before `options` moves into the router.
     let readiness = options.readiness.clone();
     let drain_delay = options.drain_delay;
-    // Opt-in dedicated control-surface listener (PLAN-control-listener). Taken out of `options` before
-    // the router is built. `None` (default) ⇒ the control surface (`/api` + console + `/mcp`) is merged
-    // onto this public listener (today's behaviour). `Some` ⇒ serve the PUBLIC router (vhosts + health,
-    // no control surface) here and the control-surface router on a SEPARATE listener — this is the
-    // `--tls off` plaintext path, so the control listener is plaintext too (a UDS uses its filesystem
-    // permissions as the gate). The control listener is bound BEFORE the public listener is served; a
-    // bind/chmod/chown failure fails CLOSED (the node refuses to serve) rather than silently leaving the
-    // control surface on the public edge.
-    let control_listen = options.control_listen.take();
     // The graceful drain begins when the OS signal fires; `signalled` flips when the
     // drain-aware shutdown future resolves (i.e. after the AC-1 drain delay), so the
     // in-flight drain deadline covers the actual connection drain that follows. The SAME
     // signal stops the dedicated control-surface listener (one shared drain-aware shutdown).
+    // `stop` is the supervisor's signal to stop one listener when the other ends unexpectedly (M2).
     let (signalled_tx, signalled_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Connect-info make-service so handlers can see the peer address (for IP
     // rules / rate limiting / access logs).
-    let (router, fast, control_task) = match control_listen {
+    let (router, fast, control_task) = match control_listen.zip(control_bound) {
         None => {
             let (router, fast) = router_with_fast(deploy, auth, handlers, options);
             (router, fast, None)
         }
-        Some(target) => {
+        Some((target, bound)) => {
             let (public, control, fast) =
                 router_with_fast_split(deploy, auth, handlers, options, &target);
-            // FAIL-CLOSED: bind (and, for a UDS, stage/chown/chmod/rename) the control listener NOW; `?`
-            // propagates any error so the public listener below is never served with the control
-            // surface re-exposed. The task is SUPERVISED below (early exit ⇒ node fails; drained on
-            // shutdown before the store closes).
-            let task = spawn_control_listener(
-                target,
+            // Serve the already-bound control listener. SUPERVISED below: an early exit fails the
+            // node; its drain completes before this returns (so the caller closes the store after).
+            let task = serve_bound_control_listener(
+                bound,
                 control,
                 None,
-                shutdown_when_fired(signalled_rx.clone()),
-            )
-            .await?;
+                shutdown_when_any(signalled_rx.clone(), stop_rx.clone()),
+            );
             (public, fast, Some(task))
         }
     };
     // The splice serve loop intercepts eligible plaintext reverse-proxy connections
     // (Linux) and serves everything else through `boatramp-http` — an eligible plain
     // site GET/HEAD via the `fast` hot-path bypass, the rest through the full `router`.
+    // It also stops (and drains) when the supervisor raises `stop`.
     let server = splice::serve(tcp, splice_ctx, (router, fast), async move {
-        drain_aware_shutdown(readiness, drain_delay).await;
+        tokio::select! {
+            () = drain_aware_shutdown(readiness, drain_delay) => {}
+            () = shutdown_when_fired(stop_rx) => {}
+        }
         let _ = signalled_tx.send(true);
     });
     let signalled = {
@@ -3952,6 +3967,7 @@ pub async fn serve_with(
             async move { server.await.map_err(ServeError::from) },
             control_task,
             signalled_rx,
+            stop_tx,
         ),
         signalled,
         DRAIN_DEADLINE,

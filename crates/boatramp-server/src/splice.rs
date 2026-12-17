@@ -354,18 +354,14 @@ async fn classify_site(
     // Reserved control-plane / system routes are matched by the app router *before* the
     // `serve_by_host` fallback where the gateway lives — so a site's catch-all (`/**`)
     // never actually handles them. Never intercept these; the router must.
-    if is_reserved_path(path) {
-        return None;
-    }
     // The live daemon config: the catch-all `default_site` and (with the console
-    // feature) the console mount, both consulted below.
+    // feature) the console mount, both consulted here.
     let eff = ctx.daemon.as_ref().map(|d| d.effective());
-    // The embedded console middleware runs before the gateway fallback; defer any
-    // request it would serve to the router. (Only wired with the `console` feature.)
-    #[cfg(feature = "console")]
-    if let Some(eff) = &eff
-        && crate::console::would_intercept(eff, host, path)
-    {
+    // Never splice a path the router owns: the reserved control-plane/system routes
+    // (incl. bare `/api` + `/mcp`) and the live console mount — those must reach the router
+    // (and, in a split control-surface deployment, its terminal tombstone), never a
+    // gateway upstream.
+    if router_owns_path(eff.as_deref(), host, path) {
         return None;
     }
 
@@ -1553,7 +1549,33 @@ fn is_reserved_path(path: &str) -> bool {
         "/.well-known/boatramp-",
         "/mcp",
     ];
-    RESERVED.iter().any(|p| path.starts_with(p))
+    // Exact `/api` is a control-surface path too (a bare `GET /api` must reach the router /
+    // tombstone, never a host-routed gateway upstream).
+    path == "/api" || RESERVED.iter().any(|p| path.starts_with(p))
+}
+
+/// Whether the app router (not the splice fast-path) must handle `path` on `host`: a reserved
+/// control-plane/system route ([`is_reserved_path`]) or a path the live console mount would serve
+/// (the SAME `console::would_intercept` predicate the console middleware and the hot-path
+/// classifier use). `eff` is the live daemon config; `None` (no runtime wired) falls back to the
+/// reserved set alone.
+fn router_owns_path(
+    eff: Option<&boatramp_core::daemon_config::EffectiveConfig>,
+    host: &str,
+    path: &str,
+) -> bool {
+    if is_reserved_path(path) {
+        return true;
+    }
+    #[cfg(feature = "console")]
+    if let Some(eff) = eff
+        && crate::console::would_intercept(eff, host, path)
+    {
+        return true;
+    }
+    #[cfg(not(feature = "console"))]
+    let _ = (eff, host);
+    false
 }
 
 #[cfg(test)]
@@ -1565,6 +1587,7 @@ mod tests {
         // Control-plane / system routes must never be spliced (the app router serves
         // them before the gateway fallback).
         for p in [
+            "/api",
             "/api/sites",
             "/healthz",
             "/readyz",
@@ -1585,6 +1608,44 @@ mod tests {
             "/.well-known/acme-challenge/x",
         ] {
             assert!(!is_reserved_path(p), "{p} should not be reserved");
+        }
+    }
+
+    /// N2: the splice classifier defers to the router for bare `/api` AND for the live console mount
+    /// (a host-routed gateway site must never receive a console request ahead of the router).
+    #[test]
+    fn router_owns_bare_api_and_the_live_console_path() {
+        assert!(router_owns_path(None, "gw.local", "/api"));
+        assert!(router_owns_path(None, "gw.local", "/mcp"));
+        assert!(!router_owns_path(None, "gw.local", "/index.html"));
+        #[cfg(feature = "console")]
+        {
+            use boatramp_core::daemon_config::{ConfigBaseline, DaemonConfig};
+            use boatramp_core::security::SecurityProfile;
+            let base = ConfigBaseline {
+                default_site: None,
+                protect_previews: false,
+                max_upload_bytes: 0,
+                upload_idle_timeout_secs: None,
+                max_concurrent_uploads: None,
+                cluster_rate_limit: false,
+                compute_vcpus: 0,
+                compute_mem_mib: 0,
+                console_enabled: true,
+                console_host: Some("*".to_string()),
+                console_path: Some("/_console".to_string()),
+                max_upload_ceiling: 0,
+                max_concurrent_uploads_ceiling: None,
+                posture: SecurityProfile::MultiTenant.preset(),
+            };
+            let eff = DaemonConfig::default().resolve(&base);
+            assert!(router_owns_path(Some(&eff), "gw.local", "/_console"));
+            assert!(router_owns_path(
+                Some(&eff),
+                "gw.local",
+                "/_console/assets/app.js"
+            ));
+            assert!(!router_owns_path(Some(&eff), "gw.local", "/hello"));
         }
     }
 

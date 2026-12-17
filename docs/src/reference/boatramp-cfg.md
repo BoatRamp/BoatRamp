@@ -112,9 +112,11 @@ Two variants:
   sidecar needs, e.g. `0660` (a mode with *other* bits logs a warning). **The parent
   directory's permissions are the portable access gate**: some platforms (BSD/macOS)
   do not enforce the socket file's own mode on `connect()`, so put the socket in a
-  directory only the intended principals can traverse. The node therefore requires
-  the parent directory to exist, be owned by root or the node's user, and not be
-  group/other-writable unless it has the sticky bit. The socket is bound inside a
+  directory only the intended principals can traverse. The node therefore resolves
+  the parent to its real (symlink-free) path and requires **every directory on that
+  path**, from `/` down, to be owned by root or the node's user and not
+  group/other-writable unless it has the sticky bit (like `/tmp`); the socket is then
+  published at that resolved location. The socket is bound inside a
   private `0700` staging directory, given its group and mode there, and atomically
   `rename()`d into place, so it never appears at `path` with a looser mode (even under
   a permissive umask). A pre-existing socket is probed first: if another instance is
@@ -131,8 +133,11 @@ Two variants:
 unsafe socket directory, a live socket at the path, chmod/chown failure, unknown
 `group`), the node **refuses to serve** — a configured split that can't bind never
 silently falls back to merging the control surface onto the public listener. The
-control listener is supervised: if it exits while the node is serving, the node
-fails; on shutdown both listeners drain (one shared drain-aware shutdown) before
+control listener is bound before anything else is started. It is then supervised:
+if it exits while the node is serving, the public listener is stopped and drained
+and the node fails; if the public listener ends on its own, the control listener is
+stopped and drained too; on a normal shutdown both drain (one shared drain-aware
+shutdown, with the control drain bounded strictly inside the public one) before
 the store is closed.
 
 **Checks at startup** (against the *resolved* addresses, so a `--addr` /
@@ -145,20 +150,26 @@ the store is closed.
   also refuses a `Tcp` address literally equal to `addr`.)
 - With control-plane **auth disabled**, the unauthenticated-bind guard applies where
   the control surface actually lives: a non-loopback `Tcp` control address is refused
-  (whatever `addr` is), and a `Unix` socket mode with any group/other bit is refused
-  — unless the posture sets `allow_unauthenticated_public_bind` (the `dev` profile).
+  (whatever `addr` is); a `Unix` socket mode with any group/other bit is refused; and
+  a `Unix` socket is refused unless some directory on its resolved path denies
+  group **and** other traversal (e.g. a `0700` socket directory) — an owner-only
+  socket directly under a world-traversable path such as `/tmp` is reachable on
+  platforms that ignore socket-file modes. All of these are waived only when the
+  posture sets `allow_unauthenticated_public_bind` (the `dev` profile).
 
 File-only (no flat-env encoding — an enum has no sensible flat env form), like
 [`dns_providers`](#servedns_providers).
 
 > **Recovery mode** (`serve` after a fatal control-plane KV open) is a separate,
-> minimal diagnostic listener: it always binds the public `addr` and serves
-> `GET /api/kv-status` there, regardless of `control_listen`.
+> minimal diagnostic listener: it always binds the public `addr` and answers an
+> **unauthenticated** `GET /api/kv-status` there (a value-free diagnostic — the
+> auth policy lives in the store that failed to open), regardless of
+> `control_listen`. `/healthz` and `/readyz` stay `200`; every other path returns `503`.
 
 | Variant | Field | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | `Tcp` | (addr) | socket address | — | Dedicated TCP bind for the control surface (e.g. a mesh IP). Must not collide with any other listener. Same transport as the public listener. |
-| `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist, be owned by root or the node's user, and not be group/other-writable without the sticky bit. Keep the full path short (unix socket paths are limited to ~104 bytes). |
+| `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist, and every directory on its resolved path must be owned by root or the node's user and not group/other-writable without the sticky bit. Keep the full path short (unix socket paths are limited to ~104 bytes). |
 | `Unix` | `mode` | octal string | `"0600"` | Socket file mode, as an **octal string** — e.g. `"0600"` (owner-only) or `"0660"` (owner+group). Validated `<= 0o777` at load. Group/other bits are refused when auth is disabled. |
 | `Unix` | `group` | string | — | Group to set on the socket (pairs with a group-readable `mode`). Absent ⇒ the creating-process group. |
 
@@ -366,8 +377,10 @@ Validated at config load (fail-closed, boot-LOUD): `project`/`site`/`container`
 are all required and may not contain `/` (the policy-key separator) or surrounding
 whitespace; a duplicate `(project, site, container)` triple is refused (ambiguous);
 and each `cors_allowed_origins` member must be an **exact serialized origin** —
-`https://` or `http://`, a lower-case host, an optional port `1-65535`, and no path,
-trailing slash, query, userinfo, or wildcard. `"*"`, `"null"`, and wildcard hosts
+`https://` or `http://`, a lower-case host, an optional non-default port `1-65535`
+(an explicit `:443` on `https` or `:80` on `http` is refused — browsers omit the
+default port from `Origin`, so it would never match), and no path, trailing slash,
+query, userinfo, or wildcard. `"*"`, `"null"`, and wildcard hosts
 are **refused** (the face must never echo a wildcard or opaque `Origin` on this
 credentialed write endpoint — it only ever echoes an exact listed origin). The face
 echoes an allowed origin on the preflight **and** on every actual response

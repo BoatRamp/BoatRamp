@@ -46,6 +46,29 @@ pub fn enforce_control_surface_bind(
                         mode: *mode,
                     });
                 }
+                // The socket's own mode is not a portable gate (BSD/macOS don't enforce it on
+                // `connect()`): with auth disabled, some directory on the socket's resolved path must
+                // also deny group + other traversal, else other local users can reach it.
+                #[cfg(unix)]
+                if !posture.allow_unauthenticated_public_bind {
+                    let dir = path.parent().unwrap_or(std::path::Path::new("/"));
+                    match socket_dir_chain_is_private(dir) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(Error::UnauthenticatedControlSocketDir {
+                                dir: dir.to_path_buf(),
+                                reason: "every directory on its path is traversable by group/other"
+                                    .to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(Error::UnauthenticatedControlSocketDir {
+                                dir: dir.to_path_buf(),
+                                reason: format!("its directory could not be inspected ({e})"),
+                            });
+                        }
+                    }
+                }
                 tracing::warn!(
                     path = %path.display(),
                     mode = format_args!("{mode:#o}"),
@@ -56,6 +79,21 @@ pub fn enforce_control_surface_bind(
             Ok(())
         }
     }
+}
+
+/// Whether some directory on the RESOLVED (canonical) path to `dir` — the directory itself or any
+/// ancestor — denies BOTH group and other traversal (`mode & 0o011 == 0`). If so, no other local user
+/// can reach a socket inside it, whatever the platform does with the socket file's own mode.
+#[cfg(unix)]
+fn socket_dir_chain_is_private(dir: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let canonical = std::fs::canonicalize(dir)?;
+    for d in canonical.ancestors() {
+        if std::fs::metadata(d)?.permissions().mode() & 0o011 == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two listen addresses would clash: the same (non-ephemeral) port on the same IP, or on an
@@ -193,11 +231,70 @@ mod tests {
                 "mode {mode:#o} must be refused with auth disabled"
             );
         }
-        assert!(
-            enforce_control_surface_bind(public, Some(&unix(0o600)), &disabled, &strict).is_ok()
-        );
         let dev = SecurityProfile::Dev.preset();
         assert!(enforce_control_surface_bind(public, Some(&unix(0o660)), &disabled, &dev).is_ok());
+
+        // Owner-only mode in a PRIVATE (0700) directory is allowed.
+        let private = tempfile::tempdir().unwrap();
+        set_mode(private.path(), 0o700);
+        let in_private = unix_at(private.path().join("api.sock"), 0o600);
+        assert!(
+            enforce_control_surface_bind(public, Some(&in_private), &disabled, &strict).is_ok()
+        );
+    }
+
+    fn set_mode(p: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn unix_at(path: std::path::PathBuf, mode: u32) -> ControlListenTarget {
+        ControlListenTarget::Unix {
+            path,
+            mode,
+            group: None,
+        }
+    }
+
+    /// H1 (leftover): with auth disabled, an owner-only (`0600`) socket is NOT enough on its own — some
+    /// platforms don't enforce socket-file modes on `connect()`, so a socket whose whole directory chain
+    /// is group/other-traversable (e.g. under `/tmp`) is refused unless the posture opts in. A private
+    /// directory anywhere on the resolved chain makes it acceptable.
+    #[test]
+    fn h1_unauthenticated_socket_in_world_traversable_dir_is_refused() {
+        let disabled = boatramp_server::Auth::disabled();
+        let strict = SecurityProfile::MultiTenant.preset();
+        let public = a("0.0.0.0:443");
+        // A chain that is traversable all the way up: /tmp (1777) → our dir (0755) → sub (0755).
+        let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        set_mode(base.path(), 0o755);
+        let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        set_mode(&open, 0o755);
+        let exposed = unix_at(open.join("api.sock"), 0o600);
+        assert!(
+            matches!(
+                enforce_control_surface_bind(public, Some(&exposed), &disabled, &strict),
+                Err(Error::UnauthenticatedControlSocketDir { .. })
+            ),
+            "a 0600 socket in a world-traversable chain must be refused with auth disabled"
+        );
+        // The posture opt-in permits it; auth ENABLED never needs it.
+        let dev = SecurityProfile::Dev.preset();
+        assert!(enforce_control_surface_bind(public, Some(&exposed), &disabled, &dev).is_ok());
+        let signer =
+            boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256);
+        let enabled = boatramp_server::Auth::with_key(
+            boatramp_core::cose::Signer::public_key(&signer),
+            std::sync::Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        assert!(enforce_control_surface_bind(public, Some(&exposed), &enabled, &strict).is_ok());
+        // Making the socket's own directory private (0700) closes the path.
+        set_mode(&open, 0o700);
+        assert!(enforce_control_surface_bind(public, Some(&exposed), &disabled, &strict).is_ok());
+        // A missing directory fails closed.
+        let missing = unix_at(base.path().join("nope/api.sock"), 0o600);
+        assert!(enforce_control_surface_bind(public, Some(&missing), &disabled, &strict).is_err());
     }
 
     /// L5: collisions are wildcard-aware and checked against every other listener.

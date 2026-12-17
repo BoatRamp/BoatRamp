@@ -293,6 +293,12 @@ impl From<ServerConfig> for ReloadableTls {
 /// shutdown signal before dropping them — matches the plaintext drain deadline.
 const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The dedicated control-surface listener's own drain deadline — STRICTLY shorter than the public
+/// listener's outer drain cap (`serve_with`'s `DRAIN_DEADLINE`, armed by the same shutdown signal), so
+/// the control drain always completes (or gives up) while the supervisor is still awaiting it: the
+/// outer cap can never drop the supervisor mid-control-drain (M2).
+pub(crate) const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Serve HTTPS on `addr`: accept TCP, terminate TLS with the (reloadable) rustls
 /// config, and drive the negotiated protocol through [`serve_router_conn`]. An
 /// ACME `acme-tls/1` challenge handshake completes and is dropped (it carries no
@@ -320,6 +326,20 @@ pub async fn serve_tls_listener<S>(
     tls: ReloadableTls,
     serve: impl Into<ServeInput>,
     shutdown: S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send,
+{
+    serve_tls_listener_draining(listener, tls, serve, shutdown, DRAIN_DEADLINE).await
+}
+
+/// [`serve_tls_listener`] with an explicit post-shutdown drain deadline.
+async fn serve_tls_listener_draining<S>(
+    listener: TcpListener,
+    tls: ReloadableTls,
+    serve: impl Into<ServeInput>,
+    shutdown: S,
+    drain_deadline: std::time::Duration,
 ) -> std::io::Result<()>
 where
     S: Future<Output = ()> + Send,
@@ -356,7 +376,7 @@ where
             }
         }
     }
-    drain(&inflight).await;
+    drain(&inflight, drain_deadline).await;
     Ok(())
 }
 
@@ -381,6 +401,19 @@ pub async fn serve_plaintext_listener<S>(
     listener: TcpListener,
     serve: impl Into<ServeInput>,
     shutdown: S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send,
+{
+    serve_plaintext_listener_draining(listener, serve, shutdown, DRAIN_DEADLINE).await
+}
+
+/// [`serve_plaintext_listener`] with an explicit post-shutdown drain deadline.
+async fn serve_plaintext_listener_draining<S>(
+    listener: TcpListener,
+    serve: impl Into<ServeInput>,
+    shutdown: S,
+    drain_deadline: std::time::Duration,
 ) -> std::io::Result<()>
 where
     S: Future<Output = ()> + Send,
@@ -410,14 +443,15 @@ where
             }
         }
     }
-    drain(&inflight).await;
+    drain(&inflight, drain_deadline).await;
     Ok(())
 }
 
-/// Wait for in-flight connections to drop to zero, or the [`DRAIN_DEADLINE`],
-/// whichever comes first (then the caller returns and any stragglers are dropped).
-async fn drain(inflight: &AtomicUsize) {
-    let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
+/// Wait for in-flight connections to drop to zero, or `drain_deadline` ([`DRAIN_DEADLINE`] for the
+/// public listeners, [`CONTROL_DRAIN_DEADLINE`] for the control listener), whichever comes first
+/// (then the caller returns and any stragglers are dropped).
+async fn drain(inflight: &AtomicUsize, drain_deadline: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + drain_deadline;
     while inflight.load(Ordering::SeqCst) > 0 {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("TLS/plaintext drain deadline exceeded; dropping in-flight connections");
@@ -438,9 +472,9 @@ pub enum ControlListenTarget {
     Tcp(SocketAddr),
     /// A local unix-domain socket (always PLAINTEXT — the filesystem permissions are the access gate).
     Unix {
-        /// Absolute socket path to bind. Its directory must already exist, be owned by root or the
-        /// node's user, and not be group/other-writable without the sticky bit (see
-        /// [`bind_control_unix`]).
+        /// Absolute socket path to bind. Its directory must already exist, and every directory on its
+        /// resolved path must be owned by root or the node's user and not group/other-writable
+        /// without the sticky bit (see [`bind_control_unix`]).
         path: std::path::PathBuf,
         /// Resolved octal socket file mode (owner-only `0o600` by default). Fail-closed on chmod error.
         mode: u32,
@@ -454,19 +488,100 @@ pub enum ControlListenTarget {
 /// [`run_with_control_listener`].
 pub type ControlListenerTask = tokio::task::JoinHandle<std::io::Result<()>>;
 
-/// Bind the control-surface listener NOW and spawn its serve loop, returning the task handle.
-///
-/// **FAIL-CLOSED**: the bind (and, for a unix socket, the staged chown/chmod + rename) happens here and
-/// any error is returned to the caller, so a caller that `?`s this NEVER starts serving the public
-/// listener while the control listener silently failed — the control surface is never re-exposed on
-/// the public edge. The returned [`ControlListenerTask`] MUST be supervised
-/// ([`run_with_control_listener`]) so an early exit fails the node and its drain is awaited before the
-/// store closes; `shutdown` should be the SAME shutdown the public listener uses
-/// ([`shutdown_when_fired`]).
-///
-/// `control` is the standalone control-surface router (no fast path). `tls` selects the transport for a
-/// [`Tcp`](ControlListenTarget::Tcp) target — `Some` ⇒ TLS with that (reloadable) config, `None` ⇒
-/// plaintext; a [`Unix`](ControlListenTarget::Unix) target is ALWAYS plaintext (`tls` ignored).
+/// A control-surface listener that is BOUND (and, for a unix socket, staged/chmodded/renamed into
+/// place) but not yet serving. Splitting bind from serve lets the serve path bind FIRST — before it
+/// spawns the scheduler, the gateway prober, or anything else that would need tearing down — so a bind
+/// failure returns with nothing to quiesce (N1).
+pub enum BoundControlListener {
+    /// A bound TCP control listener.
+    Tcp(TcpListener),
+    /// A bound unix-domain control socket.
+    #[cfg(unix)]
+    Unix(BoundControlSocket),
+}
+
+/// Bind the control-surface listener described by `target`. **FAIL-CLOSED**: any error (address in
+/// use, unsafe/missing socket directory, live socket at the path, chmod/chown failure) is returned so
+/// the caller refuses to serve — the control surface is never silently re-merged onto the public edge.
+pub async fn bind_control_listener(
+    target: &ControlListenTarget,
+) -> std::io::Result<BoundControlListener> {
+    match target {
+        ControlListenTarget::Tcp(addr) => {
+            Ok(BoundControlListener::Tcp(TcpListener::bind(*addr).await?))
+        }
+        #[cfg(unix)]
+        ControlListenTarget::Unix { path, mode, group } => Ok(BoundControlListener::Unix(
+            bind_control_unix(path, *mode, group.as_deref()).await?,
+        )),
+        #[cfg(not(unix))]
+        ControlListenTarget::Unix { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unix-domain control listener is only supported on unix platforms",
+        )),
+    }
+}
+
+/// Start serving an already-[bound](bind_control_listener) control listener; infallible. The serve loop
+/// drains with [`CONTROL_DRAIN_DEADLINE`] (strictly inside the public listener's outer drain cap).
+/// `tls` selects the transport for a TCP listener (`Some` ⇒ TLS with that reloadable config); a unix
+/// socket is ALWAYS plaintext. The returned [`ControlListenerTask`] MUST be supervised
+/// ([`run_with_control_listener`]); `shutdown` should be [`shutdown_when_any`] over the public
+/// listener's "fired" signal and the supervisor's stop signal.
+pub fn serve_bound_control_listener<S>(
+    bound: BoundControlListener,
+    control: impl Into<ServeInput>,
+    tls: Option<ReloadableTls>,
+    shutdown: S,
+) -> ControlListenerTask
+where
+    S: Future<Output = ()> + Send + 'static,
+{
+    let control = control.into();
+    match bound {
+        BoundControlListener::Tcp(listener) => {
+            let addr = listener.local_addr().ok();
+            match tls {
+                Some(tls) => {
+                    tracing::info!(
+                        ?addr,
+                        "serving the control surface on a dedicated TLS listener"
+                    );
+                    tokio::spawn(serve_tls_listener_draining(
+                        listener,
+                        tls,
+                        control,
+                        shutdown,
+                        CONTROL_DRAIN_DEADLINE,
+                    ))
+                }
+                None => {
+                    tracing::info!(
+                        ?addr,
+                        "serving the control surface on a dedicated plaintext listener"
+                    );
+                    tokio::spawn(serve_plaintext_listener_draining(
+                        listener,
+                        control,
+                        shutdown,
+                        CONTROL_DRAIN_DEADLINE,
+                    ))
+                }
+            }
+        }
+        #[cfg(unix)]
+        BoundControlListener::Unix(socket) => {
+            tracing::info!(
+                path = %socket.path().display(),
+                "serving the control surface on a dedicated unix-domain socket (plaintext; fs-perms gated)"
+            );
+            tokio::spawn(serve_plaintext_unix(socket, control, shutdown))
+        }
+    }
+}
+
+/// [`bind_control_listener`] + [`serve_bound_control_listener`] in one step (bind errors returned,
+/// fail-closed). Prefer the two-step form on a serve path that spawns other tasks, binding first.
 pub async fn spawn_control_listener<S>(
     target: ControlListenTarget,
     control: impl Into<ServeInput>,
@@ -476,70 +591,52 @@ pub async fn spawn_control_listener<S>(
 where
     S: Future<Output = ()> + Send + 'static,
 {
-    let control = control.into();
-    match target {
-        ControlListenTarget::Tcp(addr) => {
-            // Bind BEFORE serving the public listener: a bind error (addr in use, perms) is returned so
-            // the node refuses to serve rather than leaving the control surface on the public edge.
-            let listener = TcpListener::bind(addr).await?;
-            match tls {
-                Some(tls) => {
-                    tracing::info!(%addr, "serving the control surface on a dedicated TLS listener");
-                    Ok(tokio::spawn(serve_tls_listener(
-                        listener, tls, control, shutdown,
-                    )))
-                }
-                None => {
-                    tracing::info!(%addr, "serving the control surface on a dedicated plaintext listener");
-                    Ok(tokio::spawn(serve_plaintext_listener(
-                        listener, control, shutdown,
-                    )))
-                }
-            }
-        }
-        #[cfg(unix)]
-        ControlListenTarget::Unix { path, mode, group } => {
-            // Stage + chown + chmod + atomic rename BEFORE serving the public listener; errors return.
-            let socket = bind_control_unix(&path, mode, group.as_deref()).await?;
-            tracing::info!(
-                path = %path.display(), mode = format_args!("{mode:#o}"),
-                "serving the control surface on a dedicated unix-domain socket (plaintext; fs-perms gated)"
-            );
-            Ok(tokio::spawn(serve_plaintext_unix(
-                socket, control, shutdown,
-            )))
-        }
-        #[cfg(not(unix))]
-        ControlListenTarget::Unix { .. } => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "unix-domain control listener is only supported on unix platforms",
-        )),
-    }
+    let bound = bind_control_listener(&target).await?;
+    Ok(serve_bound_control_listener(bound, control, tls, shutdown))
 }
 
 /// A shutdown future for a listener that must stop together with the public listener: resolves once
 /// `fired` flips to `true` (the public listener's drain-aware shutdown sends it), or when the sender is
-/// dropped. Lets ONE drain-aware shutdown drive both the public and the control listener.
+/// dropped.
 pub async fn shutdown_when_fired(mut fired: tokio::sync::watch::Receiver<bool>) {
     let _ = fired.wait_for(|f| *f).await;
 }
 
-/// Run the public serve future while SUPERVISING the optional dedicated control-surface listener (M2):
+/// Resolves when EITHER signal fires — the control listener's shutdown: the public listener's
+/// graceful "fired" signal, or the supervisor's stop signal (used when the public listener ended on
+/// its own and the control listener must drain too).
+pub async fn shutdown_when_any(
+    a: tokio::sync::watch::Receiver<bool>,
+    b: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::select! {
+        () = shutdown_when_fired(a) => {}
+        () = shutdown_when_fired(b) => {}
+    }
+}
+
+/// Run the public serve future while SUPERVISING the optional dedicated control-surface listener (M2).
 ///
-/// - the control task ending while the node is still serving (`shutdown_fired` not yet `true`) is a
-///   node failure — the error is returned (the node stops) rather than running on with a dead control
-///   surface that nobody notices;
-/// - on graceful shutdown (`shutdown_fired == true`) BOTH drains are awaited before returning, so the
-///   caller closes the store only after in-flight control requests (kv/project import, sql move, blob
-///   purge, token mint …) have finished;
-/// - if the PUBLIC listener ends without a shutdown (an error), the control task is aborted and the
-///   public result returned.
+/// `fired` is the public listener's graceful-shutdown signal (it flips when the drain-aware shutdown
+/// resolves); `stop` is a signal THIS supervisor raises to stop the other listener when one side ends
+/// unexpectedly. The caller wires the public listener's shutdown to also resolve on `stop`, and the
+/// control listener's shutdown to `fired ∨ stop` ([`shutdown_when_any`]). Then:
+///
+/// - graceful shutdown (`fired`): BOTH drains are awaited before returning, so the caller closes the
+///   store only after in-flight control requests (kv/project import, sql move, blob purge, token mint …)
+///   have finished;
+/// - the control task ends while the node is serving: `stop` is raised and the PUBLIC listener is
+///   drained (its per-connection tasks finish) before the error is returned — the node fails, and the
+///   caller never closes the store under live public connections;
+/// - the public listener ends on its own (an error): `stop` is raised and the CONTROL drain is awaited
+///   before the public result is returned (never an abort that strands its per-connection tasks).
 ///
 /// `control = None` is exactly `public.await` (the merged build).
 pub async fn run_with_control_listener<F, E>(
     public: F,
     control: Option<ControlListenerTask>,
-    shutdown_fired: tokio::sync::watch::Receiver<bool>,
+    fired: tokio::sync::watch::Receiver<bool>,
+    stop: tokio::sync::watch::Sender<bool>,
 ) -> Result<(), E>
 where
     F: Future<Output = Result<(), E>>,
@@ -551,20 +648,17 @@ where
     tokio::pin!(public);
     tokio::select! {
         res = &mut public => {
-            if *shutdown_fired.borrow() {
-                // Graceful: the control listener received the same shutdown — wait for its drain.
-                let ctrl = control_outcome(control.await);
-                res?;
-                ctrl.map_err(E::from)
-            } else {
-                // The public listener ended unexpectedly; stop the control listener with it.
-                control.abort();
-                let _ = control.await;
-                res
+            if !*fired.borrow() {
+                // The public listener ended without a graceful shutdown: stop the control listener and
+                // wait for ITS drain (never abort — that would strand its in-flight connections).
+                let _ = stop.send(true);
             }
+            let ctrl = control_outcome(control.await);
+            res?;
+            ctrl.map_err(E::from)
         }
         ctrl = &mut control => {
-            if *shutdown_fired.borrow() {
+            if *fired.borrow() {
                 // Graceful: the control drain just finished first — finish the public drain too.
                 let res = public.await;
                 res?;
@@ -575,6 +669,10 @@ where
                     Ok(()) => "it stopped without an error".to_string(),
                 };
                 tracing::error!(%why, "the control-surface listener exited while the node was serving");
+                // Stop the public listener and wait for its drain before failing the node, so the caller
+                // never closes the store under live public connections.
+                let _ = stop.send(true);
+                let _ = public.await;
                 Err(E::from(std::io::Error::other(format!(
                     "control-surface listener exited before shutdown: {why}"
                 ))))
@@ -640,11 +738,14 @@ const STALE_SOCKET_PROBE: std::time::Duration = std::time::Duration::from_secs(5
 /// Bind the control-surface unix socket at `path` with file `mode` (and optional `group`), race-free
 /// and **fail-closed** throughout (M1 + L1):
 ///
-/// 1. **Parent directory gate.** The parent must exist, be a directory, NOT be group/other-writable
-///    unless it carries the sticky bit, and be owned by root or by this process's user. The parent's
-///    permissions are the PORTABLE access gate: some platforms (BSD/macOS) do not enforce the socket
-///    file's own mode on `connect()`, so operators should put the socket in a directory only the
-///    intended principals can traverse.
+/// 1. **Directory chain gate (N3).** The parent is resolved to its canonical (symlink-free) path and
+///    EVERY directory from `/` down to it must be owned by root or by this process's user and must not
+///    be group/other-writable unless it carries the sticky bit; the parent is then opened
+///    `O_DIRECTORY|O_NOFOLLOW` and its `fstat` identity must match. Since no other principal can modify
+///    any directory on that resolved path, every later path-based operation (bind, chown, chmod,
+///    rename, unlink) is race-free. The directory permissions are also the PORTABLE access gate: some
+///    platforms (BSD/macOS) do not enforce the socket file's own mode on `connect()`, so operators
+///    should put the socket in a directory only the intended principals can traverse.
 /// 2. **Pre-existing path (L1).** A pre-existing SOCKET is probed with `connect()`: if something is
 ///    listening (a second instance / blue-green peer) — or the probe can't tell — binding is REFUSED;
 ///    only a DEAD socket (connection refused) is unlinked. A pre-existing NON-socket is never touched.
@@ -677,13 +778,17 @@ pub async fn bind_control_unix(
             ));
         }
     };
-    path.file_name().ok_or_else(|| {
+    let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("control socket path {} has no file name", path.display()),
         )
     })?;
-    check_control_socket_parent(parent)?;
+    // (1) Resolve + verify the directory chain; from here on everything uses the CANONICAL path.
+    let parent_buf = trusted_control_socket_dir(parent)?;
+    let parent = parent_buf.as_path();
+    let path_buf = parent.join(file_name);
+    let path = path_buf.as_path();
 
     // (2) A pre-existing path: refuse a non-socket; probe a socket; unlink only a dead one.
     match std::fs::symlink_metadata(path) {
@@ -812,13 +917,21 @@ pub async fn bind_control_unix(
     })
 }
 
-/// The parent-directory gate for the control socket (M1): it must be a directory owned by root or by
-/// this process's user, and must not be group/other-writable unless sticky — otherwise another local
-/// principal could replace or pre-empt the socket entry.
+/// The directory-chain gate for the control socket (M1 + N3). Resolves `parent` to its canonical,
+/// symlink-free path and checks EVERY directory on it, from the socket's parent up to `/`: each must be
+/// a real directory owned by root or by this process's user, and none may be group/other-writable unless
+/// it carries the sticky bit (like `/tmp`). Checking only the immediate parent — by a path that follows
+/// symlinks — would let a principal who controls an ancestor (or a symlink on the way) swap the
+/// directory out between the check and the bind; with the whole resolved chain trusted, nobody else can
+/// change any component, so subsequent path-based operations on the canonical path are race-free. As a
+/// final pin the parent is opened `O_DIRECTORY|O_NOFOLLOW` and its `fstat` `(dev, ino)` must match the
+/// directory that was checked. Returns the canonical parent.
 #[cfg(unix)]
-fn check_control_socket_parent(parent: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = std::fs::metadata(parent).map_err(|e| {
+pub(crate) fn trusted_control_socket_dir(
+    parent: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let canonical = std::fs::canonicalize(parent).map_err(|e| {
         std::io::Error::new(
             e.kind(),
             format!(
@@ -827,41 +940,59 @@ fn check_control_socket_parent(parent: &std::path::Path) -> std::io::Result<()> 
             ),
         )
     })?;
-    if !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "control socket parent {} is not a directory",
-                parent.display()
-            ),
-        ));
-    }
-    let dir_mode = meta.permissions().mode();
-    if dir_mode & 0o022 != 0 && dir_mode & 0o1000 == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "control socket directory {} is group/other-writable without the sticky bit (mode \
-                 {:#o}) — another user could replace the socket; use a directory only the node's \
-                 user (or root) can write",
-                parent.display(),
-                dir_mode & 0o7777
-            ),
-        ));
-    }
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    if meta.uid() != 0 && meta.uid() != euid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "control socket directory {} is owned by uid {} (not root or this node's uid {euid})",
-                parent.display(),
-                meta.uid()
-            ),
-        ));
+    for dir in canonical.ancestors() {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "control socket path component {} is not a directory",
+                    dir.display()
+                ),
+            ));
+        }
+        let dir_mode = meta.permissions().mode();
+        if dir_mode & 0o022 != 0 && dir_mode & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "control socket directory chain: {} is group/other-writable without the sticky \
+                     bit (mode {:#o}) — another user could replace a path component; every directory \
+                     on the socket path must be writable only by the node's user (or root)",
+                    dir.display(),
+                    dir_mode & 0o7777
+                ),
+            ));
+        }
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "control socket directory chain: {} is owned by uid {} (not root or this node's \
+                     uid {euid})",
+                    dir.display(),
+                    meta.uid()
+                ),
+            ));
+        }
     }
-    Ok(())
+    // Identity pin: open the (now symlink-free) parent WITHOUT following and compare its fstat identity
+    // with the directory we just checked.
+    let checked = std::fs::symlink_metadata(&canonical)?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&canonical)?;
+    let opened = dir.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(std::io::Error::other(format!(
+            "control socket directory {} changed while it was being checked",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Look up a group's numeric gid by name (startup-only; fail-closed if the group does not exist).
@@ -948,7 +1079,7 @@ where
             }
         }
     }
-    drain(&inflight).await;
+    drain(&inflight, CONTROL_DRAIN_DEADLINE).await;
     // Don't leave a stale socket behind — but remove the path ONLY if it is still this socket, so a
     // newer instance that took over the path (blue-green) is never unlinked out from under itself.
     if socket.is_still_ours() {
@@ -1049,37 +1180,42 @@ mod control_unix_tests {
         no_staging_leftovers(dir.path());
     }
 
-    /// M1: the socket only ever APPEARS at its path with the final mode — it is bound + chmodded in a
-    /// private staging directory and atomically renamed in, so even under a permissive umask nothing can
-    /// connect during the bind→chmod window. Asserted under umask 000 (the container worst case): the
-    /// socket at `path` is already the requested mode, and a parent directory another user could write
-    /// (group/other-writable, no sticky bit) is refused; a sticky one is allowed.
-    #[tokio::test]
-    async fn m1_staged_bind_publishes_final_mode_and_gates_the_parent() {
-        let dir = private_dir();
-        // SAFETY: `umask` is process-global; this test restores it. A wide-open umask is the worst case
-        // for a bind-then-chmod sequence (the socket would briefly be 0777 at `path`).
-        let old = unsafe { libc::umask(0) };
-        let sock = dir.path().join("api.sock");
-        let res = bind_control_unix(&sock, 0o600, None).await;
-        unsafe { libc::umask(old) };
-        let bound = res.expect("bind under umask 000");
+    /// The staged-bind assertions: the socket at `path` already has the final mode, and the listener was bound in the private staging directory and
+    /// renamed in (its bound name is NOT `path`) — a bind-at-path-then-chmod implementation (the pre-fix
+    /// window) would report `path` here.
+    fn assert_staged_bind(bound: &super::BoundControlSocket, sock: &std::path::Path) {
         assert_eq!(
-            mode_of(&sock),
+            mode_of(sock),
             0o600,
             "the socket must appear at its path already at the final mode"
         );
-        // The bind happened in the private staging directory and was renamed in (so the socket was never
-        // reachable at `path` before its mode was set) — the listener's bound name is NOT `path`. A
-        // bind-at-path-then-chmod implementation (the pre-fix window) would report `path` here.
         let bound_at = bound.listener.local_addr().unwrap();
         let bound_at = bound_at.as_pathname().map(std::path::Path::to_path_buf);
         assert!(bound_at.is_some(), "a pathname socket");
         assert_ne!(
             bound_at.as_deref(),
-            Some(sock.as_path()),
+            Some(bound.path()),
             "the socket must be bound in the staging dir and renamed in, not bound at its final path"
         );
+    }
+
+    /// M1: the socket is bound + chmodded in a private staging directory and atomically renamed in, so it
+    /// only ever APPEARS at its path with the final mode. The parent gate refuses a group/other-writable
+    /// non-sticky parent, accepts a sticky one, and fails closed on a missing parent.
+    ///
+    /// N4: this deliberately does NOT change the process-wide `umask` (and does not spawn a subprocess to
+    /// do so). The staged-bind property is proven umask-independently by the listener's bound name being
+    /// the staging path (see [`assert_staged_bind`]) — whatever the umask, the socket was never reachable
+    /// at its final path before its mode was set. Mutating `umask` would race concurrent tests' file
+    /// modes, and spawning a child from a test lets it inherit other tests' listening fds (macOS sets
+    /// `FD_CLOEXEC` after `socket()`), keeping their sockets alive — both make other tests flaky under
+    /// load, so neither is used.
+    #[tokio::test]
+    async fn m1_staged_bind_publishes_final_mode_and_gates_the_parent() {
+        let dir = private_dir();
+        let sock = dir.path().join("api.sock");
+        let bound = bind_control_unix(&sock, 0o600, None).await.expect("bind");
+        assert_staged_bind(&bound, &sock);
         no_staging_leftovers(dir.path());
         drop(bound);
 
@@ -1104,6 +1240,53 @@ mod control_unix_tests {
             bind_control_unix(&dir.path().join("nope/api.sock"), 0o600, None)
                 .await
                 .is_err()
+        );
+    }
+
+    /// N3: the WHOLE resolved directory chain is gated, not just the immediate parent: a private (0700)
+    /// parent under a world-writable non-sticky ANCESTOR is refused (whoever controls that ancestor
+    /// could swap the parent out between check and bind). A symlinked parent is resolved, and the socket
+    /// is published at the canonical (symlink-free) location; a symlink into an untrusted chain is
+    /// refused.
+    #[tokio::test]
+    async fn n3_whole_directory_chain_is_gated_and_symlinks_resolved() {
+        let dir = private_dir();
+        // World-writable, non-sticky ancestor with a private child.
+        let open = dir.path().join("open-ancestor");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let inner = open.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = bind_control_unix(&inner.join("api.sock"), 0o600, None)
+            .await
+            .err()
+            .expect("a private parent under a world-writable ancestor must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
+
+        // A symlink into that untrusted chain is refused too.
+        let bad_link = dir.path().join("bad-link");
+        std::os::unix::fs::symlink(&inner, &bad_link).unwrap();
+        assert!(
+            bind_control_unix(&bad_link.join("api.sock"), 0o600, None)
+                .await
+                .is_err()
+        );
+
+        // A symlinked parent into a TRUSTED directory works, and binds at the canonical location.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let bound = bind_control_unix(&link.join("api.sock"), 0o600, None)
+            .await
+            .expect("a symlinked parent into a trusted dir is fine");
+        let canonical_real = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(bound.path(), canonical_real.join("api.sock"));
+        assert!(
+            link.join("api.sock").exists(),
+            "reachable via the configured path"
         );
     }
 
@@ -1231,16 +1414,28 @@ mod control_unix_tests {
     }
 
     /// M2: an early control-listener exit (while the node is serving) FAILS the node instead of going
-    /// unnoticed — even though the public listener would serve forever.
+    /// unnoticed — and the PUBLIC listener is stopped and DRAINED before the error is returned, so the
+    /// caller never closes the store under live public connections.
     #[tokio::test]
-    async fn m2_early_control_exit_fails_the_node() {
-        let (_tx, fired) = tokio::sync::watch::channel(false);
+    async fn m2_early_control_exit_stops_and_drains_public_then_fails() {
+        let (_fired_tx, fired) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let public_drained = Arc::new(AtomicBool::new(false));
         let control =
             tokio::spawn(async { Err::<(), _>(std::io::Error::other("control accept loop died")) });
-        let public = std::future::pending::<std::io::Result<()>>();
+        let public = {
+            let drained = public_drained.clone();
+            async move {
+                // The public listener serves until told to stop, then drains in-flight work.
+                shutdown_when_fired(stop_rx).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                drained.store(true, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            }
+        };
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            run_with_control_listener(public, Some(control), fired),
+            run_with_control_listener(public, Some(control), fired, stop_tx),
         )
         .await
         .expect("supervision must return promptly when the control task dies");
@@ -1248,6 +1443,41 @@ mod control_unix_tests {
         assert!(
             err.to_string().contains("control-surface listener exited"),
             "{err}"
+        );
+        assert!(
+            public_drained.load(Ordering::SeqCst),
+            "the public listener must be stopped and drained before the error is returned"
+        );
+    }
+
+    /// M2: if the PUBLIC listener ends on its own (an error, no graceful shutdown), the control listener
+    /// is told to stop and its drain is AWAITED (never aborted, which would strand its in-flight
+    /// connections), then the public result is returned.
+    #[tokio::test]
+    async fn m2_public_exit_stops_and_drains_control() {
+        let (_fired_tx, fired) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let control_drained = Arc::new(AtomicBool::new(false));
+        let control = {
+            let drained = control_drained.clone();
+            let stop = super::shutdown_when_any(fired.clone(), stop_rx);
+            tokio::spawn(async move {
+                stop.await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let public = async { Err::<(), _>(std::io::Error::other("public accept loop died")) };
+        let res = run_with_control_listener(public, Some(control), fired, stop_tx).await;
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("public accept loop died")
+        );
+        assert!(
+            control_drained.load(Ordering::SeqCst),
+            "the control listener must be stopped and drained, not aborted"
         );
     }
 
@@ -1257,10 +1487,11 @@ mod control_unix_tests {
     #[tokio::test]
     async fn m2_shutdown_awaits_the_control_drain() {
         let (tx, fired) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let drained = Arc::new(AtomicBool::new(false));
         let control = {
             let drained = drained.clone();
-            let stop = shutdown_when_fired(fired.clone());
+            let stop = super::shutdown_when_any(fired.clone(), stop_rx);
             tokio::spawn(async move {
                 stop.await;
                 // A slow in-flight control request draining after the shutdown signal.
@@ -1277,12 +1508,58 @@ mod control_unix_tests {
             }
         };
         let _ = tx.send(true);
-        run_with_control_listener(public, Some(control), fired)
+        run_with_control_listener(public, Some(control), fired, stop_tx)
             .await
             .expect("graceful shutdown");
         assert!(
             drained.load(Ordering::SeqCst),
             "the supervisor returned before the control listener finished draining"
         );
+    }
+
+    /// N1 / fail-closed, end to end through the real plaintext `serve_with`: if the dedicated control
+    /// listener cannot bind (its address is already taken), `serve_with` returns the bind error promptly
+    /// and never starts serving — the control surface is not silently re-merged onto the public
+    /// listener. (The control bind now happens before the scheduler / gateway prober are spawned, so this
+    /// early return has nothing to quiesce.)
+    #[tokio::test]
+    async fn n1_serve_with_refuses_to_serve_when_the_control_listener_cannot_bind() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control_addr = taken.local_addr().unwrap();
+        let deploy = DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(std::env::temp_dir())),
+            Arc::new(MemoryKv::new()),
+        );
+        let options = ServerOptions {
+            control_listen: Some(crate::ControlListenTarget::Tcp(control_addr)),
+            ..Default::default()
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::serve_with(
+                "127.0.0.1:0".parse().unwrap(),
+                deploy,
+                Auth::disabled(),
+                HandlerRuntime::disabled(),
+                options,
+            ),
+        )
+        .await
+        .expect("serve_with must return (refuse), not serve, when the control bind fails");
+        let err = res.expect_err("a control bind failure must refuse to serve");
+        assert!(
+            err.to_string().to_lowercase().contains("in use"),
+            "expected an address-in-use refusal, got: {err}"
+        );
+        drop(taken);
+    }
+
+    /// M2: the control listener's own drain deadline is STRICTLY inside the public serve path's outer
+    /// drain cap (both are armed by the same shutdown signal), so the outer cap can never drop the
+    /// supervisor while the control drain is still running.
+    #[test]
+    fn m2_control_drain_is_strictly_inside_the_outer_drain_cap() {
+        assert!(super::CONTROL_DRAIN_DEADLINE < crate::DRAIN_DEADLINE);
+        assert!(super::CONTROL_DRAIN_DEADLINE < super::DRAIN_DEADLINE);
     }
 }

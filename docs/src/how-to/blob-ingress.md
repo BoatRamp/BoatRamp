@@ -395,7 +395,8 @@ deciding whether to echo the origin; the caps are applied on the authenticated
 write. Validated fail-closed at config load: identity is required and may not
 contain `/` or surrounding whitespace; a duplicate `(project, site, container)`
 triple is refused; and each origin must be an **exact serialized origin** —
-`https://` or `http://`, a lower-case host, an optional port, and **no** path,
+`https://` or `http://`, a lower-case host, an optional non-default port (no
+explicit `:443`/`:80` — browsers omit it from `Origin`), and **no** path,
 trailing slash, query, userinfo, or wildcard (`"*"`, `"null"`, and
 `"https://*.example.com"` are all refused). See
 [`serve.s3_ingress_containers`](../reference/boatramp-cfg.md#serves3_ingress_containers)

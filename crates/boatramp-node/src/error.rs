@@ -40,6 +40,21 @@ pub enum Error {
          the `dev` security profile / `allow_unauthenticated_public_bind` for local dev"
     )]
     UnauthenticatedControlSocket { path: std::path::PathBuf, mode: u32 },
+    /// Refusing to serve an UNAUTHENTICATED control surface on a unix socket whose directory chain lets
+    /// other local users traverse to it (H1): some platforms (BSD/macOS) do not enforce the socket
+    /// file's own mode on `connect()`, so with auth disabled at least one directory on the socket's
+    /// resolved path must deny group AND other traversal (e.g. a `0700` socket directory).
+    #[error(
+        "refusing to serve an unauthenticated control surface on a unix socket in {dir:?}: {reason}. \
+         Control-plane auth is disabled and some platforms do not enforce socket-file permissions, so \
+         the socket must live under a directory other users cannot traverse (e.g. mode 0700). \
+         Configure auth keys, use a private directory, or set the `dev` security profile / \
+         `allow_unauthenticated_public_bind` for local dev"
+    )]
+    UnauthenticatedControlSocketDir {
+        dir: std::path::PathBuf,
+        reason: String,
+    },
     /// The `[serve.control_listen]` TCP address collides with another listener the node binds — the
     /// same port on the same IP, or on an overlapping wildcard (`0.0.0.0` / `[::]`) (L5). Checked at
     /// serve time against the RESOLVED addresses (CLI/env can supply `serve.addr`), fail-closed.

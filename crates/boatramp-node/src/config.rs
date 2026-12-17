@@ -3434,7 +3434,16 @@ pub fn validate_cors_origin(origin: &str) -> Result<(), &'static str> {
     // Split an optional port (bracketed IPv6 literals keep their inner colons).
     let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
         match inner.split_once(']') {
-            Some((h, tail)) => (h, tail.strip_prefix(':')),
+            Some((h, "")) => (h, None),
+            Some((h, tail)) => match tail.strip_prefix(':') {
+                Some(p) => (h, Some(p)),
+                None => {
+                    return Err(
+                        "a `cors_allowed_origins` entry has unexpected characters after the \
+                                IPv6 literal (only `:port` may follow `]`)",
+                    );
+                }
+            },
             None => return Err("a `cors_allowed_origins` entry has an unterminated IPv6 literal"),
         }
     } else {
@@ -3452,10 +3461,22 @@ pub fn validate_cors_origin(origin: &str) -> Result<(), &'static str> {
                     `Origin` host lower-cased, so an upper-case entry would never match)",
         );
     }
-    if let Some(p) = port
-        && !matches!(p.parse::<u32>(), Ok(n) if (1..=65535).contains(&n))
-    {
-        return Err("a `cors_allowed_origins` entry has an invalid port (must be 1-65535)");
+    if let Some(p) = port {
+        let n = match p.parse::<u32>() {
+            Ok(n) if (1..=65535).contains(&n) => n,
+            _ => {
+                return Err("a `cors_allowed_origins` entry has an invalid port (must be 1-65535)");
+            }
+        };
+        // A browser OMITS the scheme's default port from the `Origin` it sends, so an explicit
+        // `https://x:443` / `http://x:80` entry would never match — refuse it with a clear cure.
+        if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
+            return Err(
+                "a `cors_allowed_origins` entry names the scheme's DEFAULT port explicitly \
+                        (`https://…:443` / `http://…:80`) — browsers omit it from `Origin`, so it would \
+                        never match; drop the port",
+            );
+        }
     }
     Ok(())
 }
@@ -3484,9 +3505,11 @@ pub enum ControlListen {
     Tcp(SocketAddr),
     /// Serve the control surface (`/api` + console + `/mcp`) on a unix-domain socket (local-only,
     /// PLAINTEXT; the filesystem permissions are the access gate). REMOVED from the public listener. The
-    /// containing directory must already exist (the node does not create it), be owned by root or the
-    /// node's user, and not be group/other-writable without the sticky bit — the directory's
-    /// permissions are the portable gate (BSD/macOS do not enforce socket-file modes on connect). (A
+    /// containing directory must already exist (the node does not create it), and every directory on
+    /// its resolved path must be owned by root or the node's user and not group/other-writable without
+    /// the sticky bit — the directory permissions are the portable gate (BSD/macOS do not enforce
+    /// socket-file modes on connect; with auth disabled some directory on the path must also deny
+    /// group/other traversal). (A
     /// browser cannot reach a console over a unix socket — use the `Tcp` variant for a browsable split
     /// console.)
     Unix {
@@ -7388,6 +7411,11 @@ mod tests {
             "https://app.example.com:0",
             "https://app.example.com:99999",
             "https://",
+            // L3 nits: an explicit default port never matches a browser Origin; junk after `]`.
+            "https://app.example.com:443",
+            "http://app.example.com:80",
+            "https://[::1]x",
+            "https://[::1]:8443x",
         ] {
             let err = parse("blog", "main", "photos", bad)
                 .expect_err(&format!("origin {bad:?} must be refused"));
@@ -7401,7 +7429,10 @@ mod tests {
             "https://app.example.com",
             "http://localhost:3000",
             "https://[::1]:8443",
+            "https://[::1]",
             "http://127.0.0.1:5173",
+            "https://app.example.com:8443",
+            "http://app.example.com:443",
         ] {
             parse("blog", "main", "photos", good)
                 .unwrap_or_else(|e| panic!("origin {good:?} should be accepted: {e}"));

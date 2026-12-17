@@ -1905,7 +1905,7 @@ pub async fn run(args: ServeArgs, config: &ServerConfig) -> Result<()> {
             // No `[cluster]` section: synthesize defaults (a flag-only bring-up).
             // The mesh binds the default port on the same host as `serve.addr`.
             crate::config::ClusterConfig {
-                listen: std::net::SocketAddr::new(addr.ip(), DEFAULT_MESH_PORT),
+                listen: synthesized_mesh_listen(addr),
                 root_pubkeys: Vec::new(),
                 seeds: Vec::new(),
                 join_token: None,
@@ -2662,32 +2662,21 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     // is the flag/env/config-resolved public bind, which config-load validation cannot see. A dedicated
     // TCP control address must not collide (wildcard-aware) with any other listener this node binds.
     {
-        let mut others: Vec<(String, SocketAddr)> = Vec::new();
-        if let Some(a) = serve_cfg.s3_ingress_addr {
-            others.push(("`serve.s3_ingress_addr` (S3-ingress face)".to_string(), a));
-        }
-        #[cfg(feature = "tls")]
-        if !matches!(args.tls, TlsMode::Off)
-            && let Some(a) = serve_cfg.http_redirect_addr
-        {
-            others.push(("`serve.http_redirect_addr`".to_string(), a));
-        }
-        if let Some(cluster) = config.cluster.as_ref() {
-            others.push((
-                "`cluster.listen` (Raft peer mesh)".to_string(),
-                cluster.listen,
-            ));
-        }
-        for (name, listener) in &serve_cfg.listeners {
-            if let Some(bind) = listener.bind {
-                others.push((format!("`serve.listeners.{name}`"), bind));
-            }
-        }
+        let tls_on = !matches!(args.tls, TlsMode::Off);
+        let others = control_listen_others(
+            &serve_cfg,
+            effective_mesh_listen(
+                config.cluster.as_ref(),
+                args.cluster_init || args.cluster_join.is_some(),
+                addr,
+            ),
+            tls_on,
+        );
         boatramp_node::control_listen::validate_control_listen_runtime(
             addr,
             options.control_listen.as_ref(),
             &others,
-            !matches!(args.tls, TlsMode::Off),
+            tls_on,
         )?;
     }
     // Fail-closed (H1): don't expose an unauthenticated control surface on a public bind. Checked where
@@ -4519,6 +4508,56 @@ fn spawn_listeners(
 #[cfg(feature = "cluster")]
 const DEFAULT_MESH_PORT: u16 = 7000;
 
+/// The Raft peer-mesh address a flag-only cluster bring-up (`--cluster-init` / `--cluster-join`, no
+/// `[cluster]` section) binds: the default mesh port on the same host as `serve.addr`.
+fn synthesized_mesh_listen(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip(), DEFAULT_MESH_PORT)
+}
+
+/// The Raft peer-mesh address this node will bind when it runs as a cluster member: `[cluster].listen`
+/// when configured; for a flag-only bring-up (`cluster_flags`), the [synthesized](synthesized_mesh_listen)
+/// default; `None` on a single node.
+fn effective_mesh_listen(
+    cluster: Option<&crate::config::ClusterConfig>,
+    cluster_flags: bool,
+    addr: SocketAddr,
+) -> Option<SocketAddr> {
+    match cluster {
+        Some(c) => Some(c.listen),
+        None => cluster_flags.then(|| synthesized_mesh_listen(addr)),
+    }
+}
+
+/// Every OTHER listener this node binds, as `(description, addr)`, for the `[serve.control_listen]`
+/// collision check (L5): the S3-ingress face, the HTTP→HTTPS redirect (TLS modes only — it is only
+/// bound there), the Raft peer mesh (configured OR synthesized for a flag-only cluster), and each
+/// `[serve.listeners]` bind.
+fn control_listen_others(
+    serve_cfg: &crate::config::ServeConfig,
+    mesh_listen: Option<SocketAddr>,
+    tls_on: bool,
+) -> Vec<(String, SocketAddr)> {
+    let mut others: Vec<(String, SocketAddr)> = Vec::new();
+    if let Some(a) = serve_cfg.s3_ingress_addr {
+        others.push(("`serve.s3_ingress_addr` (S3-ingress face)".to_string(), a));
+    }
+    if tls_on
+        && cfg!(feature = "tls")
+        && let Some(a) = serve_cfg.http_redirect_addr
+    {
+        others.push(("`serve.http_redirect_addr`".to_string(), a));
+    }
+    if let Some(mesh) = mesh_listen {
+        others.push(("the cluster Raft peer mesh".to_string(), mesh));
+    }
+    for (name, listener) in &serve_cfg.listeners {
+        if let Some(bind) = listener.bind {
+            others.push((format!("`serve.listeners.{name}`"), bind));
+        }
+    }
+    others
+}
+
 // The mesh-rotation propagation delay, the join proof-skew / member-assertion TTLs, the mesh
 // key-rotation cadence parser (`parse_rotation_interval`), the `/api/cluster/*` control bridge
 // (`ClusterMeshControl`), the mesh client-write authorizer (`MeshWriteAuthz`) + its builder
@@ -5916,6 +5955,17 @@ async fn serve_router_over_tls(
     // this node's reloadable cert for a `Tcp` target; a `Unix` target is always plaintext, gated by the
     // socket's filesystem permissions).
     let control_listen = options.control_listen.take();
+    // FAIL-CLOSED + N1: BIND the dedicated control listener first — before the scheduler (or anything
+    // else) is spawned — so a bind/chmod/chown failure refuses to serve with nothing to quiesce, and the
+    // control surface is never silently re-merged onto the public edge.
+    let control_bound = match &control_listen {
+        Some(target) => Some(
+            boatramp_server::bind_control_listener(target)
+                .await
+                .map_err(|e| Error::Serve(e.into()))?,
+        ),
+        None => None,
+    };
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).
@@ -5923,39 +5973,28 @@ async fn serve_router_over_tls(
     let scheduler = handlers.spawn_scheduler(deploy.clone());
     // ONE drain-aware shutdown drives both the public listener and the dedicated control listener: the
     // public listener's shutdown future flips `fired` once the AC-1 drain hold has elapsed, and the
-    // control listener stops on the same flip (`shutdown_when_fired`).
+    // control listener stops on the same flip. `stop` is the supervisor's signal to stop one listener
+    // when the other ends unexpectedly (M2).
     let (fired_tx, fired_rx) = tokio::sync::watch::channel(false);
-    let (app, fast, control_task) = match control_listen {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (app, fast, control_task) = match control_listen.zip(control_bound) {
         None => {
             let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
             (app, fast, None)
         }
-        Some(target) => {
+        Some((target, bound)) => {
             let (public, control, fast) =
                 boatramp_server::router_with_fast_split(deploy, auth, handlers, options, &target);
-            // FAIL-CLOSED: bind the control listener NOW (before serving the public listener below); a
-            // bind/chmod/chown error propagates so the node refuses to serve rather than leaving the
-            // control surface silently merged on the public edge. A `Tcp` target shares this node's
-            // reloadable TLS cert; a `Unix` target ignores it (always plaintext). The task is
-            // SUPERVISED below (an early exit fails the node; its drain completes before we return).
-            match boatramp_server::spawn_control_listener(
-                target,
+            // Serve the already-bound control listener: a `Tcp` listener shares this node's reloadable
+            // TLS cert; a `Unix` socket ignores it (always plaintext). SUPERVISED below (an early exit
+            // fails the node; its drain completes before we return).
+            let task = boatramp_server::serve_bound_control_listener(
+                bound,
                 control,
                 Some(tls.clone()),
-                boatramp_server::shutdown_when_fired(fired_rx.clone()),
-            )
-            .await
-            {
-                Ok(task) => (public, fast, Some(task)),
-                Err(e) => {
-                    // Refusing to serve: quiesce the already-spawned scheduler before returning (Part A).
-                    #[cfg(feature = "handlers")]
-                    if let Some(handle) = scheduler {
-                        handle.quiesce().await;
-                    }
-                    return Err(Error::Serve(e.into()));
-                }
-            }
+                boatramp_server::shutdown_when_any(fired_rx.clone(), stop_rx.clone()),
+            );
+            (public, fast, Some(task))
         }
     };
     // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and — unless
@@ -5990,15 +6029,20 @@ async fn serve_router_over_tls(
         (app, fast)
     };
     let public_shutdown = async move {
-        boatramp_server::drain_aware_shutdown(readiness, drain_delay).await;
+        tokio::select! {
+            () = boatramp_server::drain_aware_shutdown(readiness, drain_delay) => {}
+            () = boatramp_server::shutdown_when_fired(stop_rx) => {}
+        }
         let _ = fired_tx.send(true);
     };
     // Supervise the optional control listener alongside the public TLS serve (M2): an early control
-    // exit fails the node; on shutdown both drains finish before the store is closed.
+    // exit stops + drains the public listener and fails the node; on shutdown both drains finish before
+    // the store is closed.
     let serve_result = boatramp_server::run_with_control_listener(
         boatramp_server::serve_tls(addr, tls, (app, fast), public_shutdown),
         control_task,
         fired_rx,
+        stop_tx,
     )
     .await;
     // Fully quiesce the background scheduler (delivery drainer + blob watchers + in-flight crons)
@@ -8019,5 +8063,47 @@ mod tests {
         // The merged policy still carries the GLOBAL default caps (never `None` out of `container_policy`).
         assert!(d.max_concurrent_uploads.is_some());
         assert!(d.staging_gc_ttl.is_some());
+    }
+
+    /// L5 gap: a FLAG-ONLY cluster (`--cluster-init`/`--cluster-join`, no `[cluster]` section) binds a
+    /// SYNTHESIZED Raft mesh listener (`addr.ip():DEFAULT_MESH_PORT`). It must be in the control-listen
+    /// collision set, so a control listener on that port is refused at startup instead of racing the
+    /// mesh for it.
+    #[test]
+    fn l5_flag_only_cluster_mesh_listener_is_collision_checked() {
+        let addr: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let serve_cfg = crate::config::ServeConfig::default();
+        // Flag-only cluster ⇒ the synthesized mesh listener is in the collision set.
+        let mesh = super::effective_mesh_listen(None, true, addr).expect("flag-only cluster mesh");
+        assert_eq!(mesh, SocketAddr::new(addr.ip(), super::DEFAULT_MESH_PORT));
+        let others = super::control_listen_others(&serve_cfg, Some(mesh), false);
+        assert!(others.iter().any(|(_, a)| *a == mesh), "{others:?}");
+        let ctrl = boatramp_server::ControlListenTarget::Tcp(SocketAddr::new(
+            addr.ip(),
+            super::DEFAULT_MESH_PORT,
+        ));
+        assert!(matches!(
+            boatramp_node::control_listen::validate_control_listen_runtime(
+                addr,
+                Some(&ctrl),
+                &others,
+                false
+            ),
+            Err(boatramp_node::error::Error::ControlListenCollision { .. })
+        ));
+        // No cluster ⇒ no mesh listener; a configured `[cluster]` wins over the synthesized default.
+        assert!(super::effective_mesh_listen(None, false, addr).is_none());
+        let configured = crate::config::ClusterConfig {
+            listen: "10.0.0.2:7100".parse().unwrap(),
+            root_pubkeys: Vec::new(),
+            seeds: Vec::new(),
+            join_token: None,
+            store_dir: None,
+            mesh: None,
+        };
+        assert_eq!(
+            super::effective_mesh_listen(Some(&configured), true, addr),
+            Some("10.0.0.2:7100".parse().unwrap())
+        );
     }
 }
