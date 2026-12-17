@@ -177,14 +177,10 @@ pub fn events(_ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> {
 }
 
 /// `GET /settings` — the effective settings: the caller's own override of a key wins over the
-/// shared base row.
+/// shared base row. The route runs under in-site tenancy, where the host confines every statement
+/// (and refuses raw DDL), so the `settings (tenant_id, key, value)` table comes from a migration.
 #[handler(route = "GET /settings")]
 pub fn settings(_ctx: Ctx, _req: Request) -> Result<Response> {
-    let raw = sql::open_default()?;
-    raw.execute(
-        "CREATE TABLE IF NOT EXISTS settings (tenant_id TEXT, key TEXT NOT NULL, value TEXT NOT NULL)",
-        boatramp_sdk::params![],
-    )?;
     let rows = Setting::select()
         .own_first()
         .order_by(Setting::KEY)
