@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Merge-gate check that the SDK packages are SELF-CONTAINED as published
+# (PLAN-first-party-ergonomic-sdk §3.2, ratified decision D2: the host WIT is copied at publish,
+# never committed). Run from the repo root (CI: the `sdk-package` job; locally: `just sdk-package-check`).
+#
+#  1. stage the canonical WIT exactly as the release path does (`just sdk-stage-wit`);
+#  2. `cargo package --list`: the crate carries wit/ == crates/boatramp-handlers/wit file for file,
+#     sdk-wit/ == the committed sdk-wit, and nothing stray;
+#  3. package boatramp-sdk-macros + boatramp-sdk, extract the .crate OUTSIDE the repo (no neighbour
+#     to fall back on) and build it for wasm32-wasip2 — the published artifact compiles alone;
+#  4. npm: `npm ci`, unit tests, then `npm pack --dry-run --json` must carry the same wit/ set plus
+#     dist/ and the generated types/.
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+fail() { echo "::error::sdk-package-check: $*" >&2; exit 1; }
+
+just sdk-stage-wit
+
+canonical="$(cd crates/boatramp-handlers/wit && find . -type f | sed 's#^\./##' | sort)"
+[[ -n "$canonical" ]] || fail "no canonical WIT files found"
+
+# ---- 2. cargo package --list ------------------------------------------------------------------
+flags="$(just sdk-publish-flags boatramp-sdk)"
+# shellcheck disable=SC2086 # $flags is exactly `--allow-dirty` (guarded)
+list="$(cargo package -p boatramp-sdk --list $flags)"
+got_wit="$(grep '^wit/' <<<"$list" | sed 's#^wit/##' | sort)"
+[[ "$got_wit" == "$canonical" ]] || {
+  diff <(echo "$canonical") <(echo "$got_wit") >&2 || true
+  fail "packaged wit/ differs from crates/boatramp-handlers/wit (left: canonical, right: packaged)"
+}
+want_sdk_wit="$(git ls-files crates/boatramp-sdk/sdk-wit | sed 's#^crates/boatramp-sdk/##' | sort)"
+got_sdk_wit="$(grep '^sdk-wit/' <<<"$list" | sort)"
+[[ "$got_sdk_wit" == "$want_sdk_wit" ]] || fail "packaged sdk-wit/ differs from the committed sdk-wit/"
+stray="$(grep -vE '^(wit/|sdk-wit/|src/)' <<<"$list" \
+  | grep -vxE '\.cargo_vcs_info\.json|Cargo\.lock|Cargo\.toml|Cargo\.toml\.orig|README\.md|build\.rs' || true)"
+[[ -z "$stray" ]] || fail "unexpected files in the boatramp-sdk package: $stray"
+echo "cargo package --list: wit/ ($(wc -l <<<"$got_wit") files) + sdk-wit/ + src/ — OK"
+
+# ---- 3. isolated wasm32-wasip2 build of the packaged crate -------------------------------------
+pkgdir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/package"
+ver="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+# shellcheck disable=SC2086
+cargo package -p boatramp-sdk-macros -p boatramp-sdk --no-verify $flags >/dev/null
+iso="$(mktemp -d)"
+trap 'rm -rf "$iso"' EXIT
+tar xzf "$pkgdir/boatramp-sdk-$ver.crate" -C "$iso"
+tar xzf "$pkgdir/boatramp-sdk-macros-$ver.crate" -C "$iso"
+[[ ! -e "$iso/boatramp-handlers" ]] || fail "isolation broken: a neighbour exists"
+(
+  cd "$iso/boatramp-sdk-$ver"
+  CARGO_TARGET_DIR="$iso/target" cargo build --target wasm32-wasip2 \
+    --config "patch.crates-io.boatramp-sdk-macros.path=\"$iso/boatramp-sdk-macros-$ver\""
+)
+echo "packaged boatramp-sdk builds in isolation for wasm32-wasip2 — OK"
+
+# ---- 4. npm ------------------------------------------------------------------------------------
+(
+  cd packages/sdk
+  npm ci --no-audit --no-fund
+  npm test
+  npm pack --dry-run --json 2>/dev/null >"$iso/pack.json"
+)
+python3 - "$iso/pack.json" "$canonical" <<'PY'
+import json, sys
+files = [f["path"] for f in json.load(open(sys.argv[1]))[0]["files"]]
+canonical = sorted(sys.argv[2].split("\n"))
+wit = sorted(p[len("wit/"):] for p in files if p.startswith("wit/"))
+if wit != canonical:
+    sys.exit(f"npm pack wit/ differs from canonical: missing={set(canonical)-set(wit)} extra={set(wit)-set(canonical)}")
+for need in ("dist/index.js", "dist/index.d.ts", "dist/manifest.js", "types/handler.d.ts"):
+    if need not in files:
+        sys.exit(f"npm pack is missing {need}")
+if not any(p.startswith("types/interfaces/boatramp-handlers-") for p in files):
+    sys.exit("npm pack carries no generated boatramp:handlers typings")
+stray = [p for p in files if not p.split("/")[0] in ("wit", "dist", "types") and p not in ("package.json", "README.md")]
+if stray:
+    sys.exit(f"npm pack carries unexpected files: {stray}")
+print(f"npm pack: {len(files)} files, wit/ ({len(wit)}) + dist/ + types/ — OK")
+PY
+echo "SDK PACKAGE CHECK OK"

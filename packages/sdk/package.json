@@ -1,0 +1,44 @@
+{
+  "name": "@boatramp/sdk",
+  "version": "0.77.3",
+  "description": "The boatramp handler-authoring SDK for JavaScript/TypeScript: ergonomic bindings for every native boatramp:handlers capability.",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://boatramp.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BoatRamp/BoatRamp.git",
+    "directory": "packages/sdk"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest.d.ts",
+      "default": "./dist/manifest.js"
+    }
+  },
+  "files": [
+    "dist",
+    "wit",
+    "types"
+  ],
+  "scripts": {
+    "stage-wit": "node scripts/stage-wit.mjs",
+    "guest-types": "node scripts/guest-types.mjs",
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run stage-wit && npm run guest-types && npm run build"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "1.25.2",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

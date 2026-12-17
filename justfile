@@ -300,6 +300,12 @@ crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk
 # Cargo `include` / npm `files` lists force the gitignored copy into the published artifact.
 sdk-stage-wit:
     rm -rf crates/boatramp-sdk/wit && cp -R crates/boatramp-handlers/wit crates/boatramp-sdk/wit
+    rm -rf packages/sdk/wit && cp -R crates/boatramp-handlers/wit packages/sdk/wit
+
+# The SDK packages are self-contained as published (D2): package-content checks for the crate and the
+# npm tarball + an isolated wasm32-wasip2 build of the packaged crate. The CI `sdk-package` job.
+sdk-package-check:
+    scripts/sdk-package-check.sh
 
 # Extra `cargo publish` flags for one crate. `boatramp-sdk` packages its GITIGNORED, freshly staged
 # `wit/` (D2) through Cargo `include`; cargo counts an included-but-uncommitted file as "dirty" and
