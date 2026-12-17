@@ -854,6 +854,9 @@ jobs:
   # the shipped JS template (`function init --lang js`), componentize it (`function build`, jco via
   # npx — needs Node from `nix develop` + network), boot a throwaway node (`serve`), `function
   # deploy` it, and assert a 200 + the template body from `POST /api/functions/jsgate/invoke`.
+  # The pool runners are NixOS, which cannot exec npm's generic-Linux `wizer` prebuilt (stub-ld);
+  # the dev shell exports `BOATRAMP_JCO_WIZER_BIN` = the autoPatchelf'd copy of that SAME pinned
+  # wizer (flake.nix `jcoWizer`), which `function build` hands to jco as `--wizer-bin`.
   # `#[ignore]`d in-tree (network + a real node); run here with `--include-ignored` and the pass
   # count + marker grepped, so a silent skip fails the merge (ignore-gated tests are not evidence).
   live-gate-js-component-serve:
@@ -896,6 +899,8 @@ jobs:
         run: |
           set -o pipefail
           log="js-component-serve.log"
+          nix develop -c bash -c '[ -x "${BOATRAMP_JCO_WIZER_BIN:-}" ] && "$BOATRAMP_JCO_WIZER_BIN" --version' \
+            || { echo "::error::nix develop must export an executable BOATRAMP_JCO_WIZER_BIN (flake.nix jcoWizer) — NixOS cannot run npm's wizer prebuilt" >&2; exit 1; }
           echo "::group::build (js-component-serve)"
           build_start=$(date +%s)
           nix develop -c bash -c \

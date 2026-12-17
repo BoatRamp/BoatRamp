@@ -17,6 +17,12 @@ const JCO_VERSION: &str = "1.43.0";
 /// componentize-js 0.19.3 (which it does for any `wasi:http` older than 0.2.10).
 const COMPONENTIZE_JS_VERSION: &str = "0.23.0";
 
+/// Optional path to the `wizer` pre-initializer jco runs inside ComponentizeJS (passed as
+/// `jco componentize --wizer-bin`). Unset ⇒ npm's own prebuilt. NixOS cannot exec that prebuilt
+/// (a generic-Linux dynamically-linked ELF), so the Linux `nix develop` shell sets this to a
+/// patched copy of the SAME pinned wizer (`jcoWizer` in flake.nix).
+const WIZER_BIN_ENV: &str = "BOATRAMP_JCO_WIZER_BIN";
+
 /// Build a function project to a component and return the produced `.wasm` path.
 /// The language is detected from the project files: `Cargo.toml` ⇒ Rust
 /// (`cargo build --target wasm32-wasip2`), `package.json` ⇒ JS
@@ -59,7 +65,8 @@ async fn build_rust(dir: &std::path::Path) -> Result<std::path::PathBuf> {
 }
 
 /// Componentize a JS function project with `jco` → the produced component path.
-/// `jco` is fetched via `npx` (version-pinned), so only Node is required.
+/// `jco` is fetched via `npx` (version-pinned), so only Node is required. `$BOATRAMP_JCO_WIZER_BIN`
+/// (when set) overrides the wizer binary jco runs — see [`WIZER_BIN_ENV`].
 async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     let name = dir
         .file_name()
@@ -70,28 +77,29 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     // the pinned componentize-js. `-d stdio` drops StarlingMonkey's `wasi:filesystem` + stdin/
     // stdout imports (the host's interface policy refuses `wasi:filesystem`; stderr stays, so
     // `console.error` still reaches the node log) — SPIKES.md (b).
-    let status = tokio::process::Command::new("npx")
-        .args([
-            "--yes",
-            "-p",
-            &format!("@bytecodealliance/jco@{JCO_VERSION}"),
-            "-p",
-            &format!("@bytecodealliance/componentize-js@{COMPONENTIZE_JS_VERSION}"),
-            "jco",
-            "componentize",
-            "handler.js",
-            "--wit",
-            "wit",
-            "-n",
-            "wasi:http/proxy",
-            "-d",
-            "stdio",
-            "-o",
-            &out,
-        ])
-        .current_dir(dir)
-        .status()
-        .await?;
+    let mut cmd = tokio::process::Command::new("npx");
+    cmd.args([
+        "--yes",
+        "-p",
+        &format!("@bytecodealliance/jco@{JCO_VERSION}"),
+        "-p",
+        &format!("@bytecodealliance/componentize-js@{COMPONENTIZE_JS_VERSION}"),
+        "jco",
+        "componentize",
+        "handler.js",
+        "--wit",
+        "wit",
+        "-n",
+        "wasi:http/proxy",
+        "-d",
+        "stdio",
+        "-o",
+        &out,
+    ]);
+    if let Some(wizer) = std::env::var_os(WIZER_BIN_ENV).filter(|v| !v.is_empty()) {
+        cmd.arg("--wizer-bin").arg(wizer);
+    }
+    let status = cmd.current_dir(dir).status().await?;
     if !status.success() {
         return Err(FunctionError::BuildFailed);
     }
@@ -163,7 +171,7 @@ fn which(cmd: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION};
+    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV};
 
     /// The scaffolded JS template's own `npm run build` must use the SAME pinned toolchain and the
     /// SAME `-d stdio` as `function build`, so a user building with npm gets the component the
@@ -184,6 +192,46 @@ mod tests {
         assert!(
             pkg.contains("-n wasi:http/proxy -d stdio -o"),
             "templates/js/package.json.tmpl's build script must pass `-d stdio`"
+        );
+    }
+
+    /// The flake's patched wizer (handed to jco via [`WIZER_BIN_ENV`] on Linux) must be the SAME
+    /// version the pinned componentize-js resolves (packages/sdk/package-lock.json), and the dev
+    /// shell must export it under the name `build_js` reads — so the NixOS build (the CI pool's
+    /// `live gate (js-component-serve)`) runs the wizer every other host gets from npm.
+    #[test]
+    fn jco_wizer_pin_matches_the_sdk_lockfile() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lock: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("packages/sdk/package-lock.json"))
+                .expect("read packages/sdk/package-lock.json"),
+        )
+        .expect("parse packages/sdk/package-lock.json");
+        let pkgs = &lock["packages"];
+        assert_eq!(
+            pkgs["node_modules/@bytecodealliance/componentize-js"]["version"],
+            COMPONENTIZE_JS_VERSION,
+            "packages/sdk/package-lock.json must lock componentize-js {COMPONENTIZE_JS_VERSION}"
+        );
+        let wizer = pkgs["node_modules/@bytecodealliance/wizer"]["version"]
+            .as_str()
+            .expect("packages/sdk/package-lock.json locks @bytecodealliance/wizer");
+
+        let flake = std::fs::read_to_string(root.join("flake.nix")).expect("read flake.nix");
+        let block = flake
+            .split_once("jcoWizer =")
+            .expect("flake.nix defines jcoWizer")
+            .1;
+        assert!(
+            block
+                .split_once("version = \"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .is_some_and(|(v, _)| v == wizer),
+            "flake.nix jcoWizer must pin wizer {wizer} (componentize-js {COMPONENTIZE_JS_VERSION}'s lock)"
+        );
+        assert!(
+            flake.contains(&format!("{WIZER_BIN_ENV} = \"${{jcoWizer}}/bin/wizer\";")),
+            "the flake dev shell must export {WIZER_BIN_ENV} pointing at jcoWizer"
         );
     }
 }

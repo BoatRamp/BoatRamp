@@ -44,6 +44,10 @@ detecting the language from the project files:
 - **`--lang js`** — a JavaScript component built with
   [`jco componentize`](https://github.com/bytecodealliance/jco) (fetched
   version-pinned via `npx`, so only Node is required; `nix develop` provides it).
+  On NixOS, npm's prebuilt `wizer` (which jco runs) cannot start; the Linux
+  `nix develop` shell sets `BOATRAMP_JCO_WIZER_BIN` to a patched copy of the
+  same pinned binary, and `function build` passes it to jco as `--wizer-bin`
+  (set it yourself to point at any other compatible `wizer`).
 - **`--lang python`** — a Python component built with
   [`componentize-py`](https://github.com/bytecodealliance/componentize-py) (run
   version-pinned via `uvx`, so only `uv` is required; `nix develop` provides it).

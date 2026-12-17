@@ -99,6 +99,57 @@
             }
           );
 
+          # The wizer pre-initializer that ComponentizeJS runs inside `boatramp function build` for
+          # JS — the EXACT npm prebuilt (`@bytecodealliance/wizer-linux-<arch>`) the pinned
+          # componentize-js resolves (packages/sdk/package-lock.json), made runnable on NixOS.
+          # npx installs that binary as a generic-Linux dynamically-linked ELF
+          # (`/lib64/ld-linux-x86-64.so.2`), which NixOS refuses to start ("Could not start
+          # dynamically linked executable … stub-ld"), so every JS build on a NixOS host — the CI
+          # pool's `live gate (js-component-serve)` included — fails. autoPatchelf rewrites only the
+          # interpreter + RPATH (same bytes otherwise, hash-pinned to npm's own integrity), and the
+          # dev shell hands it to jco via `BOATRAMP_JCO_WIZER_BIN` (`jco componentize --wizer-bin`).
+          # Linux only: on macOS npm's darwin prebuilt runs as-is. Bump the version + hashes together
+          # with componentize-js (`jco_wizer_pin_matches_the_sdk_lockfile` fails on drift).
+          jcoWizer =
+            let
+              version = "10.0.0";
+              npmArch =
+                {
+                  x86_64-linux = {
+                    arch = "x64";
+                    hash = "sha512-fJtM1sy43FBMnp+xpapFX6U1YdTBKA/1T4CYfG/qeE8jn0SXk2EuiYoY/EnC2uyNy9hjTrvfdYO5n4MXW0EIdQ==";
+                  };
+                  aarch64-linux = {
+                    arch = "arm64";
+                    hash = "sha512-pGSfFWXzeTqHm6z1PtVaEn+7Fm3QGC8YnHrzBV4sQDVS3N1NwmuHZAc8kslmlFPNdu61ycEvdOsSgCny8JPQvg==";
+                  };
+                }
+                .${system};
+            in
+            pkgs.stdenv.mkDerivation {
+              pname = "jco-wizer";
+              inherit version;
+              src = pkgs.fetchurl {
+                url = "https://registry.npmjs.org/@bytecodealliance/wizer-linux-${npmArch.arch}/-/wizer-linux-${npmArch.arch}-${version}.tgz";
+                inherit (npmArch) hash;
+              };
+              sourceRoot = "package";
+              nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+              # libgcc_s (the rest — libc/libm/libdl/libpthread — is glibc, in the stdenv).
+              buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+              dontConfigure = true;
+              dontBuild = true;
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 wizer "$out/bin/wizer"
+                runHook postInstall
+              '';
+              doInstallCheck = true;
+              installCheckPhase = ''
+                "$out/bin/wizer" --version
+              '';
+            };
+
           # Args shared by the console's deps-only derivation and its Trunk
           # build. `--manifest-path` keeps `cargo` resolving the excluded console
           # + its `../boatramp-types` path dep in isolation (not the whole server
@@ -1981,6 +2032,12 @@
             # Point `prost-build` (the Connect client codegen, tools/connect-codegen) at the pinned
             # protoc so `just codegen` never picks up a stray system protoc.
             PROTOC = "${pkgs.protobuf}/bin/protoc";
+            # NixOS cannot exec npm's generic-Linux wizer prebuilt, so on Linux point jco at the
+            # patched copy of the SAME pinned binary (see `jcoWizer` above); `function build` passes
+            # it as `jco componentize --wizer-bin`. macOS runs npm's darwin prebuilt unchanged.
+            env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              BOATRAMP_JCO_WIZER_BIN = "${jcoWizer}/bin/wizer";
+            };
 
             shellHook = ''
               echo "boatramp dev shell ready — run 'just' to list tasks."
