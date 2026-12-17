@@ -21,6 +21,13 @@ just sdk-stage-wit
 canonical="$(cd crates/boatramp-handlers/wit && find . -type f | sed 's#^\./##' | sort)"
 [[ -n "$canonical" ]] || fail "no canonical WIT files found"
 
+# ---- 1b. lockstep version: the npm package tracks the workspace version ------------------------
+wsver="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+npmver="$(python3 -c 'import json;print(json.load(open("packages/sdk/package.json"))["version"])')"
+lockver="$(python3 -c 'import json;d=json.load(open("packages/sdk/package-lock.json"));print(d["version"], d["packages"][""]["version"])')"
+[[ "$npmver" == "$wsver" && "$lockver" == "$wsver $wsver" ]] \
+  || fail "@boatramp/sdk version ($npmver; lock: $lockver) != workspace $wsver (run just bump-version)"
+
 # ---- 2. cargo package --list ------------------------------------------------------------------
 flags="$(just sdk-publish-flags boatramp-sdk)"
 # shellcheck disable=SC2086 # $flags is exactly `--allow-dirty` (guarded)

@@ -285,6 +285,9 @@ bump-version version:
     # The README's install pins (`cargo install boatramp@X`, `nix run …/vX`,
     # `git checkout vX`) — kept in lockstep so the CI version-pin tripwire passes.
     perl -i -pe 's/(boatramp\@)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$v"'/; s/(BoatRamp\/v)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$v"'/; s/(checkout v)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$v"'/' README.md
+    # The npm half of the SDK (@boatramp/sdk) is version-locked to the workspace: package.json +
+    # its package-lock.json root entries (sdk-package-check asserts they match).
+    perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' packages/sdk/package.json packages/sdk/package-lock.json
     # Refresh the lockfiles' workspace-member versions.
     cargo update --workspace
     ( cd crates/boatramp-console && cargo update --workspace )
