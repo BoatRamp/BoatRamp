@@ -220,6 +220,46 @@ jobs:
       - name: Generated reference docs match the code
         run: cargo xtask gen-docs --check
 
+  # The handler-authoring SDK (PLAN-first-party-ergonomic-sdk P0): native tests + clippy of both
+  # crates (incl. the host-surface consistency tests that read the canonical WIT from the
+  # neighbouring crates/boatramp-handlers/wit), the wasm32-wasip2 build + clippy of the guest half,
+  # and the D2 package-content gate (scripts/sdk-package-check.sh): `cargo package --list` carries
+  # wit/ == the canonical tree and nothing stray, the packaged .crate builds for wasm32-wasip2 in
+  # isolation, and `npm pack --dry-run` carries the same wit/ + dist/ + types/ (jco/esbuild/tsc
+  # pinned through packages/sdk/package-lock.json, installed with `npm ci`). Hosted: light, no secrets.
+  sdk:
+    name: SDK (crates + wasm32 + package contents)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Test (native) — unit + host-surface consistency
+        run: cargo test -p boatramp-sdk -p boatramp-sdk-macros
+      - name: Clippy (native, all targets)
+        run: cargo clippy -p boatramp-sdk -p boatramp-sdk-macros --all-targets -- -D warnings
+      - name: Build + clippy the guest half for wasm32-wasip2
+        run: |
+          cargo build -p boatramp-sdk --target wasm32-wasip2
+          cargo clippy -p boatramp-sdk --target wasm32-wasip2 -- -D warnings
+      - name: Package contents + isolated packaged build (D2)
+        run: |
+          set -o pipefail
+          scripts/sdk-package-check.sh 2>&1 | tee sdk-package.log
+          grep -qF 'SDK PACKAGE CHECK OK' sdk-package.log \
+            || { echo "::error::sdk-package-check never reached its marker" >&2; exit 1; }
+
   # TIER 1 compile guarantee. Clippy the SHIPPED config — `--all-features --all-targets`
   # on the musl target the release binary + OCI images ship — via the crane-cached nix
   # check. `--all-targets` COMPILES every feature-gated test target (sql live tests,
@@ -805,6 +845,86 @@ jobs:
           grep -qF 'DNS-PUBLISH SERVE-INSTALL-BOOT OK' "$log" \
             || { echo "::error::dns-publish-serve-install-boot live gate never reached its marker: DNS-PUBLISH SERVE-INSTALL-BOOT OK" >&2; exit 1; }
           echo "dns-publish-serve-install-boot live gate: GREEN"
+
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
+  # The JS execution gate (PLAN-first-party-ergonomic-sdk P0, closing the gap that nothing proved a
+  # StarlingMonkey component runs on boatramp's engine): through the REAL `boatramp` binary, scaffold
+  # the shipped JS template (`function init --lang js`), componentize it (`function build`, jco via
+  # npx — needs Node from `nix develop` + network), boot a throwaway node (`serve`), `function
+  # deploy` it, and assert a 200 + the template body from `POST /api/functions/jsgate/invoke`.
+  # `#[ignore]`d in-tree (network + a real node); run here with `--include-ignored` and the pass
+  # count + marker grepped, so a silent skip fails the merge (ignore-gated tests are not evidence).
+  live-gate-js-component-serve:
+    name: live gate (js-component-serve)
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 120
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Pick a disk-backed cargo base (off the small /run tmpfs)
+        id: disk
+        run: |
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+
+      - name: "live gate: js-component-serve"
+        env:
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-js-component-serve
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-js-component-serve
+          npm_config_cache: ${{ steps.disk.outputs.base }}/npm-cache-js-component-serve
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          log="js-component-serve.log"
+          echo "::group::build (js-component-serve)"
+          build_start=$(date +%s)
+          nix develop -c bash -c \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test js_template_serve_live --no-run' \
+            2>&1 | tee "$log.build"
+          build_rc=$?
+          build_end=$(date +%s)
+          echo "::endgroup::"
+          echo "GATE_TIMING gate=js-component-serve phase=build seconds=$((build_end - build_start))"
+          if [ "$build_rc" -ne 0 ]; then
+            echo "::error::js-component-serve live gate failed to BUILD (--no-run, exit $build_rc)" >&2; exit 1
+          fi
+          echo "::group::measurement (js-component-serve)"
+          measure_start=$(date +%s)
+          nix develop -c bash -c \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test js_template_serve_live -- --include-ignored --nocapture' \
+            2>&1 | tee "$log"
+          measure_rc=$?
+          measure_end=$(date +%s)
+          echo "::endgroup::"
+          echo "GATE_TIMING gate=js-component-serve phase=measurement seconds=$((measure_end - measure_start))"
+          if [ "$measure_rc" -ne 0 ]; then
+            echo "::error::js-component-serve live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
+          fi
+          grep -qE 'test result: ok\. 1 passed' "$log" \
+            || { echo "::error::js-component-serve live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
+          grep -qF 'JS COMPONENT SERVE LIVE OK' "$log" \
+            || { echo "::error::js-component-serve live gate never reached its marker: JS COMPONENT SERVE LIVE OK" >&2; exit 1; }
+          echo "js-component-serve live gate: GREEN"
 
       - name: Clean the disk-backed cargo base
         if: always()
