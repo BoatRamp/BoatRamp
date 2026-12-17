@@ -301,6 +301,25 @@ crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk
 sdk-stage-wit:
     rm -rf crates/boatramp-sdk/wit && cp -R crates/boatramp-handlers/wit crates/boatramp-sdk/wit
 
+# Extra `cargo publish` flags for one crate. `boatramp-sdk` packages its GITIGNORED, freshly staged
+# `wit/` (D2) through Cargo `include`; cargo counts an included-but-uncommitted file as "dirty" and
+# refuses without `--allow-dirty` (spike e, crates/boatramp-sdk/SPIKES.md). So, for that one crate,
+# first PROVE the only uncommitted content is the staged copy — nothing tracked or untracked under
+# crates/boatramp-sdk may differ from HEAD, and wit/ must equal the canonical tree — then allow it.
+# (The published `.cargo_vcs_info.json` then records `"dirty": true` for boatramp-sdk.)
+sdk-publish-flags crate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ "{{ crate }}" == "boatramp-sdk" ]] || exit 0
+    if [[ -n "$(git status --porcelain -- crates/boatramp-sdk)" ]]; then
+      echo "refusing: crates/boatramp-sdk has uncommitted changes besides the staged wit/:" >&2
+      git status --porcelain -- crates/boatramp-sdk >&2
+      exit 1
+    fi
+    diff -r crates/boatramp-handlers/wit crates/boatramp-sdk/wit >&2 \
+      || { echo "refusing: crates/boatramp-sdk/wit differs from crates/boatramp-handlers/wit (run just sdk-stage-wit)" >&2; exit 1; }
+    echo "--allow-dirty"
+
 # Dry-run the release packaging of every workspace crate (no upload). `cargo` can't
 # validate a dependent crate until its internal deps are actually on crates.io, so
 # those are reported DEFERRED (not a failure — they're validated for real when
@@ -310,7 +329,9 @@ publish-dry: sdk-stage-wit
     set -uo pipefail
     rc=0
     for c in {{ crate_order }}; do
-      if out="$(cargo publish -p "$c" --dry-run --no-verify 2>&1)"; then
+      flags="$(just sdk-publish-flags "$c")" || { echo "FAIL     $c (SDK wit staging guard)"; rc=1; continue; }
+      # shellcheck disable=SC2086 # $flags is empty or exactly `--allow-dirty`
+      if out="$(cargo publish -p "$c" --dry-run --no-verify $flags 2>&1)"; then
         echo "OK       $c"
       elif grep -qE "no matching package named .boatramp-|failed to select a version for the requirement .boatramp-|depends on .boatramp-[a-z0-9-]+. with feature .* does not have that feature" <<<"$out"; then
         # An internal dep's new version isn't on crates.io yet — cargo can't resolve it in a
@@ -367,6 +388,8 @@ publish:
       # redundant here: the Release's `preflight` (test --all-features), the 5 `build` targets, and
       # the GHCR image builds all compile this exact tree, and `publish-dry` validates packaging —
       # so verification already happened before this job runs. Publishing is package + upload only.
-      cargo publish -p "$c" --no-verify
+      flags="$(just sdk-publish-flags "$c")"
+      # shellcheck disable=SC2086 # $flags is empty or exactly `--allow-dirty`
+      cargo publish -p "$c" --no-verify $flags
     done
     echo "published all workspace crates at $ver"
