@@ -2728,6 +2728,7 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
             &options,
             serve_cfg.s3_ingress_secret_file.clone(),
             deployment,
+            &serve_cfg.s3_ingress_containers,
             #[cfg(feature = "blob-upload")]
             &handlers,
             #[cfg(feature = "blob-upload")]
@@ -4059,6 +4060,33 @@ async fn wire_cloud_blob_upload(
     Ok(())
 }
 
+/// Fold each operator-configured `[serve.s3_ingress_containers]` entry onto the local S3-face state,
+/// translating the node-config [`S3IngressContainerPolicy`](boatramp_node::config::S3IngressContainerPolicy)
+/// shape into the server [`ContainerPolicy`](boatramp_server::s3_ingress::config::ContainerPolicy)
+/// (`staging_gc_ttl_secs` seconds → `Duration`). An empty slice returns the state unchanged — no policy
+/// is registered, so every container keeps same-origin-only CORS + the global default caps (the current
+/// behaviour). Shared by [`spawn_s3_ingress`] and its wiring test so the exact operator-config→face path
+/// is what is exercised.
+fn apply_s3_container_policies(
+    mut state: boatramp_server::s3_ingress::config::S3IngressState,
+    policies: &[boatramp_node::config::S3IngressContainerPolicy],
+) -> boatramp_server::s3_ingress::config::S3IngressState {
+    for p in policies {
+        state = state.with_container_policy(
+            &p.project,
+            &p.site,
+            &p.container,
+            boatramp_server::s3_ingress::config::ContainerPolicy {
+                cors_allowed_origins: p.cors_allowed_origins.clone(),
+                max_object_bytes: p.max_object_bytes,
+                max_concurrent_uploads: p.max_concurrent_uploads,
+                staging_gc_ttl: p.staging_gc_ttl_secs.map(std::time::Duration::from_secs),
+            },
+        );
+    }
+    state
+}
+
 // Private serve-wiring fn; the arg count only trips the lint under `--all-features` (the 4
 // `blob-upload` mint params). Grouping them would just move the churn — allow it here.
 #[allow(clippy::too_many_arguments)]
@@ -4069,6 +4097,10 @@ fn spawn_s3_ingress(
     options: &boatramp_server::ServerOptions,
     secret_file: Option<PathBuf>,
     deployment: boatramp_server::s3_ingress::config::Deployment,
+    // Per-container policy for the local face (CORS allow-list + size/concurrency/GC caps), from
+    // `[serve.s3_ingress_containers]`. Empty ⇒ no overrides (byte-for-byte current behaviour). Applies
+    // to the face itself (not the mint path), so it is NOT `blob-upload`-gated.
+    container_policies: &[boatramp_node::config::S3IngressContainerPolicy],
     // Guest/operator upload-mint wiring (M3): the runtime to register the mint config on (its
     // `session_signer` mints the session token), plus the public endpoint + operator ceilings. Only
     // used with the `blob-upload` feature; ignored otherwise.
@@ -4101,7 +4133,11 @@ fn spawn_s3_ingress(
         ));
     }
     let guard = Arc::new(boatramp_server::UploadGuard::new(options.limits.clone()));
-    let state = Arc::new(listener::build_state(public_key, secret, deploy, guard));
+    // Fold each operator-configured per-container policy onto the face state BEFORE it is `Arc`'d +
+    // served. Empty slice ⇒ no policies registered ⇒ same-origin-only CORS + global default caps
+    // (byte-for-byte current behaviour).
+    let state = listener::build_state(public_key, secret, deploy, guard);
+    let state = Arc::new(apply_s3_container_policies(state, container_policies));
     tokio::spawn(async move {
         tracing::info!(%addr, "serving local S3-ingress face (dedicated listener)");
         if let Err(err) = listener::serve_s3(addr, state, boatramp_server::shutdown_signal()).await
@@ -7776,5 +7812,105 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&data_dir);
         println!("CLUSTER SEALED MESSAGING OK");
+    }
+
+    /// Wiring: an operator `[serve.s3_ingress_containers]` entry, translated through the SAME
+    /// `apply_s3_container_policies` the serve path uses, actually reaches the face — `cors_allows`
+    /// echoes a LISTED origin and refuses an unlisted one, `container_policy` reflects the configured
+    /// caps (seconds → `Duration`), and an unconfigured container is untouched (same-origin only). An
+    /// empty config leaves the face byte-for-byte at its defaults. This is the operator path the gap
+    /// was missing: before this, only `#[cfg(test)]` code ever set a policy.
+    #[test]
+    fn s3_ingress_container_policy_from_config_reaches_the_face() {
+        use boatramp_core::cose::Signer as _;
+        use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
+
+        // A trivial object backend — the face's `cors_allows`/`container_policy` never touch it; it
+        // only satisfies the `DeployStore` constructor.
+        struct NullStorage;
+        #[async_trait::async_trait]
+        impl Storage for NullStorage {
+            async fn get(&self, _: &str) -> std::result::Result<GetObject, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn get_range(
+                &self,
+                _: &str,
+                _: u64,
+                _: Option<u64>,
+            ) -> std::result::Result<GetObject, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: ByteStream,
+                _: PutMeta,
+            ) -> std::result::Result<ObjectMeta, StorageError> {
+                Err(StorageError::unsupported("null"))
+            }
+            async fn head(&self, _: &str) -> std::result::Result<ObjectMeta, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn delete(&self, _: &str) -> std::result::Result<(), StorageError> {
+                Ok(())
+            }
+            async fn list(&self, _: &str) -> std::result::Result<Vec<ObjectMeta>, StorageError> {
+                Ok(Vec::new())
+            }
+        }
+
+        fn face_state() -> boatramp_server::s3_ingress::config::S3IngressState {
+            let public_key =
+                boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256)
+                    .public_key();
+            let secret =
+                boatramp_server::s3_ingress::credential::S3IngressSecret::generate().unwrap();
+            let deploy = DeployStore::new(
+                Arc::new(NullStorage),
+                Arc::new(boatramp_core::kv::MemoryKv::new()),
+            );
+            let guard = Arc::new(boatramp_server::UploadGuard::new(Default::default()));
+            boatramp_server::s3_ingress::listener::build_state(public_key, secret, deploy, guard)
+        }
+
+        // One operator-configured policy (CORS + all three caps), applied via the real wiring fn.
+        let policies = vec![boatramp_node::config::S3IngressContainerPolicy {
+            project: "blog".into(),
+            site: "main".into(),
+            container: "photos".into(),
+            cors_allowed_origins: vec!["https://app.example.com".into()],
+            max_object_bytes: Some(1_048_576),
+            max_concurrent_uploads: Some(8),
+            staging_gc_ttl_secs: Some(3600),
+        }];
+        let state = super::apply_s3_container_policies(face_state(), &policies);
+
+        // CORS: the listed origin is allowed (echoed), an unlisted one is not, and `*` is never a
+        // member (the pre-auth preflight unions by container name).
+        assert!(state.cors_allows("photos", "https://app.example.com"));
+        assert!(!state.cors_allows("photos", "https://evil.example.com"));
+        assert!(!state.cors_allows("photos", "*"));
+        // An unconfigured container gets nothing (same-origin only).
+        assert!(!state.cors_allows("videos", "https://app.example.com"));
+
+        // Caps: the configured container reflects the overrides (seconds → Duration).
+        let p = state.container_policy("blog", "main", "photos");
+        assert_eq!(
+            p.cors_allowed_origins,
+            vec!["https://app.example.com".to_string()]
+        );
+        assert_eq!(p.max_object_bytes, Some(1_048_576));
+        assert_eq!(p.max_concurrent_uploads, Some(8));
+        assert_eq!(p.staging_gc_ttl, Some(std::time::Duration::from_secs(3600)));
+
+        // An EMPTY config leaves the face at its defaults — no origin allowed anywhere.
+        let bare = super::apply_s3_container_policies(face_state(), &[]);
+        assert!(!bare.cors_allows("photos", "https://app.example.com"));
+        let d = bare.container_policy("blog", "main", "photos");
+        assert!(d.cors_allowed_origins.is_empty());
+        // The merged policy still carries the GLOBAL default caps (never `None` out of `container_policy`).
+        assert!(d.max_concurrent_uploads.is_some());
+        assert!(d.staging_gc_ttl.is_some());
     }
 }

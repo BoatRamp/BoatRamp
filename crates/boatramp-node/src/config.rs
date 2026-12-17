@@ -155,6 +155,20 @@ pub enum ConfigError {
         /// A trailing remediation hint.
         cure: &'static str,
     },
+    /// A `[serve.s3_ingress_containers]` per-container policy for the local S3-ingress face is invalid:
+    /// a blank `project`/`site`/`container` identity, a `cors_allowed_origins` member equal to `"*"`
+    /// (the face must never echo `*` on this credentialed write endpoint), or a duplicate
+    /// `(project, site, container)` triple (ambiguous). Refused at config load (fail-closed, boot-LOUD).
+    #[error("s3-ingress container policy {scope:?}: {reason}{cure}")]
+    InvalidS3IngressContainer {
+        /// The offending `(project, site, container)` scope (as `project/site/container`), or the
+        /// offending field when identity is blank.
+        scope: String,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
     #[error("inbound TCP listener {name:?}: {reason}{cure}")]
     InvalidListener {
         /// The offending listener key (the `listeners` map key).
@@ -452,6 +466,7 @@ impl ServerConfig {
         config.validate_listeners()?;
         config.validate_control_plane_tls()?;
         config.validate_cert_sources()?;
+        config.validate_s3_ingress_containers()?;
         config.validate_serve_limits()?;
         Ok(config)
     }
@@ -885,6 +900,52 @@ impl ServerConfig {
                     name: name.clone(),
                     reason: "a `byocert` source needs both a non-blank `cert_file` and `key_file`",
                     cure: " — set both to the PEM chain + PEM key paths",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.s3_ingress_containers]` (the local S3-ingress face's per-container policies).
+    /// Each entry's `(project, site, container)` identity must be non-blank (identity is the policy
+    /// key); no `cors_allowed_origins` member may be `"*"` (the face must never echo `*` on this
+    /// credentialed write endpoint — the long-standing M3 intent); and the `(project, site, container)`
+    /// triples must be unique (a duplicate is an ambiguous override). Fail-closed at load rather than
+    /// registering an identity-less, wildcard-CORS, or ambiguous policy on the face. Boot-LOUD.
+    fn validate_s3_ingress_containers(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        let mut seen: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        for entry in &serve.s3_ingress_containers {
+            if entry.project.trim().is_empty()
+                || entry.site.trim().is_empty()
+                || entry.container.trim().is_empty()
+            {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "`project`, `site` and `container` are all required (the policy key)",
+                    cure: " — set each to the container's (project, site, container) triple",
+                });
+            }
+            if entry.cors_allowed_origins.iter().any(|o| o.trim() == "*") {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "`cors_allowed_origins` must never be `*` — the face must not echo a \
+                             wildcard Origin on this credentialed write endpoint",
+                    cure: " — list each exact origin (e.g. \"https://app.example.com\")",
+                });
+            }
+            if !seen.insert((
+                entry.project.clone(),
+                entry.site.clone(),
+                entry.container.clone(),
+            )) {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "duplicate (project, site, container) triple (ambiguous policy)",
+                    cure: " — declare at most one policy per container",
                 });
             }
         }
@@ -3090,6 +3151,16 @@ pub struct ServeConfig {
     /// the node) — INSTEAD of the local S3 face. Absent ⇒ the local face is used (an fs/in-memory
     /// backend, or a cloud backend that re-transits through the local face). See [`S3IngressCloud`].
     pub s3_ingress_cloud: Option<S3IngressCloud>,
+    /// `[serve.s3_ingress_containers]` — a LIST of per-container policies for the **local** S3-ingress
+    /// face (the `s3_ingress_addr` listener): each entry's `cors_allowed_origins` CORS allow-list +
+    /// optional size/concurrency/GC caps are registered on the face for its `(project, site, container)`
+    /// triple, so a container's documented `cors_allowed_origins` + caps actually take effect. Empty
+    /// (the default) ⇒ no per-container overrides: every container falls back to same-origin-only CORS
+    /// (no cross-origin browser PUT) + the global default caps — byte-for-byte the current behaviour.
+    /// File-only (no env parity, like `dns_providers`): a Vec-of-struct has no sensible flat-env
+    /// encoding, so it is carried by the config-file layer only. See [`S3IngressContainerPolicy`].
+    #[serde(default)]
+    pub s3_ingress_containers: Vec<S3IngressContainerPolicy>,
     /// **Node-level base S3 credential source** (`[serve.s3_credential]`, task #505). When set, BOTH the
     /// S3 blob **object backend** (`--blobs s3`) and the AWS blob-upload **cloud minter**
     /// (`[serve.s3_ingress_cloud]`) source their base AWS credential from boatramp's `[secrets]` sealed
@@ -4220,6 +4291,35 @@ pub struct S3IngressCloud {
 /// `[serve].s3_ingress_mint_max_ttl_secs` is unset: 1 hour — long enough for a browser UGC upload or a
 /// bulk-agent burst, short enough to bound a leaked short-lived credential.
 pub const DEFAULT_S3_INGRESS_MINT_MAX_TTL_SECS: u64 = 3600;
+
+/// `[serve.s3_ingress_containers]` — per-container policy for the local S3-ingress face
+/// (CORS allow-list + size/concurrency/GC caps). Each entry registers a policy for its
+/// (project, site, container) triple on the face. Empty (the default) ⇒ no per-container
+/// overrides: every container falls back to same-origin-only CORS (no cross-origin browser
+/// PUT) + the global default caps. This is the operator path that makes a container's
+/// documented `cors_allowed_origins` + caps actually take effect. File-only (no env parity,
+/// mirroring `[serve.dns_providers]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct S3IngressContainerPolicy {
+    /// The policy's project (the first term of the `(project, site, container)` scope triple).
+    /// Required — a blank value is refused at config load.
+    pub project: String,
+    /// The policy's site (the second term of the scope triple). Required — blank is refused.
+    pub site: String,
+    /// The policy's container (the third term of the scope triple). Required — blank is refused.
+    pub container: String,
+    /// Exact origins the CORS preflight/actual-request may echo. NEVER `*` (rejected at load);
+    /// an arbitrary Origin is never reflected. Empty ⇒ same-origin only.
+    pub cors_allowed_origins: Vec<String>,
+    /// Per-container object-size ceiling in bytes. `None` ⇒ the global default.
+    pub max_object_bytes: Option<u64>,
+    /// Cap on simultaneously-open multipart uploads for this container. `None` ⇒ the global default.
+    pub max_concurrent_uploads: Option<usize>,
+    /// Staging-GC TTL (seconds) for this container's incomplete multipart uploads. `None` ⇒ the
+    /// global default.
+    pub staging_gc_ttl_secs: Option<u64>,
+}
 
 /// `[serve.console]` — the embedded web console (a Wasm SPA baked into the
 /// binary with the `console` build feature). Opt-in: the static shell holds no
@@ -6896,6 +6996,91 @@ mod tests {
         // Absent cert_sources ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged).
         let cfg = ServerConfig::parse(r#"( serve: () )"#).expect("no cert_sources is fine");
         assert!(cfg.serve.unwrap().cert_sources.is_empty());
+    }
+
+    #[test]
+    fn s3_ingress_containers_config_parses_and_validates() {
+        // Absent ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged — every
+        // container falls back to same-origin-only CORS + the global default caps).
+        let cfg = ServerConfig::parse(r#"( serve: ( addr: "0.0.0.0:8080" ) )"#)
+            .expect("no s3_ingress_containers is fine");
+        assert!(cfg.serve.unwrap().s3_ingress_containers.is_empty());
+
+        // A valid entry parses: the full ContainerPolicy surface (CORS + all three caps).
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "https://app.example.com", "https://admin.example.com" ],
+                  max_object_bytes: 1048576, max_concurrent_uploads: 8, staging_gc_ttl_secs: 3600 ),
+                ( project: "blog", site: "main", container: "videos" ),
+            ] ) )"#,
+        )
+        .expect("a valid s3_ingress_containers list parses");
+        let pols = cfg.serve.unwrap().s3_ingress_containers;
+        assert_eq!(pols.len(), 2);
+        assert_eq!(pols[0].project, "blog");
+        assert_eq!(pols[0].site, "main");
+        assert_eq!(pols[0].container, "photos");
+        assert_eq!(
+            pols[0].cors_allowed_origins,
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string()
+            ]
+        );
+        assert_eq!(pols[0].max_object_bytes, Some(1_048_576));
+        assert_eq!(pols[0].max_concurrent_uploads, Some(8));
+        assert_eq!(pols[0].staging_gc_ttl_secs, Some(3600));
+        // The caps-less entry: identity only, no overrides.
+        assert_eq!(pols[1].container, "videos");
+        assert!(pols[1].cors_allowed_origins.is_empty());
+        assert_eq!(pols[1].max_object_bytes, None);
+
+        // `*` in the CORS list ⇒ refused (the face must never echo `*` on a credentialed write endpoint).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "*" ] ) ] ) )"#,
+        )
+        .expect_err("a `*` CORS origin must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // A blank identity term ⇒ refused (identity is the policy key).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "", container: "photos" ) ] ) )"#,
+        )
+        .expect_err("a blank site must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // A duplicate (project, site, container) triple ⇒ refused (ambiguous override).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos" ),
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "https://app.example.com" ] ) ] ) )"#,
+        )
+        .expect_err("a duplicate (project, site, container) triple must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // An unknown field is rejected (`deny_unknown_fields`) — a fat-fingered key fails fast.
+        let err: Result<ServerConfig, _> = ron_options().from_str(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "p", site: "s", container: "c", bogus: 1 ) ] ) )"#,
+        );
+        assert!(
+            err.is_err(),
+            "unknown s3_ingress_containers field must be rejected"
+        );
     }
 
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON

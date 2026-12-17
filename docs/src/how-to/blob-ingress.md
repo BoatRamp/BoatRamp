@@ -348,10 +348,42 @@ $ az role assignment create \
 ## CORS (browser uploads)
 
 The local S3 face is a **credentialed write endpoint**, so it never reflects an
-arbitrary `Origin` and never answers `*`. Set a first-class per-container
-allowlist so the face answers the browser's `OPTIONS` preflight for exactly your
-origins. On a cloud target you set the **bucket's own** CORS (the mint/CLI warns
-when a cloud target lacks a rule for the intended origin).
+arbitrary `Origin` and never answers `*` — it only ever echoes an **exact listed
+origin**. With no configured allow-list a container is **same-origin only**: a
+cross-origin browser PUT is refused at the `OPTIONS` preflight.
+
+The operator path is the **`[serve.s3_ingress_containers]`** config block: a list
+of per-container policies, each keyed by its `(project, site, container)` triple.
+Set `cors_allowed_origins` to the exact origins the face may echo, and (optionally)
+tighten the per-container size/concurrency/GC caps in the same entry:
+
+```ron
+serve: (
+    s3_ingress_addr: "0.0.0.0:9000",            // the local S3 face must be enabled
+    s3_ingress_containers: [
+        (
+            project: "blog", site: "main", container: "photos",
+            // exact origins only — "*" is refused at config load
+            cors_allowed_origins: [ "https://app.example.com" ],
+            max_object_bytes: 10485760,          // 10 MiB per object (optional cap)
+            max_concurrent_uploads: 8,           // open multipart uploads (optional)
+            staging_gc_ttl_secs: 3600,           // sweep incomplete staging (optional)
+        ),
+    ],
+)
+```
+
+The preflight arrives **before** auth (a browser preflight carries no credential),
+so the face unions the allow-lists of every policy for that **container name** when
+deciding whether to echo the origin; the caps are applied on the authenticated
+write. Validated fail-closed at config load: identity is required, a `"*"` origin
+is refused, and a duplicate `(project, site, container)` triple is refused. See
+[`serve.s3_ingress_containers`](../reference/boatramp-cfg.md#serves3_ingress_containers)
+in the config reference.
+
+On a **cloud** target you instead set the **bucket's own** CORS (the browser talks
+to the real store, not the local face; the mint/CLI warns when a cloud target lacks
+a rule for the intended origin).
 
 ## Error codes (local face)
 

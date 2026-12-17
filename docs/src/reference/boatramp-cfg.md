@@ -61,6 +61,7 @@ Top-level sections, all optional:
 | `s3_ingress_mint_max_ttl_secs` | int | `3600` | Operator ceiling on a minted upload credential's TTL; see [S3 upload ingress](#serves3-upload-ingress). |
 | `s3_ingress_mint_max_bytes` | int | — | Operator ceiling on a minted credential's object-size cap; see [S3 upload ingress](#serves3-upload-ingress). |
 | `s3_ingress_cloud` | table | — | Cloud-brokering identity for the ingress minter (upload direct to a cloud store). See [`serve.s3_ingress_cloud`](#serves3_ingress_cloud). |
+| `s3_ingress_containers` | list | `[]` | Per-container policy for the **local** S3-ingress face (CORS allow-list + size/concurrency/GC caps), keyed by `(project, site, container)`. Empty ⇒ same-origin-only CORS + global default caps. See [`serve.s3_ingress_containers`](#serves3_ingress_containers). |
 | `blob_backends` | map | — | Per-project blob object-store backends (`[serve.blob_backends.<project>]`). See [`serve.blob_backends`](#serveblob_backends). |
 | `console` | table | — | The embedded web management console's static baseline (`console` feature). See [`serve.console`](#serveconsole). |
 | `kv` | table | — | Control-plane SlateDB KV durability cadence + shutdown budget. See [`serve.kv`](#servekv). |
@@ -239,6 +240,56 @@ blob backend are consulted; absent ⇒ the local S3 face mints. See
 | `azure_account` | string | blob-arg | **Azure:** the storage account name (SAS signature + blob URL). Absent ⇒ taken from the `azure_account` blob-backend arg. |
 | `azure_service_url` | string | derived | **Azure:** the blob service URL (`https://{account}.blob.core.windows.net/`). Absent ⇒ derived from the account name. |
 | `azure_hns` | bool | `false` | **Azure:** declare the account has a **hierarchical namespace** (HNS/ADLS-Gen2). A directory-scoped SAS only confines to a sub-prefix on an HNS account, so a **prefix** mint is refused unless this is `true` (fail-closed). A single-key mint is unaffected. |
+
+### `serve.s3_ingress_containers`
+
+Per-container policy for the **local** S3-ingress face (the `s3_ingress_addr`
+listener) — the operator path that makes a container's documented CORS allow-list
+and size/concurrency/GC caps actually take effect. It is a **list**: each entry
+registers a policy on the face for its `(project, site, container)` triple. The
+face consults the **CORS allow-list** on the pre-auth `OPTIONS` preflight (unioned
+by container name — a preflight carries no credential, so the `(project, site)` is
+not yet known) and the **caps** on the authenticated write. **Empty (the default)
+⇒ no per-container overrides**: every container falls back to **same-origin-only
+CORS** (no cross-origin browser PUT) and the global default caps — byte-for-byte
+the pre-existing behaviour. File-only (like [`dns_providers`](#servedns_providers)):
+a list-of-struct has no flat-env encoding. This block does **not** apply to a
+**cloud** container — there the
+browser talks to the real store, so you set the **bucket's own** CORS.
+
+Validated at config load (fail-closed, boot-LOUD): `project`/`site`/`container`
+are all required; a `cors_allowed_origins` member equal to `"*"` is **refused**
+(the face must never echo a wildcard `Origin` on this credentialed write
+endpoint — it only ever echoes an exact listed origin); and a duplicate
+`(project, site, container)` triple is refused (ambiguous).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project` | string | — | The policy's project — the first term of the `(project, site, container)` scope triple. **Required.** |
+| `site` | string | — | The policy's site — the second term of the scope triple. **Required.** |
+| `container` | string | — | The policy's container — the third term of the scope triple. **Required.** |
+| `cors_allowed_origins` | list | `[]` | The exact origins the CORS preflight/actual-request may echo. **Never `*`** (refused at load) and an arbitrary `Origin` is never reflected. Empty ⇒ same-origin only (no cross-origin browser PUT). |
+| `max_object_bytes` | int | global | Per-container object-size ceiling (bytes). Absent ⇒ the global default. |
+| `max_concurrent_uploads` | int | global | Cap on simultaneously-open multipart uploads for this container. Absent ⇒ the global default. |
+| `staging_gc_ttl_secs` | int | global | Staging-GC TTL (seconds) for this container's incomplete multipart uploads. Absent ⇒ the global default. |
+
+```ron
+serve: (
+    s3_ingress_addr: "0.0.0.0:9000",            // the local S3 face must be enabled
+    s3_ingress_containers: [
+        (
+            project: "blog", site: "main", container: "photos",
+            // exact origins only — never "*"; empty ⇒ same-origin only
+            cors_allowed_origins: [ "https://app.example.com", "https://admin.example.com" ],
+            max_object_bytes: 10485760,          // 10 MiB per object (this container)
+            max_concurrent_uploads: 8,           // open multipart uploads
+            staging_gc_ttl_secs: 3600,           // sweep incomplete staging after 1h
+        ),
+        // identity only ⇒ same-origin CORS + global default caps for this container
+        ( project: "blog", site: "main", container: "videos" ),
+    ],
+)
+```
 
 ### `serve.blob_backends`
 
