@@ -1969,11 +1969,20 @@ pub struct HandlerEngine {
     /// rest cheaply — the fix for the measured `bindgap` scheduling park. The same audited
     /// [`KeyedSemaphores`] the consumer gates use; keyed by a deploy-derived hash (bounded set).
     request_gates: KeyedSemaphores,
+    /// Per-`(lane, component)` **single-flight** gates for the on-demand cold compile (see
+    /// [`resolve_pre`](Self::resolve_pre)): a concurrent burst to a component that is not yet warm
+    /// pays ONE cranelift compile while the rest wait asynchronously for it, then hit the warm cache.
+    /// Without it every concurrent miss compiled the SAME component synchronously on a tokio worker,
+    /// pinning every worker and starving in-flight guests whose epoch deadline kept ticking (→ a
+    /// spurious `Timeout`/504 under load). Keyed by a deploy-derived hash (bounded), like
+    /// `request_gates`.
+    compile_flights: KeyedSemaphores,
     /// Concurrency cap on **compilation** (deploy-resilience #2): bounds how many cranelift
     /// compiles run at once, so a bulk precompile (e.g. an apply uploading many components, each
     /// warming the cache via [`precompile_gated`](Self::precompile_gated)) can't spike RSS on a
-    /// small host. Acquired only on the gated precompile path; the on-demand serve-path
-    /// [`proxy_pre`](Self::proxy_pre) is unchanged (traffic-serialized + cached). Default 1
+    /// small host. Acquired only on the gated precompile path; the on-demand serve-path cold compile
+    /// is instead single-flighted per component (`compile_flights`) and run off the async workers.
+    /// Default 1
     /// (fully serialize); raise via [`with_compile_concurrency`](Self::with_compile_concurrency).
     /// `Arc` so a caller can hold an OWNED permit across an expensive blob read + compile (the
     /// precompile-at-upload path bounds resident blobs to this concurrency, #1a).
@@ -2269,6 +2278,7 @@ impl HandlerEngine {
             #[cfg(feature = "messaging")]
             consumer_invoke_backstop_floor_ms: CONSUMER_INVOKE_BACKSTOP_FLOOR_MS,
             request_gates: KeyedSemaphores::default(),
+            compile_flights: KeyedSemaphores::default(),
             #[cfg(feature = "session")]
             session_cache: Mutex::new(LruCache::new(capacity)),
             #[cfg(feature = "tcp-listener")]
@@ -3154,6 +3164,46 @@ impl HandlerEngine {
         }
     }
 
+    /// Resolve a lane's pre-instantiated component on the **serve path** — the one place every lane
+    /// (request / consumer / session / tcp-connection) turns a possibly-cold component into its
+    /// `*Pre`. `warm` is a non-promoting residency peek of the lane's cache; `resolve` is the lane's
+    /// cache-or-compile (`proxy_pre`, `consumer_pre`, …), which on a warm cache is a cheap hit.
+    ///
+    /// A warm component resolves inline. A COLD one is **single-flighted** per `(lane, hash)`: the
+    /// first caller compiles while concurrent callers `await` the flight gate (yielding their
+    /// worker, NOT spinning a duplicate compile), then find the component warm. The one compile runs
+    /// via [`run_compile_off_runtime`](Self::run_compile_off_runtime) so the other tasks on its worker
+    /// — including in-flight guests whose epoch deadline is ticking — keep running.
+    ///
+    /// This closes a cold-start thundering herd: before it, N concurrent misses each compiled the
+    /// SAME component synchronously ON a tokio worker, pinning every worker; guests already
+    /// instantiated could not be polled while their wall-clock epoch deadline elapsed, so under host
+    /// load innocent requests trapped `Timeout` (a 504) — e.g. right after a deploy/restart burst.
+    /// The wait happens BEFORE the caller builds its store, so it is never charged to the guest's
+    /// timeout.
+    async fn resolve_pre<T>(
+        &self,
+        lane: &'static str,
+        hash: &str,
+        warm: impl Fn() -> bool,
+        resolve: impl FnOnce() -> Result<T, HandlerError>,
+    ) -> Result<T, HandlerError> {
+        if warm() {
+            return resolve();
+        }
+        let flight = self.compile_flights.gate(&format!("{lane}:{hash}"), 1);
+        let _flight = flight
+            .acquire()
+            .await
+            .expect("compile flight gate is never closed");
+        if warm() {
+            // Another caller compiled it while we waited: a warm hit.
+            resolve()
+        } else {
+            Self::run_compile_off_runtime(resolve)
+        }
+    }
+
     /// [`precompile`](Self::precompile) behind the compile-concurrency gate (#2): `await`s a permit
     /// (yielding the worker while others hold it), then runs the cranelift compile via
     /// [`block_in_place`](tokio::task::block_in_place) so the sync compile doesn't block the async
@@ -3439,7 +3489,14 @@ impl HandlerEngine {
         // Count this component's in-flight invocation for the per-component stats (RAII: decremented
         // on drop, so a trap/early-return can't leak the count).
         let _cguard = self.stats.enter_component(hash);
-        let consumer_pre = self.consumer_pre(hash, wasm)?;
+        let consumer_pre = self
+            .resolve_pre(
+                "consumer",
+                hash,
+                || self.request_consumer_warm(hash),
+                || self.consumer_pre(hash, wasm),
+            )
+            .await?;
         let eff = self.effective_limits(Lane::Async, limits);
         let mut store = self.new_store(bindings, eff);
         let instantiated_at = std::time::Instant::now();
@@ -3779,7 +3836,14 @@ impl HandlerEngine {
             std::sync::Arc<std::sync::atomic::AtomicU32>,
         >,
     ) -> Result<(), HandlerError> {
-        let session_pre = self.session_pre(hash, wasm)?;
+        let session_pre = self
+            .resolve_pre(
+                "session",
+                hash,
+                || self.session_cache.lock().unwrap().contains(hash),
+                || self.session_pre(hash, wasm),
+            )
+            .await?;
         let mut store = self.new_store(bindings, self.effective_limits(Lane::Async, limits));
         #[cfg(feature = "tcp-listener")]
         {
@@ -3942,7 +4006,14 @@ impl HandlerEngine {
             .tcp_conn_semaphore
             .try_acquire()
             .map_err(|_| HandlerError::Overloaded)?;
-        let pre = self.tcp_connection_pre(hash, wasm)?;
+        let pre = self
+            .resolve_pre(
+                "tcp-connection",
+                hash,
+                || self.tcp_connection_cache.lock().unwrap().contains(hash),
+                || self.tcp_connection_pre(hash, wasm),
+            )
+            .await?;
         // Clamp the memory ceiling to the conn-lane ceiling (a per-listener override may only lower it).
         let eff = Limits {
             memory_bytes: limits.memory_bytes.min(self.tcp_conn_limits.memory_bytes),
@@ -4654,7 +4725,14 @@ impl HandlerEngine {
         // lane this guard is moved into the response body so the in-flight count — like the permit —
         // tracks the stream's whole life, not just time-to-head; other lanes drop it at serve-scope end.
         let _cguard = self.stats.enter_component(hash);
-        let (proxy_pre, cold) = self.proxy_pre(hash, wasm)?;
+        let (proxy_pre, cold) = self
+            .resolve_pre(
+                "request",
+                hash,
+                || self.request_component_warm(hash),
+                || self.proxy_pre(hash, wasm),
+            )
+            .await?;
 
         let effective = self.effective_limits(lane, limits);
         let mut store = self.new_store(bindings, effective);
