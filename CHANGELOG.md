@@ -5,6 +5,69 @@ All notable changes to boatramp are documented here. The format loosely follows
 (HTTP, CLI, config, and the published library crates) may change between minor
 versions.
 
+## [Unreleased]
+
+### Security
+
+- **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
+  `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer receives was never
+  stripped from client- or guest-originated requests, so anyone who could reach the authorizer
+  function — a site route proxying to it, `POST /api/functions/<name>/invoke`, or another guest's
+  in-process `invoke` — could hand it a forged principal. The same gap held for the cron
+  `x-boatramp-trigger: cron` marker, and the nonce-stamped `x-boatramp-egress-depth` marker leaked
+  its per-process nonce to a self-called guest (enough to forge a re-entrant depth and skip serve
+  admission). The host is now the SOLE writer of every reserved header
+  (`boatramp_handlers::host_headers::RESERVED`): the engine's single guest-boundary choke point
+  (`serve_lane`, which every guest-bound request passes) strips all of them and re-inserts only
+  values the host attached over a typed, unforgeable request-extension channel
+  (`HostAssertions`). The guest ABI is unchanged (still a plain request header).
+
+  Follow-ups from the independent review:
+  - **Self-egress depth:** the early strip (dispatch entry / invoke path) no longer erases the
+    nonce-verified `x-boatramp-egress-depth` before its host consumers read it. It is pinned as a typed
+    request extension first. Without this, loopback self-calls lost their serve-admission re-entrancy
+    exemption (deadlock under a burst) and their recursion cap.
+  - **Request trailers:** reserved headers are stripped from request trailers at the guest boundary
+    too.
+  - **Proxied upstreams:** the absolute-URL proxy, gateway TCP / unix / WebSocket and the splice fast
+    path never forward a client-sent reserved `x-boatramp-*` header to an upstream. The reserved names
+    now live in `boatramp_core::host_headers`.
+- **MySQL tenant comparisons are byte-exact.** Every host-injected tenant/session comparison (the ORM's
+  scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement) now renders
+  `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its collation, so
+  tenants differing only by case / accent / trailing space (`acme`, `ACME`, `acmé`, `acme `) could read
+  and write each other's rows. The tenant index is still used. Declared public-subset `=` terms (`visibility = 'public'`) are byte-exact too. The ORM gains
+  `Expr::ExactValue` (a
+  new public variant, so exhaustive matches on `orm::Expr` need an arm).
+- **Tenant-scoped MySQL upserts are admitted only when provably safe.** MySQL runs a table's UPDATE
+  triggers on the duplicate-key branch even when the tenant guard makes the update a no-op on another
+  tenant's row. MySQL also hides triggers from accounts without the TRIGGER privilege, so a trigger
+  lookup alone would let a DML-only app user through. The ORM binding now checks, in the same
+  transaction, that either every unique key includes a byte-exact tenant column (an omitted
+  `AUTO_INCREMENT` key is fine), or the account holds TRIGGER on the table and it has no UPDATE
+  trigger. A global TRIGGER grant counts only while `partial_revokes` is OFF, because a partial
+  revoke isn't visible in `information_schema`. Upserts through a view are refused. Otherwise it
+  refuses with the new `OrmError::UnsafeMysqlUpsert`, which names both fixes.
+- **Whitespace-edged tenant IDs are refused.** A tenant ID (own or target) with leading or trailing
+  whitespace no longer resolves a principal. MySQL `CHAR(n)` columns and PAD SPACE collations would
+  otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
+  columns, and the upsert check logs a warning when it finds a `CHAR` tenant column.
+
+### Fixed
+
+- **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only
+  `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for the MySQL dialect, so every ORM upsert or
+  returning write against an external MySQL failed with a syntax error. MySQL now gets
+  `INSERT … ON DUPLICATE KEY UPDATE` (the proposed row `excluded.<col>` renders as `VALUES(<col>)` —
+  the MySQL-8.0 + MariaDB portable form, valid for `INSERT … SELECT` too); `DO NOTHING` renders as a
+  no-op self-assignment of the conflict column (never `INSERT IGNORE`, which would also swallow
+  NOT NULL / FK / truncation errors); a tenant-scoped upsert — previously refused on MySQL — is now
+  bounded in-line (`col = IF(<table>.<tenant> = ?, <new>, <table>.col)`), so a conflict on another
+  tenant's row is a no-op exactly like the Postgres `DO UPDATE … WHERE`. `RETURNING` on MySQL (which
+  has none) is refused at compile time with the new typed `OrmError::DialectUnsupported` instead of
+  emitting invalid SQL. Postgres/SQLite output is unchanged. (`OrmError` gains a variant — an
+  exhaustive `match` on it outside this workspace needs a new arm.)
+
 ## [0.77.3] — 2026-12-03
 
 ### Added

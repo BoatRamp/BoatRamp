@@ -30,7 +30,7 @@
           "text": "s-1"
         }
       ],
-      "sql": "UPDATE carts SET tenant_id = ?1 WHERE session_id = ?2 AND tenant_id IS NULL"
+      "sql": "UPDATE carts SET tenant_id = ?1 WHERE session_id = CAST(?2 AS BINARY) AND tenant_id IS NULL"
     },
     "postgres": {
       "params": [

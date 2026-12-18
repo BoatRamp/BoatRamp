@@ -72,7 +72,7 @@
           "integer": 5
         }
       ],
-      "sql": "INSERT INTO stock (sku, qty) VALUES (?1, ?2) ON CONFLICT (sku) DO UPDATE SET qty = (stock.qty + excluded.qty)"
+      "sql": "INSERT INTO stock (sku, qty) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE qty = (stock.qty + VALUES(qty))"
     },
     "postgres": {
       "params": [

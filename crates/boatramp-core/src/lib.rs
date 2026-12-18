@@ -49,6 +49,7 @@ pub mod error;
 /// Node/system-health **alerting** config + alert domain types (node-health-alerting
 /// Stage 2) — the wasm-clean core the daemon loop + delivery channels build on.
 pub mod health_alert;
+pub mod host_headers;
 /// Per-node guest-IP pool shared by the VMM (tap) + container (veth) backends.
 pub mod ipam;
 /// Posture-scaled kernel-trust verification (needs the `cose` signing primitives).

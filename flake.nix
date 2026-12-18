@@ -3207,7 +3207,7 @@
                         assert m in out, f"{label}: missing marker: {m}"
 
                 # 1) ORM tenant isolation on real Postgres + MySQL.
-                out = run("orm_tenant_isolation_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url}")
+                out = run("orm_tenant_isolation_sqlx_live", f"BOATRAMP_TEST_PG_URL={pg_url} BOATRAMP_TEST_MYSQL_URL={my_url} BOATRAMP_TEST_MYSQL_ROOT_URL={my_root_url}")
                 assert_passed(out, 2, "orm-tenancy")
                 assert_markers(out, [
                     "ORM IN-SITE TENANT ISOLATION OK [postgres]",
@@ -3218,6 +3218,14 @@
                     "ORM TENANT-OR-SESSION DISJUNCT OK [mysql]",
                     "ORM JSONB LITERAL OK [postgres]",
                     "ORM UPSERT GUARD OK [postgres]",
+                    "ORM UPSERT GUARD OK [mysql]",
+                    "ORM UPSERT/RETURNING DIALECT OK [postgres]",
+                    "ORM UPSERT/RETURNING DIALECT OK [mysql]",
+                    "ORM TENANT COLLATION-EXACT OK [postgres]",
+                    "ORM TENANT COLLATION-EXACT OK [mysql]",
+                    "ORM PUBLIC-SUBSET COLLATION-EXACT OK [postgres]",
+                    "ORM PUBLIC-SUBSET COLLATION-EXACT OK [mysql]",
+                    "MYSQL UPSERT TRIGGER GUARD OK [mysql]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [postgres]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [mysql]",
                 ], "orm-tenancy")

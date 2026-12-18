@@ -250,9 +250,11 @@ pub fn rewrite_target_select(
         Statement::Query(_) => {}
         _ => return Err(TargetRewriteError::NotReadOnly),
     }
-    // Pre-render B once (fail-closed on a value we cannot render safely as a literal).
-    let bound = value_expr(tenant_value)?;
+    // Pre-render B once (fail-closed on a value we cannot render safely as a literal) — as the
+    // byte-exact tenant comparison operand (MySQL collations would otherwise fold case/accents).
+    let bound = exact_cmp_expr(tenant_value, dialect)?;
     let confiner = TargetConfiner {
+        dialect,
         keys,
         public,
         require_public,
@@ -346,7 +348,7 @@ pub fn rewrite_own_read(
         Statement::Query(_) => {}
         _ => return Err(TargetRewriteError::NotReadOnly),
     }
-    let confiner = OwnConfiner { scope };
+    let confiner = OwnConfiner { scope, dialect };
     let mut rewriter = Rewriter {
         confiner: &confiner,
     };
@@ -382,8 +384,8 @@ pub fn rewrite_own_write(
     // CTEs, and a raw-SQL own write must attach the bound to one bare base table).
     let stmt = &mut statements[0];
     match stmt {
-        Statement::Update { .. } => confine_own_update(stmt, scope)?,
-        Statement::Delete(_) => confine_own_delete(stmt, scope)?,
+        Statement::Update { .. } => confine_own_update(stmt, scope, dialect)?,
+        Statement::Delete(_) => confine_own_delete(stmt, scope, dialect)?,
         Statement::Insert(_) => confine_own_insert(stmt, scope, dialect)?,
         Statement::Query(_) => return Err(TargetRewriteError::NotReadOnly),
         other => {
@@ -531,7 +533,11 @@ fn write_target(
 /// The single-table write bound as an `Expr` for a `WHERE`/`ON`: `col = <value>`, or `col IS NULL`
 /// for the explicit `NullOnly` baseline grant (a NULL stamp value ⇒ `IS NULL`, exactly as the ORM's
 /// `single_scope_pred`; own/session values are never NULL, so this is unambiguous).
-fn write_bound_expr(scope: &OwnScope<'_>, table: &str) -> Result<Expr, TargetRewriteError> {
+fn write_bound_expr(
+    scope: &OwnScope<'_>,
+    table: &str,
+    dialect: Dialect,
+) -> Result<Expr, TargetRewriteError> {
     let (col, value) = write_target(scope, table)?;
     Ok(if matches!(value, SqlValue::Null) {
         Expr::IsNull(Box::new(Expr::Identifier(Ident::new(col))))
@@ -539,7 +545,7 @@ fn write_bound_expr(scope: &OwnScope<'_>, table: &str) -> Result<Expr, TargetRew
         binop(
             Expr::Identifier(Ident::new(col)),
             BinaryOperator::Eq,
-            value_expr(&value)?,
+            exact_cmp_expr(&value, dialect)?,
         )
     })
 }
@@ -551,8 +557,9 @@ fn write_bound_expr(scope: &OwnScope<'_>, table: &str) -> Result<Expr, TargetRew
 fn confine_subqueries_in_expr(
     scope: &OwnScope<'_>,
     expr: &mut Expr,
+    dialect: Dialect,
 ) -> Result<(), TargetRewriteError> {
-    let confiner = OwnConfiner { scope };
+    let confiner = OwnConfiner { scope, dialect };
     let mut rewriter = Rewriter {
         confiner: &confiner,
     };
@@ -570,11 +577,12 @@ fn confine_subqueries_in_expr(
 fn confine_returning_items(
     scope: &OwnScope<'_>,
     returning: &mut [SelectItem],
+    dialect: Dialect,
 ) -> Result<(), TargetRewriteError> {
     for item in returning.iter_mut() {
         match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                confine_subqueries_in_expr(scope, e)?;
+                confine_subqueries_in_expr(scope, e, dialect)?;
             }
             // A bare / qualified `*` projects the (already-confined) write-target columns — no
             // embedded read position.
@@ -592,6 +600,7 @@ fn confine_returning_items(
 fn confine_own_update(
     stmt: &mut Statement,
     scope: &OwnScope<'_>,
+    dialect: Dialect,
 ) -> Result<(), TargetRewriteError> {
     let Statement::Update {
         table,
@@ -637,7 +646,7 @@ fn confine_own_update(
     assignments.retain(|a| !assignment_touches(&a.target, &tenant_col));
     // Confine subqueries in the surviving guest SET values BEFORE re-appending the forced stamp.
     for a in assignments.iter_mut() {
-        confine_subqueries_in_expr(scope, &mut a.value)?;
+        confine_subqueries_in_expr(scope, &mut a.value, dialect)?;
     }
     if guest_set_tenant {
         assignments.push(Assignment {
@@ -647,9 +656,9 @@ fn confine_own_update(
     }
     // Confine subqueries in the guest WHERE, then parenthesise it and AND the tenant bound on.
     if let Some(w) = selection.as_mut() {
-        confine_subqueries_in_expr(scope, w)?;
+        confine_subqueries_in_expr(scope, w, dialect)?;
     }
-    let bound = write_bound_expr(scope, &base)?;
+    let bound = write_bound_expr(scope, &base, dialect)?;
     *selection = Some(match selection.take() {
         Some(existing) => and(Expr::Nested(Box::new(existing)), bound),
         None => bound,
@@ -657,7 +666,7 @@ fn confine_own_update(
     // Confine any subquery in a RETURNING item (C1): `UPDATE … RETURNING (SELECT … FROM other)` must
     // not read cross-tenant.
     if let Some(items) = returning.as_mut() {
-        confine_returning_items(scope, items)?;
+        confine_returning_items(scope, items, dialect)?;
     }
     Ok(())
 }
@@ -670,6 +679,7 @@ fn confine_own_update(
 fn confine_own_delete(
     stmt: &mut Statement,
     scope: &OwnScope<'_>,
+    dialect: Dialect,
 ) -> Result<(), TargetRewriteError> {
     let Statement::Delete(del) = stmt else {
         unreachable!("confine_own_delete called on a non-DELETE");
@@ -707,9 +717,9 @@ fn confine_own_delete(
     }
     let (base, _alias) = bare_table_ref(&relations[0].relation)?;
     if let Some(w) = selection.as_mut() {
-        confine_subqueries_in_expr(scope, w)?;
+        confine_subqueries_in_expr(scope, w, dialect)?;
     }
-    let bound = write_bound_expr(scope, &base)?;
+    let bound = write_bound_expr(scope, &base, dialect)?;
     *selection = Some(match selection.take() {
         Some(existing) => and(Expr::Nested(Box::new(existing)), bound),
         None => bound,
@@ -717,7 +727,7 @@ fn confine_own_delete(
     // Confine any subquery in a RETURNING item (C1): `DELETE … RETURNING (SELECT … FROM other)` must
     // not read cross-tenant.
     if let Some(items) = returning.as_mut() {
-        confine_returning_items(scope, items)?;
+        confine_returning_items(scope, items, dialect)?;
     }
     Ok(())
 }
@@ -821,7 +831,7 @@ fn confine_own_insert(
         SetExpr::Values(values) => {
             for row in &mut values.rows {
                 for cell in row.iter_mut() {
-                    confine_subqueries_in_expr(scope, cell)?;
+                    confine_subqueries_in_expr(scope, cell, dialect)?;
                 }
             }
             let col_pos = columns.iter().position(|c| same_col(&c.value, &tenant_col));
@@ -863,7 +873,7 @@ fn confine_own_insert(
     // Confine any subquery in a RETURNING item (C1): `INSERT … RETURNING (SELECT … FROM other)` must
     // not read cross-tenant. Reborrowed here (after the body match releases `ins`).
     if let Some(items) = ins.returning.as_mut() {
-        confine_returning_items(scope, items)?;
+        confine_returning_items(scope, items, dialect)?;
     }
     Ok(())
 }
@@ -890,7 +900,7 @@ fn confine_insert_select(
         .source
         .as_deref_mut()
         .expect("caller verified a source exists");
-    let confiner = OwnConfiner { scope };
+    let confiner = OwnConfiner { scope, dialect };
     let mut rewriter = Rewriter {
         confiner: &confiner,
     };
@@ -973,9 +983,9 @@ fn same_col(a: &str, b: &str) -> bool {
 
 /// Render the resolved own value as a literal expression, or fail closed if the actor holds none
 /// (`NoPrincipal`) — the read-path analog of `orm::Scope::tenant_pred`'s no-principal refusal.
-fn own_value_expr(own: Option<&SqlValue>) -> Result<Expr, TargetRewriteError> {
+fn own_value_expr(own: Option<&SqlValue>, dialect: Dialect) -> Result<Expr, TargetRewriteError> {
     match own {
-        Some(v) => value_expr(v),
+        Some(v) => exact_cmp_expr(v, dialect),
         None => Err(TargetRewriteError::NoPrincipal),
     }
 }
@@ -1149,6 +1159,8 @@ trait Confiner {
 /// a [`Confiner`] so the [`Rewriter`] walk can be shared with the own/session path without weakening
 /// it.
 struct TargetConfiner<'a> {
+    /// The backend dialect — selects the byte-exact `=` comparison ([`exact_cmp_expr`]).
+    dialect: Dialect,
     keys: &'a BTreeMap<String, ResolvedScope>,
     public: &'a BTreeMap<String, Vec<PublicTermSql>>,
     /// Whether a per-table public subset is mandatory (R4/D8 5c ruling A): `true` for domain/handle
@@ -1167,6 +1179,8 @@ struct TargetConfiner<'a> {
 /// their own private rows); a global `Unscoped` table adds no predicate.
 struct OwnConfiner<'a> {
     scope: &'a OwnScope<'a>,
+    /// The backend dialect — selects the byte-exact tenant comparison ([`exact_cmp_expr`]).
+    dialect: Dialect,
 }
 
 impl Confiner for OwnConfiner<'_> {
@@ -1209,13 +1223,13 @@ impl Confiner for OwnConfiner<'_> {
                     ScopeMode::Own => binop(
                         col_expr(qualifier, col),
                         BinaryOperator::Eq,
-                        own_value_expr(self.scope.own)?,
+                        own_value_expr(self.scope.own, self.dialect)?,
                     ),
                     ScopeMode::OwnOrNull => {
                         let eq = binop(
                             col_expr(qualifier, col),
                             BinaryOperator::Eq,
-                            own_value_expr(self.scope.own)?,
+                            own_value_expr(self.scope.own, self.dialect)?,
                         );
                         Expr::Nested(Box::new(or(eq, is_null())))
                     }
@@ -1231,7 +1245,7 @@ impl Confiner for OwnConfiner<'_> {
                 if self.scope.own.is_none() {
                     return self.no_principal_pred();
                 }
-                let own = own_value_expr(self.scope.own)?;
+                let own = own_value_expr(self.scope.own, self.dialect)?;
                 let eq = binop(col_expr(qualifier, tenant), BinaryOperator::Eq, own);
                 Ok(Some(Expr::Nested(Box::new(or(
                     eq,
@@ -1249,14 +1263,14 @@ impl Confiner for OwnConfiner<'_> {
                     arms.push(binop(
                         col_expr(qualifier, tenant),
                         BinaryOperator::Eq,
-                        value_expr(v)?,
+                        exact_cmp_expr(v, self.dialect)?,
                     ));
                 }
                 if let Some(s) = self.scope.session {
                     arms.push(binop(
                         col_expr(qualifier, session),
                         BinaryOperator::Eq,
-                        value_expr(s)?,
+                        exact_cmp_expr(s, self.dialect)?,
                     ));
                 }
                 let mut it = arms.into_iter();
@@ -1586,11 +1600,15 @@ impl Confiner for TargetConfiner<'_> {
             match term {
                 PublicTermSql::Cmp { column, op, value } => {
                     check_ident(column)?;
-                    parts.push(binop(
-                        col_expr(qualifier, column),
-                        cmp_operator(*op),
-                        value_expr(value)?,
-                    ));
+                    // `=` is byte-exact (MySQL collations would admit `PUBLIC` / `públic` for
+                    // `'public'`); other operators keep the collation compare — the NARROWER side
+                    // for `<>` (see `orm::Scope` public-subset lowering).
+                    let right = if *op == CmpOp::Eq {
+                        exact_cmp_expr(value, self.dialect)?
+                    } else {
+                        value_expr(value)?
+                    };
+                    parts.push(binop(col_expr(qualifier, column), cmp_operator(*op), right));
                 }
                 PublicTermSql::Null { column, negated } => {
                     check_ident(column)?;
@@ -1665,6 +1683,27 @@ fn value_expr(value: &SqlValue) -> Result<Expr, TargetRewriteError> {
             return Err(TargetRewriteError::UnsupportedLiteral);
         }
     }))
+}
+
+/// The RIGHT-hand operand of a host-injected **tenant/session identity comparison** (`col = <this>`):
+/// the literal from [`value_expr`], compared byte-exactly. On MySQL a text column compares under its
+/// collation (the default `utf8mb4_0900_ai_ci` folds case + accents; `*_general_ci` / PAD SPACE also
+/// ignores trailing spaces), so `tenant = 'acme'` would ALSO match `ACME` / `acmé` / `acme ` — a
+/// cross-tenant leak. There it renders `CAST('<v>' AS BINARY)`; the column side stays bare so the
+/// tenant index is still used (`range` on the key, verified with EXPLAIN on MySQL 8.0). Postgres
+/// (deterministic collation) and SQLite (`BINARY` default) already compare exactly — plain literal.
+fn exact_cmp_expr(value: &SqlValue, dialect: Dialect) -> Result<Expr, TargetRewriteError> {
+    let lit = value_expr(value)?;
+    Ok(match dialect {
+        // Only a TEXT value compares under a collation; a number/boolean stays a plain literal.
+        Dialect::Mysql if matches!(value, SqlValue::Text(_)) => Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(lit),
+            data_type: sqlparser::ast::DataType::Binary(None),
+            format: None,
+        },
+        Dialect::Mysql | Dialect::Postgres | Dialect::Sqlite => lit,
+    })
 }
 
 /// Render a host-held tenant **stamp** value as a literal expression: like [`value_expr`], but a
@@ -2370,6 +2409,83 @@ mod own_confinement_tests {
     }
 
     // ---- READ -------------------------------------------------------------
+
+    /// LOW-A5: on MySQL every host-injected tenant/session comparison (own read, write bound,
+    /// target read) is byte-exact `CAST('<v>' AS BINARY)` — never a collation-folded `= '<v>'`;
+    /// Postgres/SQLite keep the plain literal. (Executed on real MySQL with case/accent/space
+    /// colliding tenants in `orm_tenant_isolation_sqlx_live`.)
+    #[test]
+    fn mysql_tenant_comparisons_are_byte_exact() {
+        let keys = BTreeMap::from([("t".to_string(), ResolvedScope::Column("tenant_id".into()))]);
+        let own = SqlValue::Text("acme".into());
+        let sc = own_scope(Some(&own), None, &keys);
+        let read = rewrite_own_read("SELECT v FROM t", &sc, Dialect::Mysql).unwrap();
+        assert!(
+            read.contains("t.tenant_id = CAST('acme' AS BINARY)"),
+            "{read}"
+        );
+        let write = rewrite_own_write("UPDATE t SET v = 1", &sc, Dialect::Mysql).unwrap();
+        assert!(
+            write.contains("tenant_id = CAST('acme' AS BINARY)"),
+            "{write}"
+        );
+        let target = rewrite_target_select(
+            "SELECT v FROM t",
+            &own,
+            &keys,
+            &BTreeMap::new(),
+            false,
+            false,
+            Dialect::Mysql,
+        )
+        .unwrap();
+        assert!(target.contains("CAST('acme' AS BINARY)"), "{target}");
+        // LOW-N2: a declared public `=` text term is byte-exact too; `<>` keeps the (narrower)
+        // collation compare; a boolean `=` stays plain.
+        let public = BTreeMap::from([(
+            "t".to_string(),
+            vec![
+                PublicTermSql::Cmp {
+                    column: "visibility".into(),
+                    op: CmpOp::Eq,
+                    value: SqlValue::Text("public".into()),
+                },
+                PublicTermSql::Cmp {
+                    column: "state".into(),
+                    op: CmpOp::Ne,
+                    value: SqlValue::Text("draft".into()),
+                },
+                PublicTermSql::Cmp {
+                    column: "published".into(),
+                    op: CmpOp::Eq,
+                    value: SqlValue::Boolean(true),
+                },
+            ],
+        )]);
+        let target = rewrite_target_select(
+            "SELECT v FROM t",
+            &own,
+            &keys,
+            &public,
+            true,
+            false,
+            Dialect::Mysql,
+        )
+        .unwrap();
+        assert!(
+            target.contains("t.visibility = CAST('public' AS BINARY)"),
+            "{target}"
+        );
+        assert!(target.contains("t.state <> 'draft'"), "{target}");
+        assert!(target.contains("t.published = true"), "{target}");
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            let read = rewrite_own_read("SELECT v FROM t", &sc, d).unwrap();
+            assert!(
+                read.contains("t.tenant_id = 'acme'") && !read.contains("CAST"),
+                "{read}"
+            );
+        }
+    }
 
     #[test]
     fn read_with_no_principal_passes_to_zero_rows_only_when_opted_in() {

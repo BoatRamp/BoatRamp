@@ -78,18 +78,7 @@
   "scope": null,
   "sql": {
     "mysql": {
-      "params": [
-        {
-          "text": "paid"
-        },
-        {
-          "float": 0.9
-        },
-        {
-          "integer": 7
-        }
-      ],
-      "sql": "UPDATE orders SET status = ?1, total = (total * ?2) WHERE id = ?3 RETURNING id, total"
+      "error": "Error::Syntax(\"RETURNING is not supported on the Mysql dialect: MySQL has no RETURNING clause; re-read the written row(s) with a SELECT\")"
     },
     "postgres": {
       "params": [

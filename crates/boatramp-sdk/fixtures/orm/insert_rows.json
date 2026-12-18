@@ -71,21 +71,7 @@
   "scope": null,
   "sql": {
     "mysql": {
-      "params": [
-        {
-          "text": "ada"
-        },
-        {
-          "float": 9.5
-        },
-        {
-          "text": "bob"
-        },
-        {
-          "integer": 3
-        }
-      ],
-      "sql": "INSERT INTO orders (customer, total) VALUES (?1, ?2), (?3, ?4) RETURNING id"
+      "error": "Error::Syntax(\"RETURNING is not supported on the Mysql dialect: MySQL has no RETURNING clause; re-read the written row(s) with a SELECT\")"
     },
     "postgres": {
       "params": [

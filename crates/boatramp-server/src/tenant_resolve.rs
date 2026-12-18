@@ -435,6 +435,44 @@ pub(crate) fn resolve_target_via(
     audience: &str,
     now_unix: u64,
 ) -> Option<ResolvedTarget> {
+    // The target tenant is refused on a whitespace edge too (see `tenant_id_edges_are_clean`).
+    resolve_target_via_unchecked(
+        via,
+        route_public,
+        route_write,
+        schema,
+        domain_context,
+        capability,
+        capability_anchor,
+        handle_slug,
+        audience,
+        now_unix,
+    )
+    .filter(|t| {
+        let clean = tenant_id_edges_are_clean(&t.value);
+        if !clean {
+            tracing::warn!(
+                outcome = "target_tenant_whitespace_edge",
+                "resolved target tenant id has leading/trailing whitespace; refusing (fail closed)"
+            );
+        }
+        clean
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_target_via_unchecked(
+    via: &[boatramp_core::tenancy::TargetSource],
+    route_public: &str,
+    route_write: &[String],
+    schema: &boatramp_core::tenancy::TenancySchema,
+    domain_context: Option<&str>,
+    capability: Option<&str>,
+    capability_anchor: Option<&boatramp_core::cose::TokenPublicKey>,
+    handle_slug: Option<&str>,
+    audience: &str,
+    now_unix: u64,
+) -> Option<ResolvedTarget> {
     use boatramp_core::tenancy::TargetSource;
     for source in via {
         match source {
@@ -640,10 +678,30 @@ async fn resolve_from_sources(
     }
     for source in sources {
         if let Some(p) = resolve_value(source, inputs).await {
+            if let ResolvedPrincipal::Tenant(boatramp_core::sql::SqlValue::Text(v)) = &p
+                && !tenant_id_edges_are_clean(v)
+            {
+                // Fail closed — no principal (never fall through to a later, weaker source).
+                tracing::warn!(
+                    outcome = "tenant_whitespace_edge",
+                    "resolved tenant id has leading/trailing whitespace; refusing to resolve a \
+                     principal (fail closed)"
+                );
+                return None;
+            }
             return Some(p);
         }
     }
     None
+}
+
+/// Whether a resolved tenant id has no leading/trailing whitespace. Tenant ids are opaque IdP /
+/// claim / domain strings (no grammar is imposed), but an edge-whitespace id is refused at the
+/// resolver: a MySQL `CHAR(n)` tenant column right-trims on store (a row stamped `acme ` reads back
+/// as `acme`, i.e. another tenant's), and PAD SPACE collations compare `acme` = `acme `. With no
+/// whitespace-edged tenant ever resolved, neither can conflate two tenants.
+pub(crate) fn tenant_id_edges_are_clean(v: &str) -> bool {
+    v.trim() == v
 }
 
 /// Resolve the anonymous-**session** fact (R3) from a host-issued session cookie: verify its COSE
@@ -1154,6 +1212,72 @@ mod tests {
     /// `role=super_admin` token FROM THE EXACT admin issuer to the system principal; every other
     /// verified token resolves its own `tid` tenant.
     #[cfg(feature = "oidc")]
+    /// CHAR-tenant note: a tenant id with leading/trailing whitespace is refused at the resolver
+    /// (fail closed: no principal, never a fall-through to a later source), so a MySQL `CHAR(n)`
+    /// right-trim or a PAD SPACE collation can never conflate `acme ` with `acme`. Two tenants: the
+    /// clean `acme` resolves; every whitespace-edged spelling resolves nothing — for the own tenant
+    /// AND the target tenant. Mutation: drop the check ⇒ `acme ` resolves ⇒ RED.
+    #[tokio::test]
+    async fn whitespace_edged_tenant_ids_are_refused() {
+        use boatramp_core::tenancy::{TargetSource, TenancySchema};
+        let decision = Tenancy::Scoped {
+            column: "tenant_id".into(),
+            sources: vec![TenantSource::Domain],
+            read: AccessMode::Own,
+            write: AccessMode::Own,
+            exceed_site_ceiling: false,
+            unscoped_writes: Vec::new(),
+            on_unresolved: OnUnresolved::Deny,
+        };
+        let resolve = |d: &'static str| {
+            let decision = decision.clone();
+            async move {
+                let inputs = TenantSourceInputs {
+                    domain_context: Some(d),
+                    ..Default::default()
+                };
+                resolve_host_tenancy(Some(&decision), true, posture(true, false), inputs)
+                    .await
+                    .unwrap()
+                    .and_then(|ht| ht.value().cloned())
+            }
+        };
+        assert_eq!(
+            resolve("acme").await,
+            Some(SqlValue::Text("acme".into())),
+            "a clean tenant id resolves"
+        );
+        for bad in ["acme ", " acme", "acme\t", "\u{a0}acme", "acme\n"] {
+            assert_eq!(
+                resolve(bad).await,
+                None,
+                "{bad:?} must not resolve a tenant"
+            );
+        }
+        let schema = TenancySchema::default();
+        let target = |d: &str| {
+            resolve_target_via(
+                &[TargetSource::Domain],
+                "pub",
+                &[],
+                &schema,
+                Some(d),
+                None,
+                None,
+                None,
+                "shop",
+                1000,
+            )
+            .map(|t| t.value)
+        };
+        assert_eq!(target("globex").as_deref(), Some("globex"));
+        assert_eq!(
+            target("globex ").as_deref(),
+            None,
+            "a whitespace-edged target is refused"
+        );
+    }
+
     fn p1_decision(sources: Vec<TenantSource>) -> Tenancy {
         Tenancy::Scoped {
             column: "tenant_id".into(),

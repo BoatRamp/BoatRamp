@@ -63,7 +63,7 @@
           "text": "open"
         }
       ],
-      "sql": "SELECT id FROM orders WHERE tenant_id = ?1 AND status = ?2"
+      "sql": "SELECT id FROM orders WHERE tenant_id = CAST(?1 AS BINARY) AND status = ?2"
     },
     "postgres": {
       "params": [

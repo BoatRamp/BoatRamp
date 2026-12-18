@@ -73,7 +73,7 @@
           "integer": 0
         }
       ],
-      "sql": "SELECT key, value FROM settings WHERE tenant_id = ?1 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?2 THEN ?3 ELSE ?4 END) DESC, key ASC"
+      "sql": "SELECT key, value FROM settings WHERE tenant_id = CAST(?1 AS BINARY) OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = CAST(?2 AS BINARY) THEN ?3 ELSE ?4 END) DESC, key ASC"
     },
     "postgres": {
       "params": [

@@ -86,6 +86,7 @@ exclude = [
   "examples/handlers/session-imap-bridge",
   "examples/handlers/invoke-caller",
   "examples/handlers/stream-authz",
+  "examples/handlers/self-call",
   "examples/handlers/graphql-run-caller",
   "examples/handlers/graphql-accounts",
   "examples/handlers/graphql-reviews",

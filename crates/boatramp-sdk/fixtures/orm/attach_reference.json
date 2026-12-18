@@ -47,7 +47,7 @@
           "integer": 42
         }
       ],
-      "sql": "INSERT INTO comments (body, tenant_id) SELECT ?1, tenant_id FROM posts WHERE tenant_id = ?2 AND id = ?3"
+      "sql": "INSERT INTO comments (body, tenant_id) SELECT ?1, tenant_id FROM posts WHERE tenant_id = CAST(?2 AS BINARY) AND id = ?3"
     },
     "postgres": {
       "params": [

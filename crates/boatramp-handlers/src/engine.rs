@@ -1082,7 +1082,7 @@ impl HttpBody for BetweenBytesBody {
 /// per-process [`HandlerEngine::egress_nonce`] as `<nonce>:<depth>` so an external client
 /// cannot forge it (a mismatched nonce is read as depth 0). Set on an outgoing self-call and
 /// read back when that call re-enters the serve pipeline.
-const SELF_EGRESS_DEPTH_HEADER: &str = "x-boatramp-egress-depth";
+const SELF_EGRESS_DEPTH_HEADER: &str = crate::host_headers::EGRESS_DEPTH;
 
 /// Max guest→own-instance self-call depth before the egress gate refuses, so a guest can't
 /// self-recurse over loopback to exhaust the handler pool. Mirrors `MAX_INVOKE_DEPTH`.
@@ -2834,6 +2834,40 @@ impl HandlerEngine {
                     .flatten()
             })
             .unwrap_or(0)
+    }
+
+    /// The request's verified self-egress depth: the typed
+    /// [`VerifiedSelfEgressDepth`](crate::host_headers::VerifiedSelfEgressDepth) extension when the
+    /// host already stamped one (it survives the early reserved-header strip), else the
+    /// nonce-verified [`SELF_EGRESS_DEPTH_HEADER`].
+    pub fn self_egress_depth_of(&self, headers: &http::HeaderMap, ext: &http::Extensions) -> u32 {
+        match ext.get::<crate::host_headers::VerifiedSelfEgressDepth>() {
+            Some(d) => d.depth(),
+            None => self.verified_self_egress_depth(headers),
+        }
+    }
+
+    /// Verify the request's self-egress depth marker NOW and pin the result as a typed
+    /// [`VerifiedSelfEgressDepth`](crate::host_headers::VerifiedSelfEgressDepth) extension, so the
+    /// reserved-header strip that must follow (the sole-writer invariant) cannot erase the host's own
+    /// re-entrancy/recursion signal. Idempotent (an existing extension wins). Returns the depth.
+    pub fn stamp_self_egress_depth<B>(&self, request: &mut http::Request<B>) -> u32 {
+        let depth = self.self_egress_depth_of(request.headers(), request.extensions());
+        request
+            .extensions_mut()
+            .insert(crate::host_headers::VerifiedSelfEgressDepth::new(depth));
+        depth
+    }
+
+    /// The ONE way host code strips client/guest-supplied host-authority headers before the engine:
+    /// pin the verified self-egress depth first ([`stamp_self_egress_depth`](Self::stamp_self_egress_depth)),
+    /// then [`strip_reserved`](crate::host_headers::strip_reserved). Stripping without the stamp
+    /// would zero every loopback self-call's depth (dead re-entrancy exemption ⇒ admission deadlock;
+    /// neutralised recursion cap).
+    pub fn strip_inbound_reserved<B>(&self, request: &mut http::Request<B>) -> u32 {
+        let depth = self.stamp_self_egress_depth(request);
+        crate::host_headers::strip_reserved(request.headers_mut());
+        depth
     }
 
     /// The sync-lane wall-clock ceiling (ms): connection-bearing requests (site
@@ -4668,13 +4702,20 @@ impl HandlerEngine {
         // `stream_incoming_body` bridges the live body frame-by-frame, enforcing `max_body_bytes` and
         // mapping read errors to `wasmtime_wasi_http::Error`; v49's `WasiHttpCtxView::new_incoming_request`
         // then wraps it as the guest's `wasi:http` incoming request and pushes it to the table.
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         // Inbound self-egress recursion depth (nonce-verified — an external client can't forge it;
         // a fresh external request is depth 0, a guest self-call continues the chain at depth+1). The
         // SAME verification the request dispatch uses to skip the serve-admission gate for a
         // re-entrant self-call, so the two can never drift.
-        let egress_depth = self.verified_self_egress_depth(&parts.headers);
+        let egress_depth = self.self_egress_depth_of(&parts.headers, &parts.extensions);
         store.data_mut().http_hooks.egress_depth = egress_depth;
+        // THE host-authority choke point (sole-writer invariant): every guest-bound request — site
+        // HTTP, external + internal (guest-to-guest) invoke, cron, webhook, drain, workflow, stream
+        // authorizer — passes here. Strip every reserved `x-boatramp-*` header a client or guest put
+        // on the request, then materialise ONLY the host's typed `HostAssertions` extension. Runs
+        // AFTER the egress-depth read above (the host consumes that marker; the guest never sees the
+        // nonce).
+        crate::host_headers::seal(&mut parts.headers, &mut parts.extensions);
         let bridged = stream_incoming_body(body, effective.max_body_bytes);
         let req = store
             .data_mut()
@@ -4966,6 +5007,16 @@ where
                             return;
                         }
                     }
+                    // Request TRAILERS are headers too: a client must not be able to deliver a
+                    // reserved host-authority header (e.g. a forged stream principal) as a trailer
+                    // the guest reads after the body. Seal them like the head.
+                    let frame = match frame.into_trailers() {
+                        Ok(mut trailers) => {
+                            crate::host_headers::strip_reserved(&mut trailers);
+                            Frame::trailers(trailers)
+                        }
+                        Err(frame) => frame,
+                    };
                     if tx.send(Ok(frame)).await.is_err() {
                         return; // guest dropped the body
                     }

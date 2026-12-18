@@ -8115,6 +8115,222 @@ mod tests {
         println!("GUEST-MEDIATED STREAM-AUTHZ OK");
     }
 
+    /// HOST-AUTHORITY HEADER GATE — `x-boatramp-stream-principal` is HOST-ONLY, across tenants.
+    ///
+    /// Two tenant projects (`acme`, `globex`) each deploy the REAL `stream-authz` authorizer (which
+    /// trusts `x-boatramp-stream-principal` and grants `principal/<sub>/events` for it, so its grant
+    /// reveals exactly which principal it saw) plus, in `acme`, a REAL `invoke-caller` guest acting as
+    /// a FORGER: it invokes the authorizer in-process (the guest-to-guest lane) carrying a forged
+    /// `x-boatramp-stream-principal` naming globex's user.
+    ///
+    /// 1. **Stream lane delivers the host value.** A `token_claims` guest-mediated stream with a
+    ///    verified bearer (`sub=alice` in acme, `sub=bob` in globex) grants EXACTLY that tenant's own
+    ///    `principal/<sub>/events` — the host-verified principal reaches the authorizer over the
+    ///    trusted `HostAssertions` channel (drop it ⇒ no `principal/` grant ⇒ RED).
+    /// 2. **Guest-to-guest forgery is stripped.** acme's forger invoking acme's authorizer with a
+    ///    forged `{"sub":"bob","tenant":"globex"}` principal: the authorizer sees NO principal, so the
+    ///    grant carries NO `principal/` topic at all (pre-fix it granted `principal/bob/events`).
+    /// 3. **No cross-tenant reach.** The forger naming globex's authorizer by its globex-only name is
+    ///    `NotFound` (in-project invoke) — zero foreign access.
+    #[cfg(feature = "oidc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_principal_is_host_only_across_lanes_and_tenants() {
+        use base64::Engine;
+        use boatramp_core::config::{HandlerGraphqlTokenClaims, StreamAuthz, StreamConfig};
+        use boatramp_core::deploy::{DeployStore, sha256_hex};
+        use boatramp_core::function::{Function, FunctionConfig, Lifecycle, Owner};
+        use boatramp_handlers::{HandlerEngine, Invoker, Limits};
+        use futures::StreamExt;
+
+        const STREAM_AUTHZ: &[u8] = include_bytes!("../tests/fixtures/stream-authz.wasm");
+        const INVOKE_CALLER: &[u8] =
+            include_bytes!("../../boatramp-handlers/tests/fixtures/invoke-caller.wasm");
+
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17u8; 32]);
+        let jwks = serde_json::json!({ "keys": [ {
+            "kty": "OKP", "crv": "Ed25519", "kid": "app-1",
+            "x": b64(key.verifying_key().as_bytes()),
+        } ] })
+        .to_string();
+        let token = |sub: &str, tenant: &str| -> String {
+            use ed25519_dalek::Signer;
+            let header = b64(
+                serde_json::json!({ "alg": "EdDSA", "typ": "JWT", "kid": "app-1" })
+                    .to_string()
+                    .as_bytes(),
+            );
+            let payload = b64(serde_json::json!({
+                "iss": "https://idp.example",
+                "exp": 4_102_444_800u64,
+                "sub": sub,
+                "tenant": tenant,
+            })
+            .to_string()
+            .as_bytes());
+            let input = format!("{header}.{payload}");
+            format!("{input}.{}", b64(&key.sign(input.as_bytes()).to_bytes()))
+        };
+
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(storage.clone(), kv.clone());
+        let put = |project: &'static str, name: &'static str, wasm: &'static [u8], cfg| {
+            let deploy = deploy.clone();
+            async move {
+                let hash = sha256_hex(wasm);
+                let blob: ByteStream =
+                    futures::stream::once(async move { Ok(bytes::Bytes::from_static(wasm)) })
+                        .boxed();
+                deploy.put_blob(&hash, blob).await.unwrap();
+                let f = Function::new(
+                    name,
+                    Owner::Project(project.into()),
+                    &hash,
+                    cfg,
+                    Lifecycle::Independent,
+                    0,
+                );
+                deploy
+                    .put_function(ProjectRef::new(project), &f)
+                    .await
+                    .unwrap();
+            }
+        };
+        put(
+            "acme",
+            "stream-authz",
+            STREAM_AUTHZ,
+            FunctionConfig::default(),
+        )
+        .await;
+        put(
+            "globex",
+            "stream-authz",
+            STREAM_AUTHZ,
+            FunctionConfig::default(),
+        )
+        .await;
+        // A globex-ONLY name, to prove acme's forger cannot reach across the tenant boundary.
+        put(
+            "globex",
+            "globex-authz",
+            STREAM_AUTHZ,
+            FunctionConfig::default(),
+        )
+        .await;
+        put(
+            "acme",
+            "forger",
+            INVOKE_CALLER,
+            FunctionConfig {
+                imports: vec!["invoke".into()],
+                invoke_targets: vec!["*".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+        let rt = HandlerRuntime::new(engine, kv, storage, None, None);
+        rt.set_env_source(Arc::new(
+            boatramp_core::env::MapEnv::new().with("IDP_JWKS", jwks),
+        ));
+        rt.set_invoker(deploy.clone());
+        let inner = rt.inner.as_ref().unwrap();
+
+        let stream = StreamConfig::builder("/events/shared/:mailbox")
+            .topics(vec![
+                "shared/{mailbox}/events".into(),
+                "principal/{sub}/events".into(),
+            ])
+            .authz(Some(StreamAuthz::GuestMediated {
+                token_claims: Some(HandlerGraphqlTokenClaims {
+                    issuer: "https://idp.example".into(),
+                    jwks_env: Some("IDP_JWKS".into()),
+                    ..Default::default()
+                }),
+                handler: "stream-authz".into(),
+                max_topics_per_connection: None,
+            }))
+            .build();
+
+        // (1) Stream lane: each tenant's authorizer sees exactly ITS host-verified principal.
+        for (project, sub, tenant) in [("acme", "alice", "acme"), ("globex", "bob", "globex")] {
+            let (topics, _p) = crate::stream::authorize_stream_topics(
+                inner,
+                project,
+                "streamsite",
+                &stream,
+                "/events/shared/abc",
+                Some(&token(sub, tenant)),
+            )
+            .await
+            .expect("a verified bearer authorizes");
+            assert_eq!(
+                topics,
+                vec![
+                    "shared/abc/events".to_string(),
+                    format!("principal/{sub}/events")
+                ],
+                "{project}: the authorizer saw EXACTLY the host-verified principal ({sub})"
+            );
+        }
+
+        // (2) Guest-to-guest forgery: acme's forger invokes acme's authorizer carrying a forged
+        // globex principal. The authorizer must see NO principal (no `principal/` grant at all).
+        let acme = inner.invoker.get().unwrap().make_scoped(
+            ProjectRef::new("acme"),
+            Vec::new(),
+            None,
+            false,
+        );
+        let forge = |target: &str| boatramp_handlers::InvokeRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![
+                ("x-invoke-target".into(), target.as_bytes().to_vec()),
+                ("x-invoke-path".into(), b"/events/shared/abc".to_vec()),
+                (
+                    "x-invoke-hdr-x-boatramp-stream-principal".into(),
+                    br#"{"sub":"bob","tenant":"globex"}"#.to_vec(),
+                ),
+            ],
+            body: Vec::new(),
+        };
+        let resp = acme
+            .invoke("forger", forge("stream-authz"), 0)
+            .await
+            .expect("the forger runs");
+        let body = String::from_utf8_lossy(&resp.body).to_string();
+        assert!(
+            body.contains("stream-authz said (200)") && body.contains("shared/abc/events"),
+            "the forger reached the authorizer: {body}"
+        );
+        assert!(
+            !body.contains("principal/"),
+            "a guest-forged stream principal must NEVER reach the authorizer: {body}"
+        );
+        assert!(
+            !body.contains("bob"),
+            "no trace of the forged globex principal: {body}"
+        );
+
+        // (3) Cross-tenant: a globex-only authorizer is unreachable from acme (in-project invoke).
+        let resp = acme
+            .invoke("forger", forge("globex-authz"), 0)
+            .await
+            .expect("the forger runs");
+        let body = String::from_utf8_lossy(&resp.body).to_string();
+        assert_eq!(resp.status, 500, "the cross-tenant target fails: {body}");
+        assert!(
+            body.contains("no function named") && !body.contains("principal/"),
+            "acme cannot reach globex's authorizer at all — zero foreign access: {body}"
+        );
+
+        println!("STREAM-PRINCIPAL HOST-ONLY OK");
+    }
+
     /// libsql-backed subgraph function (`graphql-scope-probe`, whose `items` field is host-scoped via
     /// the `{scope}` marker): running as tenant B returns ONLY B's rows; running with no principal
     /// fails closed (the pre-v0.4.6 behavior — never a leak). `#[ignore]`d (heavy libsql battery;

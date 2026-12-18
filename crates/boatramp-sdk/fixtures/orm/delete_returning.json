@@ -41,12 +41,7 @@
   "scope": null,
   "sql": {
     "mysql": {
-      "params": [
-        {
-          "integer": 3
-        }
-      ],
-      "sql": "DELETE FROM jobs WHERE id = ?1 RETURNING payload"
+      "error": "Error::Syntax(\"RETURNING is not supported on the Mysql dialect: MySQL has no RETURNING clause; re-read the written row(s) with a SELECT\")"
     },
     "postgres": {
       "params": [

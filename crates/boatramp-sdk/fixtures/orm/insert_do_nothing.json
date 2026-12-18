@@ -42,7 +42,7 @@
           "text": "x"
         }
       ],
-      "sql": "INSERT INTO tags (name) VALUES (?1) ON CONFLICT (name) DO NOTHING"
+      "sql": "INSERT INTO tags (name) VALUES (?1) ON DUPLICATE KEY UPDATE name = tags.name"
     },
     "postgres": {
       "params": [

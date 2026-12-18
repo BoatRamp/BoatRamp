@@ -275,7 +275,9 @@ pub(super) async fn authorize_stream_topics(
 
 /// (B) Invoke the guest authorizer `handler` (a deployed function) with the connection's request
 /// (GET + path + bearer, plus the host-verified principal as `x-boatramp-stream-principal` when
-/// `token_claims` resolved one), and return the per-subscriber topic set it grants — CONFINED to the
+/// `token_claims` resolved one — delivered over the TRUSTED host-assertion channel, so the authorizer
+/// sees that header iff the HOST verified it: any client/guest-forged copy, on any lane that can reach
+/// the authorizer function, is stripped at the engine's guest boundary), and return the per-subscriber topic set it grants — CONFINED to the
 /// declared `topics` templates (the ceiling), so a compromised guest can only select declared scopes,
 /// never invent a new topic namespace. A non-2xx from the guest, or an invalid topic body, denies.
 ///
@@ -301,10 +303,11 @@ async fn guest_authorize_topics(
         )
             .into_response());
     };
-    let scoped = invoker.scoped(
+    let scoped = invoker.make_scoped(
         boatramp_core::project::ProjectRef::new(project),
         Vec::new(),
         None,
+        false,
     );
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some(b) = bearer {
@@ -313,10 +316,26 @@ async fn guest_authorize_topics(
             format!("Bearer {b}").into_bytes(),
         ));
     }
-    if let Some(p) = principal
-        && let Ok(json) = serde_json::to_vec(p)
-    {
-        headers.push(("x-boatramp-stream-principal".to_string(), json));
+    // The verified principal is a HOST assertion: it rides the typed `HostAssertions` side channel
+    // (never a raw request header, which every lane strips), so the authorizer can trust
+    // `x-boatramp-stream-principal` iff the host verified it. A principal that fails to encode as a
+    // header value fails CLOSED (the guest never runs with a missing/garbled principal).
+    let mut assertions = boatramp_handlers::host_headers::HostAssertions::new();
+    if let Some(p) = principal {
+        let value = serde_json::to_vec(p)
+            .ok()
+            .and_then(|json| axum::http::HeaderValue::from_bytes(&json).ok());
+        let Some(value) = value else {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not encode the verified stream principal\n",
+            )
+                .into_response());
+        };
+        assertions.set(
+            boatramp_handlers::host_headers::HostHeader::StreamPrincipal,
+            value,
+        );
     }
     let request = boatramp_handlers::InvokeRequest {
         method: "GET".to_string(),
@@ -331,7 +350,10 @@ async fn guest_authorize_topics(
         )
             .into_response()
     };
-    let resp = match scoped.invoke(handler, request, 0).await {
+    let resp = match scoped
+        .invoke_asserted(handler, request, 0, assertions)
+        .await
+    {
         Ok(resp) => resp,
         Err(boatramp_handlers::InvokeError::NotFound) => {
             return Err((

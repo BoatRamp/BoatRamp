@@ -80,7 +80,7 @@
           "integer": 0
         }
       ],
-      "sql": "SELECT key, value, (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?1 THEN ?2 ELSE ?3 END) AS own FROM settings WHERE tenant_id = ?4 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?5 THEN ?6 ELSE ?7 END) DESC"
+      "sql": "SELECT key, value, (CASE WHEN tenant_id IS NOT NULL AND tenant_id = CAST(?1 AS BINARY) THEN ?2 ELSE ?3 END) AS own FROM settings WHERE tenant_id = CAST(?4 AS BINARY) OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = CAST(?5 AS BINARY) THEN ?6 ELSE ?7 END) DESC"
     },
     "postgres": {
       "params": [
