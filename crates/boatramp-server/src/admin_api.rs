@@ -6269,6 +6269,27 @@ pub(super) async fn set_alias(
     Path((site, name)): Path<(String, String)>,
     Json(request): Json<SetAliasRequest>,
 ) -> Response {
+    // An alias serves its deploy's handlers + consumers (previews, background aliases), so it gets
+    // activation's `requires` admission: never point one at a component needing a capability
+    // feature this host build lacks (it may have been built for a host that had it).
+    #[cfg(feature = "handlers")]
+    match deploy.get_manifest(&request.id).await {
+        Ok(Some(manifest)) => {
+            if let Err(reason) =
+                crate::function_api::site_manifest_requires(&deploy, &manifest).await
+            {
+                tracing::warn!(
+                    site,
+                    alias = name,
+                    reason,
+                    "alias refused by requires admission"
+                );
+                return (StatusCode::UNPROCESSABLE_ENTITY, format!("{reason}\n")).into_response();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return deploy_error_response(err),
+    }
     match deploy
         .set_alias(project.as_ref(), &site, &name, &request.id)
         .await

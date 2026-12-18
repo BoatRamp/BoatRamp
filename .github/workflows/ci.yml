@@ -952,7 +952,8 @@ jobs:
   #     REFUSED for `orders` (derived `orm-subquery`; stamped AND bare-built) and ACCEPTED for
   #     `sql-counter` (derived nothing). Needs the wasm32-wasip2 target + crates.io (nix develop).
   #  2. the same admission in-process on BOTH real paths (site-route activation, top-level function
-  #     deploy) on a no-orm-subquery host, then on a host WITH it (accepted) plus the `orders`
+  #     deploy) — plus its re-check on function rollback / alias and site alias, and the bounded
+  #     (streamed, capped) manifest read — on a no-orm-subquery host, then on a host WITH it (accepted) plus the `orders`
   #     example end to end (multi-route, verify_caller + caller/authorize, typed orm, own_first under
   #     in-site tenancy, SSE streaming).
   #  3. the golden-lowering harness on a no-orm-subquery host (subquery fixtures refused by the
@@ -1021,11 +1022,14 @@ jobs:
             'SDK REQUIRES ADMISSION LIVE OK: host orm-subquery=false; orders (derived orm-subquery) REFUSED' -- \
             -p boatramp --no-default-features --features fs,slatedb,handlers \
             --test sdk_requires_admission_live -- --include-ignored --nocapture
-          gate admission-no-subquery 3 \
+          gate admission-no-subquery 6 \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=false) OK' \
-            'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' -- \
+            'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' \
+            'SDK REQUIRES ADMISSION (rollback + alias) OK' \
+            'SDK REQUIRES ADMISSION (site alias) OK' \
+            'SDK REQUIRES ADMISSION (bounded manifest read) OK' -- \
             -p boatramp-server --features handlers --test sdk_acceptance -- --nocapture
-          gate admission-subquery-and-orders 4 \
+          gate admission-subquery-and-orders 7 \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=true) OK' \
             'SDK REQUIRES ADMISSION (route lane, orm-subquery=true) OK' \
             'SDK ORDERS E2E OK' -- \
