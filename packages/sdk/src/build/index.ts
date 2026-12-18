@@ -333,6 +333,28 @@ export function checkCompleteness(
   throw new CompletenessError(lines.join("\n"), missing);
 }
 
+/**
+ * The env var naming a `wizer` pre-initializer for jco to run inside ComponentizeJS
+ * (`jco componentize --wizer-bin`) — the same one `boatramp function build` honours for a raw JS
+ * project. Unset ⇒ npm's own prebuilt. NixOS cannot exec that prebuilt (a generic-Linux
+ * dynamically-linked ELF), so the repo's Linux `nix develop` shell points it at a patched copy of
+ * the SAME pinned wizer (`jcoWizer` in flake.nix).
+ */
+export const WIZER_BIN_ENV = "BOATRAMP_JCO_WIZER_BIN";
+
+/** The `jco componentize` arguments: `-d stdio`, plus `--wizer-bin` when [`WIZER_BIN_ENV`] is set. */
+export function componentizeArgs(
+  bundle: string,
+  witDir: string,
+  out: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const args = ["componentize", bundle, "--wit", witDir, "-n", `${WORLD_PACKAGE}/${WORLD_NAME}`, "-d", "stdio", "-o", out];
+  const wizer = env[WIZER_BIN_ENV];
+  if (wizer) args.push("--wizer-bin", wizer);
+  return args;
+}
+
 /** The pinned jco's CLI (resolved from this package, like any of its dependencies). */
 function jcoBin(): string {
   for (const dir of require.resolve.paths("@bytecodealliance/jco") ?? []) {
@@ -514,10 +536,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   // ---- 5. componentize -------------------------------------------------------------------------
   const out = resolve(projectDir, opts.out ?? `${basename(projectDir)}.wasm`);
   const unstamped = join(buildDir, "component.wasm");
-  const jcoOut = runJco(
-    ["componentize", bundleOut, "--wit", witDir, "-n", `${WORLD_PACKAGE}/${WORLD_NAME}`, "-d", "stdio", "-o", unstamped],
-    projectDir,
-  );
+  const jcoOut = runJco(componentizeArgs(bundleOut, witDir, unstamped), projectDir);
   if (jcoOut.includes("Falling back to componentize-js")) {
     throw new BuildError(
       `jco fell back to an older componentize-js — the WIT's WASI version regressed below 0.2.10:\n${jcoOut}`,

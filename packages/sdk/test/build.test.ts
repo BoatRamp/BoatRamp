@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
-import { build, BuildError, CompletenessError } from "../dist/build/index.js";
+import { build, BuildError, CompletenessError, componentizeArgs, WIZER_BIN_ENV } from "../dist/build/index.js";
 import { readTopLevelSections } from "../dist/build/section.js";
 import { parseLines, SECTION } from "../dist/manifest.js";
 
@@ -33,6 +33,19 @@ function project(files: Record<string, string>, pkg: Record<string, unknown> = {
 }
 
 const quiet = { log: () => {} };
+
+describe("the componentize invocation", () => {
+  test("always drops stdio; passes --wizer-bin only when BOATRAMP_JCO_WIZER_BIN is set", () => {
+    const bare = componentizeArgs("b.js", "wit", "o.wasm", {});
+    expect(bare).toContain("-d");
+    expect(bare[bare.indexOf("-d") + 1]).toBe("stdio");
+    expect(bare).not.toContain("--wizer-bin");
+    expect(componentizeArgs("b.js", "wit", "o.wasm", { [WIZER_BIN_ENV]: "" })).not.toContain("--wizer-bin");
+    const patched = componentizeArgs("b.js", "wit", "o.wasm", { [WIZER_BIN_ENV]: "/nix/store/x-wizer/bin/wizer" });
+    expect(patched.slice(-2)).toEqual(["--wizer-bin", "/nix/store/x-wizer/bin/wizer"]);
+    expect(WIZER_BIN_ENV).toBe("BOATRAMP_JCO_WIZER_BIN");
+  });
+});
 
 describe("the completeness check", () => {
   test("handlers across modules register: the route table names each one", async () => {
