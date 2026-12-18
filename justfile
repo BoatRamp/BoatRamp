@@ -180,6 +180,12 @@ build-fixtures:
     cp "examples/handlers/stream-authz/target/wasm32-wasip2/release/boatramp_example_stream_authz.wasm" \
        "crates/boatramp-server/tests/fixtures/stream-authz.wasm"
     echo "   -> crates/boatramp-server/tests/fixtures/stream-authz.wasm"
+    # The loopback self-call guest the server self-egress re-entrancy/recursion gates load.
+    echo "== building self-call =="
+    ( cd "examples/handlers/self-call" && cargo build --release --target wasm32-wasip2 )
+    cp "examples/handlers/self-call/target/wasm32-wasip2/release/boatramp_example_self_call.wasm" \
+       "crates/boatramp-server/tests/fixtures/self-call.wasm"
+    echo "   -> crates/boatramp-server/tests/fixtures/self-call.wasm"
     echo "fixtures rebuilt"
 
 # Run the ACME DNS-01 wildcard-cert end-to-end test against a local Pebble CA.

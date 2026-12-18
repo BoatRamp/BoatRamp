@@ -55,8 +55,10 @@ pub(super) async fn dispatch_handler(
     // sole writer (the opt-in `verify_caller` path below asserts the verified claims only after FULL
     // verification, via the typed `HostAssertions` side channel). The engine's guest-boundary `seal`
     // enforces the same invariant for every lane; this early strip keeps host-side logic between
-    // here and the engine from ever seeing a forged value.
-    boatramp_handlers::host_headers::strip_reserved(request.headers_mut());
+    // here and the engine from ever seeing a forged value. The nonce-verified self-egress depth is
+    // PINNED (typed extension) before the strip, so the admission re-entrancy exemption below and the
+    // engine's recursion cap still see a real loopback self-call's depth.
+    inner.engine.strip_inbound_reserved(&mut request);
     // The guest sees the *site-relative* path via a well-formed absolute URI
     // (wasi:http needs scheme + authority); the public `/_sites/<site>/…` prefix
     // and host routing are the server's concern, not the handler's.
@@ -437,12 +439,15 @@ pub(super) async fn dispatch_handler(
                     // but a guest that HTTP-self-calls `/graphql` would, so the SAME nonce-verified
                     // self-egress exemption applies (depth > 0 skips; a forged header verifies to 0 ⇒
                     // still gated, no bypass). Held until this function returns the gateway response.
-                    let _gw_admission =
-                        if inner.engine.verified_self_egress_depth(&parts.headers) > 0 {
-                            None
-                        } else {
-                            acquire_component_admission(inner, &format!("graphql:{project}")).await
-                        };
+                    let _gw_admission = if inner
+                        .engine
+                        .self_egress_depth_of(&parts.headers, &parts.extensions)
+                        > 0
+                    {
+                        None
+                    } else {
+                        acquire_component_admission(inner, &format!("graphql:{project}")).await
+                    };
                     // Federation gateway: plan the query against the project's registered
                     // subgraphs and execute it by dispatching fetches to the subgraph
                     // functions, instead of running a single handler component.
@@ -640,7 +645,11 @@ pub(super) async fn dispatch_handler(
     // was only visible as `total_us − Σphases`. Surface it as its own `gate_wait` phase so queue depth
     // is directly measurable (and `serve_concurrency` sizable from data, not inference).
     let t_gate = std::time::Instant::now();
-    let _admission = if inner.engine.verified_self_egress_depth(request.headers()) > 0 {
+    let _admission = if inner
+        .engine
+        .self_egress_depth_of(request.headers(), request.extensions())
+        > 0
+    {
         None
     } else {
         acquire_component_admission(inner, &entry.hash).await

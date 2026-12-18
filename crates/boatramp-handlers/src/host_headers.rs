@@ -88,6 +88,26 @@ pub fn strip_reserved(headers: &mut HeaderMap) {
     }
 }
 
+/// The NONCE-VERIFIED inbound self-egress depth of a request, carried as a typed request extension
+/// so it survives the early [`strip_reserved`] of the raw [`EGRESS_DEPTH`] header. Only this crate
+/// can construct one ([`HandlerEngine::stamp_self_egress_depth`](crate::HandlerEngine::stamp_self_egress_depth)
+/// verifies the header against the process nonce first), so neither a client, a guest, nor other
+/// host code can forge it. Read by the serve-admission re-entrancy exemption and by `serve_lane`
+/// (the self-egress recursion cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedSelfEgressDepth(u32);
+
+impl VerifiedSelfEgressDepth {
+    pub(crate) fn new(depth: u32) -> Self {
+        Self(depth)
+    }
+
+    /// The verified depth (`0` = a fresh external request or a forged/absent marker).
+    pub fn depth(self) -> u32 {
+        self.0
+    }
+}
+
 /// The host-asserted header values for ONE guest-bound request, carried as a typed request
 /// extension (the trusted channel) and materialised by [`seal`] at the guest boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

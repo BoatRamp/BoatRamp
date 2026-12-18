@@ -870,6 +870,10 @@ pub(super) async fn execute_function(
         }
     };
     let limits = function_limits(function.config.limits.as_ref());
+    // Pin the nonce-verified self-egress depth BEFORE the reserved-header strip (a guest's loopback
+    // self-call to `/api/functions/<name>/invoke` keeps its recursion depth).
+    let mut request = request;
+    inner.engine.stamp_self_egress_depth(&mut request);
     let request = prepare_invoke_request(request);
     let start = std::time::Instant::now();
     // One `serve_lane` call on the chosen lane (Sync/Async for invokes; Streaming handled for
@@ -969,6 +973,8 @@ pub(crate) async fn execute_migration_function(
         }
     };
     let limits = function_limits(function.config.limits.as_ref());
+    let mut request = request;
+    inner.engine.stamp_self_egress_depth(&mut request);
     let request = prepare_invoke_request(request);
     let start = std::time::Instant::now();
     let result = inner

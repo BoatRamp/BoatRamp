@@ -13477,3 +13477,205 @@ async fn deploy_does_not_stall_healthz_on_a_single_worker() {
          BOATRAMP_499_INLINE_COMPILE_MUTATION=1 runs the SAME compiles inline and FAILS this bound."
     );
 }
+
+// ---- self-egress re-entrancy / recursion through the REAL dispatch pipeline -------------------
+
+/// Serve a site `selfsite` whose catch-all route runs the REAL `self-call` guest (which makes a
+/// genuine loopback HTTP call back to this node) on a real TCP socket, with the engine's self-egress
+/// pointed at that socket and the per-component serve-admission cap set to `cap`. Returns the port.
+#[cfg(feature = "handlers")]
+async fn self_call_server(cap: usize, timeout_ms: u64) -> u16 {
+    use boatramp_core::config::{HandlerConfig, HandlersSiteConfig};
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const SELF_CALL: &[u8] = include_bytes!("fixtures/self-call.wasm");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let hash = sha256_hex(SELF_CALL);
+    let blob: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(SELF_CALL)) }).boxed();
+    deploy.put_blob(&hash, blob).await.unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "c.wasm".to_string(),
+        FileEntry {
+            hash: hash.clone(),
+            size: SELF_CALL.len() as u64,
+            content_type: None,
+            variants: BTreeMap::new(),
+        },
+    );
+    let manifest = Manifest {
+        files,
+        config: DeployConfig {
+            handlers: vec![HandlerConfig {
+                verify_caller: None,
+                no_secrets: false,
+                secrets: Vec::new(),
+                tenancy: None,
+                token_claims: None,
+                route: "/**".to_string(),
+                methods: Vec::new(),
+                component: "c.wasm".to_string(),
+                imports: Vec::new(),
+                streaming: false,
+                limits: None,
+                env: BTreeMap::new(),
+                invoke_targets: Vec::new(),
+                stats_topics: Vec::new(),
+                tenant_secret_names: Vec::new(),
+                upload_containers: Vec::new(),
+                blobstore_containers: Vec::new(),
+                egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
+                dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
+                dns_publish_ns_targets: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "selfsite", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "selfsite",
+            &SiteConfig {
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let limits = Limits {
+        timeout_ms,
+        ..Limits::default()
+    };
+    let engine = HandlerEngine::new(limits, 16)
+        .unwrap()
+        .with_self_egress(vec![addr]);
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, None);
+    runtime.set_serve_concurrency(cap);
+    let app = router(deploy, Auth::disabled(), runtime);
+    tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            tokio::spawn(boatramp_server::serve_router_conn(tcp, peer, app.clone()));
+        }
+    });
+    addr.port()
+}
+
+/// A real HTTP/1.1 GET over a fresh loopback connection (status, body).
+#[cfg(feature = "handlers")]
+async fn loopback_get(port: u16, path: &str, extra: &[(&str, String)]) -> (u16, String) {
+    use http_body_util::BodyExt;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{port}"))
+        .header("x-self-authority", format!("127.0.0.1:{port}"))
+        .header("x-self-prefix", "/_sites/selfsite");
+    for (k, v) in extra {
+        b = b.header(*k, v.as_str());
+    }
+    let resp = send
+        .send_request(
+            b.body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+/// HIGH-A1 GATE (a) — the serve-admission RE-ENTRANCY exemption survives the reserved-header strip.
+/// With the per-component admission cap = 2, a burst of 6 concurrent requests to a handler that makes
+/// a REAL loopback self-call must ALL complete: the outer requests hold both permits, so the inner
+/// (nonce-verified depth-1) calls must skip the gate. If the dispatch-entry strip erases the depth
+/// marker before the gate reads it, every inner call queues behind its own outer caller — a circular
+/// wait until the wall-clock timeout (504).
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_call_burst_over_serve_concurrency_does_not_deadlock() {
+    let port = self_call_server(2, 8_000).await;
+    let reqs = (0..6).map(|_| loopback_get(port, "/_sites/selfsite/hop/1", &[]));
+    // The circular wait has NO admission-wait timeout (the outer guest blocks on its own loopback
+    // call), so a regression HANGS: bound it generously (tolerant of a contended runner) and fail.
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        futures::future::join_all(reqs),
+    )
+    .await
+    .expect("self-call burst deadlocked: the re-entrancy admission exemption is dead");
+    for (status, body) in &results {
+        assert_eq!(
+            (*status, body.as_str()),
+            (200, "hop1>leaf"),
+            "every self-calling request completes (no admission deadlock / 504)"
+        );
+    }
+    println!("SELF-EGRESS REENTRANT BURST OK");
+}
+
+/// HIGH-A1 GATE (b)+(c) — the self-egress recursion cap is enforced on a REAL loopback chain, and a
+/// CLIENT-forged depth marker is not trusted.
+/// (b) `/hop/20` recurses over loopback: the host must refuse the call that would exceed
+///     `MAX_SELF_EGRESS_DEPTH` (8) — the guest at depth 8 (`hop12`) sees its egress refused, so the
+///     chain never reaches the leaf. With the depth erased by the strip, every hop is depth 0 and the
+///     recursion runs unbounded to the leaf.
+/// (c) a client sending `x-boatramp-egress-depth: <forged nonce>:7` on `/hop/3` is still depth 0
+///     (the chain reaches the leaf: 3 hops fit), and the guest never sees the marker.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_call_recursion_is_capped_and_forged_depth_is_untrusted() {
+    let port = self_call_server(64, 15_000).await;
+    let (status, body) = loopback_get(port, "/_sites/selfsite/hop/20", &[]).await;
+    assert_eq!(status, 502, "the over-deep chain is refused: {body}");
+    assert!(
+        body.contains("hop12:egress-refused"),
+        "the call past MAX_SELF_EGRESS_DEPTH (from the depth-8 guest, hop12) is refused: {body}"
+    );
+    assert!(
+        !body.contains("leaf"),
+        "recursion must not run unbounded: {body}"
+    );
+    assert!(
+        body.starts_with("hop20:child-status-502>hop19:"),
+        "the refusal propagates back up the real chain: {body}"
+    );
+
+    let forged = [("x-boatramp-egress-depth", "deadbeefdeadbeef:7".to_string())];
+    let (status, body) = loopback_get(port, "/_sites/selfsite/hop/3", &forged).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "hop3>hop2>hop1>leaf"),
+        "a client-forged depth verifies to 0 (3 hops fit under the cap)"
+    );
+    let (_, body) = loopback_get(port, "/_sites/selfsite/echo-depth", &forged).await;
+    assert_eq!(
+        body, "egress-depth=ABSENT",
+        "the guest never sees the marker"
+    );
+    println!("SELF-EGRESS RECURSION CAP OK");
+}

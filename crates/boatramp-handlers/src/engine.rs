@@ -2836,6 +2836,40 @@ impl HandlerEngine {
             .unwrap_or(0)
     }
 
+    /// The request's verified self-egress depth: the typed
+    /// [`VerifiedSelfEgressDepth`](crate::host_headers::VerifiedSelfEgressDepth) extension when the
+    /// host already stamped one (it survives the early reserved-header strip), else the
+    /// nonce-verified [`SELF_EGRESS_DEPTH_HEADER`].
+    pub fn self_egress_depth_of(&self, headers: &http::HeaderMap, ext: &http::Extensions) -> u32 {
+        match ext.get::<crate::host_headers::VerifiedSelfEgressDepth>() {
+            Some(d) => d.depth(),
+            None => self.verified_self_egress_depth(headers),
+        }
+    }
+
+    /// Verify the request's self-egress depth marker NOW and pin the result as a typed
+    /// [`VerifiedSelfEgressDepth`](crate::host_headers::VerifiedSelfEgressDepth) extension, so the
+    /// reserved-header strip that must follow (the sole-writer invariant) cannot erase the host's own
+    /// re-entrancy/recursion signal. Idempotent (an existing extension wins). Returns the depth.
+    pub fn stamp_self_egress_depth<B>(&self, request: &mut http::Request<B>) -> u32 {
+        let depth = self.self_egress_depth_of(request.headers(), request.extensions());
+        request
+            .extensions_mut()
+            .insert(crate::host_headers::VerifiedSelfEgressDepth::new(depth));
+        depth
+    }
+
+    /// The ONE way host code strips client/guest-supplied host-authority headers before the engine:
+    /// pin the verified self-egress depth first ([`stamp_self_egress_depth`](Self::stamp_self_egress_depth)),
+    /// then [`strip_reserved`](crate::host_headers::strip_reserved). Stripping without the stamp
+    /// would zero every loopback self-call's depth (dead re-entrancy exemption ⇒ admission deadlock;
+    /// neutralised recursion cap).
+    pub fn strip_inbound_reserved<B>(&self, request: &mut http::Request<B>) -> u32 {
+        let depth = self.stamp_self_egress_depth(request);
+        crate::host_headers::strip_reserved(request.headers_mut());
+        depth
+    }
+
     /// The sync-lane wall-clock ceiling (ms): connection-bearing requests (site
     /// handlers, synchronous invokes) are clamped to this. A deploy that declares a
     /// larger per-handler/site timeout can inspect this to warn that sync calls will
@@ -4673,7 +4707,7 @@ impl HandlerEngine {
         // a fresh external request is depth 0, a guest self-call continues the chain at depth+1). The
         // SAME verification the request dispatch uses to skip the serve-admission gate for a
         // re-entrant self-call, so the two can never drift.
-        let egress_depth = self.verified_self_egress_depth(&parts.headers);
+        let egress_depth = self.self_egress_depth_of(&parts.headers, &parts.extensions);
         store.data_mut().http_hooks.egress_depth = egress_depth;
         // THE host-authority choke point (sole-writer invariant): every guest-bound request — site
         // HTTP, external + internal (guest-to-guest) invoke, cron, webhook, drain, workflow, stream
