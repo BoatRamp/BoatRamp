@@ -118,6 +118,21 @@ impl SealedPrincipal {
             Self::Tenant { issuer, .. } | Self::System { issuer, .. } => issuer.as_ref(),
         }
     }
+    /// The same principal with its persona removed (a role it may not carry).
+    #[must_use]
+    pub fn without_persona(self) -> Self {
+        match self {
+            Self::Tenant { tenant, issuer, .. } => Self::Tenant {
+                tenant,
+                persona: None,
+                issuer,
+            },
+            Self::System { issuer, .. } => Self::System {
+                persona: None,
+                issuer,
+            },
+        }
+    }
     /// Whether this is the system (no-tenant) class.
     pub fn is_system(&self) -> bool {
         matches!(self, Self::System { .. })

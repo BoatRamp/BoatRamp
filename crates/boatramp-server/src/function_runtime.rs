@@ -1490,14 +1490,12 @@ pub(super) async fn build_function_bindings(
     // scope here unconditionally.)
     let sealed_principal: Option<boatramp_handlers::SealedPrincipal> = match tenant {
         FnTenant::Durable(signed_context) => {
-            let anchor = inner
-                .session_signer
-                .get()
-                .map(|s| boatramp_core::cose::Signer::public_key(s.as_ref()));
-            super::handler_dispatch::resolve_sealed_principal(
+            super::handler_dispatch::resolve_admitted_sealed_principal(
+                inner,
+                project,
                 signed_context.as_deref(),
-                anchor.as_ref(),
             )
+            .await
         }
         FnTenant::Inherited(_, sealed, _) => sealed.clone(),
         _ => None,

@@ -203,6 +203,9 @@ The seal also carries the verified issuer and the host's verdict on it
 the bound `persona_issuer`, else `multi`). The SDKs read it, so the async caller
 follows the same `role(x)` rule as the HTTP caller. A seal that names no issuer —
 one from a host predating this, or a producer stamp with no presented bearer —
-is treated as `multi`. Only the `x-boatramp-verified-claims` header is
+is treated as `multi`. For a persona in a seal from an older host (durable
+contexts live up to 48 hours), the host also decides: it keeps the persona only
+while every component of the project that seals personas trusts a single issuer,
+and drops it otherwise — for every reader, SDK or not. Only the `x-boatramp-verified-claims` header is
 stripped from client requests, so read `x-boatramp-stream-principal` only in a
 function deployed as a stream authorizer.
