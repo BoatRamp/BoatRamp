@@ -4583,14 +4583,25 @@ mod tests {
         use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
 
         // A storage whose `head` (hence `has_blob`) is toggleable — enough to drive
-        // both the blob-present deploy path and the absent-blob 400.
+        // both the blob-present deploy path and the absent-blob 400. A present blob reads as
+        // empty (no function-manifest, so the deploy's `requires` admission has nothing to refuse).
         struct FakeStorage {
             present: bool,
         }
         #[async_trait::async_trait]
         impl Storage for FakeStorage {
-            async fn get(&self, _: &str) -> Result<GetObject, StorageError> {
-                Err(StorageError::NotFound(String::new()))
+            async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
+                if self.present {
+                    Ok(GetObject {
+                        meta: ObjectMeta {
+                            key: key.to_string(),
+                            ..Default::default()
+                        },
+                        body: Box::pin(futures::stream::empty()),
+                    })
+                } else {
+                    Err(StorageError::NotFound(key.to_string()))
+                }
             }
             async fn get_range(
                 &self,
