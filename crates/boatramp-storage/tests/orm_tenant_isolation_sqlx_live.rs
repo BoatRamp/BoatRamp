@@ -1805,32 +1805,263 @@ async fn run_collation_battery(backend: Arc<dyn SqlBackend>, dialect: Dialect, e
     );
 }
 
-/// LOW-A4 (real MySQL) — the UPDATE-trigger hazard of a tenant-scoped `ON DUPLICATE KEY UPDATE`, and
-/// its guard. (1) PROVES the hazard on the real engine: with a `BEFORE UPDATE` trigger auditing every
-/// update, acme's scoped upsert on globex's key leaves globex's row unchanged (the in-line guard) but
-/// the trigger STILL fires on globex's row. (2) `guard_mysql_scoped_upsert` (the binding's pre-flight,
-/// same function) detects the trigger and refuses. (3) Without an UPDATE trigger the guard admits the
-/// upsert. The guard runs in the SAME transaction as the upsert.
-#[cfg(feature = "sql-mysql")]
-async fn run_mysql_upsert_trigger_battery(backend: Arc<dyn SqlBackend>, engine: &str) {
-    use boatramp_core::orm::{OnConflict, OrmError, guard_mysql_scoped_upsert};
-    let dialect = Dialect::Mysql;
-    {
-        let mut tx = backend.begin().await.unwrap();
-        for ddl in [
-            "DROP TABLE IF EXISTS trig_cfg",
-            "DROP TABLE IF EXISTS trig_audit",
-            "CREATE TABLE trig_cfg (module VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(64), enabled VARCHAR(8))",
-            "CREATE TABLE trig_audit (module VARCHAR(64), tenant_id VARCHAR(64))",
-            "INSERT INTO trig_cfg VALUES ('mod_shared','globex','on')",
-        ] {
-            tx.execute(ddl, &[]).await.unwrap();
+/// LOW-N2 — a declared public-subset `=` term is **byte-exact** on every engine. A target read of
+/// tenant B's public subset `visibility = 'public' AND state <> 'draft'` over rows whose visibility
+/// differs from `public` only by case (`PUBLIC`), accent (`públic`) or a trailing space (`public `),
+/// plus another tenant's `public` row: on MySQL a plain `visibility = 'public'` admits all three
+/// near-spellings (`ai_ci`; `general_ci` also the trailing space). Proves BOTH the ORM target scope and
+/// the raw-SQL target rewrite return exactly B's genuinely-public row. The `<>` term keeps the
+/// collation compare on purpose (the narrower side): on MySQL `DRAFT` is excluded with `draft`.
+async fn run_public_subset_collation_battery(
+    backend: Arc<dyn SqlBackend>,
+    dialect: Dialect,
+    engine: &str,
+) {
+    use boatramp_core::orm::PublicTermSql;
+    use boatramp_core::target_sql::rewrite_target_select;
+    use boatramp_core::tenancy::ResolvedScope;
+    use std::collections::{BTreeMap, BTreeSet};
+    let tables: Vec<(&str, &str)> = if dialect == Dialect::Mysql {
+        vec![
+            ("pub_ai", "VARCHAR(32)"),
+            ("pub_pad", "VARCHAR(32) COLLATE utf8mb4_general_ci"),
+        ]
+    } else {
+        vec![("pub_ai", "VARCHAR(32)")]
+    };
+    // (id, tenant, visibility, state)
+    let rows: [(i64, &str, &str, &str); 7] = [
+        (0, "tenant_B", "public", "live"),
+        (1, "tenant_B", "PUBLIC", "live"),
+        (2, "tenant_B", "p\u{fa}blic", "live"),
+        (3, "tenant_B", "public ", "live"),
+        (4, "tenant_B", "public", "draft"),
+        (5, "tenant_B", "public", "DRAFT"),
+        (6, "tenant_A", "public", "live"),
+    ];
+    for (table, vtype) in tables {
+        {
+            let mut tx = backend.begin().await.unwrap();
+            tx.execute(&format!("DROP TABLE IF EXISTS {table}"), &[])
+                .await
+                .unwrap();
+            tx.execute(
+                &format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY, tenant_id VARCHAR(64), \
+                     visibility {vtype}, state {vtype})"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+            for (id, ten, vis, st) in rows {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {table} (id, tenant_id, visibility, state) VALUES (?1, ?2, ?3, ?4)"
+                    ),
+                    &[SqlValue::Integer(id), t(ten), t(vis), t(st)],
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
         }
+        let keys = BTreeMap::from([(
+            table.to_string(),
+            ResolvedScope::Column("tenant_id".to_string()),
+        )]);
+        let public = BTreeMap::from([(
+            table.to_string(),
+            vec![
+                PublicTermSql::Cmp {
+                    column: "visibility".into(),
+                    op: CmpOp::Eq,
+                    value: t("public"),
+                },
+                PublicTermSql::Cmp {
+                    column: "state".into(),
+                    op: CmpOp::Ne,
+                    value: t("draft"),
+                },
+            ],
+        )]);
+        let target = Scope {
+            column: "tenant_id".into(),
+            value: Some(t("tenant_B")),
+            session: None,
+            mode: ScopeMode::Own,
+            keys: TableKeys::PerTableTarget {
+                keys: keys.clone(),
+                public: public.clone(),
+                write: BTreeSet::new(),
+                require_public: true,
+            },
+            unscoped_writes: BTreeSet::new(),
+            pass_unresolved: false,
+        };
+        // MySQL's `<>` under the folding collation also excludes `DRAFT`; Postgres compares exactly.
+        let expected: Vec<String> = if dialect == Dialect::Mysql {
+            vec!["0".into()]
+        } else {
+            vec!["0".into(), "5".into()]
+        };
+        let mut sel = Select {
+            columns: vec![item(Expr::col("id"))],
+            ..Select::from(table)
+        };
+        sel.force_scope(&target).unwrap();
+        let (sql, params) = sel.compile(dialect).unwrap();
+        let mut tx = backend.begin().await.unwrap();
+        let ids = |rows: boatramp_core::sql::SqlRows| {
+            let mut v: Vec<String> = rows
+                .rows
+                .into_iter()
+                .flatten()
+                .map(|c| match c {
+                    SqlValue::Integer(i) => i.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let got = ids(tx.query(&sql, &params).await.unwrap());
+        assert_eq!(
+            got, expected,
+            "[{engine}/{table}] ORM target read of B's public subset must admit ONLY the exact \
+             `public` row ({sql})"
+        );
+        let raw = rewrite_target_select(
+            &format!("SELECT id FROM {table}"),
+            &t("tenant_B"),
+            &keys,
+            &public,
+            true,
+            false,
+            dialect,
+        )
+        .unwrap();
+        let got = ids(tx.query(&raw, &[]).await.unwrap());
+        assert_eq!(
+            got, expected,
+            "[{engine}/{table}] raw-SQL target read must admit ONLY the exact `public` row ({raw})"
+        );
         tx.commit().await.unwrap();
     }
-    let acme_upsert = || {
+    println!(
+        "ORM PUBLIC-SUBSET COLLATION-EXACT OK [{engine}]: a declared `visibility = 'public'` term \
+         admits neither PUBLIC / públic / 'public ' nor another tenant's row (ORM + raw-SQL target read)"
+    );
+}
+
+/// Split `mysql://user:pass@host:port/db?q` into (`user:pass`, `host:port`, `db`).
+#[cfg(feature = "sql-mysql")]
+fn mysql_url_parts(url: &str) -> (String, String, String) {
+    let rest = url.strip_prefix("mysql://").expect("a mysql:// url");
+    let (auth, after) = rest.rsplit_once('@').expect("a mysql url with credentials");
+    let (host, path) = after.split_once('/').unwrap_or((after, ""));
+    let db = path.split('?').next().unwrap_or("").to_string();
+    (auth.to_string(), host.to_string(), db)
+}
+
+/// Run one statement over sqlx's TEXT protocol (DDL / account management that the prepared-statement
+/// protocol the backend uses refuses, e.g. `CREATE TRIGGER`, `CREATE USER`).
+#[cfg(feature = "sql-mysql")]
+async fn mysql_text(pool: &sqlx::MySqlPool, sql: &str) {
+    sqlx::raw_sql(sql)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// LOW-A4 / MEDIUM-N1 (real MySQL) — the UPDATE-trigger hazard of a tenant-scoped
+/// `ON DUPLICATE KEY UPDATE`, and its fail-closed guard, exercised as THREE accounts:
+///
+/// - a **DML-only** app user (`SELECT/INSERT/UPDATE/DELETE` on the schema, created here). MySQL lists
+///   a trigger in `information_schema.TRIGGERS` only to a user holding the TRIGGER privilege on the
+///   table, so for this user a trigger probe answers 0 with no error — a probe-only guard FAILS OPEN.
+///   The guard must instead admit only a table whose unique keys structurally rule out a cross-tenant
+///   duplicate, and refuse everything else;
+/// - the schema **owner** (`ALL` on the schema ⇒ TRIGGER, so the probe is complete);
+/// - **root** (global privileges).
+///
+/// Fixture (≥2 tenants on every table; each has an auditing `BEFORE UPDATE` trigger except `t_free`):
+/// `t_pk` (unique key = `module` only), `t_free` (same, NO trigger), `t_part` (auto-increment PK +
+/// `UNIQUE (tenant_id, module)` on a `utf8mb4_bin` tenant column), `t_ci` (the same partitioned key on
+/// a case/accent-FOLDING tenant column). The hazard is demonstrated on the engine for `t_pk` (a
+/// foreign row's trigger fires) and `t_ci` (a partitioned key under a folding collation still lets
+/// `ACME` collide with `acme`).
+#[cfg(feature = "sql-mysql")]
+async fn run_mysql_upsert_trigger_battery(owner: Arc<dyn SqlBackend>, engine: &str) {
+    use boatramp_core::orm::{OnConflict, guard_mysql_scoped_upsert};
+    let dialect = Dialect::Mysql;
+    let owner_url = std::env::var("BOATRAMP_TEST_MYSQL_URL").unwrap();
+    // REQUIRED (never a silent skip): creating the DML-only account and enabling non-SUPER trigger
+    // creation under binary logging both need the root account.
+    let root_url = std::env::var("BOATRAMP_TEST_MYSQL_ROOT_URL")
+        .expect("BOATRAMP_TEST_MYSQL_ROOT_URL is required for the MySQL trigger-guard battery");
+    let (_, host, db) = mysql_url_parts(&owner_url);
+    let (root_auth, _, _) = mysql_url_parts(&root_url);
+    let root_pool = sqlx::MySqlPool::connect(&root_url).await.unwrap();
+    for sql in [
+        "SET GLOBAL log_bin_trust_function_creators = 1".to_string(),
+        "DROP USER IF EXISTS 'br_dml'@'%'".to_string(),
+        "CREATE USER 'br_dml'@'%' IDENTIFIED BY 'br_dml'".to_string(),
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON `{db}`.* TO 'br_dml'@'%'"),
+    ] {
+        mysql_text(&root_pool, &sql).await;
+    }
+    let dml = connect(
+        ExternalSqlKind::Mysql,
+        &ExternalSqlOptions::new(format!("mysql://br_dml:br_dml@{host}/{db}")),
+    )
+    .unwrap();
+    let root = connect(
+        ExternalSqlKind::Mysql,
+        &ExternalSqlOptions::new(format!("mysql://{root_auth}@{host}/{db}")),
+    )
+    .unwrap();
+
+    // Schema (as the owner, over the text protocol).
+    let owner_pool = sqlx::MySqlPool::connect(&owner_url).await.unwrap();
+    for sql in [
+        "DROP TABLE IF EXISTS t_pk",
+        "DROP TABLE IF EXISTS t_free",
+        "DROP TABLE IF EXISTS t_part",
+        "DROP TABLE IF EXISTS t_ci",
+        "DROP TABLE IF EXISTS trig_audit",
+        "CREATE TABLE trig_audit (tbl VARCHAR(16), module VARCHAR(64), tenant_id VARCHAR(64))",
+        "CREATE TABLE t_pk (module VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(64), enabled VARCHAR(8))",
+        "CREATE TABLE t_free (module VARCHAR(64) PRIMARY KEY, tenant_id VARCHAR(64), enabled VARCHAR(8))",
+        "CREATE TABLE t_part (id INT AUTO_INCREMENT PRIMARY KEY, \
+         tenant_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, module VARCHAR(64), \
+         enabled VARCHAR(8), UNIQUE KEY t_part_tm (tenant_id, module))",
+        "CREATE TABLE t_ci (id INT AUTO_INCREMENT PRIMARY KEY, tenant_id VARCHAR(64), \
+         module VARCHAR(64), enabled VARCHAR(8), UNIQUE KEY t_ci_tm (tenant_id, module))",
+        "INSERT INTO t_pk (module, tenant_id, enabled) VALUES ('mod_shared','globex','on')",
+        "INSERT INTO t_free (module, tenant_id, enabled) VALUES ('mod_shared','globex','on')",
+        "INSERT INTO t_part (tenant_id, module, enabled) VALUES ('globex','mod_shared','on')",
+        "INSERT INTO t_ci (tenant_id, module, enabled) VALUES ('acme','mod_shared','on'), \
+         ('globex','mod_shared','on')",
+    ] {
+        mysql_text(&owner_pool, sql).await;
+    }
+    for tbl in ["t_pk", "t_part", "t_ci"] {
+        mysql_text(
+            &owner_pool,
+            &format!(
+                "CREATE TRIGGER {tbl}_bu BEFORE UPDATE ON {tbl} FOR EACH ROW \
+                 INSERT INTO trig_audit (tbl, module, tenant_id) \
+                 VALUES ('{tbl}', OLD.module, OLD.tenant_id)"
+            ),
+        )
+        .await;
+    }
+
+    // A tenant-scoped upsert of `module = mod_shared` for `tenant`.
+    let upsert = |table: &str, tenant: &str| {
         let mut ins = Insert {
-            table: "trig_cfg".into(),
+            table: table.into(),
             rows: vec![RowValues {
                 cells: vec![
                     Assignment {
@@ -1855,107 +2086,158 @@ async fn run_mysql_upsert_trigger_battery(backend: Arc<dyn SqlBackend>, engine: 
             from_select: None,
         };
         ins.force_scope(
-            Some(&scope(ScopeMode::Own, "acme")),
-            Some(&scope(ScopeMode::Own, "acme")),
+            Some(&scope(ScopeMode::Own, tenant)),
+            Some(&scope(ScopeMode::Own, tenant)),
         )
         .unwrap();
+        assert!(ins.is_mysql_scoped_upsert(dialect).unwrap());
         ins
     };
-    let audit_rows = |backend: Arc<dyn SqlBackend>| async move {
+    // Run the guard (alone) in a fresh transaction as `backend`.
+    let guard = |backend: Arc<dyn SqlBackend>, ins: Insert| async move {
         let mut tx = backend.begin().await.unwrap();
-        let r = run_query(&mut *tx, "SELECT tenant_id FROM trig_audit", &[]).await;
-        tx.commit().await.unwrap();
+        let r = guard_mysql_scoped_upsert(&mut *tx, &ins).await;
+        tx.rollback().await.unwrap();
         r
     };
+    let audit = |tbl: &'static str| {
+        let owner = owner.clone();
+        async move {
+            let mut tx = owner.begin().await.unwrap();
+            let r = run_query(
+                &mut *tx,
+                &format!("SELECT tenant_id FROM trig_audit WHERE tbl = '{tbl}'"),
+                &[],
+            )
+            .await;
+            tx.commit().await.unwrap();
+            r
+        }
+    };
 
-    // (3) No trigger yet ⇒ the guard admits; the bounded upsert leaves globex untouched.
-    let ins = acme_upsert();
-    assert!(ins.is_mysql_scoped_upsert(dialect).unwrap());
-    let (sql, params) = ins.compile(dialect).unwrap();
+    // ---- the DML-only user: the trigger is INVISIBLE to it ----------------------------------------
     {
-        let mut tx = backend.begin().await.unwrap();
-        guard_mysql_scoped_upsert(&mut *tx, &ins)
-            .await
-            .expect("no UPDATE trigger ⇒ admitted");
-        tx.execute(&sql, &params).await.unwrap();
-        tx.commit().await.unwrap();
-    }
-
-    // Add an auditing BEFORE UPDATE trigger. `CREATE TRIGGER` is not allowed over the prepared-
-    // statement protocol the backend uses, so issue it (and the DROP) over sqlx's text protocol.
-    // MySQL with binary logging (the default) refuses a non-SUPER `CREATE TRIGGER` unless
-    // `log_bin_trust_function_creators` is on — a server setting, so it needs the ROOT URL
-    // (`BOATRAMP_TEST_MYSQL_ROOT_URL`, REQUIRED here: never a silent skip).
-    let root_url = std::env::var("BOATRAMP_TEST_MYSQL_ROOT_URL")
-        .expect("BOATRAMP_TEST_MYSQL_ROOT_URL is required for the MySQL trigger-guard battery");
-    let root = sqlx::MySqlPool::connect(&root_url).await.unwrap();
-    sqlx::raw_sql("SET GLOBAL log_bin_trust_function_creators = 1")
-        .execute(&root)
-        .await
-        .unwrap();
-    let url = std::env::var("BOATRAMP_TEST_MYSQL_URL").unwrap();
-    let raw = sqlx::MySqlPool::connect(&url).await.unwrap();
-    let _ = sqlx::raw_sql("DROP TRIGGER IF EXISTS trig_cfg_bu")
-        .execute(&raw)
-        .await;
-    sqlx::raw_sql(
-        "CREATE TRIGGER trig_cfg_bu BEFORE UPDATE ON trig_cfg FOR EACH ROW \
-         INSERT INTO trig_audit (module, tenant_id) VALUES (OLD.module, OLD.tenant_id)",
-    )
-    .execute(&raw)
-    .await
-    .unwrap();
-
-    // (1) The hazard, proven on the engine: executing the bounded upsert anyway fires globex's trigger.
-    {
-        let mut tx = backend.begin().await.unwrap();
-        tx.execute(&sql, &params).await.unwrap();
-        let row = tx
+        let mut tx = dml.begin().await.unwrap();
+        let seen = tx
             .query(
-                "SELECT tenant_id, enabled FROM trig_cfg WHERE module = 'mod_shared'",
+                "SELECT COUNT(*) FROM information_schema.TRIGGERS \
+                 WHERE EVENT_OBJECT_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 't_pk'",
                 &[],
             )
             .await
             .unwrap();
         assert_eq!(
-            (row.rows[0][0].clone(), row.rows[0][1].clone()),
-            (t("globex"), t("on")),
-            "[{engine}] the in-line guard kept globex's row unchanged"
+            seen.rows[0][0],
+            SqlValue::Integer(0),
+            "[{engine}] precondition: a DML-only user cannot see t_pk's trigger (the fail-open vector)"
         );
         tx.rollback().await.unwrap();
     }
-    // (the rollback undid the audit row too; re-run committed to observe the trigger firing)
+    let r = guard(dml.clone(), upsert("t_pk", "acme")).await;
+    assert!(
+        r.is_err(),
+        "[{engine}] DML-only user: a scoped upsert on a table whose unique key (module) is NOT \
+         tenant-partitioned must be REFUSED — the trigger probe is blind for this user: {r:?}"
+    );
+    let r = guard(dml.clone(), upsert("t_free", "acme")).await;
+    assert!(
+        r.is_err(),
+        "[{engine}] DML-only user: trigger-freedom is unprovable, the key is not partitioned ⇒ refused: {r:?}"
+    );
+    let r = guard(dml.clone(), upsert("t_ci", "acme")).await;
+    assert!(
+        r.is_err(),
+        "[{engine}] DML-only user: a partitioned key on a case/accent-FOLDING tenant column still \
+         collides across tenants ⇒ refused: {r:?}"
+    );
+    let r = guard(dml.clone(), upsert("t_part", "acme")).await;
+    assert!(
+        r.is_ok(),
+        "[{engine}] DML-only user: every unique key contains the byte-exact tenant column (or is the \
+         omitted auto-increment PK) ⇒ a cross-tenant duplicate is impossible ⇒ admitted: {r:?}"
+    );
+    // ...and running it (guard + upsert, one transaction) never touches globex's row or trigger.
     {
-        let mut tx = backend.begin().await.unwrap();
+        let ins = upsert("t_part", "acme");
+        let (sql, params) = ins.compile(dialect).unwrap();
+        let mut tx = dml.begin().await.unwrap();
+        guard_mysql_scoped_upsert(&mut *tx, &ins).await.unwrap();
         tx.execute(&sql, &params).await.unwrap();
         tx.commit().await.unwrap();
-    }
-    assert_eq!(
-        audit_rows(backend.clone()).await,
-        vec!["globex".to_string()],
-        "[{engine}] HAZARD: MySQL ran globex's UPDATE trigger for acme's no-op upsert"
-    );
-
-    // (2) The guard detects the trigger and refuses (same transaction, before the upsert).
-    {
-        let mut tx = backend.begin().await.unwrap();
-        let err = guard_mysql_scoped_upsert(&mut *tx, &ins)
-            .await
-            .expect_err("an UPDATE trigger ⇒ refused");
-        assert!(
-            matches!(err, OrmError::DialectUnsupported { .. }),
-            "[{engine}] typed refusal: {err:?}"
+        let mut tx = owner.begin().await.unwrap();
+        let acme = run_query(
+            &mut *tx,
+            "SELECT enabled FROM t_part WHERE tenant_id = 'acme'",
+            &[],
+        )
+        .await;
+        let globex = run_query(
+            &mut *tx,
+            "SELECT enabled FROM t_part WHERE tenant_id = 'globex'",
+            &[],
+        )
+        .await;
+        tx.commit().await.unwrap();
+        assert_eq!(
+            (acme, globex),
+            (vec!["off".to_string()], vec!["on".to_string()]),
+            "[{engine}] acme got its own new row; globex's row is unchanged"
         );
-        tx.rollback().await.unwrap();
+        assert!(
+            audit("t_part").await.is_empty(),
+            "[{engine}] no trigger fired on globex's t_part row"
+        );
     }
-    sqlx::raw_sql("DROP TRIGGER trig_cfg_bu")
-        .execute(&raw)
-        .await
-        .unwrap();
+
+    // ---- owner (schema-level TRIGGER) and root (global): the probe is complete --------------------
+    for (who, backend) in [("owner", owner.clone()), ("root", root.clone())] {
+        let r = guard(backend.clone(), upsert("t_pk", "acme")).await;
+        assert!(
+            r.is_err(),
+            "[{engine}/{who}] visible UPDATE trigger ⇒ refused: {r:?}"
+        );
+        let r = guard(backend.clone(), upsert("t_ci", "acme")).await;
+        assert!(
+            r.is_err(),
+            "[{engine}/{who}] visible UPDATE trigger ⇒ refused: {r:?}"
+        );
+        let r = guard(backend.clone(), upsert("t_free", "acme")).await;
+        assert!(
+            r.is_ok(),
+            "[{engine}/{who}] TRIGGER-privileged and no UPDATE trigger ⇒ admitted: {r:?}"
+        );
+        let r = guard(backend.clone(), upsert("t_part", "acme")).await;
+        assert!(r.is_ok(), "[{engine}/{who}] partitioned ⇒ admitted: {r:?}");
+    }
+
+    // ---- the hazard, on the engine (executed WITHOUT the guard) ------------------------------------
+    for (tbl, actor, victim) in [("t_pk", "acme", "globex"), ("t_ci", "ACME", "acme")] {
+        let ins = upsert(tbl, actor);
+        let (sql, params) = ins.compile(dialect).unwrap();
+        let mut tx = owner.begin().await.unwrap();
+        tx.execute(&sql, &params).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            audit(tbl).await,
+            vec![victim.to_string()],
+            "[{engine}] HAZARD: {actor}'s guarded no-op upsert on {tbl} ran {victim}'s UPDATE trigger"
+        );
+    }
+
+    for sql in [
+        "DROP TRIGGER t_pk_bu",
+        "DROP TRIGGER t_part_bu",
+        "DROP TRIGGER t_ci_bu",
+    ] {
+        mysql_text(&owner_pool, sql).await;
+    }
+    mysql_text(&root_pool, "DROP USER IF EXISTS 'br_dml'@'%'").await;
     println!(
-        "MYSQL UPSERT TRIGGER GUARD OK [{engine}]: an UPDATE trigger on the target fires for another \
-         tenant's row on the no-op duplicate-key branch (hazard proven); the pre-flight probe refuses \
-         a tenant-scoped upsert on such a table and admits one without"
+        "MYSQL UPSERT TRIGGER GUARD OK [{engine}]: as a DML-only user (trigger-blind) a tenant-scoped \
+         upsert is admitted only on a table whose unique keys all contain the byte-exact tenant column \
+         (refused: shared key, unprovable trigger-freedom, folding-collation tenant key); as owner/root \
+         a visible UPDATE trigger refuses and a trigger-free table is admitted; the hazard (a foreign \
+         row's trigger fires on the no-op duplicate branch, incl. via a folding-collation key) is proven"
     );
 }
 
@@ -1974,6 +2256,7 @@ async fn postgres_orm_scope_isolates_on_a_real_engine() {
     run_upsert_guard_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_upsert_returning_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_collation_battery(backend.clone(), Dialect::Postgres, "postgres").await;
+    run_public_subset_collation_battery(backend.clone(), Dialect::Postgres, "postgres").await;
     run_json_jsonb_battery(backend, "postgres").await;
 }
 
@@ -1992,5 +2275,6 @@ async fn mysql_orm_scope_isolates_on_a_real_engine() {
     run_upsert_guard_battery(backend.clone(), Dialect::Mysql, "mysql").await;
     run_upsert_returning_battery(backend.clone(), Dialect::Mysql, "mysql").await;
     run_collation_battery(backend.clone(), Dialect::Mysql, "mysql").await;
+    run_public_subset_collation_battery(backend.clone(), Dialect::Mysql, "mysql").await;
     run_mysql_upsert_trigger_battery(backend, "mysql").await;
 }

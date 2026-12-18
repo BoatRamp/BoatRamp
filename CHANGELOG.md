@@ -36,12 +36,20 @@ versions.
   scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement) now renders
   `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its collation, so
   tenants differing only by case / accent / trailing space (`acme`, `ACME`, `acmé`, `acme `) could read
-  and write each other's rows. The tenant index is still used. The ORM gains `Expr::TenantValue` (a
+  and write each other's rows. The tenant index is still used. Declared public-subset `=` terms (`visibility = 'public'`) are byte-exact too. The ORM gains
+  `Expr::ExactValue` (a
   new public variant, so exhaustive matches on `orm::Expr` need an arm).
-- **Tenant-scoped MySQL upserts refuse tables with UPDATE triggers.** MySQL runs a table's UPDATE
+- **Tenant-scoped MySQL upserts are admitted only when provably safe.** MySQL runs a table's UPDATE
   triggers on the duplicate-key branch even when the tenant guard makes the update a no-op on another
-  tenant's row. The ORM binding now checks `information_schema.TRIGGERS` in the same transaction
-  before such an upsert, and refuses fail-closed.
+  tenant's row. MySQL also hides triggers from accounts without the TRIGGER privilege, so a trigger
+  lookup alone would let a DML-only app user through. The ORM binding now checks, in the same
+  transaction, that either every unique key includes a byte-exact tenant column (an omitted
+  `AUTO_INCREMENT` key is fine), or the account holds TRIGGER on the table and it has no UPDATE
+  trigger. Otherwise it refuses with the new `OrmError::UnsafeMysqlUpsert`, which names both fixes.
+- **Whitespace-edged tenant IDs are refused.** A tenant ID (own or target) with leading or trailing
+  whitespace no longer resolves a principal. MySQL `CHAR(n)` columns and PAD SPACE collations would
+  otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
+  columns, and the upsert check logs a warning when it finds a `CHAR` tenant column.
 
 ### Fixed
 

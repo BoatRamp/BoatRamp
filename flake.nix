@@ -3165,6 +3165,8 @@
                     "ORM UPSERT/RETURNING DIALECT OK [mysql]",
                     "ORM TENANT COLLATION-EXACT OK [postgres]",
                     "ORM TENANT COLLATION-EXACT OK [mysql]",
+                    "ORM PUBLIC-SUBSET COLLATION-EXACT OK [postgres]",
+                    "ORM PUBLIC-SUBSET COLLATION-EXACT OK [mysql]",
                     "MYSQL UPSERT TRIGGER GUARD OK [mysql]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [postgres]",
                     "SCOPED UNSCOPED-WRITE CROSS-SURFACE OK [mysql]",

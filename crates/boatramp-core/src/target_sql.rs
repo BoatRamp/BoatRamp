@@ -252,8 +252,9 @@ pub fn rewrite_target_select(
     }
     // Pre-render B once (fail-closed on a value we cannot render safely as a literal) — as the
     // byte-exact tenant comparison operand (MySQL collations would otherwise fold case/accents).
-    let bound = tenant_cmp_expr(tenant_value, dialect)?;
+    let bound = exact_cmp_expr(tenant_value, dialect)?;
     let confiner = TargetConfiner {
+        dialect,
         keys,
         public,
         require_public,
@@ -544,7 +545,7 @@ fn write_bound_expr(
         binop(
             Expr::Identifier(Ident::new(col)),
             BinaryOperator::Eq,
-            tenant_cmp_expr(&value, dialect)?,
+            exact_cmp_expr(&value, dialect)?,
         )
     })
 }
@@ -984,7 +985,7 @@ fn same_col(a: &str, b: &str) -> bool {
 /// (`NoPrincipal`) — the read-path analog of `orm::Scope::tenant_pred`'s no-principal refusal.
 fn own_value_expr(own: Option<&SqlValue>, dialect: Dialect) -> Result<Expr, TargetRewriteError> {
     match own {
-        Some(v) => tenant_cmp_expr(v, dialect),
+        Some(v) => exact_cmp_expr(v, dialect),
         None => Err(TargetRewriteError::NoPrincipal),
     }
 }
@@ -1158,6 +1159,8 @@ trait Confiner {
 /// a [`Confiner`] so the [`Rewriter`] walk can be shared with the own/session path without weakening
 /// it.
 struct TargetConfiner<'a> {
+    /// The backend dialect — selects the byte-exact `=` comparison ([`exact_cmp_expr`]).
+    dialect: Dialect,
     keys: &'a BTreeMap<String, ResolvedScope>,
     public: &'a BTreeMap<String, Vec<PublicTermSql>>,
     /// Whether a per-table public subset is mandatory (R4/D8 5c ruling A): `true` for domain/handle
@@ -1176,7 +1179,7 @@ struct TargetConfiner<'a> {
 /// their own private rows); a global `Unscoped` table adds no predicate.
 struct OwnConfiner<'a> {
     scope: &'a OwnScope<'a>,
-    /// The backend dialect — selects the byte-exact tenant comparison ([`tenant_cmp_expr`]).
+    /// The backend dialect — selects the byte-exact tenant comparison ([`exact_cmp_expr`]).
     dialect: Dialect,
 }
 
@@ -1260,14 +1263,14 @@ impl Confiner for OwnConfiner<'_> {
                     arms.push(binop(
                         col_expr(qualifier, tenant),
                         BinaryOperator::Eq,
-                        tenant_cmp_expr(v, self.dialect)?,
+                        exact_cmp_expr(v, self.dialect)?,
                     ));
                 }
                 if let Some(s) = self.scope.session {
                     arms.push(binop(
                         col_expr(qualifier, session),
                         BinaryOperator::Eq,
-                        tenant_cmp_expr(s, self.dialect)?,
+                        exact_cmp_expr(s, self.dialect)?,
                     ));
                 }
                 let mut it = arms.into_iter();
@@ -1597,11 +1600,15 @@ impl Confiner for TargetConfiner<'_> {
             match term {
                 PublicTermSql::Cmp { column, op, value } => {
                     check_ident(column)?;
-                    parts.push(binop(
-                        col_expr(qualifier, column),
-                        cmp_operator(*op),
-                        value_expr(value)?,
-                    ));
+                    // `=` is byte-exact (MySQL collations would admit `PUBLIC` / `públic` for
+                    // `'public'`); other operators keep the collation compare — the NARROWER side
+                    // for `<>` (see `orm::Scope` public-subset lowering).
+                    let right = if *op == CmpOp::Eq {
+                        exact_cmp_expr(value, self.dialect)?
+                    } else {
+                        value_expr(value)?
+                    };
+                    parts.push(binop(col_expr(qualifier, column), cmp_operator(*op), right));
                 }
                 PublicTermSql::Null { column, negated } => {
                     check_ident(column)?;
@@ -1685,16 +1692,17 @@ fn value_expr(value: &SqlValue) -> Result<Expr, TargetRewriteError> {
 /// cross-tenant leak. There it renders `CAST('<v>' AS BINARY)`; the column side stays bare so the
 /// tenant index is still used (`range` on the key, verified with EXPLAIN on MySQL 8.0). Postgres
 /// (deterministic collation) and SQLite (`BINARY` default) already compare exactly — plain literal.
-fn tenant_cmp_expr(value: &SqlValue, dialect: Dialect) -> Result<Expr, TargetRewriteError> {
+fn exact_cmp_expr(value: &SqlValue, dialect: Dialect) -> Result<Expr, TargetRewriteError> {
     let lit = value_expr(value)?;
     Ok(match dialect {
-        Dialect::Mysql => Expr::Cast {
+        // Only a TEXT value compares under a collation; a number/boolean stays a plain literal.
+        Dialect::Mysql if matches!(value, SqlValue::Text(_)) => Expr::Cast {
             kind: sqlparser::ast::CastKind::Cast,
             expr: Box::new(lit),
             data_type: sqlparser::ast::DataType::Binary(None),
             format: None,
         },
-        Dialect::Postgres | Dialect::Sqlite => lit,
+        Dialect::Mysql | Dialect::Postgres | Dialect::Sqlite => lit,
     })
 }
 
@@ -2432,6 +2440,44 @@ mod own_confinement_tests {
         )
         .unwrap();
         assert!(target.contains("CAST('acme' AS BINARY)"), "{target}");
+        // LOW-N2: a declared public `=` text term is byte-exact too; `<>` keeps the (narrower)
+        // collation compare; a boolean `=` stays plain.
+        let public = BTreeMap::from([(
+            "t".to_string(),
+            vec![
+                PublicTermSql::Cmp {
+                    column: "visibility".into(),
+                    op: CmpOp::Eq,
+                    value: SqlValue::Text("public".into()),
+                },
+                PublicTermSql::Cmp {
+                    column: "state".into(),
+                    op: CmpOp::Ne,
+                    value: SqlValue::Text("draft".into()),
+                },
+                PublicTermSql::Cmp {
+                    column: "published".into(),
+                    op: CmpOp::Eq,
+                    value: SqlValue::Boolean(true),
+                },
+            ],
+        )]);
+        let target = rewrite_target_select(
+            "SELECT v FROM t",
+            &own,
+            &keys,
+            &public,
+            true,
+            false,
+            Dialect::Mysql,
+        )
+        .unwrap();
+        assert!(
+            target.contains("t.visibility = CAST('public' AS BINARY)"),
+            "{target}"
+        );
+        assert!(target.contains("t.state <> 'draft'"), "{target}");
+        assert!(target.contains("t.published = true"), "{target}");
         for d in [Dialect::Postgres, Dialect::Sqlite] {
             let read = rewrite_own_read("SELECT v FROM t", &sc, d).unwrap();
             assert!(

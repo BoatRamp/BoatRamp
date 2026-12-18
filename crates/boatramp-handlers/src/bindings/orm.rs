@@ -990,21 +990,30 @@ mod tests {
         }
     }
 
-    /// A MySQL-dialect fake whose `query` answers the UPDATE-trigger probe with `triggers`.
+    /// A MySQL-dialect fake answering the upsert guard's `information_schema` probes for table `kv`
+    /// (`k`, `tenant_id`, `v`): `partitioned` ⇒ its only unique key is `(tenant_id, k)` on a
+    /// `utf8mb4_bin` tenant column, else `PRIMARY (k)`; `holds_trigger` ⇒ the account has TRIGGER on
+    /// the schema; `triggers` = the UPDATE triggers the TRIGGERS view lists.
+    #[derive(Clone, Copy)]
+    struct MysqlFacts {
+        partitioned: bool,
+        holds_trigger: bool,
+        triggers: i64,
+    }
     struct MysqlFakeBackend {
         log: Log,
-        triggers: i64,
+        facts: MysqlFacts,
     }
     struct MysqlFakeTxn {
         log: Log,
-        triggers: i64,
+        facts: MysqlFacts,
     }
     #[async_trait]
     impl SqlBackend for MysqlFakeBackend {
         async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
             Ok(Box::new(MysqlFakeTxn {
                 log: self.log.clone(),
-                triggers: self.triggers,
+                facts: self.facts,
             }))
         }
         async fn begin_read_only(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
@@ -1021,9 +1030,56 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("query|{sql}|{params:?}"));
-            Ok(SqlRows {
-                columns: vec!["COUNT(*)".into()],
-                rows: vec![vec![SqlValue::Integer(self.triggers)]],
+            let txt = |s: &str| SqlValue::Text(s.into());
+            let one = |n: i64| SqlRows {
+                columns: vec!["n".into()],
+                rows: vec![vec![SqlValue::Integer(n)]],
+            };
+            let f = self.facts;
+            Ok(if sql.contains("information_schema.TABLES") {
+                one(1)
+            } else if sql.contains("information_schema.COLUMNS") {
+                let tenant_coll = if f.partitioned {
+                    "utf8mb4_bin"
+                } else {
+                    "utf8mb4_0900_ai_ci"
+                };
+                SqlRows {
+                    columns: vec!["c".into(), "coll".into(), "dt".into(), "extra".into()],
+                    rows: vec![
+                        vec![txt("k"), txt("utf8mb4_0900_ai_ci"), txt("varchar"), txt("")],
+                        vec![txt("tenant_id"), txt(tenant_coll), txt("varchar"), txt("")],
+                        vec![txt("v"), txt("utf8mb4_0900_ai_ci"), txt("varchar"), txt("")],
+                    ],
+                }
+            } else if sql.contains("information_schema.STATISTICS") {
+                SqlRows {
+                    columns: vec!["i".into(), "c".into(), "s".into()],
+                    rows: if f.partitioned {
+                        vec![
+                            vec![txt("tk"), txt("tenant_id"), SqlValue::Null],
+                            vec![txt("tk"), txt("k"), SqlValue::Null],
+                        ]
+                    } else {
+                        vec![vec![txt("PRIMARY"), txt("k"), SqlValue::Null]]
+                    },
+                }
+            } else if sql.contains("CURRENT_USER()") {
+                SqlRows {
+                    columns: vec!["u".into()],
+                    rows: vec![vec![txt("app@%")]],
+                }
+            } else if sql.contains("ENABLED_ROLES") {
+                SqlRows {
+                    columns: vec!["n".into(), "h".into()],
+                    rows: vec![],
+                }
+            } else if sql.contains("PRIVILEGES") {
+                one(i64::from(f.holds_trigger))
+            } else if sql.contains("information_schema.TRIGGERS") {
+                one(f.triggers)
+            } else {
+                return Err(SqlError::other(format!("unexpected probe: {sql}")));
             })
         }
         async fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<u64, SqlError> {
@@ -1041,17 +1097,19 @@ mod tests {
         }
     }
 
-    /// LOW-A4 (binding seam): a TENANT-SCOPED MySQL upsert probes `information_schema.TRIGGERS` in
-    /// the same transaction and is REFUSED (never executed) when the table has UPDATE triggers; with
-    /// none it runs. An unscoped upsert or a plain insert never probes. Mutation: drop the guard call
-    /// in `insert` ⇒ the triggered table's upsert executes ⇒ RED.
+    /// LOW-A4 / MEDIUM-N1 (binding seam): a TENANT-SCOPED MySQL upsert runs the guard's probes in the
+    /// same transaction and is REFUSED (never executed) unless its unique keys are tenant-partitioned
+    /// or the account can see triggers and none exist. Crucially, a DML-only account (no TRIGGER
+    /// privilege — the TRIGGERS view answers 0 for it even on a triggered table) is refused on a
+    /// shared-key table. A plain insert never probes. Mutation: drop the guard call in `insert` ⇒ the
+    /// unsafe upserts execute ⇒ RED.
     #[tokio::test]
-    async fn mysql_scoped_upsert_is_refused_on_a_table_with_update_triggers() {
-        let run = |triggers: i64, conflict: bool| async move {
+    async fn mysql_scoped_upsert_is_refused_unless_provably_safe() {
+        let run = |facts: MysqlFacts, conflict: bool| async move {
             let log: Log = Arc::new(Mutex::new(Vec::new()));
             let backend: Arc<dyn SqlBackend> = Arc::new(MysqlFakeBackend {
                 log: log.clone(),
-                triggers,
+                facts,
             });
             let mut sess =
                 SqlSession::for_backends([(String::new(), backend)].into_iter().collect())
@@ -1090,34 +1148,38 @@ mod tests {
             let log = log.lock().unwrap().clone();
             (res, log)
         };
-        let probed = |log: &[String]| {
-            log.iter()
-                .any(|l| l.contains("information_schema.TRIGGERS"))
-        };
+        let probed = |log: &[String]| log.iter().any(|l| l.contains("information_schema"));
         let executed = |log: &[String]| log.iter().any(|l| l.starts_with("execute|INSERT"));
+        let facts = |partitioned, holds_trigger, triggers| MysqlFacts {
+            partitioned,
+            holds_trigger,
+            triggers,
+        };
 
-        let (res, log) = run(1, true).await;
+        // Visible UPDATE trigger, shared key ⇒ refused.
+        let (res, log) = run(facts(false, true, 1), true).await;
         assert!(
-            res.is_err(),
-            "a scoped upsert on a triggered table is refused: {log:?}"
+            res.is_err() && probed(&log) && !executed(&log),
+            "{res:?} {log:?}"
         );
+        // DML-only account: the trigger view answers 0 (blind), shared key ⇒ refused (N1).
+        let (res, log) = run(facts(false, false, 0), true).await;
         assert!(
-            probed(&log) && !executed(&log),
-            "probed, never executed: {log:?}"
+            res.is_err() && !executed(&log),
+            "trigger-blind account refused: {res:?} {log:?}"
         );
-
-        let (res, log) = run(0, true).await;
-        assert!(
-            res.is_ok(),
-            "no UPDATE trigger ⇒ the scoped upsert runs: {log:?}"
-        );
-        assert!(probed(&log) && executed(&log), "{log:?}");
+        // TRIGGER-privileged account, no UPDATE trigger ⇒ runs.
+        let (res, log) = run(facts(false, true, 0), true).await;
+        assert!(res.is_ok() && executed(&log), "{res:?} {log:?}");
         assert!(
             log.iter().any(|l| l.contains("ON DUPLICATE KEY UPDATE")),
             "{log:?}"
         );
-
-        let (res, log) = run(1, false).await;
+        // DML-only account on a tenant-partitioned table ⇒ structurally safe ⇒ runs.
+        let (res, log) = run(facts(true, false, 0), true).await;
+        assert!(res.is_ok() && executed(&log), "{res:?} {log:?}");
+        // A plain insert never probes.
+        let (res, log) = run(facts(false, false, 1), false).await;
         assert!(
             res.is_ok() && !probed(&log),
             "a plain insert never probes: {log:?}"

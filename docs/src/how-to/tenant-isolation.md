@@ -337,10 +337,21 @@ your **schema**, so design it accordingly:
     one just wrote (`SET a = a + 1, b = a` sets `b` to the new `a`). Postgres evaluates every
     assignment against the old row. Write own-row upserts so they don't depend on the order.
   - MySQL runs a table's **UPDATE triggers** on the duplicate-key branch even when the guard turns the
-    update into a no-op on another tenant's row. So a tenant-scoped upsert on a table that has an
-    UPDATE trigger is **refused**: the host checks `information_schema.TRIGGERS` in the same
-    transaction right before the upsert, and refuses if the check fails. To fix it, use a
-    tenant-partitioned unique key with a plain `INSERT`/`UPDATE`, drop the trigger, or use Postgres.
+    update into a no-op on another tenant's row. And MySQL only shows a trigger to an account that
+    holds the TRIGGER privilege on its table, so a typical DML-only app user can't tell whether a
+    table has one. So, right before each tenant-scoped MySQL upsert (in the same transaction), the
+    host admits it only if one of these holds:
+    1. **Every unique key on the table includes the tenant column**, and that column compares
+       byte-exactly (a `VARBINARY` column, or a `*_bin` collation such as `utf8mb4_bin`). An
+       `AUTO_INCREMENT` primary key that the insert doesn't set also counts. Then a conflict can only
+       ever be with your own row. This is the recommended schema, and it works for any account.
+    2. **The account holds the TRIGGER privilege on the table** (granted globally, on the schema, or
+       on the table, directly or through an enabled role), so it can see every trigger, and the
+       table has no UPDATE trigger.
+
+    Anything else is refused, including when one of the checks itself fails. The error explains
+    both fixes. A schema grant made with a wildcard pattern (`app\_%`) isn't recognised for (2); use
+    (1), or grant TRIGGER on the schema or table by name.
   - `RETURNING` doesn't exist on MySQL; the ORM refuses it there with a typed error. Re-read the row
     with a `SELECT` instead.
 - **Tenant comparisons are byte-exact on every engine.** A MySQL text column compares under its
@@ -349,10 +360,20 @@ your **schema**, so design it accordingly:
   `acme `. The host therefore compares tenant and session values as
   `tenant_id = CAST(? AS BINARY)` on MySQL, in both the ORM and raw-SQL confinement. The column side
   stays bare, so the tenant index is still used. Postgres and SQLite already compare exactly.
-  Tenant IDs are opaque strings from your IdP or claims; the host does not normalise or restrict
-  them. If your tenant columns take part in unique keys, consider a binary collation
-  (`utf8mb4_bin`) for them, so the database's own uniqueness checks agree with the host's exact
-  comparisons.
+  The same applies to `=` terms in a declared public subset (`visibility = 'public'` won't also
+  match another tenant's `PUBLIC` or `públic` rows). A `<>` term keeps the column's collation on
+  purpose: under a folding collation `state <> 'draft'` also excludes `DRAFT`, which is the
+  stricter result.
+- **Use `VARCHAR` or `VARBINARY` for MySQL tenant and session columns, never `CHAR(n)`.** A `CHAR`
+  column strips trailing spaces when it stores a value, so `acme ` would read back as `acme`. When
+  the host inspects a table for the upsert check above and finds a `CHAR` tenant column, it logs a
+  warning. Tenant IDs are opaque strings from your IdP or claims, and the host doesn't otherwise
+  normalise or restrict them. The one exception: **a tenant ID with leading or trailing whitespace
+  is refused** (the request resolves no tenant, so its scoped queries are denied), because padding
+  is exactly where `CHAR` storage and PAD SPACE collations would merge two tenants. If your tenant
+  columns take part in unique keys, give them a binary collation (`utf8mb4_bin`, or `VARBINARY`).
+  Then the database's own uniqueness checks agree with the host's exact comparisons, and upserts
+  pass route 1 above.
 
 ## Writing a genuinely-global table from a `scoped` route
 
