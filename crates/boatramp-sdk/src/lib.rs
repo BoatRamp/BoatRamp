@@ -53,7 +53,7 @@ mod export;
 mod hostconv;
 
 pub use boatramp_sdk_macros::{FromRow, Table, handler, http, manifest};
-pub use caller::{Authenticator, Caller, Criterion, Decision, DefaultPolicy, Policy};
+pub use caller::{Authenticator, Caller, Criterion, Decision, DefaultPolicy, IssuerTrust, Policy};
 pub use ctx::Ctx;
 pub use error::{Error, Result, SqlError};
 pub use router::{CallerRule, HandlerDef, Pattern, method_matches, registered};

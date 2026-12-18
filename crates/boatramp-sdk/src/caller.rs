@@ -26,6 +26,25 @@
 //! other criterion is denied** (fail closed); a custom policy is registered with
 //! [`register_policy!`](crate::register_policy).
 //!
+//! ## Roles are issuer-bound
+//!
+//! A role claim is only as trustworthy as the issuer that minted it. When the route's verifier
+//! trusts several issuers (the host's multi-issuer `issuer_trust`: an allow-list of more than one
+//! issuer, or a suffix family such as `.my.salesforce.com`), every one of them can mint a token
+//! saying `"role": "admin"` — so a bare `role(admin)` would let any trusted org's IdP grant itself
+//! your app's admin role. The [`DefaultPolicy`] therefore honours a role only when its minting
+//! issuer is unambiguous:
+//!
+//! - **Single-issuer trust** (the host says so — [`IssuerTrust::Single`]): `role(x)` checks the
+//!   role claim, as you would expect. Every role was minted by THE app IdP.
+//! - **Otherwise** (multi-issuer trust, a stream principal, or a host that did not say):
+//!   `role(x)` is **denied** unless the policy names the issuers it takes roles from —
+//!   [`DefaultPolicy::role_issuers`] — and the caller's verified `iss` is one of them (exact match).
+//!
+//! When [`DefaultPolicy::role_issuers`] is set it applies on every lane: the caller's `iss` must
+//! be listed, whatever the trust mode (so an async-lane principal, which carries no `iss`, never
+//! matches). `public` / `authenticated` are issuer-independent.
+//!
 //! # In-guest verification (opt-in)
 //!
 //! An app that verifies its own tokens implements [`Authenticator`] and calls
@@ -41,6 +60,23 @@ pub const VERIFIED_CLAIMS_HEADER: &str = "x-boatramp-verified-claims";
 
 /// The header the host passes a stream authorizer's verified principal in.
 pub const STREAM_PRINCIPAL_HEADER: &str = "x-boatramp-stream-principal";
+
+/// The host-set companion of [`VERIFIED_CLAIMS_HEADER`]: `single` when the route's verifier trusts
+/// exactly one issuer, `multi` when it trusts several (see [`IssuerTrust`]).
+pub const VERIFIED_ISSUER_TRUST_HEADER: &str = "x-boatramp-verified-issuer-trust";
+
+/// How many issuers could have minted a [`Caller`]'s token — what decides whether a bare
+/// `role(x)` is meaningful (see the [module docs](self#roles-are-issuer-bound)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IssuerTrust {
+    /// Exactly one issuer is trusted (the host said `single`, or the app verified the token itself
+    /// with an [`Authenticator`], or the host sealed the async-lane principal).
+    Single,
+    /// Several issuers may have minted it, or it is not known: roles need
+    /// [`DefaultPolicy::role_issuers`].
+    Multi,
+}
 
 /// Where a [`Caller`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,13 +98,44 @@ pub enum Lane {
 pub struct Caller {
     claims: Map<String, Value>,
     lane: Lane,
+    trust: IssuerTrust,
 }
 
 impl Caller {
-    /// A caller from verified claims.
+    /// A caller from verified claims. Its [`IssuerTrust`] defaults by lane: [`Lane::Guest`] (the
+    /// app's own [`Authenticator`]) and [`Lane::Async`] (host-sealed) are
+    /// [`IssuerTrust::Single`]; [`Lane::Http`] / [`Lane::Stream`] are [`IssuerTrust::Multi`] until
+    /// the host says otherwise ([`with_issuer_trust`](Self::with_issuer_trust)).
     #[must_use]
     pub fn new(claims: Map<String, Value>, lane: Lane) -> Self {
-        Self { claims, lane }
+        let trust = match lane {
+            Lane::Guest | Lane::Async => IssuerTrust::Single,
+            Lane::Http | Lane::Stream => IssuerTrust::Multi,
+        };
+        Self {
+            claims,
+            lane,
+            trust,
+        }
+    }
+
+    /// The same caller with `trust` as its issuer trust.
+    #[must_use]
+    pub fn with_issuer_trust(mut self, trust: IssuerTrust) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// How many issuers could have minted this caller's token.
+    #[must_use]
+    pub fn issuer_trust(&self) -> IssuerTrust {
+        self.trust
+    }
+
+    /// The verified `iss` claim.
+    #[must_use]
+    pub fn issuer(&self) -> Option<&str> {
+        self.claims.get("iss").and_then(Value::as_str)
     }
 
     /// The `sub` claim.
@@ -139,7 +206,18 @@ pub fn http_caller(req: &Request) -> Option<Caller> {
     if values.next().is_some() {
         return None;
     }
-    claims_from(first).map(|c| Caller::new(c, Lane::Http))
+    let trust = match single_header(req, VERIFIED_ISSUER_TRUST_HEADER) {
+        Some(b"single") => IssuerTrust::Single,
+        _ => IssuerTrust::Multi,
+    };
+    claims_from(first).map(|c| Caller::new(c, Lane::Http).with_issuer_trust(trust))
+}
+
+/// The value of a header the request carries exactly once.
+fn single_header<'a>(req: &'a Request, name: &'a str) -> Option<&'a [u8]> {
+    let mut values = req.header_all(name);
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
 }
 
 /// A stream authorizer's verified principal (`x-boatramp-stream-principal`).
@@ -284,17 +362,22 @@ pub trait Policy: Sync + 'static {
 }
 
 /// The built-in policy: `public`, `authenticated`, `role(x)` (from [`DefaultPolicy::role_claim`],
-/// or `role`/`roles` by default). Everything else is denied.
+/// or `role`/`roles` by default). Everything else is denied. A role is honoured only from an
+/// unambiguous issuer — see [Roles are issuer-bound](self#roles-are-issuer-bound).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DefaultPolicy {
     role_claim: Option<&'static str>,
+    role_issuers: &'static [&'static str],
 }
 
 impl DefaultPolicy {
-    /// The default policy (roles from `role` / `roles`).
+    /// The default policy (roles from `role` / `roles`, honoured under single-issuer trust).
     #[must_use]
     pub const fn new() -> Self {
-        Self { role_claim: None }
+        Self {
+            role_claim: None,
+            role_issuers: &[],
+        }
     }
 
     /// Read roles from `claim` instead.
@@ -302,6 +385,33 @@ impl DefaultPolicy {
     pub const fn role_claim(claim: &'static str) -> Self {
         Self {
             role_claim: Some(claim),
+            role_issuers: &[],
+        }
+    }
+
+    /// Honour roles only from these issuers (exact `iss` match), on every lane and whatever the
+    /// trust mode — required for `role(x)` to ever match when the route trusts several issuers.
+    ///
+    /// ```
+    /// use boatramp_sdk::caller::DefaultPolicy;
+    /// static POLICY: DefaultPolicy = DefaultPolicy::new().role_issuers(&["https://idp.acme.test"]);
+    /// ```
+    #[must_use]
+    pub const fn role_issuers(self, issuers: &'static [&'static str]) -> Self {
+        Self {
+            role_claim: self.role_claim,
+            role_issuers: issuers,
+        }
+    }
+
+    /// Whether `caller`'s roles come from an issuer this policy takes roles from.
+    fn role_issuer_ok(&self, caller: &Caller) -> bool {
+        if self.role_issuers.is_empty() {
+            caller.issuer_trust() == IssuerTrust::Single
+        } else {
+            caller
+                .issuer()
+                .is_some_and(|iss| self.role_issuers.contains(&iss))
         }
     }
 }
@@ -311,9 +421,12 @@ impl Policy for DefaultPolicy {
         let allow = match criterion {
             Criterion::Public => true,
             Criterion::Authenticated => caller.is_some(),
-            Criterion::Role(r) => caller.is_some_and(|c| match self.role_claim {
-                Some(claim) => c.has_role_in(claim, r),
-                None => c.has_role(r),
+            Criterion::Role(r) => caller.is_some_and(|c| {
+                self.role_issuer_ok(c)
+                    && match self.role_claim {
+                        Some(claim) => c.has_role_in(claim, r),
+                        None => c.has_role(r),
+                    }
             }),
             Criterion::Custom { .. } => false,
         };
@@ -422,11 +535,13 @@ pub trait Authenticator {
 mod tests {
     use super::*;
 
+    /// An HTTP caller under single-issuer trust (what the host stamps for a one-issuer verifier).
     fn caller(json: &str) -> Caller {
         Caller::new(
             serde_json::from_str::<Map<String, Value>>(json).unwrap(),
             Lane::Http,
         )
+        .with_issuer_trust(IssuerTrust::Single)
     }
 
     /// A registered policy is the active one, and its registration carries the marker the build
@@ -489,6 +604,83 @@ mod tests {
         let g = caller(r#"{"groups":["staff"]}"#);
         assert_eq!(decide(&custom, Some(&g), "role(staff)"), Decision::Allow);
         assert_eq!(decide(&custom, Some(&staff), "role(staff)"), Decision::Deny);
+    }
+
+    /// Under multi-issuer trust a bare `role(x)` is ambiguous (any trusted org's IdP can mint the
+    /// role), so it is denied unless the policy names the issuers it takes roles from — and then
+    /// only a token from one of them matches.
+    #[test]
+    fn roles_are_honoured_only_from_an_unambiguous_issuer() {
+        let claims = |iss: &str| {
+            serde_json::from_str::<Map<String, Value>>(&format!(
+                r#"{{"sub":"u","iss":"{iss}","role":"admin"}}"#
+            ))
+            .unwrap()
+        };
+        let ours = Caller::new(claims("https://idp.acme.test"), Lane::Http);
+        let theirs = Caller::new(claims("https://evil.my.vendor.test"), Lane::Http);
+        assert_eq!(ours.issuer_trust(), IssuerTrust::Multi, "unknown ⇒ multi");
+        let p = DefaultPolicy::new();
+        assert_eq!(decide(&p, Some(&ours), "role(admin)"), Decision::Deny);
+        assert_eq!(decide(&p, Some(&theirs), "role(admin)"), Decision::Deny);
+        assert_eq!(decide(&p, Some(&theirs), "authenticated"), Decision::Allow);
+        let single = ours.clone().with_issuer_trust(IssuerTrust::Single);
+        assert_eq!(decide(&p, Some(&single), "role(admin)"), Decision::Allow);
+
+        static PINNED: DefaultPolicy =
+            DefaultPolicy::new().role_issuers(&["https://idp.acme.test"]);
+        assert_eq!(decide(&PINNED, Some(&ours), "role(admin)"), Decision::Allow);
+        assert_eq!(
+            decide(&PINNED, Some(&theirs), "role(admin)"),
+            Decision::Deny
+        );
+        // Pinned issuers apply even under single trust, and a principal with no `iss` never matches.
+        let theirs_single = theirs.clone().with_issuer_trust(IssuerTrust::Single);
+        assert_eq!(
+            decide(&PINNED, Some(&theirs_single), "role(admin)"),
+            Decision::Deny
+        );
+        let mut no_iss = Map::new();
+        no_iss.insert("role".into(), Value::String("admin".into()));
+        let sealed = Caller::new(no_iss, Lane::Async);
+        assert_eq!(decide(&p, Some(&sealed), "role(admin)"), Decision::Allow);
+        assert_eq!(
+            decide(&PINNED, Some(&sealed), "role(admin)"),
+            Decision::Deny
+        );
+        // The role claim must still hold the role.
+        assert_eq!(decide(&PINNED, Some(&ours), "role(staff)"), Decision::Deny);
+    }
+
+    #[test]
+    fn the_issuer_trust_is_read_from_the_host_header() {
+        let req = Request::new("GET", "/")
+            .with_header(VERIFIED_CLAIMS_HEADER, r#"{"sub":"u","role":"admin"}"#);
+        assert_eq!(
+            http_caller(&req).unwrap().issuer_trust(),
+            IssuerTrust::Multi
+        );
+        let single = req
+            .clone()
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single");
+        assert_eq!(
+            http_caller(&single).unwrap().issuer_trust(),
+            IssuerTrust::Single
+        );
+        let multi = req
+            .clone()
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "multi");
+        assert_eq!(
+            http_caller(&multi).unwrap().issuer_trust(),
+            IssuerTrust::Multi
+        );
+        let twice = single
+            .clone()
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single");
+        assert_eq!(
+            http_caller(&twice).unwrap().issuer_trust(),
+            IssuerTrust::Multi
+        );
     }
 
     #[test]

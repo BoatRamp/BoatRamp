@@ -579,11 +579,20 @@ mod tests {
         assert_eq!(run(Request::new("POST", "/orders")).status(), 401);
         let staff = r#"{"sub":"u1","role":"staff"}"#;
         let user = r#"{"sub":"u2","role":"user"}"#;
-        let r =
-            run(Request::new("POST", "/orders").with_header(caller::VERIFIED_CLAIMS_HEADER, staff));
+        // The host stamps the trust mode beside the claims: a role counts under single-issuer trust.
+        let verified = |claims: &str| {
+            Request::new("POST", "/orders")
+                .with_header(caller::VERIFIED_CLAIMS_HEADER, claims)
+                .with_header(caller::VERIFIED_ISSUER_TRUST_HEADER, "single")
+        };
+        let r = run(verified(staff));
         assert_eq!((r.status(), body(&r)), (201, "created by u1"));
-        let r =
-            run(Request::new("POST", "/orders").with_header(caller::VERIFIED_CLAIMS_HEADER, user));
+        assert_eq!(run(verified(user)).status(), 403);
+        // Under multi-issuer trust a bare role(staff) is ambiguous: denied (the default policy
+        // names no role issuers).
+        let r = run(Request::new("POST", "/orders")
+            .with_header(caller::VERIFIED_CLAIMS_HEADER, staff)
+            .with_header(caller::VERIFIED_ISSUER_TRUST_HEADER, "multi"));
         assert_eq!(r.status(), 403);
         // An unknown criterion fails closed, even for a verified caller.
         let r =

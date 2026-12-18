@@ -8,11 +8,13 @@ import {
   STREAM_PRINCIPAL_HEADER,
   streamPrincipal,
   VERIFIED_CLAIMS_HEADER,
+  VERIFIED_ISSUER_TRUST_HEADER,
 } from "../src/caller.js";
 import { host } from "./stubs/host.js";
 import { asyncPrincipal, targetContext } from "../src/lanes.js";
 
-const caller = (claims: Record<string, unknown>) => new Caller(claims, "http");
+// An HTTP caller under single-issuer trust (what the host stamps for a one-issuer verifier).
+const caller = (claims: Record<string, unknown>) => new Caller(claims, "http", "single");
 
 test("criteria parse, and anything malformed is undefined (a denial)", () => {
   expect(parseCriterion("public")).toEqual({ kind: "public" });
@@ -41,6 +43,41 @@ test("the default policy denies what it does not know (fail closed)", () => {
   const custom = new DefaultPolicy({ roleClaim: "groups" });
   expect(decide(custom, caller({ groups: ["staff"] }), "role(staff)")).toBe("allow");
   expect(decide(custom, staff, "role(staff)")).toBe("deny");
+});
+
+test("roles are honoured only from an unambiguous issuer (parity with the Rust SDK)", () => {
+  const claims = (iss: string) => ({ sub: "u", iss, role: "admin" });
+  const ours = new Caller(claims("https://idp.acme.test"), "http");
+  const theirs = new Caller(claims("https://evil.my.vendor.test"), "http");
+  expect(ours.issuerTrust, "unknown => multi").toBe("multi");
+  const p = new DefaultPolicy();
+  expect(decide(p, ours, "role(admin)")).toBe("deny");
+  expect(decide(p, theirs, "role(admin)")).toBe("deny");
+  expect(decide(p, theirs, "authenticated")).toBe("allow");
+  expect(decide(p, new Caller(claims("https://idp.acme.test"), "http", "single"), "role(admin)")).toBe("allow");
+
+  const pinned = new DefaultPolicy({ roleIssuers: ["https://idp.acme.test"] });
+  expect(decide(pinned, ours, "role(admin)")).toBe("allow");
+  expect(decide(pinned, theirs, "role(admin)")).toBe("deny");
+  // Pinned issuers apply even under single trust, and a principal with no `iss` never matches.
+  expect(decide(pinned, new Caller(claims("https://evil.my.vendor.test"), "http", "single"), "role(admin)")).toBe("deny");
+  const sealed = new Caller({ role: "admin" }, "async");
+  expect(decide(p, sealed, "role(admin)")).toBe("allow");
+  expect(decide(pinned, sealed, "role(admin)")).toBe("deny");
+  expect(decide(pinned, ours, "role(staff)")).toBe("deny");
+});
+
+test("the issuer trust is read from the host header", () => {
+  const claims = '{"sub":"u","role":"admin"}';
+  const mk = (...trust: string[]) => {
+    const h = new Headers({ [VERIFIED_CLAIMS_HEADER]: claims });
+    for (const t of trust) h.append(VERIFIED_ISSUER_TRUST_HEADER, t);
+    return httpCaller({ headers: h }) as Caller;
+  };
+  expect(mk().issuerTrust).toBe("multi");
+  expect(mk("single").issuerTrust).toBe("single");
+  expect(mk("multi").issuerTrust).toBe("multi");
+  expect(mk("single", "single").issuerTrust, "repeated: not host-written").toBe("multi");
 });
 
 test("a policy that throws or answers anything but 'allow' denies", () => {

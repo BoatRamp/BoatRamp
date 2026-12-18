@@ -157,6 +157,23 @@ fn pay(ctx: Ctx, req: Request) -> Result<Response> {
 both before the handler runs. Any criterion the policy does not understand is
 denied. Without the SDK, read the header yourself and parse it as JSON.
 
+A role is only as trustworthy as the issuer that minted it. Beside the claims the
+host sets `x-boatramp-verified-issuer-trust`: `single` when the route's
+`verify_caller` trusts exactly one issuer, `multi` when its `issuer_trust` admits
+several (an allow-list of more than one, or a suffix family) — any of which could
+mint `"role": "staff"`. The SDKs' default policy honours `role(x)` only under
+`single`. Under multi-issuer trust, name the issuers your roles come from, and
+`role(x)` then matches only a token whose verified `iss` is one of them:
+
+```rust
+static POLICY: DefaultPolicy = DefaultPolicy::new().role_issuers(&["https://idp.example.com"]);
+boatramp_sdk::register_policy!(POLICY);
+```
+
+```ts
+setPolicy(new DefaultPolicy({ roleIssuers: ["https://idp.example.com"] }));
+```
+
 The other lanes carry the caller differently: a consumer on the async lane reads
 the host-sealed principal (`tenancy.current-principal()`, SDK
 `caller::async_principal()`), and a stream authorizer receives

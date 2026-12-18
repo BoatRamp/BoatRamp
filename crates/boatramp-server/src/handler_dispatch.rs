@@ -19,6 +19,29 @@ use super::*;
 #[cfg(feature = "handlers")]
 pub(crate) const VERIFIED_CLAIMS_HEADER: &str = "x-boatramp-verified-claims";
 
+/// The host-set companion of [`VERIFIED_CLAIMS_HEADER`]: how many issuers the route's verifier
+/// trusts — `single` (one exact issuer, so every role claim was minted by THE app IdP) or `multi`
+/// (`issuer_trust` admits several issuers / a suffix family, so a role claim is only as trustworthy
+/// as the issuer that minted it). The handler SDKs' default policy honours a bare `role(x)` only
+/// under `single`, and otherwise requires the app to name the issuers it takes roles from. Same
+/// sole-writer discipline: stripped wherever the claims header is, set only beside it.
+#[cfg(feature = "handlers")]
+pub(crate) const VERIFIED_ISSUER_TRUST_HEADER: &str = "x-boatramp-verified-issuer-trust";
+
+/// Strip both host-written verified-caller headers (the sole-writer invariant).
+#[cfg(feature = "handlers")]
+pub(crate) fn strip_verified_caller_headers(headers: &mut HeaderMap) {
+    headers.remove(VERIFIED_CLAIMS_HEADER);
+    headers.remove(VERIFIED_ISSUER_TRUST_HEADER);
+}
+
+/// Whether `name` is one of the host-written verified-caller headers.
+#[cfg(feature = "handlers")]
+pub(crate) fn is_verified_caller_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(VERIFIED_CLAIMS_HEADER)
+        || name.eq_ignore_ascii_case(VERIFIED_ISSUER_TRUST_HEADER)
+}
+
 /// Dispatch a matched handler: load its component blob, build the site's
 /// granted bindings, run it on the engine, and adapt the response back to axum.
 #[cfg(feature = "handlers")]
@@ -67,7 +90,7 @@ pub(super) async fn dispatch_handler(
     // `verify_caller` path below sets it only after FULL verification); removing it unconditionally
     // here — for every handler, opting in or not — guarantees a plain handler that does NOT opt in
     // can never be handed a forged caller identity, and that the opt-in set below always wins.
-    request.headers_mut().remove(VERIFIED_CLAIMS_HEADER);
+    strip_verified_caller_headers(request.headers_mut());
     // The guest sees the *site-relative* path via a well-formed absolute URI
     // (wasi:http needs scheme + authority); the public `/_sites/<site>/…` prefix
     // and host routing are the server's concern, not the handler's.
@@ -1819,7 +1842,7 @@ async fn verify_and_forward_caller(
     request: &mut Request,
 ) -> Result<(), Response> {
     // Never trust a client-supplied value, even though dispatch entry already stripped it.
-    request.headers_mut().remove(VERIFIED_CLAIMS_HEADER);
+    strip_verified_caller_headers(request.headers_mut());
     let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -1870,7 +1893,22 @@ async fn verify_and_forward_caller(
     request
         .headers_mut()
         .insert(HeaderName::from_static(VERIFIED_CLAIMS_HEADER), value);
+    request.headers_mut().insert(
+        HeaderName::from_static(VERIFIED_ISSUER_TRUST_HEADER),
+        HeaderValue::from_static(issuer_trust_mode(cfg)),
+    );
     Ok(())
+}
+
+/// `single` when the verifier trusts exactly one issuer (the legacy single `issuer`, or an
+/// `issuer_trust` allow-list of one with no suffix family), else `multi`.
+#[cfg(all(feature = "handlers", feature = "oidc"))]
+fn issuer_trust_mode(cfg: &boatramp_core::config::HandlerGraphqlTokenClaims) -> &'static str {
+    match cfg.issuer_trust.as_ref() {
+        None => "single",
+        Some(t) if t.suffix.is_none() && t.allow.len() <= 1 => "single",
+        Some(_) => "multi",
+    }
 }
 
 /// Without the `oidc` feature there is no bearer verifier, so a declared `verify_caller` fails CLOSED
@@ -5557,6 +5595,7 @@ mod verify_caller_tests {
         }
         if let Some(s) = spoof {
             b = b.header(VERIFIED_CLAIMS_HEADER, s);
+            b = b.header(VERIFIED_ISSUER_TRUST_HEADER, "single");
         }
         b.body(axum::body::Body::empty()).unwrap()
     }
@@ -5601,7 +5640,41 @@ mod verify_caller_tests {
             request.headers().get(header::AUTHORIZATION).is_some(),
             "the Authorization header is preserved"
         );
+        // A single-issuer verifier says so (the SDK's bare `role(x)` relies on it).
+        assert_eq!(
+            request
+                .headers()
+                .get(VERIFIED_ISSUER_TRUST_HEADER)
+                .map(HeaderValue::as_bytes),
+            Some(&b"single"[..])
+        );
         println!("VERIFY-CALLER HOST-SEAM OK");
+    }
+
+    #[test]
+    fn the_issuer_trust_mode_is_multi_only_when_several_issuers_are_trusted() {
+        use boatramp_core::config::IssuerTrust;
+        let one = |allow: &[&str], suffix: Option<&str>| HandlerGraphqlTokenClaims {
+            issuer_trust: Some(IssuerTrust {
+                allow: allow.iter().map(|s| (*s).to_string()).collect(),
+                suffix: suffix.map(str::to_string),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            issuer_trust_mode(&HandlerGraphqlTokenClaims::default()),
+            "single"
+        );
+        assert_eq!(issuer_trust_mode(&one(&["https://a.test"], None)), "single");
+        assert_eq!(
+            issuer_trust_mode(&one(&["https://a.test", "https://b.test"], None)),
+            "multi"
+        );
+        assert_eq!(issuer_trust_mode(&one(&[], Some(".x.test"))), "multi");
+        assert_eq!(
+            issuer_trust_mode(&one(&["https://a.test"], Some(".x.test"))),
+            "multi"
+        );
     }
 
     #[tokio::test]
@@ -5643,6 +5716,13 @@ mod verify_caller_tests {
             assert!(
                 request.headers().get(VERIFIED_CLAIMS_HEADER).is_none(),
                 "{label}: no verified-claims header is forwarded (client spoof stripped, none set)"
+            );
+            assert!(
+                request
+                    .headers()
+                    .get(VERIFIED_ISSUER_TRUST_HEADER)
+                    .is_none(),
+                "{label}: no issuer-trust header survives (client spoof stripped, none set)"
             );
         }
     }

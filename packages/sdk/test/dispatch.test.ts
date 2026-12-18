@@ -9,15 +9,18 @@ import {
   resetRegistry,
   setPolicy,
 } from "../src/app.js";
-import { VERIFIED_CLAIMS_HEADER } from "../src/caller.js";
+import { VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER } from "../src/caller.js";
 import { HttpError } from "../src/error.js";
 
 afterEach(() => resetRegistry());
 
-const req = (method: string, path: string, claims?: object) =>
+// A verified caller as the host forwards it for a single-issuer verifier (`trust` overrides).
+const req = (method: string, path: string, claims?: object, trust = "single") =>
   new Request(`http://site${path}`, {
     method,
-    headers: claims ? { [VERIFIED_CLAIMS_HEADER]: JSON.stringify(claims) } : {},
+    headers: claims
+      ? { [VERIFIED_CLAIMS_HEADER]: JSON.stringify(claims), [VERIFIED_ISSUER_TRUST_HEADER]: trust }
+      : {},
   });
 
 describe("routing", () => {
@@ -75,6 +78,8 @@ describe("the prologue runs before the handler body", () => {
     expect((await dispatch(req("GET", "/staff", { role: "user" }))).status).toBe(403);
     expect(ran).toBe(0);
     expect((await dispatch(req("GET", "/staff", { role: "staff" }))).status).toBe(200);
+    // Under multi-issuer trust a bare role(staff) is ambiguous: denied by the default policy.
+    expect((await dispatch(req("GET", "/staff", { role: "staff" }, "multi"))).status).toBe(403);
   });
 
   test("an unknown criterion fails closed under the default policy", async () => {

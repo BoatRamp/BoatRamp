@@ -41,7 +41,9 @@ export const pay = handler(
   component's `wasi:http/incoming-handler` with web-standard `Request`/`Response`, routes with
   boatramp's own globs (most specific wins, `404`/`405` + `allow`), and runs the prologue before
   the handler body: `caller: "required"` without a host-verified caller is `401`; `authorize` is
-  decided by the `Policy` (`public`, `authenticated`, `role(x)`; anything else fails closed) —
+  decided by the `Policy` (`public`, `authenticated`, `role(x)` — honoured only from an
+  unambiguous issuer: single-issuer trust, or `new DefaultPolicy({ roleIssuers })`; anything else
+  fails closed) —
   `401`/`403`. A thrown `HttpError` is its status; anything else a sanitized `500`.
 - **Caller** — `ctx.caller` is read from `x-boatramp-verified-claims`, which only the host writes
   (declare `verify_caller` on the route). `setPolicy` installs a custom policy;

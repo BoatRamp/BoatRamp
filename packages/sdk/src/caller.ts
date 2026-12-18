@@ -19,6 +19,18 @@
 // claim it is configured with). ANY OTHER CRITERION IS DENIED (fail closed), and so is a malformed
 // one; a custom policy is installed with `setPolicy`.
 //
+// Roles are issuer-bound (parity with the Rust SDK). A role claim is only as trustworthy as the
+// issuer that minted it: when the route's verifier trusts several issuers (the host's multi-issuer
+// `issuer_trust` — an allow-list of more than one, or a suffix family), each of them can mint
+// `"role": "admin"`. So `DefaultPolicy` honours `role(x)` only from an unambiguous issuer:
+//   - single-issuer trust (the host stamps `x-boatramp-verified-issuer-trust: single`): the role
+//     claim decides, as usual;
+//   - otherwise (multi-issuer, a stream principal, or a host that did not say): `role(x)` is DENIED
+//     unless the policy names the issuers it takes roles from (`roleIssuers`) and the caller's
+//     verified `iss` is one of them (exact match).
+// With `roleIssuers` set, it applies on every lane whatever the trust mode (an async principal,
+// which carries no `iss`, then never matches). `public` / `authenticated` are issuer-independent.
+//
 // In-guest verification is opt-in: an app that verifies its own tokens implements `Authenticator`
 // and calls `ctx.authenticate(auth, req)`; the result applies to that request only.
 
@@ -28,8 +40,21 @@ export const VERIFIED_CLAIMS_HEADER = "x-boatramp-verified-claims";
 /** The header the host passes a stream authorizer's verified principal in. */
 export const STREAM_PRINCIPAL_HEADER = "x-boatramp-stream-principal";
 
+/**
+ * The host-set companion of `VERIFIED_CLAIMS_HEADER`: `single` when the route's verifier trusts
+ * exactly one issuer, `multi` when it trusts several.
+ */
+export const VERIFIED_ISSUER_TRUST_HEADER = "x-boatramp-verified-issuer-trust";
+
 /** Where a `Caller` came from. */
 export type Lane = "http" | "stream" | "async" | "guest";
+
+/**
+ * How many issuers could have minted a caller's token: `single` (the host said so, the app verified
+ * it itself, or the host sealed the async principal) or `multi` (several, or unknown — roles then
+ * need `DefaultPolicy`'s `roleIssuers`).
+ */
+export type IssuerTrust = "single" | "multi";
 
 /** A JSON object of verified claims. */
 export type Claims = Readonly<Record<string, unknown>>;
@@ -38,10 +63,19 @@ export type Claims = Readonly<Record<string, unknown>>;
 export class Caller {
   readonly claims: Claims;
   readonly lane: Lane;
+  /** Defaults by lane: `guest` / `async` are `single`; `http` / `stream` are `multi` unless the host said `single`. */
+  readonly issuerTrust: IssuerTrust;
 
-  constructor(claims: Record<string, unknown>, lane: Lane) {
+  constructor(claims: Record<string, unknown>, lane: Lane, issuerTrust?: IssuerTrust) {
     this.claims = Object.freeze({ ...claims });
     this.lane = lane;
+    this.issuerTrust = issuerTrust ?? (lane === "guest" || lane === "async" ? "single" : "multi");
+  }
+
+  /** The verified `iss` claim. */
+  get issuer(): string | undefined {
+    const s = this.claims.iss;
+    return typeof s === "string" ? s : undefined;
   }
 
   /** The `sub` claim. */
@@ -100,7 +134,9 @@ export interface HasHeaders {
 /** The host-verified caller of an HTTP request (`x-boatramp-verified-claims`), if any. */
 export function httpCaller(req: HasHeaders): Caller | undefined {
   const claims = claimsFrom(req.headers.get(VERIFIED_CLAIMS_HEADER));
-  return claims && new Caller(claims, "http");
+  // A repeated header reads as "single, single" — never the host's one value — so it is `multi`.
+  const trust: IssuerTrust = req.headers.get(VERIFIED_ISSUER_TRUST_HEADER) === "single" ? "single" : "multi";
+  return claims && new Caller(claims, "http", trust);
 }
 
 /**
@@ -164,13 +200,28 @@ export interface Policy {
   decide(caller: Caller | undefined, criterion: Criterion): Decision;
 }
 
-/** The built-in policy: `public`, `authenticated`, `role(x)`. Everything else is denied. */
+/**
+ * The built-in policy: `public`, `authenticated`, `role(x)`. Everything else is denied. A role is
+ * honoured only from an unambiguous issuer (see "Roles are issuer-bound" above).
+ */
 export class DefaultPolicy implements Policy {
   readonly #roleClaim: string | undefined;
+  readonly #roleIssuers: readonly string[];
 
-  /** Roles from `role` / `roles`, or from `roleClaim` when given. */
-  constructor(opts: { roleClaim?: string } = {}) {
+  /**
+   * Roles from `role` / `roles`, or from `roleClaim` when given. `roleIssuers`: honour roles only
+   * from these issuers (exact `iss` match), on every lane — required for `role(x)` to ever match
+   * when the route trusts several issuers.
+   */
+  constructor(opts: { roleClaim?: string; roleIssuers?: readonly string[] } = {}) {
     this.#roleClaim = opts.roleClaim;
+    this.#roleIssuers = Object.freeze([...(opts.roleIssuers ?? [])]);
+  }
+
+  #roleIssuerOk(caller: Caller): boolean {
+    if (this.#roleIssuers.length === 0) return caller.issuerTrust === "single";
+    const iss = caller.issuer;
+    return iss !== undefined && this.#roleIssuers.includes(iss);
   }
 
   decide(caller: Caller | undefined, c: Criterion): Decision {
@@ -185,6 +236,7 @@ export class DefaultPolicy implements Policy {
       case "role":
         allow =
           caller !== undefined &&
+          this.#roleIssuerOk(caller) &&
           (this.#roleClaim === undefined
             ? caller.hasRole(c.role)
             : caller.hasRoleIn(this.#roleClaim, c.role));

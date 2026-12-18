@@ -45,12 +45,14 @@ export {
   DefaultPolicy,
   decide,
   httpCaller,
+  type IssuerTrust,
   type Lane,
   parseCriterion,
   type Policy,
   STREAM_PRINCIPAL_HEADER,
   streamPrincipal,
   VERIFIED_CLAIMS_HEADER,
+  VERIFIED_ISSUER_TRUST_HEADER,
 } from "./caller.js";
 export { HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
 export { Row, Rows } from "./rows.js";

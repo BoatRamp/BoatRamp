@@ -32,7 +32,9 @@ fn pay(_ctx: Ctx, req: Request) -> Result<Response> { /* … */ }
   component); the SDK owns the `wasi:http` export, routes with boatramp's route globs, and runs
   the caller/authorization prologue before the handler body.
 - **Caller identity is verified by the host** (`verify_caller` on the route); `Ctx::caller()`
-  reads it, and a `Policy` decides `authorize` criteria (unknown criteria fail closed).
+  reads it, and a `Policy` decides `authorize` criteria (unknown criteria fail closed; a
+  `role(x)` counts only from an unambiguous issuer — single-issuer trust, or
+  `DefaultPolicy::role_issuers`).
 - **`orm`**: an untyped and a typed (`#[derive(Table)]`) query builder lowered to the host's
   arena; **`sql`**: raw SQL with `params![…]`; rows decode by column name (`#[derive(FromRow)]`,
   jiff for time values).

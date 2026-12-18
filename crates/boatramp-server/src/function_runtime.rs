@@ -1818,9 +1818,7 @@ fn prepare_invoke_request(mut request: Request) -> Request {
     // true platform-wide (external `/api/functions/<name>/invoke` AND every internal invoke, since
     // the internal path funnels through here too). The invoke lane never SETS the trusted value, so
     // this is strip-only (unlike the dispatch lane, which verifies and sets it).
-    request
-        .headers_mut()
-        .remove(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER);
+    crate::handler_dispatch::strip_verified_caller_headers(request.headers_mut());
     request
 }
 
@@ -2172,7 +2170,7 @@ fn build_internal_request(request: boatramp_handlers::InvokeRequest) -> Result<R
         // set, never the guest's — drop any guest-supplied one so it can't spoof the caller identity
         // (defense-in-depth with `prepare_invoke_request`'s strip; the sole-writer invariant).
         if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case(crate::handler_dispatch::VERIFIED_CLAIMS_HEADER)
+            || crate::handler_dispatch::is_verified_caller_header(name)
         {
             continue;
         }
@@ -4645,6 +4643,7 @@ mod verify_caller_invoke_strip_tests {
     use super::*;
 
     const VC: &str = crate::handler_dispatch::VERIFIED_CLAIMS_HEADER;
+    const VT: &str = crate::handler_dispatch::VERIFIED_ISSUER_TRUST_HEADER;
 
     #[test]
     fn prepare_invoke_request_strips_a_client_supplied_verified_claims_header() {
@@ -4652,6 +4651,7 @@ mod verify_caller_invoke_strip_tests {
             .method("POST")
             .uri("/api/functions/f/invoke")
             .header(VC, r#"{"sub":"attacker"}"#)
+            .header(VT, "single")
             .header(header::AUTHORIZATION, "Bearer app-token")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -4659,6 +4659,10 @@ mod verify_caller_invoke_strip_tests {
         assert!(
             prepared.headers().get(VC).is_none(),
             "a client-supplied verified-claims header must be stripped on the invoke path"
+        );
+        assert!(
+            prepared.headers().get(VT).is_none(),
+            "a client-supplied issuer-trust header must be stripped on the invoke path"
         );
         // The raw bearer is untouched (the function still verifies it itself if it wants to).
         assert!(prepared.headers().get(header::AUTHORIZATION).is_some());
@@ -4671,6 +4675,7 @@ mod verify_caller_invoke_strip_tests {
             path: "/x".to_string(),
             headers: vec![
                 (VC.to_string(), br#"{"sub":"attacker"}"#.to_vec()),
+                (VT.to_string(), b"single".to_vec()),
                 ("authorization".to_string(), b"Bearer app-token".to_vec()),
             ],
             body: Vec::new(),
@@ -4679,6 +4684,10 @@ mod verify_caller_invoke_strip_tests {
         assert!(
             request.headers().get(VC).is_none(),
             "a guest-supplied verified-claims header must be dropped building the internal request"
+        );
+        assert!(
+            request.headers().get(VT).is_none(),
+            "a guest-supplied issuer-trust header must be dropped building the internal request"
         );
         assert!(
             request.headers().get(header::AUTHORIZATION).is_some(),
