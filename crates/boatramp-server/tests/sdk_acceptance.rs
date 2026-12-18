@@ -402,12 +402,34 @@ async fn site_alias_rechecks_requires() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
     assert!(text.contains(UNMET), "{text}");
+    // A deploy this site never ran may be another project's (manifests are global): the refusal
+    // names the unmet tokens but none of its routes.
+    assert!(!text.contains("route"), "no route labels leak: {text}");
     assert_eq!(
         h.deploy
             .get_alias(ProjectRef::DEFAULT, "s", "preview")
             .await
             .unwrap(),
         None
+    );
+    // Once the site has run that deploy (its history), the refusal is the detailed one.
+    h.deploy
+        .activate(ProjectRef::DEFAULT, "s", &id)
+        .await
+        .unwrap();
+    let (status, text) = send(
+        &h.app,
+        request(
+            "PUT",
+            "/api/sites/s/aliases/preview",
+            Body::from(serde_json::json!({ "id": id }).to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(
+        text.contains("route \"/**\"") && text.contains(UNMET),
+        "{text}"
     );
     let ok = stage_site(
         &h.deploy,

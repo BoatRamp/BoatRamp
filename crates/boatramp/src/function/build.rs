@@ -117,8 +117,9 @@ pub(super) fn rust_artifact(
 
 /// Componentize a JS function project → the produced component path. A project that depends on
 /// `@boatramp/sdk` goes through the SDK's build pipeline ([`js::build_sdk`]); a raw template
-/// project (no SDK) is componentized directly with `jco` fetched via `npx` (version-pinned), so
-/// only Node is required. `$BOATRAMP_JCO_WIZER_BIN` (when set) overrides the wizer binary jco
+/// project (no SDK) is componentized directly with its own lockfile-pinned
+/// `node_modules/.bin/jco`, else (with a warning) `jco` fetched via `npx` (version-pinned) — see
+/// [`raw_jco_command`]. `$BOATRAMP_JCO_WIZER_BIN` (when set) overrides the wizer binary jco
 /// runs in both paths — see [`WIZER_BIN_ENV`].
 async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     if js::uses_sdk(dir) {
@@ -129,29 +130,17 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
         .and_then(|n| n.to_str())
         .unwrap_or("function");
     let out = format!("{name}.wasm");
-    // `-p jco -p componentize-js` installs both pinned packages into one npx env, so jco resolves
-    // the pinned componentize-js. `-d stdio` drops StarlingMonkey's `wasi:filesystem` + stdin/
-    // stdout imports (the host's interface policy refuses `wasi:filesystem`; stderr stays, so
-    // `console.error` still reaches the node log) — SPIKES.md (b).
-    let mut cmd = tokio::process::Command::new("npx");
-    cmd.args([
-        "--yes",
-        "-p",
-        &format!("@bytecodealliance/jco@{JCO_VERSION}"),
-        "-p",
-        &format!("@bytecodealliance/componentize-js@{COMPONENTIZE_JS_VERSION}"),
-        "jco",
-        "componentize",
-        "handler.js",
-        "--wit",
-        "wit",
-        "-n",
-        "wasi:http/proxy",
-        "-d",
-        "stdio",
-        "-o",
-        &out,
-    ]);
+    let (program, args) = raw_jco_command(dir, &out);
+    if program == std::path::Path::new("npx") {
+        tracing::warn!(
+            "{} has no node_modules/.bin/jco (run `npm install` — the template pins jco \
+             {JCO_VERSION} as a devDependency, locked by package-lock.json); falling back to \
+             `npx --yes`, which resolves the pinned version without a lockfile",
+            dir.display()
+        );
+    }
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args);
     if let Some(wizer) = std::env::var_os(WIZER_BIN_ENV).filter(|v| !v.is_empty()) {
         cmd.arg("--wizer-bin").arg(wizer);
     }
@@ -164,6 +153,43 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
         return Err(FunctionError::NoComponent);
     }
     Ok(component)
+}
+
+/// The command componentizing a raw (non-SDK) JS project: the project's own lockfile-pinned
+/// `node_modules/.bin/jco` (the template's devDependency) when installed, else `npx --yes` with the
+/// pinned jco + componentize-js (`-p jco -p componentize-js` installs both into one npx env so jco
+/// resolves the pinned componentize-js — but with no lockfile for their dependencies). `-d stdio`
+/// drops StarlingMonkey's `wasi:filesystem` + stdin/stdout imports (the host's interface policy
+/// refuses `wasi:filesystem`; stderr stays, so `console.error` still reaches the node log) —
+/// SPIKES.md (b).
+fn raw_jco_command(dir: &std::path::Path, out: &str) -> (std::path::PathBuf, Vec<String>) {
+    let componentize = [
+        "componentize",
+        "handler.js",
+        "--wit",
+        "wit",
+        "-n",
+        "wasi:http/proxy",
+        "-d",
+        "stdio",
+        "-o",
+        out,
+    ]
+    .map(String::from);
+    let local = dir.join("node_modules").join(".bin").join("jco");
+    if local.is_file() {
+        return (local, componentize.to_vec());
+    }
+    let mut args = vec![
+        "--yes".to_string(),
+        "-p".to_string(),
+        format!("@bytecodealliance/jco@{JCO_VERSION}"),
+        "-p".to_string(),
+        format!("@bytecodealliance/componentize-js@{COMPONENTIZE_JS_VERSION}"),
+        "jco".to_string(),
+    ];
+    args.extend(componentize);
+    (std::path::PathBuf::from("npx"), args)
 }
 
 /// Componentize a Python function project with `componentize-py` → the produced
@@ -273,7 +299,32 @@ pub(super) async fn locate_rust_component(dir: &std::path::Path) -> Result<std::
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV, rust_artifact, stdout_only};
+    use super::{
+        COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV, raw_jco_command, rust_artifact,
+        stdout_only,
+    };
+
+    /// A raw JS build prefers the project's lockfile-pinned `node_modules/.bin/jco` and only
+    /// falls back to `npx --yes` (pinned versions, no lockfile) when it is not installed.
+    #[test]
+    fn a_raw_js_build_prefers_the_projects_own_jco() {
+        let dir = std::env::temp_dir().join(format!("br-raw-jco-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, args) = raw_jco_command(&dir, "f.wasm");
+        assert_eq!(program, std::path::PathBuf::from("npx"));
+        assert_eq!(args[0], "--yes");
+        assert!(args.contains(&format!("@bytecodealliance/jco@{JCO_VERSION}")));
+        assert!(args.ends_with(&["-d".into(), "stdio".into(), "-o".into(), "f.wasm".into()]));
+        let bin = dir.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("jco"), "#!/bin/sh\n").unwrap();
+        let (program, args) = raw_jco_command(&dir, "f.wasm");
+        assert_eq!(program, bin.join("jco"));
+        assert_eq!(args[0], "componentize");
+        assert!(!args.iter().any(|a| a == "--yes"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Only stdout is captured: stderr (where cargo writes a failing build's errors) is passed
     /// through to the user, not swallowed into the captured output.

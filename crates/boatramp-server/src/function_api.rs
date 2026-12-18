@@ -665,6 +665,30 @@ pub(crate) async fn site_manifest_requires(
     Ok(())
 }
 
+/// The unmet `requires` tokens over every route handler and consumer of a site deploy, with no
+/// route / topic labels — what a refusal may tell a caller who does not own the deploy (manifests
+/// are content-addressed and global, so an alias can name another project's deploy id). `Err`
+/// when a component's manifest cannot be read.
+#[cfg(feature = "handlers")]
+pub(crate) async fn site_manifest_unmet_tokens(
+    deploy: &DeployStore,
+    manifest: &boatramp_core::deploy::Manifest,
+) -> Result<Vec<String>, crate::manifest_scan::ManifestScanError> {
+    let mut unmet = std::collections::BTreeSet::new();
+    let components = manifest
+        .config
+        .handlers
+        .iter()
+        .map(|h| &h.component)
+        .chain(manifest.config.consumers.iter().map(|c| &c.component));
+    for component in components {
+        if let Some(entry) = manifest.files.get(component) {
+            unmet.extend(blob_unmet_requires(deploy, &entry.hash).await?);
+        }
+    }
+    Ok(unmet.into_iter().collect())
+}
+
 /// The `requires` admission of a top-level function `version` (its component `hash`): `None` to
 /// proceed, or the refusal response — 422 naming the unmet tokens (or an unreadable manifest), the
 /// store's error otherwise. Only a wasm component carries a function-manifest; a microvm/container
@@ -694,7 +718,7 @@ async fn refuse_unmet_requires(
                 .into_response(),
         ),
         Err(ManifestScanError::Store(err)) => Some(deploy_error_response(err)),
-        Err(err @ ManifestScanError::TooLarge) => Some(
+        Err(err @ (ManifestScanError::TooLarge | ManifestScanError::TooDeep)) => Some(
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("function {name:?}: {err}\n"),

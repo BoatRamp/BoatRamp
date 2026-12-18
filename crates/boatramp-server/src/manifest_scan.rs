@@ -26,6 +26,12 @@ pub(crate) const MANIFEST_SECTION: &str = "boatramp:function-manifest";
 /// bounding what a crafted blob can make the admission buffer.
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1 << 20;
 
+/// The deepest nesting of embedded binaries (component → core module / component → …) a scan
+/// follows. An SDK component nests two or three levels; deeper is refused
+/// ([`ManifestScanError::TooDeep`]) rather than tracked — a crafted blob could otherwise make the
+/// scanner keep one frame per few bytes of input.
+pub(crate) const MAX_NESTING_DEPTH: usize = 32;
+
 /// The header of every wasm binary (`\0asm`) — the first 4 of its 8 preamble bytes.
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
@@ -34,6 +40,8 @@ const WASM_MAGIC: &[u8; 4] = b"\0asm";
 pub(crate) enum ManifestScanError {
     /// The manifest sections exceed [`MAX_MANIFEST_BYTES`].
     TooLarge,
+    /// The binary nests embedded components / modules deeper than [`MAX_NESTING_DEPTH`].
+    TooDeep,
     /// The blob could not be read from the store.
     Store(boatramp_core::DeployError),
 }
@@ -45,6 +53,11 @@ impl fmt::Display for ManifestScanError {
                 f,
                 "the component's {MANIFEST_SECTION} section exceeds {MAX_MANIFEST_BYTES} bytes, so \
                  its `requires` cannot be checked; rebuild it with `boatramp function build`"
+            ),
+            Self::TooDeep => write!(
+                f,
+                "the component nests embedded components/modules deeper than {MAX_NESTING_DEPTH} \
+                 levels, so its {MANIFEST_SECTION} cannot be read"
             ),
             Self::Store(err) => write!(f, "reading the component blob failed: {err}"),
         }
@@ -113,7 +126,8 @@ impl ManifestScanner {
         }
     }
 
-    /// Consume the next `data` bytes of the binary. `Err` only for [`ManifestScanError::TooLarge`].
+    /// Consume the next `data` bytes of the binary. `Err` only for [`ManifestScanError::TooLarge`] /
+    /// [`ManifestScanError::TooDeep`].
     pub(crate) fn feed(&mut self, mut data: &[u8]) -> Result<(), ManifestScanError> {
         loop {
             self.settle();
@@ -209,6 +223,8 @@ impl ManifestScanner {
                     1 | 4 if nested => {
                         if len < 8 {
                             State::Malformed
+                        } else if self.frames.len() > MAX_NESTING_DEPTH {
+                            return Err(ManifestScanError::TooDeep);
                         } else {
                             self.frames.push(Frame {
                                 end: Some(end),
@@ -411,6 +427,35 @@ mod tests {
         // Exactly at the cap is fine.
         let at = component(&vec![b' '; MAX_MANIFEST_BYTES], 16);
         assert_eq!(manifest_sections(&at)[0].len(), MAX_MANIFEST_BYTES);
+    }
+
+    /// Nesting is capped: a component nested past [`MAX_NESTING_DEPTH`] levels is an error, and the
+    /// scanner never holds more than that many frames; at the cap the manifest is still found.
+    #[test]
+    fn nesting_deeper_than_the_cap_is_refused() {
+        let nest = |depth: usize| {
+            let mut inner = MODULE.to_vec();
+            inner.extend(custom(MANIFEST_SECTION, b"{}"));
+            for _ in 0..depth {
+                let mut c = COMPONENT.to_vec();
+                c.extend(section(4, &inner));
+                inner = c;
+            }
+            inner
+        };
+        // `depth` wrapping components + the module = depth + 1 frames.
+        assert_eq!(
+            manifest_sections(&nest(MAX_NESTING_DEPTH)),
+            vec![b"{}".to_vec()]
+        );
+        let mut s = ManifestScanner::new();
+        let err = nest(MAX_NESTING_DEPTH + 1)
+            .chunks(7)
+            .try_for_each(|c| s.feed(c))
+            .expect_err("past the cap");
+        assert!(matches!(err, ManifestScanError::TooDeep), "{err}");
+        assert!(s.frames.len() <= MAX_NESTING_DEPTH + 1);
+        assert!(manifest_sections(&nest(10_000)).is_empty());
     }
 
     #[test]

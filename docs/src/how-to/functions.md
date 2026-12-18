@@ -43,8 +43,11 @@ detecting the language from the project files:
   --release --target wasm32-wasip2`. Needs the `wasm32-wasip2` target (`rustup
   target add wasm32-wasip2`, or the project's `nix develop` shell).
 - **`--lang js`** — a JavaScript component built with
-  [`jco componentize`](https://github.com/bytecodealliance/jco) (fetched
-  version-pinned via `npx`, so only Node is required; `nix develop` provides it).
+  [`jco componentize`](https://github.com/bytecodealliance/jco): the project's
+  own `node_modules/.bin/jco` after `npm install` (the template pins it, and
+  `package-lock.json` locks its dependencies); without it, `function build` warns
+  and fetches the pinned version via `npx`, so only Node is required (`nix
+  develop` provides it).
   On NixOS, npm's prebuilt `wizer` (which jco runs) cannot start; the Linux
   `nix develop` shell sets `BOATRAMP_JCO_WIZER_BIN` to a patched copy of the
   same pinned binary, and `function build` passes it to jco as `--wizer-bin`
