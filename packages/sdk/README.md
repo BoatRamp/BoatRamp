@@ -62,7 +62,16 @@ this package's build (`@boatramp/sdk/build`, bin `boatramp-sdk-build`): esbuild 
 **completeness check** (every `handler(...)` declared in the sources must have registered, or the
 build fails naming it) → the component's world derived from the host imports that survive
 tree-shaking → `jco componentize -d stdio` → the component's `requires` **derived from what it
-uses** and stamped, with the route table, into its `boatramp:function-manifest`.
+uses** and stamped, with the route table, into its `boatramp:function-manifest`. The completeness
+probe **runs the project's top-level module code in Node** on the build machine (trust it like a
+`build.rs`). `BOATRAMP_JCO_WIZER_BIN` (a local `wizer` for jco) is a build-machine knob; a server
+never reads it.
+
+The route table is advisory (`boatramp function routes`); enforcement is the dispatcher, which
+routes on the RAW request path (`414` over 8 KiB; `400` for a dot-segment, `%2e`-encoded or
+backslash path, or any path the URL parser would rewrite), refuses an unresolved tie between
+equally specific routes (`500`), and runs the caller/authorization prologue first. Registrations
+are frozen, and a `handler(...)` / `setPolicy` after the component starts serving throws.
 
 The package ships the exact host WIT of its boatramp release under `wit/` (+ the SDK's WASI deps
 under `sdk-wit/`) and generated typings for the `boatramp:handlers/*` module specifiers under

@@ -1,7 +1,8 @@
 // Route matching with boatramp's own glob rules — the same as the host's `[[handlers]]` `route`
 // (`boatramp_types::matcher::Pattern`) and the Rust SDK's router: `:name` one non-empty segment,
 // `*` anything within a segment, `**` anything including `/` (at most one), matched anchored with
-// longest-first backtracking. Methods follow the host's `route::method_matches`.
+// the host regex's leftmost-first (longest-first) captures, in linear work per token. Methods follow
+// the host's `route::method_matches`.
 
 type Tok =
   | { t: "lit"; c: string }
@@ -60,32 +61,87 @@ export class Pattern {
 
   /** Match `path` (anchored), returning the captures. */
   matches(path: string): Captures | undefined {
-    const p = [...path];
-    const caps: Captures = { params: {}, splat: undefined };
-    return Pattern.#go(this.#toks, 0, p, 0, caps) ? caps : undefined;
+    return this.matchCounting(path)[0];
   }
 
-  static #go(toks: Tok[], ti: number, p: string[], at: number, caps: Captures): boolean {
-    const tok = toks[ti];
-    if (tok === undefined) return at === p.length;
-    if (tok.t === "lit") return p[at] === tok.c && Pattern.#go(toks, ti + 1, p, at + 1, caps);
-    const crosses = tok.t === "splat";
-    let end = at;
-    while (end < p.length && (crosses || p[end] !== "/")) end += 1;
-    const minLen = tok.t === "param" ? 1 : 0;
-    for (let k = end; k >= at; k -= 1) {
-      if (k - at < minLen) break;
-      const trial: Captures = { params: { ...caps.params }, splat: caps.splat };
-      const text = p.slice(at, k).join("");
-      if (tok.t === "param") trial.params[tok.name] = text;
-      else if (tok.t === "splat") trial.splat = text;
-      if (Pattern.#go(toks, ti + 1, p, k, trial)) {
-        caps.params = trial.params;
-        caps.splat = trial.splat;
-        return true;
+  /**
+   * @internal `matches`, plus the number of elementary steps it took — bounded by
+   * `4 · (tokens + 1) · (chars + 1)` whatever the input (parity with the Rust SDK).
+   *
+   * The captures are the host's leftmost-first regex captures: at each variable token the LONGEST
+   * extent after which the rest of the pattern still matches. Instead of backtracking (polynomial
+   * on hostile paths), a backward pass computes, per token and position, whether the pattern's
+   * suffix can match the path's suffix (linear per token); the captures are then read off in one
+   * forward pass as index ranges and materialised once, on success.
+   */
+  matchCounting(path: string): [Captures | undefined, number] {
+    const p = [...path];
+    const n = p.length;
+    const toks = this.#toks;
+    const t = toks.length;
+    let ops = 0;
+    // segEnd[i]: the first `/` at or after i (n when none).
+    const segEnd = new Int32Array(n + 1);
+    segEnd[n] = n;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      ops += 1;
+      segEnd[i] = p[i] === "/" ? i : (segEnd[i + 1] as number);
+    }
+    // can[ti][pos]: toks[ti..] matches p[pos..].
+    const can: Uint8Array[] = [];
+    for (let ti = 0; ti <= t; ti += 1) can.push(new Uint8Array(n + 1));
+    (can[t] as Uint8Array)[n] = 1;
+    const firstTrue = new Int32Array(n + 2);
+    for (let ti = t - 1; ti >= 0; ti -= 1) {
+      const tok = toks[ti] as Tok;
+      const cur = can[ti] as Uint8Array;
+      const next = can[ti + 1] as Uint8Array;
+      if (tok.t === "lit") {
+        for (let pos = 0; pos < n; pos += 1) {
+          ops += 1;
+          cur[pos] = p[pos] === tok.c && next[pos + 1] === 1 ? 1 : 0;
+        }
+        continue;
+      }
+      // firstTrue[k]: the smallest k' >= k with next[k'] (n + 1 when none).
+      firstTrue[n + 1] = n + 1;
+      for (let k = n; k >= 0; k -= 1) {
+        ops += 1;
+        firstTrue[k] = next[k] === 1 ? k : (firstTrue[k + 1] as number);
+      }
+      const min = tok.t === "param" ? 1 : 0;
+      for (let pos = 0; pos <= n; pos += 1) {
+        ops += 1;
+        const end = tok.t === "splat" ? n : (segEnd[pos] as number);
+        cur[pos] = pos + min <= end && (firstTrue[pos + min] as number) <= end ? 1 : 0;
       }
     }
-    return false;
+    if ((can[0] as Uint8Array)[0] !== 1) return [undefined, ops];
+    // Forward pass: the longest extent at each variable token, as index ranges.
+    const caps: Captures = { params: {}, splat: undefined };
+    let pos = 0;
+    for (let ti = 0; ti < t; ti += 1) {
+      const tok = toks[ti] as Tok;
+      if (tok.t === "lit") {
+        pos += 1;
+        continue;
+      }
+      const next = can[ti + 1] as Uint8Array;
+      let k = tok.t === "splat" ? n : (segEnd[pos] as number);
+      while (next[k] !== 1) {
+        ops += 1;
+        k -= 1;
+      }
+      if (tok.t === "param") caps.params[tok.name] = p.slice(pos, k).join("");
+      else if (tok.t === "splat") caps.splat = p.slice(pos, k).join("");
+      pos = k;
+    }
+    return [caps, ops];
+  }
+
+  /** @internal The number of tokens (for the bounded-work tests). */
+  get tokenCount(): number {
+    return this.#toks.length;
   }
 
   /**
@@ -130,4 +186,23 @@ export function methodMatches(declared: readonly string[], method: string): bool
 /** Whether a method token is well-formed (`*`, or ASCII alphanumerics and `-`). */
 export function methodOk(m: string): boolean {
   return m === "*" || /^[A-Za-z0-9-]+$/.test(m);
+}
+
+/** The longest request path (UTF-8 bytes) the router matches; longer is `414` before any matching. */
+export const MAX_PATH_BYTES = 8 * 1024;
+
+/** `.` / `..`, each dot possibly percent-encoded as `%2e` / `%2E`. */
+function isDotSegment(seg: string): boolean {
+  const l = seg.toLowerCase();
+  return l === "." || l === "%2e" || l === ".." || l === ".%2e" || l === "%2e." || l === "%2e%2e";
+}
+
+/**
+ * Whether a raw request path is canonical for routing: no `.` / `..` segment — also spelled with
+ * `%2e` / `%2E` — and no backslash. The host refuses a non-canonical path to a handler route `400`
+ * before dispatch, and so does the SDK (parity: `boatramp_sdk::path_is_canonical`,
+ * `boatramp_types::route::handler_path_is_canonical`).
+ */
+export function pathIsCanonical(path: string): boolean {
+  return !path.includes("\\") && !path.split("/").some(isDotSegment);
 }

@@ -9,8 +9,11 @@
 //
 // The SDK serves the component's `wasi:http/incoming-handler` through the runtime's fetch event
 // (web-standard `Request`/`Response`); dispatch:
-//   1. match the path with boatramp's route globs (`./router.ts`), the most specific route
-//      winning; a path that matches but not for this method is `405` (with `allow`), none is `404`;
+//   1. match the RAW request path (as the host routed it, never a WHATWG-normalised one) with
+//      boatramp's route globs (`./router.ts`), the most specific route winning; a path over 8 KiB
+//      is `414`, a non-canonical one (dot segments, backslashes — or any path the URL parser would
+//      rewrite) `400`; a path that matches but not for this method is `405` (with `allow`), none
+//      is `404`, and two equally specific routes that both answer it a `500` (never a silent pick);
 //   2. the prologue, BEFORE the handler body: `caller: "required"` with no host-verified caller
 //      is `401`; `authorize: "<criterion>"` is decided by the `Policy` — denied is `401` (no
 //      caller) / `403`;
@@ -26,7 +29,15 @@ import {
   type Policy,
 } from "./caller.js";
 import { HttpError } from "./error.js";
-import { compareSpecificity, type Captures, methodMatches, methodOk, Pattern } from "./router.js";
+import {
+  type Captures,
+  compareSpecificity,
+  MAX_PATH_BYTES,
+  methodMatches,
+  methodOk,
+  Pattern,
+  pathIsCanonical,
+} from "./router.js";
 
 /** What `handler(...)` declares. */
 export interface HandlerOptions {
@@ -78,6 +89,11 @@ export interface HandlerDef {
 
 const registry: HandlerDef[] = [];
 let policy: Policy = new DefaultPolicy();
+/**
+ * Set when the component starts serving (`serve()`, or the first `dispatch` of the registry):
+ * from then on the route table is fixed — a late `handler(...)` / `http(...)` / `setPolicy` throws.
+ */
+let sealed = false;
 
 const PROBE = Symbol.for("boatramp.sdk.probe");
 
@@ -93,7 +109,12 @@ function callSite(): string | undefined {
 }
 
 function register(def: Omit<HandlerDef, "site">): HandlerDef {
-  const full: HandlerDef = { ...def, site: callSite() };
+  if (sealed) {
+    throw new Error(
+      "handler(...) / http(...) after the component started serving: declare every handler at module top level",
+    );
+  }
+  const full: HandlerDef = Object.freeze({ ...def, methods: Object.freeze([...def.methods]), site: callSite() });
   registry.push(full);
   return full;
 }
@@ -166,18 +187,20 @@ export function http(
 
 /** Install the component's `Policy` (the default understands public/authenticated/role(x)). */
 export function setPolicy(p: Policy): void {
+  if (sealed) throw new Error("setPolicy after the component started serving: call it at module top level");
   policy = p;
 }
 
-/** Every registered handler, in registration order. */
+/** Every registered handler, in registration order (a frozen snapshot). */
 export function registered(): readonly HandlerDef[] {
-  return registry;
+  return Object.freeze([...registry]);
 }
 
-/** @internal Forget every registration (tests). */
+/** @internal Forget every registration and unseal (tests). */
 export function resetRegistry(): void {
   registry.length = 0;
   policy = new DefaultPolicy();
+  sealed = false;
 }
 
 /** The per-request context a handler receives. */
@@ -219,12 +242,56 @@ export class Ctx {
     }
   }
 
-  /** Run an in-guest `Authenticator` (opt-in); its caller replaces the host's for this request. */
+  /**
+   * Run an in-guest `Authenticator` (opt-in). A credential it verifies replaces the host's caller
+   * for this request; no credential (`undefined`) keeps the host-verified caller; an invalid one
+   * (the authenticator throws) is a `401` (parity with the Rust SDK's `Ctx::authenticate`).
+   */
   async authenticate(auth: Authenticator, req: Request): Promise<Caller | undefined> {
-    const c = await auth.authenticate(req);
+    let c: Caller | undefined;
+    try {
+      c = await auth.authenticate(req);
+    } catch {
+      throw HttpError.unauthorized("invalid credential");
+    }
     if (c !== undefined) this.#caller = c;
-    return c;
+    return this.#caller;
   }
+}
+
+/** The response for a thrown `HttpError`: its status + message, or a sanitized `500` for a status
+ * outside 200–599 (parity with the Rust SDK). */
+function httpErrorResponse(e: HttpError): Response {
+  if (!Number.isInteger(e.status) || e.status < 200 || e.status > 599) {
+    logError(new Error(`HttpError with an invalid status ${String(e.status)}: ${e.message}`));
+    return plain(500, "internal error");
+  }
+  return plain(e.status, e.message);
+}
+
+/**
+ * The raw request path (no query), exactly as the URL string carries it — never re-parsed, so no
+ * dot-segment removal, backslash rewriting or percent-encoding is applied.
+ */
+export function rawPath(url: string): string {
+  const scheme = url.indexOf("://");
+  const start = scheme < 0 ? url.indexOf("/") : url.indexOf("/", scheme + 3);
+  if (start < 0) return "/";
+  let end = url.length;
+  for (const c of ["?", "#"]) {
+    const i = url.indexOf(c, start);
+    if (i >= 0 && i < end) end = i;
+  }
+  return url.slice(start, end) || "/";
+}
+
+function utf8Length(s: string): number {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0) as number;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
 }
 
 /** A plain-text response with a trailing newline (the SDK's own status replies). */
@@ -337,6 +404,7 @@ export async function dispatch(
   req: Request,
   defs: readonly HandlerDef[] = registry,
 ): Promise<Response> {
+  if (defs === registry) sealed = true;
   const catchAll = defs.filter((d) => d.catchAll);
   const routes = defs.filter((d) => !d.catchAll);
   let chosen: HandlerDef;
@@ -344,8 +412,22 @@ export async function dispatch(
   if (catchAll.length === 1 && routes.length === 0) {
     chosen = catchAll[0] as HandlerDef;
   } else if (catchAll.length === 0 && routes.length > 0) {
-    const path = new URL(req.url).pathname;
+    // Route on the RAW path the host routed — never `new URL(req.url).pathname`, which WHATWG-
+    // normalises (`..`, `%2e%2e`, `\` → `/`) and could land on a different route than the host
+    // matched. A path the parser WOULD rewrite is refused, as is any dot-segment/backslash path.
+    const path = rawPath(req.url);
+    if (utf8Length(path) > MAX_PATH_BYTES) return plain(414, "uri too long");
+    let normalised: string | undefined;
+    try {
+      normalised = new URL(req.url).pathname;
+    } catch {
+      normalised = undefined;
+    }
+    if (!pathIsCanonical(path) || normalised !== path) {
+      return plain(400, "non-canonical request path");
+    }
     let best: [HandlerDef, Captures, [number, boolean, number]] | undefined;
+    let tied = false;
     const allow: string[] = [];
     for (const d of routes) {
       const m = d.pattern?.matches(path);
@@ -355,13 +437,25 @@ export async function dispatch(
         continue;
       }
       const spec = (d.pattern as Pattern).specificity();
-      if (!best || compareSpecificity(spec, best[2]) > 0) best = [d, m, spec];
+      const cmp = best ? compareSpecificity(spec, best[2]) : 1;
+      if (cmp > 0) {
+        best = [d, m, spec];
+        tied = false;
+      } else if (cmp === 0) {
+        tied = true;
+      }
     }
     if (!best) {
       if (allow.length > 0) {
         return plain(405, "method not allowed", { allow: [...new Set(allow)].sort().join(", ") });
       }
       return plain(404, "not found");
+    }
+    if (tied) {
+      // Two equally specific routes answer this request: never pick one by registration order
+      // (the build check flags such overlaps; this is the runtime backstop).
+      console.error(`boatramp-sdk: ambiguous routes for ${req.method} ${path}`);
+      return plain(500, "internal error");
     }
     [chosen, caps] = best;
   } else if (defs.length === 0) {
@@ -384,7 +478,7 @@ export async function dispatch(
   try {
     return toResponse(await chosen.fn(ctx, routed(req, caps)));
   } catch (e) {
-    if (e instanceof HttpError) return plain(e.status, e.message);
+    if (e instanceof HttpError) return httpErrorResponse(e);
     logError(e);
     return plain(500, "internal error");
   }
@@ -405,6 +499,7 @@ let serving = false;
 export function serve(): void {
   if (serving) return;
   serving = true;
+  sealed = true;
   (globalThis as unknown as {
     addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
   }).addEventListener("fetch", (event) => {

@@ -318,6 +318,14 @@ impl<B: IntoResponse> IntoResponse for (u16, B) {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
+            // A status outside 200–599 is not a final response: a sanitized `500` instead (parity
+            // with the TypeScript SDK's `HttpError` handling).
+            Self::Http { status, message } if !(200..=599).contains(&status) => {
+                crate::log::error(&format!(
+                    "handler error with an invalid status {status}: {message}"
+                ));
+                Response::text("internal error\n").with_status(500)
+            }
             Self::Http { status, message } => {
                 let mut body = message;
                 if !body.ends_with('\n') {
@@ -473,6 +481,22 @@ impl ResponseStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `Error::Http` with a status outside 200–599 is answered as a sanitized `500`.
+    #[test]
+    fn an_out_of_range_http_status_is_a_500() {
+        for bad in [0u16, 99, 100, 199, 600, 1000] {
+            let r = Error::http(bad, "secret").into_response();
+            assert_eq!(
+                (r.status(), r.body()),
+                (500, &b"internal error\n"[..]),
+                "{bad}"
+            );
+        }
+        for ok in [200u16, 302, 418, 599] {
+            assert_eq!(Error::http(ok, "x").into_response().status(), ok);
+        }
+    }
 
     #[test]
     fn request_accessors() {

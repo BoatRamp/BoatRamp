@@ -25,9 +25,8 @@ impl Guest for SdkHttp {
             );
             return;
         };
-        let defs = router::registered();
         let mut out = Some(response_out);
-        let reply = router::dispatch(&defs, req, || {
+        let reply = router::dispatch(router::table(), req, || {
             ResponseStream::new(Box::new(WasiSink {
                 outparam: out.take(),
                 body: None,

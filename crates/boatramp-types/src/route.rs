@@ -243,6 +243,152 @@ pub fn match_handler<'a>(
     })
 }
 
+/// Whether a raw request `path` is canonical for HANDLER routing: no `.` / `..` path segment —
+/// also when spelled with `%2e` / `%2E` (`.%2e`, `%2E%2E`, …) — and no backslash. A URL normaliser
+/// (the WHATWG `URL` a JavaScript guest parses its request with) rewrites exactly these, so a
+/// non-canonical path could be matched to one handler route by the host and dispatched to a
+/// different route inside the guest; the host refuses such a request to a handler (`400`) before
+/// dispatch. The SDKs (`boatramp_sdk::path_is_canonical`, `pathIsCanonical`) apply the same rule.
+#[must_use]
+pub fn handler_path_is_canonical(path: &str) -> bool {
+    !path.contains('\\') && path.split('/').all(|seg| !is_dot_segment(seg))
+}
+
+/// One element of a route glob for the overlap check: `:name` is one non-`/` char then
+/// [`GlobElem::StarNoSlash`]; `*` is [`GlobElem::StarNoSlash`]; `**` is [`GlobElem::StarAny`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobElem {
+    Char(char),
+    OneNoSlash,
+    StarNoSlash,
+    StarAny,
+}
+
+/// The route glob grammar (`:name`, `*`, `**`, else literal) as [`GlobElem`]s, or `None` for a
+/// pattern the host matcher refuses.
+fn glob_elems(pattern: &str) -> Option<Vec<GlobElem>> {
+    crate::matcher::Pattern::compile(pattern).ok()?;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                out.push(GlobElem::StarAny);
+                i += 2;
+            }
+            '*' => {
+                out.push(GlobElem::StarNoSlash);
+                i += 1;
+            }
+            ':' => {
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                out.push(GlobElem::OneNoSlash);
+                out.push(GlobElem::StarNoSlash);
+            }
+            c => {
+                out.push(GlobElem::Char(c));
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether some request path (`/…`) matches BOTH route globs `a` and `b` — the emptiness test
+/// of their intersection, by reachability over the product of the two globs (`O(|a|·|b|)`).
+/// `false` when either pattern is invalid. The SDK build check uses it to flag two equally
+/// specific routes that can answer the same request.
+#[must_use]
+pub fn route_patterns_overlap(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (glob_elems(a), glob_elems(b)) else {
+        return false;
+    };
+    let (la, lb) = (a.len(), b.len());
+    // State: positions in `a` and `b`, and `first` = no char consumed yet (every request path
+    // starts with `/`, so the first consumed char must be `/`).
+    let mut seen = vec![false; (la + 1) * (lb + 1)];
+    let mut seen_first = vec![false; (la + 1) * (lb + 1)];
+    let mut stack = vec![(0usize, 0usize, true)];
+    let looping = |e: GlobElem| matches!(e, GlobElem::StarNoSlash | GlobElem::StarAny);
+    let accepts = |e: GlobElem, c: Option<char>| match (e, c) {
+        (GlobElem::Char(x), Some(c)) => x == c,
+        (GlobElem::Char(x), None) => x != '/',
+        (GlobElem::OneNoSlash | GlobElem::StarNoSlash, Some(c)) => c != '/',
+        (GlobElem::OneNoSlash | GlobElem::StarNoSlash, None) => true,
+        (GlobElem::StarAny, _) => true,
+    };
+    while let Some((i, j, first)) = stack.pop() {
+        let slot = i * (lb + 1) + j;
+        let mark = if first { &mut seen_first } else { &mut seen };
+        if mark[slot] {
+            continue;
+        }
+        mark[slot] = true;
+        if i == la && j == lb && !first {
+            return true;
+        }
+        // Skip a loop element (zero repetitions).
+        if i < la && looping(a[i]) {
+            stack.push((i + 1, j, first));
+        }
+        if j < lb && looping(b[j]) {
+            stack.push((i, j + 1, first));
+        }
+        if i == la || j == lb {
+            continue;
+        }
+        // Consume one char both elements accept: a concrete char when either is a literal, else
+        // any non-`/` char (or, both `**`, anything). The first char is always `/`.
+        let witness = match (a[i], b[j]) {
+            (GlobElem::Char(c), _) | (_, GlobElem::Char(c)) => Some(c),
+            _ => None,
+        };
+        let witness = if first { Some('/') } else { witness };
+        let ok = match witness {
+            Some(c) => accepts(a[i], Some(c)) && accepts(b[j], Some(c)),
+            None => accepts(a[i], None) && accepts(b[j], None),
+        };
+        if ok {
+            let ni = if looping(a[i]) { i } else { i + 1 };
+            let nj = if looping(b[j]) { j } else { j + 1 };
+            stack.push((ni, nj, false));
+        }
+    }
+    false
+}
+
+/// A route's specificity, as the SDK routers rank matching routes: more literal characters, then
+/// no `**`, then fewer variable tokens (`:name` / `*` / `**`) — compared lexicographically.
+/// `None` for an invalid pattern.
+#[must_use]
+pub fn route_specificity(pattern: &str) -> Option<(usize, bool, std::cmp::Reverse<usize>)> {
+    let elems = glob_elems(pattern)?;
+    let literals = elems
+        .iter()
+        .filter(|e| matches!(e, GlobElem::Char(_)))
+        .count();
+    let splat = elems.iter().any(|e| matches!(e, GlobElem::StarAny));
+    // `:name` lowers to two elements; count it once.
+    let vars = elems
+        .iter()
+        .filter(|e| matches!(e, GlobElem::StarNoSlash | GlobElem::StarAny))
+        .count();
+    Some((literals, !splat, std::cmp::Reverse(vars)))
+}
+
+/// `.` / `..`, each dot possibly percent-encoded as `%2e` / `%2E`.
+fn is_dot_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
+}
+
 /// Whether a handler's declared `methods` answer a request `method`. This is the SINGLE
 /// method-matching predicate [`match_handler`] enforces, so the tested predicate is the
 /// enforced predicate.
@@ -528,6 +674,115 @@ fn is_html(path: &str, content_type: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_paths_with_dot_segments_or_backslashes_are_not_canonical() {
+        for ok in [
+            "/",
+            "/a/b",
+            "/a/...",
+            "/a/.b",
+            "/a/b.",
+            "/a//b",
+            "/a/%2f..",
+            "/%2e%2e%2e",
+            "",
+        ] {
+            assert!(handler_path_is_canonical(ok), "{ok}");
+        }
+        for bad in [
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a/%2E./b",
+            "/a/.%2e",
+            "/..",
+            "/.",
+            "/a\\b",
+            "/a/%2E",
+        ] {
+            assert!(!handler_path_is_canonical(bad), "{bad}");
+        }
+    }
+
+    /// Every path a pattern matches when each variable is instantiated from a small filler set
+    /// (`:name` non-empty without `/`, `*` without `/`, `**` anything) — the witnesses for the
+    /// brute-force overlap check below.
+    fn instantiations(pattern: &str) -> Vec<String> {
+        const FILL: [&str; 12] = [
+            "", "a", "b", "1", "x", "raw", "x.js", "a/b", "b/raw", "a/x.js", "/a", "/",
+        ];
+        let mut out = vec![String::new()];
+        for e in glob_elems(pattern).unwrap() {
+            let opts: Vec<String> = match e {
+                GlobElem::Char(c) => vec![c.to_string()],
+                // `:name` lowered to OneNoSlash + StarNoSlash: the pair yields a non-empty segment.
+                GlobElem::OneNoSlash => vec![String::new()],
+                GlobElem::StarNoSlash => FILL
+                    .iter()
+                    .filter(|f| !f.contains('/'))
+                    .map(|f| (*f).to_string())
+                    .collect(),
+                GlobElem::StarAny => FILL.iter().map(|f| (*f).to_string()).collect(),
+            };
+            out = out
+                .iter()
+                .flat_map(|p| opts.iter().map(move |o| format!("{p}{o}")))
+                .collect();
+        }
+        out
+    }
+
+    /// The overlap test agrees with brute force over a spread of patterns: two globs overlap iff
+    /// some instantiation of either one matches both.
+    #[test]
+    fn route_overlap_is_exactly_a_shared_match() {
+        let patterns = [
+            "/a/:id",
+            "/a/*",
+            "/a/:x",
+            "/:y/b",
+            "/a/b",
+            "/a/**",
+            "/**",
+            "/a/*/c",
+            "/x-:a",
+            "/x-*",
+            "/files/**/raw",
+            "/files/:f/raw",
+            "**.js",
+            "/app.js",
+            "/a",
+            "/b/:id",
+            "*",
+            "/a/:id.js",
+        ];
+        for a in patterns {
+            for b in patterns {
+                let pa = crate::matcher::Pattern::compile(a).unwrap();
+                let pb = crate::matcher::Pattern::compile(b).unwrap();
+                let witnessed = instantiations(a)
+                    .iter()
+                    .chain(instantiations(b).iter())
+                    .any(|p| p.starts_with('/') && pa.is_match(p) && pb.is_match(p));
+                assert_eq!(route_patterns_overlap(a, b), witnessed, "{a} vs {b}");
+            }
+        }
+        assert!(
+            !route_patterns_overlap("/:", "/a"),
+            "an invalid pattern overlaps nothing"
+        );
+    }
+
+    #[test]
+    fn route_specificity_ranks_like_the_sdk_routers() {
+        let s = |p| route_specificity(p).unwrap();
+        assert!(s("/orders/latest") > s("/orders/:id"));
+        assert!(s("/a/:id") == s("/a/*") || s("/a/:id").0 == s("/a/*").0);
+        assert_eq!(s("/a/:id"), s("/a/*"));
+        assert_eq!(s("/a/:x"), s("/:y/a"));
+        assert!(s("/a/*") > s("/a/**"));
+    }
 
     #[test]
     fn dot_segments_are_collapsed_and_cannot_escape_root() {

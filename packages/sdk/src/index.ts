@@ -56,7 +56,7 @@ export {
 } from "./caller.js";
 export { HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
 export { Row, Rows } from "./rows.js";
-export { methodMatches, Pattern } from "./router.js";
+export { MAX_PATH_BYTES, methodMatches, Pattern, pathIsCanonical } from "./router.js";
 export {
   blob,
   bool,

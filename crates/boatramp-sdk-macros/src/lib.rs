@@ -436,17 +436,17 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
         #entry_fn
 
         ::boatramp_sdk::__private::inventory::submit! {
-            ::boatramp_sdk::HandlerDef {
-                route: #path,
-                methods: &[#(#methods),*],
-                name: #name_concat,
-                caller: #caller,
-                authorize: #authorize,
-                entry: #entry_variant,
-                catch_all: #catch_all,
-                file: #file,
-                line: #line,
-            }
+            ::boatramp_sdk::__private::handler_def(
+                #path,
+                &[#(#methods),*],
+                #name_concat,
+                #caller,
+                #authorize,
+                #entry_variant,
+                #catch_all,
+                #file,
+                #line,
+            )
         }
 
         #[cfg(target_arch = "wasm32")]

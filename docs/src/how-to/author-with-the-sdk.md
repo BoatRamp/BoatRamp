@@ -63,7 +63,13 @@ fn create_order(ctx: Ctx, req: Request) -> Result<Response> {
   (`req.splat()`). Prefix a method (`"POST /orders"`) or list several with
   `methods = ["GET", "HEAD"]`. When several routes match, the most specific wins;
   a path that matches with the wrong method gets `405` (with `allow`), no match
-  `404`.
+  `404`. Two routes that are equally specific and can answer the same request
+  (`/orders/:id` and `/orders/*`, or `/a/:x` and `/:y/b`) fail `function build`;
+  should such a pair still reach a request, it gets `500` rather than an arbitrary
+  pick.
+- Routing reads the raw request path. A path longer than 8 KiB gets `414`. A path
+  with a `.` or `..` segment (also written `%2e`), or a backslash, gets `400` —
+  from the host, before your component runs, and from the SDK as well.
 - The context comes first. A handler takes `(ctx: Ctx)` or `(ctx: Ctx, req:
   Request)` and returns anything that converts into a response: `Response`,
   `String`, `(status, body)`, or a `Result` of those. An `Error::Http` keeps its
@@ -116,7 +122,8 @@ rules, implement `Policy` and register it once with
 does not understand. `function build` fails if a registered policy did not make it
 into the build (authorization would otherwise fall back to the default policy). If your
 app verifies its own tokens, implement `Authenticator` and call
-`ctx.authenticate(..)`.
+`ctx.authenticate(..)`: a credential it verifies replaces the caller for that
+request, no credential keeps the host-verified caller, and an invalid one is `401`.
 
 ## Query the database
 
@@ -217,8 +224,20 @@ requires (derived): orm-subquery, streaming
 requires (stamped): orm-subquery, streaming
 ```
 
+The table is for review, not enforcement: what is enforced is the SDK's dispatch,
+which runs the `caller` / `authorize` checks before every handler body. The SDK
+serves only routes its `#[handler]` / `handler(...)` declarations registered while
+the component loaded — they cannot be added or changed later.
+
 The format of what gets stamped is in the
 [function manifest reference](../reference/function-manifest.md).
+
+For a TypeScript project, `function build` bundles your code and then **runs it in
+Node** to see which handlers register (the probe behind the completeness check), so
+your modules' top-level code executes on the build machine — trust it as you would
+a `build.rs`. The `BOATRAMP_JCO_WIZER_BIN` variable that build honours points jco
+at a local `wizer` binary; it is a build-machine setting only, and a boatramp
+server never reads it.
 
 ## Test handlers off-host
 

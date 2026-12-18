@@ -42,10 +42,9 @@ impl StreamSink for Sink {
 /// buffered).
 #[must_use]
 pub fn call(req: Request) -> Response {
-    let defs = router::registered();
     let cap = Rc::new(RefCell::new(Captured::default()));
     let sink = cap.clone();
-    match router::dispatch(&defs, req, move || {
+    match router::dispatch(router::table(), req, move || {
         ResponseStream::new(Box::new(Sink(sink)))
     }) {
         Reply::Full(r) => r,

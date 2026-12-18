@@ -75,16 +75,21 @@ impl Ctx {
         }
     }
 
-    /// Replace the caller with the result of an in-guest [`Authenticator`] (opt-in; the host-verified
-    /// caller is the default). A credential the authenticator rejects is a `401`.
+    /// Run an in-guest [`Authenticator`] (opt-in; the host-verified caller is the default). A
+    /// credential it verifies replaces the caller for this request; no credential (`Ok(None)`)
+    /// keeps the host-verified caller; an invalid one (`Err`) is a `401`. Returns the caller now in
+    /// effect (parity with the TypeScript SDK's `ctx.authenticate`).
     pub fn authenticate(
         &mut self,
         auth: &dyn Authenticator,
         req: &Request,
     ) -> Result<Option<&Caller>> {
-        self.caller = auth
+        if let Some(c) = auth
             .authenticate(req)
-            .map_err(|_| Error::http(401, "invalid credential"))?;
+            .map_err(|_| Error::http(401, "invalid credential"))?
+        {
+            self.caller = Some(c);
+        }
         Ok(self.caller.as_ref())
     }
 
@@ -98,5 +103,47 @@ impl Ctx {
     #[must_use]
     pub fn handler(&self) -> &'static str {
         self.handler
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caller::Lane;
+
+    struct Fixed(std::result::Result<Option<&'static str>, ()>);
+    impl Authenticator for Fixed {
+        fn authenticate(&self, _: &Request) -> Result<Option<Caller>> {
+            match self.0 {
+                Ok(Some(sub)) => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("sub".into(), serde_json::Value::String(sub.into()));
+                    Ok(Some(Caller::new(m, Lane::Guest)))
+                }
+                Ok(None) => Ok(None),
+                Err(()) => Err(Error::http(418, "bad token")),
+            }
+        }
+    }
+
+    fn host_caller() -> Caller {
+        let mut m = serde_json::Map::new();
+        m.insert("sub".into(), serde_json::Value::String("host".into()));
+        Caller::new(m, Lane::Http)
+    }
+
+    /// No credential keeps the host-verified caller; a verified one replaces it; an invalid one is
+    /// a `401` (parity with the TypeScript SDK).
+    #[test]
+    fn authenticate_keeps_the_host_caller_without_a_credential() {
+        let req = Request::new("GET", "/");
+        let mut ctx = Ctx::for_test(Some(host_caller()));
+        let c = ctx.authenticate(&Fixed(Ok(None)), &req).unwrap();
+        assert_eq!(c.and_then(Caller::sub), Some("host"));
+        assert_eq!(ctx.caller().and_then(Caller::sub), Some("host"));
+        let c = ctx.authenticate(&Fixed(Ok(Some("app"))), &req).unwrap();
+        assert_eq!(c.and_then(Caller::sub), Some("app"));
+        let err = ctx.authenticate(&Fixed(Err(())), &req).unwrap_err();
+        assert!(matches!(err, Error::Http { status: 401, .. }), "{err:?}");
     }
 }

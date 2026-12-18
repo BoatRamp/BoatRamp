@@ -9,7 +9,7 @@ import {
   resetRegistry,
   setPolicy,
 } from "../src/app.js";
-import { VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER } from "../src/caller.js";
+import { Caller, VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER } from "../src/caller.js";
 import { HttpError } from "../src/error.js";
 
 afterEach(() => resetRegistry());
@@ -50,9 +50,71 @@ describe("routing", () => {
 
   test("mixing http(fn) with routes, or nothing registered, is a 500", async () => {
     expect((await dispatch(req("GET", "/"))).status).toBe(500);
+    resetRegistry(); // dispatching the registry sealed it
     http(() => "all");
     handler({ route: "/a" }, () => "a");
     expect((await dispatch(req("GET", "/a"))).status).toBe(500);
+  });
+});
+
+// A request whose URL string carries a RAW path, exactly as the runtime may hand it over (a web
+// `Request` would already have normalised it).
+const rawReq = (method: string, path: string) =>
+  ({ url: `http://site${path}`, method, headers: new Headers() }) as unknown as Request;
+
+describe("raw-path routing (parity with the host and the Rust SDK)", () => {
+  test("a path the URL parser would rewrite is refused 400, never routed elsewhere", async () => {
+    let admin = 0;
+    handler({ route: "/partner/**" }, () => "partner");
+    handler({ route: "/admin/**" }, () => {
+      admin += 1;
+      return "admin";
+    });
+    for (const p of [
+      "/partner/../admin/x",
+      "/partner/%2e%2e/admin/x",
+      "/partner/.%2E/admin/x",
+      "/partner/./x",
+      "/partner\\..\\admin\\x",
+      "/partner/%2E/x",
+    ]) {
+      expect((await dispatch(rawReq("GET", p))).status, p).toBe(400);
+    }
+    expect(admin).toBe(0);
+    // A path the parser would percent-encode is also a mismatch: refused rather than re-routed.
+    expect((await dispatch(rawReq("GET", "/partner/{x}"))).status).toBe(400);
+    expect(await (await dispatch(rawReq("GET", "/partner/a.b/..."))).text()).toBe("partner");
+  });
+
+  test("an over-long path is 414 before matching", async () => {
+    handler({ route: "/f/:x" }, (_c, r) => r.params.x ?? "");
+    expect((await dispatch(req("GET", `/f/${"a".repeat(8 * 1024)}`))).status).toBe(414);
+    const atCap = "a".repeat(8 * 1024 - "/f/".length);
+    expect((await dispatch(req("GET", `/f/${atCap}`))).status).toBe(200);
+  });
+
+  test("two equally specific routes answering one request fail closed (500)", async () => {
+    handler({ route: "GET /a/:id" }, () => "a");
+    handler({ route: "GET /a/*" }, () => "b");
+    handler({ route: "POST /a/:x" }, () => "c");
+    expect((await dispatch(req("GET", "/a/1"))).status).toBe(500);
+    expect(await (await dispatch(req("POST", "/a/1"))).text()).toBe("c");
+    expect(await (await dispatch(req("GET", "/a/"))).text()).toBe("b");
+  });
+});
+
+describe("the route table is fixed once serving starts", () => {
+  test("registrations are frozen and a late handler(...) / setPolicy throws", async () => {
+    const d = handler({ route: "/a" }, () => "a");
+    expect(Object.isFrozen(d)).toBe(true);
+    expect(Object.isFrozen(d.methods)).toBe(true);
+    expect(Object.isFrozen(registered())).toBe(true);
+    expect(() => (registered() as unknown as unknown[]).push(d)).toThrow();
+    await dispatch(req("GET", "/a"));
+    expect(() => handler({ route: "/late" }, () => "late")).toThrow(/started serving/);
+    expect(() => http(() => "late")).toThrow(/started serving/);
+    expect(() => setPolicy({ decide: () => "allow" })).toThrow(/started serving/);
+    expect((await dispatch(req("GET", "/late"))).status).toBe(404);
   });
 });
 
@@ -139,6 +201,33 @@ describe("results and errors", () => {
     const body = await b.text();
     expect(b.status).toBe(500);
     expect(body).not.toContain("secret");
+  });
+
+  test("an HttpError status outside 200-599 is a sanitized 500 (parity with Rust)", async () => {
+    for (const s of [0, 99, 100, 199, 600, 1000, 404.5]) {
+      resetRegistry();
+      handler({ route: "/x" }, () => {
+        throw new HttpError(s, "secret");
+      });
+      const r = await dispatch(req("GET", "/x"));
+      expect([r.status, await r.text()], String(s)).toEqual([500, "internal error\n"]);
+    }
+  });
+
+  test("ctx.authenticate: no credential keeps the host caller; an invalid one is a 401", async () => {
+    const auth = (outcome: "none" | "ok" | "bad") => ({
+      authenticate: () => {
+        if (outcome === "bad") throw new Error("bad signature");
+        return outcome === "ok" ? new Caller({ sub: "app" }, "guest") : undefined;
+      },
+    });
+    handler({ route: "/me/:how" }, async (ctx, r) => {
+      const c = await ctx.authenticate(auth(r.params.how as "none" | "ok" | "bad"), r);
+      return `${c?.sub ?? "-"} ${ctx.caller?.sub ?? "-"}`;
+    });
+    expect(await (await dispatch(req("GET", "/me/none", { sub: "host" }))).text()).toBe("host host");
+    expect(await (await dispatch(req("GET", "/me/ok", { sub: "host" }))).text()).toBe("app app");
+    expect((await dispatch(req("GET", "/me/bad", { sub: "host" }))).status).toBe(401);
   });
 
   test("multiple Set-Cookie headers survive", async () => {

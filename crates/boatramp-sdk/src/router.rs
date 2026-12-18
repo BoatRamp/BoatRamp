@@ -44,27 +44,100 @@ pub enum Entry {
     Stream(StreamFn),
 }
 
-/// One registered handler (what `#[handler]` / `#[http]` submit). Not built by hand.
+/// One registered handler (what `#[handler]` / `#[http]` submit).
+///
+/// Sealed: its fields are private and the only constructor is the macros' hidden
+/// `__private::handler_def`, so every served route is one a `#[handler]` / `#[http]` declared —
+/// with its `boatramp:function-manifest` line and registration marker. The manifest's route table
+/// (`boatramp function routes`) is still advisory: what is enforced is this dispatch's prologue.
+///
+/// ```compile_fail
+/// // Not constructible by hand:
+/// let _ = boatramp_sdk::HandlerDef { route: "/x", methods: &[], name: "x", caller:
+///     boatramp_sdk::CallerRule::Optional, authorize: None, entry: todo!(), catch_all: false,
+///     file: "x.rs", line: 1 };
+/// ```
 #[derive(Clone, Copy)]
 pub struct HandlerDef {
+    route: &'static str,
+    methods: &'static [&'static str],
+    name: &'static str,
+    caller: CallerRule,
+    authorize: Option<&'static str>,
+    entry: Entry,
+    catch_all: bool,
+    file: &'static str,
+    line: u32,
+}
+
+impl HandlerDef {
+    /// Built only by `#[handler]` / `#[http]` (through `__private::handler_def`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn new(
+        route: &'static str,
+        methods: &'static [&'static str],
+        name: &'static str,
+        caller: CallerRule,
+        authorize: Option<&'static str>,
+        entry: Entry,
+        catch_all: bool,
+        file: &'static str,
+        line: u32,
+    ) -> Self {
+        Self {
+            route,
+            methods,
+            name,
+            caller,
+            authorize,
+            entry,
+            catch_all,
+            file,
+            line,
+        }
+    }
+
     /// The route path pattern (`""` for `#[http]`, which receives every request).
-    pub route: &'static str,
+    #[must_use]
+    pub fn route(&self) -> &'static str {
+        self.route
+    }
+
     /// Allowed methods (empty = any).
-    pub methods: &'static [&'static str],
+    #[must_use]
+    pub fn methods(&self) -> &'static [&'static str] {
+        self.methods
+    }
+
     /// `module::fn` of the handler.
-    pub name: &'static str,
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
     /// The caller rule.
-    pub caller: CallerRule,
+    #[must_use]
+    pub fn caller(&self) -> CallerRule {
+        self.caller
+    }
+
     /// The `authorize` criterion.
-    pub authorize: Option<&'static str>,
-    /// The entry point.
-    pub entry: Entry,
+    #[must_use]
+    pub fn authorize(&self) -> Option<&'static str> {
+        self.authorize
+    }
+
     /// `#[http]` (single-function component) rather than a routed `#[handler]`.
-    pub catch_all: bool,
-    /// Source file of the handler.
-    pub file: &'static str,
-    /// Source line of the handler.
-    pub line: u32,
+    #[must_use]
+    pub fn is_catch_all(&self) -> bool {
+        self.catch_all
+    }
+
+    /// Source file and line of the handler.
+    #[must_use]
+    pub fn location(&self) -> (&'static str, u32) {
+        (self.file, self.line)
+    }
 }
 
 inventory::collect!(HandlerDef);
@@ -78,6 +151,9 @@ pub fn registered() -> Vec<&'static HandlerDef> {
 }
 
 // ---- route matching (parity with boatramp_types::matcher::Pattern) ------------------------------
+
+/// The longest request path (bytes) the router matches; longer is `414` before any matching.
+pub const MAX_PATH_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
@@ -151,50 +227,93 @@ impl Pattern {
     /// Match `path` (anchored), returning the captures.
     #[must_use]
     pub fn matches(&self, path: &str) -> Option<Captures> {
-        let p: Vec<char> = path.chars().collect();
-        let mut caps = Captures::default();
-        Self::go(&self.toks, &p, 0, &mut caps).then_some(caps)
+        self.match_counting(path).0
     }
 
-    /// Backtracking, longest-first at each variable token — the same captures as the host's
-    /// leftmost-first regex.
-    fn go(toks: &[Tok], p: &[char], at: usize, caps: &mut Captures) -> bool {
-        let Some((tok, rest)) = toks.split_first() else {
-            return at == p.len();
-        };
-        match tok {
-            Tok::Lit(c) => p.get(at) == Some(c) && Self::go(rest, p, at + 1, caps),
-            Tok::Star | Tok::Param(_) | Tok::Splat => {
-                let crosses = matches!(tok, Tok::Splat);
-                let mut end = at;
-                while end < p.len() && (crosses || p[end] != '/') {
-                    end += 1;
+    /// [`matches`](Self::matches), plus the number of elementary steps it took — bounded by
+    /// `4 · (tokens + 1) · (chars + 1)` whatever the input (the adversarial-path tests assert it).
+    ///
+    /// The captures are the host's leftmost-first regex captures: at each variable token the
+    /// LONGEST extent after which the rest of the pattern still matches. Instead of backtracking
+    /// (exponential/polynomial on hostile paths), a backward pass first computes, for every token
+    /// and position, whether the pattern's suffix can match the path's suffix (linear per token,
+    /// with a "next reachable position" scan); the captures are then read off in one forward pass
+    /// as index ranges and materialised once, on success.
+    fn match_counting(&self, path: &str) -> (Option<Captures>, u64) {
+        let p: Vec<char> = path.chars().collect();
+        let n = p.len();
+        let t = self.toks.len();
+        let mut ops: u64 = 0;
+        // seg_end[i]: the first `/` at or after i (n when none).
+        let mut seg_end = vec![n; n + 1];
+        for i in (0..n).rev() {
+            ops += 1;
+            seg_end[i] = if p[i] == '/' { i } else { seg_end[i + 1] };
+        }
+        // can[ti][pos]: toks[ti..] matches p[pos..].
+        let mut can = vec![vec![false; n + 1]; t + 1];
+        can[t][n] = true;
+        let mut first_true = vec![n + 1; n + 2];
+        for ti in (0..t).rev() {
+            let (cur, next) = can.split_at_mut(ti + 1);
+            let (cur, next) = (&mut cur[ti], &next[0]);
+            match &self.toks[ti] {
+                Tok::Lit(c) => {
+                    for pos in 0..n {
+                        ops += 1;
+                        cur[pos] = p[pos] == *c && next[pos + 1];
+                    }
                 }
-                let min = if matches!(tok, Tok::Param(_)) { 1 } else { 0 };
-                let mut k = end;
-                loop {
-                    if k - at >= min {
-                        let mut trial = caps.clone();
-                        let text: String = p[at..k].iter().collect();
-                        match tok {
-                            Tok::Param(n) => {
-                                trial.params.insert(n.clone(), text);
-                            }
-                            Tok::Splat => trial.splat = Some(text),
-                            _ => {}
-                        }
-                        if Self::go(rest, p, k, &mut trial) {
-                            *caps = trial;
-                            return true;
-                        }
+                tok => {
+                    // first_true[k]: the smallest k' >= k with next[k'] (n + 1 when none).
+                    first_true[n + 1] = n + 1;
+                    for k in (0..=n).rev() {
+                        ops += 1;
+                        first_true[k] = if next[k] { k } else { first_true[k + 1] };
                     }
-                    if k == at {
-                        return false;
+                    let min = usize::from(matches!(tok, Tok::Param(_)));
+                    let splat = matches!(tok, Tok::Splat);
+                    for pos in 0..=n {
+                        ops += 1;
+                        let end = if splat { n } else { seg_end[pos] };
+                        cur[pos] = pos + min <= end && first_true[pos + min] <= end;
                     }
-                    k -= 1;
                 }
             }
         }
+        if !can[0][0] {
+            return (None, ops);
+        }
+        // Forward pass: the longest extent at each variable token, as index ranges.
+        let mut caps = Captures::default();
+        let mut pos = 0;
+        for (ti, tok) in self.toks.iter().enumerate() {
+            if let Tok::Lit(_) = tok {
+                pos += 1;
+                continue;
+            }
+            let end = if matches!(tok, Tok::Splat) {
+                n
+            } else {
+                seg_end[pos]
+            };
+            let min = usize::from(matches!(tok, Tok::Param(_)));
+            let mut k = end;
+            while !can[ti + 1][k] {
+                ops += 1;
+                k -= 1;
+            }
+            debug_assert!(k >= pos + min);
+            match tok {
+                Tok::Param(name) => {
+                    caps.params.insert(name.clone(), p[pos..k].iter().collect());
+                }
+                Tok::Splat => caps.splat = Some(p[pos..k].iter().collect()),
+                _ => {}
+            }
+            pos = k;
+        }
+        (Some(caps), ops)
     }
 
     /// Specificity for choosing among several matching routes: more literal characters first,
@@ -209,6 +328,37 @@ impl Pattern {
         let vars = self.toks.len() - literals;
         (literals, !splat, std::cmp::Reverse(vars))
     }
+}
+
+/// Whether `path` (raw, as the host received it) is canonical for routing: no `.` / `..` segment
+/// — also spelled with `%2e` / `%2E` — and no backslash. The host refuses a non-canonical path to
+/// a handler route `400` before dispatch, and so does the SDK: a path that a URL normaliser would
+/// rewrite must never be routed differently by the host and the guest.
+#[must_use]
+pub fn path_is_canonical(path: &str) -> bool {
+    !path.contains('\\')
+        && path.split('/').all(|seg| {
+            let mut dots = 0;
+            let b = seg.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'%'
+                    && b.get(i + 1) == Some(&b'2')
+                    && matches!(b.get(i + 2), Some(b'e' | b'E'))
+                {
+                    i += 3;
+                } else {
+                    return true;
+                }
+                dots += 1;
+                if dots > 2 {
+                    return true;
+                }
+            }
+            dots == 0
+        })
 }
 
 /// The host's canonical standard verbs (matched case-insensitively; others exactly).
@@ -241,10 +391,46 @@ fn text(status: u16, body: &str) -> Response {
     Response::text(format!("{body}\n")).with_status(status)
 }
 
-/// Dispatch one request to the registered handlers. `stream` creates the sink for a streaming
-/// route (only called when one is chosen).
+/// The compiled route table: every pattern compiled ONCE (not per request).
+pub(crate) struct Table {
+    catch_all: Vec<&'static HandlerDef>,
+    routes: Vec<(&'static HandlerDef, Pattern)>,
+    /// A routed handler whose pattern did not compile (the macro validates, so never in practice):
+    /// the whole table fails closed rather than silently dropping a route.
+    broken: bool,
+}
+
+impl Table {
+    pub(crate) fn new(defs: &[&'static HandlerDef]) -> Self {
+        let mut t = Self {
+            catch_all: Vec::new(),
+            routes: Vec::new(),
+            broken: false,
+        };
+        for d in defs {
+            if d.catch_all {
+                t.catch_all.push(d);
+            } else {
+                match Pattern::compile(d.route) {
+                    Ok(p) => t.routes.push((d, p)),
+                    Err(_) => t.broken = true,
+                }
+            }
+        }
+        t
+    }
+}
+
+/// The table of the registered handlers, compiled on first use.
+pub(crate) fn table() -> &'static Table {
+    static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| Table::new(&registered()))
+}
+
+/// Dispatch one request through `table`. `stream` creates the sink for a streaming route (only
+/// called when one is chosen).
 pub(crate) fn dispatch(
-    defs: &[&'static HandlerDef],
+    table: &Table,
     mut req: Request,
     stream: impl FnOnce() -> ResponseStream,
 ) -> Reply {
@@ -255,18 +441,26 @@ pub(crate) fn dispatch(
             return Reply::Full(text(500, "internal error"));
         }
     };
-    let catch_all: Vec<_> = defs.iter().filter(|d| d.catch_all).collect();
-    let routed: Vec<_> = defs.iter().filter(|d| !d.catch_all).collect();
-    let chosen: &'static HandlerDef = match (catch_all.as_slice(), routed.is_empty()) {
+    if table.broken {
+        crate::log::error("boatramp-sdk: a registered route pattern does not compile");
+        return Reply::Full(text(500, "internal error"));
+    }
+    let chosen: &'static HandlerDef = match (table.catch_all.as_slice(), table.routes.is_empty()) {
         ([one], true) => one,
         ([], false) => {
             let path = req.path().to_owned();
+            // Bounded work before any matching: an over-long path is refused outright, and a path
+            // a URL normaliser would rewrite (dot segments, backslashes) is never routed.
+            if path.len() > MAX_PATH_BYTES {
+                return Reply::Full(text(414, "uri too long"));
+            }
+            if !path_is_canonical(&path) {
+                return Reply::Full(text(400, "non-canonical request path"));
+            }
             let mut best: Option<(&'static HandlerDef, Captures, _)> = None;
+            let mut tied = false;
             let mut allow: Vec<&str> = Vec::new();
-            for d in &routed {
-                let Ok(pat) = Pattern::compile(d.route) else {
-                    continue;
-                };
+            for (d, pat) in &table.routes {
                 let Some(caps) = pat.matches(&path) else {
                     continue;
                 };
@@ -275,11 +469,26 @@ pub(crate) fn dispatch(
                     continue;
                 }
                 let spec = pat.specificity();
-                if best.as_ref().is_none_or(|(_, _, s)| spec > *s) {
-                    best = Some((d, caps, spec));
+                match &best {
+                    Some((_, _, s)) if spec < *s => {}
+                    Some((_, _, s)) if spec == *s => tied = true,
+                    _ => {
+                        best = Some((d, caps, spec));
+                        tied = false;
+                    }
                 }
             }
             match best {
+                // Two equally specific routes answer this request: never pick one silently (the
+                // build check flags such overlaps; this is the runtime backstop).
+                Some((d, _, _)) if tied => {
+                    crate::log::error(&format!(
+                        "boatramp-sdk: ambiguous routes for {} {path} (tied with {})",
+                        req.method(),
+                        d.name
+                    ));
+                    return Reply::Full(text(500, "internal error"));
+                }
                 Some((d, caps, _)) => {
                     req.params = caps.params;
                     req.splat = caps.splat;
@@ -404,6 +613,14 @@ mod tests {
             assert!(Pattern::compile(bad).is_err(), "{bad}");
             assert!(boatramp_types::matcher::Pattern::compile(bad).is_err());
         }
+        // The build check ranks routes with the same specificity the router does.
+        for pat in patterns {
+            assert_eq!(
+                Some(Pattern::compile(pat).unwrap().specificity()),
+                boatramp_types::route::route_specificity(pat),
+                "{pat}"
+            );
+        }
     }
 
     #[test]
@@ -449,17 +666,9 @@ mod tests {
         authorize: Option<&'static str>,
         entry: Entry,
     ) -> HandlerDef {
-        HandlerDef {
-            route,
-            methods,
-            name,
-            caller,
-            authorize,
-            entry,
-            catch_all: false,
-            file: "t.rs",
-            line: 1,
-        }
+        HandlerDef::new(
+            route, methods, name, caller, authorize, entry, false, "t.rs", 1,
+        )
     }
 
     static GET: HandlerDef = def(
@@ -548,7 +757,9 @@ mod tests {
             vec![&GET, &LIST, &CREATE, &BOOM, &WATCH, &WATCH_FAILS, &CUSTOM];
         let cap = Rc::new(RefCell::new(Captured::default()));
         let c2 = cap.clone();
-        match dispatch(&defs, req, move || ResponseStream::new(Box::new(Sink(c2)))) {
+        match dispatch(&Table::new(&defs), req, move || {
+            ResponseStream::new(Box::new(Sink(c2)))
+        }) {
             Reply::Full(r) => r,
             Reply::Streamed => {
                 let c = cap.borrow();
@@ -617,20 +828,20 @@ mod tests {
 
     #[test]
     fn catch_all_and_misconfiguration() {
-        static ALL: HandlerDef = HandlerDef {
-            catch_all: true,
-            ..def(
-                "",
-                &[],
-                "t::all",
-                CallerRule::Optional,
-                None,
-                Entry::Plain(list),
-            )
-        };
+        static ALL: HandlerDef = HandlerDef::new(
+            "",
+            &[],
+            "t::all",
+            CallerRule::Optional,
+            None,
+            Entry::Plain(list),
+            true,
+            "t.rs",
+            1,
+        );
         let one: Vec<&'static HandlerDef> = vec![&ALL];
         let Reply::Full(r) = dispatch(
-            &one,
+            &Table::new(&one),
             Request::new("PUT", "/anything/at/all"),
             || unreachable!(),
         ) else {
@@ -638,15 +849,155 @@ mod tests {
         };
         assert_eq!(body(&r), "list");
         let mixed: Vec<&'static HandlerDef> = vec![&ALL, &GET];
-        let Reply::Full(r) = dispatch(&mixed, Request::new("GET", "/orders/1"), || unreachable!())
-        else {
+        let Reply::Full(r) = dispatch(
+            &Table::new(&mixed),
+            Request::new("GET", "/orders/1"),
+            || unreachable!(),
+        ) else {
             panic!()
         };
         assert_eq!(r.status(), 500);
         let none: Vec<&'static HandlerDef> = vec![];
-        let Reply::Full(r) = dispatch(&none, Request::new("GET", "/"), || unreachable!()) else {
+        let Reply::Full(r) = dispatch(
+            &Table::new(&none),
+            Request::new("GET", "/"),
+            || unreachable!(),
+        ) else {
             panic!()
         };
         assert_eq!(r.status(), 500);
+    }
+
+    /// Adversarial paths are matched in bounded work: the step count stays within
+    /// `4 · (tokens + 1) · (chars + 1)` (an operation bound, not a wall clock — load-robust),
+    /// where the old backtracking matcher was quadratic/cubic, and the captures stay the host's.
+    #[test]
+    fn adversarial_paths_match_in_bounded_work() {
+        let cases: Vec<(&str, String)> = vec![
+            ("/x-:a-:b", format!("/x-{}", "-".repeat(600))),
+            ("/x-:a-:b", format!("/x-{}y", "-".repeat(600))),
+            ("/x-:a-:b-:c-:d", format!("/x-{}", "-a".repeat(4000))),
+            ("/**/raw", format!("/{}", "a/".repeat(4000))),
+            ("/*a*a*a*b", format!("/{}", "a".repeat(8000))),
+            ("/:a/**/:b/*.json", format!("/{}", "a/".repeat(4000))),
+        ];
+        for (pat, path) in cases {
+            let ours = Pattern::compile(pat).unwrap();
+            let (got, ops) = ours.match_counting(&path);
+            let t = ours.toks.len() as u64;
+            let n = path.chars().count() as u64;
+            assert!(
+                ops <= 4 * (t + 1) * (n + 1),
+                "{pat}: {ops} steps for {n} chars exceeds the linear bound"
+            );
+            let host = boatramp_types::matcher::Pattern::compile(pat)
+                .unwrap()
+                .match_path(&path);
+            assert_eq!(got.is_some(), host.is_some(), "{pat}");
+            if let (Some(a), Some(b)) = (got, host) {
+                assert_eq!((a.params, a.splat), (b.params, b.splat), "{pat}");
+            }
+        }
+    }
+
+    #[test]
+    fn over_long_and_non_canonical_paths_are_refused_before_matching() {
+        let long = format!("/orders/{}", "a".repeat(MAX_PATH_BYTES));
+        assert_eq!(run(Request::new("GET", &long)).status(), 414);
+        let at_cap = format!("/orders/{}", "a".repeat(MAX_PATH_BYTES - "/orders/".len()));
+        assert_eq!(run(Request::new("GET", &at_cap)).status(), 200);
+        for bad in [
+            "/orders/../boom",
+            "/orders/%2e%2e/boom",
+            "/orders/.%2E/boom",
+            "/orders/./7",
+            "/orders/%2E/7",
+            "/orders\\7",
+        ] {
+            assert_eq!(run(Request::new("GET", bad)).status(), 400, "{bad}");
+        }
+        assert_eq!(run(Request::new("GET", "/orders/...")).status(), 200);
+        assert_eq!(run(Request::new("GET", "/orders/a.b")).status(), 200);
+    }
+
+    #[test]
+    fn path_canonicality_matches_the_host() {
+        for path in [
+            "/",
+            "/a/b",
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a/%2E./b",
+            "/a/.%2e",
+            "/..",
+            "/.",
+            "/a/...",
+            "/a/.b",
+            "/a/b.",
+            "/a\\b",
+            "/a/%2f..",
+            "/a//b",
+            "",
+            "/%2e%2e%2e",
+            "/a/%2e%2",
+        ] {
+            assert_eq!(
+                path_is_canonical(path),
+                boatramp_types::route::handler_path_is_canonical(path),
+                "{path}"
+            );
+        }
+    }
+
+    fn tie_a(_: Ctx, _: Request) -> Response {
+        Response::text("a")
+    }
+    fn tie_b(_: Ctx, _: Request) -> Response {
+        Response::text("b")
+    }
+
+    /// Two routes of equal specificity that both answer a request: dispatch fails closed with a
+    /// `500` instead of picking one by name (Rust) or registration order (JS).
+    #[test]
+    fn an_unresolved_tie_fails_closed() {
+        static A: HandlerDef = def(
+            "/a/:id",
+            &["GET"],
+            "t::a",
+            CallerRule::Optional,
+            None,
+            Entry::Plain(tie_a),
+        );
+        static B: HandlerDef = def(
+            "/a/*",
+            &["GET"],
+            "t::b",
+            CallerRule::Optional,
+            None,
+            Entry::Plain(tie_b),
+        );
+        static C: HandlerDef = def(
+            "/a/:x",
+            &["POST"],
+            "t::c",
+            CallerRule::Optional,
+            None,
+            Entry::Plain(tie_b),
+        );
+        let defs: Vec<&'static HandlerDef> = vec![&A, &B, &C];
+        let call = |m: &str, p: &str| match dispatch(
+            &Table::new(&defs),
+            Request::new(m, p),
+            || unreachable!(),
+        ) {
+            Reply::Full(r) => r,
+            Reply::Streamed => unreachable!(),
+        };
+        assert_eq!(call("GET", "/a/1").status(), 500);
+        // Disjoint methods are no tie.
+        assert_eq!(body(&call("POST", "/a/1")), "b");
+        // `*` also matches the empty segment, which `:id` does not: B alone.
+        assert_eq!(body(&call("GET", "/a/")), "b");
     }
 }

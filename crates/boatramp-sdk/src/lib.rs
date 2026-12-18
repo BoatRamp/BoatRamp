@@ -56,7 +56,9 @@ pub use boatramp_sdk_macros::{FromRow, Table, handler, http, manifest};
 pub use caller::{Authenticator, Caller, Criterion, Decision, DefaultPolicy, IssuerTrust, Policy};
 pub use ctx::Ctx;
 pub use error::{Error, Result, SqlError};
-pub use router::{CallerRule, HandlerDef, Pattern, method_matches, registered};
+pub use router::{
+    CallerRule, HandlerDef, MAX_PATH_BYTES, Pattern, method_matches, path_is_canonical, registered,
+};
 pub use row::{FromRow, Row, Rows};
 pub use value::{FromValue, ToValue, Value};
 pub use web::{IntoResponse, Request, Response, ResponseStream};
@@ -87,6 +89,26 @@ pub mod raw {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::router::{Entry, respond};
+
+    /// The one constructor of a [`HandlerDef`](crate::HandlerDef) — for `#[handler]` / `#[http]`
+    /// only, which also emit the route's manifest line and registration marker.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn handler_def(
+        route: &'static str,
+        methods: &'static [&'static str],
+        name: &'static str,
+        caller: crate::CallerRule,
+        authorize: Option<&'static str>,
+        entry: Entry,
+        catch_all: bool,
+        file: &'static str,
+        line: u32,
+    ) -> crate::HandlerDef {
+        crate::HandlerDef::new(
+            route, methods, name, caller, authorize, entry, catch_all, file, line,
+        )
+    }
     pub use inventory;
 
     /// Copy a `&str` into a fixed-size byte array (for a `#[link_section]` manifest static whose

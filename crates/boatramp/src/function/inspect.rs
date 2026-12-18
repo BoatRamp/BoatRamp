@@ -205,8 +205,9 @@ impl Inspection {
                     .to_string(),
             );
         }
-        // Two routes of the same shape (captures normalized) whose methods overlap: which one
-        // serves a request would depend on handler names, not on anything the author wrote.
+        // Two equally specific routes that can both answer one request (some path matches both,
+        // and their methods overlap): which one serves it is decided by nothing the author wrote —
+        // the SDK routers refuse it at runtime (`500`), so the build refuses it first.
         let routes: Vec<&HandlerInfo> = declared.values().filter(|h| !h.http).copied().collect();
         for (i, a) in routes.iter().enumerate() {
             for b in &routes[i + 1..] {
@@ -219,7 +220,11 @@ impl Inspection {
                     || a.methods
                         .iter()
                         .any(|m| b.methods.iter().any(|n| n.eq_ignore_ascii_case(m)));
-                if overlap && route_shape(ra) == route_shape(rb) {
+                if overlap
+                    && boatramp_core::route::route_specificity(ra)
+                        == boatramp_core::route::route_specificity(rb)
+                    && boatramp_core::route::route_patterns_overlap(ra, rb)
+                {
                     problems.push(format!(
                         "ambiguous routes: {} ({ra}) and {} ({rb}) match the same requests — \
                          make one more specific or give them disjoint methods",
@@ -308,27 +313,6 @@ impl Completeness {
         }
         m
     }
-}
-
-/// A route pattern with every `:name` capture normalized (two routes of the same shape match the
-/// same paths).
-fn route_shape(route: &str) -> String {
-    let mut out = String::new();
-    let mut chars = route.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ':' {
-            while chars
-                .peek()
-                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_')
-            {
-                chars.next();
-            }
-            out.push(':');
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 pub(crate) fn method_list(methods: &[String]) -> String {
@@ -521,41 +505,59 @@ mod tests {
         assert_eq!(check.missing[0].function, "boatramp_example_orders::gex");
     }
 
-    #[test]
-    fn route_shapes_normalize_captures() {
-        assert_eq!(route_shape("/orders/:id/lines/:line"), "/orders/:/lines/:");
-        assert_eq!(route_shape("/orders/:order_id"), route_shape("/orders/:id"));
-        assert_ne!(route_shape("/orders/:id"), route_shape("/orders/*"));
-    }
-
-    /// Two handlers on the same route shape with overlapping methods fail the check.
+    /// Two handlers that can answer the same request (some path matches both, equal specificity,
+    /// overlapping methods) fail the check — not only same-shape routes: `/orders/:id` vs
+    /// `/orders/*` and `/orders/:id` vs `/:any/orders` are ambiguous too. Disjoint routes and a more
+    /// specific route are not.
     #[test]
     fn ambiguous_routes_are_flagged() {
-        // A second GET handler on `get`'s route shape (`/orders/:id` vs `/orders/:order`).
-        let mut insp = inspect(ORDERS).unwrap();
-        assert!(insp.completeness().problems.is_empty());
-        let dup = insp
-            .lines
-            .iter()
-            .find(|l| {
-                l.handler
-                    .as_ref()
-                    .is_some_and(|h| h.function.ends_with("::get"))
-            })
-            .cloned()
-            .unwrap();
-        let mut clone = dup.clone();
-        let mut h = clone.handler.take().unwrap();
-        h.function = "boatramp_example_orders::get_again".into();
-        h.route = Some("/orders/:order".into());
-        clone.handler = Some(h);
-        insp.lines.push(clone);
-        insp.registered
-            .insert("boatramp_example_orders::get_again".into());
-        let problems = insp.completeness().problems;
+        let with_route = |route: &str| {
+            let mut insp = inspect(ORDERS).unwrap();
+            assert!(insp.completeness().problems.is_empty());
+            let mut clone = insp
+                .lines
+                .iter()
+                .find(|l| {
+                    l.handler
+                        .as_ref()
+                        .is_some_and(|h| h.function.ends_with("::get"))
+                })
+                .cloned()
+                .unwrap();
+            let mut h = clone.handler.take().unwrap();
+            h.function = "boatramp_example_orders::get_again".into();
+            h.route = Some(route.into());
+            clone.handler = Some(h);
+            insp.lines.push(clone);
+            insp.registered
+                .insert("boatramp_example_orders::get_again".into());
+            insp.completeness()
+                .problems
+                .iter()
+                .any(|p| p.contains("ambiguous routes"))
+        };
+        // `get` is GET /orders/:id.
+        assert!(with_route("/orders/:order"), "same shape");
         assert!(
-            problems.iter().any(|p| p.contains("ambiguous routes")),
-            "{problems:?}"
+            with_route("/orders/*"),
+            "`*` vs `:id`: equal specificity, shared paths"
+        );
+        assert!(
+            with_route("/:any/orders"),
+            "crossing literals: `/orders/orders` matches both"
+        );
+        assert!(!with_route("/receipts/:id"), "disjoint");
+        assert!(
+            !with_route("/orderz/:id"),
+            "equally specific but disjoint: no request reaches both"
+        );
+        assert!(
+            !with_route("/orders/latest"),
+            "more specific: the router picks it"
+        );
+        assert!(
+            !with_route("/orders/**"),
+            "less specific: the router picks `:id`"
         );
     }
 

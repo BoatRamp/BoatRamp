@@ -13,1270 +13,150 @@
       "pattern": "/:splat"
     }
   ],
+  "canonical": [
+    {
+      "canonical": true,
+      "path": "/"
+    },
+    {
+      "canonical": true,
+      "path": "/orders"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/7"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/7/lines/3"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/7/x"
+    },
+    {
+      "canonical": true,
+      "path": "/assets/app.css"
+    },
+    {
+      "canonical": true,
+      "path": "/assets/a/b.css"
+    },
+    {
+      "canonical": true,
+      "path": "/api"
+    },
+    {
+      "canonical": true,
+      "path": "/api/"
+    },
+    {
+      "canonical": true,
+      "path": "/api/v1/users"
+    },
+    {
+      "canonical": true,
+      "path": "/a/b/app.js"
+    },
+    {
+      "canonical": true,
+      "path": "/app.js"
+    },
+    {
+      "canonical": true,
+      "path": "/a/b/c"
+    },
+    {
+      "canonical": true,
+      "path": "/a//c"
+    },
+    {
+      "canonical": true,
+      "path": "/x-1-2-3"
+    },
+    {
+      "canonical": true,
+      "path": "/files/a/b/raw"
+    },
+    {
+      "canonical": true,
+      "path": "/files/raw"
+    },
+    {
+      "canonical": true,
+      "path": "/u/42.json"
+    },
+    {
+      "canonical": true,
+      "path": "/ü/ñ"
+    },
+    {
+      "canonical": true,
+      "path": ""
+    },
+    {
+      "canonical": true,
+      "path": "/count"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/../admin"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/%2e%2e/admin"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/%2E%2E/admin"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/.%2e/admin"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/./7"
+    },
+    {
+      "canonical": false,
+      "path": "/orders/%2e/7"
+    },
+    {
+      "canonical": false,
+      "path": "/orders\\7"
+    },
+    {
+      "canonical": false,
+      "path": "/api/..\\count"
+    },
+    {
+      "canonical": false,
+      "path": "/assets/.."
+    },
+    {
+      "canonical": true,
+      "path": "/orders/..."
+    },
+    {
+      "canonical": true,
+      "path": "/orders/.7"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/7."
+    },
+    {
+      "canonical": true,
+      "path": "/api/v1/%2f.."
+    }
+  ],
   "cases": [
     {
-      "match": {
-        "params": {},
-        "splat": null
-      },
-      "path": "/",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/orders"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": null
-      },
-      "path": "/orders",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/orders"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": {
-        "params": {
-          "id": "7"
-        },
-        "splat": null
-      },
-      "path": "/orders/7",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/orders/:id"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": {
-        "params": {
-          "id": "7",
-          "line": "3"
-        },
-        "splat": null
-      },
-      "path": "/orders/7/lines/3",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/orders/:id/lines/:line"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": null
-      },
-      "path": "/assets/app.css",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/assets/*"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/api/**"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": ""
-      },
-      "path": "/api/",
-      "pattern": "/api/**"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": "v1/users"
-      },
-      "path": "/api/v1/users",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/api/**"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "**.js"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": "/a/b/app"
-      },
-      "path": "/a/b/app.js",
-      "pattern": "**.js"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": "/app"
-      },
-      "path": "/app.js",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "**.js"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": null
-      },
-      "path": "/a/b/c",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": null
-      },
-      "path": "/a//c",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/a/*/c"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": {
-        "params": {
-          "a": "1-2",
-          "b": "3"
-        },
-        "splat": null
-      },
-      "path": "/x-1-2-3",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/x-:a-:b"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": {
-        "params": {},
-        "splat": "a/b"
-      },
-      "path": "/files/a/b/raw",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/u/42.json",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/files/**/raw"
-    },
-    {
-      "match": null,
-      "path": "/",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/orders",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/orders/",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/orders/7",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/lines/3",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/orders/7/x",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/assets/app.css",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/assets/a/b.css",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/api",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/api/",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/api/v1/users",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/a/b/app.js",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/app.js",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/a/b/c",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/a//c",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/x-1-2-3",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/files/a/b/raw",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/files/raw",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": {
-        "params": {
-          "id": "42"
-        },
-        "splat": null
-      },
-      "path": "/u/42.json",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/ü/ñ",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "",
-      "pattern": "/u/:id.json"
-    },
-    {
-      "match": null,
-      "path": "/count",
-      "pattern": "/u/:id.json"
-    },
-    {
       "match": null,
       "path": "/",
       "pattern": "*"
@@ -1387,6 +267,71 @@
     {
       "match": null,
       "path": "/count",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
       "pattern": "*"
     },
     {
@@ -1566,6 +511,1018 @@
       "pattern": "**"
     },
     {
+      "match": {
+        "params": {},
+        "splat": "/orders/../admin"
+      },
+      "path": "/orders/../admin",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/%2e%2e/admin"
+      },
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/%2E%2E/admin"
+      },
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/.%2e/admin"
+      },
+      "path": "/orders/.%2e/admin",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/./7"
+      },
+      "path": "/orders/./7",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/%2e/7"
+      },
+      "path": "/orders/%2e/7",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders\\7"
+      },
+      "path": "/orders\\7",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/api/..\\count"
+      },
+      "path": "/api/..\\count",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/assets/.."
+      },
+      "path": "/assets/..",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/..."
+      },
+      "path": "/orders/...",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/.7"
+      },
+      "path": "/orders/.7",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/7."
+      },
+      "path": "/orders/7.",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/api/v1/%2f.."
+      },
+      "path": "/api/v1/%2f..",
+      "pattern": "**"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "**.js"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/a/b/app"
+      },
+      "path": "/a/b/app.js",
+      "pattern": "**.js"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/app"
+      },
+      "path": "/app.js",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "**.js"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/a/b/c",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/a//c",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/api/**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": ""
+      },
+      "path": "/api/",
+      "pattern": "/api/**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "v1/users"
+      },
+      "path": "/api/v1/users",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/api/**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "..\\count"
+      },
+      "path": "/api/..\\count",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/api/**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "v1/%2f.."
+      },
+      "path": "/api/v1/%2f..",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/assets/app.css",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/assets/..",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/assets/*"
+    },
+    {
       "match": null,
       "path": "/",
       "pattern": "/count"
@@ -1680,6 +1637,427 @@
     },
     {
       "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "a/b"
+      },
+      "path": "/files/a/b/raw",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/orders"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/orders/*"
     },
@@ -1793,6 +2171,817 @@
       "match": null,
       "path": "/count",
       "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/...",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/.7",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/7.",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "7"
+        },
+        "splat": null
+      },
+      "path": "/orders/7",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "..."
+        },
+        "splat": null
+      },
+      "path": "/orders/...",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": ".7"
+        },
+        "splat": null
+      },
+      "path": "/orders/.7",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "7."
+        },
+        "splat": null
+      },
+      "path": "/orders/7.",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "7",
+          "line": "3"
+        },
+        "splat": null
+      },
+      "path": "/orders/7/lines/3",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/x-1-2-3",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "42"
+        },
+        "splat": null
+      },
+      "path": "/u/42.json",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/7",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/lines/3",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/7/x",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/assets/app.css",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/assets/a/b.css",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/api",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/api/",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/users",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/a/b/app.js",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/app.js",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/a/b/c",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/a//c",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": {
+        "params": {
+          "a": "1-2",
+          "b": "3"
+        },
+        "splat": null
+      },
+      "path": "/x-1-2-3",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/files/a/b/raw",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/files/raw",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/u/42.json",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/ü/ñ",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/count",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/../admin",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e%2e/admin",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2E%2E/admin",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/.%2e/admin",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/./7",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/%2e/7",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders\\7",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/api/..\\count",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/assets/..",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/...",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/.7",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/7.",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/api/v1/%2f..",
+      "pattern": "/x-:a-:b"
     }
   ],
   "generated_by": "boatramp_types::matcher::Pattern + route::method_matches (the host's own matcher)",
