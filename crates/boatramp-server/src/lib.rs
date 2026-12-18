@@ -622,6 +622,8 @@ struct HandlerRuntimeInner {
     /// ([`FunctionInvoker::scoped`]) resolving the caller's siblings within its
     /// own tenant project, not `default`.
     invoker: std::sync::OnceLock<Arc<function_runtime::FunctionInvoker>>,
+    /// Per-project reuse of the legacy-persona trust scan (issuer-less pre-0.17 seals).
+    persona_scan_cache: handler_dispatch::PersonaScanCache,
     /// The supergraph runner backing the `graphql` capability: runs a guest's GraphQL
     /// operation against the project's composed supergraph in-process (plan + execute over
     /// the invoke path). Set once at startup alongside [`invoker`](Self::invoker); unset ⇒ the
@@ -1117,6 +1119,7 @@ impl HandlerRuntime {
                 watch_provider: std::sync::OnceLock::new(),
                 provision_tier: std::sync::OnceLock::new(),
                 invoker: std::sync::OnceLock::new(),
+                persona_scan_cache: handler_dispatch::PersonaScanCache::default(),
                 federation_runner: std::sync::OnceLock::new(),
                 #[cfg(feature = "email")]
                 email_profile_store: std::sync::OnceLock::new(),

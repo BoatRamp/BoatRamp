@@ -342,14 +342,19 @@ pub(crate) fn persona_from_claims(
 
 /// The verified issuer of a presented bearer and whether its roles are unambiguous for `cfg`'s
 /// verifier: [`IssuerTrustMode::Single`](boatramp_core::cose::IssuerTrustMode) under single-issuer
-/// trust or when the issuer is the bound `persona_issuer`, else `Multi`. `None` when the verified
-/// claims carry no usable `iss`.
+/// trust or when the issuer is the bound `persona_issuer`, else `Multi`. A token that omits `iss`
+/// (the JWT verifier checks `iss` only when present) can only have been accepted by a single-issuer
+/// verifier, so it is sealed as THAT configured issuer — a new seal is never issuer-less. `None` only
+/// when neither the token nor a single-issuer config names one.
 #[cfg(all(feature = "handlers", feature = "oidc"))]
 pub(crate) fn sealed_issuer_for(
     cfg: &boatramp_core::config::HandlerGraphqlTokenClaims,
     claims: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<boatramp_core::cose::SealedIssuer> {
-    let iss = claims.get("iss")?.as_str().filter(|s| !s.is_empty())?;
+    let iss = match claims.get("iss") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty())?,
+        None => cfg.single_issuer().filter(|s| !s.is_empty())?,
+    };
     let trust = if cfg.persona_issuer_permits(Some(iss)) {
         boatramp_core::cose::IssuerTrustMode::Single
     } else {
@@ -3562,6 +3567,39 @@ mod gap3_tests {
                 trust: boatramp_core::cose::IssuerTrustMode::Single,
             })
         );
+        // An IdP token that omits `iss` (accepted: the verifier checks `iss` only when present) seals
+        // the configured single issuer — never an issuer-less persona — so the async reader (SDK or
+        // `current-principal-issuer()`) sees `single`.
+        let no_iss = ed25519_token(
+            &app_key,
+            "app-1",
+            serde_json::json!({ "exp": exp, "tid": "tenant_B", "role": "Integration" }),
+        );
+        let sealed = persona_source.seal_presented(&no_iss).await.unwrap();
+        let v = verify_context_full(
+            &sealed,
+            &fleet.public_key(),
+            boatramp_core::time::now_unix(),
+        )
+        .unwrap();
+        assert_eq!(v.persona.as_deref(), Some("Integration"));
+        assert_eq!(
+            v.issuer,
+            Some(boatramp_core::cose::SealedIssuer {
+                issuer: ISS.to_string(),
+                trust: boatramp_core::cose::IssuerTrustMode::Single,
+            }),
+            "an iss-less token seals the configured single issuer"
+        );
+        let resolved = crate::handler_dispatch::resolve_sealed_principal(
+            Some(&sealed),
+            Some(&fleet.public_key()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.issuer().map(|i| i.trust),
+            Some(boatramp_handlers::PrincipalIssuerTrust::Single)
+        );
         // ... and when the persona is bound to ANOTHER issuer (a config that bypassed apply), the
         // runtime backstop seals the tenant with NO persona and `multi` trust.
         let mut unbound_cfg = token_cfg.clone();
@@ -3686,8 +3724,18 @@ mod gap3_tests {
             ..Default::default()
         };
         assert_eq!(trust(&single, "https://a.example").unwrap().1, Single);
-        // No usable `iss` ⇒ none.
-        assert!(sealed_issuer_for(&single, &serde_json::Map::new()).is_none());
+        // A token with no `iss` under single-issuer trust is sealed as THE configured issuer.
+        assert_eq!(
+            sealed_issuer_for(&single, &serde_json::Map::new()).map(|i| (i.issuer, i.trust)),
+            Some(("https://a.example".to_string(), Single))
+        );
+        // … never under multi-issuer trust, and a present-but-unusable `iss` is never replaced.
+        assert!(sealed_issuer_for(&two(None), &serde_json::Map::new()).is_none());
+        let empty_iss = match serde_json::json!({ "iss": "" }) {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert!(sealed_issuer_for(&single, &empty_iss).is_none());
     }
 
     /// The persona extractor (PLAN-async-persona / Backend C3): a SINGLE scalar only — a string, or a
