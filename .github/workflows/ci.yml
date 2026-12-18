@@ -1036,19 +1036,24 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
-          # gate <name> <expected-pass-count> <marker…> -- <cargo-zigbuild test args…>
+          # gate <name> <expected-pass-count> <marker…> -- <cargo-zigbuild test args…> [-- <test-binary args…>]
+          # The cargo args and the test-binary args are kept apart: `--no-run` is a CARGO flag, so it
+          # must precede the `--` (appended after it, the test binary rejects it — run 50266024820).
           gate() {
             local name="$1" passes="$2"; shift 2
-            local markers=()
+            local markers=() cargo_args=()
             while [ "$1" != "--" ]; do markers+=("$1"); shift; done
             shift
+            while [ $# -gt 0 ] && [ "$1" != "--" ]; do cargo_args+=("$1"); shift; done
+            [ $# -gt 0 ] && shift
+            local test_args=("$@")
             local log="sdk-$name.log"
             echo "::group::build ($name)"
-            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "$@" --no-run 2>&1 | tee "$log.build" \
+            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "${cargo_args[@]}" --no-run 2>&1 | tee "$log.build" \
               || { echo "::endgroup::"; echo "::error::sdk gate $name failed to BUILD" >&2; exit 1; }
             echo "::endgroup::"
             local start; start=$(date +%s)
-            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "$@" 2>&1 | tee "$log" \
+            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "${cargo_args[@]}" -- "${test_args[@]}" 2>&1 | tee "$log" \
               || { echo "::error::sdk gate $name FAILED" >&2; exit 1; }
             echo "GATE_TIMING gate=sdk-$name phase=measurement seconds=$(( $(date +%s) - start ))"
             grep -qE "test result: ok\. $passes passed" "$log" \

@@ -25,6 +25,74 @@ const COMPONENTIZE_JS_VERSION: &str = "0.23.0";
 /// patched copy of the SAME pinned wizer (`jcoWizer` in flake.nix).
 const WIZER_BIN_ENV: &str = "BOATRAMP_JCO_WIZER_BIN";
 
+/// Point the JS toolchain's wasmtime compilation cache somewhere writable.
+///
+/// The wizer pre-initializer that ComponentizeJS runs embeds wasmtime with its on-disk compilation
+/// cache ENABLED, rooted at `$XDG_CACHE_HOME/wasmtime` (Linux default `$HOME/.cache`), and it fails
+/// the whole build — `failed to create cache directory … Read-only file system` — when that
+/// directory cannot be created. A cache is an optimization, never a build input, so a host whose
+/// home is read-only (a hardened service account, a CI runner, a sandbox) must still build: when the
+/// default location is not writable, the jco child gets `XDG_CACHE_HOME=<project>/.boatramp/cache`
+/// (the project directory is already where the build writes its output). A writable default is
+/// left untouched, so a normal host keeps its shared cache. macOS roots the cache under
+/// `~/Library/Caches` (XDG is not consulted there), so this is Linux/BSD only.
+fn ensure_writable_wasmtime_cache(cmd: &mut tokio::process::Command, project: &std::path::Path) {
+    if let Some(fallback) = wasmtime_cache_fallback(
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+        project,
+    ) {
+        tracing::info!(
+            "the default wasmtime cache directory is not writable; caching the JS build's \
+             pre-initialization under {}",
+            fallback.display()
+        );
+        cmd.env("XDG_CACHE_HOME", fallback);
+    }
+}
+
+/// The `XDG_CACHE_HOME` to hand the jco child, or `None` to leave the environment as is (see
+/// [`ensure_writable_wasmtime_cache`]).
+fn wasmtime_cache_fallback(
+    xdg_cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    project: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if cfg!(any(target_os = "macos", windows)) {
+        return None;
+    }
+    let base = xdg_cache_home
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".cache")));
+    if base.is_some_and(|b| dir_is_writable(&b.join("wasmtime"))) {
+        return None;
+    }
+    let fallback = project.join(".boatramp").join("cache");
+    std::fs::create_dir_all(&fallback).ok()?;
+    Some(std::path::absolute(&fallback).unwrap_or(fallback))
+}
+
+/// Whether `dir` exists (or can be created) and accepts a new file — `create_dir_all` alone
+/// succeeds on an existing read-only directory.
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".boatramp-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Build a function project to a component and return the produced `.wasm` path.
 /// The language is detected from the project files: `Cargo.toml` ⇒ Rust
 /// (`cargo build --target wasm32-wasip2`), `package.json` ⇒ JS
@@ -144,6 +212,7 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     if let Some(wizer) = std::env::var_os(WIZER_BIN_ENV).filter(|v| !v.is_empty()) {
         cmd.arg("--wizer-bin").arg(wizer);
     }
+    ensure_writable_wasmtime_cache(&mut cmd, dir);
     let status = cmd.current_dir(dir).status().await?;
     if !status.success() {
         return Err(FunctionError::BuildFailed);
@@ -300,8 +369,8 @@ pub(super) async fn locate_rust_component(dir: &std::path::Path) -> Result<std::
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV, raw_jco_command, rust_artifact,
-        stdout_only,
+        COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV, dir_is_writable, raw_jco_command,
+        rust_artifact, stdout_only,
     };
 
     /// A raw JS build prefers the project's lockfile-pinned `node_modules/.bin/jco` and only
@@ -324,6 +393,92 @@ mod tests {
         assert_eq!(args[0], "componentize");
         assert!(!args.iter().any(|a| a == "--yes"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A per-test scratch dir, removed (after restoring write permission) on drop.
+    #[cfg(unix)]
+    struct Scratch(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Scratch {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for d in ["home", "ro"] {
+                let _ = std::fs::set_permissions(
+                    self.0.join(d),
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[cfg(unix)]
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "boatramp-wasmtime-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// A read-only cache base (the CI pool runner's `$HOME`) redirects the JS build's wasmtime cache
+    /// into the project; a writable one is left alone. CI run 50266024820: wizer aborted every JS
+    /// build with `failed to create cache directory: …/.cache/wasmtime (Read-only file system)`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_unwritable_wasmtime_cache_falls_back_into_the_project() {
+        use super::wasmtime_cache_fallback;
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("fallback");
+        let project = root.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let ro_home = root.path().join("home");
+        std::fs::create_dir_all(&ro_home).unwrap();
+        std::fs::set_permissions(&ro_home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(ro_home.join("probe"), b"x").is_ok() {
+            eprintln!("running as root: permission bits do not bind; nothing to assert");
+            return;
+        }
+        // Unwritable `$HOME/.cache` (no XDG override) → the project-local cache.
+        let got = wasmtime_cache_fallback(None, Some(ro_home.clone().into()), &project).unwrap();
+        assert!(got.ends_with(".boatramp/cache") && got.is_dir(), "{got:?}");
+        // The same through an unwritable `$XDG_CACHE_HOME`.
+        assert!(wasmtime_cache_fallback(Some(ro_home.clone().into()), None, &project).is_some());
+        // A writable base is left untouched (a normal host keeps its shared cache).
+        let rw = root.path().join("rw");
+        assert_eq!(
+            wasmtime_cache_fallback(Some(rw.clone().into()), Some(ro_home.into()), &project),
+            None
+        );
+        assert!(rw.join("wasmtime").is_dir());
+    }
+
+    /// `create_dir_all` succeeds on an existing read-only directory, so writability is probed.
+    #[cfg(unix)]
+    #[test]
+    fn writability_is_probed_not_inferred_from_existence() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("probe");
+        assert!(dir_is_writable(&root.path().join("a/b")));
+        let ro = root.path().join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(ro.join("probe"), b"x").is_ok() {
+            eprintln!("running as root: permission bits do not bind; nothing to assert");
+            return;
+        }
+        assert!(!dir_is_writable(&ro));
+        assert!(
+            std::fs::read_dir(&ro).unwrap().next().is_none(),
+            "no probe left behind"
+        );
     }
 
     /// Only stdout is captured: stderr (where cargo writes a failing build's errors) is passed

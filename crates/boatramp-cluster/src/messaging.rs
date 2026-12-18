@@ -2598,6 +2598,39 @@ mod tests {
         shutdown(rafts).await;
     }
 
+    /// Block until EVERY node's applied view shows `topic` has a registered consumer group.
+    ///
+    /// A publisher decides whether to RETAIN a message for the topic's groups from its OWN applied
+    /// state (`topic_has_groups`, documented as able to lag a just-committed registration on a
+    /// follower). A test that registers a group on node 1 and then immediately publishes from node 2/3
+    /// races that apply lag: under CPU contention the follower can still see "no groups", so the
+    /// message is not retained and never reaches the group (CI run 50266024820: 29 of 30). The
+    /// register-then-publish contract assumes the registration has been observed, so wait for it on
+    /// every node (generous, event-driven budget) rather than racing replication.
+    async fn await_groups_visible_everywhere(
+        mqs: &BTreeMap<NodeId, Arc<RaftMessaging>>,
+        topic: &str,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut all = true;
+            for mq in mqs.values() {
+                if !mq.topic_has_groups(topic).await {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a consumer-group registration on `{topic}` never replicated to every node (60s)"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// An initialized `n`-node in-process cluster, each node fronted by a
     /// [`RaftMessaging`] over **one shared** payload store. Returns the rafts
     /// (for shutdown) and the per-node coordinators.
@@ -2840,6 +2873,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        await_groups_visible_everywhere(&mqs, t).await;
         mqs[&2].publish(t, b"progress").await.unwrap();
         mqs[&2].publish(t, b"result").await.unwrap();
         // Precondition on the leader: the `ret` group exists and the topic has backlog (work-queue
@@ -4941,6 +4975,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Publish only once every publisher has OBSERVED the registration (see the helper) —
+        // otherwise a lagging follower legitimately skips retention and the message never
+        // reaches the group.
+        await_groups_visible_everywhere(&mqs, t).await;
         const N: usize = 30;
         for i in 0..N {
             let node = (i as u64 % 3) + 1;

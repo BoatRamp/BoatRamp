@@ -199,7 +199,7 @@ pub fn settings(_ctx: Ctx, _req: Request) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use boatramp_sdk::Request;
-    use boatramp_sdk::caller::VERIFIED_CLAIMS_HEADER;
+    use boatramp_sdk::caller::{VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER};
     use boatramp_sdk::testing::call;
 
     // The router and prologue run off-host through the real dispatch (host calls fail OffHost, so
@@ -213,10 +213,26 @@ mod tests {
         let r =
             call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user));
         assert_eq!(r.status(), 403);
-        // A staff caller passes the prologue and reaches the handler (which then needs the host).
+        // Roles are issuer-bound: a staff claim from a verifier the host did NOT mark as
+        // single-issuer (no trust verdict, or `multi`) is refused — `role(staff)` alone cannot tell
+        // which issuer minted it.
         let staff = r#"{"sub":"u2","role":"staff"}"#;
         let r =
             call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, staff));
+        assert_eq!(r.status(), 403);
+        let r = call(
+            Request::new("POST", "/orders/1/pay")
+                .with_header(VERIFIED_CLAIMS_HEADER, staff)
+                .with_header(VERIFIED_ISSUER_TRUST_HEADER, "multi"),
+        );
+        assert_eq!(r.status(), 403);
+        // Under single-issuer trust the staff caller passes the prologue and reaches the handler
+        // (which then needs the host, so it fails off-host).
+        let r = call(
+            Request::new("POST", "/orders/1/pay")
+                .with_header(VERIFIED_CLAIMS_HEADER, staff)
+                .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single"),
+        );
         assert_eq!(r.status(), 500);
         assert_eq!(call(Request::new("GET", "/orders/x")).status(), 404);
     }

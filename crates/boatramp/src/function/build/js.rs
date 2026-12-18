@@ -75,7 +75,10 @@ pub(super) async fn build_sdk(dir: &Path) -> Result<PathBuf> {
     // `spawn` + `wait_with_output`, not `output()`: tokio's `output()` forces BOTH stdout and
     // stderr to pipes, which would swallow the progress (bundle, route table, world, requires) that
     // must stream to the terminal. Only stdout (the `--json` result) is captured.
-    let output = tokio::process::Command::new("node")
+    let mut cmd = tokio::process::Command::new("node");
+    // The SDK pipeline runs jco (and its wizer) as a child of this node process.
+    super::ensure_writable_wasmtime_cache(&mut cmd, dir);
+    let output = cmd
         .arg(&cli)
         .arg("--project")
         .arg(dir)
