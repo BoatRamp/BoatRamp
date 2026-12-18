@@ -46,10 +46,11 @@ pub enum Entry {
 
 /// One registered handler (what `#[handler]` / `#[http]` submit).
 ///
-/// Sealed: its fields are private and the only constructor is the macros' hidden
-/// `__private::handler_def`, so every served route is one a `#[handler]` / `#[http]` declared —
-/// with its `boatramp:function-manifest` line and registration marker. The manifest's route table
-/// (`boatramp function routes`) is still advisory: what is enforced is this dispatch's prologue.
+/// Its fields are private and its constructor is the macros' doc-hidden `__private::handler_def`,
+/// so it is not built by hand in ordinary code — but that item is reachable by any crate linked
+/// into the component, so a route without a manifest line is possible. The manifest's route table
+/// (`boatramp function routes`) is therefore advisory; what is enforced is this dispatch's
+/// prologue (`caller` / `authorize`), which every registered handler runs behind.
 ///
 /// ```compile_fail
 /// // Not constructible by hand:

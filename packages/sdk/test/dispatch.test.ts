@@ -63,7 +63,7 @@ const rawReq = (method: string, path: string) =>
   ({ url: `http://site${path}`, method, headers: new Headers() }) as unknown as Request;
 
 describe("raw-path routing (parity with the host and the Rust SDK)", () => {
-  test("a path the URL parser would rewrite is refused 400, never routed elsewhere", async () => {
+  test("a dot-segment or backslash path is refused 400, never routed elsewhere", async () => {
     let admin = 0;
     handler({ route: "/partner/**" }, () => "partner");
     handler({ route: "/admin/**" }, () => {
@@ -81,8 +81,12 @@ describe("raw-path routing (parity with the host and the Rust SDK)", () => {
       expect((await dispatch(rawReq("GET", p))).status, p).toBe(400);
     }
     expect(admin).toBe(0);
-    // A path the parser would percent-encode is also a mismatch: refused rather than re-routed.
-    expect((await dispatch(rawReq("GET", "/partner/{x}"))).status).toBe(400);
+    // A raw form a serializer would percent-encode (`"`, `{`, `}`) cannot cross a segment: it is
+    // routed as is, exactly like the host and the Rust SDK route it.
+    for (const p of ["/partner/{x}", '/partner/"q"', "/partner/a}b"]) {
+      const r = await dispatch(rawReq("GET", p));
+      expect([r.status, (await r.text()).trim()], p).toEqual([200, "partner"]);
+    }
     expect(await (await dispatch(rawReq("GET", "/partner/a.b/..."))).text()).toBe("partner");
   });
 

@@ -153,6 +153,18 @@
     {
       "canonical": true,
       "path": "/api/v1/%2f.."
+    },
+    {
+      "canonical": true,
+      "path": "/orders/{x}"
+    },
+    {
+      "canonical": true,
+      "path": "/orders/\"q\""
+    },
+    {
+      "canonical": true,
+      "path": "/orders/a}b"
     }
   ],
   "cases": [
@@ -332,6 +344,21 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "*"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
       "pattern": "*"
     },
     {
@@ -615,6 +642,30 @@
       "pattern": "**"
     },
     {
+      "match": {
+        "params": {},
+        "splat": "/orders/{x}"
+      },
+      "path": "/orders/{x}",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/\"q\""
+      },
+      "path": "/orders/\"q\"",
+      "pattern": "**"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": "/orders/a}b"
+      },
+      "path": "/orders/a}b",
+      "pattern": "**"
+    },
+    {
       "match": null,
       "path": "/",
       "pattern": "**.js"
@@ -796,6 +847,21 @@
       "pattern": "**.js"
     },
     {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "**.js"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "**.js"
+    },
+    {
       "match": {
         "params": {},
         "splat": null
@@ -975,6 +1041,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/a/*/c"
     },
@@ -1152,6 +1233,21 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/a/*/c"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
       "pattern": "/a/*/c"
     },
     {
@@ -1343,6 +1439,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/api/**"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/assets/*"
     },
@@ -1524,6 +1635,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/assets/*"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/count"
     },
@@ -1698,6 +1824,21 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/count"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
       "pattern": "/count"
     },
     {
@@ -1880,6 +2021,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/files/**/raw"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/orders"
     },
@@ -2058,6 +2214,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/orders"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/orders/*"
     },
@@ -2244,6 +2415,30 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/{x}",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/\"q\"",
+      "pattern": "/orders/*"
+    },
+    {
+      "match": {
+        "params": {},
+        "splat": null
+      },
+      "path": "/orders/a}b",
       "pattern": "/orders/*"
     },
     {
@@ -2442,6 +2637,36 @@
       "pattern": "/orders/:id"
     },
     {
+      "match": {
+        "params": {
+          "id": "{x}"
+        },
+        "splat": null
+      },
+      "path": "/orders/{x}",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "\"q\""
+        },
+        "splat": null
+      },
+      "path": "/orders/\"q\"",
+      "pattern": "/orders/:id"
+    },
+    {
+      "match": {
+        "params": {
+          "id": "a}b"
+        },
+        "splat": null
+      },
+      "path": "/orders/a}b",
+      "pattern": "/orders/:id"
+    },
+    {
       "match": null,
       "path": "/",
       "pattern": "/orders/:id/lines/:line"
@@ -2620,6 +2845,21 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/orders/:id/lines/:line"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
       "pattern": "/orders/:id/lines/:line"
     },
     {
@@ -2804,6 +3044,21 @@
     },
     {
       "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
+      "pattern": "/u/:id.json"
+    },
+    {
+      "match": null,
       "path": "/",
       "pattern": "/x-:a-:b"
     },
@@ -2981,6 +3236,21 @@
     {
       "match": null,
       "path": "/api/v1/%2f..",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/{x}",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/\"q\"",
+      "pattern": "/x-:a-:b"
+    },
+    {
+      "match": null,
+      "path": "/orders/a}b",
       "pattern": "/x-:a-:b"
     }
   ],

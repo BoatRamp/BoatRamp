@@ -1586,6 +1586,20 @@ pub(super) async fn run_scheduler_tick(
     Ok((acked, cron_handles))
 }
 
+/// The handler a cron fires: the GET handler matching `route`, only when `route` is a canonical
+/// path (the runtime backstop of the apply-time refusal in `DeployConfig::check_handlers`, so the
+/// host's canonical-path invariant holds on the cron lane too).
+#[cfg(feature = "handlers")]
+fn cron_handler<'a>(
+    handlers: &'a [boatramp_core::config::HandlerConfig],
+    route: &str,
+) -> Option<&'a boatramp_core::config::HandlerConfig> {
+    if !route::handler_path_is_canonical(route) {
+        return None;
+    }
+    route::match_handler(handlers, "GET", route)
+}
+
 /// Fire one cron: dispatch the declared handler route in-process (loopback,
 /// never a network hop) with a synthetic `GET`, scoped to the deployment's
 /// namespace. The response is drained and discarded — a cron has no caller.
@@ -1606,8 +1620,12 @@ async fn fire_cron(
     // alias (fail closed). The sole input that can let a `run_as: deployer` cron fire as system.
     activator_is_system: bool,
 ) {
-    let Some(handler) = route::match_handler(&manifest.config.handlers, "GET", &cron.route) else {
-        tracing::warn!(site, route = %cron.route, "cron route matches no GET handler");
+    let Some(handler) = cron_handler(&manifest.config.handlers, &cron.route) else {
+        tracing::warn!(
+            site,
+            route = %cron.route,
+            "cron route matches no GET handler (or is not a canonical path)"
+        );
         return;
     };
     let Some(entry) = manifest.files.get(&handler.component) else {
@@ -1941,6 +1959,19 @@ pub(super) fn handler_error_response(err: &boatramp_handlers::HandlerError) -> R
 mod consumer_scope_gate {
     use super::consumer_dispatch_scope;
     use boatramp_core::project::ProjectRef;
+
+    /// A cron never fires a non-canonical route, even when a handler pattern matches it.
+    #[test]
+    fn a_cron_fires_only_a_canonical_route() {
+        let handlers: Vec<boatramp_core::config::HandlerConfig> = vec![
+            serde_json::from_value(serde_json::json!({ "route": "/**", "component": "a.wasm" }))
+                .unwrap(),
+        ];
+        assert!(super::cron_handler(&handlers, "/tasks/x").is_some());
+        for bad in ["/tasks/../x", "/tasks/%2E%2e/x", "/tasks/./x", "/tasks\\x"] {
+            assert!(super::cron_handler(&handlers, bad).is_none(), "{bad}");
+        }
+    }
 
     /// GATE (boatramp-consumer-blob-scope-bug) — a consumer/cron dispatch scope is PROJECT-QUALIFIED,
     /// identical to the handler path, so its `wasi:blobstore` (`hblob/{scope}/…`) and plain-topic

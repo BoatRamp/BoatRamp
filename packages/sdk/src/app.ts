@@ -11,8 +11,7 @@
 // (web-standard `Request`/`Response`); dispatch:
 //   1. match the RAW request path (as the host routed it, never a WHATWG-normalised one) with
 //      boatramp's route globs (`./router.ts`), the most specific route winning; a path over 8 KiB
-//      is `414`, a non-canonical one (dot segments, backslashes — or any path the URL parser would
-//      rewrite) `400`; a path that matches but not for this method is `405` (with `allow`), none
+//      is `414`, a non-canonical one (dot segments — also `%2e`-encoded — or backslashes) `400`; a path that matches but not for this method is `405` (with `allow`), none
 //      is `404`, and two equally specific routes that both answer it a `500` (never a silent pick);
 //   2. the prologue, BEFORE the handler body: `caller: "required"` with no host-verified caller
 //      is `401`; `authorize: "<criterion>"` is decided by the `Policy` — denied is `401` (no
@@ -414,18 +413,12 @@ export async function dispatch(
   } else if (catchAll.length === 0 && routes.length > 0) {
     // Route on the RAW path the host routed — never `new URL(req.url).pathname`, which WHATWG-
     // normalises (`..`, `%2e%2e`, `\` → `/`) and could land on a different route than the host
-    // matched. A path the parser WOULD rewrite is refused, as is any dot-segment/backslash path.
+    // matched. A dot-segment / backslash path — exactly the host's `handler_path_is_canonical`
+    // rule — is refused; any other raw form (`"`, `{`, `}`, which a serializer would percent-encode
+    // but cannot move across segments) is routed as is, like the host and the Rust SDK route it.
     const path = rawPath(req.url);
     if (utf8Length(path) > MAX_PATH_BYTES) return plain(414, "uri too long");
-    let normalised: string | undefined;
-    try {
-      normalised = new URL(req.url).pathname;
-    } catch {
-      normalised = undefined;
-    }
-    if (!pathIsCanonical(path) || normalised !== path) {
-      return plain(400, "non-canonical request path");
-    }
+    if (!pathIsCanonical(path)) return plain(400, "non-canonical request path");
     let best: [HandlerDef, Captures, [number, boolean, number]] | undefined;
     let tied = false;
     const allow: string[] = [];

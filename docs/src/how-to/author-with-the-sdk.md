@@ -228,8 +228,9 @@ requires (stamped): orm-subquery, streaming
 
 The table is for review, not enforcement: what is enforced is the SDK's dispatch,
 which runs the `caller` / `authorize` checks before every handler body. The SDK
-serves only routes its `#[handler]` / `handler(...)` declarations registered while
-the component loaded — they cannot be added or changed later.
+serves the routes registered while the component loaded — normally exactly your
+`#[handler]` / `handler(...)` declarations, though any code linked into the
+component could register one — and none can be added or changed after that.
 
 The format of what gets stamped is in the
 [function manifest reference](../reference/function-manifest.md).

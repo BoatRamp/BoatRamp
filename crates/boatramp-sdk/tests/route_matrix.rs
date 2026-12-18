@@ -36,6 +36,11 @@ const NORMALISATION_PATHS: &[&str] = &[
     "/orders/.7",
     "/orders/7.",
     "/api/v1/%2f..",
+    // Raw forms a WHATWG serializer would percent-encode but the http crate accepts: canonical,
+    // matched raw by all three.
+    "/orders/{x}",
+    "/orders/\"q\"",
+    "/orders/a}b",
 ];
 
 fn host_match(pattern: &str, path: &str) -> Value {

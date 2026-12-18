@@ -69,7 +69,7 @@ never reads it.
 
 The route table is advisory (`boatramp function routes`); enforcement is the dispatcher, which
 routes on the RAW request path (`414` over 8 KiB; `400` for a dot-segment, `%2e`-encoded or
-backslash path, or any path the URL parser would rewrite), refuses an unresolved tie between
+backslash path — the host's rule), refuses an unresolved tie between
 equally specific routes (`500`), and runs the caller/authorization prologue first. Registrations
 are frozen, and a `handler(...)` / `setPolicy` after the component starts serving throws.
 
