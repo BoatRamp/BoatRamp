@@ -41,6 +41,32 @@ struct Order {
     created: jiff::Timestamp,
 }
 
+/// The `examples/handlers/orders` models (the `orders_*`/`settings_*` cases — the example's own
+/// queries, shared with the TypeScript `orders-js` example).
+mod example {
+    use boatramp_sdk::FromRow;
+    use boatramp_sdk::orm::Table;
+
+    #[derive(Table, FromRow, Debug)]
+    #[table(name = "orders")]
+    #[allow(dead_code)]
+    pub struct Order {
+        #[column(generated)]
+        pub id: i64,
+        pub customer: String,
+        pub total: f64,
+        pub status: String,
+    }
+
+    #[derive(Table, FromRow, Debug)]
+    #[table(name = "settings")]
+    #[allow(dead_code)]
+    pub struct Setting {
+        pub key: String,
+        pub value: String,
+    }
+}
+
 struct Case {
     name: &'static str,
     description: &'static str,
@@ -539,6 +565,131 @@ fn cases() -> Vec<Case> {
                     .set(Order::STATUS, "paid")
                     .set(Order::NOTE, "ok")
                     .filter(Order::ID.eq(7).and(Order::NOTE.is_null()))
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_get",
+            description: "orders example GET /orders/:id: typed select by id",
+            builder: r#"Order::select().filter(Order::ID.eq(7))"#,
+            scope: None,
+            op: Op::Select(
+                example::Order::select()
+                    .filter(example::Order::ID.eq(7))
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_latest",
+            description: "orders example POST /orders: read back the newest order",
+            builder: r#"Order::select().order_by_desc(Order::ID).limit(1)"#,
+            scope: None,
+            op: Op::Select(
+                example::Order::select()
+                    .order_by_desc(example::Order::ID)
+                    .limit(1)
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_list",
+            description: "orders example GET /orders: typed select + a correlated related_count roll-up, newest first",
+            builder: r#"Order::select().column_as(related_count("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines").order_by_desc(Order::ID)"#,
+            scope: None,
+            op: Op::Select(
+                example::Order::select()
+                    .column_as(
+                        related_count(
+                            "order_lines",
+                            col("order_lines.order_id").eq(col("orders.id")),
+                        ),
+                        "lines",
+                    )
+                    .order_by_desc(example::Order::ID)
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_list_by_status",
+            description: "orders example GET /orders?status=open: the roll-up plus a typed status filter",
+            builder: r#"Order::select().column_as(related_count("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines").order_by_desc(Order::ID).filter(Order::STATUS.eq("open"))"#,
+            scope: None,
+            op: Op::Select(
+                example::Order::select()
+                    .column_as(
+                        related_count(
+                            "order_lines",
+                            col("order_lines.order_id").eq(col("orders.id")),
+                        ),
+                        "lines",
+                    )
+                    .order_by_desc(example::Order::ID)
+                    .filter(example::Order::STATUS.eq("open"))
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_create",
+            description: "orders example POST /orders: typed insert of a new open order (generated id left out)",
+            builder: r#"Order::insert(&Order { id: 0, customer: "u1".into(), total: 12.5, status: "open".into() })"#,
+            scope: None,
+            op: Op::Insert(
+                example::Order::insert(&example::Order {
+                    id: 0,
+                    customer: "u1".into(),
+                    total: 12.5,
+                    status: "open".into(),
+                })
+                .lower(),
+            ),
+        },
+        Case {
+            name: "orders_add_line",
+            description: "orders example POST /orders/:id/lines: untyped insert of a line",
+            builder: r#"orm::insert("order_lines").value("order_id", 7).value("sku", "A1")"#,
+            scope: None,
+            op: Op::Insert(
+                insert("order_lines")
+                    .value("order_id", 7)
+                    .value("sku", "A1")
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_pay",
+            description: "orders example POST /orders/:id/pay: typed update by id",
+            builder: r#"Order::update().set(Order::STATUS, "paid").filter(Order::ID.eq(7))"#,
+            scope: None,
+            op: Op::Update(
+                example::Order::update()
+                    .set(example::Order::STATUS, "paid")
+                    .filter(example::Order::ID.eq(7))
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "orders_event_lines",
+            description: "orders example GET /orders/:id/events: the order's line skus in id order",
+            builder: r#"orm::select("order_lines").columns([col("sku")]).filter(col("order_id").eq(7)).order_by(col("id"))"#,
+            scope: None,
+            op: Op::Select(
+                select("order_lines")
+                    .columns([col("sku")])
+                    .filter(col("order_id").eq(7))
+                    .order_by(col("id"))
+                    .lower(),
+            ),
+        },
+        Case {
+            name: "settings_own_first",
+            description: "orders example GET /settings: base-vs-override read, the caller's own rows first",
+            builder: r#"Setting::select().own_first().order_by(Setting::KEY)"#,
+            // The route runs under in-site tenancy: the host force-scopes it own-or-null.
+            scope: Some(own_scope()),
+            op: Op::Select(
+                example::Setting::select()
+                    .own_first()
+                    .order_by(example::Setting::KEY)
                     .lower(),
             ),
         },

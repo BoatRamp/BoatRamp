@@ -516,6 +516,8 @@ fn subquery_fixtures_are_refused_without_orm_subquery() {
         "select_related_count",
         "select_in_subquery",
         "select_related_agg_scalar",
+        "orders_list",
+        "orders_list_by_status",
     ] {
         let doc: Json = serde_json::from_slice(
             &std::fs::read(fixtures_dir().join(format!("{name}.json"))).unwrap(),

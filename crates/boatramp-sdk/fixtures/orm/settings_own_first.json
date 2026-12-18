@@ -52,5 +52,62 @@
   "builder": "Setting::select().own_first().order_by(Setting::KEY)",
   "description": "orders example GET /settings: base-vs-override read, the caller's own rows first",
   "name": "settings_own_first",
-  "scope": null
+  "scope": {
+    "column": "tenant_id",
+    "mode": "own-or-null",
+    "tenant": "acme"
+  },
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value FROM settings WHERE tenant_id = ?1 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?2 THEN ?3 ELSE ?4 END) DESC, key ASC"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value FROM settings WHERE tenant_id = ?1 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?2 THEN ?3 ELSE ?4 END) DESC, key ASC"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 0
+        }
+      ],
+      "sql": "SELECT key, value FROM settings WHERE tenant_id = ?1 OR tenant_id IS NULL ORDER BY (CASE WHEN tenant_id IS NOT NULL AND tenant_id = ?2 THEN ?3 ELSE ?4 END) DESC, key ASC"
+    }
+  }
 }

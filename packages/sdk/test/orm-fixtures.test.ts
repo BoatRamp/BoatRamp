@@ -5,45 +5,20 @@
 // canonicalized with sorted keys and raw number lexemes before comparing).
 //
 // BOATRAMP_ORM_FIXTURES=<dir> points the test at another fixture directory (e.g. a sibling
-// checkout's). BOATRAMP_BLESS=1 writes the `arena` of fixtures this side owns (RUST_BUILDERS).
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+// checkout's). The fixtures are written by the Rust side (`BOATRAMP_BLESS=1 cargo test -p
+// boatramp-sdk --test orm_fixtures`, then the host's golden-SQL bless): a new case is added there
+// AND here, never blessed from this side.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { arenaJson, type Op } from "../src/orm/index.js";
 import { canonical } from "./canonical-json.js";
-import { CASES, RUST_BUILDERS } from "./orm-cases.js";
+import { CASES } from "./orm-cases.js";
 
 const dir =
   process.env.BOATRAMP_ORM_FIXTURES ??
   fileURLToPath(new URL("../../../crates/boatramp-sdk/fixtures/orm/", import.meta.url));
-
-function pretty(op: Op): string {
-  // serde_json::to_string_pretty of a sorted-key Value, which the Rust fixture writer emits.
-  const sorted = (v: unknown): unknown =>
-    Array.isArray(v)
-      ? v.map(sorted)
-      : v && typeof v === "object"
-        ? Object.fromEntries(
-            Object.keys(v)
-              .sort()
-              .map((k) => [k, sorted((v as Record<string, unknown>)[k])]),
-          )
-        : v;
-  return JSON.stringify(sorted(JSON.parse(arenaJson(op))), null, 2);
-}
-
-if (process.env.BOATRAMP_BLESS) {
-  for (const [name, [description, builder]] of Object.entries(RUST_BUILDERS)) {
-    const op = (CASES[name] as () => Op)();
-    const doc = { arena: "__ARENA__", builder, description, name, scope: null };
-    const text = JSON.stringify(doc, null, 2).replace(
-      '"__ARENA__"',
-      pretty(op).replace(/\n/g, "\n  "),
-    );
-    writeFileSync(join(dir, `${name}.json`), `${text}\n`);
-  }
-}
 
 const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")).sort() : [];
 

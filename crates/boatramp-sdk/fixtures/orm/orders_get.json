@@ -69,5 +69,31 @@
   "builder": "Order::select().filter(Order::ID.eq(7))",
   "description": "orders example GET /orders/:id: typed select by id",
   "name": "orders_get",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "SELECT id, customer, total, status FROM orders WHERE id = ?1"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "SELECT id, customer, total, status FROM orders WHERE id = ?1"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "SELECT id, customer, total, status FROM orders WHERE id = ?1"
+    }
+  }
 }

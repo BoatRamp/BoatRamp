@@ -41,5 +41,40 @@
   "builder": "Order::update().set(Order::STATUS, \"paid\").filter(Order::ID.eq(7))",
   "description": "orders example POST /orders/:id/pay: typed update by id",
   "name": "orders_pay",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1 WHERE id = ?2"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1 WHERE id = ?2"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 7
+        }
+      ],
+      "sql": "UPDATE orders SET status = ?1 WHERE id = ?2"
+    }
+  }
 }

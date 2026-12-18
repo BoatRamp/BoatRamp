@@ -102,5 +102,31 @@
   "builder": "Order::select().column_as(related_count(\"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))), \"lines\").order_by_desc(Order::ID).filter(Order::STATUS.eq(\"open\"))",
   "description": "orders example GET /orders?status=open: the roll-up plus a typed status filter",
   "name": "orders_list_by_status",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE status = ?1 ORDER BY id DESC"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE status = ?1 ORDER BY id DESC"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders WHERE status = ?1 ORDER BY id DESC"
+    }
+  }
 }

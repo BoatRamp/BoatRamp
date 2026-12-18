@@ -38,5 +38,40 @@
   "builder": "orm::insert(\"order_lines\").value(\"order_id\", 7).value(\"sku\", \"A1\")",
   "description": "orders example POST /orders/:id/lines: untyped insert of a line",
   "name": "orders_add_line",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 7
+        },
+        {
+          "text": "A1"
+        }
+      ],
+      "sql": "INSERT INTO order_lines (order_id, sku) VALUES (?1, ?2)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 7
+        },
+        {
+          "text": "A1"
+        }
+      ],
+      "sql": "INSERT INTO order_lines (order_id, sku) VALUES (?1, ?2)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 7
+        },
+        {
+          "text": "A1"
+        }
+      ],
+      "sql": "INSERT INTO order_lines (order_id, sku) VALUES (?1, ?2)"
+    }
+  }
 }

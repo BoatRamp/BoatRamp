@@ -87,5 +87,19 @@
   "builder": "Order::select().column_as(related_count(\"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))), \"lines\").order_by_desc(Order::ID)",
   "description": "orders example GET /orders: typed select + a correlated related_count roll-up, newest first",
   "name": "orders_list",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders ORDER BY id DESC"
+    },
+    "postgres": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders ORDER BY id DESC"
+    },
+    "sqlite": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status, (SELECT count(*) FROM order_lines WHERE order_lines.order_id = orders.id) AS lines FROM orders ORDER BY id DESC"
+    }
+  }
 }

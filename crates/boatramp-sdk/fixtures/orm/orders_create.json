@@ -47,5 +47,49 @@
   "builder": "Order::insert(&Order { id: 0, customer: \"u1\".into(), total: 12.5, status: \"open\".into() })",
   "description": "orders example POST /orders: typed insert of a new open order (generated id left out)",
   "name": "orders_create",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "u1"
+        },
+        {
+          "float": 12.5
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status) VALUES (?1, ?2, ?3)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "u1"
+        },
+        {
+          "float": 12.5
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status) VALUES (?1, ?2, ?3)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "u1"
+        },
+        {
+          "float": 12.5
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "INSERT INTO orders (customer, total, status) VALUES (?1, ?2, ?3)"
+    }
+  }
 }

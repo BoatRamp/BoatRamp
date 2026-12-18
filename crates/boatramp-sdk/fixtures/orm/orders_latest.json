@@ -61,5 +61,19 @@
   "builder": "Order::select().order_by_desc(Order::ID).limit(1)",
   "description": "orders example POST /orders: read back the newest order",
   "name": "orders_latest",
-  "scope": null
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status FROM orders ORDER BY id DESC LIMIT 1"
+    },
+    "postgres": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status FROM orders ORDER BY id DESC LIMIT 1"
+    },
+    "sqlite": {
+      "params": [],
+      "sql": "SELECT id, customer, total, status FROM orders ORDER BY id DESC LIMIT 1"
+    }
+  }
 }

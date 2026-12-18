@@ -380,45 +380,5 @@ export const CASES: Record<string, () => Op> = {
   }),
 };
 
-/** The Rust spelling of the cases this side added (written into their fixtures' `builder`). */
-export const RUST_BUILDERS: Record<string, [string, string]> = {
-  orders_list: [
-    "orders example GET /orders: typed select + a correlated related_count roll-up, newest first",
-    'Order::select().column_as(related_count("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines").order_by_desc(Order::ID)',
-  ],
-  orders_list_by_status: [
-    "orders example GET /orders?status=open: the roll-up plus a typed status filter",
-    'Order::select().column_as(related_count("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines").order_by_desc(Order::ID).filter(Order::STATUS.eq("open"))',
-  ],
-  orders_create: [
-    "orders example POST /orders: typed insert of a new open order (generated id left out)",
-    'Order::insert(&Order { id: 0, customer: "u1".into(), total: 12.5, status: "open".into() })',
-  ],
-  orders_latest: [
-    "orders example POST /orders: read back the newest order",
-    "Order::select().order_by_desc(Order::ID).limit(1)",
-  ],
-  orders_get: [
-    "orders example GET /orders/:id: typed select by id",
-    "Order::select().filter(Order::ID.eq(7))",
-  ],
-  orders_add_line: [
-    "orders example POST /orders/:id/lines: untyped insert of a line",
-    'orm::insert("order_lines").value("order_id", 7).value("sku", "A1")',
-  ],
-  orders_pay: [
-    "orders example POST /orders/:id/pay: typed update by id",
-    'Order::update().set(Order::STATUS, "paid").filter(Order::ID.eq(7))',
-  ],
-  orders_event_lines: [
-    "orders example GET /orders/:id/events: the order's line skus in id order",
-    'orm::select("order_lines").columns([col("sku")]).filter(col("order_id").eq(7)).order_by(col("id"))',
-  ],
-  settings_own_first: [
-    "orders example GET /settings: base-vs-override read, the caller's own rows first",
-    "Setting::select().own_first().order_by(Setting::KEY)",
-  ],
-};
-
 /** Silence "unused" for helpers some builds of the case table do not reference. */
 export const _unused = [count, float];
