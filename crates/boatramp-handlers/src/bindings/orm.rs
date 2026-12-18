@@ -145,7 +145,16 @@ impl wit::HostDatabase for OrmHost<'_> {
                     .map_err(backend_err)?;
             }
         }
+        let mysql_scoped_upsert = core.is_mysql_scoped_upsert(dialect).map_err(compile_err)?;
         let txn = self.session.txn(&name, false).await.map_err(backend_err)?;
+        // LOW-A4: a tenant-scoped MySQL upsert on a table with UPDATE triggers would let this tenant
+        // drive ANOTHER tenant's row through its triggers (MySQL fires them on the duplicate-key
+        // branch even for the no-op guarded update). Probe in the same transaction, fail-closed.
+        if mysql_scoped_upsert {
+            core::guard_mysql_scoped_upsert(txn, &core)
+                .await
+                .map_err(compile_err)?;
+        }
         txn.execute(&sql, &params).await.map_err(backend_err)
     }
 
@@ -979,6 +988,140 @@ mod tests {
         async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
             Ok(())
         }
+    }
+
+    /// A MySQL-dialect fake whose `query` answers the UPDATE-trigger probe with `triggers`.
+    struct MysqlFakeBackend {
+        log: Log,
+        triggers: i64,
+    }
+    struct MysqlFakeTxn {
+        log: Log,
+        triggers: i64,
+    }
+    #[async_trait]
+    impl SqlBackend for MysqlFakeBackend {
+        async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+            Ok(Box::new(MysqlFakeTxn {
+                log: self.log.clone(),
+                triggers: self.triggers,
+            }))
+        }
+        async fn begin_read_only(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+            self.begin().await
+        }
+        fn dialect(&self) -> boatramp_core::sql::Dialect {
+            boatramp_core::sql::Dialect::Mysql
+        }
+    }
+    #[async_trait]
+    impl SqlTransaction for MysqlFakeTxn {
+        async fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlRows, SqlError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("query|{sql}|{params:?}"));
+            Ok(SqlRows {
+                columns: vec!["COUNT(*)".into()],
+                rows: vec![vec![SqlValue::Integer(self.triggers)]],
+            })
+        }
+        async fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<u64, SqlError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("execute|{sql}|{params:?}"));
+            Ok(1)
+        }
+        async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+            Ok(())
+        }
+    }
+
+    /// LOW-A4 (binding seam): a TENANT-SCOPED MySQL upsert probes `information_schema.TRIGGERS` in
+    /// the same transaction and is REFUSED (never executed) when the table has UPDATE triggers; with
+    /// none it runs. An unscoped upsert or a plain insert never probes. Mutation: drop the guard call
+    /// in `insert` ⇒ the triggered table's upsert executes ⇒ RED.
+    #[tokio::test]
+    async fn mysql_scoped_upsert_is_refused_on_a_table_with_update_triggers() {
+        let run = |triggers: i64, conflict: bool| async move {
+            let log: Log = Arc::new(Mutex::new(Vec::new()));
+            let backend: Arc<dyn SqlBackend> = Arc::new(MysqlFakeBackend {
+                log: log.clone(),
+                triggers,
+            });
+            let mut sess =
+                SqlSession::for_backends([(String::new(), backend)].into_iter().collect())
+                    .with_tenancy(Some(crate::tenant::HostTenancy::new(
+                        "tenant_id",
+                        Some(SqlValue::Text("ten_1".into())),
+                        boatramp_core::tenancy::AccessMode::Own,
+                        boatramp_core::tenancy::AccessMode::Own,
+                    )));
+            let mut table = ResourceTable::new();
+            let res = {
+                let mut host = OrmHost::new(&mut table, &mut sess);
+                let db = host.open(String::new()).await.unwrap();
+                let ins = wit::InsertQuery {
+                    exprs: vec![lit(text("k1")), col("excluded.v")],
+                    table: "kv".into(),
+                    rows: vec![wit::RowValues {
+                        cells: vec![wit::Assignment {
+                            column: "k".into(),
+                            value: 0,
+                        }],
+                    }],
+                    conflict: conflict.then(|| wit::OnConflict {
+                        conflict_columns: vec!["k".into()],
+                        update: vec![wit::Assignment {
+                            column: "v".into(),
+                            value: 1,
+                        }],
+                    }),
+                    scope: None,
+                    returning: vec![],
+                    select_source: None,
+                };
+                host.insert(db, ins).await
+            };
+            let log = log.lock().unwrap().clone();
+            (res, log)
+        };
+        let probed = |log: &[String]| {
+            log.iter()
+                .any(|l| l.contains("information_schema.TRIGGERS"))
+        };
+        let executed = |log: &[String]| log.iter().any(|l| l.starts_with("execute|INSERT"));
+
+        let (res, log) = run(1, true).await;
+        assert!(
+            res.is_err(),
+            "a scoped upsert on a triggered table is refused: {log:?}"
+        );
+        assert!(
+            probed(&log) && !executed(&log),
+            "probed, never executed: {log:?}"
+        );
+
+        let (res, log) = run(0, true).await;
+        assert!(
+            res.is_ok(),
+            "no UPDATE trigger ⇒ the scoped upsert runs: {log:?}"
+        );
+        assert!(probed(&log) && executed(&log), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("ON DUPLICATE KEY UPDATE")),
+            "{log:?}"
+        );
+
+        let (res, log) = run(1, false).await;
+        assert!(
+            res.is_ok() && !probed(&log),
+            "a plain insert never probes: {log:?}"
+        );
     }
 
     fn session(log: &Log) -> SqlSession {

@@ -22,6 +22,27 @@ versions.
   values the host attached over a typed, unforgeable request-extension channel
   (`HostAssertions`). The guest ABI is unchanged (still a plain request header).
 
+  Follow-ups from the independent review:
+  - **Self-egress depth:** the early strip (dispatch entry / invoke path) no longer erases the
+    nonce-verified `x-boatramp-egress-depth` before its host consumers read it. It is pinned as a typed
+    request extension first. Without this, loopback self-calls lost their serve-admission re-entrancy
+    exemption (deadlock under a burst) and their recursion cap.
+  - **Request trailers:** reserved headers are stripped from request trailers at the guest boundary
+    too.
+  - **Proxied upstreams:** the absolute-URL proxy, gateway TCP / unix / WebSocket and the splice fast
+    path never forward a client-sent reserved `x-boatramp-*` header to an upstream. The reserved names
+    now live in `boatramp_core::host_headers`.
+- **MySQL tenant comparisons are byte-exact.** Every host-injected tenant/session comparison (the ORM's
+  scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement) now renders
+  `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its collation, so
+  tenants differing only by case / accent / trailing space (`acme`, `ACME`, `acmé`, `acme `) could read
+  and write each other's rows. The tenant index is still used. The ORM gains `Expr::TenantValue` (a
+  new public variant, so exhaustive matches on `orm::Expr` need an arm).
+- **Tenant-scoped MySQL upserts refuse tables with UPDATE triggers.** MySQL runs a table's UPDATE
+  triggers on the duplicate-key branch even when the tenant guard makes the update a no-op on another
+  tenant's row. The ORM binding now checks `information_schema.TRIGGERS` in the same transaction
+  before such an upsert, and refuses fail-closed.
+
 ### Fixed
 
 - **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only

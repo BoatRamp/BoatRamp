@@ -315,6 +315,45 @@ Whichever way a handler queries, the host applies the **same** tenant predicate:
   query. When tenancy is `disabled`/undeclared, a `{scope}` you leave in is harmlessly
   replaced with `1 = 1`, so the same SQL is safe either way.
 
+## Schema guidance for scoped tables (unique keys, upserts, MySQL)
+
+The host confines every scoped read and write to the actor's own rows, but some properties come from
+your **schema**, so design it accordingly:
+
+- **Partition unique keys by tenant: `UNIQUE (tenant_id, k)`, not `UNIQUE (k)`.** A unique key that
+  spans tenants is a shared namespace. Tenant A can't read or change tenant B's row through it, but A
+  *can* learn that a key is taken: an insert conflicts, and an upsert reports 0 affected rows. That is
+  an existence side channel ("does any tenant have `k`?"), and it also blocks A from using a key B
+  already claimed. With `(tenant_id, k)` each tenant has its own key space and the side channel goes
+  away.
+- **Upserts (`ON CONFLICT`) are bounded to your own rows.** On Postgres/SQLite the host adds
+  `DO UPDATE … WHERE <table>.tenant_id = <own>`, so a conflict on another tenant's row is skipped. On
+  MySQL the host renders `ON DUPLICATE KEY UPDATE` and guards each assignment in-line
+  (`col = IF(<table>.tenant_id = <own>, <new>, <table>.col)`), with the same effect. Notes for MySQL:
+  - `ON DUPLICATE KEY` fires on a conflict with *any* unique key, not just the conflict columns you
+    named. The guard still keeps the update off foreign rows, but tenant-partitioned keys keep the
+    conflicts limited to your own data.
+  - MySQL evaluates `SET` assignments **left to right**: a later assignment sees the values an earlier
+    one just wrote (`SET a = a + 1, b = a` sets `b` to the new `a`). Postgres evaluates every
+    assignment against the old row. Write own-row upserts so they don't depend on the order.
+  - MySQL runs a table's **UPDATE triggers** on the duplicate-key branch even when the guard turns the
+    update into a no-op on another tenant's row. So a tenant-scoped upsert on a table that has an
+    UPDATE trigger is **refused**: the host checks `information_schema.TRIGGERS` in the same
+    transaction right before the upsert, and refuses if the check fails. To fix it, use a
+    tenant-partitioned unique key with a plain `INSERT`/`UPDATE`, drop the trigger, or use Postgres.
+  - `RETURNING` doesn't exist on MySQL; the ORM refuses it there with a typed error. Re-read the row
+    with a `SELECT` instead.
+- **Tenant comparisons are byte-exact on every engine.** A MySQL text column compares under its
+  collation: the default `utf8mb4_0900_ai_ci` ignores case and accents, and `*_general_ci` (PAD SPACE)
+  also ignores trailing spaces. A naive `tenant_id = 'acme'` would also match `ACME`, `acmé` and
+  `acme `. The host therefore compares tenant and session values as
+  `tenant_id = CAST(? AS BINARY)` on MySQL, in both the ORM and raw-SQL confinement. The column side
+  stays bare, so the tenant index is still used. Postgres and SQLite already compare exactly.
+  Tenant IDs are opaque strings from your IdP or claims; the host does not normalise or restrict
+  them. If your tenant columns take part in unique keys, consider a binary collation
+  (`utf8mb4_bin`) for them, so the database's own uniqueness checks agree with the host's exact
+  comparisons.
+
 ## Writing a genuinely-global table from a `scoped` route
 
 A `scoped` route reads its own rows and, by default, writes only its own rows. A table
