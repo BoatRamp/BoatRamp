@@ -1,0 +1,156 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": "size",
+          "expr": 7
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 100
+          }
+        },
+        {
+          "literal": {
+            "text": "big"
+          }
+        },
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 10
+          }
+        },
+        {
+          "literal": {
+            "text": "mid"
+          }
+        },
+        {
+          "literal": {
+            "text": "small"
+          }
+        },
+        {
+          "case-expr": {
+            "branches": [
+              {
+                "then": 2,
+                "when": 0
+              },
+              {
+                "then": 5,
+                "when": 1
+              }
+            ],
+            "otherwise": 6
+          }
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 0,
+            "op": "gt",
+            "right": 1
+          }
+        },
+        {
+          "compare": {
+            "left": 3,
+            "op": "gt",
+            "right": 4
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").column_as(case_when(col(\"total\").gt(100), \"big\").when(col(\"total\").gt(10), \"mid\").otherwise(\"small\"), \"size\")",
+  "description": "CASE WHEN … THEN … ELSE … END",
+  "name": "select_case",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "text": "big"
+        },
+        {
+          "integer": 10
+        },
+        {
+          "text": "mid"
+        },
+        {
+          "text": "small"
+        }
+      ],
+      "sql": "SELECT (CASE WHEN total > ?1 THEN ?2 WHEN total > ?3 THEN ?4 ELSE ?5 END) AS size FROM orders"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "text": "big"
+        },
+        {
+          "integer": 10
+        },
+        {
+          "text": "mid"
+        },
+        {
+          "text": "small"
+        }
+      ],
+      "sql": "SELECT (CASE WHEN total > ?1 THEN ?2 WHEN total > ?3 THEN ?4 ELSE ?5 END) AS size FROM orders"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 100
+        },
+        {
+          "text": "big"
+        },
+        {
+          "integer": 10
+        },
+        {
+          "text": "mid"
+        },
+        {
+          "text": "small"
+        }
+      ],
+      "sql": "SELECT (CASE WHEN total > ?1 THEN ?2 WHEN total > ?3 THEN ?4 ELSE ?5 END) AS size FROM orders"
+    }
+  }
+}

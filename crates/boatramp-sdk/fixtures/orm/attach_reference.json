@@ -1,0 +1,81 @@
+{
+  "arena": {
+    "op": "attach-reference",
+    "query": {
+      "child": "comments",
+      "exprs": [
+        {
+          "literal": {
+            "text": "hi"
+          }
+        },
+        {
+          "literal": {
+            "integer": 42
+          }
+        }
+      ],
+      "parent": "posts",
+      "ref-column": "id",
+      "ref-value": 1,
+      "set": [
+        {
+          "column": "body",
+          "value": 0
+        }
+      ]
+    }
+  },
+  "builder": "attach_reference(\"comments\", \"posts\", \"id\", 42).set(\"body\", \"hi\")",
+  "description": "derived-tenant child insert, tenant projected from the scoped parent",
+  "name": "attach_reference",
+  "scope": {
+    "column": "tenant_id",
+    "mode": "own",
+    "tenant": "acme"
+  },
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "hi"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 42
+        }
+      ],
+      "sql": "INSERT INTO comments (body, tenant_id) SELECT ?1, tenant_id FROM posts WHERE tenant_id = ?2 AND id = ?3"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "hi"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 42
+        }
+      ],
+      "sql": "INSERT INTO comments (body, tenant_id) SELECT ?1, tenant_id FROM posts WHERE tenant_id = ?2 AND id = ?3"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "hi"
+        },
+        {
+          "text": "acme"
+        },
+        {
+          "integer": 42
+        }
+      ],
+      "sql": "INSERT INTO comments (body, tenant_id) SELECT ?1, tenant_id FROM posts WHERE tenant_id = ?2 AND id = ?3"
+    }
+  }
+}

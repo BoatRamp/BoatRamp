@@ -1,0 +1,70 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "embedding"
+        },
+        {
+          "vector-literal": "[0.5,0.25,1]"
+        },
+        {
+          "distance": {
+            "left": 1,
+            "metric": "cosine",
+            "right": 2
+          }
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": 5,
+      "offset": null,
+      "order": [
+        {
+          "dir": "asc",
+          "expr": 3
+        }
+      ],
+      "preds": [],
+      "scope": null,
+      "table": "docs",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"docs\").columns([col(\"id\")]).order_by(distance(col(\"embedding\"), vec_literal(&[0.5, 0.25, 1.0]), DistanceMetric::Cosine)).limit(5)",
+  "description": "pgvector nearest-neighbour order — needs orm-vector (Postgres-only)",
+  "name": "select_vector",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "error": "Error::Syntax(\"bad expression: vector distance is Postgres-only\")"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "[0.5,0.25,1]"
+        }
+      ],
+      "sql": "SELECT id FROM docs ORDER BY (embedding <=> ?1::vector) ASC LIMIT 5"
+    },
+    "sqlite": {
+      "error": "Error::Syntax(\"bad expression: vector distance is Postgres-only\")"
+    }
+  }
+}

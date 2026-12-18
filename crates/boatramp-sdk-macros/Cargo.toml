@@ -3,9 +3,9 @@
 # `::boatramp_sdk` paths. Published in lockstep with `boatramp-sdk` (see the justfile
 # `crate_order`: `boatramp-sdk-macros` publishes first).
 #
-# P0 (scaffolding): carries only `manifest!`, the compile-time-validated emitter of one
-# `boatramp:function-manifest` NDJSON line. The handler macros (`#[handler]`, `export_handlers!`,
-# `#[http]`, ...) land in P1 (PLAN-first-party-ergonomic-sdk §4.1).
+# Carries `#[handler]` / `#[http]` (self-registering HTTP handlers + their manifest lines and
+# registration markers), `#[derive(Table)]` / `#[derive(FromRow)]` (the typed query layer), and
+# `manifest!` (one raw `boatramp:function-manifest` line). PLAN-first-party-ergonomic-sdk §4.1.
 [package]
 name = "boatramp-sdk-macros"
 version.workspace = true

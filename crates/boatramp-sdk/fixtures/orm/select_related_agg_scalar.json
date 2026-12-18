@@ -1,0 +1,93 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": "qty",
+          "expr": 2
+        },
+        {
+          "alias": "customer_name",
+          "expr": 5
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "order_lines.order_id"
+        },
+        {
+          "column": "orders.id"
+        },
+        {
+          "related-aggregate": {
+            "agg": "sum",
+            "arg": "qty",
+            "filter": 0,
+            "table": "order_lines"
+          }
+        },
+        {
+          "column": "customers.id"
+        },
+        {
+          "column": "orders.customer"
+        },
+        {
+          "related-scalar": {
+            "column": "name",
+            "filter": 1,
+            "table": "customers"
+          }
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 0,
+            "op": "eq",
+            "right": 1
+          }
+        },
+        {
+          "compare": {
+            "left": 3,
+            "op": "eq",
+            "right": 4
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").column_as(related_agg(RelAgg::Sum, \"qty\", \"order_lines\", col(\"order_lines.order_id\").eq(col(\"orders.id\"))), \"qty\").column_as(related_scalar(\"name\", \"customers\", col(\"customers.id\").eq(col(\"orders.customer\"))), \"customer_name\")",
+  "description": "related sum + scalar subquery — needs orm-subquery",
+  "name": "select_related_agg_scalar",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [],
+      "sql": "SELECT (SELECT sum(qty) FROM order_lines WHERE order_lines.order_id = orders.id) AS qty, (SELECT name FROM customers WHERE customers.id = orders.customer) AS customer_name FROM orders"
+    },
+    "postgres": {
+      "params": [],
+      "sql": "SELECT (SELECT sum(qty) FROM order_lines WHERE order_lines.order_id = orders.id) AS qty, (SELECT name FROM customers WHERE customers.id = orders.customer) AS customer_name FROM orders"
+    },
+    "sqlite": {
+      "params": [],
+      "sql": "SELECT (SELECT sum(qty) FROM order_lines WHERE order_lines.order_id = orders.id) AS qty, (SELECT name FROM customers WHERE customers.id = orders.customer) AS customer_name FROM orders"
+    }
+  }
+}

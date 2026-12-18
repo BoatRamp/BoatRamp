@@ -17,7 +17,7 @@ directory; the commands are reproduced below.
 | d | Does wit-bindgen 0.46 accept several `path`s? | **Yes**, but **order matters**: `["wit", "sdk-wit"]`. | No merged `OUT_DIR` tree is needed. |
 | e | Is Cargo `include` of a gitignored dir clean under `cargo publish --dry-run`? | Packaged: **yes**. Clean: **no**. cargo treats the included, uncommitted files as dirty. | `just publish` passes a guarded `--allow-dirty` for `boatramp-sdk` only. The published `.cargo_vcs_info.json` says `"dirty": true`. |
 | f | StarlingMonkey: sync or async handlers? `jco guest-types`? | **Async works.** Both an `async handle()` export and the fetch-event API resolve. `guest-types` works. | The P1 JS API may return a `Promise`. Typings are generated at pack time. |
-| g | Handler auto-collection on wasm32-wasip2? | `inventory` 0.3.27 **works**. `linkme` 0.3.40 **does not compile** for the target. | Auto-collection is possible through `inventory`. D4 keeps the explicit `export_handlers!` (see below). |
+| g | Handler auto-collection on wasm32-wasip2? | `inventory` 0.3.27 **works**. `linkme` 0.3.40 **does not compile** for the target. | Auto-collection through `inventory`. The owner amended D4: handlers auto-collect (no `export_handlers!` list), guarded by a build-time completeness check (P1). |
 
 ## (a) Rust: import pruning
 
@@ -164,9 +164,12 @@ would be byte-identical, as verified with `diff -r`.
   platform`.
 - **Consequence.** Auto-collection is technically viable through `inventory`. A caveat: a
   submission that sits in a dependency crate the linker never pulls in is dropped. Handlers
-  defined in the guest `cdylib` crate itself are always collected. D4 ratified the explicit
-  `export_handlers!` list, and that stays the default. Making the list optional through
-  `inventory` would be a design call for the owner.
+  defined in the guest `cdylib` crate itself are always collected.
+- **Owner decision (D4 amended, P1).** Handlers auto-collect through `inventory`; there is no
+  mandatory `export_handlers!` list. Each `#[handler]` also emits its manifest line (a `#[used]`
+  link-section static, always kept) and a registration marker referenced only from its dispatch
+  entry (kept only when the registration is linked); `boatramp function build` fails when a
+  declared handler's marker is missing, and `boatramp function routes` shows the comparison.
 
 ## JS execution gate (not a spike, recorded for completeness)
 

@@ -1,0 +1,91 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 1,
+            "op": "eq",
+            "right": 2
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").columns([col(\"id\")]).filter(col(\"status\").eq(\"open\"))",
+  "description": "the host injects the tenant scope (never a guest input)",
+  "name": "select_scoped",
+  "scope": {
+    "column": "tenant_id",
+    "mode": "own",
+    "tenant": "acme"
+  },
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE tenant_id = ?1 AND status = ?2"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE tenant_id = ?1 AND status = ?2"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "acme"
+        },
+        {
+          "text": "open"
+        }
+      ],
+      "sql": "SELECT id FROM orders WHERE tenant_id = ?1 AND status = ?2"
+    }
+  }
+}

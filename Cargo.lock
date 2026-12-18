@@ -1641,6 +1641,7 @@ dependencies = [
  "boatramp-overlay-client",
  "boatramp-overlay-tunnel",
  "boatramp-rpktls",
+ "boatramp-sdk",
  "boatramp-server",
  "boatramp-storage",
  "boatramp-vz",
@@ -1915,6 +1916,7 @@ dependencies = [
  "async-trait",
  "boatramp-acme",
  "boatramp-core",
+ "boatramp-sdk",
  "bytes",
  "futures",
  "getrandom 0.2.17",
@@ -2127,6 +2129,10 @@ name = "boatramp-sdk"
 version = "0.77.3"
 dependencies = [
  "boatramp-sdk-macros",
+ "boatramp-types",
+ "getrandom 0.2.17",
+ "inventory",
+ "jiff",
  "serde",
  "serde_json",
  "wit-bindgen 0.46.0",
@@ -6030,6 +6036,15 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "inventory"
+version = "0.3.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]

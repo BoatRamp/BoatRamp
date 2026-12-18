@@ -12,9 +12,10 @@ use crate::client;
 use crate::config::ProjectConfig;
 
 mod build;
+mod inspect;
 mod scaffold;
 
-use build::build_project;
+use build::{build_project, locate_rust_component};
 use scaffold::init_project;
 // `sanitize_crate_name` is exercised only by the unit tests below.
 #[cfg(test)]
@@ -47,6 +48,13 @@ pub enum FunctionError {
     /// `function build` produced no component `.wasm`.
     #[error("no component produced under target/wasm32-wasip2/release")]
     NoComponent,
+    /// The built component could not be inspected (not a decodable component).
+    #[error("inspecting the component: {0}")]
+    Inspect(String),
+    /// The handler-registration completeness check failed (a declared `#[handler]` is not
+    /// registered in the built component, or the handler set is misconfigured).
+    #[error("{0}")]
+    Incomplete(String),
     /// The local harness (`function test`/`dev`) failed to run the component.
     #[cfg(feature = "handlers")]
     #[error("running the component: {0}")]
@@ -199,9 +207,22 @@ enum FunctionCommand {
         dir: Option<std::path::PathBuf>,
     },
     /// Build a function project to a `wasi:http` component (`cargo build
-    /// --release --target wasm32-wasip2`). Prints the produced `.wasm` path.
+    /// --release --target wasm32-wasip2`), check that every SDK `#[handler]` is
+    /// registered in it, and stamp its `requires` (derived from what it uses).
+    /// Prints the produced `.wasm` path.
     Build {
         /// The project directory (default: cwd).
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+    },
+    /// List the handlers a built component registers (route, methods, source,
+    /// caller/authorize, streaming) with a completeness column, plus its derived
+    /// `requires`.
+    Routes {
+        /// The component `.wasm` (default: the release build of the project in
+        /// `--dir`).
+        component: Option<std::path::PathBuf>,
+        /// The project directory (default: cwd), when no component is given.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
     },
@@ -409,8 +430,16 @@ pub enum FunctionOutput {
         crate_name: String,
         dir: std::path::PathBuf,
     },
-    /// `function build` — a component was produced.
-    Built { component: std::path::PathBuf },
+    /// `function build` — a component was produced, checked and stamped.
+    Built {
+        component: std::path::PathBuf,
+        /// The `requires` derived from what the component uses (stamped into it).
+        requires: Vec<String>,
+        /// The SDK handlers it registers.
+        handlers: usize,
+    },
+    /// `function routes` — the handlers a component registers.
+    Routes(RoutesView),
     /// `function test` — the harness ran one request and the assertions passed.
     #[cfg(feature = "handlers")]
     TestResult { status: u16, body: String },
@@ -497,14 +526,34 @@ impl crate::output::Rendered for FunctionOutput {
                 writeln!(w, "scaffolded {crate_name} in {}", dir.display())?;
                 writeln!(w, "  next: cd {crate_name} && boatramp function build")
             }
-            Self::Built { component } => {
+            Self::Built {
+                component,
+                requires,
+                handlers,
+            } => {
                 writeln!(w, "built {}", component.display())?;
+                if *handlers > 0 {
+                    writeln!(
+                        w,
+                        "  handlers: {handlers} registered (all declared handlers present)"
+                    )?;
+                }
+                writeln!(
+                    w,
+                    "  requires: {}",
+                    if requires.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        requires.join(", ")
+                    }
+                )?;
                 writeln!(
                     w,
                     "  deploy: boatramp function deploy <name> --component {}",
                     component.display()
                 )
             }
+            Self::Routes(view) => view.render(w),
             #[cfg(feature = "handlers")]
             Self::TestResult { status, body } => {
                 writeln!(w, "HTTP {status}")?;
@@ -592,7 +641,28 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             );
             // Upload the component first; the server rejects a deploy whose blob is
             // absent, so this is content-addressed staging, not a second round-trip.
-            let hash = cp.put_file_blob(&component).await?;
+            // A component built without `function build` (bare `cargo build` / `npm run
+            // build`) carries no derived `requires` yet: stamp it now (after the same
+            // handler-registration check) so the host's deploy admission sees its needs.
+            let bytes = tokio::fs::read(&component).await?;
+            let hash = match inspect::inspect(&bytes) {
+                Ok(insp) if insp.stamped_requires().is_none() => {
+                    let (stamped, requires, _) = check_and_stamp(&bytes)?;
+                    tracing::info!(
+                        "stamped derived requires [{}] into the uploaded component",
+                        requires.join(", ")
+                    );
+                    cp.put_bytes_blob(stamped).await?
+                }
+                Ok(_) => cp.put_file_blob(&component).await?,
+                Err(why) => {
+                    tracing::warn!(
+                        "not stamping requires: {why} (uploading {} as-is)",
+                        component.display()
+                    );
+                    cp.put_file_blob(&component).await?
+                }
+            };
             let mut cfg = serde_json::Map::new();
             if let Some(r) = &runtime {
                 cfg.insert("runtime".to_string(), serde_json::json!(r));
@@ -611,14 +681,21 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 "config": serde_json::Value::Object(cfg),
                 "lifecycle": "independent",
             });
-            let f: StoredFunction = http
+            let resp = http
                 .put(format!("{server}/api/{seg}/{name}"))
                 .json(&body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            // A refusal (e.g. a capability the host does not implement) carries the host's own
+            // explanation: surface it instead of a bare HTTP status.
+            if resp.status().is_client_error() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(FunctionError::Client(client::ClientError::Refused(
+                    format!("deploy refused ({status}): {}", text.trim()),
+                )));
+            }
+            let f: StoredFunction = resp.error_for_status()?.json().await?;
             FunctionOutput::Deployed {
                 name: f.name,
                 runtime: f.config.runtime,
@@ -761,7 +838,28 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
         }
         FunctionCommand::Build { dir } => {
             let component = build_project(dir).await?;
-            FunctionOutput::Built { component }
+            let bytes = tokio::fs::read(&component).await?;
+            let (stamped, requires, handlers) = check_and_stamp(&bytes)?;
+            // Replace atomically (a new inode: never write through a hard link into cargo's deps/).
+            let tmp = component.with_extension("wasm.stamping");
+            tokio::fs::write(&tmp, &stamped).await?;
+            tokio::fs::rename(&tmp, &component).await?;
+            FunctionOutput::Built {
+                component,
+                requires,
+                handlers,
+            }
+        }
+        FunctionCommand::Routes { component, dir } => {
+            let component = match component {
+                Some(c) => c,
+                None => {
+                    locate_rust_component(&dir.unwrap_or_else(|| std::path::PathBuf::from(".")))
+                        .await?
+                }
+            };
+            let bytes = tokio::fs::read(&component).await?;
+            FunctionOutput::Routes(RoutesView::of(component, &bytes)?)
         }
         #[cfg(feature = "handlers")]
         FunctionCommand::Test {
@@ -791,6 +889,197 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
         }
     };
     Ok(out)
+}
+
+/// The handler-registration completeness check, then the `requires` stamp: the stamped bytes,
+/// the derived tokens, and the number of SDK handlers.
+fn check_and_stamp(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>, usize)> {
+    let insp = inspect::inspect(bytes).map_err(FunctionError::Inspect)?;
+    let check = insp.completeness();
+    if !check.ok() {
+        return Err(FunctionError::Incomplete(check.message()));
+    }
+    let handlers = insp.declared().len();
+    let (stamped, requires) = inspect::stamp(bytes).map_err(FunctionError::Inspect)?;
+    Ok((stamped, requires, handlers))
+}
+
+/// One handler row of `function routes`.
+#[derive(Debug, Serialize)]
+pub struct RouteRow {
+    /// `module::fn`.
+    pub function: String,
+    /// Source location.
+    pub file: String,
+    pub line: u32,
+    /// The route pattern (`None` for `#[http]`, which receives every request).
+    pub route: Option<String>,
+    /// Allowed methods (empty = any).
+    pub methods: Vec<String>,
+    /// `required` / `optional`.
+    pub caller: String,
+    pub authorize: Option<String>,
+    pub streaming: bool,
+    /// The handler's registration marker is in the component (it will be dispatched to).
+    pub registered: bool,
+}
+
+/// `function routes`: a component's declared handlers vs what it registers, plus its `requires`.
+#[derive(Debug, Serialize)]
+pub struct RoutesView {
+    pub component: std::path::PathBuf,
+    pub routes: Vec<RouteRow>,
+    /// Registration markers with no manifest declaration.
+    pub undeclared: Vec<String>,
+    /// Other handler-set problems (e.g. `#[http]` mixed with routes).
+    pub problems: Vec<String>,
+    /// Declared == registered and no problems.
+    pub complete: bool,
+    /// The `requires` derived from what the component uses now.
+    pub derived_requires: Vec<String>,
+    /// The `requires` a build stamped into it (`None`: not stamped yet).
+    pub stamped_requires: Option<Vec<String>>,
+}
+
+impl RoutesView {
+    fn of(component: std::path::PathBuf, bytes: &[u8]) -> Result<Self> {
+        let insp = inspect::inspect(bytes).map_err(FunctionError::Inspect)?;
+        let check = insp.completeness();
+        let mut routes: Vec<RouteRow> = insp
+            .declared()
+            .into_iter()
+            .map(|(h, line)| RouteRow {
+                function: h.function.clone(),
+                file: h.file.clone(),
+                line: h.line,
+                route: h.route.clone(),
+                methods: h.methods.clone(),
+                caller: h.caller.clone(),
+                authorize: line.authorize.clone(),
+                streaming: line.streaming,
+                registered: insp.registered.contains(&h.function),
+            })
+            .collect();
+        routes.sort_by(|a, b| (&a.route, &a.function).cmp(&(&b.route, &b.function)));
+        Ok(Self {
+            component,
+            routes,
+            undeclared: check.undeclared.clone(),
+            problems: check.problems.clone(),
+            complete: check.ok(),
+            derived_requires: insp.derived_requires(),
+            stamped_requires: insp.stamped_requires(),
+        })
+    }
+
+    fn render(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        writeln!(w, "component: {}", self.component.display())?;
+        if self.routes.is_empty() && self.undeclared.is_empty() {
+            writeln!(w, "  no SDK handlers (#[handler] / #[http]) declared")?;
+        } else {
+            let rows: Vec<[String; 7]> = self
+                .routes
+                .iter()
+                .map(|r| {
+                    [
+                        r.route.clone().unwrap_or_else(|| "(every request)".into()),
+                        inspect::method_list(&r.methods),
+                        format!("{}  {}:{}", r.function, r.file, r.line),
+                        r.caller.clone(),
+                        r.authorize.clone().unwrap_or_else(|| "-".into()),
+                        if r.streaming { "stream" } else { "-" }.to_string(),
+                        if r.registered { "✓" } else { "✗" }.to_string(),
+                    ]
+                })
+                .collect();
+            let head = [
+                "ROUTE",
+                "METHODS",
+                "HANDLER",
+                "CALLER",
+                "AUTHORIZE",
+                "STREAM",
+                "REGISTERED",
+            ];
+            let mut width = head.map(|h| h.chars().count());
+            for r in &rows {
+                for (i, c) in r.iter().enumerate() {
+                    width[i] = width[i].max(c.chars().count());
+                }
+            }
+            let line = |cells: Vec<String>| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c:<w$}", w = width[i]))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+                    .trim_end()
+                    .to_string()
+            };
+            writeln!(
+                w,
+                "  {}",
+                line(head.iter().map(|h| (*h).to_string()).collect())
+            )?;
+            for r in rows {
+                writeln!(w, "  {}", line(r.to_vec()))?;
+            }
+            for f in &self.undeclared {
+                writeln!(w, "  ✗ registered but not declared in the manifest: {f}")?;
+            }
+            for p in &self.problems {
+                writeln!(w, "  ✗ {p}")?;
+            }
+            let ok = self.routes.iter().filter(|r| r.registered).count();
+            if self.complete {
+                writeln!(
+                    w,
+                    "✓ every declared handler is registered ({ok}/{})",
+                    self.routes.len()
+                )?;
+            } else {
+                let missing: Vec<_> = self
+                    .routes
+                    .iter()
+                    .filter(|r| !r.registered)
+                    .map(|r| r.function.as_str())
+                    .collect();
+                writeln!(
+                    w,
+                    "✗ declared != registered ({ok}/{} registered){}",
+                    self.routes.len(),
+                    if missing.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; never dispatched: {}", missing.join(", "))
+                    }
+                )?;
+            }
+        }
+        let list = |t: &[String]| {
+            if t.is_empty() {
+                "(none)".to_string()
+            } else {
+                t.join(", ")
+            }
+        };
+        writeln!(w, "requires (derived): {}", list(&self.derived_requires))?;
+        match &self.stamped_requires {
+            Some(s) if *s == self.derived_requires => {
+                writeln!(w, "requires (stamped): {}", list(s))
+            }
+            Some(s) => writeln!(
+                w,
+                "requires (stamped): {}  ✗ differs from the derivation — rebuild with `boatramp function build`",
+                list(s)
+            ),
+            None => writeln!(
+                w,
+                "requires (stamped): not stamped — `boatramp function build` (or `function deploy`) stamps it"
+            ),
+        }
+    }
 }
 
 /// Run the `function trigger` subcommand.
@@ -1058,6 +1347,58 @@ fn short(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `function routes` renders the route table with a registration column and the derived vs
+    /// stamped `requires`, and shows the diff when a declared handler is not registered.
+    #[test]
+    fn routes_view_renders_the_table_and_the_diff() {
+        const ORDERS: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/orders.wasm");
+        let render = |bytes: &[u8]| {
+            let view = RoutesView::of("orders.wasm".into(), bytes).unwrap();
+            let mut out = Vec::new();
+            view.render(&mut out).unwrap();
+            (view, String::from_utf8(out).unwrap())
+        };
+        let (view, text) = render(ORDERS);
+        assert!(view.complete);
+        assert_eq!(view.routes.len(), 7);
+        assert!(text.contains("ROUTE"), "{text}");
+        assert!(
+            text.lines().any(|l| l.contains("/orders/:id/pay")
+                && l.contains("POST")
+                && l.contains("required")
+                && l.contains("role(staff)")
+                && l.ends_with('✓')),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.contains("/orders/:id/events") && l.contains("stream")),
+            "{text}"
+        );
+        assert!(
+            text.contains("✓ every declared handler is registered (7/7)"),
+            "{text}"
+        );
+        assert!(text.contains("requires (derived): orm-own-pref, orm-subquery, streaming"));
+        assert!(text.contains("requires (stamped): orm-own-pref, orm-subquery, streaming"));
+
+        let mut dropped = ORDERS.to_vec();
+        let from = b"\0BRHANDLER:boatramp_example_orders::pay\0";
+        let at = dropped.windows(from.len()).position(|w| w == from).unwrap();
+        dropped[at + 1] = b'X';
+        let (view, text) = render(&dropped);
+        assert!(!view.complete);
+        assert!(
+            text.lines()
+                .any(|l| l.contains("/orders/:id/pay") && l.ends_with('✗')),
+            "{text}"
+        );
+        assert!(
+            text.contains("✗ declared != registered (6/7 registered); never dispatched: boatramp_example_orders::pay"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn sanitizes_crate_names() {

@@ -756,6 +756,33 @@ pub(super) async fn deploy_function(
         }
         Err(err) => return deploy_error_response(err),
     }
+    // Fail loud at deploy if the component's function-manifest `requires` a capability feature this
+    // host build does not implement — the same admission a site route gets at activation
+    // (`unmet_requires`), now also on the top-level function lane, so a function that needs (say)
+    // `orm-subquery` is refused cleanly here instead of failing on its first query. Checked before
+    // the `?wait=false` branch so the async path is covered too. Only a wasm component carries a
+    // function-manifest; a microvm/container blob is not read for it.
+    #[cfg(feature = "handlers")]
+    if matches!(body.config.runtime, boatramp_core::function::Runtime::Wasm) {
+        match crate::handler_dispatch::read_blob_bytes(&deploy, &body.component).await {
+            Ok(bytes) => {
+                let unmet = unmet_requires(&bytes);
+                if !unmet.is_empty() {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "function {name:?} requires capabilities this host does not implement: \
+                             {}. Upgrade boatramp or enable those features — see `boatramp \
+                             capabilities`.\n",
+                            unmet.join(", ")
+                        ),
+                    )
+                        .into_response();
+                }
+            }
+            Err(err) => return deploy_error_response(err),
+        }
+    }
     let now = now_unix();
     // #1b: `?wait=false` accepts the deploy and validates it in the background, flipping `active`
     // only on success — so a slow-but-valid compile/compose never 502s and an invalid one never

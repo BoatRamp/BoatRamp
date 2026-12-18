@@ -96,19 +96,32 @@ const WRAPPED: &[&str] = &[];
 /// Guest-facing interfaces deliberately not (yet) wrapped, each with its reason. P3 must leave
 /// this empty or fully justified.
 const UNWRAPPED: &[(&str, &str)] = &[
-    // P1 (MVP).
-    ("boatramp:handlers/orm", "P1: query builder"),
-    ("boatramp:handlers/sql-query", "P1: sql module"),
+    // P1 (MVP). Wrapped in Rust (`orm`, `sql`, `#[handler]`/`#[http]`, `env`, `log`); they move to
+    // WRAPPED once the TypeScript SDK wraps them too.
+    (
+        "boatramp:handlers/orm",
+        "P1: Rust `orm` done; TypeScript pending",
+    ),
+    (
+        "boatramp:handlers/sql-query",
+        "P1: Rust `sql` done; TypeScript pending",
+    ),
     (
         "boatramp:handlers/sql-types",
         "types-only; covered with sql-query (P1)",
     ),
     (
         "wasi:http/incoming-handler",
-        "P1: #[handler] / export_handlers!",
+        "P1: Rust #[handler]/#[http] done; TypeScript pending",
     ),
-    ("wasi:cli/environment", "P1: env module"),
-    ("wasi:logging/logging", "P1: log module"),
+    (
+        "wasi:cli/environment",
+        "P1: Rust `env` done; TypeScript pending",
+    ),
+    (
+        "wasi:logging/logging",
+        "P1: Rust `log` done; TypeScript pending",
+    ),
     // P2 (data plane).
     ("boatramp:handlers/migrate-ddl", "P2: migrate module"),
     (
@@ -215,11 +228,11 @@ const UNWRAPPED: &[(&str, &str)] = &[
     ("boatramp:handlers/egress-register", "P3: egress module"),
     (
         "boatramp:handlers/tenancy",
-        "P3: tenancy module (+ Caller on the async lane, P1)",
+        "P3: tenancy module (Rust `caller::async_principal` reads current-principal, P1)",
     ),
     (
         "boatramp:handlers/target-context",
-        "P3: Caller on the capability-target lane",
+        "Rust `caller::target_context` (P1); TypeScript pending",
     ),
     // Foundational: reached through the wrappers above, never wrapped on their own.
     (

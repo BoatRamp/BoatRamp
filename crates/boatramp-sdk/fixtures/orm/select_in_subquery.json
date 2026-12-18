@@ -1,0 +1,124 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "customer"
+        },
+        {
+          "column": "customers.vip"
+        },
+        {
+          "literal": {
+            "boolean": true
+          }
+        },
+        {
+          "column": "id"
+        },
+        {
+          "column": "refunds.full"
+        },
+        {
+          "literal": {
+            "boolean": true
+          }
+        }
+      ],
+      "filter": 4,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 1,
+            "op": "eq",
+            "right": 2
+          }
+        },
+        {
+          "in-subquery": {
+            "column": "id",
+            "expr": 0,
+            "filter": 0,
+            "negated": false,
+            "table": "customers"
+          }
+        },
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        },
+        {
+          "in-subquery": {
+            "column": "order_id",
+            "expr": 3,
+            "filter": 2,
+            "negated": true,
+            "table": "refunds"
+          }
+        },
+        {
+          "conj": [
+            1,
+            3
+          ]
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").filter(col(\"customer\").in_subquery(\"id\", \"customers\", col(\"customers.vip\").eq(true))).filter(col(\"id\").not_in_subquery(\"order_id\", \"refunds\", col(\"refunds.full\").eq(true)))",
+  "description": "IN (SELECT …) and NOT IN (SELECT …) — needs orm-subquery",
+  "name": "select_in_subquery",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "boolean": true
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE customer IN (SELECT id FROM customers WHERE customers.vip = ?1) AND id NOT IN (SELECT order_id FROM refunds WHERE refunds.full = ?2)"
+    },
+    "postgres": {
+      "params": [
+        {
+          "boolean": true
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE customer IN (SELECT id FROM customers WHERE customers.vip = ?1) AND id NOT IN (SELECT order_id FROM refunds WHERE refunds.full = ?2)"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "boolean": true
+        },
+        {
+          "boolean": true
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE customer IN (SELECT id FROM customers WHERE customers.vip = ?1) AND id NOT IN (SELECT order_id FROM refunds WHERE refunds.full = ?2)"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+# Example multi-route handler component on the boatramp SDK (`boatramp-sdk`): routed `#[handler]`s
+# that self-register, a host-verified-caller route with `authorize`, the typed `#[derive(Table)]`
+# query layer (select / insert / update / own-first), a correlated roll-up (`related_count`, so the
+# component requires `orm-subquery`), and a streaming route. Built with `boatramp function build`
+# (which checks every handler is registered and stamps the derived `requires`); consumed as a
+# fixture by the `boatramp-server` conformance tests and the SDK requires-admission live gate.
+# Excluded from the workspace (targets wasm).
+[package]
+name = "boatramp-example-orders"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

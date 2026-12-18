@@ -1,0 +1,160 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 100
+          }
+        },
+        {
+          "column": "vip"
+        },
+        {
+          "literal": {
+            "boolean": true
+          }
+        },
+        {
+          "column": "deleted"
+        },
+        {
+          "literal": {
+            "boolean": false
+          }
+        }
+      ],
+      "filter": 6,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 0,
+            "op": "eq",
+            "right": 1
+          }
+        },
+        {
+          "compare": {
+            "left": 2,
+            "op": "gt",
+            "right": 3
+          }
+        },
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        },
+        {
+          "disj": [
+            1,
+            2
+          ]
+        },
+        {
+          "conj": [
+            0,
+            3
+          ]
+        },
+        {
+          "compare": {
+            "left": 6,
+            "op": "eq",
+            "right": 7
+          }
+        },
+        {
+          "conj": [
+            4,
+            5
+          ]
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").filter(col(\"status\").eq(\"open\").and(col(\"total\").gt(100).or(col(\"vip\").eq(true)))).filter(col(\"deleted\").eq(false))",
+  "description": "SELECT * with nested and/or and repeated filter calls",
+  "name": "select_star_and_or",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        },
+        {
+          "boolean": false
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE (status = ?1 AND (total > ?2 OR vip = ?3)) AND deleted = ?4"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        },
+        {
+          "boolean": false
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE (status = ?1 AND (total > ?2 OR vip = ?3)) AND deleted = ?4"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "open"
+        },
+        {
+          "integer": 100
+        },
+        {
+          "boolean": true
+        },
+        {
+          "boolean": false
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE (status = ?1 AND (total > ?2 OR vip = ?3)) AND deleted = ?4"
+    }
+  }
+}

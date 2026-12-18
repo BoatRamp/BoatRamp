@@ -79,6 +79,7 @@ exclude = [
   "examples/handlers/kv-counter",
   "examples/handlers/sql-counter",
   "examples/handlers/sql-named",
+  "examples/handlers/orders",
   "examples/handlers/event-consumer",
   "examples/handlers/session-echo",
   "examples/handlers/session-greet",
@@ -250,6 +251,12 @@ regex = "1"
 # it transitively already).
 regex-syntax = "0.8"
 getrandom = "0.2"
+# Handler auto-collection in the guest SDK (`#[boatramp_sdk::handler]` self-registers): the one
+# distributed-slice mechanism proven on wasm32-wasip2 (SPIKES.md (g); `linkme` does not build there).
+inventory = "0.3"
+# Time values in the guest SDK's typed rows (crate policy: jiff, never chrono/time). `std` only — no
+# bundled tz database in a guest.
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 # Password hashing for visitor HTTP Basic auth (argon2id). Pure Rust → compiles
 # to wasm32 (unlike a C-backed hash), and the modern recommended password hash.
 argon2 = "0.5"

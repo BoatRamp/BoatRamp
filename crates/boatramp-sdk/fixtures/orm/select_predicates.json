@@ -1,0 +1,379 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 10
+          }
+        },
+        {
+          "literal": {
+            "integer": 20
+          }
+        },
+        {
+          "column": "status"
+        },
+        {
+          "literal": {
+            "text": "open"
+          }
+        },
+        {
+          "literal": {
+            "text": "paid"
+          }
+        },
+        {
+          "column": "id"
+        },
+        {
+          "literal": {
+            "integer": 1
+          }
+        },
+        {
+          "literal": {
+            "integer": 2
+          }
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "note"
+        },
+        {
+          "column": "paid_at"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "literal": {
+            "integer": 0
+          }
+        },
+        {
+          "literal": {
+            "integer": 1
+          }
+        },
+        {
+          "column": "a"
+        },
+        {
+          "literal": {
+            "integer": 1
+          }
+        },
+        {
+          "column": "b"
+        },
+        {
+          "literal": {
+            "integer": 2
+          }
+        },
+        {
+          "column": "c"
+        },
+        {
+          "literal": {
+            "integer": 3
+          }
+        },
+        {
+          "column": "d"
+        },
+        {
+          "literal": {
+            "integer": 4
+          }
+        }
+      ],
+      "filter": 13,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "between": {
+            "expr": 0,
+            "high": 2,
+            "low": 1,
+            "negated": false
+          }
+        },
+        {
+          "within": {
+            "expr": 3,
+            "negated": false,
+            "values": [
+              4,
+              5
+            ]
+          }
+        },
+        {
+          "within": {
+            "expr": 6,
+            "negated": true,
+            "values": [
+              7,
+              8
+            ]
+          }
+        },
+        {
+          "matches": {
+            "expr": 9,
+            "insensitive": false,
+            "negated": false,
+            "pattern": "a%"
+          }
+        },
+        {
+          "matches": {
+            "expr": 10,
+            "insensitive": true,
+            "negated": false,
+            "pattern": "%B"
+          }
+        },
+        {
+          "is-null": {
+            "expr": 11,
+            "negated": false
+          }
+        },
+        {
+          "is-null": {
+            "expr": 12,
+            "negated": true
+          }
+        },
+        {
+          "between": {
+            "expr": 13,
+            "high": 15,
+            "low": 14,
+            "negated": true
+          }
+        },
+        {
+          "negate": 7
+        },
+        {
+          "compare": {
+            "left": 16,
+            "op": "ne",
+            "right": 17
+          }
+        },
+        {
+          "compare": {
+            "left": 18,
+            "op": "lt",
+            "right": 19
+          }
+        },
+        {
+          "compare": {
+            "left": 20,
+            "op": "le",
+            "right": 21
+          }
+        },
+        {
+          "compare": {
+            "left": 22,
+            "op": "ge",
+            "right": 23
+          }
+        },
+        {
+          "conj": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            8,
+            9,
+            10,
+            11,
+            12
+          ]
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "select(\"orders\").filter(and([col(\"total\").between(10, 20), col(\"status\").in_list([\"open\", \"paid\"]), col(\"id\").not_in([1, 2]), col(\"customer\").like(\"a%\"), col(\"customer\").ilike(\"%B\"), col(\"note\").is_null(), col(\"paid_at\").is_not_null(), not(col(\"total\").not_between(0, 1)), col(\"a\").ne(1), col(\"b\").lt(2), col(\"c\").le(3), col(\"d\").ge(4)]))",
+  "description": "between, in, not in, like, ilike, is null, is not null, not, ne/lt/le/ge",
+  "name": "select_predicates",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "integer": 10
+        },
+        {
+          "integer": 20
+        },
+        {
+          "text": "open"
+        },
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "%B"
+        },
+        {
+          "integer": 0
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "integer": 3
+        },
+        {
+          "integer": 4
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE total BETWEEN ?1 AND ?2 AND status IN (?3, ?4) AND id NOT IN (?5, ?6) AND customer LIKE ?7 AND lower(customer) LIKE lower(?8) AND note IS NULL AND paid_at IS NOT NULL AND NOT total NOT BETWEEN ?9 AND ?10 AND a <> ?11 AND b < ?12 AND c <= ?13 AND d >= ?14"
+    },
+    "postgres": {
+      "params": [
+        {
+          "integer": 10
+        },
+        {
+          "integer": 20
+        },
+        {
+          "text": "open"
+        },
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "%B"
+        },
+        {
+          "integer": 0
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "integer": 3
+        },
+        {
+          "integer": 4
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE total BETWEEN ?1 AND ?2 AND status IN (?3, ?4) AND id NOT IN (?5, ?6) AND customer LIKE ?7 AND lower(customer) LIKE lower(?8) AND note IS NULL AND paid_at IS NOT NULL AND NOT total NOT BETWEEN ?9 AND ?10 AND a <> ?11 AND b < ?12 AND c <= ?13 AND d >= ?14"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "integer": 10
+        },
+        {
+          "integer": 20
+        },
+        {
+          "text": "open"
+        },
+        {
+          "text": "paid"
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "text": "a%"
+        },
+        {
+          "text": "%B"
+        },
+        {
+          "integer": 0
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 1
+        },
+        {
+          "integer": 2
+        },
+        {
+          "integer": 3
+        },
+        {
+          "integer": 4
+        }
+      ],
+      "sql": "SELECT * FROM orders WHERE total BETWEEN ?1 AND ?2 AND status IN (?3, ?4) AND id NOT IN (?5, ?6) AND customer LIKE ?7 AND lower(customer) LIKE lower(?8) AND note IS NULL AND paid_at IS NOT NULL AND NOT total NOT BETWEEN ?9 AND ?10 AND a <> ?11 AND b < ?12 AND c <= ?13 AND d >= ?14"
+    }
+  }
+}

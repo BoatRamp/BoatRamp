@@ -41,27 +41,76 @@ pub(super) async fn build_project(dir: Option<std::path::PathBuf>) -> Result<std
     Ok(component)
 }
 
-/// Compile a Rust function project → the produced component path.
+/// Compile a Rust function project → the produced component path. The artifact is located from
+/// cargo's own build messages (`--message-format=json`), so a custom `CARGO_TARGET_DIR` or a
+/// workspace target directory is honoured.
 async fn build_rust(dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    let status = tokio::process::Command::new("cargo")
-        .args(["build", "--release", "--target", "wasm32-wasip2"])
-        .current_dir(dir)
-        .status()
-        .await?;
-    if !status.success() {
+    let mut cmd = tokio::process::Command::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "--target",
+        "wasm32-wasip2",
+        "--message-format=json-render-diagnostics",
+    ])
+    .current_dir(dir);
+    let output = stdout_only(cmd).await?;
+    if !output.status.success() {
         return Err(FunctionError::BuildFailed);
     }
-    // The cdylib output is a single `<crate>.wasm` under the release dir.
-    let release = dir.join("target/wasm32-wasip2/release");
-    std::fs::read_dir(&release)
-        .ok()
-        .and_then(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("wasm"))
-        })
-        .ok_or(FunctionError::NoComponent)
+    let manifest = std::fs::canonicalize(dir.join("Cargo.toml")).ok();
+    rust_artifact(&output.stdout, manifest.as_deref()).ok_or(FunctionError::NoComponent)
+}
+
+/// Run `cmd` capturing only its stdout; stderr (cargo's rendered diagnostics) stays inherited so
+/// the user sees them live. (`Command::output()` would pipe — and swallow — stderr regardless.)
+async fn stdout_only(mut cmd: tokio::process::Command) -> std::io::Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?
+        .wait_with_output()
+        .await
+}
+
+/// The `.wasm` cdylib cargo reported building (`compiler-artifact` messages): the one of the
+/// package at `manifest` when given, else the last one.
+pub(super) fn rust_artifact(
+    messages: &[u8],
+    manifest: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let mut found: Option<(bool, std::path::PathBuf)> = None;
+    for line in messages.split(|&b| b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let is_cdylib = v["target"]["kind"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|x| x.as_str() == Some("cdylib")));
+        if !is_cdylib {
+            continue;
+        }
+        let Some(wasm) = v["filenames"].as_array().and_then(|f| {
+            f.iter()
+                .filter_map(|x| x.as_str())
+                .find(|x| x.ends_with(".wasm"))
+        }) else {
+            continue;
+        };
+        let ours = manifest.is_some_and(|m| {
+            v["manifest_path"]
+                .as_str()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .is_some_and(|p| p == m)
+        });
+        if found.as_ref().is_none_or(|(o, _)| ours || !o) {
+            found = Some((ours, std::path::PathBuf::from(wasm)));
+        }
+    }
+    found.map(|(_, p)| p)
 }
 
 /// Componentize a JS function project with `jco` → the produced component path.
@@ -169,9 +218,82 @@ fn which(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The release component a Rust project's `function build` produces, located without building
+/// (`cargo metadata`): `<target-dir>/wasm32-wasip2/release/<cdylib>.wasm`. `function routes`
+/// reads it when no component path is given.
+pub(super) async fn locate_rust_component(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    let output = tokio::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(FunctionError::NoComponent);
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| FunctionError::NoComponent)?;
+    let manifest = std::fs::canonicalize(dir.join("Cargo.toml")).ok();
+    let target_dir = v["target_directory"]
+        .as_str()
+        .ok_or(FunctionError::NoComponent)?;
+    let packages = v["packages"].as_array().ok_or(FunctionError::NoComponent)?;
+    let name = packages
+        .iter()
+        .filter(|p| {
+            manifest.is_none()
+                || p["manifest_path"]
+                    .as_str()
+                    .and_then(|m| std::fs::canonicalize(m).ok())
+                    == manifest
+        })
+        .flat_map(|p| p["targets"].as_array().cloned().unwrap_or_default())
+        .find(|t| {
+            t["kind"]
+                .as_array()
+                .is_some_and(|k| k.iter().any(|x| x.as_str() == Some("cdylib")))
+        })
+        .and_then(|t| t["name"].as_str().map(|n| n.replace('-', "_")))
+        .ok_or(FunctionError::NoComponent)?;
+    let path = std::path::Path::new(target_dir)
+        .join("wasm32-wasip2/release")
+        .join(format!("{name}.wasm"));
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(FunctionError::NoComponent)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV};
+    use super::{COMPONENTIZE_JS_VERSION, JCO_VERSION, WIZER_BIN_ENV, rust_artifact, stdout_only};
+
+    /// Only stdout is captured: stderr (where cargo writes a failing build's errors) is passed
+    /// through to the user, not swallowed into the captured output.
+    #[tokio::test]
+    async fn the_build_captures_stdout_and_passes_stderr_through() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let out = stdout_only(cmd).await.unwrap();
+        assert_eq!(out.stdout, b"out\n");
+        assert!(out.stderr.is_empty(), "stderr is inherited, not captured");
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn the_cdylib_artifact_is_read_from_cargo_messages() {
+        let msgs = br#"{"reason":"compiler-artifact","target":{"kind":["lib"]},"filenames":["/t/libdep.rlib"],"manifest_path":"/elsewhere/Cargo.toml"}
+{"reason":"compiler-artifact","target":{"kind":["cdylib"]},"filenames":["/t/wasm32-wasip2/release/other.wasm"],"manifest_path":"/elsewhere/Cargo.toml"}
+not json
+{"reason":"compiler-artifact","target":{"kind":["cdylib"]},"filenames":["/t/wasm32-wasip2/release/mine.wasm"],"manifest_path":"/nonexistent/Cargo.toml"}
+{"reason":"build-finished","success":true}
+"#;
+        assert_eq!(
+            rust_artifact(msgs, None).unwrap(),
+            std::path::PathBuf::from("/t/wasm32-wasip2/release/mine.wasm")
+        );
+        assert!(rust_artifact(b"{}\n", None).is_none());
+    }
 
     /// The scaffolded JS template's own `npm run build` must use the SAME pinned toolchain and the
     /// SAME `-d stdio` as `function build`, so a user building with npm gets the component the

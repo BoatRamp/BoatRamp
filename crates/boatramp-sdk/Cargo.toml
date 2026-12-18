@@ -43,16 +43,28 @@ include = [
 boatramp-sdk-macros = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `#[handler]` self-registration (ratified D4 amendment: handlers auto-collect). Proven on
+# wasm32-wasip2 (SPIKES.md (g)); natively it backs the router's unit tests.
+inventory = { workspace = true }
+# `Timestamp` / `civil::Date` cells in typed rows (crate policy: jiff, never chrono).
+jiff = { workspace = true }
 
 # The generated host bindings exist only on the guest target. wit-bindgen 0.46 matches every
 # in-repo guest that is proven on the host engine today (examples/handlers/*).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = "0.46"
 
+# Off-host (native tests/tooling) the `id` module draws its randomness from the OS; in a guest it
+# is `wasi:random` (already part of every `wasi:http` handler's imports).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = { workspace = true }
+
 [dev-dependencies]
 # The consistency tests (tests/host_surface.rs) parse the CANONICAL host WIT straight from the
 # neighbouring crates/boatramp-handlers/wit at test time — no committed copy (§3.5).
 wit-parser = { workspace = true }
+# The router's glob matcher is checked for parity against the host's own route matcher.
+boatramp-types = { workspace = true }
 
 [lints]
 workspace = true

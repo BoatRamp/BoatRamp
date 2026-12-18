@@ -253,6 +253,16 @@ jobs:
         run: |
           cargo build -p boatramp-sdk --target wasm32-wasip2
           cargo clippy -p boatramp-sdk --target wasm32-wasip2 -- -D warnings
+      - name: SDK examples — wasm32 build, clippy, and the off-host router test
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdk-examples
+        run: |
+          for ex in sql-counter sql-named orders; do
+            ( cd "examples/handlers/$ex" \
+              && cargo build --locked --release --target wasm32-wasip2 \
+              && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
+          done
+          ( cd examples/handlers/orders && cargo test --locked )
       - name: Package contents + isolated packaged build (D2)
         run: |
           set -o pipefail
@@ -930,6 +940,98 @@ jobs:
           grep -qF 'JS COMPONENT SERVE LIVE OK' "$log" \
             || { echo "::error::js-component-serve live gate never reached its marker: JS COMPONENT SERVE LIVE OK" >&2; exit 1; }
           echo "js-component-serve live gate: GREEN"
+
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
+  # The handler-SDK acceptance gates (PLAN-first-party-ergonomic-sdk P1), each marker- and
+  # pass-count-asserted so a silent skip fails the merge (ignore-gated tests are not evidence):
+  #  1. requires-admission LIVE: through the REAL `boatramp` binary built WITHOUT the `orm-subquery`
+  #     feature (`fs,slatedb,handlers`), `function build` the SDK examples from source (derivation +
+  #     handler-registration check), `function routes`, boot a node, and prove `function deploy` is
+  #     REFUSED for `orders` (derived `orm-subquery`; stamped AND bare-built) and ACCEPTED for
+  #     `sql-counter` (derived nothing). Needs the wasm32-wasip2 target + crates.io (nix develop).
+  #  2. the same admission in-process on BOTH real paths (site-route activation, top-level function
+  #     deploy) on a no-orm-subquery host, then on a host WITH it (accepted) plus the `orders`
+  #     example end to end (multi-route, verify_caller + caller/authorize, typed orm, own_first under
+  #     in-site tenancy, SSE streaming).
+  #  3. the golden-lowering harness on a no-orm-subquery host (subquery fixtures refused by the
+  #     rebuild; the all-features run is part of `test-handlers`).
+  live-gate-sdk-acceptance:
+    name: live gate (sdk acceptance)
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 120
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Pick a disk-backed cargo base (off the small /run tmpfs)
+        id: disk
+        run: |
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+
+      - name: "live gate: sdk acceptance"
+        env:
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-sdk-acceptance
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-sdk-acceptance
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          # gate <name> <expected-pass-count> <marker…> -- <cargo-zigbuild test args…>
+          gate() {
+            local name="$1" passes="$2"; shift 2
+            local markers=()
+            while [ "$1" != "--" ]; do markers+=("$1"); shift; done
+            shift
+            local log="sdk-$name.log"
+            echo "::group::build ($name)"
+            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "$@" --no-run 2>&1 | tee "$log.build" \
+              || { echo "::endgroup::"; echo "::error::sdk gate $name failed to BUILD" >&2; exit 1; }
+            echo "::endgroup::"
+            local start; start=$(date +%s)
+            nix develop -c cargo-zigbuild test --target x86_64-unknown-linux-musl "$@" 2>&1 | tee "$log" \
+              || { echo "::error::sdk gate $name FAILED" >&2; exit 1; }
+            echo "GATE_TIMING gate=sdk-$name phase=measurement seconds=$(( $(date +%s) - start ))"
+            grep -qE "test result: ok\. $passes passed" "$log" \
+              || { echo "::error::sdk gate $name did not run the expected $passes cases (silent skip or a failure)" >&2; exit 1; }
+            for m in "${markers[@]}"; do
+              grep -qF "$m" "$log" || { echo "::error::sdk gate $name never reached its marker: $m" >&2; exit 1; }
+            done
+            echo "sdk gate $name: GREEN"
+          }
+          gate requires-admission-live 1 \
+            'SDK REQUIRES ADMISSION LIVE OK: host orm-subquery=false; orders (derived orm-subquery) REFUSED' -- \
+            -p boatramp --no-default-features --features fs,slatedb,handlers \
+            --test sdk_requires_admission_live -- --include-ignored --nocapture
+          gate admission-no-subquery 3 \
+            'SDK REQUIRES ADMISSION (function lane, orm-subquery=false) OK' \
+            'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' -- \
+            -p boatramp-server --features handlers --test sdk_acceptance -- --nocapture
+          gate admission-subquery-and-orders 4 \
+            'SDK REQUIRES ADMISSION (function lane, orm-subquery=true) OK' \
+            'SDK REQUIRES ADMISSION (route lane, orm-subquery=true) OK' \
+            'SDK ORDERS E2E OK' -- \
+            -p boatramp-server --features handlers,orm-subquery,oidc --test sdk_acceptance -- --nocapture
+          gate golden-no-subquery 2 -- \
+            -p boatramp-handlers --features sql --lib bindings::orm::golden -- --nocapture
 
       - name: Clean the disk-backed cargo base
         if: always()

@@ -265,6 +265,12 @@ rcgen = "0.13"
 # Assemble the host-world-lane (U7) test components from WAT inline (no wasm toolchain needed),
 # exactly as uchron's `boatramp-compat/tests/handlers_surface.rs` does.
 wat = "1"
+# The golden-lowering test (`bindings::orm` `golden`): the handler SDK's cross-language orm fixtures
+# (`crates/boatramp-sdk/fixtures/orm/`) are rebuilt by THIS crate's real arena validator and
+# compiled by the host SQL compiler. Path-only (no version), so it is stripped from the published
+# manifest — a test-only seam, no runtime coupling.
+boatramp-sdk = { path = "../boatramp-sdk" }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -149,13 +149,23 @@ build-fixtures:
     #!/usr/bin/env bash
     set -euo pipefail
     dest="crates/boatramp-handlers/tests/fixtures"
-    for name in http-200 kv-counter sql-counter sql-named event-consumer session-echo session-greet session-imap-bridge tcp-echo tcp-spin invoke-caller graphql-accounts graphql-reviews graphql-agent; do
+    for name in http-200 kv-counter event-consumer session-echo session-greet session-imap-bridge tcp-echo tcp-spin invoke-caller graphql-accounts graphql-reviews graphql-agent; do
       echo "== building $name =="
       ( cd "examples/handlers/$name" && cargo build --release --target wasm32-wasip2 )
       # The crate emits boatramp_example_<name-with-underscores>.wasm; the fixture
       # keeps the example's hyphenated name.
       out="boatramp_example_${name//-/_}"
       cp "examples/handlers/$name/target/wasm32-wasip2/release/${out}.wasm" "$dest/$name.wasm"
+      echo "   -> $dest/$name.wasm"
+    done
+    # The guests written on the handler SDK (`boatramp-sdk`) go through `boatramp function build`,
+    # exactly as a user's would: it checks every `#[handler]` is registered and stamps the
+    # `requires` derived from what the component uses (the fixtures carry that stamp).
+    for name in sql-counter sql-named orders; do
+      echo "== building $name (boatramp function build) =="
+      out="$(BOATRAMP_OUTPUT_FORMAT=json cargo run -q -p boatramp --no-default-features --features fs -- \
+        function build --dir "examples/handlers/$name" | sed -n 's/^  "component": "\(.*\)",$/\1/p')"
+      cp "$out" "$dest/$name.wasm"
       echo "   -> $dest/$name.wasm"
     done
     # The compose edge/plugin components the `boatramp compose` test loads.

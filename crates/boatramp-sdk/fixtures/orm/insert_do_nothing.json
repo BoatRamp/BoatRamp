@@ -1,0 +1,64 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": {
+        "conflict-columns": [
+          "name"
+        ],
+        "update": []
+      },
+      "exprs": [
+        {
+          "literal": {
+            "text": "x"
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "name",
+              "value": 0
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "tags"
+    }
+  },
+  "builder": "insert(\"tags\").value(\"name\", \"x\").on_conflict_do_nothing([\"name\"])",
+  "description": "ON CONFLICT DO NOTHING",
+  "name": "insert_do_nothing",
+  "scope": null,
+  "sql": {
+    "mysql": {
+      "params": [
+        {
+          "text": "x"
+        }
+      ],
+      "sql": "INSERT INTO tags (name) VALUES (?1) ON CONFLICT (name) DO NOTHING"
+    },
+    "postgres": {
+      "params": [
+        {
+          "text": "x"
+        }
+      ],
+      "sql": "INSERT INTO tags (name) VALUES (?1) ON CONFLICT (name) DO NOTHING"
+    },
+    "sqlite": {
+      "params": [
+        {
+          "text": "x"
+        }
+      ],
+      "sql": "INSERT INTO tags (name) VALUES (?1) ON CONFLICT (name) DO NOTHING"
+    }
+  }
+}

@@ -1,0 +1,586 @@
+//! Inspect a built component: what it imports/exports, which SDK usage markers and handler
+//! registrations survived the link, and what its `boatramp:function-manifest` declares — the
+//! inputs of the `requires` derivation (PLAN-first-party-ergonomic-sdk §3.3, ratified D3), the
+//! handler-registration completeness check (D4 amendment), and `boatramp function routes`.
+//!
+//! - **`requires` derivation.** A component's needs are read off what it *actually* uses: its
+//!   imports at interface and function level (unused imports are dropped by the Rust toolchain —
+//!   `SPIKES.md` (a)), its exports, and the value-level usage markers the SDK embeds
+//!   (`"\0BRREQ:<token>\0"`, kept only when the code that emits the node is linked — (c)). Each is
+//!   mapped through the single table [`boatramp_sdk::requires::TABLE`], and one
+//!   `{"requires":[…],"derived":true}` line is **appended** as a new custom section (the host reads
+//!   every section's lines as a union). Re-stamping first removes the previous derived section.
+//! - **Completeness.** Each `#[handler]`/`#[http]` emits a manifest line (always kept — a `#[used]`
+//!   link-section static) and a registration marker (`"\0BRHANDLER:<fn>\0"`) referenced *only* from
+//!   the handler's dispatch entry, which only the `inventory` registration reaches. A declared
+//!   handler without its marker is one the router would never dispatch to.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use boatramp_sdk::manifest::{self, HandlerInfo, ManifestLine};
+use boatramp_sdk::requires::{
+    HANDLER_MARKER_PREFIX, MARKER_PREFIX, POLICY_MARKER_PREFIX, Source, TABLE,
+};
+
+/// What a component carries.
+#[derive(Debug, Default)]
+pub(crate) struct Inspection {
+    /// Imported interfaces, unversioned (`boatramp:handlers/sql-query`).
+    pub imports: BTreeSet<String>,
+    /// Imported functions, `(interface, function)`.
+    pub functions: BTreeSet<(String, String)>,
+    /// Exported interfaces, unversioned.
+    pub exports: BTreeSet<String>,
+    /// Value-level usage-marker tokens.
+    pub markers: BTreeSet<String>,
+    /// Handler registration markers (`module::fn`).
+    pub registered: BTreeSet<String>,
+    /// Policy registration markers (`module::NAME`).
+    pub policies: BTreeSet<String>,
+    /// Every manifest line (from every section, component- and module-level).
+    pub lines: Vec<ManifestLine>,
+}
+
+fn unversioned(id: &str) -> String {
+    id.split('@').next().unwrap_or(id).to_string()
+}
+
+/// Every `\0<prefix><text>\0` occurrence's `<text>` in `bytes`.
+fn scan_markers(bytes: &[u8], prefix: &str) -> BTreeSet<String> {
+    let p = prefix.as_bytes();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while let Some(off) = bytes[i..].windows(p.len()).position(|w| w == p) {
+        let start = i + off + p.len();
+        let Some(len) = bytes[start..].iter().take(512).position(|&b| b == 0) else {
+            i = start;
+            continue;
+        };
+        if let Ok(s) = std::str::from_utf8(&bytes[start..start + len])
+            && !s.is_empty()
+        {
+            out.insert(s.to_string());
+        }
+        i = start + len;
+    }
+    out
+}
+
+/// Every `boatramp:function-manifest` section payload, component- and module-level.
+fn manifest_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+    use wasmparser::{Parser, Payload};
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload {
+            Ok(Payload::CustomSection(r)) if r.name() == manifest::SECTION => {
+                out.push(r.data().to_vec());
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Parse lines tolerantly (like the host): a line that is not a manifest object is skipped.
+fn parse_tolerant(payload: &[u8]) -> Vec<ManifestLine> {
+    payload
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .collect()
+}
+
+/// Inspect a built component (`Err` when it is not a decodable component).
+pub(crate) fn inspect(bytes: &[u8]) -> Result<Inspection, String> {
+    use wit_component::{DecodedWasm, decode};
+    use wit_parser::WorldItem;
+    let decoded = decode(bytes).map_err(|e| format!("not a WebAssembly component: {e:#}"))?;
+    let DecodedWasm::Component(resolve, world) = decoded else {
+        return Err("a WIT package, not a component".into());
+    };
+    let mut out = Inspection::default();
+    let w = &resolve.worlds[world];
+    for item in w.imports.values() {
+        if let WorldItem::Interface { id, .. } = item
+            && let Some(name) = resolve.id_of(*id)
+        {
+            let iface = unversioned(&name);
+            for f in resolve.interfaces[*id].functions.keys() {
+                out.functions.insert((iface.clone(), f.clone()));
+            }
+            out.imports.insert(iface);
+        }
+    }
+    for item in w.exports.values() {
+        if let WorldItem::Interface { id, .. } = item
+            && let Some(name) = resolve.id_of(*id)
+        {
+            out.exports.insert(unversioned(&name));
+        }
+    }
+    out.markers = scan_markers(bytes, MARKER_PREFIX);
+    out.registered = scan_markers(bytes, HANDLER_MARKER_PREFIX);
+    out.policies = scan_markers(bytes, POLICY_MARKER_PREFIX);
+    out.lines = manifest_payloads(bytes)
+        .iter()
+        .flat_map(|p| parse_tolerant(p))
+        .collect();
+    Ok(out)
+}
+
+impl Inspection {
+    /// The `requires` tokens derived from what the component uses (sorted, deduped).
+    pub(crate) fn derived_requires(&self) -> Vec<String> {
+        let mut t: BTreeSet<&str> = BTreeSet::new();
+        for e in TABLE {
+            let hit = match e.source {
+                Source::Import(i) => self.imports.contains(i),
+                Source::Function {
+                    interface,
+                    function,
+                } => self
+                    .functions
+                    .contains(&(interface.to_string(), function.to_string())),
+                Source::Export(i) => self.exports.contains(i),
+                Source::Marker => self.markers.contains(e.token),
+                _ => false,
+            };
+            if hit {
+                t.insert(e.token);
+            }
+        }
+        t.into_iter().map(str::to_string).collect()
+    }
+
+    /// The `requires` a previous build stamped (`None` when the component is unstamped).
+    pub(crate) fn stamped_requires(&self) -> Option<Vec<String>> {
+        let mut found = false;
+        let mut t = BTreeSet::new();
+        for l in self.lines.iter().filter(|l| l.derived) {
+            found = true;
+            t.extend(l.requires.iter().cloned());
+        }
+        found.then(|| t.into_iter().collect())
+    }
+
+    /// The handlers the manifest declares, with their lines.
+    pub(crate) fn declared(&self) -> Vec<(&HandlerInfo, &ManifestLine)> {
+        self.lines
+            .iter()
+            .filter_map(|l| l.handler.as_ref().map(|h| (h, l)))
+            .collect()
+    }
+
+    /// The completeness check: declared vs registered handlers.
+    pub(crate) fn completeness(&self) -> Completeness {
+        let declared: BTreeMap<&str, &HandlerInfo> = self
+            .declared()
+            .into_iter()
+            .map(|(h, _)| (h.function.as_str(), h))
+            .collect();
+        let missing: Vec<HandlerInfo> = declared
+            .iter()
+            .filter(|(f, _)| !self.registered.contains(**f))
+            .map(|(_, h)| (*h).clone())
+            .collect();
+        let undeclared: Vec<String> = self
+            .registered
+            .iter()
+            .filter(|r| !declared.contains_key(r.as_str()))
+            .cloned()
+            .collect();
+        let http = declared.values().filter(|h| h.http).count();
+        let routed = declared.len() - http;
+        let mut problems = Vec::new();
+        if http > 1 {
+            problems.push(format!(
+                "{http} #[http] handlers: a single-function component has exactly one"
+            ));
+        }
+        if http == 1 && routed > 0 {
+            problems.push(
+                "#[http] (receives every request) is mixed with #[handler] routes: use only \
+                 #[handler(route = …)] in a routed component"
+                    .to_string(),
+            );
+        }
+        // Two routes of the same shape (captures normalized) whose methods overlap: which one
+        // serves a request would depend on handler names, not on anything the author wrote.
+        let routes: Vec<&HandlerInfo> = declared.values().filter(|h| !h.http).copied().collect();
+        for (i, a) in routes.iter().enumerate() {
+            for b in &routes[i + 1..] {
+                let (Some(ra), Some(rb)) = (&a.route, &b.route) else {
+                    continue;
+                };
+                let any = |m: &[String]| m.is_empty() || m.iter().any(|x| x == "*");
+                let overlap = any(&a.methods)
+                    || any(&b.methods)
+                    || a.methods
+                        .iter()
+                        .any(|m| b.methods.iter().any(|n| n.eq_ignore_ascii_case(m)));
+                if overlap && route_shape(ra) == route_shape(rb) {
+                    problems.push(format!(
+                        "ambiguous routes: {} ({ra}) and {} ({rb}) match the same requests — \
+                         make one more specific or give them disjoint methods",
+                        a.function, b.function
+                    ));
+                }
+            }
+        }
+        // A policy whose registration was not linked would silently fall back to DefaultPolicy.
+        let policies: BTreeSet<&str> = self
+            .lines
+            .iter()
+            .filter_map(|l| l.policy.as_deref())
+            .collect();
+        for p in &policies {
+            if !self.policies.contains(*p) {
+                problems.push(format!(
+                    "policy {p} is declared (register_policy!) but its registration was not \
+                     linked — authorization would fall back to DefaultPolicy; register it in the \
+                     component's own crate"
+                ));
+            }
+        }
+        if policies.len() > 1 {
+            problems.push(format!(
+                "{} policies are registered; a component has at most one",
+                policies.len()
+            ));
+        }
+        Completeness {
+            missing,
+            undeclared,
+            problems,
+        }
+    }
+}
+
+/// The result of the completeness check.
+#[derive(Debug)]
+pub(crate) struct Completeness {
+    /// Declared in the manifest, but the registration marker is gone (never dispatched to).
+    pub missing: Vec<HandlerInfo>,
+    /// A registration marker without a manifest declaration.
+    pub undeclared: Vec<String>,
+    /// Other configuration problems.
+    pub problems: Vec<String>,
+}
+
+impl Completeness {
+    pub(crate) fn ok(&self) -> bool {
+        self.missing.is_empty() && self.undeclared.is_empty() && self.problems.is_empty()
+    }
+
+    /// The human explanation of a failed check.
+    pub(crate) fn message(&self) -> String {
+        let mut m = String::from("handler registration check failed:\n");
+        if !self.missing.is_empty() {
+            m.push_str(
+                "  declared but NOT registered — the #[handler] is in the manifest, but its \
+                 dispatch entry was not linked into the component, so the router would never \
+                 call it:\n",
+            );
+            for h in &self.missing {
+                m.push_str(&format!("    - {} ({}:{})", h.function, h.file, h.line));
+                if let Some(r) = &h.route {
+                    m.push_str(&format!("  {} {r}", method_list(&h.methods)));
+                }
+                m.push('\n');
+            }
+            m.push_str(
+                "    (a handler must live in the component's own cdylib crate — a #[handler] in a \
+                 dependency crate the linker never pulls in is dropped)\n",
+            );
+        }
+        if !self.undeclared.is_empty() {
+            m.push_str(
+                "  registered but NOT declared — a dispatch entry with no manifest line (the \
+                 manifest section was stripped or hand-edited):\n",
+            );
+            for f in &self.undeclared {
+                m.push_str(&format!("    - {f}\n"));
+            }
+        }
+        for p in &self.problems {
+            m.push_str(&format!("  {p}\n"));
+        }
+        m
+    }
+}
+
+/// A route pattern with every `:name` capture normalized (two routes of the same shape match the
+/// same paths).
+fn route_shape(route: &str) -> String {
+    let mut out = String::new();
+    let mut chars = route.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' {
+            while chars
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_')
+            {
+                chars.next();
+            }
+            out.push(':');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) fn method_list(methods: &[String]) -> String {
+    if methods.is_empty() {
+        "*".to_string()
+    } else {
+        methods.join(",")
+    }
+}
+
+/// Byte length of `n` as an unsigned LEB128.
+fn leb_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// `bytes` without its top-level derived `boatramp:function-manifest` sections (every line
+/// `derived: true`) — what a previous stamp appended.
+fn strip_derived(bytes: &[u8]) -> Vec<u8> {
+    use wasmparser::{Parser, Payload};
+    let mut cut: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut depth = 0usize;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload {
+            Ok(Payload::Version { .. }) => depth += 1,
+            Ok(Payload::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Payload::CustomSection(r)) if depth == 1 && r.name() == manifest::SECTION => {
+                let lines = parse_tolerant(r.data());
+                if !lines.is_empty() && lines.iter().all(|l| l.derived) {
+                    let body = r.range();
+                    let start = body.start - 1 - leb_len(body.len());
+                    if bytes.get(start) == Some(&0) {
+                        cut.push(start..body.end);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for r in cut {
+        out.extend_from_slice(&bytes[at..r.start]);
+        at = r.end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
+}
+
+/// The stamped component and its derived `requires`: any previous derived section is replaced by
+/// one fresh `{"requires":[…],"derived":true}` section, appended.
+pub(crate) fn stamp(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
+    let mut base = strip_derived(bytes);
+    let tokens = inspect(&base)?.derived_requires();
+    base.extend_from_slice(&manifest::custom_section(&[ManifestLine::requires(
+        tokens.iter().cloned(),
+    )
+    .with_derived(true)]));
+    // The stamped output must still be a valid component.
+    inspect(&base)?;
+    Ok((base, tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_are_scanned_between_nuls() {
+        let mut data = b"xx\0BRREQ:orm-subquery\0yy\0BRREQ:streaming\0\0BRREQ:\0".to_vec();
+        data.extend_from_slice(b"\0BRHANDLER:a::b\0");
+        assert_eq!(
+            scan_markers(&data, MARKER_PREFIX),
+            BTreeSet::from(["orm-subquery".to_string(), "streaming".to_string()])
+        );
+        assert_eq!(
+            scan_markers(&data, HANDLER_MARKER_PREFIX),
+            BTreeSet::from(["a::b".to_string()])
+        );
+    }
+
+    const ORDERS: &[u8] = include_bytes!("../../../boatramp-handlers/tests/fixtures/orders.wasm");
+    const SQL_COUNTER: &[u8] =
+        include_bytes!("../../../boatramp-handlers/tests/fixtures/sql-counter.wasm");
+
+    /// Replace every occurrence of `from` with `to` (same length) — a surgical mutation of a
+    /// built component that keeps it decodable.
+    fn mutate(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut out = bytes.to_vec();
+        let mut hits = 0;
+        let mut i = 0;
+        while let Some(off) = out[i..].windows(from.len()).position(|w| w == from) {
+            out[i + off..i + off + to.len()].copy_from_slice(to);
+            i += off + to.len();
+            hits += 1;
+        }
+        assert!(hits > 0, "mutation target not found");
+        out
+    }
+
+    /// The derivation reads what the SDK-built components actually use: the orders example uses a
+    /// correlated roll-up, `own_first`, and a streaming route; the counter uses none of them.
+    #[test]
+    fn requires_are_derived_from_actual_use() {
+        let orders = inspect(ORDERS).unwrap();
+        assert_eq!(
+            orders.derived_requires(),
+            ["orm-own-pref", "orm-subquery", "streaming"]
+        );
+        assert!(orders.imports.contains("boatramp:handlers/orm"));
+        assert!(
+            !orders.imports.contains("boatramp:handlers/run"),
+            "unused imports are dropped"
+        );
+        let counter = inspect(SQL_COUNTER).unwrap();
+        assert!(counter.derived_requires().is_empty());
+        assert!(counter.imports.contains("boatramp:handlers/sql-query"));
+        assert!(!counter.imports.contains("boatramp:handlers/orm"));
+        // The committed fixtures were built with `function build`: stamped, and in sync.
+        assert_eq!(
+            orders.stamped_requires(),
+            Some(orders.derived_requires()),
+            "re-run `just build-fixtures`"
+        );
+        assert_eq!(counter.stamped_requires(), Some(vec![]));
+    }
+
+    /// Stamping replaces (never accumulates) the derived line, and an unstamped component gets one.
+    #[test]
+    fn stamping_is_idempotent() {
+        let (once, tokens) = stamp(ORDERS).unwrap();
+        let (twice, _) = stamp(&once).unwrap();
+        assert_eq!(once, twice);
+        assert_eq!(tokens, ["orm-own-pref", "orm-subquery", "streaming"]);
+        let derived = inspect(&once)
+            .unwrap()
+            .lines
+            .iter()
+            .filter(|l| l.derived)
+            .count();
+        assert_eq!(derived, 1);
+        let bare = strip_derived(ORDERS);
+        assert!(bare.len() < ORDERS.len());
+        assert_eq!(inspect(&bare).unwrap().stamped_requires(), None);
+        let (restamped, _) = stamp(&bare).unwrap();
+        assert_eq!(
+            inspect(&restamped).unwrap().stamped_requires().unwrap(),
+            ["orm-own-pref", "orm-subquery", "streaming"]
+        );
+    }
+
+    /// The completeness check passes on a real component and fails — naming the handler — when a
+    /// declared handler's registration is missing (mutation-verified: the marker is the only
+    /// change).
+    #[test]
+    fn completeness_flags_a_declared_but_unregistered_handler() {
+        let ok = inspect(ORDERS).unwrap().completeness();
+        assert!(ok.ok(), "{}", ok.message());
+        assert_eq!(inspect(ORDERS).unwrap().declared().len(), 7);
+
+        // The `pay` handler's dispatch entry "was not linked": its marker is gone.
+        let dropped = mutate(
+            ORDERS,
+            b"\0BRHANDLER:boatramp_example_orders::pay\0",
+            b"\0XXXXXXXXX:boatramp_example_orders::pay\0",
+        );
+        let check = inspect(&dropped).unwrap().completeness();
+        assert!(!check.ok());
+        assert_eq!(check.missing.len(), 1);
+        assert_eq!(check.missing[0].function, "boatramp_example_orders::pay");
+        let msg = check.message();
+        assert!(msg.contains("declared but NOT registered"), "{msg}");
+        assert!(msg.contains("boatramp_example_orders::pay"), "{msg}");
+        assert!(msg.contains("POST /orders/:id/pay"), "{msg}");
+
+        // A registration with no manifest declaration (the line names a different function).
+        let renamed = mutate(
+            ORDERS,
+            b"\"boatramp_example_orders::get\"",
+            b"\"boatramp_example_orders::gex\"",
+        );
+        let check = inspect(&renamed).unwrap().completeness();
+        assert_eq!(check.undeclared, ["boatramp_example_orders::get"]);
+        assert_eq!(check.missing[0].function, "boatramp_example_orders::gex");
+    }
+
+    #[test]
+    fn route_shapes_normalize_captures() {
+        assert_eq!(route_shape("/orders/:id/lines/:line"), "/orders/:/lines/:");
+        assert_eq!(route_shape("/orders/:order_id"), route_shape("/orders/:id"));
+        assert_ne!(route_shape("/orders/:id"), route_shape("/orders/*"));
+    }
+
+    /// Two handlers on the same route shape with overlapping methods fail the check.
+    #[test]
+    fn ambiguous_routes_are_flagged() {
+        // A second GET handler on `get`'s route shape (`/orders/:id` vs `/orders/:order`).
+        let mut insp = inspect(ORDERS).unwrap();
+        assert!(insp.completeness().problems.is_empty());
+        let dup = insp
+            .lines
+            .iter()
+            .find(|l| {
+                l.handler
+                    .as_ref()
+                    .is_some_and(|h| h.function.ends_with("::get"))
+            })
+            .cloned()
+            .unwrap();
+        let mut clone = dup.clone();
+        let mut h = clone.handler.take().unwrap();
+        h.function = "boatramp_example_orders::get_again".into();
+        h.route = Some("/orders/:order".into());
+        clone.handler = Some(h);
+        insp.lines.push(clone);
+        insp.registered
+            .insert("boatramp_example_orders::get_again".into());
+        let problems = insp.completeness().problems;
+        assert!(
+            problems.iter().any(|p| p.contains("ambiguous routes")),
+            "{problems:?}"
+        );
+    }
+
+    /// A declared policy whose registration marker is missing fails the check.
+    #[test]
+    fn a_dropped_policy_registration_is_flagged() {
+        let mut insp = inspect(ORDERS).unwrap();
+        let mut line = ManifestLine::new();
+        line.policy = Some("app::POLICY".into());
+        insp.lines.push(line);
+        let problems = insp.completeness().problems;
+        assert!(
+            problems.iter().any(|p| p.contains("policy app::POLICY")),
+            "{problems:?}"
+        );
+        insp.policies.insert("app::POLICY".into());
+        assert!(insp.completeness().problems.is_empty());
+    }
+
+    #[test]
+    fn leb_lengths() {
+        assert_eq!(leb_len(0), 1);
+        assert_eq!(leb_len(127), 1);
+        assert_eq!(leb_len(128), 2);
+        assert_eq!(leb_len(16_383), 2);
+        assert_eq!(leb_len(16_384), 3);
+    }
+}
