@@ -539,6 +539,9 @@ tempfile = "3"
 
 [dev-dependencies]
 boatramp-core = { workspace = true }
+# An h2 (prior-knowledge h2c) CLIENT for the request-trailer seal gate (a reserved x-boatramp-*
+# header sent as an h2 TRAILER must never reach a guest). Same version boatramp-http's tests use.
+h2 = "0.4"
 # Connect / gRPC-web CLIENT live gates (PLAN-connect-grpc §9 / IU-5): a GENERATED client + the
 # `boatramp-connect-client` shim drive a real Connect unary / server-stream round trip against the
 # live host serving path (the client-side analog of the existing `connect_*_live` serving gates).

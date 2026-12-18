@@ -27,25 +27,11 @@
 
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue};
 
-/// The verified caller identity of an opt-in `verify_caller` handler route (compact JSON claims).
-pub const VERIFIED_CLAIMS: &str = "x-boatramp-verified-claims";
-
-/// The host-verified principal handed to a `guest_mediated` stream authorizer (compact JSON claims),
-/// set only when the stream declares `token_claims` and the connection's bearer verified.
-pub const STREAM_PRINCIPAL: &str = "x-boatramp-stream-principal";
-
-/// The provenance of a host-originated invocation (`cron` for a scheduler-fired cron route).
-pub const TRIGGER: &str = "x-boatramp-trigger";
-
-/// The nonce-stamped guest self-egress recursion depth (`<nonce>:<depth>`). The HOST reads it (to
-/// cap self-call recursion and to skip the serve-admission gate for a re-entrant self-call) BEFORE
-/// [`seal`] runs; it is then stripped so no guest ever observes the per-process nonce (a guest that
-/// learned it could hand it to an external client to forge a depth > 0 and bypass serve admission).
-pub const EGRESS_DEPTH: &str = "x-boatramp-egress-depth";
-
-/// Every host-authority request header. [`seal`] / [`strip_reserved`] remove all of them from every
-/// guest-bound request; only a [`HostAssertions`] value can put one back.
-pub const RESERVED: &[&str] = &[VERIFIED_CLAIMS, STREAM_PRINCIPAL, TRIGGER, EGRESS_DEPTH];
+// The reserved names are defined ONCE in `boatramp_core::host_headers` (always compiled) so the
+// reverse-proxy / gateway / splice upstream legs strip the very same set; re-exported here.
+pub use boatramp_core::host_headers::{
+    EGRESS_DEPTH, RESERVED, STREAM_PRINCIPAL, TRIGGER, VERIFIED_CLAIMS, is_reserved,
+};
 
 /// A host-authority header the host may ASSERT to a guest (the subset of [`RESERVED`] that carries a
 /// value into the guest; the egress-depth marker is consumed by the host and never forwarded).
@@ -73,12 +59,6 @@ impl HostHeader {
     fn header_name(self) -> HeaderName {
         HeaderName::from_static(self.name())
     }
-}
-
-/// Whether `name` is a host-authority header (case-insensitive). A request builder that copies
-/// caller-supplied header pairs (e.g. the internal invoke request) drops these.
-pub fn is_reserved(name: &str) -> bool {
-    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name))
 }
 
 /// Remove every [`RESERVED`] header (all values) from `headers`.

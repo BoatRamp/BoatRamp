@@ -13679,3 +13679,417 @@ async fn self_call_recursion_is_capped_and_forged_depth_is_untrusted() {
     );
     println!("SELF-EGRESS RECURSION CAP OK");
 }
+
+/// Serve the REAL `http-200` guest at `/_sites/trailsite/echo-trailers` on a real TCP socket.
+#[cfg(feature = "handlers")]
+async fn echo_trailers_server() -> u16 {
+    use boatramp_core::config::{HandlerConfig, HandlersSiteConfig};
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let hash = sha256_hex(HTTP_200);
+    let blob: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(HTTP_200)) }).boxed();
+    deploy.put_blob(&hash, blob).await.unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "c.wasm".to_string(),
+        FileEntry {
+            hash,
+            size: HTTP_200.len() as u64,
+            content_type: None,
+            variants: BTreeMap::new(),
+        },
+    );
+    let manifest = Manifest {
+        files,
+        config: DeployConfig {
+            handlers: vec![HandlerConfig {
+                verify_caller: None,
+                no_secrets: false,
+                secrets: Vec::new(),
+                tenancy: None,
+                token_claims: None,
+                route: "/echo-trailers".to_string(),
+                methods: Vec::new(),
+                component: "c.wasm".to_string(),
+                imports: Vec::new(),
+                streaming: false,
+                limits: None,
+                env: BTreeMap::new(),
+                invoke_targets: Vec::new(),
+                stats_topics: Vec::new(),
+                tenant_secret_names: Vec::new(),
+                upload_containers: Vec::new(),
+                blobstore_containers: Vec::new(),
+                egress_allowlist: Vec::new(),
+                dynamic_egress_hosts: Vec::new(),
+                dns_publish_zones: Vec::new(),
+                dynamic_dns_zones: Vec::new(),
+                dns_publish_ns_targets: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "trailsite", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "trailsite",
+            &SiteConfig {
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, None);
+    let app = router(deploy, Auth::disabled(), runtime);
+    tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            tokio::spawn(boatramp_server::serve_router_conn(tcp, peer, app.clone()));
+        }
+    });
+    port
+}
+
+/// LOW-A2 GATE — a client cannot smuggle a reserved `x-boatramp-*` header to a guest as a request
+/// TRAILER, over the REAL wire: an HTTP/1.1 chunked body with a trailer section, and an h2c request
+/// whose trailing HEADERS frame carries the forged names. The guest (`/echo-trailers`) must see the
+/// benign `x-other` trailer (proving trailers ARE delivered) but none of the reserved names.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_trailers_are_sealed_over_h1_chunked_and_h2() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let port = echo_trailers_server().await;
+    // Returns whether the wire delivered trailers to the guest at all (the benign `x-other`).
+    let check = |label: &str, body: &str| -> bool {
+        assert!(
+            !body.contains("FORGED"),
+            "{label}: a reserved trailer must never reach the guest: {body}"
+        );
+        println!("{label}: {}", body.replace('\n', " "));
+        body.contains("x-other=kept")
+    };
+
+    // HTTP/1.1 chunked + trailers (raw bytes; `Connection: close` so the read ends).
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = "POST /_sites/trailsite/echo-trailers HTTP/1.1\r\nHost: t\r\n\
+               Transfer-Encoding: chunked\r\nTrailer: x-other, x-boatramp-stream-principal\r\n\
+               Connection: close\r\n\r\n\
+               7\r\npayload\r\n0\r\n\
+               x-other: kept\r\n\
+               x-boatramp-stream-principal: FORGED\r\n\
+               x-boatramp-verified-claims: FORGED\r\n\
+               x-boatramp-trigger: FORGED\r\n\r\n";
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tcp.read_to_end(&mut raw),
+    )
+    .await
+    .expect("h1 response")
+    .unwrap();
+    let raw = String::from_utf8_lossy(&raw).to_string();
+    assert!(raw.starts_with("HTTP/1.1 200"), "h1 served: {raw}");
+    let h1_delivered = check("h1 chunked", &raw);
+
+    // h2c prior knowledge: HEADERS, DATA, then a trailing HEADERS (END_STREAM) = trailers.
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(conn);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "http://127.0.0.1:{port}/_sites/trailsite/echo-trailers"
+        ))
+        .body(())
+        .unwrap();
+    let (resp, mut stream) = client.send_request(req, false).unwrap();
+    stream
+        .send_data(bytes::Bytes::from_static(b"payload"), false)
+        .unwrap();
+    let mut trailers = axum::http::HeaderMap::new();
+    trailers.insert("x-other", "kept".parse().unwrap());
+    trailers.insert("x-boatramp-stream-principal", "FORGED".parse().unwrap());
+    trailers.insert("x-boatramp-verified-claims", "FORGED".parse().unwrap());
+    trailers.insert("x-boatramp-trigger", "FORGED".parse().unwrap());
+    stream.send_trailers(trailers).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(60), resp)
+        .await
+        .expect("h2 response")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let _ = body.flow_control().release_capacity(chunk.len());
+        out.extend_from_slice(&chunk);
+    }
+    let h2_delivered = check("h2", &String::from_utf8_lossy(&out));
+    println!(
+        "HOST-HEADER TRAILER SEAL (h1+h2) OK h1_delivered={h1_delivered} h2_delivered={h2_delivered}"
+    );
+}
+
+/// The reserved `x-boatramp-*` names a client tries to forge at an upstream (hard-coded, NOT the
+/// implementation's list, so shrinking the reserved set goes RED).
+const FORGED_HOST_AUTHORITY: [&str; 4] = [
+    "x-boatramp-verified-claims",
+    "x-boatramp-stream-principal",
+    "x-boatramp-trigger",
+    "x-boatramp-egress-depth",
+];
+
+/// Render the `x-boatramp-*` request headers an upstream saw (sorted `name=value;`), or `none`.
+fn saw_boatramp_headers<'a>(it: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
+    let mut v: Vec<String> = it
+        .filter(|(n, _)| n.to_ascii_lowercase().starts_with("x-boatramp-"))
+        .map(|(n, val)| {
+            format!(
+                "{}={};",
+                n.to_ascii_lowercase(),
+                String::from_utf8_lossy(val)
+            )
+        })
+        .collect();
+    v.sort();
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.concat()
+    }
+}
+
+/// INFO-A3 GATE — a client-forged reserved `x-boatramp-*` header never reaches an operator upstream on
+/// ANY gateway leg: TCP (`proxy_upstream`), unix socket (`proxy_upstream_unix`), and the WebSocket
+/// upgrade handshake (`proxy_upgrade`). Each mock upstream reports the `x-boatramp-*` headers it saw,
+/// and an ordinary client header still passes. (The absolute-URL proxy and the splice fast path are
+/// covered by unit gates on their head builders.) Mutation: drop `is_host_authority` from a leg ⇒ RED.
+#[tokio::test]
+async fn gateway_never_forwards_client_host_authority_headers_to_upstreams() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // TCP upstream: reports what it saw in response headers.
+    let tcp_app = axum::Router::new().fallback(|req: Request<Body>| async move {
+        let saw = saw_boatramp_headers(
+            req.headers()
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_bytes())),
+        );
+        let app = req
+            .headers()
+            .get("x-app")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+            .to_string();
+        let mut resp = axum::response::Response::new(Body::from("ok"));
+        resp.headers_mut().insert("x-saw", saw.parse().unwrap());
+        resp.headers_mut().insert("x-saw-app", app.parse().unwrap());
+        resp
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, tcp_app).await;
+    });
+
+    // Unix upstream: same report.
+    let sock = std::env::temp_dir().join(format!("br-gw-ha-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let ul = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ul.accept().await {
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let saw = saw_boatramp_headers(
+                            req.headers()
+                                .iter()
+                                .map(|(n, v)| (n.as_str(), v.as_bytes())),
+                        );
+                        let resp = hyper::Response::builder()
+                            .header("x-saw", saw)
+                            .body(http_body_util::Full::<bytes::Bytes>::new(
+                                bytes::Bytes::from_static(b"ok"),
+                            ))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // WebSocket upstream: captures the raw handshake head, then 101s.
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let wl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = wl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = wl.accept().await {
+            let ws_tx = ws_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = ws_tx.send(String::from_utf8_lossy(&buf).to_string());
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                          Connection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.read(&mut tmp).await;
+            });
+        }
+    });
+
+    let deploy = seed().await;
+    let up = |target: String| Upstream {
+        target,
+        ..Default::default()
+    };
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "test",
+            &SiteConfig {
+                domains: DomainConfig {
+                    primary: Some("ha.local".into()),
+                    ..Default::default()
+                },
+                gateway: Some(GatewayConfig {
+                    reserved_paths: Vec::new(),
+                    upstreams: BTreeMap::from([
+                        (
+                            "tcp".to_string(),
+                            up(format!("http://127.0.0.1:{tcp_port}")),
+                        ),
+                        ("unix".to_string(), up(format!("unix:{}", sock.display()))),
+                        ("ws".to_string(), up(format!("http://127.0.0.1:{ws_port}"))),
+                    ]),
+                    routes: vec![
+                        GatewayRoute {
+                            matches: "/tcp/**".into(),
+                            upstream: "tcp".into(),
+                        },
+                        GatewayRoute {
+                            matches: "/unix/**".into(),
+                            upstream: "unix".into(),
+                        },
+                        GatewayRoute {
+                            matches: "/ws/**".into(),
+                            upstream: "ws".into(),
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let forged = |path: &str| {
+        let mut req = get(path);
+        req.headers_mut()
+            .insert(header::HOST, "ha.local".parse().unwrap());
+        for n in FORGED_HOST_AUTHORITY {
+            req.headers_mut().append(
+                axum::http::HeaderName::from_bytes(n.to_ascii_uppercase().as_bytes()).unwrap(),
+                "FORGED".parse().unwrap(),
+            );
+        }
+        req.headers_mut().insert("x-app", "kept".parse().unwrap());
+        req
+    };
+    let (status, headers, _) = send_gw(&deploy, forged("/tcp/x")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["x-saw"], "none",
+        "TCP leg forwarded a reserved header"
+    );
+    assert_eq!(headers["x-saw-app"], "kept", "ordinary headers still pass");
+    let (status, headers, _) = send_gw(&deploy, forged("/unix/x")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["x-saw"], "none",
+        "unix leg forwarded a reserved header"
+    );
+
+    // WebSocket upgrade over a real listener.
+    let app = router_with(
+        deploy,
+        Auth::disabled(),
+        HandlerRuntime::disabled(),
+        ServerOptions {
+            posture: boatramp_core::security::SecurityProfile::SingleTenant.preset(),
+            ..Default::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            tokio::spawn(boatramp_server::serve_router_conn(tcp, peer, app.clone()));
+        }
+    });
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut hs = String::from(
+        "GET /ws/echo HTTP/1.1\r\nHost: ha.local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nx-app: kept\r\n",
+    );
+    for n in FORGED_HOST_AUTHORITY {
+        hs.push_str(&format!("{n}: FORGED\r\n"));
+    }
+    hs.push_str("\r\n");
+    client.write_all(hs.as_bytes()).await.unwrap();
+    let head = tokio::time::timeout(std::time::Duration::from_secs(30), ws_rx.recv())
+        .await
+        .expect("the ws upstream saw a handshake")
+        .unwrap();
+    assert!(
+        !head.contains("FORGED"),
+        "WS leg forwarded a reserved header: {head}"
+    );
+    assert!(head.to_ascii_lowercase().contains("x-app: kept"), "{head}");
+    let _ = std::fs::remove_file(&sock);
+    println!("GATEWAY HOST-AUTHORITY STRIP OK");
+}

@@ -5007,6 +5007,16 @@ where
                             return;
                         }
                     }
+                    // Request TRAILERS are headers too: a client must not be able to deliver a
+                    // reserved host-authority header (e.g. a forged stream principal) as a trailer
+                    // the guest reads after the body. Seal them like the head.
+                    let frame = match frame.into_trailers() {
+                        Ok(mut trailers) => {
+                            crate::host_headers::strip_reserved(&mut trailers);
+                            Frame::trailers(trailers)
+                        }
+                        Err(frame) => frame,
+                    };
                     if tx.send(Ok(frame)).await.is_err() {
                         return; // guest dropped the body
                     }

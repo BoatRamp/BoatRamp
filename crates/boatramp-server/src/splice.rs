@@ -721,6 +721,9 @@ fn build_upstream_head(plan: &SplicePlan, req: &FastReq, client_ip: IpAddr) -> V
         let lname = name.as_str(); // HeaderName is always lowercase
         if lname == "host"
             || HOP_BY_HOP.contains(&lname)
+            // Never forward a client-forged host-authority header to the upstream (parity with
+            // the userspace proxy legs).
+            || boatramp_core::host_headers::is_reserved(lname)
             || plan
                 .upstream
                 .header_up
@@ -1603,6 +1606,48 @@ mod tests {
             close: header_has_token(&head.headers, http::header::CONNECTION, "close"),
             headers: head.headers,
         }
+    }
+
+    /// INFO-A3 (splice fast-path leg): the upstream head never carries a client-forged reserved
+    /// `x-boatramp-*` header; ordinary headers and the operator's `header_up.set` are forwarded.
+    /// Mutation: drop the `is_reserved` filter in `build_upstream_head` ⇒ RED.
+    #[tokio::test]
+    async fn splice_upstream_head_never_forwards_a_client_host_authority_header() {
+        let posture = boatramp_core::security::SecurityProfile::Dev.preset();
+        let resolved = proxy::resolve_target(
+            "http://127.0.0.1:9",
+            proxy::GatewayTargetPolicy::Operator,
+            &posture,
+        )
+        .await
+        .unwrap();
+        let plan = SplicePlan {
+            resolved,
+            upstream: Upstream {
+                target: "http://127.0.0.1:9".to_string(),
+                ..Default::default()
+            },
+            site: "www".to_string(),
+            project: "default".to_string(),
+            target: "http://127.0.0.1:9".to_string(),
+        };
+        let req = parse_fastpath_request(
+            b"GET /p HTTP/1.1\r\nHost: t\r\nX-Boatramp-Stream-Principal: FORGED\r\n\
+              x-boatramp-verified-claims: FORGED\r\nx-boatramp-trigger: FORGED\r\n\
+              x-boatramp-egress-depth: FORGED\r\nx-app: kept\r\n\r\n",
+        )
+        .expect("a fast-path GET");
+        let head = String::from_utf8(build_upstream_head(
+            &plan,
+            &req,
+            "127.0.0.1".parse().unwrap(),
+        ))
+        .unwrap();
+        assert!(
+            !head.contains("FORGED"),
+            "no reserved header forwarded: {head}"
+        );
+        assert!(head.contains("x-app: kept"), "{head}");
     }
 
     #[test]
