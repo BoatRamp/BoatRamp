@@ -1,0 +1,42 @@
+{
+  "arena": {
+    "op": "insert",
+    "query": {
+      "conflict": null,
+      "exprs": [
+        {
+          "literal": {
+            "integer": 7
+          }
+        },
+        {
+          "literal": {
+            "text": "A1"
+          }
+        }
+      ],
+      "returning": [],
+      "rows": [
+        {
+          "cells": [
+            {
+              "column": "order_id",
+              "value": 0
+            },
+            {
+              "column": "sku",
+              "value": 1
+            }
+          ]
+        }
+      ],
+      "scope": null,
+      "select-source": null,
+      "table": "order_lines"
+    }
+  },
+  "builder": "orm::insert(\"order_lines\").value(\"order_id\", 7).value(\"sku\", \"A1\")",
+  "description": "orders example POST /orders/:id/lines: untyped insert of a line",
+  "name": "orders_add_line",
+  "scope": null
+}

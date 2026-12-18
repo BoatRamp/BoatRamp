@@ -1036,6 +1036,95 @@ jobs:
       - name: Clean the disk-backed cargo base
         if: always()
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
+  # The JavaScript/TypeScript handler SDK (PLAN-first-party-ergonomic-sdk P1, the JS acceptance):
+  # through the REAL `boatramp` binary, build `examples/handlers/{sql-counter-js,orders-js}` with
+  # `boatramp function build` (the @boatramp/sdk pipeline: esbuild bundle -> handler-registration
+  # completeness check -> world derived from the imports that survive tree-shaking -> `jco
+  # componentize -d stdio` -> `requires` derived from usage + stamped), deploy them as SITE ROUTE
+  # handlers (`handlers enable` + `sync`) on a throwaway node and call them. Two host builds, one
+  # job: (1) WITHOUT `orm-subquery` — sql-counter-js serves SQL through the SDK, orders-js (whose
+  # DERIVED requires names orm-subquery) is REFUSED at activation; (2) WITH `orm-subquery,oidc` —
+  # orders-js is admitted and served end to end (verify_caller + caller/authorize 401/403, typed orm
+  # + correlated roll-up, 400 on a bad body, SSE). `#[ignore]`d in-tree (Node + network for npm ci,
+  # a real node); run here with `--include-ignored`, pass counts + markers grepped per phase.
+  live-gate-js-sdk-examples:
+    name: live gate (js-sdk-examples)
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 150
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
+        run: |
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
+          attic use boatramp
+
+      - name: Pick a disk-backed cargo base (off the small /run tmpfs)
+        id: disk
+        run: |
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+
+      - name: "live gate: js-sdk-examples"
+        env:
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-js-sdk-examples
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-js-sdk-examples
+          npm_config_cache: ${{ steps.disk.outputs.base }}/npm-cache-js-sdk-examples
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          phase() { # <label> <features> <expected passes> <markers...>
+            local label="$1" features="$2" passes="$3"; shift 3
+            local log="js-sdk-examples-$label.log"
+            echo "::group::build ($label: $features)"
+            local t0=$(date +%s)
+            nix develop -c bash -c \
+              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live --no-run" \
+              2>&1 | tee "$log.build"
+            local rc=$?
+            echo "::endgroup::"
+            echo "GATE_TIMING gate=js-sdk-examples-$label phase=build seconds=$(( $(date +%s) - t0 ))"
+            [ "$rc" -eq 0 ] || { echo "::error::js-sdk-examples ($label) failed to BUILD (--no-run, exit $rc)" >&2; exit 1; }
+            echo "::group::measurement ($label)"
+            t0=$(date +%s)
+            nix develop -c bash -c \
+              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live -- --include-ignored --nocapture --test-threads=1" \
+              2>&1 | tee "$log"
+            rc=$?
+            echo "::endgroup::"
+            echo "GATE_TIMING gate=js-sdk-examples-$label phase=measurement seconds=$(( $(date +%s) - t0 ))"
+            [ "$rc" -eq 0 ] || { echo "::error::js-sdk-examples ($label) failed during the measurement run (exit $rc)" >&2; exit 1; }
+            grep -qE "test result: ok\. $passes passed" "$log" \
+              || { echo "::error::js-sdk-examples ($label) did not run the expected $passes case(s) (silent skip or a failure)" >&2; exit 1; }
+            for m in "$@"; do
+              grep -qF "$m" "$log" || { echo "::error::js-sdk-examples ($label) never reached its marker: $m" >&2; exit 1; }
+            done
+          }
+          # (1) A host WITHOUT orm-subquery: orders-js is refused by its derived requires.
+          phase lean fs,slatedb,handlers 1 \
+            "JS SDK ADMISSION LIVE OK: sql-counter-js served rows=1,rows=2; orders-js refused naming orm-subquery"
+          # (2) A host WITH it (+ oidc for verify_caller): orders-js admitted and served end to end.
+          phase full fs,slatedb,handlers,orm-subquery,oidc 2 \
+            "orders-js admitted (orm-subquery=true)" \
+            "JS SDK ORDERS LIVE OK"
+          echo "js-sdk-examples live gate: GREEN"
+
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-kv-stratum-sync:
     name: live gate (project-sync KV strata)
     runs-on: [self-hosted, boatramp-ci, crane]

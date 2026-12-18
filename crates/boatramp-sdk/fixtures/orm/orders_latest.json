@@ -1,0 +1,65 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        },
+        {
+          "alias": null,
+          "expr": 2
+        },
+        {
+          "alias": null,
+          "expr": 3
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "column": "id"
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": 1,
+      "offset": null,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 4
+        }
+      ],
+      "preds": [],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "Order::select().order_by_desc(Order::ID).limit(1)",
+  "description": "orders example POST /orders: read back the newest order",
+  "name": "orders_latest",
+  "scope": null
+}

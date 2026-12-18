@@ -1,0 +1,56 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "key"
+        },
+        {
+          "column": "value"
+        },
+        "is-own",
+        {
+          "column": "key"
+        }
+      ],
+      "filter": null,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [
+        {
+          "dir": "desc",
+          "expr": 2
+        },
+        {
+          "dir": "asc",
+          "expr": 3
+        }
+      ],
+      "preds": [],
+      "scope": null,
+      "table": "settings",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "Setting::select().own_first().order_by(Setting::KEY)",
+  "description": "orders example GET /settings: base-vs-override read, the caller's own rows first",
+  "name": "settings_own_first",
+  "scope": null
+}

@@ -4,6 +4,8 @@
 
 use super::{FunctionError, Result};
 
+mod js;
+
 /// The pinned `componentize-py` version `function build` runs via `uvx` for Python.
 const COMPONENTIZE_PY_VERSION: &str = "0.25.0";
 
@@ -113,10 +115,15 @@ pub(super) fn rust_artifact(
     found.map(|(_, p)| p)
 }
 
-/// Componentize a JS function project with `jco` → the produced component path.
-/// `jco` is fetched via `npx` (version-pinned), so only Node is required. `$BOATRAMP_JCO_WIZER_BIN`
-/// (when set) overrides the wizer binary jco runs — see [`WIZER_BIN_ENV`].
+/// Componentize a JS function project → the produced component path. A project that depends on
+/// `@boatramp/sdk` goes through the SDK's build pipeline ([`js::build_sdk`]); a raw template
+/// project (no SDK) is componentized directly with `jco` fetched via `npx` (version-pinned), so
+/// only Node is required. `$BOATRAMP_JCO_WIZER_BIN` (when set) overrides the wizer binary jco
+/// runs in both paths — see [`WIZER_BIN_ENV`].
 async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    if js::uses_sdk(dir) {
+        return js::build_sdk(dir).await;
+    }
     let name = dir
         .file_name()
         .and_then(|n| n.to_str())

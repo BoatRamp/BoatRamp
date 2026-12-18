@@ -1,0 +1,73 @@
+{
+  "arena": {
+    "op": "select",
+    "query": {
+      "columns": [
+        {
+          "alias": null,
+          "expr": 0
+        },
+        {
+          "alias": null,
+          "expr": 1
+        },
+        {
+          "alias": null,
+          "expr": 2
+        },
+        {
+          "alias": null,
+          "expr": 3
+        }
+      ],
+      "distinct": false,
+      "distinct-on": [],
+      "exprs": [
+        {
+          "column": "id"
+        },
+        {
+          "column": "customer"
+        },
+        {
+          "column": "total"
+        },
+        {
+          "column": "status"
+        },
+        {
+          "column": "id"
+        },
+        {
+          "literal": {
+            "integer": 7
+          }
+        }
+      ],
+      "filter": 0,
+      "group-by": [],
+      "having": null,
+      "joins": [],
+      "limit": null,
+      "offset": null,
+      "order": [],
+      "preds": [
+        {
+          "compare": {
+            "left": 4,
+            "op": "eq",
+            "right": 5
+          }
+        }
+      ],
+      "scope": null,
+      "table": "orders",
+      "table-alias": null,
+      "union": null
+    }
+  },
+  "builder": "Order::select().filter(Order::ID.eq(7))",
+  "description": "orders example GET /orders/:id: typed select by id",
+  "name": "orders_get",
+  "scope": null
+}

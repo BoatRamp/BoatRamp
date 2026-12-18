@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-sql-counter-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The sql-counter example on @boatramp/sdk (TypeScript): each request inserts a row and returns the running row count.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

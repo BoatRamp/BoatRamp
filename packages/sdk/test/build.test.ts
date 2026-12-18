@@ -1,0 +1,165 @@
+// The build pipeline (`@boatramp/sdk/build`) on throwaway projects: the probe, the completeness
+// check (a declared-but-unregistered handler FAILS the build, saying which and why), the derived
+// world and the `requires` stamp. Runs the compiled package (`npm run build` first).
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, test } from "vitest";
+import { build, BuildError, CompletenessError } from "../dist/build/index.js";
+import { readTopLevelSections } from "../dist/build/section.js";
+import { parseLines, SECTION } from "../dist/manifest.js";
+
+const PKG = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const roots: string[] = [];
+afterAll(() => {
+  for (const r of roots) rmSync(r, { recursive: true, force: true });
+});
+
+function project(files: Record<string, string>, pkg: Record<string, unknown> = {}): string {
+  const dir = mkdtempSync(join(tmpdir(), "br-sdk-build-"));
+  roots.push(dir);
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "p", private: true, type: "module", ...pkg }),
+  );
+  mkdirSync(join(dir, "node_modules/@boatramp"), { recursive: true });
+  symlinkSync(PKG, join(dir, "node_modules/@boatramp/sdk"), "dir");
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+}
+
+const quiet = { log: () => {} };
+
+describe("the completeness check", () => {
+  test("handlers across modules register: the route table names each one", async () => {
+    const dir = project({
+      "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nexport const health = handler({ route: "GET /health" }, () => "ok");\n',
+      "src/orders.ts":
+        'import { handler } from "@boatramp/sdk";\nexport const create = handler({ route: "POST /orders", caller: "required", authorize: "role(staff)" }, () => "");\nexport const watch = handler({ route: "GET /orders/:id/events", stream: true }, () => "");\n',
+    });
+    const r = await build({ projectDir: dir, checkOnly: true, ...quiet });
+    expect(r.handlers.map((h) => [h.fn, h.route, h.methods, h.caller, h.authorize, h.stream, h.line])).toEqual([
+      ["src/orders::create", "/orders", ["POST"], "required", "role(staff)", false, 2],
+      ["src/orders::watch", "/orders/:id/events", ["GET"], "optional", undefined, true, 3],
+      ["src/index::health", "/health", ["GET"], "optional", undefined, false, 3],
+    ]);
+  });
+
+  test("a module the entry never imports: the build fails, naming it", async () => {
+    const dir = project({
+      "src/index.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\n',
+      "src/admin.ts": 'import { handler } from "@boatramp/sdk";\nexport const purge = handler({ route: "POST /admin/purge" }, () => "");\n',
+    });
+    const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
+    expect(err).toBeInstanceOf(CompletenessError);
+    expect(err.missing.map((m: { reason: string }) => m.reason)).toEqual(["not-imported"]);
+    expect(err.message).toContain("1 declared handler is NOT registered");
+    expect(err.message).toContain('src/admin.ts:2  purge = handler({ route: "POST /admin/purge" })');
+    expect(err.message).toContain("src/admin.ts is never imported by the entry (src/index.ts)");
+  });
+
+  test("a handler(...) that does not run at module load (inside a function): fails", async () => {
+    const dir = project({
+      "src/index.ts":
+        'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\nexport function registerLater() {\n  handler({ route: "/b" }, () => "b");\n}\n',
+    });
+    const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
+    expect(err).toBeInstanceOf(CompletenessError);
+    expect(err.missing.map((m: { reason: string }) => m.reason)).toEqual(["did-not-run"]);
+    expect(err.message).toContain('src/index.ts:4  handler({ route: "/b" })');
+    expect(err.message).toContain("did not run when the component's modules were loaded");
+  });
+
+  test('a bare import tree-shaken under "sideEffects": false: fails (bundled, never registered)', async () => {
+    const dir = project(
+      {
+        "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\n',
+        "src/orders.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/orders" }, () => "");\n',
+      },
+      { sideEffects: false },
+    );
+    const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
+    expect(err).toBeInstanceOf(CompletenessError);
+    expect(err.missing.map((m: { decl: { route: string } }) => m.decl.route)).toEqual(["/orders"]);
+    expect(err.message).toContain("sideEffects");
+  });
+
+  test("a host call at module top level fails the probe with the import's name", async () => {
+    const dir = project({
+      "src/index.ts":
+        'import { handler } from "@boatramp/sdk";\nimport * as sql from "@boatramp/sdk/sql";\nconst db = sql.open();\nhandler({ route: "/a" }, () => String(db));\n',
+    });
+    const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
+    expect(err).toBeInstanceOf(BuildError);
+    expect(err.message).toContain("boatramp:handlers/sql-query.open was called while loading");
+  });
+
+  test("an entry with no handler and no raw export is refused", async () => {
+    const dir = project({ "src/index.ts": "export const x = 1;\n" });
+    await expect(build({ projectDir: dir, checkOnly: true, ...quiet })).rejects.toThrow(/registers no handler/);
+  });
+});
+
+describe("a full build", () => {
+  test("derived world, stamped requires + route table + usage markers", async () => {
+    const dir = project({
+      "src/index.ts": [
+        'import { handler, json } from "@boatramp/sdk";',
+        'import * as sql from "@boatramp/sdk/sql";',
+        'import { col, relatedCount, select, vecLiteral } from "@boatramp/sdk/orm";',
+        "void vecLiteral; // imported, never called: tree-shaken with its marker",
+        'export const count = handler({ route: "GET /count" }, () => {',
+        "  const db = sql.open();",
+        '  const q = select("o").column(relatedCount("l", col("l.o").eq(col("o.id"))));',
+        '  return json({ n: db.queryOne("SELECT 1 AS n").int("n"), q: q.lower().exprs.length });',
+        "});",
+        'export const events = handler({ route: "GET /events", stream: true }, () => "");',
+      ].join("\n"),
+    });
+    const r = await build({ projectDir: dir, out: "c.wasm", ...quiet });
+    expect(r.worldImports).toEqual(["boatramp:handlers/sql-query"]);
+    expect(r.componentImports).toContain("boatramp:handlers/sql-query");
+    expect(r.componentImports).not.toContain("boatramp:handlers/orm");
+    expect(r.componentImports.filter((i) => i.startsWith("wasi:filesystem"))).toEqual([]);
+    expect(r.requires).toEqual(["orm-subquery", "streaming"]);
+    const bytes = new Uint8Array(readFileSync(join(dir, "c.wasm")));
+    const lines = readTopLevelSections(bytes, SECTION).flatMap((s) => parseLines(new TextDecoder().decode(s)));
+    expect(lines.filter((l) => l.derived)).toEqual([{ requires: ["orm-subquery", "streaming"], derived: true }]);
+    expect(lines.filter((l) => l.handler).map((l) => [l.name, l.triggers, l.streaming])).toEqual([
+      ["src/index::count", [{ on: "http", route: "GET /count" }], undefined],
+      ["src/index::events", [{ on: "http", route: "GET /events" }], true],
+    ]);
+    const usage = new TextDecoder().decode(readTopLevelSections(bytes, "boatramp:sdk-usage")[0]);
+    expect(usage).toBe(
+      "\0BRREQ:orm-subquery\0\0BRREQ:streaming\0\0BRHANDLER:src/index::count\0\0BRHANDLER:src/index::events\0",
+    );
+  });
+
+  test("tree-shaking decides value-level requires: an unused t.json kind adds no sql-json", async () => {
+    const files = (useJson: boolean) => ({
+      "src/index.ts": [
+        'import { handler } from "@boatramp/sdk";',
+        'import * as t from "@boatramp/sdk/columns";',
+        'import { defineTable } from "@boatramp/sdk/orm";',
+        `const T = defineTable("x", { id: t.int(), ${useJson ? "meta: t.json<{ a: number }>()" : "name: t.text()"} });`,
+        'handler({ route: "/x" }, () => String(T.columns.length));',
+      ].join("\n"),
+    });
+    const without = await build({ projectDir: project(files(false)), out: "c.wasm", ...quiet });
+    expect(without.requires).toEqual([]);
+    const withJson = await build({ projectDir: project(files(true)), out: "c.wasm", ...quiet });
+    expect(withJson.requires).toEqual(["sql-json"]);
+  });
+
+  test("an import outside the host WIT is refused", async () => {
+    const dir = project({
+      "src/index.ts":
+        'import { handler } from "@boatramp/sdk";\nimport { x } from "boatramp:handlers/nope";\nhandler({ route: "/a" }, () => String(x));\n',
+    });
+    await expect(build({ projectDir: dir, ...quiet })).rejects.toThrow(/boatramp:handlers\/nope.*not an interface/);
+  });
+});

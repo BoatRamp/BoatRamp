@@ -8,8 +8,9 @@
 #     sdk-wit/ == the committed sdk-wit, and nothing stray;
 #  3. package boatramp-sdk-macros + boatramp-sdk, extract the .crate OUTSIDE the repo (no neighbour
 #     to fall back on) and build it for wasm32-wasip2 — the published artifact compiles alone;
-#  4. npm: `npm ci`, unit tests, then `npm pack --dry-run --json` must carry the same wit/ set plus
-#     dist/ and the generated types/.
+#  4. npm: `npm ci`, unit tests, then `npm pack --dry-run --json` must carry the same wit/ set, the
+#     SDK's WASI deps + worlds as sdk-wit/ (== crates/boatramp-sdk/sdk-wit, which the JS build composes
+#     a component's WIT from), dist/ (incl. the build pipeline) and the generated types/.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -27,6 +28,11 @@ npmver="$(python3 -c 'import json;print(json.load(open("packages/sdk/package.jso
 lockver="$(python3 -c 'import json;d=json.load(open("packages/sdk/package-lock.json"));print(d["version"], d["packages"][""]["version"])')"
 [[ "$npmver" == "$wsver" && "$lockver" == "$wsver $wsver" ]] \
   || fail "@boatramp/sdk version ($npmver; lock: $lockver) != workspace $wsver (run just bump-version)"
+
+for lock in examples/handlers/*-js/package-lock.json; do
+  exver="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["packages"]["../../../packages/sdk"]["version"])' "$lock")"
+  [[ "$exver" == "$wsver" ]] || fail "$lock records @boatramp/sdk $exver != workspace $wsver (run just bump-version)"
+done
 
 # ---- 2. cargo package --list ------------------------------------------------------------------
 flags="$(just sdk-publish-flags boatramp-sdk)"
@@ -69,21 +75,35 @@ echo "packaged boatramp-sdk builds in isolation for wasm32-wasip2 — OK"
   npm test
   npm pack --dry-run --json 2>/dev/null >"$iso/pack.json"
 )
-python3 - "$iso/pack.json" "$canonical" <<'PY'
+# The JS SDK examples type-check against the built package (strict, no skipLibCheck: the published
+# .d.ts files must not leak host-only module types).
+for ex in examples/handlers/*-js; do
+  (cd "$ex" && npm ci --no-audit --no-fund >/dev/null && ../../../packages/sdk/node_modules/.bin/tsc -p .) \
+    || fail "$ex does not type-check against @boatramp/sdk"
+done
+echo "JS SDK examples type-check — OK"
+sdk_wit="$(cd crates/boatramp-sdk/sdk-wit && git ls-files | sort)"
+python3 - "$iso/pack.json" "$canonical" "$sdk_wit" <<'PY'
 import json, sys
 files = [f["path"] for f in json.load(open(sys.argv[1]))[0]["files"]]
 canonical = sorted(sys.argv[2].split("\n"))
 wit = sorted(p[len("wit/"):] for p in files if p.startswith("wit/"))
 if wit != canonical:
     sys.exit(f"npm pack wit/ differs from canonical: missing={set(canonical)-set(wit)} extra={set(wit)-set(canonical)}")
-for need in ("dist/index.js", "dist/index.d.ts", "dist/manifest.js", "types/handler.d.ts"):
+want_sdk_wit = sorted(sys.argv[3].split("\n"))
+sdk_wit = sorted(p[len("sdk-wit/"):] for p in files if p.startswith("sdk-wit/"))
+if sdk_wit != want_sdk_wit:
+    sys.exit(f"npm pack sdk-wit/ differs from crates/boatramp-sdk/sdk-wit: missing={set(want_sdk_wit)-set(sdk_wit)} extra={set(sdk_wit)-set(want_sdk_wit)}")
+for need in ("dist/index.js", "dist/index.d.ts", "dist/manifest.js", "dist/sql.js", "dist/orm/index.js",
+             "dist/orm/columns.js", "dist/build/index.js", "dist/build/cli.js", "dist/build/probe-runner.js",
+             "dist/build/probe-hooks.js", "types/handler.d.ts"):
     if need not in files:
         sys.exit(f"npm pack is missing {need}")
 if not any(p.startswith("types/interfaces/boatramp-handlers-") for p in files):
     sys.exit("npm pack carries no generated boatramp:handlers typings")
-stray = [p for p in files if not p.split("/")[0] in ("wit", "dist", "types") and p not in ("package.json", "README.md")]
+stray = [p for p in files if not p.split("/")[0] in ("wit", "sdk-wit", "dist", "types") and p not in ("package.json", "README.md")]
 if stray:
     sys.exit(f"npm pack carries unexpected files: {stray}")
-print(f"npm pack: {len(files)} files, wit/ ({len(wit)}) + dist/ + types/ — OK")
+print(f"npm pack: {len(files)} files, wit/ ({len(wit)}) + sdk-wit/ ({len(sdk_wit)}) + dist/ + types/ — OK")
 PY
 echo "SDK PACKAGE CHECK OK"

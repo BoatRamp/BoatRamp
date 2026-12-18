@@ -13,6 +13,7 @@ tools/**/target
 # published artifact regardless of this ignore.
 /crates/boatramp-sdk/wit/
 /packages/sdk/wit/
+/packages/sdk/sdk-wit/
 /packages/sdk/types/
 /packages/sdk/dist/
 /packages/sdk/node_modules/

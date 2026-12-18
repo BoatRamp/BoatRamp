@@ -1,11 +1,69 @@
 # @boatramp/sdk
 
-The boatramp handler-authoring SDK for JavaScript/TypeScript: ergonomic bindings for every
-native `boatramp:handlers` capability, for components built with `boatramp function build`.
+The boatramp handler-authoring SDK for JavaScript/TypeScript: ergonomic bindings for the native
+`boatramp:handlers` capabilities, for components built with `boatramp function build`.
 
-**Status: early (P0 scaffolding).** This release provides the typed `boatramp:function-manifest`
-format. The package also ships the exact host WIT of its boatramp release under `wit/` and the
-generated typings for the `boatramp:handlers/*` module specifiers under `types/`. The handler API
-and capability modules follow in later releases.
+```ts
+import { handler, json, HttpError } from "@boatramp/sdk";
+import * as t from "@boatramp/sdk/columns";
+import { col, defineTable, open, relatedCount } from "@boatramp/sdk/orm";
+
+const Order = defineTable("orders", {
+  id: t.int().generated(),
+  customer: t.text(),
+  total: t.float(),
+  status: t.text(),
+});
+
+// Handlers register when their module is imported.
+export const list = handler({ route: "GET /orders" }, () =>
+  json(
+    Order.select()
+      .columnAs(relatedCount("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines")
+      .orderByDesc(Order.id)
+      .as((r) => ({ ...Order.decode(r), lines: r.int("lines") }))
+      .fetch(open()),
+  ),
+);
+
+export const pay = handler(
+  { route: "POST /orders/:id/pay", caller: "required", authorize: "role(staff)" },
+  (ctx, req) => {
+    const n = Order.update().set(Order.status, "paid").filter(Order.id.eq(Number(req.params.id))).execute(open());
+    if (n === 0) throw HttpError.notFound();
+    return `paid by ${ctx.caller?.sub}\n`;
+  },
+);
+```
+
+- **Handlers** — `handler({ route, methods, caller, authorize, stream }, fn)` (or `http(fn)` for a
+  single-function component) registers when its module is evaluated. The SDK serves the
+  component's `wasi:http/incoming-handler` with web-standard `Request`/`Response`, routes with
+  boatramp's own globs (most specific wins, `404`/`405` + `allow`), and runs the prologue before
+  the handler body: `caller: "required"` without a host-verified caller is `401`; `authorize` is
+  decided by the `Policy` (`public`, `authenticated`, `role(x)`; anything else fails closed) —
+  `401`/`403`. A thrown `HttpError` is its status; anything else a sanitized `500`.
+- **Caller** — `ctx.caller` is read from `x-boatramp-verified-claims`, which only the host writes
+  (declare `verify_caller` on the route). `setPolicy` installs a custom policy;
+  `ctx.authenticate(auth, req)` opts into in-guest verification. `@boatramp/sdk/lanes` reads the
+  async-lane principal and the capability-target context.
+- **`@boatramp/sdk/sql`** — `open()` / `openReadOnly()`, `query` / `execute` with `?N`
+  parameters from plain JavaScript values, rows decoded by column name.
+- **`@boatramp/sdk/orm`** — an untyped builder (`select`/`insert`/`update`/`deleteFrom`/
+  `attachReference`, `col`/`val`, predicates, aggregates, `CASE`, JSON, joins, one-level union)
+  and a typed layer (`defineTable` + `@boatramp/sdk/columns`), lowered to the host's `orm` arena
+  exactly as the Rust SDK lowers it. The tenant scope is never an input: the host injects it.
+- `@boatramp/sdk/env`, `/id` (UUIDv7), `/log`, `/manifest`.
+
+`boatramp function build` (for a project whose `package.json` depends on `@boatramp/sdk`) runs
+this package's build (`@boatramp/sdk/build`, bin `boatramp-sdk-build`): esbuild bundle → a
+**completeness check** (every `handler(...)` declared in the sources must have registered, or the
+build fails naming it) → the component's world derived from the host imports that survive
+tree-shaking → `jco componentize -d stdio` → the component's `requires` **derived from what it
+uses** and stamped, with the route table, into its `boatramp:function-manifest`.
+
+The package ships the exact host WIT of its boatramp release under `wit/` (+ the SDK's WASI deps
+under `sdk-wit/`) and generated typings for the `boatramp:handlers/*` module specifiers under
+`types/`.
 
 Licensed under either of Apache License 2.0 or MIT, at your option.

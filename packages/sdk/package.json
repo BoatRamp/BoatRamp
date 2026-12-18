@@ -16,30 +16,73 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./sql": {
+      "types": "./dist/sql.d.ts",
+      "default": "./dist/sql.js"
+    },
+    "./orm": {
+      "types": "./dist/orm/index.d.ts",
+      "default": "./dist/orm/index.js"
+    },
+    "./columns": {
+      "types": "./dist/orm/columns.d.ts",
+      "default": "./dist/orm/columns.js"
+    },
+    "./env": {
+      "types": "./dist/env.d.ts",
+      "default": "./dist/env.js"
+    },
+    "./id": {
+      "types": "./dist/id.d.ts",
+      "default": "./dist/id.js"
+    },
+    "./log": {
+      "types": "./dist/log.d.ts",
+      "default": "./dist/log.js"
+    },
+    "./lanes": {
+      "types": "./dist/lanes.d.ts",
+      "default": "./dist/lanes.js"
+    },
     "./manifest": {
       "types": "./dist/manifest.d.ts",
       "default": "./dist/manifest.js"
-    }
+    },
+    "./build": {
+      "types": "./dist/build/index.d.ts",
+      "default": "./dist/build/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "wit",
+    "sdk-wit",
     "types"
   ],
   "scripts": {
     "stage-wit": "node scripts/stage-wit.mjs",
     "guest-types": "node scripts/guest-types.mjs",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "npm run stage-wit && npm run build && tsc -p tsconfig.test.json && vitest run",
     "prepack": "npm run stage-wit && npm run guest-types && npm run build"
   },
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "bin": {
+    "boatramp-sdk-build": "./dist/build/cli.js"
+  },
+  "dependencies": {
     "@bytecodealliance/componentize-js": "0.23.0",
     "@bytecodealliance/jco": "1.43.0",
-    "esbuild": "0.28.2",
-    "typescript": "7.0.2"
+    "acorn": "8.17.0",
+    "acorn-walk": "8.3.5",
+    "esbuild": "0.28.2"
   }
 }
