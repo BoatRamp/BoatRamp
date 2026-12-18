@@ -367,17 +367,36 @@ fn js_sdk_sql_counter_serves_and_orders_admission_follows_derived_requires() {
             node.log_tail()
         );
     }
-    // The top-level function lane: the JS component deploys there too. (Its refusal of an
-    // unmet `requires` on that lane is the host fix on feat/sdk-rust — `deploy_function` checking
-    // `unmet_requires` — and is asserted by its `sdk_requires_admission_live` gate.)
-    let (ok, out) = run(
-        boatramp()
-            .args(["function", "deploy", "jscounter", "--component"])
-            .arg(counter)
-            .args(["--server", &node.server()]),
-        "function deploy jscounter",
-    );
+    // The top-level function lane admits by the same derived `requires`: sql-counter-js deploys
+    // there on any host; orders-js is refused on `function deploy` (naming the token) by a host
+    // without orm-subquery, and accepted by one with it.
+    let function_deploy = |name: &str, component: &Path| {
+        run(
+            boatramp()
+                .args(["function", "deploy", name, "--component"])
+                .arg(component)
+                .args(["--server", &node.server()]),
+            &format!("function deploy {name}"),
+        )
+    };
+    let (ok, out) = function_deploy("jscounter", counter);
     assert!(ok, "{out}");
+    let (ok, out) = function_deploy("jsorders", orders);
+    if cfg!(feature = "orm-subquery") {
+        assert!(
+            ok,
+            "orders-js must deploy as a function on an orm-subquery host:\n{out}"
+        );
+    } else {
+        assert!(
+            !ok,
+            "orders-js must be REFUSED on `function deploy` by a host without orm-subquery:\n{out}"
+        );
+        assert!(
+            out.contains(refused),
+            "the function-deploy refusal must name orm-subquery:\n{out}"
+        );
+    }
     println!(
         "JS SDK ADMISSION LIVE OK: sql-counter-js served rows=1,rows=2; orders-js {} (orm-subquery={})",
         if cfg!(feature = "orm-subquery") {
