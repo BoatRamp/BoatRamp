@@ -714,6 +714,11 @@ impl Insert {
 
     /// `ON CONFLICT (cols) DO UPDATE SET …` — use [`excluded`] for the would-be-inserted values.
     /// An empty assignment list is `DO NOTHING`.
+    ///
+    /// On MySQL this renders `ON DUPLICATE KEY UPDATE`, which matches ANY unique key: under a tenant
+    /// scope the host refuses it ([`SqlError::Unsupported`](crate::SqlError::Unsupported)) unless
+    /// every unique key of the table is tenant-partitioned or the host can verify the table has no
+    /// UPDATE trigger.
     pub fn on_conflict_update<I, C, J, A, V>(mut self, conflict_columns: I, set: J) -> Self
     where
         I: IntoIterator<Item = C>,
@@ -732,6 +737,11 @@ impl Insert {
     }
 
     /// `ON CONFLICT (cols) DO NOTHING`.
+    ///
+    /// On MySQL this renders `ON DUPLICATE KEY UPDATE`, which matches ANY unique key: under a tenant
+    /// scope the host refuses it ([`SqlError::Unsupported`](crate::SqlError::Unsupported)) unless
+    /// every unique key of the table is tenant-partitioned or the host can verify the table has no
+    /// UPDATE trigger.
     pub fn on_conflict_do_nothing<I, C>(mut self, conflict_columns: I) -> Self
     where
         I: IntoIterator<Item = C>,
@@ -748,6 +758,10 @@ impl Insert {
     }
 
     /// `RETURNING …`.
+    ///
+    /// Not available on MySQL (no `RETURNING` clause): the host refuses the query with
+    /// [`SqlError::Unsupported`](crate::SqlError::Unsupported) — re-read the written rows with a
+    /// `select` instead.
     pub fn returning<I, X>(mut self, items: I) -> Self
     where
         I: IntoIterator<Item = X>,
@@ -864,6 +878,10 @@ impl Update {
     }
 
     /// `RETURNING …`.
+    ///
+    /// Not available on MySQL (no `RETURNING` clause): the host refuses the query with
+    /// [`SqlError::Unsupported`](crate::SqlError::Unsupported) — re-read the written rows with a
+    /// `select` instead.
     pub fn returning<I, X>(mut self, items: I) -> Self
     where
         I: IntoIterator<Item = X>,
@@ -935,6 +953,10 @@ impl Delete {
     }
 
     /// `RETURNING …` (read the deleted rows with `delete_returning`).
+    ///
+    /// Not available on MySQL (no `RETURNING` clause): the host refuses the query with
+    /// [`SqlError::Unsupported`](crate::SqlError::Unsupported) — re-read the written rows with a
+    /// `select` instead.
     pub fn returning<I, X>(mut self, items: I) -> Self
     where
         I: IntoIterator<Item = X>,

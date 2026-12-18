@@ -1,8 +1,16 @@
 // Errors. Every case the host reports is kept (discriminated unions), and a handler that throws is
 // answered safely: an `HttpError` becomes its status + message, anything else a sanitized `500`.
 
-/** The host's `sql-types.error` variant. */
-export type SqlErrorKind = "syntax" | "constraint" | "other";
+/**
+ * The host's `sql-types.error` variant, plus `unsupported`: an `orm` query the bound database's
+ * ENGINE cannot run safely, refused by the host (retrying it unchanged never helps; `detail` names
+ * the remedy). Today, on MySQL: `returning(...)` on an insert/update/delete (MySQL has no
+ * `RETURNING` — re-read the written rows with a `select`), and a tenant-scoped upsert
+ * (`onConflictUpdate` / `onConflictDoNothing`) on a table whose unique keys are not
+ * tenant-partitioned and whose UPDATE triggers the host cannot rule out. The same builders compile
+ * unchanged on SQLite and Postgres.
+ */
+export type SqlErrorKind = "syntax" | "constraint" | "other" | "unsupported";
 
 /** A statement failed on the host (`sql` and `orm`). */
 export class SqlError extends Error {
@@ -60,6 +68,26 @@ export class OffHostError extends Error {
 export function hostErrorPayload(e: unknown): unknown {
   if (e && typeof e === "object" && "payload" in e) return (e as { payload: unknown }).payload;
   return undefined;
+}
+
+/**
+ * @internal Whether a host `syntax` message from an `orm` call is an engine refusal (the
+ * `unsupported` kind). The host reports those through `syntax` with a fixed message shape; the
+ * host's golden tests pin the same shapes (and the Rust SDK's `SqlError::from_orm_syntax`).
+ */
+export function isOrmEngineRefusal(message: string): boolean {
+  const dialectUnsupported = message.includes(" is not supported on the ") && message.includes(" dialect: ");
+  const unsafeUpsert = message.startsWith("tenant-scoped upsert on `") && message.includes(" refused on MySQL");
+  return dialectUnsupported || unsafeUpsert;
+}
+
+/** @internal `sqlError` for an `orm` call: an engine refusal surfaces as the `unsupported` kind. */
+export function ormError(e: unknown, context: string): never {
+  const p = hostErrorPayload(e) as { tag?: unknown; val?: unknown } | undefined;
+  if (p && p.tag === "syntax" && isOrmEngineRefusal(String(p.val ?? ""))) {
+    throw new SqlError("unsupported", String(p.val ?? ""), context);
+  }
+  sqlError(e, context);
 }
 
 /** @internal Map a thrown host `sql-types.error` to a `SqlError`; rethrow anything else. */

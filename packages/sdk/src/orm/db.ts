@@ -2,7 +2,7 @@
 
 import { open as hostOpen } from "boatramp:handlers/orm";
 import type { Database as HostDatabase } from "boatramp:handlers/orm";
-import { sqlError } from "../error.js";
+import { ormError, sqlError } from "../error.js";
 import { Rows } from "../rows.js";
 import type { AttachReference, Delete, Insert, OrmDatabase, SelectStatement, Update } from "./query.js";
 
@@ -20,7 +20,7 @@ export class Database implements OrmDatabase {
     try {
       return Rows.fromHost(this.#db.select(q.lowerSelect()));
     } catch (e) {
-      sqlError(e, "orm select");
+      ormError(e, "orm select");
     }
   }
 
@@ -29,7 +29,7 @@ export class Database implements OrmDatabase {
     try {
       return Number(this.#db.insert(q.lower()));
     } catch (e) {
-      sqlError(e, "orm insert");
+      ormError(e, "orm insert");
     }
   }
 
@@ -38,7 +38,7 @@ export class Database implements OrmDatabase {
     try {
       return Number(this.#db.update(q.lower()));
     } catch (e) {
-      sqlError(e, "orm update");
+      ormError(e, "orm update");
     }
   }
 
@@ -47,7 +47,7 @@ export class Database implements OrmDatabase {
     try {
       return Number(this.#db.delete(q.lower()));
     } catch (e) {
-      sqlError(e, "orm delete");
+      ormError(e, "orm delete");
     }
   }
 
@@ -56,7 +56,7 @@ export class Database implements OrmDatabase {
     try {
       return Rows.fromHost(this.#db.deleteReturning(q.lower()));
     } catch (e) {
-      sqlError(e, "orm delete-returning");
+      ormError(e, "orm delete-returning");
     }
   }
 
@@ -68,7 +68,7 @@ export class Database implements OrmDatabase {
     try {
       return Number(this.#db.promote(table));
     } catch (e) {
-      sqlError(e, "orm promote");
+      ormError(e, "orm promote");
     }
   }
 
@@ -77,7 +77,7 @@ export class Database implements OrmDatabase {
     try {
       return Number(this.#db.attachReference(q.lower()));
     } catch (e) {
-      sqlError(e, "orm attach-reference");
+      ormError(e, "orm attach-reference");
     }
   }
 }

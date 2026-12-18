@@ -25,6 +25,12 @@
 //! Nodes that need an optional host feature mark the component's `requires` automatically (see
 //! [`expr`]): `related_*`/`in_subquery` → `orm-subquery`, `is_own`/`own_first` → `orm-own-pref`,
 //! `count_distinct` → `count-distinct`, `distance`/`vec_literal` → `orm-vector`.
+//!
+//! **Engine limits (MySQL).** The same query compiles for SQLite, Postgres, and MySQL, except what
+//! MySQL cannot run safely, which the host refuses with
+//! [`SqlError::Unsupported`](crate::SqlError::Unsupported) (never silently rewritten): `returning`
+//! (MySQL has no `RETURNING` — re-read with a `select`), and a tenant-scoped upsert on a table whose
+//! unique keys are not tenant-partitioned and whose UPDATE triggers the host cannot rule out.
 
 pub mod arena;
 pub mod expr;

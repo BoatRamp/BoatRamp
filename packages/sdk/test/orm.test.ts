@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, test } from "vitest";
 import * as orm from "../src/orm/index.js";
 import {
@@ -160,6 +162,37 @@ describe("execution through the host orm interface", () => {
       expect.unreachable();
     } catch (e) {
       expect((e as SqlError).kind).toBe("constraint");
+    }
+  });
+
+  // The host's MySQL engine refusals travel as `syntax`; the orm surfaces them as `unsupported`.
+  // The RETURNING message is the host's own (read from the shared fixtures' MySQL golden, so a
+  // rewording on the host side turns this RED); an ordinary syntax error keeps its kind.
+  test("a MySQL engine refusal is the `unsupported` kind", () => {
+    const fixture = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../../../crates/boatramp-sdk/fixtures/orm/insert_rows.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as { sql: { mysql: { error?: string } } };
+    const golden = /^Error::Syntax\((".*")\)$/.exec(fixture.sql.mysql.error ?? "");
+    expect(golden, "insert_rows is refused on MySQL").not.toBeNull();
+    const returning = JSON.parse(golden![1]!) as string;
+    const upsert =
+      "tenant-scoped upsert on `tags` refused on MySQL: the unique key `name` does not include the tenant column";
+    const db = orm.open();
+    for (const [message, kind] of [
+      [returning, "unsupported"],
+      [upsert, "unsupported"],
+      ["invalid identifier: \"x;y\"", "syntax"],
+    ] as const) {
+      host.results.push(new HostError({ tag: "syntax", val: message }));
+      try {
+        select("t").rows(db);
+        expect.unreachable();
+      } catch (e) {
+        expect([(e as SqlError).kind, (e as SqlError).detail]).toEqual([kind, message]);
+      }
     }
   });
 });

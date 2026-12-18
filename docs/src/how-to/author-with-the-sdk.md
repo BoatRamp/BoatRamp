@@ -165,6 +165,21 @@ a filter. You never pass the tenant scope: the host injects it. `own_first()`
 ranks the caller's own rows ahead of shared base rows on a tenancy-scoped route —
 see [Use the sql & orm bindings](./handler-binding-sql.md).
 
+The same query compiles for SQLite, Postgres and MySQL, except for what MySQL
+cannot run safely. The host refuses those queries instead of rewriting them, and
+the SDK reports the refusal as `SqlError::Unsupported` (TypeScript: a `SqlError`
+whose `kind` is `"unsupported"`). The message names the fix. Retrying the same
+query never succeeds. Two queries are refused on MySQL:
+
+- `returning(..)` on an insert, update or delete. MySQL has no `RETURNING`, so
+  read the written rows back with a `select`.
+- A tenant-scoped upsert (`on_conflict_update` or `on_conflict_do_nothing`) when
+  the host cannot rule out a cross-tenant match. MySQL's `ON DUPLICATE KEY UPDATE`
+  matches any unique key, so it could reach another tenant's row. Add the tenant
+  column to every unique key of the table, or grant the database account `TRIGGER`
+  on the table so the host can confirm it has no UPDATE trigger. See
+  [Tenant isolation](./tenant-isolation.md).
+
 For raw SQL, use the `sql` module with numbered placeholders, which the host
 adapts to every engine:
 

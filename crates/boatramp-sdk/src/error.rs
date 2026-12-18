@@ -12,6 +12,37 @@ pub enum SqlError {
     Constraint(String),
     /// Any other backend error (including "database not granted").
     Other(String),
+    /// The host refused a well-formed `orm` query the bound database's ENGINE cannot run safely —
+    /// retrying it unchanged never helps; the message names the remedy. Today, on MySQL:
+    /// - `returning(…)` on an insert / update / delete (MySQL has no `RETURNING`: re-read the
+    ///   written rows with a `select`);
+    /// - a tenant-scoped upsert (`on_conflict_update` / `on_conflict_do_nothing`) on a table whose
+    ///   unique keys are not tenant-partitioned and whose UPDATE triggers the host cannot rule out
+    ///   (`ON DUPLICATE KEY UPDATE` matches ANY unique key, so it could touch another tenant's row):
+    ///   add the tenant column to every unique key, or grant the account `TRIGGER` on the table.
+    ///
+    /// The same builders compile unchanged on SQLite and Postgres.
+    Unsupported(String),
+}
+
+impl SqlError {
+    /// Classify an `orm` call's host `syntax` error: the host reports an engine refusal (the
+    /// [`Unsupported`](Self::Unsupported) cases) through the WIT `syntax` variant with a fixed
+    /// message shape, which this recognises; anything else stays [`Syntax`](Self::Syntax). The
+    /// host-side message shapes are pinned against this by the host's golden tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_orm_syntax(message: String) -> Self {
+        let dialect_unsupported =
+            message.contains(" is not supported on the ") && message.contains(" dialect: ");
+        let unsafe_upsert = message.starts_with("tenant-scoped upsert on `")
+            && message.contains(" refused on MySQL");
+        if dialect_unsupported || unsafe_upsert {
+            Self::Unsupported(message)
+        } else {
+            Self::Syntax(message)
+        }
+    }
 }
 
 impl std::fmt::Display for SqlError {
@@ -20,6 +51,7 @@ impl std::fmt::Display for SqlError {
             Self::Syntax(m) => write!(f, "syntax: {m}"),
             Self::Constraint(m) => write!(f, "constraint: {m}"),
             Self::Other(m) => write!(f, "{m}"),
+            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -126,3 +158,41 @@ impl From<serde_json::Error> for Error {
 
 /// `Result<T, boatramp_sdk::Error>`.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::SqlError;
+
+    /// The host's engine refusals (their exact message shapes, as `boatramp-core` renders them)
+    /// become `Unsupported`; an ordinary syntax error stays `Syntax`. The host side pins the same
+    /// shapes from the real `OrmError` values (`boatramp-handlers` golden tests).
+    #[test]
+    fn engine_refusals_are_classified_unsupported() {
+        for m in [
+            "RETURNING is not supported on the Mysql dialect: MySQL has no RETURNING clause; \
+             re-read the written row(s) with a SELECT",
+            "tenant-scoped upsert on `tags` refused on MySQL: the table has a unique key without \
+             the tenant column. MySQL's ON DUPLICATE KEY UPDATE fires on any unique key",
+        ] {
+            assert_eq!(
+                SqlError::from_orm_syntax(m.to_string()),
+                SqlError::Unsupported(m.to_string())
+            );
+        }
+        for m in [
+            "invalid identifier: \"x;y\"",
+            "near \"FORM\": syntax error",
+            "upsert on `t` refused on MySQL",
+        ] {
+            assert_eq!(
+                SqlError::from_orm_syntax(m.to_string()),
+                SqlError::Syntax(m.to_string())
+            );
+        }
+        assert!(
+            SqlError::Unsupported("x".into())
+                .to_string()
+                .starts_with("unsupported: ")
+        );
+    }
+}

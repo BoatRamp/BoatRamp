@@ -600,7 +600,10 @@ export class Insert {
     });
   }
 
-  /** `ON CONFLICT (cols) DO UPDATE SET …` — use `excluded(col)` for the would-be-inserted value. */
+  /**
+   * `ON CONFLICT (cols) DO UPDATE SET …` — use `excluded(col)` for the would-be-inserted value.
+   * On MySQL this is `ON DUPLICATE KEY UPDATE`, which matches ANY unique key: under a tenant scope the host refuses it (`SqlError` kind `unsupported`) unless every unique key of the table is tenant-partitioned or the host can verify the table has no UPDATE trigger.
+   */
   onConflictUpdate(conflictColumns: Iterable<ColumnRef>, set: Iterable<Cell>): Insert {
     return this.#copy({
       conflict: [
@@ -610,12 +613,15 @@ export class Insert {
     });
   }
 
-  /** `ON CONFLICT (cols) DO NOTHING`. */
+  /**
+   * `ON CONFLICT (cols) DO NOTHING`.
+   * On MySQL this is `ON DUPLICATE KEY UPDATE`, which matches ANY unique key: under a tenant scope the host refuses it (`SqlError` kind `unsupported`) unless every unique key of the table is tenant-partitioned or the host can verify the table has no UPDATE trigger.
+   */
   onConflictDoNothing(conflictColumns: Iterable<ColumnRef>): Insert {
     return this.#copy({ conflict: [[...conflictColumns].map(columnName), []] });
   }
 
-  /** `RETURNING …`. */
+  /** `RETURNING …`. Not available on MySQL (no `RETURNING` clause): the host refuses the query (`SqlError` kind `unsupported`) — re-read the written rows with a `select`. */
   returning(items: Iterable<ExprLike>): Insert {
     return this.#copy({ returning: [...items].map((x) => [toExpr(x), undefined]) });
   }
@@ -722,7 +728,7 @@ export class Update {
     return new Update(this.#table, this.#set, [...this.#filters, p], this.#returning);
   }
 
-  /** `RETURNING …`. */
+  /** `RETURNING …`. Not available on MySQL (no `RETURNING` clause): the host refuses the query (`SqlError` kind `unsupported`) — re-read the written rows with a `select`. */
   returning(items: Iterable<ExprLike>): Update {
     return new Update(
       this.#table,
@@ -793,7 +799,7 @@ export class Delete {
     return new Delete(this.#table, [...this.#filters, p], this.#returning);
   }
 
-  /** `RETURNING …` (read the deleted rows with `executeReturning`). */
+  /** `RETURNING …` (read the deleted rows with `executeReturning`). Not available on MySQL (no `RETURNING` clause): the host refuses the query (`SqlError` kind `unsupported`) — re-read the written rows with a `select`. */
   returning(items: Iterable<ExprLike>): Delete {
     return new Delete(
       this.#table,

@@ -13,7 +13,12 @@ pub(super) fn open(name: &str) -> Result<super::Database> {
 }
 
 fn err(e: w::Error) -> Error {
-    Error::Sql(sql_error(e))
+    // An engine refusal (MySQL `RETURNING`, an unsafe scoped upsert) arrives as `syntax`; surface it
+    // as the typed `SqlError::Unsupported`.
+    Error::Sql(match sql_error(e) {
+        crate::error::SqlError::Syntax(m) => crate::error::SqlError::from_orm_syntax(m),
+        other => other,
+    })
 }
 
 pub(super) fn select(db: &w::Database, q: a::SelectQuery) -> Result<Rows> {

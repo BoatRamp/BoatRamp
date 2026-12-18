@@ -610,3 +610,43 @@ fn builder_arenas_pass_the_host_validator() {
         }
     }
 }
+
+/// The SDKs surface the host's MySQL engine refusals as a typed `SqlError::Unsupported` by
+/// recognising the message the host sends through the WIT `syntax` variant. Pin that contract from
+/// the HOST side: the real `RETURNING`-on-MySQL refusal (compiled from the `insert_rows` fixture) and
+/// a real `UnsafeMysqlUpsert`, sent exactly as `compile_err` sends them, classify `Unsupported` in
+/// the Rust SDK; an ordinary refusal stays `Syntax`. Rewording either host message turns this RED.
+#[test]
+fn mysql_engine_refusals_reach_the_sdk_as_unsupported() {
+    use boatramp_sdk::SqlError;
+    let to_sdk = |err: core::OrmError| match compile_err(err) {
+        wit::Error::Syntax(m) => SqlError::from_orm_syntax(m),
+        other => panic!("engine refusals travel as `syntax`, got {other:?}"),
+    };
+    let doc: serde_json::Map<String, Json> = serde_json::from_slice(
+        &std::fs::read(fixtures_dir().join("insert_rows.json")).expect("insert_rows fixture"),
+    )
+    .unwrap();
+    let op: a::Op = serde_json::from_value(doc["arena"].clone()).unwrap();
+    let a::Op::Insert(q) = &op else {
+        panic!("insert_rows is an insert")
+    };
+    let core = to_core_insert(&insert(q)).expect("rebuilds");
+    let returning = core
+        .compile(Dialect::Mysql)
+        .expect_err("RETURNING is refused on MySQL");
+    assert!(
+        matches!(returning, core::OrmError::DialectUnsupported { .. }),
+        "{returning:?}"
+    );
+    assert!(matches!(to_sdk(returning), SqlError::Unsupported(_)));
+    let upsert = core::OrmError::UnsafeMysqlUpsert {
+        table: "tags".into(),
+        reason: "the unique key `name` does not include the tenant column".into(),
+    };
+    assert!(matches!(to_sdk(upsert), SqlError::Unsupported(_)));
+    assert!(matches!(
+        to_sdk(core::OrmError::InvalidIdentifier("x;y".into())),
+        SqlError::Syntax(_)
+    ));
+}

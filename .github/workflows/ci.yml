@@ -1079,7 +1079,7 @@ jobs:
             'SDK REQUIRES ADMISSION (route lane, orm-subquery=true) OK' \
             'SDK ORDERS E2E OK' -- \
             -p boatramp-server --features handlers,orm-subquery,oidc --test sdk_acceptance -- --nocapture
-          gate golden-no-subquery 2 -- \
+          gate golden-no-subquery 3 -- \
             -p boatramp-handlers --features sql --lib bindings::orm::golden -- --nocapture
 
       - name: Clean the disk-backed cargo base
