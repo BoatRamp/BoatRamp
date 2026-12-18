@@ -364,6 +364,65 @@ const EPOCH_TICK_MS: u64 = 10;
 /// within-budget invocation (the epoch kills an ordinary wasm overrun first).
 const CONSUMER_INVOKE_BACKSTOP_FLOOR_MS: u64 = 60_000;
 
+/// A serve-path compile failure, CLASSIFIED for the `resolve_pre` negative cache: only a
+/// `deterministic` failure — a pure function of the component bytes and the engine-global linker /
+/// feature set, so retrying the same bytes must fail identically — is replayed to later requests.
+/// Everything else (resource exhaustion, compile-cache / code-memory I/O, an engine-internal
+/// linker-build error, a codegen failure we cannot attribute to the bytes) is TRANSIENT and is
+/// retried by the next request. Classification is by the error TYPES in the wasmtime error chain,
+/// never by message text; anything unrecognized defaults to transient (a missed replay only costs a
+/// recompile, a wrong replay turns a blip into an error window).
+#[derive(Debug)]
+pub(crate) struct PreFailure {
+    error: HandlerError,
+    deterministic: bool,
+}
+
+impl PreFailure {
+    /// `Component::from_binary` failed. Deterministic ONLY when the bytes failed to decode/validate
+    /// (a `wasmparser::BinaryReaderError` — wasmtime's own re-exported type — in the chain) and no
+    /// resource error is involved.
+    fn compile(err: &wasmtime::Error) -> Self {
+        Self {
+            error: HandlerError::Compile(err.to_string()),
+            deterministic: err.is::<wasmtime::wasmparser::BinaryReaderError>()
+                && !Self::resource_exhaustion(err),
+        }
+    }
+
+    /// The compiled component did not type-check against the engine-global linker
+    /// (`instantiate_pre`) or does not export the lane's world (`*Pre::new`): deterministic for the
+    /// same bytes, unless a resource error caused it.
+    fn link(err: &wasmtime::Error, message: impl Into<String>) -> Self {
+        Self {
+            error: HandlerError::Compile(message.into()),
+            deterministic: !Self::resource_exhaustion(err),
+        }
+    }
+
+    /// Whether the chain carries an out-of-memory or I/O error — environmental, never cached.
+    fn resource_exhaustion(err: &wasmtime::Error) -> bool {
+        err.is::<wasmtime::OutOfMemory>() || err.is::<std::io::Error>()
+    }
+}
+
+/// Any [`HandlerError`] raised on the compile path WITHOUT a classification (an engine-internal
+/// linker-build error, the empty-bytes guard) is transient.
+impl From<HandlerError> for PreFailure {
+    fn from(error: HandlerError) -> Self {
+        Self {
+            error,
+            deterministic: false,
+        }
+    }
+}
+
+impl From<PreFailure> for HandlerError {
+    fn from(failure: PreFailure) -> Self {
+        failure.error
+    }
+}
+
 /// How long a serve-path compile FAILURE is replayed to later requests for the same `(lane, hash)`
 /// instead of recompiling (see `resolve_pre`). Short: long enough that the waiters queued behind a
 /// failing flight all get its error without each re-running the doomed compile, short enough that an
@@ -3159,7 +3218,9 @@ impl HandlerEngine {
     /// a deploy with a component that fails to compile never goes live. Also
     /// warms the compilation cache so the first real request is fast.
     pub fn precompile(&self, hash: &str, wasm: &[u8]) -> Result<(), HandlerError> {
-        self.proxy_pre(hash, wasm).map(|_| ())
+        self.proxy_pre(hash, wasm)
+            .map(|_| ())
+            .map_err(HandlerError::from)
     }
 
     /// Raise the compilation-concurrency cap (deploy-resilience #2). Default 1 (fully serialize);
@@ -3228,9 +3289,10 @@ impl HandlerEngine {
     /// NOT spinning a duplicate compile), then find the component warm. The compile runs behind the
     /// node-wide `serve_compile_gate` and via
     /// [`run_compile_off_runtime`](Self::run_compile_off_runtime), so the other tasks on its worker —
-    /// including in-flight guests whose epoch deadline is ticking — keep running. A FAILED compile is
-    /// negative-cached for [`COMPILE_FAILURE_TTL`], so the queued waiters return that same error
-    /// instead of each re-running the doomed compile in turn.
+    /// including in-flight guests whose epoch deadline is ticking — keep running. A DETERMINISTIC
+    /// compile failure (see [`PreFailure`]) is negative-cached for [`COMPILE_FAILURE_TTL`], so the
+    /// queued waiters return that same error instead of each re-running the doomed compile in turn;
+    /// a transient one is never cached, so a passing blip never becomes an error window.
     ///
     /// This closes a cold-start thundering herd: before it, N concurrent misses each compiled the
     /// SAME component synchronously ON a tokio worker, pinning every worker; guests already
@@ -3247,7 +3309,7 @@ impl HandlerEngine {
         hash: &str,
         has_bytes: bool,
         lookup: impl Fn() -> Option<T>,
-        compile: impl FnOnce() -> Result<T, HandlerError>,
+        compile: impl FnOnce() -> Result<T, PreFailure>,
     ) -> Result<T, HandlerError> {
         if let Some(hit) = lookup() {
             return Ok(hit);
@@ -3275,18 +3337,29 @@ impl HandlerEngine {
             .expect("the serve compile gate is never closed");
         let result = Self::run_compile_off_runtime(compile);
         let mut failures = self.compile_failures.lock().unwrap();
-        match &result {
-            Ok(_) => {
+        match result {
+            Ok(pre) => {
                 failures.remove(&key);
+                Ok(pre)
             }
-            Err(err) => {
+            // Only a DETERMINISTIC failure (a pure function of the bytes + the engine-global
+            // linker) is replayed. A transient one (resource exhaustion, compile-cache / code-memory
+            // I/O, an engine-internal error) is NOT cached: the next request retries it.
+            Err(PreFailure {
+                error,
+                deterministic: true,
+            }) => {
                 let now = std::time::Instant::now();
                 let ttl = self.compile_failure_ttl;
                 failures.retain(|_, (at, _)| now.duration_since(*at) < ttl);
-                failures.insert(key, (now, err.clone()));
+                failures.insert(key, (now, error.clone()));
+                Err(error)
+            }
+            Err(PreFailure { error, .. }) => {
+                failures.remove(&key);
+                Err(error)
             }
         }
-        result
     }
 
     /// The negative-cached serve-path compile failure for `key` (`lane:hash`), if one is younger than
@@ -3359,7 +3432,9 @@ impl HandlerEngine {
     /// silently at drain time.
     #[cfg(feature = "messaging")]
     pub fn precompile_consumer(&self, hash: &str, wasm: &[u8]) -> Result<(), HandlerError> {
-        self.consumer_pre(hash, wasm).map(|_| ())
+        self.consumer_pre(hash, wasm)
+            .map(|_| ())
+            .map_err(HandlerError::from)
     }
 
     /// Read-only snapshot of the instance-lifecycle + memory stats (an
@@ -3473,7 +3548,7 @@ impl HandlerEngine {
         &self,
         hash: &str,
         wasm: &[u8],
-    ) -> Result<(ProxyPre<HostState>, bool), HandlerError> {
+    ) -> Result<(ProxyPre<HostState>, bool), PreFailure> {
         if let Some(pre) = self.proxy_lookup(hash) {
             return Ok((pre, false));
         }
@@ -3485,7 +3560,8 @@ impl HandlerEngine {
                 "component not resident and no bytes supplied (evicted between the warm-check and \
                  serve; retry — or raise [handlers] instance_cache_size so it stays warm)"
                     .into(),
-            ));
+            )
+            .into());
         }
         // Cold miss: compile (the dominant cold-start cost) + insert, noting a capacity eviction.
         let compiled_at = std::time::Instant::now();
@@ -3529,7 +3605,7 @@ impl HandlerEngine {
         &self,
         hash: &str,
         wasm: &[u8],
-    ) -> Result<consumer_world::ConsumerPre<HostState>, HandlerError> {
+    ) -> Result<consumer_world::ConsumerPre<HostState>, PreFailure> {
         if let Some(pre) = self.consumer_lookup(hash) {
             return Ok(pre);
         }
@@ -3541,18 +3617,13 @@ impl HandlerEngine {
                 "consumer component not resident and no bytes supplied (evicted between the \
                  warm-check and dispatch; retry — or raise [handlers] instance_cache_size)"
                     .into(),
-            ));
+            )
+            .into());
         }
         let compiled_at = std::time::Instant::now();
-        let component = Component::from_binary(&self.engine, wasm)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let instance_pre = self
-            .build_linker()?
-            .instantiate_pre(&component)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let pre = consumer_world::ConsumerPre::new(instance_pre).map_err(|_| {
-            HandlerError::Compile("component is not a wasi:messaging consumer".into())
-        })?;
+        let instance_pre = self.link_component(wasm)?;
+        let pre = consumer_world::ConsumerPre::new(instance_pre)
+            .map_err(|err| PreFailure::link(&err, "component is not a wasi:messaging consumer"))?;
         let compile = compiled_at.elapsed();
         self.stats
             .consumer
@@ -3733,19 +3804,14 @@ impl HandlerEngine {
         &self,
         hash: &str,
         wasm: &[u8],
-    ) -> Result<session_world::SessionHostPre<HostState>, HandlerError> {
+    ) -> Result<session_world::SessionHostPre<HostState>, PreFailure> {
         if let Some(pre) = self.session_lookup(hash) {
             return Ok(pre);
         }
         let compiled_at = std::time::Instant::now();
-        let component = Component::from_binary(&self.engine, wasm)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let instance_pre = self
-            .build_linker()?
-            .instantiate_pre(&component)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+        let instance_pre = self.link_component(wasm)?;
         let pre = session_world::SessionHostPre::new(instance_pre)
-            .map_err(|_| HandlerError::Compile("component is not a session handler".into()))?;
+            .map_err(|err| PreFailure::link(&err, "component is not a session handler"))?;
         let compile = compiled_at.elapsed();
         self.stats
             .session
@@ -4037,20 +4103,14 @@ impl HandlerEngine {
         &self,
         hash: &str,
         wasm: &[u8],
-    ) -> Result<tcp_connection_world::TcpConnectionHostPre<HostState>, HandlerError> {
+    ) -> Result<tcp_connection_world::TcpConnectionHostPre<HostState>, PreFailure> {
         if let Some(pre) = self.tcp_connection_lookup(hash) {
             return Ok(pre);
         }
         let compiled_at = std::time::Instant::now();
-        let component = Component::from_binary(&self.engine, wasm)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let instance_pre = self
-            .build_linker()?
-            .instantiate_pre(&component)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let pre = tcp_connection_world::TcpConnectionHostPre::new(instance_pre).map_err(|_| {
-            HandlerError::Compile("component is not a tcp-connection handler".into())
-        })?;
+        let instance_pre = self.link_component(wasm)?;
+        let pre = tcp_connection_world::TcpConnectionHostPre::new(instance_pre)
+            .map_err(|err| PreFailure::link(&err, "component is not a tcp-connection handler"))?;
         tracing::info!(
             component = %hash,
             lane = "tcp-connection",
@@ -4263,15 +4323,22 @@ impl HandlerEngine {
         }
     }
 
-    fn compile(&self, wasm: &[u8]) -> Result<ProxyPre<HostState>, HandlerError> {
-        let component = Component::from_binary(&self.engine, wasm)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
-        let instance_pre = self
-            .build_linker()?
-            .instantiate_pre(&component)
-            .map_err(|err| HandlerError::Compile(err.to_string()))?;
+    fn compile(&self, wasm: &[u8]) -> Result<ProxyPre<HostState>, PreFailure> {
+        let instance_pre = self.link_component(wasm)?;
         ProxyPre::new(instance_pre)
-            .map_err(|_| HandlerError::Compile("component is not a wasi:http/proxy handler".into()))
+            .map_err(|err| PreFailure::link(&err, "component is not a wasi:http/proxy handler"))
+    }
+
+    /// The shared serve-path compile core of every lane: decode + validate + cranelift-compile the
+    /// component, then type-check its imports against the engine-global linker. Each failure is
+    /// CLASSIFIED for the `resolve_pre` negative cache (see [`PreFailure`]).
+    fn link_component(&self, wasm: &[u8]) -> Result<InstancePre<HostState>, PreFailure> {
+        let component =
+            Component::from_binary(&self.engine, wasm).map_err(|err| PreFailure::compile(&err))?;
+        // An engine-internal linker-build failure is not a property of the bytes: transient.
+        self.build_linker()?
+            .instantiate_pre(&component)
+            .map_err(|err| PreFailure::link(&err, err.to_string()))
     }
 
     /// A linker with WASI + the capability interfaces. They are always linked;
@@ -7597,6 +7664,15 @@ mod resolve_pre_tests {
         HandlerEngine::new(Limits::default(), 16).expect("engine")
     }
 
+    /// A failure classified DETERMINISTIC (a pure function of the bytes), as a real
+    /// decode/validate or link/world-mismatch error is.
+    fn deterministic(msg: &str) -> PreFailure {
+        PreFailure {
+            error: HandlerError::Compile(msg.into()),
+            deterministic: true,
+        }
+    }
+
     /// Run `n` concurrent `resolve_pre` calls released together, each built by `call(i)`.
     async fn burst<F, Fut, T>(n: usize, call: F) -> Vec<T>
     where
@@ -7620,8 +7696,8 @@ mod resolve_pre_tests {
         out
     }
 
-    /// LOW-1: N concurrent cold requests on a component whose compile FAILS pay exactly ONE compile
-    /// attempt; every waiter gets that same error (not N serialized recompiles, each request paying
+    /// LOW-1: N concurrent cold requests on a component whose compile FAILS DETERMINISTICALLY pay
+    /// exactly ONE compile attempt; every waiter gets that same error (not N serialized recompiles, each request paying
     /// every earlier failure). The flight gate is reaped afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failing_cold_compile_is_attempted_once_and_replayed_to_every_waiter() {
@@ -7639,7 +7715,7 @@ mod resolve_pre_tests {
                         || {
                             attempts.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(50));
-                            Err(HandlerError::Compile("boom".into()))
+                            Err(deterministic("boom"))
                         },
                     )
                     .await
@@ -7669,7 +7745,7 @@ mod resolve_pre_tests {
         let attempts = AtomicUsize::new(0);
         let fail = || {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err::<(), _>(HandlerError::Compile("boom".into()))
+            Err::<(), _>(deterministic("boom"))
         };
         assert!(
             engine
@@ -7805,6 +7881,112 @@ mod resolve_pre_tests {
         assert!(
             engine.request_gates.is_empty(),
             "no gate survives its last permit"
+        );
+    }
+
+    /// INFO-B1: a TRANSIENT failure (resource exhaustion, compile-cache I/O, an engine-internal
+    /// error) is NEVER replayed — each queued waiter and the next request retry the compile, so a
+    /// passing blip can't become a 5 s error window for the component.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_transient_compile_failure_is_never_replayed() {
+        let engine = Arc::new(engine());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let results = burst(8, |_| {
+            let (engine, attempts) = (engine.clone(), attempts.clone());
+            async move {
+                engine
+                    .resolve_pre(
+                        "request",
+                        "flaky",
+                        true,
+                        || None::<()>,
+                        || {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            Err(PreFailure::from(HandlerError::Internal("blip".into())))
+                        },
+                    )
+                    .await
+            }
+        })
+        .await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            8,
+            "every waiter retried — a transient failure is not replayed"
+        );
+        assert!(engine.compile_failures.lock().unwrap().is_empty());
+        // The blip has passed: the very next request compiles successfully.
+        assert!(
+            engine
+                .resolve_pre("request", "flaky", true, || None, || Ok(()))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The classifier works on the REAL wasmtime error types (never message text): a decode/
+    /// validate failure and a world mismatch are deterministic; out-of-memory, I/O and an
+    /// unattributable error are transient — including when wrapped in context.
+    #[tokio::test]
+    async fn compile_failures_are_classified_by_error_type() {
+        let engine = engine();
+        // Garbage bytes: a wasmparser decode error from Component::from_binary.
+        let garbage = engine
+            .link_component(b"\0asm\x0d\x00\x01\x00 not a component")
+            .err()
+            .expect("garbage must not compile");
+        assert!(garbage.deterministic, "{:?}", garbage.error);
+        // A valid component that is NOT a wasi:http proxy (a messaging consumer) on the request
+        // lane: a link / world mismatch — deterministic for the same bytes.
+        let consumer: &[u8] = include_bytes!("../tests/fixtures/event-consumer.wasm");
+        let mismatch = engine
+            .compile(consumer)
+            .err()
+            .expect("a consumer is not a proxy");
+        assert!(mismatch.deterministic, "{:?}", mismatch.error);
+        // Environmental / unattributable errors are transient, with or without context.
+        let oom = wasmtime::Error::from(wasmtime::OutOfMemory::new(1 << 20));
+        assert!(!PreFailure::compile(&oom).deterministic);
+        assert!(!PreFailure::link(&oom, "x").deterministic);
+        let io = wasmtime::Error::new(std::io::Error::other("compile cache unreadable"))
+            .context("failed to compile");
+        assert!(!PreFailure::compile(&io).deterministic);
+        assert!(!PreFailure::link(&io, "x").deterministic);
+        assert!(!PreFailure::compile(&wasmtime::Error::msg("codegen failed")).deterministic);
+        assert!(!PreFailure::from(HandlerError::Internal("linker".into())).deterministic);
+    }
+
+    /// End to end on the REAL serve path: a burst of requests to a component whose bytes fail to
+    /// decode returns the compile error to every request, and the failure is negative-cached
+    /// (deterministic) — the waiters were served from the cache, not by recompiling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_real_decode_failure_is_negative_cached_on_the_serve_path() {
+        let engine = Arc::new(engine());
+        let results = burst(8, |_| {
+            let engine = engine.clone();
+            async move {
+                let req = http::Request::builder()
+                    .uri("http://example.test/")
+                    .body(empty_body())
+                    .unwrap();
+                engine
+                    .serve("bad-bytes", b"\0asm garbage", req, Bindings::new("test"))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        for r in &results {
+            assert!(matches!(r, Err(HandlerError::Compile(_))), "{r:?}");
+        }
+        assert!(
+            engine
+                .compile_failures
+                .lock()
+                .unwrap()
+                .contains_key("request:bad-bytes"),
+            "a decode failure is deterministic ⇒ negative-cached"
         );
     }
 }
