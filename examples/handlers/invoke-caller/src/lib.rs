@@ -1,7 +1,8 @@
 // A wasi:http handler that calls a sibling function through the boatramp
 // `invoke` capability and returns the callee's response body. It invokes a
-// function named `greeter` with a GET `/` and echoes what comes back, so a
-// deployment can wire two functions together in-process (no network hop). The
+// function named `greeter` with a GET `/` (or the path in an `x-invoke-path` request header,
+// forwarded verbatim) and echoes what comes back, so a deployment can wire two functions
+// together in-process (no network hop). The
 // host gates which targets are callable (the `invoke_targets` allowlist) and
 // caps call depth; an ungranted or disallowed call surfaces here as an error.
 wit_bindgen::generate!({
@@ -18,8 +19,15 @@ use wasi::http::types::{Fields, IncomingRequest, OutgoingBody, OutgoingResponse,
 struct Component;
 
 impl Guest for Component {
-    fn handle(_request: IncomingRequest, outparam: ResponseOutparam) {
-        match call_greeter() {
+    fn handle(request: IncomingRequest, outparam: ResponseOutparam) {
+        let path = request
+            .headers()
+            .get(&"x-invoke-path".to_string())
+            .into_iter()
+            .next()
+            .and_then(|v| String::from_utf8(v).ok())
+            .unwrap_or_else(|| "/".to_string());
+        match call_greeter(path) {
             Ok(body) => respond(outparam, 200, &body),
             // A binding failure (capability not granted, target not allowed, the
             // callee erroring, a loop) is surfaced as a 500 with the reason.
@@ -28,10 +36,10 @@ impl Guest for Component {
     }
 }
 
-fn call_greeter() -> Result<Vec<u8>, String> {
+fn call_greeter(path: String) -> Result<Vec<u8>, String> {
     let request = InvokeRequest {
         method: "GET".to_string(),
-        path: "/".to_string(),
+        path,
         headers: Vec::new(),
         body: Vec::new(),
     };

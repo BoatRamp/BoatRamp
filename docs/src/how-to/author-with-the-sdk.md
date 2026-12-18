@@ -69,7 +69,9 @@ fn create_order(ctx: Ctx, req: Request) -> Result<Response> {
   pick.
 - Routing reads the raw request path. A path longer than 8 KiB gets `414`. A path
   with a `.` or `..` segment (also written `%2e`), or a backslash, gets `400` —
-  from the host, before your component runs, and from the SDK as well.
+  from the host before your component runs (on a site route; an `invoke` call
+  or a stream authorizer with such a path fails instead), and from the SDK as
+  well.
 - The context comes first. A handler takes `(ctx: Ctx)` or `(ctx: Ctx, req:
   Request)` and returns anything that converts into a response: `Response`,
   `String`, `(status, body)`, or a `Result` of those. An `Error::Http` keeps its

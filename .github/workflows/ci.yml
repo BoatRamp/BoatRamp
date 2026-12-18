@@ -1096,7 +1096,7 @@ jobs:
             echo "::group::build ($label: $features)"
             local t0=$(date +%s)
             nix develop -c bash -c \
-              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live --no-run" \
+              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live --test js_route_probe_live --no-run" \
               2>&1 | tee "$log.build"
             local rc=$?
             echo "::endgroup::"
@@ -1105,7 +1105,7 @@ jobs:
             echo "::group::measurement ($label)"
             t0=$(date +%s)
             nix develop -c bash -c \
-              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live -- --include-ignored --nocapture --test-threads=1" \
+              "cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features $features --test js_sdk_examples_live --test js_route_probe_live -- --include-ignored --nocapture --test-threads=1" \
               2>&1 | tee "$log"
             rc=$?
             echo "::endgroup::"
@@ -1118,12 +1118,16 @@ jobs:
             done
           }
           # (1) A host WITHOUT orm-subquery: orders-js is refused by its derived requires.
+          # Both phases also run js_route_probe_live: a dot-segment path never reaches a StarlingMonkey
+          # component on the site-route or the internal-invoke lane.
           phase lean fs,slatedb,handlers 1 \
-            "JS SDK ADMISSION LIVE OK: sql-counter-js served rows=1,rows=2; orders-js refused naming orm-subquery"
+            "JS SDK ADMISSION LIVE OK: sql-counter-js served rows=1,rows=2; orders-js refused naming orm-subquery" \
+            "JS ROUTE PROBE LIVE OK"
           # (2) A host WITH it (+ oidc for verify_caller): orders-js admitted and served end to end.
           phase full fs,slatedb,handlers,orm-subquery,oidc 2 \
             "orders-js admitted (orm-subquery=true)" \
-            "JS SDK ORDERS LIVE OK"
+            "JS SDK ORDERS LIVE OK" \
+            "JS ROUTE PROBE LIVE OK"
           echo "js-sdk-examples live gate: GREEN"
 
       - name: Clean the disk-backed cargo base
