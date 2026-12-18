@@ -350,8 +350,15 @@ your **schema**, so design it accordingly:
        table has no UPDATE trigger.
 
     Anything else is refused, including when one of the checks itself fails. The error explains
-    both fixes. A schema grant made with a wildcard pattern (`app\_%`) isn't recognised for (2); use
-    (1), or grant TRIGGER on the schema or table by name.
+    both fixes. Some grants aren't recognised for (2):
+    - a schema grant made with a wildcard pattern (`app\_%`);
+    - a *global* TRIGGER grant while `partial_revokes` is ON (or can't be read). A schema-level
+      `REVOKE` on top of a global grant is invisible to `information_schema`, so the host can't
+      trust the global grant.
+
+    In those cases use (1), or grant TRIGGER on the schema or table by name. Upserting **through
+    a view** is always refused: it hits the base table's keys and triggers, which the view's own
+    metadata doesn't show. Upsert into the base table instead.
   - `RETURNING` doesn't exist on MySQL; the ORM refuses it there with a typed error. Re-read the row
     with a `SELECT` instead.
 - **Tenant comparisons are byte-exact on every engine.** A MySQL text column compares under its

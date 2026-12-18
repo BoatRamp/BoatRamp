@@ -2005,6 +2005,10 @@ async fn run_mysql_upsert_trigger_battery(owner: Arc<dyn SqlBackend>, engine: &s
     let root_pool = sqlx::MySqlPool::connect(&root_url).await.unwrap();
     for sql in [
         "SET GLOBAL log_bin_trust_function_creators = 1".to_string(),
+        // Reset server-global state an aborted earlier run may have left (partial revokes can only
+        // be switched OFF once no account carries a partial revoke).
+        "DROP USER IF EXISTS 'br_pr'@'%'".to_string(),
+        "SET GLOBAL partial_revokes = OFF".to_string(),
         "DROP USER IF EXISTS 'br_dml'@'%'".to_string(),
         "CREATE USER 'br_dml'@'%' IDENTIFIED BY 'br_dml'".to_string(),
         format!("GRANT SELECT, INSERT, UPDATE, DELETE ON `{db}`.* TO 'br_dml'@'%'"),
@@ -2025,6 +2029,7 @@ async fn run_mysql_upsert_trigger_battery(owner: Arc<dyn SqlBackend>, engine: &s
     // Schema (as the owner, over the text protocol).
     let owner_pool = sqlx::MySqlPool::connect(&owner_url).await.unwrap();
     for sql in [
+        "DROP VIEW IF EXISTS v_pk",
         "DROP TABLE IF EXISTS t_pk",
         "DROP TABLE IF EXISTS t_free",
         "DROP TABLE IF EXISTS t_part",
@@ -2224,7 +2229,95 @@ async fn run_mysql_upsert_trigger_battery(owner: Arc<dyn SqlBackend>, engine: &s
         );
     }
 
+    // ---- LOW-1: an upsert through an updatable VIEW over the triggered, shared-key t_pk ---------
+    // STATISTICS / TRIGGERS report nothing for a view, so both routes would pass vacuously while
+    // the upsert runs against t_pk's keys + trigger. Refused (as the DML-only user AND root).
+    mysql_text(
+        &owner_pool,
+        "CREATE VIEW v_pk AS SELECT module, tenant_id, enabled FROM t_pk",
+    )
+    .await;
+    for (who, backend) in [("dml", dml.clone()), ("root", root.clone())] {
+        let r = guard(backend, upsert("v_pk", "acme")).await;
+        assert!(
+            matches!(&r, Err(e) if e.to_string().contains("VIEW")),
+            "[{engine}/{who}] a scoped upsert through a VIEW must be refused (typed, naming the \
+             view case): {r:?}"
+        );
+    }
+
+    // ---- LOW-2: partial revokes hide a schema-level REVOKE from information_schema --------------
+    // An account with a GLOBAL TRIGGER grant (listed in USER_PRIVILEGES) minus `REVOKE TRIGGER ON
+    // <db>.*` (stored in mysql.user.User_attributes, invisible to information_schema) cannot see
+    // t_pk's trigger, yet looks TRIGGER-privileged. With partial revokes ON, a global grant must not
+    // be credited ⇒ refused.
     for sql in [
+        "SET GLOBAL partial_revokes = ON".to_string(),
+        "DROP USER IF EXISTS 'br_pr'@'%'".to_string(),
+        "CREATE USER 'br_pr'@'%' IDENTIFIED BY 'br_pr'".to_string(),
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON *.* TO 'br_pr'@'%'".to_string(),
+        format!("REVOKE TRIGGER ON `{db}`.* FROM 'br_pr'@'%'"),
+    ] {
+        mysql_text(&root_pool, &sql).await;
+    }
+    let pr = connect(
+        ExternalSqlKind::Mysql,
+        &ExternalSqlOptions::new(format!("mysql://br_pr:br_pr@{host}/{db}")),
+    )
+    .unwrap();
+    {
+        let mut tx = pr.begin().await.unwrap();
+        let seen = tx
+            .query(
+                "SELECT COUNT(*) FROM information_schema.TRIGGERS \
+                 WHERE EVENT_OBJECT_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 't_pk'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let global = tx
+            .query(
+                "SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES \
+                 WHERE PRIVILEGE_TYPE = 'TRIGGER' AND GRANTEE = '''br_pr''@''%'''",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (seen.rows[0][0].clone(), global.rows[0][0].clone()),
+            (SqlValue::Integer(0), SqlValue::Integer(1)),
+            "[{engine}] precondition: the partially-revoked account lists a global TRIGGER grant \
+             but cannot see t_pk's trigger (the vector)"
+        );
+        tx.rollback().await.unwrap();
+    }
+    let r = guard(pr.clone(), upsert("t_pk", "acme")).await;
+    assert!(
+        r.is_err(),
+        "[{engine}] partial revokes ON: a global TRIGGER grant must not be credited (a schema-level \
+         revoke is invisible) ⇒ refused: {r:?}"
+    );
+    // The chosen rule, locked: while partial revokes are ON even root's (global-only) grant is not
+    // credited, so an unprovable non-partitioned table is refused; a partitioned one still passes.
+    let r = guard(root.clone(), upsert("t_free", "acme")).await;
+    assert!(
+        r.is_err(),
+        "[{engine}] partial revokes ON: root's global grant not credited: {r:?}"
+    );
+    let r = guard(pr.clone(), upsert("t_part", "acme")).await;
+    assert!(
+        r.is_ok(),
+        "[{engine}] the structural route is unaffected: {r:?}"
+    );
+    for sql in [
+        "DROP USER IF EXISTS 'br_pr'@'%'",
+        "SET GLOBAL partial_revokes = OFF",
+    ] {
+        mysql_text(&root_pool, sql).await;
+    }
+
+    for sql in [
+        "DROP VIEW v_pk",
         "DROP TRIGGER t_pk_bu",
         "DROP TRIGGER t_part_bu",
         "DROP TRIGGER t_ci_bu",
@@ -2236,7 +2329,8 @@ async fn run_mysql_upsert_trigger_battery(owner: Arc<dyn SqlBackend>, engine: &s
         "MYSQL UPSERT TRIGGER GUARD OK [{engine}]: as a DML-only user (trigger-blind) a tenant-scoped \
          upsert is admitted only on a table whose unique keys all contain the byte-exact tenant column \
          (refused: shared key, unprovable trigger-freedom, folding-collation tenant key); as owner/root \
-         a visible UPDATE trigger refuses and a trigger-free table is admitted; the hazard (a foreign \
+         a visible UPDATE trigger refuses and a trigger-free table is admitted; an upsert through a VIEW is \
+         refused; under partial revokes a global TRIGGER grant is not credited; the hazard (a foreign \
          row's trigger fires on the no-op duplicate branch, incl. via a folding-collation key) is proven"
     );
 }

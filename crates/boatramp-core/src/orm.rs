@@ -2896,10 +2896,14 @@ fn mysql_placeholders(next: &mut usize, n: usize) -> String {
 ///    `information_schema.STATISTICS` / `COLUMNS` are visible to any user with a privilege on the
 ///    table.
 /// 2. **Complete trigger probe:** the current account provably holds TRIGGER on the table — granted
-///    globally, on the schema, or on the table, to `CURRENT_USER()` or an enabled role, as listed in
+///    globally (credited only while `@@partial_revokes` is provably OFF: a partial revoke is invisible
+///    to information_schema), on the schema, or on the table, to `CURRENT_USER()` or an enabled role, as listed in
 ///    `information_schema.USER_PRIVILEGES` / `SCHEMA_PRIVILEGES` / `TABLE_PRIVILEGES` (a
 ///    wildcard-pattern schema grant or a role grant not listed there is not recognised, so it refuses)
 ///    — AND `information_schema.TRIGGERS` then shows no UPDATE trigger on it.
+///
+/// The target must be a `BASE TABLE`: an upsert through a VIEW is refused (it would hit the base
+/// table's keys and triggers, which the view's own metadata does not show).
 ///
 /// Anything else — including any probe error or unexpected answer — refuses with
 /// [`OrmError::UnsafeMysqlUpsert`], naming both remedies. Per execution (not cached; the compiler is
@@ -2930,18 +2934,35 @@ pub async fn guard_mysql_scoped_upsert(
     let lc = |s: &str| s.to_ascii_lowercase();
 
     // ---- Route 1: structural tenant partitioning of every unique key -------------------------------
-    let visible = mysql_scalar_count(
+    // The target must be a BASE TABLE. An upsert through an (updatable) VIEW runs against the base
+    // table's unique keys and UPDATE triggers, but STATISTICS / TRIGGERS report none for the view
+    // itself — both routes would pass vacuously. Refused outright (name the view case clearly).
+    let base_tables = mysql_scalar_count(
         tx,
         "SELECT COUNT(*) FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2)",
+         WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2) \
+         AND TABLE_TYPE = 'BASE TABLE'",
         &[schema.clone(), name.clone()],
     )
     .await
     .ok_or_else(|| refuse("the table-visibility probe failed".into()))?;
-    if visible != 1 {
-        return Err(refuse(format!(
-            "the table is not visible in information_schema.TABLES ({visible} matches)"
-        )));
+    if base_tables != 1 {
+        let any = mysql_scalar_count(
+            tx,
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2)",
+            &[schema.clone(), name.clone()],
+        )
+        .await
+        .unwrap_or(0);
+        return Err(refuse(if any > 0 {
+            "it is a VIEW (or another non-base table): an upsert through a view runs against the \
+             base table's unique keys and triggers, which cannot be checked through the view; \
+             upsert into the base table instead"
+                .to_string()
+        } else {
+            format!("the table is not visible in information_schema.TABLES ({base_tables} matches)")
+        }));
     }
     let cols = tx
         .query(
@@ -3059,10 +3080,34 @@ pub async fn guard_mysql_scoped_upsert(
             }
         }
     }
+    // Partial revokes (MySQL ≥ 8.0.16, `@@partial_revokes = ON`): a GLOBAL TRIGGER grant can carry
+    // a per-schema `REVOKE TRIGGER ON db.*` that is stored in mysql.user.User_attributes and is NOT
+    // reflected in information_schema — USER_PRIVILEGES still lists the global grant while TRIGGERS
+    // hides the schema's triggers. So a global grant is credited ONLY when partial revokes are
+    // provably OFF; otherwise (ON, or the variable is unreadable — e.g. MariaDB) only a schema- or
+    // table-level grant counts (partial revokes restrict global grants only, so those are exact).
+    // Not "always ignore global grants": with partial revokes off a global grant is complete, and
+    // ignoring it would refuse every global-privileged (e.g. root / admin) account for no reason.
+    let partial_revokes = tx
+        .query("SELECT CAST(@@partial_revokes AS CHAR)", &[])
+        .await
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(text));
+    let credit_global = partial_revokes
+        .as_deref()
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
     let mut next = 1;
     let mut params = Vec::new();
-    let g1 = mysql_placeholders(&mut next, grantees.len());
-    params.extend(grantees.iter().cloned().map(SqlValue::Text));
+    let global_term = if credit_global {
+        let g1 = mysql_placeholders(&mut next, grantees.len());
+        params.extend(grantees.iter().cloned().map(SqlValue::Text));
+        format!(
+            "(SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES \
+             WHERE GRANTEE IN ({g1}) AND PRIVILEGE_TYPE = 'TRIGGER')"
+        )
+    } else {
+        "0".to_string()
+    };
     let g2 = mysql_placeholders(&mut next, grantees.len());
     params.extend(grantees.iter().cloned().map(SqlValue::Text));
     let s2 = mysql_placeholders(&mut next, 1);
@@ -3074,9 +3119,7 @@ pub async fn guard_mysql_scoped_upsert(
     let t3 = mysql_placeholders(&mut next, 1);
     params.push(name.clone());
     let privilege_sql = format!(
-        "SELECT \
-         (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES \
-          WHERE GRANTEE IN ({g1}) AND PRIVILEGE_TYPE = 'TRIGGER') + \
+        "SELECT {global_term} + \
          (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES \
           WHERE GRANTEE IN ({g2}) AND TABLE_SCHEMA = COALESCE({s2}, DATABASE()) \
           AND PRIVILEGE_TYPE = 'TRIGGER') + \
@@ -3089,8 +3132,10 @@ pub async fn guard_mysql_scoped_upsert(
         .ok_or_else(|| refuse(format!("{structural_reason}; the privilege probe failed")))?;
     if holds_trigger == 0 {
         return Err(refuse(format!(
-            "{structural_reason}; and this database account does not hold the TRIGGER privilege on \
-             the table, so its triggers are invisible to it and trigger-freedom cannot be proven"
+            "{structural_reason}; and this database account does not provably hold the TRIGGER \
+             privilege on the table (a global grant is not credited while @@partial_revokes is ON \
+             or unreadable), so its triggers may be invisible to it and trigger-freedom cannot be \
+             proven"
         )));
     }
     let triggers = mysql_scalar_count(

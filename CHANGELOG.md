@@ -45,7 +45,9 @@ versions.
   lookup alone would let a DML-only app user through. The ORM binding now checks, in the same
   transaction, that either every unique key includes a byte-exact tenant column (an omitted
   `AUTO_INCREMENT` key is fine), or the account holds TRIGGER on the table and it has no UPDATE
-  trigger. Otherwise it refuses with the new `OrmError::UnsafeMysqlUpsert`, which names both fixes.
+  trigger. A global TRIGGER grant counts only while `partial_revokes` is OFF, because a partial
+  revoke isn't visible in `information_schema`. Upserts through a view are refused. Otherwise it
+  refuses with the new `OrmError::UnsafeMysqlUpsert`, which names both fixes.
 - **Whitespace-edged tenant IDs are refused.** A tenant ID (own or target) with leading or trailing
   whitespace no longer resolves a principal. MySQL `CHAR(n)` columns and PAD SPACE collations would
   otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
