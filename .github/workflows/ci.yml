@@ -242,6 +242,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the musl-clippy crane check
         run: |
           set -eo pipefail
@@ -304,6 +308,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-lean crane check (the main --workspace --lib fs+slatedb suite)
         run: |
           set -eo pipefail
@@ -385,6 +393,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: "Build the ${{ matrix.check }} crane check"
         run: |
           set -eo pipefail
@@ -421,6 +433,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -501,6 +517,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -573,6 +593,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -645,6 +669,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -715,6 +743,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -827,6 +859,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -899,6 +935,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -971,6 +1011,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1043,6 +1087,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1155,6 +1203,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1273,6 +1325,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1335,6 +1391,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-handlers crane check
         run: |
           set -eo pipefail
@@ -1365,6 +1425,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-slatedb-wal-recovery crane check
         run: |
           set -eo pipefail
@@ -1395,6 +1459,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-orm-tenancy crane check
         run: |
           set -eo pipefail
@@ -1425,6 +1493,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-rawsql-own-confinement crane check
         run: |
           set -eo pipefail
@@ -1455,6 +1527,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-name-allowlist crane checks
         run: |
           set -eo pipefail
@@ -1490,6 +1566,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-wildcard-consumer crane checks
         run: |
           set -eo pipefail
@@ -1525,6 +1605,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-gdc-target crane check
         run: |
           set -eo pipefail
@@ -1555,6 +1639,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-target-plain-wasm crane check
         run: |
           set -eo pipefail
@@ -1585,6 +1673,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-orm-tenancy-sqlx crane check
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy-sqlx"
       - name: Push build outputs to the in-VM attic (deps + result)
@@ -1611,6 +1703,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       - name: Build the test-kv-sql-backend crane checks
         run: |
           set -eo pipefail
@@ -1672,6 +1768,10 @@ jobs:
         run: |
           attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
           attic use boatramp
+          # The in-VM attic is a CACHE, never a source of truth: if it errors (2026-12-18:
+          # proxima-boatramp-ci-1's attic returned HTTP 500 for every NAR and nix aborted each job
+          # in seconds), build the missing path from source instead of failing the job.
+          echo 'fallback = true' >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
       # control-8a store-exhaustion diagnostic (cold-run ENOSPC on 6 gates) -- see
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
