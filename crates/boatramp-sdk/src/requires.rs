@@ -80,6 +80,13 @@ pub const TABLE: &[Entry] = &[
         },
         token: "tenancy-persona",
     },
+    Entry {
+        source: Source::Function {
+            interface: "boatramp:handlers/tenancy",
+            function: "current-principal-issuer",
+        },
+        token: "tenancy-persona-issuer",
+    },
     // Export-level.
     Entry {
         source: Source::Export("boatramp:handlers/session-handler"),

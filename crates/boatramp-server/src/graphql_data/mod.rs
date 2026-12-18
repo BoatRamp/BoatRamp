@@ -188,6 +188,7 @@ mod tests {
                 jwks_url: None,
                 audience: None,
                 token_persona_claim: None,
+                persona_issuer: None,
                 issuer_trust: None,
                 jwks: None,
                 system_when: None,

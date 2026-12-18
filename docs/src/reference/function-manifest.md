@@ -36,6 +36,7 @@ uses** to tokens:
 | --- | --- |
 | Imports `boatramp:handlers/run`, `session`, `tenancy`, `blob-upload`, `blob-list`, `messaging-stats`, `tcp-egress`, `tcp-connection-context`, `dns-resolve`, `dns-publish`, `http-egress`, `egress-register`, `wasi:sockets/tcp` | the interface's token (`run`, `session`, …, `wasi:sockets`) |
 | Imports the function `tenancy.current-principal` | `tenancy-persona` |
+| Imports the function `tenancy.current-principal-issuer` | `tenancy-persona-issuer` |
 | Exports `session-handler` / `tcp-connection-handler` | `session` / `tcp-listener` |
 | SDK usage marker for a correlated roll-up or `IN (subquery)` | `orm-subquery` |
 | … for `is_own` / `own_first` | `orm-own-pref` |

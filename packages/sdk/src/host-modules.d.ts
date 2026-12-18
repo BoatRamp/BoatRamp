@@ -54,6 +54,7 @@ declare module "wasi:random/random@0.2.10" {
 
 declare module "boatramp:handlers/tenancy" {
   export function currentPrincipal(): { tenant: string; persona: string | undefined } | undefined;
+  export function currentPrincipalIssuer(): { issuer: string; trust: "single" | "multi" } | undefined;
 }
 
 declare module "boatramp:handlers/target-context" {

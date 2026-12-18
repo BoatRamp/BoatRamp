@@ -3,3 +3,7 @@ export function currentPrincipal() {
   host.record("tenancy", "current-principal", []);
   return host.principal;
 }
+export function currentPrincipalIssuer() {
+  host.record("tenancy", "current-principal-issuer", []);
+  return host.principalIssuer;
+}

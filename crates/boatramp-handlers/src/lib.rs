@@ -131,7 +131,9 @@ pub use bindings::tcp_connection_context::ConnectionSecurity;
 #[cfg(all(feature = "tcp-egress", feature = "engine"))]
 pub use bindings::tcp_egress::{DialTls, EgressDialer, EgressError};
 #[cfg(feature = "messaging")]
-pub use bindings::tenancy::{ProducerContextSource, SealedPrincipal};
+pub use bindings::tenancy::{
+    PrincipalIssuer, PrincipalIssuerTrust, ProducerContextSource, SealedPrincipal,
+};
 #[cfg(feature = "tenant-secrets")]
 pub use bindings::tenant_secrets::{TenantSecretRefused, TenantSecretsBinding};
 #[cfg(feature = "dns-publish")]

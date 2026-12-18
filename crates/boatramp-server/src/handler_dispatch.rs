@@ -1904,10 +1904,10 @@ async fn verify_and_forward_caller(
 /// `issuer_trust` allow-list of one with no suffix family), else `multi`.
 #[cfg(all(feature = "handlers", feature = "oidc"))]
 fn issuer_trust_mode(cfg: &boatramp_core::config::HandlerGraphqlTokenClaims) -> &'static str {
-    match cfg.issuer_trust.as_ref() {
-        None => "single",
-        Some(t) if t.suffix.is_none() && t.allow.len() <= 1 => "single",
-        Some(_) => "multi",
+    if cfg.trusts_single_issuer() {
+        "single"
+    } else {
+        "multi"
     }
 }
 
@@ -4281,18 +4281,35 @@ pub(super) fn resolve_sealed_principal(
     let (env, anchor) = (signed_context?, anchor?);
     let v = boatramp_core::cose::verify_context_full(env, anchor, boatramp_core::time::now_unix())
         .ok()?;
+    // The verified issuer the seal came from (issuer-bound personas), surfaced through
+    // `current-principal-issuer()` so a reader can tell whose roles the persona carries.
+    let issuer = v.issuer.map(|i| boatramp_handlers::PrincipalIssuer {
+        issuer: i.issuer,
+        trust: match i.trust {
+            boatramp_core::cose::IssuerTrustMode::Single => {
+                boatramp_handlers::PrincipalIssuerTrust::Single
+            }
+            boatramp_core::cose::IssuerTrustMode::Multi => {
+                boatramp_handlers::PrincipalIssuerTrust::Multi
+            }
+        },
+    });
     // Lower the verified seal's CLASS to the matching `SealedPrincipal` arm — a `System` seal (no
     // tenant) becomes `System`, a `Tenant` seal keeps its tenant. The seal's own positive marker is
     // the only thing that produces `System` (C2), so this never fabricates a system principal.
     Some(match v.kind {
         boatramp_core::tenancy::PrincipalKind::System => {
-            boatramp_handlers::SealedPrincipal::System { persona: v.persona }
+            boatramp_handlers::SealedPrincipal::System {
+                persona: v.persona,
+                issuer,
+            }
         }
         boatramp_core::tenancy::PrincipalKind::Tenant => {
             // A Tenant seal always carries `br_ctx` (verify rejects otherwise), so `tenant` is `Some`.
             boatramp_handlers::SealedPrincipal::Tenant {
                 tenant: v.tenant?,
                 persona: v.persona,
+                issuer,
             }
         }
     })
@@ -4327,6 +4344,40 @@ mod persona_seal_gate {
             .expect("a valid seal resolves the principal");
         assert_eq!(p.tenant(), Some("acme"));
         assert_eq!(p.persona(), Some("Integration"));
+        assert_eq!(p.issuer(), None, "a seal naming no issuer surfaces none");
+        // Issuer-bound personas, two issuers: A (the bound persona issuer) resolves its persona as
+        // `single`; B — equally trusted for its tenant — resolves NO persona and `multi`, so no
+        // reader (SDK `role(x)`, a subgraph's `role(…)` field via the same seal) gets an A-scoped role.
+        use boatramp_core::cose::{IssuerTrustMode, SealedIssuer, mint_context_from_issuer};
+        let a = SealedIssuer {
+            issuer: "https://a.example".into(),
+            trust: IssuerTrustMode::Single,
+        };
+        let from_a = mint_context_from_issuer("acme", Some("admin"), Some(&a), 300, now(), &signer)
+            .await
+            .unwrap();
+        let p = resolve_sealed_principal(Some(&from_a), Some(&anchor)).unwrap();
+        assert_eq!(p.persona(), Some("admin"));
+        assert_eq!(
+            p.issuer().map(|i| (i.issuer.as_str(), i.trust)),
+            Some((
+                "https://a.example",
+                boatramp_handlers::PrincipalIssuerTrust::Single
+            ))
+        );
+        let b = SealedIssuer {
+            issuer: "https://b.example".into(),
+            trust: IssuerTrustMode::Multi,
+        };
+        let from_b = mint_context_from_issuer("acme", None, Some(&b), 300, now(), &signer)
+            .await
+            .unwrap();
+        let p = resolve_sealed_principal(Some(&from_b), Some(&anchor)).unwrap();
+        assert_eq!(p.persona(), None);
+        assert_eq!(
+            p.issuer().map(|i| i.trust),
+            Some(boatramp_handlers::PrincipalIssuerTrust::Multi)
+        );
         // Fail-closed #1 — ABSENT envelope (a producer that never presented a token).
         assert!(resolve_sealed_principal(None, Some(&anchor)).is_none());
         // Fail-closed #2 — NO fleet anchor wired ⇒ nothing can verify.

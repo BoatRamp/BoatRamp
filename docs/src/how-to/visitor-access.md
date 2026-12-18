@@ -174,9 +174,35 @@ boatramp_sdk::register_policy!(POLICY);
 setPolicy(new DefaultPolicy({ roleIssuers: ["https://idp.example.com"] }));
 ```
 
+"Single" means one issuer, not one application: an IdP that serves several of
+your apps mints tokens for all of them. Set `audience` on `verify_caller` so a
+token minted for another app is refused before its roles are read.
+
 The other lanes carry the caller differently: a consumer on the async lane reads
 the host-sealed principal (`tenancy.current-principal()`, SDK
-`caller::async_principal()`), and a stream authorizer receives
-`x-boatramp-stream-principal`. Only the `x-boatramp-verified-claims` header is
+`caller::async_principal()` / `asyncPrincipal()`), and a stream authorizer receives
+`x-boatramp-stream-principal`.
+
+On the async lane the persona (the role sealed from the producer's bearer by
+`token_claims.token_persona_claim`) is issuer-bound the same way. Under
+multi-issuer `issuer_trust`, `boatramp apply` refuses `token_persona_claim` unless
+`persona_issuer` names the one `issuer_trust.allow` issuer personas come from;
+a token from any other trusted issuer still seals its tenant, but no persona:
+
+```json
+"token_claims": {
+  "issuer_trust": { "allow": ["https://idp.example.com", "https://partner.example.org"] },
+  "jwks": { "discover": "oidc" },
+  "token_persona_claim": "role",
+  "persona_issuer": "https://idp.example.com"
+}
+```
+
+The seal also carries the verified issuer and the host's verdict on it
+(`tenancy.current-principal-issuer()`: `single` under single-issuer trust or for
+the bound `persona_issuer`, else `multi`). The SDKs read it, so the async caller
+follows the same `role(x)` rule as the HTTP caller. A seal that names no issuer —
+one from a host predating this, or a producer stamp with no presented bearer —
+is treated as `multi`. Only the `x-boatramp-verified-claims` header is
 stripped from client requests, so read `x-boatramp-stream-principal` only in a
 function deployed as a stream authorizer.

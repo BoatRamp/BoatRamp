@@ -346,7 +346,15 @@ mod imp {
     /// the `run-streaming` cargo feature; a pre-run-streaming host rejects the unknown import at link
     /// (the loud-fail the bump makes visible). The guest-facing WIT is vendored into
     /// `boatramp-uchron-shim` the same cycle.
-    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 16, 0);
+    ///
+    /// `0.17.0` (issuer-bound personas): a NEW `tenancy.current-principal-issuer()` function (+ the
+    /// `issuer-trust` enum and `principal-issuer` record) — the verified issuer a sealed async-lane
+    /// principal came from and whether its roles are unambiguous (`single`: single-issuer trust or
+    /// the operator-bound `persona_issuer`; `multi`: several trusted issuers could mint the role). A
+    /// NEW function, not a `sealed-principal` field, so an already-deployed `current-principal`
+    /// guest keeps linking; advertised as the `tenancy-persona-issuer` feature (a guest importing it
+    /// declares that `requires`, and a pre-0.17 host refuses the deploy).
+    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 17, 0);
 
     /// The capability surface a host advertises (see the crate-level re-export).
     #[derive(Debug, serde::Serialize)]

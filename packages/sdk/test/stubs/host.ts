@@ -23,6 +23,7 @@ export const host = {
   counts: [] as (bigint | HostError)[],
   env: [] as [string, string][],
   principal: undefined as { tenant: string; persona: string | undefined } | undefined,
+  principalIssuer: undefined as { issuer: string; trust: "single" | "multi" } | undefined,
   target: [] as [string, string][],
   reset(): void {
     this.calls = [];
@@ -30,6 +31,7 @@ export const host = {
     this.counts = [];
     this.env = [];
     this.principal = undefined;
+    this.principalIssuer = undefined;
     this.target = [];
   },
   record(iface: string, fn: string, args: unknown[]): void {

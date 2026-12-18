@@ -362,6 +362,16 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
             lifecycle: Experimental,
         });
     }
+    // Issuer-bound personas (`current-principal-issuer()` on the `tenancy` interface, 0.17.0): the
+    // verified issuer a sealed principal came from and whether its roles are unambiguous. The SDKs'
+    // async-lane caller reads it (a `role(x)` there is honoured only from a `single`-trust issuer, or
+    // a policy-named one), so an SDK consumer requires it; a host predating it refuses the deploy.
+    if cfg!(feature = "handlers") {
+        f.push(CapabilityFeature {
+            name: "tenancy-persona-issuer",
+            lifecycle: Experimental,
+        });
+    }
     // The read-only `messaging-stats` capability: surface the already-computed per-topic bus gauges
     // (dead-letter/backlog/in-flight + per-group depth) to a granted guest, tenant-scoped by a
     // host-filled `{tenant}` template. Available whenever handlers are compiled (which pulls in the

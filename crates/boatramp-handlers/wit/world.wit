@@ -1183,6 +1183,32 @@ interface tenancy {
   /// principal (not representable as this record — see the COMPAT NOTE), returns `none`. The persona
   /// rides the SAME verified envelope as the tenant. Guest-blind: host-verified, never guest-supplied.
   current-principal: func() -> option<sealed-principal>;
+
+  /// Whether a sealed principal's issuer is the ONE issuer its roles may come from.
+  enum issuer-trust {
+    /// The sealing verifier trusts exactly one issuer, or this is its operator-bound
+    /// `persona_issuer`: a `role(…)` from this principal is unambiguous.
+    single,
+    /// The sealing verifier trusts several issuers (an `issuer_trust` allow-list of more than one,
+    /// or a suffix family) and this is not the bound persona issuer: any of them could mint the
+    /// same role. No persona is ever sealed under `multi`.
+    multi,
+  }
+
+  /// The verified issuer the current invocation's sealed principal was sealed from.
+  record principal-issuer {
+    /// The presented bearer's verified `iss`.
+    issuer: string,
+    /// Whether roles from it are unambiguous.
+    trust: issuer-trust,
+  }
+
+  /// The verified issuer behind `current-principal()` (issuer-bound personas, `0.17.0`): `none`
+  /// whenever `current-principal()` is `none`, and also when the seal names no issuer (a producer
+  /// stamp with no presented bearer, or a seal from a host predating issuer binding) — a reader must
+  /// then treat the issuer as unknown and deny an issuer-scoped role. A separate function rather than
+  /// a new `sealed-principal` field, so an already-deployed `current-principal` guest keeps linking.
+  current-principal-issuer: func() -> option<principal-issuer>;
 }
 
 /// The tenancy world (imported into handlers / functions that fan tenant-scoped work onto the async

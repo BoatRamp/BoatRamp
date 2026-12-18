@@ -41,9 +41,18 @@
 //!   `role(x)` is **denied** unless the policy names the issuers it takes roles from —
 //!   [`DefaultPolicy::role_issuers`] — and the caller's verified `iss` is one of them (exact match).
 //!
+//! The async lane follows the same rule: its sealed principal carries the verified `iss` it was
+//! sealed from and the host's trust verdict (`tenancy.current-principal-issuer()` — `single` under
+//! single-issuer trust or for the operator's bound `persona_issuer`). A seal that names no issuer
+//! (an older host, or a producer stamp with no presented bearer) is `Multi`.
+//!
 //! When [`DefaultPolicy::role_issuers`] is set it applies on every lane: the caller's `iss` must
-//! be listed, whatever the trust mode (so an async-lane principal, which carries no `iss`, never
-//! matches). `public` / `authenticated` are issuer-independent.
+//! be listed, whatever the trust mode (a principal with no `iss` never matches).
+//! `public` / `authenticated` are issuer-independent.
+//!
+//! "Single" means one *issuer*, not one *application*: an IdP that serves several apps mints
+//! tokens for all of them. Set `audience` on the route's `verify_caller` so a token minted for
+//! another app of the same IdP is refused before its roles are ever read.
 //!
 //! # In-guest verification (opt-in)
 //!
@@ -70,8 +79,9 @@ pub const VERIFIED_ISSUER_TRUST_HEADER: &str = "x-boatramp-verified-issuer-trust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IssuerTrust {
-    /// Exactly one issuer is trusted (the host said `single`, or the app verified the token itself
-    /// with an [`Authenticator`], or the host sealed the async-lane principal).
+    /// Exactly one issuer is trusted (the host said `single` — for an async principal: single-issuer
+    /// trust, or the bound `persona_issuer` — or the app verified the token itself with an
+    /// [`Authenticator`]).
     Single,
     /// Several issuers may have minted it, or it is not known: roles need
     /// [`DefaultPolicy::role_issuers`].
@@ -103,14 +113,14 @@ pub struct Caller {
 
 impl Caller {
     /// A caller from verified claims. Its [`IssuerTrust`] defaults by lane: [`Lane::Guest`] (the
-    /// app's own [`Authenticator`]) and [`Lane::Async`] (host-sealed) are
-    /// [`IssuerTrust::Single`]; [`Lane::Http`] / [`Lane::Stream`] are [`IssuerTrust::Multi`] until
-    /// the host says otherwise ([`with_issuer_trust`](Self::with_issuer_trust)).
+    /// app's own [`Authenticator`]) is [`IssuerTrust::Single`]; [`Lane::Http`], [`Lane::Stream`]
+    /// and [`Lane::Async`] are [`IssuerTrust::Multi`] until the host says otherwise
+    /// ([`with_issuer_trust`](Self::with_issuer_trust)).
     #[must_use]
     pub fn new(claims: Map<String, Value>, lane: Lane) -> Self {
         let trust = match lane {
-            Lane::Guest | Lane::Async => IssuerTrust::Single,
-            Lane::Http | Lane::Stream => IssuerTrust::Multi,
+            Lane::Guest => IssuerTrust::Single,
+            Lane::Http | Lane::Stream | Lane::Async => IssuerTrust::Multi,
         };
         Self {
             claims,
@@ -236,21 +246,24 @@ pub fn stream_principal(req: &Request) -> Option<Caller> {
     claims_from(first).map(|c| Caller::new(c, Lane::Stream))
 }
 
-/// The async lane's host-sealed principal (`tenancy.current-principal()`): `tenant` and, when the
-/// operator configured a persona claim, `role`. `None` on the HTTP lane and when nothing was
-/// sealed. Imports `tenancy.current-principal` (the component then requires `tenancy-persona` and
-/// the `tenancy` grant).
+/// The async lane's host-sealed principal (`tenancy.current-principal()`): `tenant`, `role` when
+/// the operator configured a persona claim, and `iss` + its [`IssuerTrust`] from
+/// `tenancy.current-principal-issuer()` (`Multi` when the seal names no issuer). `None` on the
+/// HTTP lane and when nothing was sealed. Imports both functions (the component then requires
+/// `tenancy-persona`, `tenancy-persona-issuer` and the `tenancy` grant).
 pub fn async_principal() -> Result<Option<Caller>> {
     #[cfg(target_arch = "wasm32")]
     {
         use crate::raw::boatramp::handlers::tenancy;
         Ok(tenancy::current_principal().map(|p| {
-            let mut m = Map::new();
-            m.insert("tenant".into(), Value::String(p.tenant));
-            if let Some(role) = p.persona {
-                m.insert("role".into(), Value::String(role));
-            }
-            Caller::new(m, Lane::Async)
+            let issuer = tenancy::current_principal_issuer().map(|i| {
+                let trust = match i.trust {
+                    tenancy::IssuerTrust::Single => IssuerTrust::Single,
+                    tenancy::IssuerTrust::Multi => IssuerTrust::Multi,
+                };
+                (i.issuer, trust)
+            });
+            sealed_caller(p.tenant, p.persona, issuer)
         }))
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -259,6 +272,29 @@ pub fn async_principal() -> Result<Option<Caller>> {
             capability: "boatramp:handlers/tenancy",
         })
     }
+}
+
+/// The [`Caller`] for an async-lane seal: `tenant`, `role` (the persona), `iss`, and the host's
+/// trust verdict — `Multi` when the seal names no issuer.
+#[cfg(any(target_arch = "wasm32", test))]
+fn sealed_caller(
+    tenant: String,
+    persona: Option<String>,
+    issuer: Option<(String, IssuerTrust)>,
+) -> Caller {
+    let mut m = Map::new();
+    m.insert("tenant".into(), Value::String(tenant));
+    if let Some(role) = persona {
+        m.insert("role".into(), Value::String(role));
+    }
+    let trust = match issuer {
+        Some((iss, trust)) => {
+            m.insert("iss".into(), Value::String(iss));
+            trust
+        }
+        None => IssuerTrust::Multi,
+    };
+    Caller::new(m, Lane::Async).with_issuer_trust(trust)
 }
 
 /// The app-context a verified capability **target** carried (`target-context.get()`), as
@@ -642,14 +678,57 @@ mod tests {
         );
         let mut no_iss = Map::new();
         no_iss.insert("role".into(), Value::String("admin".into()));
-        let sealed = Caller::new(no_iss, Lane::Async);
-        assert_eq!(decide(&p, Some(&sealed), "role(admin)"), Decision::Allow);
+        let unknown = Caller::new(no_iss.clone(), Lane::Async);
+        assert_eq!(decide(&p, Some(&unknown), "role(admin)"), Decision::Deny);
+        let single_no_iss = Caller::new(no_iss, Lane::Async).with_issuer_trust(IssuerTrust::Single);
         assert_eq!(
-            decide(&PINNED, Some(&sealed), "role(admin)"),
+            decide(&PINNED, Some(&single_no_iss), "role(admin)"),
             Decision::Deny
         );
         // The role claim must still hold the role.
         assert_eq!(decide(&PINNED, Some(&ours), "role(staff)"), Decision::Deny);
+    }
+
+    /// The async lane, two trusted issuers: a seal from issuer B (multi) can never satisfy a role
+    /// scoped to issuer A, bare or pinned; issuer A's seal (the bound persona issuer) can. A seal
+    /// naming no issuer (an older host) is multi.
+    #[test]
+    fn an_async_principal_carries_its_sealed_issuer() {
+        const A: &str = "https://a.example";
+        const B: &str = "https://b.example";
+        static PINNED_A: DefaultPolicy = DefaultPolicy::new().role_issuers(&[A]);
+        let p = DefaultPolicy::new();
+        let from_a = sealed_caller(
+            "acme".into(),
+            Some("admin".into()),
+            Some((A.into(), IssuerTrust::Single)),
+        );
+        assert_eq!(from_a.lane(), Lane::Async);
+        assert_eq!(from_a.issuer(), Some(A));
+        assert_eq!(decide(&p, Some(&from_a), "role(admin)"), Decision::Allow);
+        assert_eq!(
+            decide(&PINNED_A, Some(&from_a), "role(admin)"),
+            Decision::Allow
+        );
+        // B: the host never seals B's persona, but even a role on a B seal is never honoured.
+        let from_b = sealed_caller(
+            "acme".into(),
+            Some("admin".into()),
+            Some((B.into(), IssuerTrust::Multi)),
+        );
+        assert_eq!(decide(&p, Some(&from_b), "role(admin)"), Decision::Deny);
+        assert_eq!(
+            decide(&PINNED_A, Some(&from_b), "role(admin)"),
+            Decision::Deny
+        );
+        assert_eq!(decide(&p, Some(&from_b), "authenticated"), Decision::Allow);
+        let legacy = sealed_caller("acme".into(), Some("admin".into()), None);
+        assert_eq!(legacy.issuer_trust(), IssuerTrust::Multi);
+        assert_eq!(decide(&p, Some(&legacy), "role(admin)"), Decision::Deny);
+        assert_eq!(
+            decide(&PINNED_A, Some(&legacy), "role(admin)"),
+            Decision::Deny
+        );
     }
 
     #[test]

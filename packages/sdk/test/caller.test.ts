@@ -11,7 +11,7 @@ import {
   VERIFIED_ISSUER_TRUST_HEADER,
 } from "../src/caller.js";
 import { host } from "./stubs/host.js";
-import { asyncPrincipal, targetContext } from "../src/lanes.js";
+import { asyncPrincipal, sealedCaller, targetContext } from "../src/lanes.js";
 
 // An HTTP caller under single-issuer trust (what the host stamps for a one-issuer verifier).
 const caller = (claims: Record<string, unknown>) => new Caller(claims, "http", "single");
@@ -61,10 +61,33 @@ test("roles are honoured only from an unambiguous issuer (parity with the Rust S
   expect(decide(pinned, theirs, "role(admin)")).toBe("deny");
   // Pinned issuers apply even under single trust, and a principal with no `iss` never matches.
   expect(decide(pinned, new Caller(claims("https://evil.my.vendor.test"), "http", "single"), "role(admin)")).toBe("deny");
-  const sealed = new Caller({ role: "admin" }, "async");
-  expect(decide(p, sealed, "role(admin)")).toBe("allow");
-  expect(decide(pinned, sealed, "role(admin)")).toBe("deny");
+  const unknown = new Caller({ role: "admin" }, "async");
+  expect(decide(p, unknown, "role(admin)")).toBe("deny");
+  expect(decide(pinned, new Caller({ role: "admin" }, "async", "single"), "role(admin)")).toBe("deny");
   expect(decide(pinned, ours, "role(staff)")).toBe("deny");
+});
+
+// The async lane, two trusted issuers (parity with the Rust SDK's
+// `an_async_principal_carries_its_sealed_issuer`): a seal from issuer B (multi) never satisfies a
+// role scoped to issuer A, bare or pinned; A's seal (the bound persona issuer) does; a seal naming
+// no issuer (an older host) is multi.
+test("an async principal carries its sealed issuer", () => {
+  const A = "https://a.example";
+  const B = "https://b.example";
+  const p = new DefaultPolicy();
+  const pinnedA = new DefaultPolicy({ roleIssuers: [A] });
+  const fromA = sealedCaller("acme", "admin", { issuer: A, trust: "single" });
+  expect([fromA.lane, fromA.issuer]).toEqual(["async", A]);
+  expect(decide(p, fromA, "role(admin)")).toBe("allow");
+  expect(decide(pinnedA, fromA, "role(admin)")).toBe("allow");
+  const fromB = sealedCaller("acme", "admin", { issuer: B, trust: "multi" });
+  expect(decide(p, fromB, "role(admin)")).toBe("deny");
+  expect(decide(pinnedA, fromB, "role(admin)")).toBe("deny");
+  expect(decide(p, fromB, "authenticated")).toBe("allow");
+  const legacy = sealedCaller("acme", "admin", undefined);
+  expect(legacy.issuerTrust).toBe("multi");
+  expect(decide(p, legacy, "role(admin)")).toBe("deny");
+  expect(decide(pinnedA, legacy, "role(admin)")).toBe("deny");
 });
 
 test("the issuer trust is read from the host header", () => {
@@ -112,7 +135,10 @@ test("the async and capability-target lanes read the host", () => {
   expect(asyncPrincipal()).toBeUndefined();
   host.principal = { tenant: "acme", persona: "staff" };
   const c = asyncPrincipal() as Caller;
-  expect([c.tenant, c.hasRole("staff"), c.lane]).toEqual(["acme", true, "async"]);
+  expect([c.tenant, c.hasRole("staff"), c.lane, c.issuerTrust]).toEqual(["acme", true, "async", "multi"]);
+  host.principalIssuer = { issuer: "https://a.example", trust: "single" };
+  const s = asyncPrincipal() as Caller;
+  expect([s.issuer, s.issuerTrust]).toEqual(["https://a.example", "single"]);
   host.target = [["k", "v"]];
   expect(targetContext()).toEqual([["k", "v"]]);
 });

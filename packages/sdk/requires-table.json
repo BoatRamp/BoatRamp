@@ -13,6 +13,7 @@
   { "source": { "import": "boatramp:handlers/run" }, "token": "run" },
   { "source": { "import": "wasi:sockets/tcp" }, "token": "wasi:sockets" },
   { "source": { "function": { "interface": "boatramp:handlers/tenancy", "function": "current-principal" } }, "token": "tenancy-persona" },
+  { "source": { "function": { "interface": "boatramp:handlers/tenancy", "function": "current-principal-issuer" } }, "token": "tenancy-persona-issuer" },
   { "source": { "export": "boatramp:handlers/session-handler" }, "token": "session" },
   { "source": { "export": "boatramp:handlers/tcp-connection-handler" }, "token": "tcp-listener" },
   { "source": "marker", "token": "orm-subquery" },

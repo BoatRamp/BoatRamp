@@ -64,7 +64,7 @@ pub use web::{IntoResponse, Request, Response, ResponseStream};
 /// The `boatramp:handlers` surface revision (`HOST_HANDLERS_VERSION`, `boatramp capabilities`)
 /// this SDK release was reviewed against. A host bump without a matching bump here fails the
 /// workspace sentinel test, forcing the "does the SDK need a wrapper?" question in the same change.
-pub const ACKNOWLEDGED_HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 16, 0);
+pub const ACKNOWLEDGED_HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 17, 0);
 
 /// The generated bindings for the SDK's maximal `handler` world: every `boatramp:handlers`
 /// import plus the standard WASI capability interfaces, and the `wasi:http` incoming-handler

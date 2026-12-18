@@ -40,6 +40,12 @@ export const TABLE: readonly Entry[] = [
     source: { function: { interface: "boatramp:handlers/tenancy", function: "current-principal" } },
     token: "tenancy-persona",
   },
+  {
+    source: {
+      function: { interface: "boatramp:handlers/tenancy", function: "current-principal-issuer" },
+    },
+    token: "tenancy-persona-issuer",
+  },
   // Export-level.
   { source: { export: "boatramp:handlers/session-handler" }, token: "session" },
   { source: { export: "boatramp:handlers/tcp-connection-handler" }, token: "tcp-listener" },

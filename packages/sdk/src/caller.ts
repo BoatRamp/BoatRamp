@@ -28,8 +28,14 @@
 //   - otherwise (multi-issuer, a stream principal, or a host that did not say): `role(x)` is DENIED
 //     unless the policy names the issuers it takes roles from (`roleIssuers`) and the caller's
 //     verified `iss` is one of them (exact match).
-// With `roleIssuers` set, it applies on every lane whatever the trust mode (an async principal,
-// which carries no `iss`, then never matches). `public` / `authenticated` are issuer-independent.
+// The async lane follows the same rule: its sealed principal carries the verified `iss` it was sealed
+// from and the host's trust verdict (`tenancy.current-principal-issuer()` — `single` under
+// single-issuer trust or for the operator's bound `persona_issuer`); a seal naming no issuer (an
+// older host, or a producer stamp with no presented bearer) is `multi`.
+// With `roleIssuers` set, it applies on every lane whatever the trust mode (a principal with no
+// `iss` then never matches). `public` / `authenticated` are issuer-independent.
+// "Single" means one ISSUER, not one application: an IdP serving several apps mints tokens for all
+// of them — set `audience` on the route's `verify_caller` so another app's token is refused first.
 //
 // In-guest verification is opt-in: an app that verifies its own tokens implements `Authenticator`
 // and calls `ctx.authenticate(auth, req)`; the result applies to that request only.
@@ -50,9 +56,9 @@ export const VERIFIED_ISSUER_TRUST_HEADER = "x-boatramp-verified-issuer-trust";
 export type Lane = "http" | "stream" | "async" | "guest";
 
 /**
- * How many issuers could have minted a caller's token: `single` (the host said so, the app verified
- * it itself, or the host sealed the async principal) or `multi` (several, or unknown — roles then
- * need `DefaultPolicy`'s `roleIssuers`).
+ * How many issuers could have minted a caller's token: `single` (the host said so — for an async
+ * principal: single-issuer trust or the bound `persona_issuer` — or the app verified it itself) or
+ * `multi` (several, or unknown — roles then need `DefaultPolicy`'s `roleIssuers`).
  */
 export type IssuerTrust = "single" | "multi";
 
@@ -63,13 +69,13 @@ export type Claims = Readonly<Record<string, unknown>>;
 export class Caller {
   readonly claims: Claims;
   readonly lane: Lane;
-  /** Defaults by lane: `guest` / `async` are `single`; `http` / `stream` are `multi` unless the host said `single`. */
+  /** Defaults by lane: `guest` is `single`; `http` / `stream` / `async` are `multi` unless the host said `single`. */
   readonly issuerTrust: IssuerTrust;
 
   constructor(claims: Record<string, unknown>, lane: Lane, issuerTrust?: IssuerTrust) {
     this.claims = Object.freeze({ ...claims });
     this.lane = lane;
-    this.issuerTrust = issuerTrust ?? (lane === "guest" || lane === "async" ? "single" : "multi");
+    this.issuerTrust = issuerTrust ?? (lane === "guest" ? "single" : "multi");
   }
 
   /** The verified `iss` claim. */

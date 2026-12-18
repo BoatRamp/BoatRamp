@@ -2,21 +2,41 @@
 // never reads them never imports `boatramp:handlers/tenancy` / `target-context` (the build derives
 // the component's world — and its grants and `requires` — from the imports that survive).
 
-import { currentPrincipal } from "boatramp:handlers/tenancy";
+import { currentPrincipal, currentPrincipalIssuer } from "boatramp:handlers/tenancy";
 import { get as targetGet } from "boatramp:handlers/target-context";
-import { Caller } from "./caller.js";
+import { Caller, type IssuerTrust } from "./caller.js";
 
 /**
- * The async lane's host-sealed principal (`tenancy.current-principal()`): `tenant` and, when the
- * operator configured a persona claim, `role`. `undefined` on the HTTP lane and when nothing was
- * sealed. Imports `tenancy` (the component then needs the `tenancy` grant and `tenancy-persona`).
+ * The async lane's host-sealed principal (`tenancy.current-principal()`): `tenant`, `role` when the
+ * operator configured a persona claim, and `iss` + its issuer trust from
+ * `tenancy.current-principal-issuer()` (`multi` when the seal names no issuer). `undefined` on the
+ * HTTP lane and when nothing was sealed. Imports both functions (the component then needs the
+ * `tenancy` grant, `tenancy-persona` and `tenancy-persona-issuer`).
  */
 export function asyncPrincipal(): Caller | undefined {
   const p = currentPrincipal();
   if (p === undefined || p === null) return undefined;
-  const claims: Record<string, unknown> = { tenant: p.tenant };
-  if (p.persona !== undefined && p.persona !== null) claims.role = p.persona;
-  return new Caller(claims, "async");
+  const i = currentPrincipalIssuer();
+  return sealedCaller(
+    p.tenant,
+    p.persona ?? undefined,
+    i === undefined || i === null ? undefined : { issuer: i.issuer, trust: i.trust },
+  );
+}
+
+/**
+ * @internal The `Caller` for an async-lane seal: `tenant`, `role` (the persona), `iss` and the
+ * host's trust verdict — `multi` when the seal names no issuer (parity with the Rust SDK).
+ */
+export function sealedCaller(
+  tenant: string,
+  persona: string | undefined,
+  issuer: { issuer: string; trust: IssuerTrust } | undefined,
+): Caller {
+  const claims: Record<string, unknown> = { tenant };
+  if (persona !== undefined) claims.role = persona;
+  if (issuer !== undefined) claims.iss = issuer.issuer;
+  return new Caller(claims, "async", issuer?.trust === "single" ? "single" : "multi");
 }
 
 /**
