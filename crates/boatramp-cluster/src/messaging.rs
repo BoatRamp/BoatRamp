@@ -367,7 +367,7 @@ struct LinearizeSlots {
 /// Applied-state key prefix of the linearize barriers (`mqlinearize/<node>/<incarnation>/<n>`, a
 /// handful of keys per node — each barrier deletes the older ones it sees) — see
 /// `RaftMessaging::ensure_caught_up`.
-pub const LINEARIZE_KEY_PREFIX: &str = "mqlinearize/";
+pub use boatramp_core::messaging::LINEARIZE_KEY_PREFIX;
 
 /// How long a linearize barrier may take to apply locally before the read fails (transient).
 const LINEARIZE_TIMEOUT: Duration = Duration::from_secs(30);

@@ -1609,6 +1609,10 @@ pub fn check_group(group: &str) -> Result<(), MessagingError> {
         MessagingError::Backend(format!("invalid consumer group {group:?}: {reason}"))
     })
 }
+/// Applied-state key prefix of the cluster's linearize barriers (`mqlinearize/<node>/<incarnation>/<n>`
+/// — `boatramp-cluster`'s `RaftMessaging::ensure_caught_up`). Per-node coordination state: never
+/// exported/imported by a KV dump ([`crate::kv_dump::is_reserved_dump_key`]).
+pub const LINEARIZE_KEY_PREFIX: &str = "mqlinearize/";
 /// KV prefix over a topic's group states (⇒ the set of registered groups).
 pub fn gstate_prefix(topic: &str) -> String {
     format!("mqgstate/{topic}/")

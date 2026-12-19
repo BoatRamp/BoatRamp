@@ -46,6 +46,7 @@
 
 use crate::cache_coherence::INVAL_PREFIX;
 use crate::kv::{KvDumpEntry, KvError, KvStore, WriteOp};
+use crate::messaging::LINEARIZE_KEY_PREFIX;
 use crate::shared_mode::{CP_ID_KEY, CP_PREFIX};
 
 /// The dump magic — the first 8 bytes of every dump, so a stray/foreign file is rejected loud.
@@ -61,13 +62,16 @@ const TAG_ENTRY: u8 = 0x01;
 const TAG_END: u8 = 0x00;
 
 /// Whether `key` belongs to a reserved internal coordination feed the dump never copies: the
-/// shared-mode control-plane rows ([`CP_PREFIX`] `_cp/*`) and the cache-coherence invalidation feed
-/// ([`INVAL_PREFIX`] `_inval/*`). Both regenerate per-deployment; copying them would commingle two
-/// control planes' coordination identity. (`kv_changes` is a SQL table, not a `kv` key, so it never
+/// shared-mode control-plane rows ([`CP_PREFIX`] `_cp/*`), the cache-coherence invalidation feed
+/// ([`INVAL_PREFIX`] `_inval/*`) and the cluster's per-node linearize barriers
+/// ([`LINEARIZE_KEY_PREFIX`] `mqlinearize/*`). All regenerate per-deployment; copying them would
+/// commingle two control planes' coordination identity (a barrier key is meaningless off its node). (`kv_changes` is a SQL table, not a `kv` key, so it never
 /// reaches this filter and likewise regenerates.)
 #[must_use]
 pub fn is_reserved_dump_key(key: &str) -> bool {
-    key.starts_with(CP_PREFIX) || key.starts_with(INVAL_PREFIX)
+    key.starts_with(CP_PREFIX)
+        || key.starts_with(INVAL_PREFIX)
+        || key.starts_with(LINEARIZE_KEY_PREFIX)
 }
 
 /// The parsed dump header.
@@ -263,7 +267,8 @@ pub async fn export_to_bytes(store: &dyn KvStore, created_at: u64) -> Result<Vec
 pub struct DestState {
     /// Non-reserved ("user") keys already present — the commingle surface.
     pub user_keys: usize,
-    /// Reserved coordination keys present (`_cp/*`, `_inval/*`) — informational; never copied.
+    /// Reserved coordination keys present (`_cp/*`, `_inval/*`, `mqlinearize/*`) — informational;
+    /// never copied.
     pub reserved_keys: usize,
     /// Whether a control-plane identity ([`CP_ID_KEY`]) is already stamped — importing into an
     /// existing cp-id IS the commingle case (WS4), refused without `force` even with zero user keys.
@@ -455,6 +460,35 @@ pub async fn migrate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cluster's per-node linearize barrier keys are coordination state: never exported, and a
+    /// destination holding only them is still pristine (the import non-empty check ignores them).
+    #[tokio::test]
+    async fn linearize_barrier_keys_are_reserved_for_dumps() {
+        use crate::kv::MemoryKv;
+        assert!(is_reserved_dump_key(
+            "mqlinearize/2/1734/00000000000000000007"
+        ));
+        assert!(!is_reserved_dump_key("mq/topic/id"));
+        let store = MemoryKv::new();
+        store
+            .put("mqlinearize/2/1734/00000000000000000007", Vec::new())
+            .await
+            .unwrap();
+        assert!(dest_state(&store).await.unwrap().is_pristine());
+        store.put("site/x", b"v".to_vec()).await.unwrap();
+        let keys: Vec<String> = scan_dumpable(&store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["site/x".to_string()],
+            "the barrier key is never exported"
+        );
+    }
     use crate::crownjewel::gate::GateEnvelope;
     use crate::kv::MemoryKv;
     use crate::project::ProjectRef;
