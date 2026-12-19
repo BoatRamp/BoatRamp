@@ -742,47 +742,61 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: just publish
 
-  # Publish the JavaScript/TypeScript handler SDK `@boatramp/sdk` (packages/sdk) to npm. Same
-  # gating as crates.io and for the same reason (an npm version can never be re-published — a bad
-  # one can only be deprecated, then superseded by a bump + re-cut): only on a real `vX.Y.Z` tag
-  # push, only after `preflight` + `build` + `container` (the GHCR images — registries publish only
-  # after GHCR is green), and only once a human approves the `npm` environment (required reviewer =
-  # owner, tags `v*` only). It runs alongside `crates-io` (independent registries; neither needs the
-  # other).
+  # Publish the JavaScript/TypeScript handler SDK `@boatramp/sdk` (packages/sdk) to npm, in TWO
+  # jobs so that no dependency code ever runs next to the publish credential:
   #
-  # The package ships the host WIT copied at publish (D2, never committed), so the job runs the
-  # SAME self-containment gate as the merge gate (`just sdk-package-check`: stages the canonical
-  # WIT, checks the crate + npm tarball contents, builds the packaged crate in isolation, npm ci +
-  # unit tests + the example type-checks) before publishing; `npm publish` then re-stages through
-  # the package's `prepack` (stage-wit + guest-types + build).
+  #  - `npm-pack` (NO `id-token`, read-only contents, no environment): verifies the package version
+  #    against the tag, runs the SAME self-containment gate as the merge gate
+  #    (`just sdk-package-check`: stages the canonical WIT — D2, copied at publish, never committed —
+  #    checks the crate + npm tarball contents, builds the packaged crate in isolation, `npm ci` +
+  #    unit tests + the example type-checks), then `npm pack`s the exact tarball (its `prepack`
+  #    re-stages the WIT and builds) and uploads it as an artifact. This is the only job that runs
+  #    `npm ci` and package lifecycle scripts.
+  #  - `npm` (environment `npm` — required reviewer = owner, `v*` tags only — and `id-token: write`
+  #    for provenance / Trusted Publishing): downloads that tarball and runs ONLY
+  #    `npm publish <tarball> --provenance --access public --ignore-scripts`. No checkout, no
+  #    `npm ci`, no scripts: a compromised dev dependency can never mint the OIDC token or see the
+  #    publish token.
+  #
+  # Same gating as crates.io and for the same reason (an npm version can never be re-published — a
+  # bad one can only be deprecated, then superseded by a bump + re-cut): only on a real `vX.Y.Z` tag
+  # push, only after `preflight` + `build` + `container` (the GHCR images — registries publish only
+  # after GHCR is green), and only once the owner approves the `npm` environment. It runs alongside
+  # `crates-io` (independent registries; neither needs the other). Re-runs are idempotent: a version
+  # already on npm is skipped with a notice.
   #
   # AUTH: today `NPM_TOKEN` (an `npm` environment secret — a short-lived bootstrap token, needed
   # because npm Trusted Publishing can only be configured on a package that already exists). After
   # the FIRST publish: configure Trusted Publishing for `@boatramp/sdk` on npmjs.com (GitHub
   # Actions, repo BoatRamp/BoatRamp, workflow `release.yml`, environment `npm`), then drop
-  # `NODE_AUTH_TOKEN` below and delete the `NPM_TOKEN` secret — the OIDC `id-token: write` this job
-  # already holds is all Trusted Publishing needs (and it already backs `--provenance`).
-  npm:
-    name: publish @boatramp/sdk to npm
+  # `NODE_AUTH_TOKEN` below and delete the `NPM_TOKEN` secret — the OIDC `id-token: write` the
+  # publish job already holds is all Trusted Publishing needs (and it already backs `--provenance`).
+  #
+  # Every third-party action on this path is pinned to a full commit SHA (version in the comment).
+  npm-pack:
+    name: pack @boatramp/sdk (checks, no publish credential)
     needs: [build, container, preflight]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    environment: npm
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # npm provenance (and, later, Trusted Publishing)
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tarball: ${{ steps.pack.outputs.tarball }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # The merge gate's toolchain (ci.yml `sdk` job): stable Rust + wasm32-wasip2 for the packaged
       # crate's isolated build, Node 24, just.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
         with:
+          toolchain: stable
           targets: wasm32-wasip2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: just
 
@@ -798,12 +812,48 @@ jobs:
           fi
           echo "version=$pkg" >> "$GITHUB_OUTPUT"
 
+      - name: Package self-containment gate (same as the merge gate)
+        run: just sdk-package-check
+
+      - name: Pack the exact tarball to publish
+        id: pack
+        working-directory: packages/sdk
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/npm-dist"
+          tarball="$(npm pack --pack-destination "$RUNNER_TEMP/npm-dist" --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].filename))')"
+          test -f "$RUNNER_TEMP/npm-dist/$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          (cd "$RUNNER_TEMP/npm-dist" && sha256sum "$tarball")
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-sdk-tarball
+          path: ${{ runner.temp }}/npm-dist/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 7
+
+  npm:
+    name: publish @boatramp/sdk to npm
+    needs: [npm-pack]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    environment: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance (and, later, Trusted Publishing)
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
       # Idempotent re-runs: an npm version is immutable, so if a previous (partially failed) run
       # already published it, skip instead of failing on `npm publish`'s 403.
       - name: Skip if this version is already on npm
         id: published
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.npm-pack.outputs.version }}
         run: |
           set -euo pipefail
           if npm view "@boatramp/sdk@${VERSION}" version >/dev/null 2>&1; then
@@ -813,16 +863,26 @@ jobs:
             echo "already=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Package self-containment gate (same as the merge gate)
-        if: steps.published.outputs.already != 'true'
-        run: just sdk-package-check
+      - if: steps.published.outputs.already != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-sdk-tarball
+          path: npm-dist
 
-      - name: Publish (with provenance)
+      - name: Publish the packed tarball (with provenance, no scripts)
         if: steps.published.outputs.already != 'true'
-        working-directory: packages/sdk
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+          TARBALL: ${{ needs.npm-pack.outputs.tarball }}
+          VERSION: ${{ needs.npm-pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$TARBALL" in
+            "boatramp-sdk-${VERSION}.tgz") ;;
+            *) echo "::error::unexpected tarball name $TARBALL for version $VERSION"; exit 1 ;;
+          esac
+          (cd npm-dist && sha256sum "$TARBALL")
+          npm publish "npm-dist/$TARBALL" --provenance --access public --ignore-scripts
 
   # ── Publish the docs (docs.boatramp.dev), as a RELEASE STEP ─────────────────
   # The live docs used to be pushed by hand (`just deploy-docs` with a token from a
