@@ -649,4 +649,5 @@ fn mysql_engine_refusals_reach_the_sdk_as_unsupported() {
         to_sdk(core::OrmError::InvalidIdentifier("x;y".into())),
         SqlError::Syntax(_)
     ));
+    println!("MYSQL REFUSAL CLASSIFICATION PINNED OK");
 }
