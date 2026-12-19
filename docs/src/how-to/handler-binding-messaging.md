@@ -95,8 +95,8 @@ A component that needs to *show* how a flow is doing — "is this customer's syn
 dead-lettering?" — grants the read-only **`messaging-stats`** capability and reads the gauges
 boatramp already computes for a topic: `get(topic)` returns `{ dead_letter_count, backlog,
 in_flight }`, and `groups(topic)` returns per-consumer-group `{ group, in_flight, lag }`. It is
-**read-only** — there is no claim/redrive/purge here. (Since v0.4.26. With the shim:
-`messaging_stats::get(topic)` / `groups(topic)`.)
+**read-only** — there is no claim/redrive/purge here. (Since v0.4.26. From a raw
+`wit-bindgen` guest: `messaging_stats::get(topic)` / `groups(topic)`.)
 
 It is tenant-scoped **host-side**, because per-topic depth/DLQ counts are otherwise a cross-tenant
 oracle:

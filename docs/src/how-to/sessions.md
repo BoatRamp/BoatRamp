@@ -57,35 +57,49 @@ one before returning. You get three host calls: `send` (enqueue an outbound fram
 ordered, host-buffered for at-least-once resume), `checkpoint` (persist opaque resume
 state), and `close` (end the session).
 
-With the [shim](./deploy-handler.md) the boilerplate is a macro (shown here imported
-as `compat`):
+The [handler SDK](./author-with-the-sdk.md) covers the HTTP lane only, so a session
+guest is written against the WIT directly: export
+`boatramp:handlers/session-handler` and import `boatramp:handlers/session`. From
+`examples/handlers/session-echo`, a complete, dependency-free example that backs
+the live capability gate:
 
 ```rust
-use compat::session::Session;
-use compat::CompatError;
+wit_bindgen::generate!({ world: "boatramp:caps-example/session", path: "wit", generate_all });
 
-#[compat::session(route = "/agent", requires = ["session"])]
-fn handle(mut s: Session) -> Result<(), CompatError> {
-    // Rehydrate turn count from the resume checkpoint (never a static/in-memory value).
-    let mut turns: u32 = s.resumed()
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-        .unwrap_or(0);
-    while let Some(frame) = s.recv() {               // drain this batch's inbound frames
-        if frame.as_slice() == b"cancel" {           // (recv() -> None means "drained", not closed)
-            return s.close("client cancel");
+use boatramp::handlers::session;
+use boatramp::handlers::session_types::{SessionError, SessionInput};
+use exports::boatramp::handlers::session_handler::Guest;
+
+struct Component;
+
+impl Guest for Component {
+    fn handle(input: SessionInput) -> Result<(), SessionError> {
+        // Rehydrate from the resume checkpoint (never a static/in-memory value).
+        let mut count: u32 = match input.resumed.as_deref() {
+            Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+            _ => 0,
+        };
+        for frame in &input.frames {
+            if frame.as_slice() == b"cancel" {
+                session::close("client cancel")?;
+                return Ok(());
+            }
+            count += 1;
+            let mut out = format!("echo#{count}:").into_bytes();
+            out.extend_from_slice(frame);
+            session::send(&out)?; // opaque bytes out
         }
-        turns += 1;
-        s.send(format!("event: turn {turns}\n").as_bytes())?;  // opaque bytes out
+        session::checkpoint(&count.to_le_bytes())?; // survives the next re-entry
+        Ok(())
     }
-    s.checkpoint(&turns.to_le_bytes())?;             // survives the next re-entry
-    Ok(())
 }
+
+export!(Component);
 ```
 
-Raw `wit-bindgen` guests export `boatramp:handlers/session-handler` and import
-`boatramp:handlers/session` directly — see `examples/handlers/session-echo` for a
-complete, dependency-free example (it backs the live capability gate).
+Exporting `session-handler` makes the component require the host's `session`
+feature: `boatramp function build` / `deploy` derive that `requires` token from the
+export (see the [function manifest reference](../reference/function-manifest.md)).
 
 Because delivery is **at-least-once**, a re-entry may run again after a trap or a
 reconnect — so make `handle` **idempotent with respect to its own effects** (gate them

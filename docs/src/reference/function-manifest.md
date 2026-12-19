@@ -17,13 +17,14 @@ skipped, and unknown fields are ignored.
 | `triggers` | list\<object\> | What reaches an entry: `{"on":"http","route":"METHOD /path"}` (or `"/path"`), `{"on":"cron","schedule":…}`, `{"on":"queue","channel":…}`, `{"on":"invoke","name":…}`, `{"on":"blob","source":…}`. |
 | `streaming` | bool | The entry's HTTP routes stream their response. Activation warns when such a route is not configured `streaming = true`. |
 | `subgraph` | bool | The component is a GraphQL federation subgraph (auto-registered on first deploy). |
-| `name`, `authorize`, `handler` | — | Descriptive. `handler` is the SDK's record of a `#[handler]` (function path, source file and line, route, methods, caller rule) used by `boatramp function build` and `boatramp function routes`. |
+| `name`, `authorize`, `handler` | — | Descriptive. `handler` is the SDK's record of a `#[handler]` (`fn` = `<crate module path>::<fn>`, source `file` and `line`, `route`, `methods`, `caller` rule; `"http": true` and no route for an `#[http]` single-function handler) used by `boatramp function build` and `boatramp function routes`. |
+| `policy` | string | Ignored by the host. `register_policy!` records the registered policy (`module::NAME`); `boatramp function build` fails if a declared policy's registration was not linked, or if more than one policy is registered. |
 | `derived` | bool | Marks the line the build tool appended (see below). |
 
 Example, as the SDK writes it for one handler:
 
 ```json
-{"name":"orders::pay","triggers":[{"on":"http","route":"POST /orders/:id/pay"}],"authorize":"role(staff)","handler":{"fn":"orders::pay","file":"src/lib.rs","line":145,"route":"/orders/:id/pay","methods":["POST"],"caller":"required"}}
+{"authorize":"role(staff)","handler":{"caller":"required","file":"src/lib.rs","fn":"boatramp_example_orders::pay","line":148,"methods":["POST"],"route":"/orders/:id/pay"},"name":"boatramp_example_orders::pay","triggers":[{"on":"http","route":"POST /orders/:id/pay"}]}
 ```
 
 ## How `requires` is derived

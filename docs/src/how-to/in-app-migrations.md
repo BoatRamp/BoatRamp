@@ -85,9 +85,8 @@ fn reason(e: &MigrateError) -> String {
 }
 ```
 
-> The `compat::migrate` module in the authoring kit (its off-by-default `migrate`
-> feature) wraps this so a migration function calls `migrate::exec(ddl)` /
-> `migrate::query(sql)` ergonomically.
+> The [handler SDK](./author-with-the-sdk.md) does not wrap `migrate-ddl`; a migration
+> step imports it directly, as above (the full guest is `examples/handlers/migrate-fn`).
 
 Four properties of a function step are load-bearing — know them before you write one:
 

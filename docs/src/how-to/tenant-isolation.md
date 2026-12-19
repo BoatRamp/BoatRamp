@@ -249,7 +249,7 @@ function (which hides *what* is broad behind a `function:` indirection), declare
 reaches `all`:
 
 1. **The site owner** opts the site in:
-   [`SiteConfig.handlers.allow_ceiling_exceptions = true`](../reference/siteconfig.md#handlersallow_ceiling_exceptions).
+   [`SiteConfig.handlers.allow_ceiling_exceptions = true`](../reference/siteconfig.md#handlers).
    Default `false`; while `false`, every route's exception token is inert. A site left at the default
    is provably exception-free without scanning its routes.
 2. **The deployer** marks the specific route with `exceed_site_ceiling: true` on its `scoped` tenancy:

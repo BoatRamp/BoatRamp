@@ -19,7 +19,9 @@ the backend as soon as the pipeline resolves it.
 4. **Path normalization.** Clean URLs, the trailing-slash policy, and dot-segment
    collapsing (traversal-safe).
 5. **Route.** Redirects, then handlers, then rewrites / SPA fallback /
-   reverse-proxy. A redirect or rewrite may carry a `when` condition evaluated
+   reverse-proxy. Handlers are matched on the **raw** request path, and a path
+   with a `.` / `..` segment (including `%2e`) or a backslash is refused `400`
+   before any guest runs. A redirect or rewrite may carry a `when` condition evaluated
    against the request (language, cookies, headers, file existence), which
    contributes to the response `Vary`.
 6. **Resolve.** Map the path to a manifest entry — a directory index, or a custom
@@ -57,8 +59,11 @@ static content, a small sub-pipeline runs around the component, in this order:
 The order encodes precedence you would otherwise have to reason about per
 request. Access control runs before any content work, so a blocked request never
 touches the manifest. Redirects run before handlers, so a moved path does not
-invoke code. Path normalization runs before routing, so route patterns match a
-canonical path and cannot be bypassed with `..` or a double slash.
+invoke code. Path normalization runs before redirects, rewrites and static
+resolution, so those patterns match a canonical path and cannot be bypassed with
+`..` or a double slash. Handler routes never see a normalized alias at all: a
+non-canonical path is refused before matching, so the path a handler was
+authorized for is the path it receives.
 
 ## The routing core is pure and shared
 

@@ -118,6 +118,13 @@ Two arguments run **before** your handler body:
   `role(<name>)` (from the `role` / `roles` claim). **Any other criterion is
   denied.**
 
+A role is honoured only from an issuer the policy can trust. With `verify_caller`
+trusting a single issuer, `role(x)` works as written. Under multi-issuer trust it
+is denied unless you name the issuers roles come from, with
+`DefaultPolicy::new().role_issuers(&[…])` in Rust or
+`new DefaultPolicy({ roleIssuers: […] })` in TypeScript. See
+[Reading the caller in the handler](./visitor-access.md#reading-the-caller-in-the-handler).
+
 Inside a handler, `ctx.can("role(staff)")` asks the same policy. To use your own
 rules, implement `Policy` and register it once with
 `boatramp_sdk::register_policy!` in the component's own crate; it must deny what it
@@ -204,9 +211,10 @@ boatramp function build
 ```
 
 ```text
-built target/wasm32-wasip2/release/orders.wasm
+built target/wasm32-wasip2/release/boatramp_example_orders.wasm
   handlers: 7 registered (all declared handlers present)
   requires: orm-own-pref, orm-subquery, streaming
+  deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/boatramp_example_orders.wasm
 ```
 
 Besides compiling, `function build` does two things:
@@ -230,15 +238,18 @@ boatramp function routes
 ```
 
 ```text
-component: target/wasm32-wasip2/release/orders.wasm
-  ROUTE               METHODS  HANDLER                     CALLER    AUTHORIZE    STREAM  REGISTERED
-  /orders             POST     orders::create  src/lib.rs:98   required  -            -       ✓
-  /orders             GET      orders::list  src/lib.rs:76     optional  -            -       ✓
-  /orders/:id/events  GET      orders::events  src/lib.rs:159  optional  -            stream  ✓
-  /orders/:id/pay     POST     orders::pay  src/lib.rs:145     required  role(staff)  -       ✓
-✓ every declared handler is registered (4/4)
-requires (derived): orm-subquery, streaming
-requires (stamped): orm-subquery, streaming
+component: target/wasm32-wasip2/release/boatramp_example_orders.wasm
+  ROUTE               METHODS  HANDLER                                            CALLER    AUTHORIZE    STREAM  REGISTERED
+  /orders             POST     boatramp_example_orders::create  src/lib.rs:101    required  -            -       ✓
+  /orders             GET      boatramp_example_orders::list  src/lib.rs:76       optional  -            -       ✓
+  /orders/:id         GET      boatramp_example_orders::get  src/lib.rs:121       optional  -            -       ✓
+  /orders/:id/events  GET      boatramp_example_orders::events  src/lib.rs:162    optional  -            stream  ✓
+  /orders/:id/lines   POST     boatramp_example_orders::add_line  src/lib.rs:134  optional  -            -       ✓
+  /orders/:id/pay     POST     boatramp_example_orders::pay  src/lib.rs:148       required  role(staff)  -       ✓
+  /settings           GET      boatramp_example_orders::settings  src/lib.rs:183  optional  -            -       ✓
+✓ every declared handler is registered (7/7)
+requires (derived): orm-own-pref, orm-subquery, streaming
+requires (stamped): orm-own-pref, orm-subquery, streaming
 ```
 
 The table is for review, not enforcement: what is enforced is the SDK's dispatch,
@@ -267,10 +278,20 @@ test those on a node.
 ```rust
 #[test]
 fn staff_only() {
-    use boatramp_sdk::{Request, caller::VERIFIED_CLAIMS_HEADER, testing::call};
+    use boatramp_sdk::caller::{VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER};
+    use boatramp_sdk::{Request, testing::call};
     let user = r#"{"sub":"u1","role":"user"}"#;
     let r = call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user));
     assert_eq!(r.status(), 403);
+    // A staff caller passes only under single-issuer trust, which the host signals beside
+    // the claims (it reaches the handler, which then needs the host: 500 off-host).
+    let staff = r#"{"sub":"u2","role":"staff"}"#;
+    let r = call(
+        Request::new("POST", "/orders/1/pay")
+            .with_header(VERIFIED_CLAIMS_HEADER, staff)
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single"),
+    );
+    assert_eq!(r.status(), 500);
 }
 ```
 

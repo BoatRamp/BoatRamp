@@ -140,8 +140,9 @@ route pattern falls through to rewrites, then static content.
 A handler normally returns a complete, buffered response. To instead hold one response
 **open** and write its body incrementally — a `text/event-stream` a browser `EventSource`
 consumes, chunked output, or an LLM token stream — mark the route **streaming**. With the
-shim that is a `#[handler(stream)]` body; it emits `"streaming": true` on the route in the
-manifest. The guest sets the response head (e.g. `Content-Type: text/event-stream`) and then
+[SDK](./author-with-the-sdk.md#stream-a-response) that is a
+`#[handler(route = "…", stream)]` body (TypeScript: `handler({ route, stream: true }, …)`), and the route
+carries `"streaming": true` in the component's manifest. The guest sets the response head (e.g. `Content-Type: text/event-stream`) and then
 writes body frames over the life of the call; the edge flushes each frame to the client
 promptly.
 

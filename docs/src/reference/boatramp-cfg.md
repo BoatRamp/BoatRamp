@@ -43,7 +43,7 @@ Top-level sections, all optional:
 | `auth_root_private_key` | `"<alg>:<hex>"` | — | Root signing key: this node verifies **and** mints tokens. Env `BOATRAMP_AUTH_ROOT_PRIVATE_KEY`. |
 | `auth_root_public_key` | `"<alg>:<hex>"` | — | Root verify key: this node verifies only, cannot mint. Env `BOATRAMP_AUTH_ROOT_PUBLIC_KEY`. |
 | `bootstrap_secret` | string | — | Single-use secret enabling `token bootstrap`. Prefer the env var / flag so it is not written to disk. Env `BOATRAMP_BOOTSTRAP_SECRET`. |
-| `signer` | signer enum | — | External signer (KMS/HSM/Vault) in place of an in-process key. See [below](#serve-signer). |
+| `signer` | signer enum | — | External signer (KMS/HSM/Vault) in place of an in-process key. See [below](#servesigner). |
 | `max_upload_bytes` | integer | unlimited | Reject blob uploads larger than this. |
 | `default_site` | string | — | Site served for a `Host` matching no domain, instead of `404`. |
 | `protect_previews` | bool | `false` | Require a control-plane token to view `/_deploy` previews. |
@@ -53,15 +53,15 @@ Top-level sections, all optional:
 | `pop_origin` | string | — | The fleet's canonical public origin (e.g. `https://cp.example.com`) a per-request proof-of-possession must bind (`aud`). Required for holder-bound (`cnf`/PoP) tokens; compared against the proof, never a `Host`/`X-Forwarded-*` header. Env `BOATRAMP_POP_ORIGIN`. See [PoP-bind a token](../how-to/pop-tokens.md). |
 | `blob_notify_tier` | `dry-run` \| `provision` \| `verify-only` \| `refuse` | — | Cloud blob-change notification provisioning tier for `blob` triggers on a cloud object store (S3→SQS / GCS→Pub/Sub / Azure→Event Grid). Absent ⇒ no provisioning (blob triggers work only on a self-watching backend like `fs`). See [Cloud blob triggers](../how-to/functions.md#cloud-blob-triggers-auto-provisioning). |
 | `blob_notify_account_id` | string | — | Scopes the provisioned notification pipeline: the **AWS account id** (S3 queue policy) or **GCP project id** (GCS topic + notificationConfig). Unused by Azure (the queue shares the account's shared-key auth). |
-| `s3_credential` | table | — | Node-level base S3 credential sourced from the sealed `[secrets]` store (shared by the S3 blob backend and the AWS ingress minter). See [`serve.s3_credential`](#serves3_credential). |
+| `s3_credential` | table | — | Node-level base S3 credential sourced from the sealed `[secrets]` store (shared by the S3 blob backend and the AWS ingress minter). See [`serve.s3_credential`](#serves3_credential-v061). |
 | `resumable_export_dir` | path | — | Node-local base directory for **resumable** project export/import (`POST /api/project-export?resumable=<dir>`). A resumable export writes a member-object directory `<resumable_export_dir>/<dir>` (each member `.part`-then-rename, SHA-verified) so a dropped export/import resumes instead of restarting; the `<dir>` is confined to this base (an absolute/`..`-escaping name is refused). Absent ⇒ resumable export/import is unavailable (`?resumable=` is refused). |
-| `blob_fallback` | table | — | A read-only secondary blob backend for a zero-downtime backend switch. See [`serve.blob_fallback`](#serveblob_fallback). |
-| `s3_ingress_addr` | socket address | — | Bind for the dedicated S3-upload ingress listener; see [S3 upload ingress](#serves3-upload-ingress). |
-| `s3_ingress_secret_file` | path | — | On-node HKDF root for the local S3 ingress face; see [S3 upload ingress](#serves3-upload-ingress). |
-| `s3_ingress_public_url` | string | — | Public base URL a minted upload credential embeds; see [S3 upload ingress](#serves3-upload-ingress). |
-| `s3_ingress_mint_max_ttl_secs` | int | `3600` | Operator ceiling on a minted upload credential's TTL; see [S3 upload ingress](#serves3-upload-ingress). |
-| `s3_ingress_mint_max_bytes` | int | — | Operator ceiling on a minted credential's object-size cap; see [S3 upload ingress](#serves3-upload-ingress). |
-| `s3_ingress_cloud` | table | — | Cloud-brokering identity for the ingress minter (upload direct to a cloud store). See [`serve.s3_ingress_cloud`](#serves3_ingress_cloud). |
+| `blob_fallback` | table | — | A read-only secondary blob backend for a zero-downtime backend switch. See [`serve.blob_fallback`](#serveblob_fallback-v062). |
+| `s3_ingress_addr` | socket address | — | Bind for the dedicated S3-upload ingress listener; see [S3 upload ingress](#serves3-upload-ingress-v059). |
+| `s3_ingress_secret_file` | path | — | On-node HKDF root for the local S3 ingress face; see [S3 upload ingress](#serves3-upload-ingress-v059). |
+| `s3_ingress_public_url` | string | — | Public base URL a minted upload credential embeds; see [S3 upload ingress](#serves3-upload-ingress-v059). |
+| `s3_ingress_mint_max_ttl_secs` | int | `3600` | Operator ceiling on a minted upload credential's TTL; see [S3 upload ingress](#serves3-upload-ingress-v059). |
+| `s3_ingress_mint_max_bytes` | int | — | Operator ceiling on a minted credential's object-size cap; see [S3 upload ingress](#serves3-upload-ingress-v059). |
+| `s3_ingress_cloud` | table | — | Cloud-brokering identity for the ingress minter (upload direct to a cloud store). See [`serve.s3_ingress_cloud`](#serves3_ingress_cloud-v059). |
 | `s3_ingress_containers` | list | `[]` | Per-container policy for the **local** S3-ingress face (CORS allow-list + size/concurrency/GC caps), keyed by `(project, site, container)`. Empty ⇒ same-origin-only CORS + global default caps. See [`serve.s3_ingress_containers`](#serves3_ingress_containers). |
 | `blob_backends` | map | — | Per-project blob object-store backends (`[serve.blob_backends.<project>]`). See [`serve.blob_backends`](#serveblob_backends). |
 | `console` | table | — | The embedded web management console's static baseline (`console` feature). See [`serve.console`](#serveconsole). |
@@ -245,7 +245,7 @@ A **node-level base S3 credential** sourced from the sealed [`secrets`](#secrets
 store instead of the ambient `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env
 chain. One source feeds **both** consumers — the S3 blob object backend
 (`--blobs s3`) and the AWS blob-upload cloud minter
-([`serve.s3_ingress_cloud`](#serves3_ingress_cloud)) — because it is the same
+([`serve.s3_ingress_cloud`](#serves3_ingress_cloud-v059)) — because it is the same
 bucket key. Absent ⇒ the ambient AWS env chain (unchanged, non-breaking).
 
 | Field | Type | Description |
@@ -298,7 +298,7 @@ selector plus the matching per-backend option fields — plus its own optional
 | `s3_endpoint` | string | — | S3 endpoint URL (a MinIO/R2/Tigris endpoint) for the secondary. |
 | `s3_region` | string | — | S3 region for the secondary. |
 | `s3_path_style` | bool | `false` | Path-style addressing (MinIO) for the secondary. |
-| `s3_credential` | table | — | The secondary's own sealed base S3 credential ([`serve.s3_credential`](#serves3_credential) shape). Absent ⇒ the ambient AWS env chain. |
+| `s3_credential` | table | — | The secondary's own sealed base S3 credential ([`serve.s3_credential`](#serves3_credential-v061) shape). Absent ⇒ the ambient AWS env chain. |
 | `gcs_bucket` | string | — | GCS bucket (secondary `blobs = gcs`). |
 | `gcs_endpoint` | string | — | GCS endpoint URL (a `fake-gcs-server` emulator) for the secondary. |
 | `gcs_anonymous` | bool | `false` | Skip GCS credential resolution (anonymous — the emulator) for the secondary. |
@@ -358,7 +358,7 @@ serve: (
 ```
 
 When the node's blob backend is a **cloud** object store, add
-[`serve.s3_ingress_cloud`](#serves3_ingress_cloud) so the mint brokers a native,
+[`serve.s3_ingress_cloud`](#serves3_ingress_cloud-v059) so the mint brokers a native,
 scoped, short-lived cloud credential and the client uploads **directly** to the
 real store (bytes never transit the node) instead of the local face.
 
@@ -458,7 +458,7 @@ shape as the `[serve]` primary plus its own sealed credential. Env parity:
 | `s3_endpoint` | string | — | S3 endpoint URL (a MinIO/R2/Tigris endpoint) for this project's backend. |
 | `s3_region` | string | — | S3 region for this project's backend. |
 | `s3_path_style` | bool | `false` | Path-style S3 addressing (MinIO) for this project's backend. |
-| `s3_credential` | table | — | This project's own sealed base S3 credential ([`serve.s3_credential`](#serves3_credential) shape), resolved under THIS project's sealed `[secrets]` store. The `secret_access_key` is a `boatramp:`/`env:` **reference**, never the raw secret. Absent ⇒ the ambient AWS env chain. |
+| `s3_credential` | table | — | This project's own sealed base S3 credential ([`serve.s3_credential`](#serves3_credential-v061) shape), resolved under THIS project's sealed `[secrets]` store. The `secret_access_key` is a `boatramp:`/`env:` **reference**, never the raw secret. Absent ⇒ the ambient AWS env chain. |
 
 ```ron
 serve: ( blob_backends: {
@@ -767,7 +767,7 @@ posture with `boatramp security explain`.
 | `profile` | string | `multi-tenant` | `multi-tenant` (strict), `single-tenant` (one trusted operator), `dev` (loopback-loose), or a name from `profiles`. |
 | `overrides` | knob table | — | Individual knobs; a knob is the source of truth, a profile is sugar. |
 | `profiles` | map | — | Custom named profiles, each a set of overrides over the strict baseline. |
-| `projects` | map | — | Per-project overrides of the four tenancy/capability sub-knobs — see [Per-project posture](#securityprojects). |
+| `projects` | map | — | Per-project overrides of the four tenancy/capability sub-knobs — see [Per-project posture](#securityprojects-per-project-posture-v047). |
 
 Override knobs (byte caps: `0` = unlimited):
 

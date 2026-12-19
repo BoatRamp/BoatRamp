@@ -100,7 +100,8 @@ rejected at activation — not at request time. See
 
 Caller verification is per route, not per site: a handler's
 [`verify_caller`](./routing.md#handlers) makes the host verify the request's bearer
-before the guest runs and pass the verified claims in `x-boatramp-verified-claims`
+before the guest runs and pass the verified claims in `x-boatramp-verified-claims`,
+beside the host's issuer-trust verdict in `x-boatramp-verified-issuer-trust`
 (see [Verify the caller of a handler](../how-to/visitor-access.md#verify-the-caller-of-a-handler-verify_caller)).
 
 ### `handlers.cache`

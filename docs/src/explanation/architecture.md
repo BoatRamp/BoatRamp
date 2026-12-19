@@ -43,7 +43,9 @@ One ordered pipeline, each stage driven by config:
 3. **Access control** — WAF → IP rules → rate limit → basic auth.
 4. **Path normalization** — clean URLs, trailing-slash policy, dot-segment
    collapsing (traversal-safe).
-5. **Redirects**, then **handlers**, then **rewrites / SPA / reverse-proxy**.
+5. **Redirects**, then **handlers** (matched on the raw path; a non-canonical
+   path — a `.`/`..` segment or a backslash — is refused `400` before any guest
+   runs), then **rewrites / SPA / reverse-proxy**.
 6. **Resolve** to a manifest entry (directory index, custom error documents).
 7. **HTTP correctness** — conditional `304`, `Range`/`206`, ETag, headers,
    `Cache-Control`, compression negotiation.

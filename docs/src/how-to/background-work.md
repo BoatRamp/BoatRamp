@@ -160,7 +160,9 @@ is never run for a publishing webhook.) For the signature scheme, see
 ## Declare a cron
 
 A cron invokes an existing route on a schedule, using a standard five-field cron
-expression. The route runs as if a request arrived for it:
+expression. The route runs as if a request arrived for it. It must be a canonical
+path: `sync` refuses a cron `route` with a `.` or `..` segment (including `%2e`) or a
+backslash, and the scheduler never fires one:
 
 ```ron
 routing: (
@@ -331,8 +333,9 @@ The host invokes the `stream-authorizer` function with the connection's request 
 `token_claims` is set, the host-verified principal as the `x-boatramp-stream-principal` header). The
 host is the **sole writer** of that header: a copy sent by a client or another guest — on a site
 route, `POST /api/functions/<name>/invoke`, or an in-process `invoke` — is stripped before any guest
-sees it, so the authorizer can trust it whenever it is present (the same holds for
-`x-boatramp-verified-claims` and `x-boatramp-trigger`). The
+sees it, so the authorizer can trust it whenever it is present (the same holds for every
+host-authority header: `x-boatramp-verified-claims`, `x-boatramp-verified-issuer-trust`,
+`x-boatramp-trigger` and `x-boatramp-egress-depth`). The
 function returns the topic set to grant (`["shared/abc/events"]` or `{"topics": […]}`) or a non-2xx to
 refuse. The returned topics are **confined to the declared `topics` templates** — a guest chooses
 *which* declared scopes, never a new topic namespace.
@@ -357,7 +360,7 @@ one connection out. Omit it for **unlimited** (the default — existing deploys 
 | Use | Primitive | Guest code per connection? |
 | --- | --- | --- |
 | Fan a topic out to many subscribers (presence, notifications, dashboards) | **`stream`** (this section) | No — host-only pub/sub |
-| One request, one long response body the handler writes incrementally (token streaming, a progress feed from a single call) | a **streaming handler** (`streaming: true` + a `#[handler(stream)]` body — see [Deploy a handler](./deploy-handler.md)) | Yes — one `handle` call holds the body open |
+| One request, one long response body the handler writes incrementally (token streaming, a progress feed from a single call) | a **streaming handler** (`streaming: true` + an SDK `#[handler(route = "…", stream)]` body — see [Stream a response](./author-with-the-sdk.md#stream-a-response)) | Yes — one `handle` call holds the body open |
 | A resumable, bidirectional channel that runs *your* code per inbound frame (agent UIs, chat with tool calls) | **`session`** (see [Build a duplex agent session](./sessions.md)) | Yes — re-entered per frame |
 
 [SSE]: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events

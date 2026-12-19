@@ -31,7 +31,7 @@ space. The whole rollout is online.
 ## 1. Attach the old backend as a read-through fallback
 
 Point `[serve]` at the **new** backend as usual, and add a
-[`[serve.blob_fallback]`](../reference/boatramp-cfg.md#serveblob_fallback) block
+[`[serve.blob_fallback]`](../reference/boatramp-cfg.md#serveblob_fallback-v062) block
 describing the **old** one. It takes the same backend-descriptor shape as the
 primary — a `blobs` selector plus the matching per-backend option fields.
 
@@ -172,7 +172,7 @@ downtime** and **no shell access** to the machine.
 
 **1. Point the primary at Tigris, keep fs as the fallback.** The base S3
 credential comes from the sealed
-[`[serve.s3_credential]`](../reference/boatramp-cfg.md#serves3_credential) store
+[`[serve.s3_credential]`](../reference/boatramp-cfg.md#serves3_credential-v061) store
 (seal it once with `boatramp secrets set`), so no secret is in the file:
 
 ```ron
@@ -228,7 +228,7 @@ the fallback first.)
 
 ## See also
 
-- [`serve.blob_fallback` schema](../reference/boatramp-cfg.md#serveblob_fallback)
-- [`serve.s3_credential` (sealed base credential)](../reference/boatramp-cfg.md#serves3_credential)
+- [`serve.blob_fallback` schema](../reference/boatramp-cfg.md#serveblob_fallback-v062)
+- [`serve.s3_credential` (sealed base credential)](../reference/boatramp-cfg.md#serves3_credential-v061)
 - [`boatramp blob` CLI](../reference/cli.md#boatramp-blob)
 - [Garbage-collect & verify integrity](./prune-scrub.md)

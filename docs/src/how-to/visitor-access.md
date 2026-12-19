@@ -128,10 +128,14 @@ What the host then does for every request to that route:
 | A token that fails verification (signature, `iss`, `exp`/`nbf`, optional `aud`) | `401`, the guest does not run |
 | A valid token | the guest runs with the token's claims in `x-boatramp-verified-claims` (compact JSON, e.g. `{"sub":"u42","tid":"acme","role":"staff",…}`) |
 
-The `x-boatramp-verified-claims` header is **written only by the host**. A copy a
-client sends is removed before any handler runs — for every route, whether or not
-it declares `verify_caller` — and so is one a guest passes to another function
-through `invoke`. A handler can therefore trust the header whenever it is present.
+The `x-boatramp-verified-claims` header, and the
+`x-boatramp-verified-issuer-trust` header described below, are **written only by
+the host**. A copy a client sends is removed before any handler runs, for every
+route whether or not it declares `verify_caller`. The same goes for a copy a guest
+passes to another function through `invoke`. A handler can therefore trust both
+headers whenever they are present. The host strips every reserved `x-boatramp-*`
+host-authority header the same way: verified-claims, verified-issuer-trust,
+stream-principal, trigger and egress-depth.
 
 Without `verify_caller` nothing changes: the guest receives the raw
 `Authorization` header and verifies it itself, if it wants to. Verification needs a
@@ -163,7 +167,9 @@ host sets `x-boatramp-verified-issuer-trust`: `single` when the route's
 several (an allow-list of more than one, or a suffix family) — any of which could
 mint `"role": "staff"`. The SDKs' default policy honours `role(x)` only under
 `single`. Under multi-issuer trust, name the issuers your roles come from, and
-`role(x)` then matches only a token whose verified `iss` is one of them:
+`role(x)` then matches only a token whose verified `iss` is one of them. Once set,
+`role_issuers` applies under `single` trust too, and a principal with no `iss`
+never matches:
 
 ```rust
 static POLICY: DefaultPolicy = DefaultPolicy::new().role_issuers(&["https://idp.example.com"]);
@@ -206,6 +212,8 @@ one from a host predating this, or a producer stamp with no presented bearer —
 is treated as `multi`. For a persona in a seal from an older host (durable
 contexts live up to 48 hours), the host also decides: it keeps the persona only
 while every component of the project that seals personas trusts a single issuer,
-and drops it otherwise — for every reader, SDK or not. Only the `x-boatramp-verified-claims` header is
-stripped from client requests, so read `x-boatramp-stream-principal` only in a
-function deployed as a stream authorizer.
+and drops it otherwise — for every reader, SDK or not.
+
+A client- or guest-supplied `x-boatramp-stream-principal` is stripped like every
+other host-authority header. The host sets the header only when it invokes a
+function as a stream authorizer, so outside that role it is never present.

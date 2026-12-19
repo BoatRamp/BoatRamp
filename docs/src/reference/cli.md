@@ -89,8 +89,8 @@ flags unique to each command:
 | [`scrub`](#boatramp-scrub) | Verify every stored blob still hashes to its key. |
 | [`cert-status`](#boatramp-cert-status) | Show cluster-managed certificate status. |
 | [`version`](#boatramp-version) | Report the boatramp version — this binary's, or a running daemon's. |
-| [`completions <shell>`](#boatramp-completions-man) | Print a shell-completion script. |
-| [`man`](#boatramp-completions-man) | Render the man page to stdout. |
+| [`completions <shell>`](#boatramp-completions--man) | Print a shell-completion script. |
+| [`man`](#boatramp-completions--man) | Render the man page to stdout. |
 | [`cloudflare`](#boatramp-cloudflare) | Deploy to Cloudflare Containers natively over the REST API (`cluster` feature). |
 | [`forward`](#boatramp-forward) | Forward a local port to an in-cluster service over the overlay fabric (`overlay` feature). |
 | [`expose`](#boatramp-expose) | Publish a local service INTO the cluster over the overlay fabric — the reverse of `forward` (`overlay` feature). |

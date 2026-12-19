@@ -146,9 +146,10 @@ export function httpCaller(req: HasHeaders): Caller | undefined {
 }
 
 /**
- * A stream authorizer's verified principal (`x-boatramp-stream-principal`). Only meaningful in a
- * component deployed as a stream authorizer: on the ordinary HTTP lane the host does not strip a
- * client-supplied copy of this header, so the dispatcher never reads it implicitly.
+ * A stream authorizer's verified principal (`x-boatramp-stream-principal`). The host is the sole
+ * writer of this header (a client- or guest-supplied copy is stripped on every lane) and sets it
+ * only when it invokes the component as a stream authorizer, so it is present only in that role;
+ * the dispatcher never reads it implicitly.
  */
 export function streamPrincipal(req: HasHeaders): Caller | undefined {
   const claims = claimsFrom(req.headers.get(STREAM_PRINCIPAL_HEADER));

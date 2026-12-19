@@ -22,7 +22,8 @@
 //! `#[handler(authorize = "<criterion>")]` (checked before the handler runs) and
 //! [`crate::Ctx::can`] evaluate a [`Policy`] over the verified caller. The built-in
 //! [`DefaultPolicy`] understands `public`, `authenticated`, and `role(<name>)` (read from the
-//! `role` claim — a string or an array of strings — or the claim a custom policy names). **Any
+//! `role` or `roles` claim — a string or an array of strings — or the claim a custom policy
+//! names). **Any
 //! other criterion is denied** (fail closed); a custom policy is registered with
 //! [`register_policy!`](crate::register_policy).
 //!
@@ -232,10 +233,10 @@ fn single_header<'a>(req: &'a Request, name: &'a str) -> Option<&'a [u8]> {
 
 /// A stream authorizer's verified principal (`x-boatramp-stream-principal`).
 ///
-/// **Trust it only when the stream lane invoked the component** (as a stream authorizer). The host
-/// does not (yet) strip a client- or guest-supplied copy of this header on the HTTP lane or on
-/// `invoke`, so a caller able to reach the authorizer function directly can forge it; it is never
-/// read implicitly, and an authorizer must not take side effects on it.
+/// The host is the sole writer of this header: a client- or guest-supplied copy is stripped on every
+/// lane (HTTP, `invoke`, the external invoke API), and the host sets it only when it invokes the
+/// component as a stream authorizer. So it is present only in that role; it is never read
+/// implicitly by the dispatcher.
 #[must_use]
 pub fn stream_principal(req: &Request) -> Option<Caller> {
     let mut values = req.header_all(STREAM_PRINCIPAL_HEADER);
