@@ -313,6 +313,9 @@ bump-version version:
     perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' packages/sdk/package.json packages/sdk/package-lock.json
     # The JS SDK examples link the in-repo package (`file:`); their lockfiles record its version.
     perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*-js/package-lock.json
+    # The Rust SDK examples (workspace-excluded, built with `--locked` in CI) lock the in-repo
+    # boatramp-sdk / boatramp-sdk-macros path deps by version too.
+    perl -0pi -e 's/(name = "boatramp-sdk(?:-macros)?"\nversion = ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*/Cargo.lock
     # Refresh the lockfiles' workspace-member versions.
     cargo update --workspace
     ( cd crates/boatramp-console && cargo update --workspace )
