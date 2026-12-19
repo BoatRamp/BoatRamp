@@ -85,8 +85,8 @@ fn wizer_bin_for(
 /// the `node_modules` of a package root in `roots` (the project, the resolved `@boatramp/sdk`) —
 /// each root is first narrowed to its nearest ancestor holding a `package.json` — never from any
 /// further ancestor (a `node_modules` planted in a shared parent such as `/tmp` must not be run).
-/// A candidate is also refused when it, or any directory above it, is writable by someone else
-/// (see [`path_is_trusted`]). `None` ⇒ the caller lets jco use its own default.
+/// A candidate is also refused unless it and every directory above it are owned by the current user
+/// or root and not writable by others (see [`path_is_trusted`]). `None` ⇒ the caller lets jco use its own default.
 #[cfg(unix)]
 fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
     let platform = match std::env::consts::ARCH {
@@ -125,9 +125,8 @@ fn find_npm_wizer(_roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
 }
 
 /// Whether nobody but the current user (or root) can have replaced `path` (an already-canonical
-/// path): neither the file nor any directory above it is group/other-writable unless it is owned by
-/// the current user, or is a sticky directory (like `/tmp`, where others may add entries but never
-/// replace ours).
+/// path): the file and EVERY directory above it are owned by the current user or root, and none is
+/// group/other-writable unless it is a sticky directory (see [`entry_is_trusted`]).
 #[cfg(unix)]
 fn path_is_trusted(path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -139,11 +138,16 @@ fn path_is_trusted(path: &std::path::Path) -> bool {
     })
 }
 
-/// One path entry of [`path_is_trusted`]: owned by `me`, or not group/other-writable, or a sticky
-/// directory.
+/// One path entry of [`path_is_trusted`]: it must be owned by `me` or root (any other owner can
+/// chmod / rename it — and the owner of a sticky directory can still replace any entry in it), and
+/// it may be group/other-writable ONLY as a sticky directory (like `/tmp`: others can add entries,
+/// never replace ours).
 #[cfg(unix)]
 fn entry_is_trusted(me: u32, owner: u32, mode: u32, is_dir: bool) -> bool {
-    owner == me || mode & 0o022 == 0 || (is_dir && mode & 0o1000 != 0)
+    let owner_ok = owner == me || owner == 0;
+    let writable_by_others = mode & 0o022 != 0;
+    let sticky_dir = is_dir && mode & 0o1000 != 0;
+    owner_ok && (!writable_by_others || sticky_dir)
 }
 
 /// Open `path` for writing as a NEW file, never following a symlink at it (`create_new` +
@@ -708,31 +712,49 @@ mod tests {
     #[test]
     fn foreign_writable_path_entries_are_refused() {
         use super::entry_is_trusted;
-        let (me, other) = (1000, 1001);
-        assert!(entry_is_trusted(me, me, 0o777, true), "own dir, any mode");
+        let (me, other, root) = (1000, 1001, 0);
+        // Ownership: only euid or root.
+        assert!(entry_is_trusted(me, me, 0o755, true), "euid-owned 0755 dir");
         assert!(
-            entry_is_trusted(me, other, 0o755, true),
-            "foreign but not writable"
+            entry_is_trusted(me, root, 0o755, true),
+            "root-owned 0755 dir"
         );
         assert!(
-            entry_is_trusted(me, 0, 0o1777, true),
-            "sticky shared dir (/tmp)"
+            entry_is_trusted(me, me, 0o755, false),
+            "euid-owned wizer file"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o777, true),
-            "foreign world-writable dir"
+            !entry_is_trusted(me, other, 0o755, true),
+            "foreign-owned 0755 dir"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o775, true),
-            "foreign group-writable dir"
+            !entry_is_trusted(me, other, 0o755, false),
+            "foreign-owned wizer file"
+        );
+        // Group/other-writable: only a sticky dir owned by euid or root.
+        assert!(
+            entry_is_trusted(me, root, 0o1777, true),
+            "root-owned 1777 (/tmp shape)"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o1777, false),
-            "sticky bit means nothing on a file"
+            entry_is_trusted(me, me, 0o1777, true),
+            "euid-owned sticky dir"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o757, false),
-            "foreign other-writable file"
+            !entry_is_trusted(me, other, 0o1777, true),
+            "foreign-owned sticky dir"
+        );
+        assert!(
+            !entry_is_trusted(me, me, 0o777, true),
+            "world-writable non-sticky dir, even own"
+        );
+        assert!(
+            !entry_is_trusted(me, root, 0o775, true),
+            "group-writable root dir"
+        );
+        assert!(
+            !entry_is_trusted(me, me, 0o1777, false),
+            "the sticky bit means nothing on a file"
         );
     }
 
