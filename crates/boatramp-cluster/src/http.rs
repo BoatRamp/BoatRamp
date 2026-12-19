@@ -413,6 +413,14 @@ impl StreamBus for HttpStreamBus {
 
 #[async_trait::async_trait]
 impl Forwarder for HttpForwarder {
+    async fn ensure_linearizable(&self) -> Result<crate::raft::LocalView, ForwardError> {
+        crate::raft::networked_ensure_linearizable(&self.raft).await
+    }
+
+    fn local_metrics(&self) -> Option<crate::raft::LocalMetricsRx> {
+        Some(self.raft.metrics())
+    }
+
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
         // Resolve the leader from the local Raft, then either commit locally
         // (we are the leader) or POST to the leader's endpoint.

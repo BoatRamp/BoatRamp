@@ -364,6 +364,14 @@ impl OverlayForwarder {
 
 #[async_trait::async_trait]
 impl Forwarder for OverlayForwarder {
+    async fn ensure_linearizable(&self) -> Result<crate::raft::LocalView, ForwardError> {
+        crate::raft::networked_ensure_linearizable(&self.raft).await
+    }
+
+    fn local_metrics(&self) -> Option<crate::raft::LocalMetricsRx> {
+        Some(self.raft.metrics())
+    }
+
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
         for _ in 0..10 {
             let leader = match self.raft.client_write(op.clone()).await {
