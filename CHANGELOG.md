@@ -7,6 +7,77 @@ versions.
 
 ## [Unreleased]
 
+### Breaking changes (public library crates and the guest WIT)
+
+These affect code that depends on the published crates. Nothing changes for an
+existing deployment's config, data or guests.
+
+- **`boatramp-core`:** `orm::OrmError` gains `DialectUnsupported` and `UnsafeMysqlUpsert`, and
+  `orm::Expr` gains `ExactValue` (a byte-exact comparison value). An exhaustive `match` on either
+  enum needs new arms. New module
+  `boatramp_core::host_headers`, which holds the reserved `x-boatramp-*` header names
+  (`RESERVED`, `is_reserved`).
+- **`boatramp-handlers`:** `HandlerError` is now `Clone`, which is additive.
+  `HandlerEngine::serve_admission` is now `async` and returns a `KeyedPermit` instead of a
+  semaphore. New `host_headers` module with `HostHeader`, `HostAssertions`, `seal` and
+  `strip_reserved`.
+- **`boatramp-cluster`:** `Forwarder::ensure_linearizable` now returns `LocalView`
+  (`Linearized` | `NeedsBarrier`) instead of `()`. There is also a new provided method,
+  `Forwarder::local_metrics`.
+- **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
+- **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
+  is append-only: already-deployed guests keep working, and a guest that imports it requires a
+  0.17-capable host.
+
+### Added
+
+- **Handler SDKs (P1): `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).**
+  - Handlers register themselves through `#[handler(route = "…")]` / `handler(…)`, and one component
+    can serve many routes with method dispatch.
+  - `caller = required` and `authorize = "role(x)"` checks run before the handler body.
+  - A typed, injection-safe `orm` builder and a `sql` module cover all three dialects.
+  - Server-sent events (SSE) and an off-host test harness are included.
+  - `boatramp function build` runs the SDK pipeline. It checks that every handler is registered,
+    derives the component's `requires` from what the code actually uses and stamps it into the
+    component. Both deploy paths (site route and top-level function) refuse a component whose
+    `requires` the host lacks, and so do rollback and alias.
+  - The Rust and TypeScript builders produce the same query arena, and the host's real compiler
+    turns it into golden SQL for SQLite, Postgres and MySQL. That chain is gated.
+  - Examples: `sql-counter`, `sql-named`, `orders` and their `-js` twins. See *Write handlers with the
+    SDK*.
+- **Roles are issuer-bound.** With `verify_caller`, the host now sends the verified issuer-trust
+  verdict alongside the verified claims, in the new reserved header
+  `x-boatramp-verified-issuer-trust`.
+  - A bare `role(x)` is honoured only under single-issuer trust.
+  - With multi-issuer trust, the app must name the issuers it accepts roles from
+    (`role_issuers`).
+  - Async-lane personas carry their sealed issuer, which guests read with
+    `tenancy.current-principal-issuer()`.
+- **`[serve.control_listen]`: the whole control surface on its own listener.** Set it and `/api`,
+  the console and `/mcp` are served only on a dedicated TCP address (for example a mesh IP) or a
+  local unix socket.
+  - The public listener answers those paths with a terminal `404` that never reaches host routing.
+  - The control listener binds fail-closed before any background work starts, and it is
+    supervised and drained together with the public listener.
+  - A unix socket is held to strict ownership and mode checks on every directory of its path. The
+    checks are aware of user namespaces and of macOS ACLs.
+  - Default (unset): unchanged, with everything merged on `addr`.
+- **`[serve.s3_ingress_containers]`: per-container policy for the local S3-ingress face.** Each
+  `(project, site, container)` entry sets a CORS allow-list and the `max_object_bytes`,
+  `max_concurrent_uploads` and `staging_gc_ttl_secs` caps.
+  - This is the operator config path that was previously missing: cross-origin browser `PUT`s to
+    the local face were always blocked.
+  - A `*` origin and duplicate entries are refused at load time.
+  - Empty (the default): unchanged.
+- **The SDKs report a MySQL engine refusal as its own error kind:** Rust `SqlError::Unsupported`,
+  TypeScript `SqlError` with kind `"unsupported"`. Two `orm` queries are refused on MySQL, and the
+  message names the fix:
+  - `returning(…)`;
+  - a tenant-scoped upsert the host cannot prove single-tenant.
+
+  The host still sends these through the existing WIT `syntax` variant (the WIT is append-only),
+  and a host-side golden test pins the message shape.
+
 ### Security
 
 - **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
@@ -53,7 +124,45 @@ versions.
   otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
   columns, and the upsert check logs a warning when it finds a `CHAR` tenant column.
 
+- **`x-boatramp-verified-issuer-trust` is a reserved host-authority header.** It goes through the
+  same sole-writer seal as the verified claims, so a client- or guest-forged `single` never reaches
+  a guest. A forged `single` would otherwise grant a bare SDK `role(x)`.
+- **Non-canonical paths never reach a guest.**
+  - Handler routes, the internal invoke lane and cron routes refuse paths with dot segments or
+    backslashes before any guest code runs.
+  - Routing matches on the raw path with a linear matcher, so two routes can no longer silently tie.
+  - The manifest scan caps nesting depth, and an alias refusal leaks no route names.
+- **The split control surface keeps every host-authority property.** `/api/functions/<name>/invoke`
+  on the control listener still strips reserved headers and pins the nonce-verified egress depth,
+  and the engine seals every guest-bound request whichever listener it came in on.
+
 ### Fixed
+
+- **A consumer group could miss a message published right after it registered on another node
+  (cluster).**
+  - **Cause:** a publisher decided whether to retain a message for the topic's groups from its OWN
+    applied view, which can lag a registration just committed elsewhere. A stale "no groups" left
+    the message out of the group's log permanently.
+  - **Fix:** a "no groups" answer is now confirmed against a linearizable view before retention is
+    skipped. On the leader, or in-process, this is a read-index. On a follower behind the HTTP or
+    overlay mesh, it is a replicated barrier write the node waits to see applied. The barrier is an
+    ordinary `Put`, so mixed-version replicas apply it identically.
+  - **Cost:** topics that already have groups pay nothing extra. Plain work-queue publishes on a
+    networked follower pay about one replication round. Concurrent publishes share a barrier.
+- **Purge and retention-sweep delete sets on networked followers.** They now really wait for a
+  linearizable view. Before, the HTTP and overlay forwarders made that step a no-op.
+- **Serve-path cold compiles are single-flighted.**
+  - A burst of requests to a cold component used to run one compile per request on the async
+    workers, which could starve already-running guests into `504` timeouts.
+  - Now one compile per `(lane, component)` runs off the async workers, under a node-wide compile
+    cap.
+  - Deterministic failures are negative-cached for 5 seconds. Transient ones are never cached.
+  - The per-component gate maps are reaped, so they no longer grow with every deploy.
+- **`boatramp function build` for JS works when `$HOME` is read-only.** The wizer pre-initializer
+  inside ComponentizeJS aborted when it could not create its wasmtime cache. The cache now falls
+  back to `<project>/.boatramp/cache` when the default location is not writable.
+- **CI: the in-VM attic cache is a cache, not a dependency.** Every attic step sets
+  `fallback = true`, so an erroring cache builds from source instead of failing the job.
 
 - **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only
   `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for the MySQL dialect, so every ORM upsert or
