@@ -915,11 +915,7 @@ pub(super) async fn execute_function(
         }
     };
     let limits = function_limits(function.config.limits.as_ref());
-    // Pin the nonce-verified self-egress depth BEFORE the reserved-header strip (a guest's loopback
-    // self-call to `/api/functions/<name>/invoke` keeps its recursion depth).
-    let mut request = request;
-    inner.engine.stamp_self_egress_depth(&mut request);
-    let request = prepare_invoke_request(request);
+    let request = prepare_invoke_request(&inner.engine, request);
     let start = std::time::Instant::now();
     // One `serve_lane` call on the chosen lane (Sync/Async for invokes; Streaming handled for
     // exhaustiveness) — it returns the per-serve `ServeTiming` for the cold/instantiate_ms signal.
@@ -1018,9 +1014,7 @@ pub(crate) async fn execute_migration_function(
         }
     };
     let limits = function_limits(function.config.limits.as_ref());
-    let mut request = request;
-    inner.engine.stamp_self_egress_depth(&mut request);
-    let request = prepare_invoke_request(request);
+    let request = prepare_invoke_request(&inner.engine, request);
     let start = std::time::Instant::now();
     let result = inner
         .engine
@@ -1845,7 +1839,10 @@ pub(super) fn function_limits(
 /// headers + body. The public `/api/functions/<name>/invoke` path is dropped —
 /// the function sees a clean request, not the control-plane envelope.
 #[cfg(feature = "handlers")]
-fn prepare_invoke_request(mut request: Request) -> Request {
+fn prepare_invoke_request(
+    engine: &boatramp_handlers::HandlerEngine,
+    mut request: Request,
+) -> Request {
     // An internal function-to-function call has already built an absolute
     // `http://function.invoke/<path>` URI and wants its path preserved; only the
     // external control-plane path (a relative `/api/functions/.../invoke` URI)
@@ -1862,12 +1859,14 @@ fn prepare_invoke_request(mut request: Request) -> Request {
         .insert(header::HOST, HeaderValue::from_static(INVOKE_AUTHORITY));
     // The host is the SOLE writer of every host-authority header
     // ([`boatramp_handlers::host_headers::RESERVED`]: verified-claims, verified-issuer-trust,
-    // stream-principal, trigger, egress-depth): a caller/guest-supplied value on an invoke request must NEVER reach the function
-    // guest. The engine's guest-boundary `seal` is the authoritative strip for every lane; stripping
-    // here too (the same definition) keeps host-side invoke logic from observing a forgery. A value
-    // the HOST asserts (e.g. the stream authorizer's verified principal) rides the typed
-    // `HostAssertions` request extension, which this leaves untouched.
-    boatramp_handlers::host_headers::strip_reserved(request.headers_mut());
+    // stream-principal, trigger, egress-depth): a caller/guest-supplied value on an invoke request
+    // must NEVER reach the function guest. The engine's guest-boundary `seal` is the authoritative
+    // strip for every lane; stripping here too keeps host-side invoke logic from observing a forgery.
+    // THE one way host code strips (`strip_inbound_reserved`): it first PINS the nonce-verified
+    // self-egress depth, so a guest's loopback self-call to `/api/functions/<name>/invoke` keeps its
+    // recursion depth. A value the HOST asserts (e.g. the stream authorizer's verified principal)
+    // rides the typed `HostAssertions` request extension, which this leaves untouched.
+    engine.strip_inbound_reserved(&mut request);
     request
 }
 
@@ -4863,12 +4862,16 @@ mod blobstore_dimension0_tests {
 mod verify_caller_invoke_strip_tests {
     use super::*;
 
+    fn test_engine() -> boatramp_handlers::HandlerEngine {
+        boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 4).unwrap()
+    }
+
     const VC: &str = boatramp_handlers::host_headers::VERIFIED_CLAIMS;
 
     /// Every host-authority header (not just verified-claims) is stripped on BOTH invoke builders,
     /// in any case — a forged `x-boatramp-stream-principal` / `-trigger` / `-egress-depth` included.
-    #[test]
-    fn invoke_builders_strip_every_reserved_host_header() {
+    #[tokio::test]
+    async fn invoke_builders_strip_every_reserved_host_header() {
         // Hard-coded (NOT the implementation's `RESERVED`): shrinking the reserved set must go RED.
         for name in [
             "x-boatramp-verified-claims",
@@ -4885,7 +4888,7 @@ mod verify_caller_invoke_strip_tests {
                     .body(axum::body::Body::empty())
                     .unwrap();
                 assert!(
-                    prepare_invoke_request(request)
+                    prepare_invoke_request(&test_engine(), request)
                         .headers()
                         .get(name)
                         .is_none(),
@@ -4910,8 +4913,8 @@ mod verify_caller_invoke_strip_tests {
         println!("HOST-HEADER INVOKE-STRIP OK");
     }
 
-    #[test]
-    fn prepare_invoke_request_strips_a_client_supplied_verified_claims_header() {
+    #[tokio::test]
+    async fn prepare_invoke_request_strips_a_client_supplied_verified_claims_header() {
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/api/functions/f/invoke")
@@ -4919,7 +4922,7 @@ mod verify_caller_invoke_strip_tests {
             .header(header::AUTHORIZATION, "Bearer app-token")
             .body(axum::body::Body::empty())
             .unwrap();
-        let prepared = prepare_invoke_request(request);
+        let prepared = prepare_invoke_request(&test_engine(), request);
         assert!(
             prepared.headers().get(VC).is_none(),
             "a client-supplied verified-claims header must be stripped on the invoke path"

@@ -120,6 +120,7 @@ pub mod blob_upload_minter;
 pub mod console;
 mod content;
 mod control_api;
+mod control_surface;
 /// The node-side email delivery spool (best-effort + durable) backing the `email`
 /// guest capability.
 #[cfg(feature = "email")]

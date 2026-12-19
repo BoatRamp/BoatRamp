@@ -1536,8 +1536,9 @@ fn path_only(target: &str) -> &str {
     target.split('?').next().unwrap_or(target)
 }
 
-/// Paths served by an app-level route (which is matched *before* the host-routing
-/// fallback, so a site gateway never handles them). Kept in sync with the routes
+/// System paths served by an app-level route (which is matched *before* the host-routing
+/// fallback, so a site gateway never handles them) — the control surface (`/api`, `/mcp`, the
+/// console) is checked separately by the shared predicate in [`router_owns_path`]. Kept in sync with the routes
 /// registered in `routes.rs`; the splice fast-path defers all of these to the
 /// router. Conservative: covers the whole prefix even for exact routes like
 /// `/healthz` (a `/healthz/x` under a gateway would just take the normal path).
@@ -1545,40 +1546,25 @@ fn is_reserved_path(path: &str) -> bool {
     const RESERVED: &[&str] = &[
         "/healthz",
         "/readyz",
-        "/api/",
         "/_sites/",
         "/_deploy/",
         "/_webhooks/",
         "/.well-known/boatramp-",
-        "/mcp",
     ];
-    // Exact `/api` is a control-surface path too (a bare `GET /api` must reach the router /
-    // tombstone, never a host-routed gateway upstream).
-    path == "/api" || RESERVED.iter().any(|p| path.starts_with(p))
+    RESERVED.iter().any(|p| path.starts_with(p))
 }
 
 /// Whether the app router (not the splice fast-path) must handle `path` on `host`: a reserved
-/// control-plane/system route ([`is_reserved_path`]) or a path the live console mount would serve
-/// (the SAME `console::would_intercept` predicate the console middleware and the hot-path
-/// classifier use). `eff` is the live daemon config; `None` (no runtime wired) falls back to the
+/// system route ([`is_reserved_path`]) or the control surface (`/api`, `/mcp`, the live console
+/// mount — THE shared [`is_control_surface_path`](crate::control_surface::is_control_surface_path)
+/// the tombstone and the hot-path classifier use). `eff` is the live daemon config; `None` (no runtime wired) falls back to the
 /// reserved set alone.
-fn router_owns_path(
+pub(crate) fn router_owns_path(
     eff: Option<&boatramp_core::daemon_config::EffectiveConfig>,
     host: &str,
     path: &str,
 ) -> bool {
-    if is_reserved_path(path) {
-        return true;
-    }
-    #[cfg(feature = "console")]
-    if let Some(eff) = eff
-        && crate::console::would_intercept(eff, host, path)
-    {
-        return true;
-    }
-    #[cfg(not(feature = "console"))]
-    let _ = (eff, host);
-    false
+    is_reserved_path(path) || crate::control_surface::is_control_surface_path(eff, host, path)
 }
 
 #[cfg(test)]
@@ -1600,7 +1586,10 @@ mod tests {
             "/.well-known/boatramp-domain-verification/tok",
             "/mcp",
         ] {
-            assert!(is_reserved_path(p), "{p} should be reserved");
+            assert!(
+                router_owns_path(None, "gw.local", p),
+                "{p} should be reserved"
+            );
         }
         // A gateway/static path is not reserved.
         for p in [

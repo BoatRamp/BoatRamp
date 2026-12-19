@@ -1335,22 +1335,14 @@ async fn control_surface_tombstone(
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path();
-    #[allow(unused_mut)]
-    let mut control_path =
-        path == "/api" || path.starts_with("/api/") || path == "/mcp" || path.starts_with("/mcp/");
-    #[cfg(feature = "console")]
-    if !control_path {
-        let host = request
-            .headers()
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(crate::strip_port)
-            .unwrap_or("");
-        control_path = crate::console::would_intercept(&state.0.effective(), host, path);
-    }
-    #[cfg(not(feature = "console"))]
-    let _ = &state.0;
-    if control_path {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(crate::strip_port)
+        .unwrap_or("");
+    let eff = state.0.effective();
+    if crate::control_surface::is_control_surface_path(Some(&eff), host, path) {
         return (axum::http::StatusCode::NOT_FOUND, "not found\n").into_response();
     }
     next.run(request).await
@@ -1868,6 +1860,66 @@ mod control_listen_split_tests {
         // PUBLIC: keeps its own health + serving fallback.
         assert_eq!(status(&public, "/healthz").await, StatusCode::OK);
         assert_eq!(status(&public, "/readyz").await, StatusCode::OK);
+    }
+
+    /// The three places that must agree on what the control surface is — the public tombstone, the
+    /// `serve_by_host` hot-path classifier (`FastServe::eligible`) and the splice fast path
+    /// (`router_owns_path`) — all use THE one predicate (`control_surface::is_control_surface_path`).
+    /// Driven over the same live daemon config: every control path is tombstoned on the public
+    /// listener, never fast-served, and always deferred to the router; near-miss paths (`/apix`,
+    /// `/mcpx`) are none of those.
+    #[tokio::test]
+    async fn control_surface_call_sites_agree() {
+        let (public, _control, fast) = crate::router_with_fast_split(
+            deploy(),
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            opts_with_console(),
+            &tcp_target(),
+        );
+        let eff = fast.daemon.effective();
+        let get = |path: &str| {
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(axum::http::header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap()
+        };
+        #[allow(unused_mut)]
+        let mut control = vec!["/api", "/api/sites", "/mcp", "/mcp/x"];
+        #[cfg(feature = "console")]
+        control.extend([CONSOLE_PATH, "/_console/assets/app.js"]);
+        for path in control {
+            assert!(
+                crate::control_surface::is_control_surface_path(Some(&eff), "site.test", path),
+                "{path}"
+            );
+            assert!(
+                !fast.eligible(&get(path)),
+                "{path}: never fast-served as site content"
+            );
+            assert!(
+                crate::splice::router_owns_path(Some(&eff), "site.test", path),
+                "{path}: never spliced to a gateway upstream"
+            );
+            assert_eq!(
+                status(&public, path).await,
+                StatusCode::NOT_FOUND,
+                "{path}: tombstoned on the public listener"
+            );
+        }
+        for path in ["/apix", "/mcpx", "/index.html"] {
+            assert!(
+                !crate::control_surface::is_control_surface_path(Some(&eff), "site.test", path),
+                "{path}"
+            );
+            assert!(fast.eligible(&get(path)), "{path}: ordinary site content");
+            assert!(
+                !crate::splice::router_owns_path(Some(&eff), "site.test", path),
+                "{path}: not a router path"
+            );
+        }
     }
 
     /// (1): the WHOLE control surface — `/api`, `/mcp`, AND the console path — is REMOVED from the public
