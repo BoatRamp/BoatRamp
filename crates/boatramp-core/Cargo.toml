@@ -182,6 +182,10 @@ cedar-policy = { version = "4", optional = true }
 # domain_verify) needs its `js` backend to compile — it has no default RNG
 # source there. Other targets (native,
 # wasm32-wasi) are unaffected.
+# `path_trust`: `geteuid` + `statfs` (the procfs magic check for the user-namespace uid map).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["js"] }
 

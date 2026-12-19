@@ -85,8 +85,11 @@ fn wizer_bin_for(
 /// the `node_modules` of a package root in `roots` (the project, the resolved `@boatramp/sdk`) —
 /// each root is first narrowed to its nearest ancestor holding a `package.json` — never from any
 /// further ancestor (a `node_modules` planted in a shared parent such as `/tmp` must not be run).
-/// A candidate is also refused unless it and every directory above it are owned by the current user
-/// or root and not writable by others (see [`path_is_trusted`]). `None` ⇒ the caller lets jco use its own default.
+/// A candidate is also refused unless its whole path passes THE shared path-trust rule
+/// ([`boatramp_core::path_trust`] — the same one the control-socket gate uses): every component
+/// owned by the current user or root (inside a user namespace, unmapped owners only as the rootfs
+/// prefix), none writable by others unless a sticky directory. `None` ⇒ the caller lets jco use its
+/// own default.
 #[cfg(unix)]
 fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
     let platform = match std::env::consts::ARCH {
@@ -107,12 +110,8 @@ fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
         if !candidate.is_file() {
             return None;
         }
-        if !path_is_trusted(&candidate) {
-            tracing::warn!(
-                path = %candidate.display(),
-                "not running the npm wizer prebuilt: it or a directory above it is writable by \
-                 another user"
-            );
+        if let Err(err) = boatramp_core::path_trust::check_path(&candidate, WIZER_PATH_SUBJECT) {
+            tracing::warn!(%err, "not running the npm wizer prebuilt");
             return None;
         }
         Some(candidate)
@@ -124,31 +123,13 @@ fn find_npm_wizer(_roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Whether nobody but the current user (or root) can have replaced `path` (an already-canonical
-/// path): the file and EVERY directory above it are owned by the current user or root, and none is
-/// group/other-writable unless it is a sticky directory (see [`entry_is_trusted`]).
+/// How the shared path-trust rule names a located wizer's path.
 #[cfg(unix)]
-fn path_is_trusted(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let me = unsafe { libc::geteuid() };
-    path.ancestors().all(|p| {
-        std::fs::symlink_metadata(p)
-            .is_ok_and(|meta| entry_is_trusted(me, meta.uid(), meta.mode(), meta.is_dir()))
-    })
-}
-
-/// One path entry of [`path_is_trusted`]: it must be owned by `me` or root (any other owner can
-/// chmod / rename it — and the owner of a sticky directory can still replace any entry in it), and
-/// it may be group/other-writable ONLY as a sticky directory (like `/tmp`: others can add entries,
-/// never replace ours).
-#[cfg(unix)]
-fn entry_is_trusted(me: u32, owner: u32, mode: u32, is_dir: bool) -> bool {
-    let owner_ok = owner == me || owner == 0;
-    let writable_by_others = mode & 0o022 != 0;
-    let sticky_dir = is_dir && mode & 0o1000 != 0;
-    owner_ok && (!writable_by_others || sticky_dir)
-}
+const WIZER_PATH_SUBJECT: boatramp_core::path_trust::Subject<'static> =
+    boatramp_core::path_trust::Subject {
+        chain: "npm wizer path",
+        leaf_rule: "the wizer binary must be owned by root or this user",
+    };
 
 /// Open `path` for writing as a NEW file, never following a symlink at it (`create_new` +
 /// `O_NOFOLLOW`): a planted file or symlink there makes the open fail instead of being written
@@ -707,54 +688,111 @@ mod tests {
         );
     }
 
-    /// LOW-A: a path entry another user could have replaced disqualifies a located wizer.
+    /// LOW-A/LOW-C: a located wizer's path goes through THE shared path-trust rule (the control
+    /// socket's): every component owned by euid or root, nothing writable by others unless a sticky
+    /// directory — and, inside a user namespace with an incomplete uid map (the nix build sandbox,
+    /// where `/` shows as the overflow uid), unmapped owners ONLY as the rootfs prefix.
     #[cfg(unix)]
     #[test]
     fn foreign_writable_path_entries_are_refused() {
-        use super::entry_is_trusted;
-        let (me, other, root) = (1000, 1001, 0);
+        use super::WIZER_PATH_SUBJECT;
+        use boatramp_core::path_trust::{PathEntry, UserNsView, chain_verdict};
+        use std::path::Path;
+        const ME: u32 = 1000;
+        const OTHER: u32 = 1001;
+        const OV: u32 = 65534;
+        let strict = UserNsView::from_proc(true, Some("0 0 4294967295\n"), Some("65534\n"));
+        // The nix build sandbox shape, from INJECTED /proc contents (one uid mapped).
+        let sandbox = UserNsView::from_proc(true, Some("1000 30001 1\n"), Some("65534\n"));
+        let dir = |path: &'static str, owner, mode| PathEntry {
+            path: Path::new(path),
+            owner,
+            mode,
+            is_dir: true,
+        };
+        let file = |owner, mode| PathEntry {
+            path: Path::new("/w/node_modules/wizer"),
+            owner,
+            mode,
+            is_dir: false,
+        };
+        let ok = |chain: &[PathEntry<'_>], v: &UserNsView| {
+            chain_verdict(chain, ME, v, WIZER_PATH_SUBJECT).is_ok()
+        };
+        let root = dir("/", 0, 0o755);
         // Ownership: only euid or root.
-        assert!(entry_is_trusted(me, me, 0o755, true), "euid-owned 0755 dir");
         assert!(
-            entry_is_trusted(me, root, 0o755, true),
-            "root-owned 0755 dir"
+            ok(&[root, dir("/w", ME, 0o755), file(ME, 0o755)], &strict),
+            "euid-owned 0755"
         );
         assert!(
-            entry_is_trusted(me, me, 0o755, false),
-            "euid-owned wizer file"
+            ok(&[root, dir("/w", 0, 0o755), file(0, 0o755)], &strict),
+            "root-owned 0755"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o755, true),
-            "foreign-owned 0755 dir"
+            !ok(&[root, dir("/w", OTHER, 0o755), file(ME, 0o755)], &strict),
+            "foreign 0755 dir"
         );
         assert!(
-            !entry_is_trusted(me, other, 0o755, false),
-            "foreign-owned wizer file"
+            !ok(&[root, dir("/w", ME, 0o755), file(OTHER, 0o755)], &strict),
+            "foreign file"
         );
         // Group/other-writable: only a sticky dir owned by euid or root.
+        let tmp = dir("/tmp", 0, 0o1777);
         assert!(
-            entry_is_trusted(me, root, 0o1777, true),
-            "root-owned 1777 (/tmp shape)"
+            ok(&[root, tmp, dir("/w", ME, 0o700), file(ME, 0o755)], &strict),
+            "/tmp shape"
         );
         assert!(
-            entry_is_trusted(me, me, 0o1777, true),
-            "euid-owned sticky dir"
-        );
-        assert!(
-            !entry_is_trusted(me, other, 0o1777, true),
+            !ok(
+                &[
+                    root,
+                    dir("/tmp", OTHER, 0o1777),
+                    dir("/w", ME, 0o700),
+                    file(ME, 0o755)
+                ],
+                &strict
+            ),
             "foreign-owned sticky dir"
         );
         assert!(
-            !entry_is_trusted(me, me, 0o777, true),
-            "world-writable non-sticky dir, even own"
+            !ok(&[root, dir("/w", ME, 0o777), file(ME, 0o755)], &strict),
+            "own 0777 dir"
         );
         assert!(
-            !entry_is_trusted(me, root, 0o775, true),
-            "group-writable root dir"
+            !ok(&[root, dir("/w", 0, 0o775), file(ME, 0o755)], &strict),
+            "group-writable"
         );
         assert!(
-            !entry_is_trusted(me, me, 0o1777, false),
-            "the sticky bit means nothing on a file"
+            !ok(&[root, dir("/w", ME, 0o755), file(ME, 0o1777)], &strict),
+            "sticky file"
+        );
+        // The nix sandbox: `/` shows as the overflow uid (unmapped host root) above our own dirs.
+        let nix = [
+            dir("/", OV, 0o755),
+            dir("/build", ME, 0o700),
+            file(ME, 0o755),
+        ];
+        assert!(
+            ok(&nix, &sandbox),
+            "unmapped rootfs prefix inside a partial user namespace"
+        );
+        assert!(!ok(&nix, &strict), "…but never outside one");
+        assert!(
+            !ok(
+                &[
+                    dir("/", OV, 0o755),
+                    dir("/b", ME, 0o755),
+                    dir("/b/x", OV, 0o755),
+                    file(ME, 0o755)
+                ],
+                &sandbox
+            ),
+            "an unmapped owner BELOW one of ours is refused"
+        );
+        assert!(
+            !ok(&[dir("/", OV, 0o755), file(OV, 0o755)], &sandbox),
+            "the leaf must be ours"
         );
     }
 

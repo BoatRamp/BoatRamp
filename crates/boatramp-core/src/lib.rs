@@ -32,6 +32,10 @@ pub mod env;
 pub mod envelope;
 #[cfg(feature = "overlay-policy")]
 pub mod overlay_policy;
+/// THE path-trust predicate (owner/mode chain rule, user-namespace aware) shared by the control-socket
+/// directory gate and the JS build's located wizer.
+#[cfg(unix)]
+pub mod path_trust;
 // `compute` extends the wasm-clean `boatramp_types::compute` (re-exported within)
 // with the native control-plane layer: the `ComputeBackend` trait, the scheduler,
 // and the reconcile logic.
