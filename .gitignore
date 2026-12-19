@@ -17,6 +17,8 @@ tools/**/target
 /packages/sdk/types/
 /packages/sdk/dist/
 /packages/sdk/node_modules/
+# The JS live tests' cross-process `npm ci` lock (crates/boatramp/tests/common/npm_ci.rs).
+/packages/sdk/.boatramp/
 
 # Node (the Connect Web/TS client codegen toolchain, clients/ts). node_modules is restored with
 # `npm ci` from the committed package-lock.json; the generated client (clients/ts/generated/) and

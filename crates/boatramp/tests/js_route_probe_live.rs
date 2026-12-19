@@ -21,6 +21,9 @@
 
 #![cfg(feature = "handlers")]
 
+#[path = "common/npm_ci.rs"]
+mod npm_ci;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -246,17 +249,9 @@ const WARM: Duration = Duration::from_secs(300);
 /// `npm ci` + stage + build the SDK, then `npm ci` + `boatramp function build` the probe.
 fn build_probe() -> PathBuf {
     let sdk = repo().join("packages/sdk");
-    let npm = |dir: &Path, args: &[&str]| {
-        run_ok(
-            Command::new("npm").args(args).current_dir(dir),
-            &format!("npm {} in {}", args.join(" "), dir.display()),
-        )
-    };
-    npm(&sdk, &["ci", "--no-audit", "--no-fund"]);
-    npm(&sdk, &["run", "stage-wit"]);
-    npm(&sdk, &["run", "build"]);
+    npm_ci::ensure_npm_ci(&sdk, &[&["run", "stage-wit"], &["run", "build"]]);
     let dir = repo().join("examples/handlers/route-probe-js");
-    npm(&dir, &["ci", "--no-audit", "--no-fund"]);
+    npm_ci::ensure_npm_ci(&dir, &[]);
     let out = run_ok(
         boatramp()
             .args(["function", "build", "--dir"])

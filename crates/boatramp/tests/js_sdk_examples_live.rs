@@ -32,6 +32,9 @@
 
 #![cfg(feature = "handlers")]
 
+#[path = "common/npm_ci.rs"]
+mod npm_ci;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -76,19 +79,11 @@ fn built() -> &'static (PathBuf, PathBuf, String, String) {
     static BUILT: OnceLock<(PathBuf, PathBuf, String, String)> = OnceLock::new();
     BUILT.get_or_init(|| {
         let sdk = repo().join("packages/sdk");
-        let npm = |dir: &Path, args: &[&str]| {
-            run_ok(
-                Command::new("npm").args(args).current_dir(dir),
-                &format!("npm {} in {}", args.join(" "), dir.display()),
-            )
-        };
-        npm(&sdk, &["ci", "--no-audit", "--no-fund"]);
-        npm(&sdk, &["run", "stage-wit"]);
-        npm(&sdk, &["run", "build"]);
+        npm_ci::ensure_npm_ci(&sdk, &[&["run", "stage-wit"], &["run", "build"]]);
         let mut outs = Vec::new();
         for name in ["sql-counter-js", "orders-js"] {
             let dir = repo().join("examples/handlers").join(name);
-            npm(&dir, &["ci", "--no-audit", "--no-fund"]);
+            npm_ci::ensure_npm_ci(&dir, &[]);
             let started = Instant::now();
             let out = run_ok(
                 boatramp()
