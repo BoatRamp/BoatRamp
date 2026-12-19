@@ -939,11 +939,16 @@ jobs:
           CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-js-component-serve
           CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-js-component-serve
           npm_config_cache: ${{ steps.disk.outputs.base }}/npm-cache-js-component-serve
+          # Belt-and-braces for the read-only runner home: a writable cache root for the build env.
+          # (componentize-js replaces wizer's environment, so this alone never reached wizer — the
+          # product fix is `function build`'s wizer wrapper; this keeps the shared cache off $HOME.)
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
+          mkdir -p "$XDG_CACHE_HOME"
           log="js-component-serve.log"
           nix develop -c bash -c '[ -x "${BOATRAMP_JCO_WIZER_BIN:-}" ] && "$BOATRAMP_JCO_WIZER_BIN" --version' \
             || { echo "::error::nix develop must export an executable BOATRAMP_JCO_WIZER_BIN (flake.nix jcoWizer) — NixOS cannot run npm's wizer prebuilt" >&2; exit 1; }
@@ -1135,11 +1140,16 @@ jobs:
           CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-js-sdk-examples
           CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-js-sdk-examples
           npm_config_cache: ${{ steps.disk.outputs.base }}/npm-cache-js-sdk-examples
+          # Belt-and-braces for the read-only runner home: a writable cache root for the build env.
+          # (componentize-js replaces wizer's environment, so this alone never reached wizer — the
+          # product fix is `function build`'s wizer wrapper; this keeps the shared cache off $HOME.)
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
+          mkdir -p "$XDG_CACHE_HOME"
           phase() { # <label> <features> <expected passes> <markers...>
             local label="$1" features="$2" passes="$3"; shift 3
             local log="js-sdk-examples-$label.log"

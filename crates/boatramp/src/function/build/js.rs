@@ -76,8 +76,12 @@ pub(super) async fn build_sdk(dir: &Path) -> Result<PathBuf> {
     // stderr to pipes, which would swallow the progress (bundle, route table, world, requires) that
     // must stream to the terminal. Only stdout (the `--json` result) is captured.
     let mut cmd = tokio::process::Command::new("node");
-    // The SDK pipeline runs jco (and its wizer) as a child of this node process.
-    super::ensure_writable_wasmtime_cache(&mut cmd, dir);
+    // The SDK pipeline runs jco (and its wizer) as a child of this node process and hands
+    // `$BOATRAMP_JCO_WIZER_BIN` to jco as `--wizer-bin`: point it at the cache-safe wrapper.
+    let sdk_root = cli.parent().unwrap_or(dir);
+    if let Some(wizer) = super::wizer_bin_for(dir, &[sdk_root, dir]) {
+        cmd.env(super::WIZER_BIN_ENV, wizer);
+    }
     let output = cmd
         .arg(&cli)
         .arg("--project")

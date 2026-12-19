@@ -339,6 +339,11 @@ sdk-stage-wit:
 sdk-package-check:
     scripts/sdk-package-check.sh
 
+# JS builds on a host whose account home is read-only (the CI pool runners' shape), through the real
+# jco/componentize-js/wizer path in a Linux container. Needs docker + network.
+wizer-ro-home-check:
+    scripts/wizer-ro-home-check.sh
+
 # Extra `cargo publish` flags for one crate. `boatramp-sdk` packages its GITIGNORED, freshly staged
 # `wit/` (D2) through Cargo `include`; cargo counts an included-but-uncommitted file as "dirty" and
 # refuses without `--allow-dirty` (spike e, crates/boatramp-sdk/SPIKES.md). So, for that one crate,

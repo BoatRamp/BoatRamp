@@ -25,48 +25,125 @@ const COMPONENTIZE_JS_VERSION: &str = "0.23.0";
 /// patched copy of the SAME pinned wizer (`jcoWizer` in flake.nix).
 const WIZER_BIN_ENV: &str = "BOATRAMP_JCO_WIZER_BIN";
 
-/// Point the JS toolchain's wasmtime compilation cache somewhere writable.
+/// The `wizer` binary jco should run, wrapped so its wasmtime cache lands somewhere writable.
 ///
-/// The wizer pre-initializer that ComponentizeJS runs embeds wasmtime with its on-disk compilation
-/// cache ENABLED, rooted at `$XDG_CACHE_HOME/wasmtime` (Linux default `$HOME/.cache`), and it fails
-/// the whole build — `failed to create cache directory … Read-only file system` — when that
-/// directory cannot be created. A cache is an optimization, never a build input, so a host whose
-/// home is read-only (a hardened service account, a CI runner, a sandbox) must still build: when the
-/// default location is not writable, the jco child gets `XDG_CACHE_HOME=<project>/.boatramp/cache`
-/// (the project directory is already where the build writes its output). A writable default is
-/// left untouched, so a normal host keeps its shared cache. macOS roots the cache under
-/// `~/Library/Caches` (XDG is not consulted there), so this is Linux/BSD only.
-fn ensure_writable_wasmtime_cache(cmd: &mut tokio::process::Command, project: &std::path::Path) {
-    if let Some(fallback) = wasmtime_cache_fallback(
-        std::env::var_os("XDG_CACHE_HOME"),
-        std::env::var_os("HOME"),
-        project,
-    ) {
-        tracing::info!(
-            "the default wasmtime cache directory is not writable; caching the JS build's \
-             pre-initialization under {}",
-            fallback.display()
-        );
-        cmd.env("XDG_CACHE_HOME", fallback);
+/// The wizer pre-initializer inside ComponentizeJS embeds wasmtime with its on-disk compilation
+/// cache ENABLED, and it fails the whole build — `failed to create cache directory … Read-only
+/// file system` — when the cache directory cannot be created. ComponentizeJS spawns wizer with a
+/// REPLACED environment (`spawnSync(wizer, …, { env })` holding only its own `EXPORT*`/`IMPORT*`
+/// variables), so neither `HOME` nor `XDG_CACHE_HOME` from the build's environment ever reaches it:
+/// wasmtime then resolves the cache root from the passwd home (`getpwuid`), and a host whose
+/// account home is read-only (a hardened service account, the CI pool runners, a sandbox) cannot
+/// build at all — setting `XDG_CACHE_HOME` around jco does nothing.
+///
+/// So the only reliable lever is the wizer PROCESS itself: on Linux/BSD, jco gets `--wizer-bin
+/// <project>/.boatramp/wizer`, a generated `/bin/sh` wrapper that sets `XDG_CACHE_HOME` explicitly
+/// and `exec`s the real wizer ([`WIZER_BIN_ENV`], else the npm prebuilt installed next to the
+/// project / SDK). The cache root is the build environment's own `$XDG_CACHE_HOME` (or
+/// `$HOME/.cache`) when it is writable — a normal host keeps its shared cache — else
+/// `<project>/.boatramp/cache`. wizer has no flag to disable the cache, so an explicit writable
+/// root is the supported fix. (The variable also reaches the pre-initialised guest's environment
+/// under `--inherit-env`, like componentize-js's own variables; it is a cache path, not a secret.)
+///
+/// `None` when no real wizer can be located (the raw template's `npx` fallback before
+/// `npm install` — jco then uses its own default) or on macOS/Windows, which root the cache under
+/// the platform cache directory and never consult `XDG_CACHE_HOME`.
+fn wizer_bin_for(
+    project: &std::path::Path,
+    search_from: &[&std::path::Path],
+) -> Option<std::path::PathBuf> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _ = (project, search_from);
+        std::env::var_os(WIZER_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let real = std::env::var_os(WIZER_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| find_npm_wizer(search_from))?;
+        let cache = wasmtime_cache_root(
+            std::env::var_os("XDG_CACHE_HOME"),
+            std::env::var_os("HOME"),
+            project,
+        )?;
+        match write_wizer_wrapper(project, &real, &cache) {
+            Ok(wrapper) => Some(wrapper),
+            Err(err) => {
+                tracing::warn!(%err, "could not write the wizer cache wrapper; running wizer directly");
+                Some(real)
+            }
+        }
     }
 }
 
-/// The `XDG_CACHE_HOME` to hand the jco child, or `None` to leave the environment as is (see
-/// [`ensure_writable_wasmtime_cache`]).
-fn wasmtime_cache_fallback(
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+/// The npm `@bytecodealliance/wizer-<platform>` prebuilt installed in a `node_modules` at or
+/// above one of `roots` (the project, or the resolved `@boatramp/sdk` package).
+fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
+    let platform = match std::env::consts::ARCH {
+        "x86_64" => "linux-x64",
+        "aarch64" => "linux-arm64",
+        _ => return None,
+    };
+    roots.iter().find_map(|root| {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        root.ancestors()
+            .map(|a| {
+                a.join("node_modules/@bytecodealliance")
+                    .join(format!("wizer-{platform}"))
+                    .join("wizer")
+            })
+            .find(|p| p.is_file())
+    })
+}
+
+/// Write `<project>/.boatramp/wizer`: `XDG_CACHE_HOME=<cache> exec <real> "$@"`.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn write_wizer_wrapper(
+    project: &std::path::Path,
+    real: &std::path::Path,
+    cache: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let quote =
+        |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    let dir = project.join(".boatramp");
+    std::fs::create_dir_all(&dir)?;
+    let wrapper = std::path::absolute(dir.join("wizer"))?;
+    let script = format!(
+        "#!/bin/sh\n# Generated by `boatramp function build`: componentize-js runs wizer with a replaced\n\
+         # environment, so its wasmtime cache root is set here (see function/build.rs).\n\
+         XDG_CACHE_HOME={}\nexport XDG_CACHE_HOME\nexec {} \"$@\"\n",
+        quote(cache),
+        quote(&std::path::absolute(real)?),
+    );
+    // Write-then-rename, so a concurrent build never execs a half-written script.
+    let tmp = dir.join(format!(".wizer.{}", std::process::id()));
+    std::fs::write(&tmp, script)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&tmp, &wrapper)?;
+    Ok(wrapper)
+}
+
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+/// The wasmtime cache root for wizer (see [`wizer_bin_for`]): the build environment's own
+/// `$XDG_CACHE_HOME` (else `$HOME/.cache`) when writable, else `<project>/.boatramp/cache`.
+fn wasmtime_cache_root(
     xdg_cache_home: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     project: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    if cfg!(any(target_os = "macos", windows)) {
-        return None;
-    }
     let base = xdg_cache_home
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".cache")));
-    if base.is_some_and(|b| dir_is_writable(&b.join("wasmtime"))) {
-        return None;
+    if let Some(base) = base.filter(|b| b.is_absolute() && dir_is_writable(&b.join("wasmtime"))) {
+        return Some(base);
     }
     let fallback = project.join(".boatramp").join("cache");
     std::fs::create_dir_all(&fallback).ok()?;
@@ -187,8 +264,8 @@ pub(super) fn rust_artifact(
 /// `@boatramp/sdk` goes through the SDK's build pipeline ([`js::build_sdk`]); a raw template
 /// project (no SDK) is componentized directly with its own lockfile-pinned
 /// `node_modules/.bin/jco`, else (with a warning) `jco` fetched via `npx` (version-pinned) — see
-/// [`raw_jco_command`]. `$BOATRAMP_JCO_WIZER_BIN` (when set) overrides the wizer binary jco
-/// runs in both paths — see [`WIZER_BIN_ENV`].
+/// [`raw_jco_command`]. Both paths run wizer through [`wizer_bin_for`] (`$BOATRAMP_JCO_WIZER_BIN`,
+/// when set, names the real wizer — see [`WIZER_BIN_ENV`]).
 async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     if js::uses_sdk(dir) {
         return js::build_sdk(dir).await;
@@ -209,10 +286,9 @@ async fn build_js(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     }
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args);
-    if let Some(wizer) = std::env::var_os(WIZER_BIN_ENV).filter(|v| !v.is_empty()) {
+    if let Some(wizer) = wizer_bin_for(dir, &[dir]) {
         cmd.arg("--wizer-bin").arg(wizer);
     }
-    ensure_writable_wasmtime_cache(&mut cmd, dir);
     let status = cmd.current_dir(dir).status().await?;
     if !status.success() {
         return Err(FunctionError::BuildFailed);
@@ -428,15 +504,14 @@ mod tests {
         Scratch(dir)
     }
 
-    /// A read-only cache base (the CI pool runner's `$HOME`) redirects the JS build's wasmtime cache
-    /// into the project; a writable one is left alone. CI run 50266024820: wizer aborted every JS
-    /// build with `failed to create cache directory: …/.cache/wasmtime (Read-only file system)`.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    /// A read-only cache base (the CI pool runner's `$HOME`) sends the wasmtime cache into the
+    /// project; a writable `$XDG_CACHE_HOME` / `$HOME/.cache` is used as is (a shared cache).
+    #[cfg(unix)]
     #[test]
-    fn an_unwritable_wasmtime_cache_falls_back_into_the_project() {
-        use super::wasmtime_cache_fallback;
+    fn the_wasmtime_cache_root_is_a_writable_base_or_the_project() {
+        use super::wasmtime_cache_root;
         use std::os::unix::fs::PermissionsExt;
-        let root = scratch("fallback");
+        let root = scratch("root");
         let project = root.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let ro_home = root.path().join("home");
@@ -446,18 +521,61 @@ mod tests {
             eprintln!("running as root: permission bits do not bind; nothing to assert");
             return;
         }
-        // Unwritable `$HOME/.cache` (no XDG override) → the project-local cache.
-        let got = wasmtime_cache_fallback(None, Some(ro_home.clone().into()), &project).unwrap();
+        let got = wasmtime_cache_root(None, Some(ro_home.clone().into()), &project).unwrap();
         assert!(got.ends_with(".boatramp/cache") && got.is_dir(), "{got:?}");
-        // The same through an unwritable `$XDG_CACHE_HOME`.
-        assert!(wasmtime_cache_fallback(Some(ro_home.clone().into()), None, &project).is_some());
-        // A writable base is left untouched (a normal host keeps its shared cache).
+        let got = wasmtime_cache_root(Some(ro_home.clone().into()), None, &project).unwrap();
+        assert!(got.ends_with(".boatramp/cache"), "{got:?}");
         let rw = root.path().join("rw");
         assert_eq!(
-            wasmtime_cache_fallback(Some(rw.clone().into()), Some(ro_home.into()), &project),
-            None
+            wasmtime_cache_root(Some(rw.clone().into()), Some(ro_home.into()), &project),
+            Some(rw.clone())
         );
-        assert!(rw.join("wasmtime").is_dir());
+    }
+
+    /// THE root cause of CI runs 50266024820 / 50493796683: componentize-js spawns wizer with a
+    /// REPLACED environment (`spawnSync(wizer, …, { env })` — no `HOME`, no `XDG_CACHE_HOME`), so
+    /// wasmtime resolved its cache from the (read-only) passwd home whatever the build's env said.
+    /// Reproduced here with the same spawn semantics (`env_clear`) against a stand-in wizer that
+    /// reports its environment: called directly it sees no cache root; through the generated
+    /// wrapper it sees exactly the chosen one, and its arguments pass through untouched.
+    #[cfg(unix)]
+    #[test]
+    fn the_wizer_wrapper_survives_componentize_js_replacing_the_environment() {
+        use super::write_wizer_wrapper;
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("wrapper");
+        let project = root.path().join("my proj's dir");
+        std::fs::create_dir_all(&project).unwrap();
+        let fake = root.path().join("fake-wizer");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"XDG=${XDG_CACHE_HOME:-<unset>} ARGS=$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = root.path().join("cache dir");
+        let run = |bin: &std::path::Path| {
+            let out = std::process::Command::new(bin)
+                .args(["--init-func", "componentize.wizer"])
+                .env_clear() // what componentize-js's spawnSync({ env }) does
+                .env("SOURCE_NAME", "handler.js")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(
+            run(&fake).starts_with("XDG=<unset>"),
+            "precondition: a replaced env carries no cache root"
+        );
+        let wrapper = write_wizer_wrapper(&project, &fake, &cache).unwrap();
+        assert!(wrapper.ends_with(".boatramp/wizer"));
+        assert_eq!(
+            run(&wrapper).trim(),
+            format!(
+                "XDG={} ARGS=--init-func componentize.wizer",
+                cache.display()
+            )
+        );
     }
 
     /// `create_dir_all` succeeds on an existing read-only directory, so writability is probed.
