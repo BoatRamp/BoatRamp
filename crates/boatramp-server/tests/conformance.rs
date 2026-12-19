@@ -12696,6 +12696,75 @@ async fn external_invoke_cannot_forge_a_stream_principal() {
     println!("STREAM-PRINCIPAL EXTERNAL-INVOKE STRIP OK");
 }
 
+/// The host-authority seal holds on the SPLIT control surface too (`[serve.control_listen]`): the
+/// external invoke lane now lives on the dedicated CONTROL router, and a caller forging
+/// `x-boatramp-stream-principal` / `-verified-issuer-trust` / `-egress-depth` there gets none of them
+/// to the guest (the invoke builder's strip + egress-depth pin and the engine's `seal` are router-
+/// independent). The PUBLIC router answers the same `/api/functions/<name>/invoke` with the terminal
+/// control-surface tombstone (404) — the authorizer never runs there.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn split_control_invoke_still_seals_host_authority_headers() {
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const STREAM_AUTHZ: &[u8] = include_bytes!("fixtures/stream-authz.wasm");
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    deploy_test_function(&deploy, "stream-authz", STREAM_AUTHZ, Vec::new()).await;
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    let (public, control, _fast) = boatramp_server::router_with_fast_split(
+        deploy,
+        Auth::disabled(),
+        runtime,
+        boatramp_server::ServerOptions::default(),
+        &boatramp_server::ControlListenTarget::Tcp("127.0.0.1:0".parse().unwrap()),
+    );
+    let forged = || {
+        let mut req = invoke_request("stream-authz", None, None);
+        for (name, value) in [
+            ("x-boatramp-stream-principal", r#"{"sub":"mallory"}"#),
+            ("X-Boatramp-Stream-Principal", r#"{"sub":"mallory2"}"#),
+            ("x-boatramp-verified-issuer-trust", "single"),
+            ("x-boatramp-egress-depth", "deadbeefdeadbeef:7"),
+        ] {
+            req.headers_mut().append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_static(value),
+            );
+        }
+        req
+    };
+
+    let resp = control.clone().oneshot(forged()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body =
+        String::from_utf8_lossy(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert!(
+        body.contains("shared//events"),
+        "the authorizer ran: {body}"
+    );
+    assert!(
+        !body.contains("principal/") && !body.contains("mallory"),
+        "split control invoke: a caller-forged stream principal must never reach the guest: {body}"
+    );
+
+    let resp = public.clone().oneshot(forged()).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "the public listener tombstones /api in the split build"
+    );
+    let body =
+        String::from_utf8_lossy(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
+    assert!(
+        !body.contains("events"),
+        "the authorizer never runs on the public listener: {body}"
+    );
+    println!("SPLIT-CONTROL HOST-AUTHORITY SEAL OK");
+}
+
 // ---- 0.2.0 project-scoped API ---------------------------------------------
 
 /// A `/api/projects/<proj>/…` request operates on that project's data, and the

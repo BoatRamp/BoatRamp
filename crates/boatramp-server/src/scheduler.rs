@@ -1916,21 +1916,15 @@ pub(super) fn acquire_site_permit(
 pub(super) async fn acquire_component_admission(
     inner: &HandlerRuntimeInner,
     hash: &str,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
+) -> Option<boatramp_handlers::KeyedPermit> {
     let cap = inner.serve_admission_cap();
     if cap == 0 {
         return None;
     }
-    // The per-component `Arc<Semaphore>` lives in the engine (co-located with the other per-component
-    // state); `gate` resolves it synchronously (no lock across the await below) and re-sizes it if the
-    // cap changed. The semaphore is never closed, so `acquire_owned` only errors on close — treat that
-    // as "no gate" (fail-open: never turn an admission-gate quirk into a dropped request).
-    inner
-        .engine
-        .serve_admission(hash, cap)
-        .acquire_owned()
-        .await
-        .ok()
+    // The per-component gate lives in the engine (co-located with the other per-component state); it is
+    // re-sized if the cap changed and REAPED once its last permit/waiter is gone, so the map does not
+    // grow with every deployed component version. A cancelled wait (client hangup) deregisters cleanly.
+    Some(inner.engine.serve_admission(hash, cap).await)
 }
 
 /// Map a handler engine error to an HTTP status.

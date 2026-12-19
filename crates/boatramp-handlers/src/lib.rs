@@ -47,7 +47,7 @@ pub use bindings::Bindings;
 #[cfg(feature = "admin")]
 pub use bindings::admin::{AdminController, AdminError, DomainChallenge, Surface as AdminSurface};
 #[cfg(feature = "engine")]
-pub use concurrency::KeyedSemaphores;
+pub use concurrency::{KeyedPermit, KeyedSemaphores, ReapingKeyedSemaphores};
 // M5 gate helper: read a blob back through the REAL guest `wasi:blobstore` read-path (proves S3-ingress
 // guest read-through). `#[doc(hidden)]` — for the live gate + integration tests only.
 #[cfg(feature = "blob-upload")]
@@ -148,9 +148,10 @@ pub use boatramp_acme::dns::{
 pub use engine::SessionBatch;
 #[cfg(feature = "engine")]
 pub use engine::{
-    DEFAULT_DNS_RESOLVE_BUDGET, DEFAULT_PROMOTED_SPLICE_CAP, GuestDnsPublishNs, HandlerEngine,
-    HandlerError, HostInterfaces, HostState, Lane, Limits, MAX_CONSUMER_ERROR_LEN, ServeTiming,
-    build_engine, build_engine_pooling, empty_body,
+    COMPILE_FAILURE_TTL, DEFAULT_DNS_RESOLVE_BUDGET, DEFAULT_PROMOTED_SPLICE_CAP,
+    GuestDnsPublishNs, HandlerEngine, HandlerError, HostInterfaces, HostState, Lane, Limits,
+    MAX_CONSUMER_ERROR_LEN, ServeTiming, build_engine, build_engine_pooling,
+    default_serve_compile_concurrency, empty_body,
 };
 #[cfg(feature = "engine")]
 pub use instance_stats::{

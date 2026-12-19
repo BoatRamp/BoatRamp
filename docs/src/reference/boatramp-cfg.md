@@ -38,6 +38,7 @@ Top-level sections, all optional:
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `addr` | socket address | `127.0.0.1:8080` | Bind address. Env `BOATRAMP_ADDR`. |
+| `control_listen` | enum | — | Opt-in: serve the whole **control surface** (`/api` + the console + `/mcp`) on a **separate listener** (a dedicated TCP address, e.g. a mesh IP, or a local unix socket) instead of merged with the public vhosts. Absent ⇒ the control surface stays on the public `addr` listener (unchanged). Fails closed if the dedicated listener can't bind. File-only. See [`serve.control_listen`](#servecontrol_listen). |
 | `data_dir` | path | `./data` | Root for the filesystem blob + KV backends. Env `BOATRAMP_DATA_DIR`. |
 | `auth_root_private_key` | `"<alg>:<hex>"` | — | Root signing key: this node verifies **and** mints tokens. Env `BOATRAMP_AUTH_ROOT_PRIVATE_KEY`. |
 | `auth_root_public_key` | `"<alg>:<hex>"` | — | Root verify key: this node verifies only, cannot mint. Env `BOATRAMP_AUTH_ROOT_PUBLIC_KEY`. |
@@ -61,6 +62,7 @@ Top-level sections, all optional:
 | `s3_ingress_mint_max_ttl_secs` | int | `3600` | Operator ceiling on a minted upload credential's TTL; see [S3 upload ingress](#serves3-upload-ingress). |
 | `s3_ingress_mint_max_bytes` | int | — | Operator ceiling on a minted credential's object-size cap; see [S3 upload ingress](#serves3-upload-ingress). |
 | `s3_ingress_cloud` | table | — | Cloud-brokering identity for the ingress minter (upload direct to a cloud store). See [`serve.s3_ingress_cloud`](#serves3_ingress_cloud). |
+| `s3_ingress_containers` | list | `[]` | Per-container policy for the **local** S3-ingress face (CORS allow-list + size/concurrency/GC caps), keyed by `(project, site, container)`. Empty ⇒ same-origin-only CORS + global default caps. See [`serve.s3_ingress_containers`](#serves3_ingress_containers). |
 | `blob_backends` | map | — | Per-project blob object-store backends (`[serve.blob_backends.<project>]`). See [`serve.blob_backends`](#serveblob_backends). |
 | `console` | table | — | The embedded web management console's static baseline (`console` feature). See [`serve.console`](#serveconsole). |
 | `kv` | table | — | Control-plane SlateDB KV durability cadence + shutdown budget. See [`serve.kv`](#servekv). |
@@ -75,6 +77,141 @@ Top-level sections, all optional:
 > disabled. Under the default `multi-tenant` posture, `serve` refuses to start
 > that way on a non-loopback `addr`. Configure a key, bind `127.0.0.1`, or select
 > a looser [security posture](#security).
+
+### `serve.control_listen`
+
+Optionally serves the whole **control surface** — the `/api` sub-router, the
+embedded web console, and the in-serve `/mcp` endpoint — on a **separate listener**
+instead of merged with the public vhosts. By default the control surface is merged
+onto the public `addr` listener (token-gated, same transport). Set `control_listen`
+and the control surface is **served only on the dedicated listener** and **removed
+from the public one**. On the public listener, `/api`, `/api/*`, `/mcp`, `/mcp/*`
+and the console path (+ its subpaths) answer a fixed terminal **`404`** — they are
+never handed to host routing, so a stale client that still sends its bearer token,
+PoP proof, bootstrap secret, or join token to the old base URL can never reach a
+tenant handler, a default site, or a proxied upstream. The public listener keeps
+serving the vhosts/sites, `/healthz`, `/readyz`, `/_deploy` previews, webhooks, and
+`/.well-known/boatramp-bootstrap-identity`. The dedicated listener serves the
+control surface plus its own `/healthz`, `/readyz`, and
+`/.well-known/boatramp-bootstrap-identity` (so `boatramp cluster join` and the
+`auth` pin fetch work against a split seed — they read it from the same base URL as
+`/api`).
+
+Two variants:
+
+- **`Tcp(<addr>)`** — serve the control surface on a separate address. The dedicated
+  listener uses the **same transport** as the public one: TLS with the node's
+  certificate when the node serves TLS, plaintext otherwise (a **non-loopback
+  plaintext** control listener logs a startup **warning** — bearer tokens would cross
+  the network in clear text). One application: bind it to a **private / mesh IP** so
+  the control surface is reachable only from the mesh while the public gateway keeps
+  serving `:443`.
+- **`Unix(path: <path>, …)`** — serve the control surface on a local **unix-domain
+  socket** (always **plaintext**) for a co-located admin sidecar/CLI. The default
+  mode is **`0600`** (owner-only); widen it (with `group`) only as far as a local
+  sidecar needs, e.g. `0660` (a mode with *other* bits logs a warning). **The parent
+  directory's permissions are the portable access gate**: some platforms (BSD/macOS)
+  do not enforce the socket file's own mode on `connect()`, so put the socket in a
+  directory only the intended principals can traverse. The node therefore resolves
+  the parent to its real (symlink-free) path and requires **every directory on that
+  path**, from `/` down, to be owned by root or the node's user and not
+  group/other-writable unless it has the sticky bit (like `/tmp`); the socket is then
+  published at that resolved location. On macOS, where an extended ACL can grant
+  access the mode bits don't show, any directory on that path whose ACL has an
+  **allow** entry is refused (deny-only ACLs, like the default `everyone deny delete`
+  on a home directory, are fine), and an ACL that can't be read fails closed.
+  **Inside a Linux user namespace** (a rootless container, a build sandbox) whose uid
+  map is incomplete, a directory owned by a host user that isn't mapped into the
+  namespace shows up as the kernel overflow uid (usually `65534`) — `/` owned by
+  host root, for instance. **Unmapped owners are trusted only for the rootfs
+  prefix**: such directories are accepted only as a contiguous run starting at `/`,
+  above the first directory owned by root or the node's uid. Below that point every
+  directory must be root- or node-owned, and the socket's own directory always must
+  be. They must also not be group/other-writable (unless sticky), the overflow uid
+  must not itself be a user inside the namespace, and `/proc` must be a real procfs
+  mount (otherwise the rule stays strict). An unmapped owner can be another
+  workload's host uid, not only host root, so a shared or host-mounted directory
+  owned by one (e.g. `/run/boatramp` from another workload) is refused. **Place the
+  socket under a directory owned by the node's uid.** Outside a user namespace the
+  rule stays strict: root or the node's uid only. The socket is bound inside a
+  private `0700` staging directory, given its group and mode there, and atomically
+  `rename()`d into place, so it never appears at `path` with a looser mode (even under
+  a permissive umask). A pre-existing socket is probed first: if another instance is
+  **live** on it (a second instance / blue-green peer) the node refuses to start;
+  only a **dead** socket is replaced. A pre-existing **non-socket** is never touched.
+  On shutdown the node removes the path only if it is still *its* socket. The control
+  router reports the listener as plaintext, so with `require_channel_bound_tokens`
+  holder-bound (channel-bound) tokens are **refused over the socket** — there is no
+  TLS client key to bind. **Console caveat:** a browser cannot reach a console served
+  over a unix socket, so with a `Unix` listener the console is effectively not
+  browser-reachable (use `Tcp` for a browsable console on the split listener).
+
+**Fail-closed:** if the dedicated listener cannot bind (address in use, missing or
+unsafe socket directory, a live socket at the path, chmod/chown failure, unknown
+`group`), the node **refuses to serve** — a configured split that can't bind never
+silently falls back to merging the control surface onto the public listener. The
+control listener is bound right after the configuration and auth checks — before
+any background work starts (the SIGHUP reloader, the OIDC key refresher, node
+assembly, `[serve.listeners]`, the HTTP→HTTPS redirect, the S3-ingress face, ACME),
+so a bind failure stops startup with nothing to undo. It is then supervised:
+if it exits while the node is serving, the public listener is stopped and drained
+and the node fails; if the public listener ends on its own, the control listener is
+stopped and drained too; on a normal shutdown both drain (one shared drain-aware
+shutdown, with the control drain bounded strictly inside the public one) before
+the store is closed.
+
+**Checks at startup** (against the *resolved* addresses, so a `--addr` /
+`BOATRAMP_ADDR` override is covered):
+
+- A `Tcp` control address must not collide with the public `addr`, the S3-ingress
+  face (`s3_ingress_addr`), the HTTP→HTTPS redirect (`http_redirect_addr`), the
+  cluster mesh (`cluster.listen`), or any `[serve.listeners]` bind. A wildcard
+  (`0.0.0.0` / `[::]`) overlaps every specific IP on the same port. (Config load
+  also refuses a `Tcp` address literally equal to `addr`.)
+- With control-plane **auth disabled**, the unauthenticated-bind guard applies where
+  the control surface actually lives: a non-loopback `Tcp` control address is refused
+  (whatever `addr` is); a `Unix` socket mode with any group/other bit is refused; and
+  a `Unix` socket is refused unless some directory on its resolved path denies
+  group **and** other traversal (e.g. a `0700` socket directory) — an owner-only
+  socket directly under a world-traversable path such as `/tmp` is reachable on
+  platforms that ignore socket-file modes. All of these are waived only when the
+  posture sets `allow_unauthenticated_public_bind` (the `dev` profile).
+
+File-only (no flat-env encoding — an enum has no sensible flat env form), like
+[`dns_providers`](#servedns_providers).
+
+> **Recovery mode** (`serve` after a fatal control-plane KV open) is a separate,
+> minimal diagnostic listener: it always binds the public `addr` and answers an
+> **unauthenticated** `GET /api/kv-status` there (a value-free diagnostic — the
+> auth policy lives in the store that failed to open), regardless of
+> `control_listen`. `/healthz` and `/readyz` stay `200`; every other path returns `503`.
+
+| Variant | Field | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `Tcp` | (addr) | socket address | — | Dedicated TCP bind for the control surface (e.g. a mesh IP). Must not collide with any other listener. Same transport as the public listener. |
+| `Unix` | `path` | path | — | Absolute unix-socket path. Its directory must exist, and every directory on its resolved path must be owned by root or the node's user and not group/other-writable without the sticky bit. Keep the full path short (unix socket paths are limited to ~104 bytes). |
+| `Unix` | `mode` | octal string | `"0600"` | Socket file mode, as an **octal string** — e.g. `"0600"` (owner-only) or `"0660"` (owner+group). Validated `<= 0o777` at load. Group/other bits are refused when auth is disabled. |
+| `Unix` | `group` | string | — | Group to set on the socket (pairs with a group-readable `mode`). Absent ⇒ the creating-process group. |
+
+```ron
+// (a) separate address (here a mesh IP) — control surface off the public :443,
+//     reachable only on the private interface; public vhosts unchanged
+serve: (
+    addr: "0.0.0.0:443",
+    control_listen: Tcp("10.0.0.2:9000"),
+)
+
+// (b) local admin socket — control surface off the network entirely, fs-perms gated
+//     (console not browser-reachable here; use Tcp for a browsable console)
+serve: (
+    addr: "0.0.0.0:443",
+    control_listen: Unix(
+        path: "/run/boatramp/api.sock", // /run/boatramp: root/node-owned, not world-writable
+        mode: "0660",            // owner+group rw (octal string; default "0600")
+        group: "boatramp-admin", // a local admin sidecar's group
+    ),
+)
+```
 
 ### `serve.signer`
 
@@ -239,6 +376,64 @@ blob backend are consulted; absent ⇒ the local S3 face mints. See
 | `azure_account` | string | blob-arg | **Azure:** the storage account name (SAS signature + blob URL). Absent ⇒ taken from the `azure_account` blob-backend arg. |
 | `azure_service_url` | string | derived | **Azure:** the blob service URL (`https://{account}.blob.core.windows.net/`). Absent ⇒ derived from the account name. |
 | `azure_hns` | bool | `false` | **Azure:** declare the account has a **hierarchical namespace** (HNS/ADLS-Gen2). A directory-scoped SAS only confines to a sub-prefix on an HNS account, so a **prefix** mint is refused unless this is `true` (fail-closed). A single-key mint is unaffected. |
+
+### `serve.s3_ingress_containers`
+
+Per-container policy for the **local** S3-ingress face (the `s3_ingress_addr`
+listener) — the operator path that makes a container's documented CORS allow-list
+and size/concurrency/GC caps actually take effect. It is a **list**: each entry
+registers a policy on the face for its `(project, site, container)` triple. The
+face consults the **CORS allow-list** on the pre-auth `OPTIONS` preflight (unioned
+by container name — a preflight carries no credential, so the `(project, site)` is
+not yet known) and the **caps** on the authenticated write. **Empty (the default)
+⇒ no per-container overrides**: every container falls back to **same-origin-only
+CORS** (no cross-origin browser PUT) and the global default caps — byte-for-byte
+the pre-existing behaviour. File-only (like [`dns_providers`](#servedns_providers)):
+a list-of-struct has no flat-env encoding. This block does **not** apply to a
+**cloud** container — there the
+browser talks to the real store, so you set the **bucket's own** CORS.
+
+Validated at config load (fail-closed, boot-LOUD): `project`/`site`/`container`
+are all required and may not contain `/` (the policy-key separator) or surrounding
+whitespace; a duplicate `(project, site, container)` triple is refused (ambiguous);
+and each `cors_allowed_origins` member must be an **exact serialized origin** —
+`https://` or `http://`, a lower-case host, an optional non-default port `1-65535`
+(an explicit `:443` on `https` or `:80` on `http` is refused — browsers omit the
+default port from `Origin`, so it would never match), and no path, trailing slash,
+query, userinfo, or wildcard. `"*"`, `"null"`, and wildcard hosts
+are **refused** (the face must never echo a wildcard or opaque `Origin` on this
+credentialed write endpoint — it only ever echoes an exact listed origin). The face
+echoes an allowed origin on the preflight **and** on every actual response
+(success and error), with `Vary: Origin` and `Access-Control-Expose-Headers: ETag,
+x-amz-version-id`; see [CORS (browser uploads)](../how-to/blob-ingress.md#cors-browser-uploads).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project` | string | — | The policy's project — the first term of the `(project, site, container)` scope triple. **Required.** |
+| `site` | string | — | The policy's site — the second term of the scope triple. **Required.** |
+| `container` | string | — | The policy's container — the third term of the scope triple. **Required.** |
+| `cors_allowed_origins` | list | `[]` | The exact origins (`scheme://host[:port]`, lower-case, no path) the CORS preflight and actual responses may echo. **Never `*`, `null`, or a wildcard** (refused at load) and an arbitrary `Origin` is never reflected. Empty ⇒ same-origin only (no cross-origin browser PUT). |
+| `max_object_bytes` | int | global | Per-container object-size ceiling (bytes). Absent ⇒ the global default. |
+| `max_concurrent_uploads` | int | global | Cap on simultaneously-open multipart uploads for this container. Absent ⇒ the global default. |
+| `staging_gc_ttl_secs` | int | global | Staging-GC TTL (seconds) for this container's incomplete multipart uploads. Absent ⇒ the global default. |
+
+```ron
+serve: (
+    s3_ingress_addr: "0.0.0.0:9000",            // the local S3 face must be enabled
+    s3_ingress_containers: [
+        (
+            project: "blog", site: "main", container: "photos",
+            // exact origins only — never "*"; empty ⇒ same-origin only
+            cors_allowed_origins: [ "https://app.example.com", "https://admin.example.com" ],
+            max_object_bytes: 10485760,          // 10 MiB per object (this container)
+            max_concurrent_uploads: 8,           // open multipart uploads
+            staging_gc_ttl_secs: 3600,           // sweep incomplete staging after 1h
+        ),
+        // identity only ⇒ same-origin CORS + global default caps for this container
+        ( project: "blog", site: "main", container: "videos" ),
+    ],
+)
+```
 
 ### `serve.blob_backends`
 
@@ -679,6 +874,7 @@ Wasm handler runtime. Parsed always, consumed only with the `handlers` feature.
 | `async_max_concurrency` | int | `8` | Max concurrent in-flight async-lane invocations — a pool separate from (and smaller than) the request pool, so a burst of long background jobs can't exhaust the slots live site traffic needs. |
 | `serve_concurrency` | int | host-derived | **Per-component serve-admission cap.** How many requests to the SAME component (keyed by content hash) may be concurrently inside the expensive build-bindings + instantiate + serve-to-head region; a burst beyond it (e.g. a gallery firing dozens of image thumbnails) queues cheaply on a semaphore instead of oversubscribing the async workers, which on a small-core node makes each request's await-resumptions pile into a multi-second scheduling stall. Absent ⇒ `available_parallelism × 4` (floored at 8), so a small node is bounded out of the box; `0` disables the gate (legacy unbounded serve). Raise on a big node, or lower if one hot component should be tighter. Read once at startup (a change needs a restart); the node logs the effective cap. A re-entrant self-egress call (a guest making a blocking HTTP call back to its own node) is exempt, so it can't deadlock against the outer request's permit. |
 | `sync_max_concurrency` | int | host-derived | **Global sync-lane concurrency ceiling.** The node-wide cap on concurrent *connection-bearing* serves (site handlers, synchronous invokes, and the `/graphql` gateway's subgraph fan-out) — the aggregate ceiling the per-component `serve_concurrency` gate hands off to. Absent ⇒ `available_parallelism × 4` floored at **64**, so it is unchanged (64) on nodes up to ~16 vCPU and scales only ABOVE that; before this knob the lane was pinned at 64 regardless of host size, so adding vCPUs past ~16 bought no extra concurrent live throughput. Raise it on a big node to let the sync lane use more cores. Unlike `serve_concurrency`, `0` is **not** "disable" — the global sync lane is a required safety ceiling, so a configured `0` is rejected and falls back to the host default with a loud startup WARN. Read once at startup (a change needs a restart); the node logs the effective cap. With `pooling` on, the shared instance pool is sized off the summed lane concurrencies, so a larger value enlarges the up-front virtual reservation. |
+| `serve_compile_concurrency` | int | host-derived | **Serve-path cold-compile cap.** How many DISTINCT components may be cold-compiled at once on the request path (the cranelift compile a request pays when its component is not warm — after a deploy, restart, or cache eviction). Concurrent requests to the SAME cold component always share ONE compile (the rest wait for it, then serve warm), and a compile that FAILS is replayed to those waiters for a few seconds instead of being re-run by each; this knob bounds a mass cold start across many components so it can't spawn one compile thread + working set per component. Independent of bulk precompile (an apply's uploads), so a live request never queues behind it. Absent ⇒ the host's available parallelism; `0` is treated as `1`. Env: `BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY`. Read once at startup. |
 | `server_timing` | bool | `false` | Emit the per-phase `Server-Timing` **response header** to clients. Default **off**: the breakdown (`session`/`bindings`/`bindgap`/`secretget`/`serve`/…) always goes to the structured phase-timing LOG, but putting it on the wire exposes internal phase structure + a timing side-channel to every caller. Turn it on for a debugging window, off in production. Read once at startup; the node logs when it is enabled. |
 | `blob_hedge_delay_ms` | int | — (off) | **Hedged blob-read delay.** When a serve's object GET has not returned within this many ms, the host races a SECOND GET and takes whichever lands first — cutting the serve-path fetch tail on an external store (idempotent reads trade spare CPU for a tighter p99; measured on Tigris, `blob_range` p99 491 ms → 92 ms at concurrency 96). Absent/`0` ⇒ disabled (one GET per read). Set a little above the warm fetch p90 (≈60–100 ms) so only the genuinely-slow tail hedges. |
 | `blob_hedge_max_inflight` | int | `16` | **Concurrent-hedge cap** — the max in-flight hedge (second) reads at once, so a uniformly-slow store can't turn hedging into a request-amplifying storm (over the cap, a slow read just waits on its single request). Only meaningful when `blob_hedge_delay_ms` is set. |

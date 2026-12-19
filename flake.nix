@@ -1068,7 +1068,7 @@
           # / graphql-edge-scope — ci.yml 3921-3975.)
           boatrampMuslConformanceMarkers = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features handlers";
-            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site handler_routes_refuse_non_canonical_paths_before_the_guest --nocapture";
+            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site handler_routes_refuse_non_canonical_paths_before_the_guest split_control_invoke_still_seals_host_authority_headers --nocapture";
             assertMarkers = [
               "MESSAGING-STATS TENANT-SCOPED OK"
               "TENANT SECRETS SCOPED OK"
@@ -1076,6 +1076,7 @@
               "EDGE VISIBILITY INTERNAL OK"
               "GRAPHQL EDGE ROUTE-SCOPED OK"
               "HANDLER CANONICAL-PATH GUARD OK"
+              "SPLIT-CONTROL HOST-AUTHORITY SEAL OK"
             ];
           };
 
@@ -2612,7 +2613,9 @@
               memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 # An offline Docker-Hub mirror: a native registry (no image needed) that the
                 # daemon consults FIRST for every docker.io pull — so the driver's
                 # `run_ephemeral` pull of `pgvector/pgvector:pg16` / `mysql:8.0` / `postgres:16`
@@ -2867,7 +2870,9 @@
               memoryMB = 4096;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";
@@ -3092,7 +3097,9 @@
               memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";
@@ -3382,7 +3389,9 @@
               memoryMB = 4096;
               services = {
                 services.boatramp.enable = false;
-                virtualisation.docker.enable = true;
+                # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
+                # 15s managed-containerd timer) — tolerates a loaded nested first boot.
+                imports = [ vmtest.dockerDaemonModule ];
                 services.dockerRegistry = {
                   enable = true;
                   listenAddress = "127.0.0.1";

@@ -47,6 +47,38 @@ let
   '';
 in
 {
+  # Docker-in-VM that TOLERATES a loaded nested-VM first boot. Import it (instead of a bare
+  # `virtualisation.docker.enable = true;`) in every VM test that runs containers.
+  #
+  # Why: NixOS's docker unit drops upstream's `--containerd=/run/containerd/containerd.sock`, so
+  # dockerd spawns its OWN "managed" containerd and gives it a HARD-CODED ~15s startup window
+  # (not configurable). On a 1-vCPU guest under the pool's concurrent load that window is missed
+  # ("failed to start containerd: timeout waiting for containerd to start"): dockerd exits, systemd
+  # restart-loops it, and every failed attempt leaves a stray containerd behind (run 50072945502,
+  # test-orm-tenancy-sqlx: 4 failed starts, docker up only ~2 min late, the whole guest ~5x slow).
+  #
+  # Fix (upstream's own model): containerd runs as its OWN `Type=notify` systemd unit — readiness
+  # is EVENT-driven (sd_notify once its plugins load), with a generous start timeout and
+  # containerd's restart policy — and dockerd is ordered after it and connects to its socket instead
+  # of racing a fixed timer. A slow-but-eventual containerd is waited for, never a failure.
+  dockerDaemonModule =
+    { ... }:
+    {
+      virtualisation.docker.enable = true;
+      virtualisation.containerd.enable = true;
+      virtualisation.docker.daemon.settings.containerd = "/run/containerd/containerd.sock";
+      # Generous ceiling on the (event-driven) readiness wait: only a genuinely wedged containerd
+      # ever hits it. The NixOS default would be systemd's 90s.
+      systemd.services.containerd.serviceConfig.TimeoutStartSec = "15min";
+      # Ordering + hard dependency: dockerd starts only once containerd has signalled READY (upstream
+      # docker.service already `Wants=`/`After=` it; `requires` makes a containerd failure explicit).
+      # docker.service keeps upstream's `TimeoutStartSec=0` (no start timeout of its own).
+      systemd.services.docker = {
+        after = [ "containerd.service" ];
+        requires = [ "containerd.service" ];
+      };
+    };
+
   mkBoatrampVmTest =
     {
       name,

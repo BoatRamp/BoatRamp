@@ -55,6 +55,10 @@ pub mod compute;
 /// replica's snapshot artifact to/from the project's own blob backend under a project-scoped key.
 pub mod compute_snapshot_store;
 pub mod config;
+/// Serve-time guards for the dedicated control-surface listener (`[serve.control_listen]`): the
+/// unauthenticated-bind guard applied where the control surface actually lives (H1) and the
+/// wildcard-aware listener-collision check against the resolved addresses (L5).
+pub mod control_listen;
 /// Substrate-complete default-scope readiness detectors (v0.31.0 Finding 8): observe whether the
 /// default project's BLOB + LIBSQL data is still un-re-homed, so the serve guard + `boatramp migrate
 /// --finalize` reach the same bar as the KV version-guard.

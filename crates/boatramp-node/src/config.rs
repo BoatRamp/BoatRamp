@@ -155,6 +155,32 @@ pub enum ConfigError {
         /// A trailing remediation hint.
         cure: &'static str,
     },
+    /// A `[serve.s3_ingress_containers]` per-container policy for the local S3-ingress face is invalid:
+    /// a blank `project`/`site`/`container` identity, a `cors_allowed_origins` member equal to `"*"`
+    /// (the face must never echo `*` on this credentialed write endpoint), or a duplicate
+    /// `(project, site, container)` triple (ambiguous). Refused at config load (fail-closed, boot-LOUD).
+    #[error("s3-ingress container policy {scope:?}: {reason}{cure}")]
+    InvalidS3IngressContainer {
+        /// The offending `(project, site, container)` scope (as `project/site/container`), or the
+        /// offending field when identity is blank.
+        scope: String,
+        /// Why it was rejected.
+        reason: &'static str,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
+    /// The `[serve.control_listen]` dedicated control-plane `/api` listener is invalid: a `Tcp` address
+    /// equal to the public `serve.addr` (the whole point is a DIFFERENT listener), a `Unix` path that is
+    /// blank or not absolute, or a `Unix.mode` that is not octal or exceeds `0o777`. Refused at config
+    /// load (fail-closed, boot-LOUD) rather than binding a listener that would silently mislead the
+    /// operator about the control-plane exposure boundary.
+    #[error("control listener: {reason}{cure}")]
+    InvalidControlListen {
+        /// Why it was rejected.
+        reason: String,
+        /// A trailing remediation hint.
+        cure: &'static str,
+    },
     #[error("inbound TCP listener {name:?}: {reason}{cure}")]
     InvalidListener {
         /// The offending listener key (the `listeners` map key).
@@ -452,6 +478,8 @@ impl ServerConfig {
         config.validate_listeners()?;
         config.validate_control_plane_tls()?;
         config.validate_cert_sources()?;
+        config.validate_s3_ingress_containers()?;
+        config.validate_control_listen()?;
         config.validate_serve_limits()?;
         Ok(config)
     }
@@ -890,6 +918,157 @@ impl ServerConfig {
         }
         Ok(())
     }
+
+    /// Validate `[serve.s3_ingress_containers]` (the local S3-ingress face's per-container policies).
+    /// Each entry's `(project, site, container)` identity must be non-blank (identity is the policy
+    /// key); no `cors_allowed_origins` member may be `"*"` (the face must never echo `*` on this
+    /// credentialed write endpoint — the long-standing M3 intent); and the `(project, site, container)`
+    /// triples must be unique (a duplicate is an ambiguous override). Fail-closed at load rather than
+    /// registering an identity-less, wildcard-CORS, or ambiguous policy on the face. Boot-LOUD.
+    fn validate_s3_ingress_containers(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        let mut seen: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        for entry in &serve.s3_ingress_containers {
+            if entry.project.trim().is_empty()
+                || entry.site.trim().is_empty()
+                || entry.container.trim().is_empty()
+            {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "`project`, `site` and `container` are all required (the policy key)",
+                    cure: " — set each to the container's (project, site, container) triple",
+                });
+            }
+            // Identity terms are joined with `/` into the face's policy key (and the CORS matcher splits
+            // it back on `/`), so a `/` inside a term would collide two distinct triples. Surrounding
+            // whitespace would silently never match the credential's scope. Refuse both.
+            for term in [&entry.project, &entry.site, &entry.container] {
+                if term.contains('/') {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason: "`project`/`site`/`container` must not contain `/` (it is the policy-key \
+                                 separator — a `/` would collide two distinct triples)",
+                        cure: " — use the plain project, site and container names",
+                    });
+                }
+                if term.trim() != term.as_str() {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason: "`project`/`site`/`container` must not have leading/trailing whitespace \
+                                 (it would never match a credential's scope)",
+                        cure: " — remove the surrounding whitespace",
+                    });
+                }
+            }
+            if entry.cors_allowed_origins.iter().any(|o| o.trim() == "*") {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "`cors_allowed_origins` must never be `*` — the face must not echo a \
+                             wildcard Origin on this credentialed write endpoint",
+                    cure: " — list each exact origin (e.g. \"https://app.example.com\")",
+                });
+            }
+            // Each origin must be an exact serialized web origin, because the face compares it
+            // byte-for-byte against the browser's `Origin` header (lower-case scheme + host, no path).
+            for origin in &entry.cors_allowed_origins {
+                if let Err(reason) = validate_cors_origin(origin) {
+                    return Err(ConfigError::InvalidS3IngressContainer {
+                        scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                        reason,
+                        cure: " — use an exact origin like \"https://app.example.com\" or \
+                               \"http://localhost:3000\" (lower-case, no path or trailing slash)",
+                    });
+                }
+            }
+            if !seen.insert((
+                entry.project.clone(),
+                entry.site.clone(),
+                entry.container.clone(),
+            )) {
+                return Err(ConfigError::InvalidS3IngressContainer {
+                    scope: format!("{}/{}/{}", entry.project, entry.site, entry.container),
+                    reason: "duplicate (project, site, container) triple (ambiguous policy)",
+                    cure: " — declare at most one policy per container",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `[serve.control_listen]` (the opt-in dedicated control-plane `/api` listener). Fail
+    /// CLOSED at config load rather than binding a listener that would mislead the operator about the
+    /// control-plane exposure boundary:
+    /// - a `Tcp` control address EQUAL to the public `serve.addr` is refused — the whole point is to
+    ///   serve `/api` on a DIFFERENT listener; an equal address would be a no-op (or an outright bind
+    ///   clash) that silently leaves `/api` where it was.
+    /// - a `Unix` path must be non-blank and ABSOLUTE (the node binds exactly this path; a relative one
+    ///   is ambiguous against the process CWD).
+    /// - a `Unix.mode`, if set, must parse as octal and be `<= 0o777` (a mode is 9 permission bits).
+    ///
+    /// Boot-LOUD. (The directory-exists / bind / chown checks are serve-time, fail-closed there too.)
+    fn validate_control_listen(&self) -> Result<(), ConfigError> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(());
+        };
+        let Some(control) = serve.control_listen.as_ref() else {
+            return Ok(());
+        };
+        match control {
+            ControlListen::Tcp(ctrl_addr) => {
+                if serve.addr == Some(*ctrl_addr) {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: format!(
+                            "`control_listen` Tcp address {ctrl_addr} equals the public `serve.addr` — \
+                             the dedicated control listener must bind a DIFFERENT address"
+                        ),
+                        cure: " — bind it to a separate (e.g. mesh/private) address, or a unix socket",
+                    });
+                }
+            }
+            ControlListen::Unix { path, mode, .. } => {
+                if path.as_os_str().is_empty() {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: "`control_listen` Unix `path` is blank".to_string(),
+                        cure: " — set it to an absolute socket path (e.g. \"/run/boatramp/api.sock\")",
+                    });
+                }
+                if !path.is_absolute() {
+                    return Err(ConfigError::InvalidControlListen {
+                        reason: format!(
+                            "`control_listen` Unix `path` {} is not absolute",
+                            path.display()
+                        ),
+                        cure: " — use an absolute path (e.g. \"/run/boatramp/api.sock\")",
+                    });
+                }
+                if let Some(mode) = mode {
+                    match parse_octal_mode(mode) {
+                        None => {
+                            return Err(ConfigError::InvalidControlListen {
+                                reason: format!(
+                                    "`control_listen` Unix `mode` {mode:?} is not a valid octal file mode"
+                                ),
+                                cure: " — express it as octal, e.g. \"0600\" or \"0660\"",
+                            });
+                        }
+                        Some(m) if m > 0o777 => {
+                            return Err(ConfigError::InvalidControlListen {
+                                reason: format!(
+                                    "`control_listen` Unix `mode` {mode:?} (= {m:#o}) exceeds 0o777"
+                                ),
+                                cure: " — a file mode is 9 permission bits; use e.g. \"0600\" or \"0660\"",
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The `BOATRAMP_*` variables that populate the `[compute]` section. Kept as one
@@ -1005,12 +1184,14 @@ const JWKS_ENV_VARS: &[&str] = &[
 ];
 
 /// The `[handlers]` concurrency-lane env levers (per-component serve-admission gate + the global
-/// sync/async lane ceilings), mirroring the `serve_concurrency` / `sync_max_concurrency` /
-/// `async_max_concurrency` fields on [`HandlersConfig`]. Kept in sync by the forgot-a-knob guard test.
+/// sync/async lane ceilings + the serve-path cold-compile cap), mirroring the `serve_concurrency` /
+/// `sync_max_concurrency` / `async_max_concurrency` / `serve_compile_concurrency` fields on
+/// [`HandlersConfig`]. Kept in sync by the forgot-a-knob guard test.
 const HANDLER_CONCURRENCY_ENV_VARS: &[&str] = &[
     "BOATRAMP_HANDLERS_SERVE_CONCURRENCY",
     "BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY",
     "BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY",
+    "BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY",
 ];
 
 /// The `[handlers]` serve-path blob-read env levers (fetch-tail cut + read-through cache), mirroring the
@@ -2098,6 +2279,15 @@ pub struct HandlersConfig {
     /// global sync lane is a required safety ceiling, so a configured `0` is rejected (falls back to
     /// the host default, with a loud WARN at startup).
     pub sync_max_concurrency: Option<usize>,
+    /// Node-wide cap on CONCURRENT **serve-path cold compiles** — the cranelift compile a request pays
+    /// when its component is not yet warm (after a deploy, restart, or eviction). Concurrent requests
+    /// for the SAME component already share ONE compile; this bounds how many DISTINCT components
+    /// compile at once, so a mass cold start (a fresh replica serving many components) can't spawn one
+    /// compile thread + working set per component. Separate from the bulk precompile path, so a live
+    /// request never queues behind an apply's precompiles. Absent ⇒ the host's available parallelism;
+    /// `0` is floored to 1. Read once at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_compile_concurrency: Option<usize>,
     /// Emit the per-phase `Server-Timing` RESPONSE HEADER to clients. Default **off** (absent ⇒
     /// `false`): the per-phase breakdown always goes to the structured phase-timing LOG (operator
     /// observability), but putting it on the wire exposes internal phase structure + a timing
@@ -2913,6 +3103,19 @@ impl AuthSignerConfig {
 pub struct ServeConfig {
     /// Bind address (e.g. `0.0.0.0:8080`).
     pub addr: Option<SocketAddr>,
+    /// `[serve.control_listen]` — OPT-IN: serve the whole CONTROL SURFACE (the `/api` sub-router, the
+    /// embedded web console, and the in-serve `/mcp` endpoint) on a SEPARATE listener instead of merged
+    /// with the public vhosts (PLAN-control-listener). Absent (the default) ⇒ **byte-for-byte current
+    /// behaviour**: the control surface rides the public `addr` listener (token-gated, same transport).
+    /// When set, the control surface is **REMOVED** from the public listener (a `/api/...`, `/mcp`, or
+    /// console request there gets a fixed terminal 404, never handed to host routing) and served
+    /// ONLY on this dedicated listener — a separate TCP address, e.g. a mesh/private IP
+    /// ([`ControlListen::Tcp`]), or a local unix-domain socket ([`ControlListen::Unix`]). The node
+    /// REFUSES to serve if this listener cannot bind (fail-closed; a configured split that can't bind
+    /// never silently falls back to merged). File-only (no flat-env encoding — an enum has no sensible
+    /// flat env form), mirroring `dns_providers`/`control_plane_tls`. See [`ControlListen`].
+    #[serde(default)]
+    pub control_listen: Option<ControlListen>,
     /// Data directory for filesystem backends.
     pub data_dir: Option<PathBuf>,
     /// Base directory for **resumable** project export/import (T3). When set, `boatramp
@@ -3090,6 +3293,16 @@ pub struct ServeConfig {
     /// the node) — INSTEAD of the local S3 face. Absent ⇒ the local face is used (an fs/in-memory
     /// backend, or a cloud backend that re-transits through the local face). See [`S3IngressCloud`].
     pub s3_ingress_cloud: Option<S3IngressCloud>,
+    /// `[serve.s3_ingress_containers]` — a LIST of per-container policies for the **local** S3-ingress
+    /// face (the `s3_ingress_addr` listener): each entry's `cors_allowed_origins` CORS allow-list +
+    /// optional size/concurrency/GC caps are registered on the face for its `(project, site, container)`
+    /// triple, so a container's documented `cors_allowed_origins` + caps actually take effect. Empty
+    /// (the default) ⇒ no per-container overrides: every container falls back to same-origin-only CORS
+    /// (no cross-origin browser PUT) + the global default caps — byte-for-byte the current behaviour.
+    /// File-only (no env parity, like `dns_providers`): a Vec-of-struct has no sensible flat-env
+    /// encoding, so it is carried by the config-file layer only. See [`S3IngressContainerPolicy`].
+    #[serde(default)]
+    pub s3_ingress_containers: Vec<S3IngressContainerPolicy>,
     /// **Node-level base S3 credential source** (`[serve.s3_credential]`, task #505). When set, BOTH the
     /// S3 blob **object backend** (`--blobs s3`) and the AWS blob-upload **cloud minter**
     /// (`[serve.s3_ingress_cloud]`) source their base AWS credential from boatramp's `[secrets]` sealed
@@ -3173,6 +3386,162 @@ pub struct ServeConfig {
     /// `false` behind a plain Anycast VIP without QUIC-aware CID steering so clients
     /// stay on HTTP/2 over TCP.
     pub http3_advertise: Option<bool>,
+}
+
+/// Default unix-domain control-socket file mode when `[serve.control_listen]`'s `Unix.mode` is absent:
+/// `0600` (owner read/write only). The socket's filesystem permissions ARE the access gate for the
+/// plaintext control plane, so the default is the most restrictive — an operator widens it explicitly
+/// (e.g. `0660` + a `group`) for a local sidecar.
+pub const DEFAULT_CONTROL_SOCKET_MODE: u32 = 0o600;
+
+/// Parse an operator-supplied octal file-mode string (e.g. `"0600"`, `"660"`, or `"0o640"`) into its
+/// numeric value. Operators think in octal for file modes, and a RON integer literal cannot carry the
+/// octal intent unambiguously, so the mode is expressed as a STRING parsed here as base-8. An optional
+/// `0o`/`0O` prefix is accepted; a leading `0` is fine (it is just base-8). Returns `None` on empty
+/// input or a non-octal digit — the caller turns that into a fail-closed config error.
+pub fn parse_octal_mode(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let digits = t
+        .strip_prefix("0o")
+        .or_else(|| t.strip_prefix("0O"))
+        .unwrap_or(t);
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok()
+}
+
+/// Validate one `[serve.s3_ingress_containers]` CORS origin as an exact serialized web origin
+/// (`scheme://host[:port]`). The face compares it byte-for-byte against a browser's `Origin` header,
+/// which is always lower-case scheme + host with no path, so anything else would either never match or
+/// (for `null`/wildcards) match too much. Rules: `http`/`https` only; no surrounding whitespace; a
+/// non-empty lower-case host with no wildcard, userinfo, path, query, fragment, or trailing slash; an
+/// optional numeric port `1..=65535`; and never the opaque `null` origin.
+pub fn validate_cors_origin(origin: &str) -> Result<(), &'static str> {
+    if origin != origin.trim() {
+        return Err("a `cors_allowed_origins` entry has leading/trailing whitespace");
+    }
+    if origin.eq_ignore_ascii_case("null") {
+        return Err(
+            "`cors_allowed_origins` must never be `null` (an opaque origin any sandboxed \
+                    document can present)",
+        );
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Err("a `cors_allowed_origins` entry is not a `scheme://host[:port]` origin");
+    };
+    if scheme != "https" && scheme != "http" {
+        return Err("a `cors_allowed_origins` entry must use `https` or `http` (lower-case)");
+    }
+    if rest.contains(['/', '?', '#', '@']) {
+        return Err(
+            "a `cors_allowed_origins` entry must not carry a path, trailing slash, query, \
+                    fragment, or userinfo",
+        );
+    }
+    if rest.contains('*') {
+        return Err("a `cors_allowed_origins` entry must not contain a wildcard");
+    }
+    // Split an optional port (bracketed IPv6 literals keep their inner colons).
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((h, "")) => (h, None),
+            Some((h, tail)) => match tail.strip_prefix(':') {
+                Some(p) => (h, Some(p)),
+                None => {
+                    return Err(
+                        "a `cors_allowed_origins` entry has unexpected characters after the \
+                                IPv6 literal (only `:port` may follow `]`)",
+                    );
+                }
+            },
+            None => return Err("a `cors_allowed_origins` entry has an unterminated IPv6 literal"),
+        }
+    } else {
+        match rest.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("a `cors_allowed_origins` entry has an empty host");
+    }
+    if host.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err(
+            "a `cors_allowed_origins` entry must use a lower-case host (browsers send the \
+                    `Origin` host lower-cased, so an upper-case entry would never match)",
+        );
+    }
+    if let Some(p) = port {
+        let n = match p.parse::<u32>() {
+            Ok(n) if (1..=65535).contains(&n) => n,
+            _ => {
+                return Err("a `cors_allowed_origins` entry has an invalid port (must be 1-65535)");
+            }
+        };
+        // A browser OMITS the scheme's default port from the `Origin` it sends, so an explicit
+        // `https://x:443` / `http://x:80` entry would never match — refuse it with a clear cure.
+        if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
+            return Err(
+                "a `cors_allowed_origins` entry names the scheme's DEFAULT port explicitly \
+                        (`https://…:443` / `http://…:80`) — browsers omit it from `Origin`, so it would \
+                        never match; drop the port",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `[serve.control_listen]` — WHERE the opt-in dedicated control-surface listener binds. A tagged enum
+/// (RON: `control_listen: Tcp("10.0.0.2:9000")` or `control_listen: Unix(path: "/run/boatramp/api.sock")`).
+/// Setting EITHER variant serves the whole control surface — `/api`, the embedded console, and `/mcp` —
+/// ONLY here and removes it from the public `addr` listener (which keeps serving the public vhosts); the
+/// node fails closed (refuses to serve) if this listener cannot bind. File-only (no flat-env encoding).
+///
+/// Two variants:
+/// - [`Tcp`](ControlListen::Tcp): bind the control surface to a SEPARATE address. One application is a
+///   private/mesh IP so the control surface is reachable only from the mesh while the public gateway
+///   keeps serving `:443`. Same transport as the public listener (TLS with the node cert if the node
+///   serves TLS, else plaintext).
+/// - [`Unix`](ControlListen::Unix): bind the control surface to a LOCAL unix-domain socket (always
+///   plaintext — the filesystem permissions are the access gate), for a co-located admin sidecar/CLI.
+///   NOTE: a browser cannot reach a console over a unix socket, so the console is effectively not
+///   browser-reachable under a `Unix` listener (use `Tcp` for a browsable split console).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlListen {
+    /// Serve the control surface (`/api` + console + `/mcp`) on a dedicated TCP address (e.g. a mesh IP),
+    /// REMOVED from the public listener. Same transport as the public listener: TLS with the node cert
+    /// if the node serves TLS, plaintext otherwise. Must NOT equal `serve.addr` (the whole point is a
+    /// different listener) — an equal address is refused at config load (fail-closed, boot-LOUD).
+    Tcp(SocketAddr),
+    /// Serve the control surface (`/api` + console + `/mcp`) on a unix-domain socket (local-only,
+    /// PLAINTEXT; the filesystem permissions are the access gate). REMOVED from the public listener. The
+    /// containing directory must already exist (the node does not create it), and every directory on
+    /// its resolved path must be owned by root or the node's user and not group/other-writable without
+    /// the sticky bit — the directory permissions are the portable gate (BSD/macOS do not enforce
+    /// socket-file modes on connect; with auth disabled some directory on the path must also deny
+    /// group/other traversal). (A
+    /// browser cannot reach a console over a unix socket — use the `Tcp` variant for a browsable split
+    /// console.)
+    Unix {
+        /// Absolute path of the socket file to bind. A relative or blank path is refused at config load.
+        /// A pre-existing SOCKET is probed: a LIVE one (another instance) is refused, only a DEAD one is
+        /// replaced. The socket is staged in a private dir and renamed in with its final mode. A
+        /// pre-existing NON-socket (regular file/dir) is NEVER unlinked — the node fails closed instead.
+        path: PathBuf,
+        /// Socket file mode, as an OCTAL STRING (e.g. `"0600"`, `"0660"`). Default `0600` (owner-only)
+        /// when absent — see [`DEFAULT_CONTROL_SOCKET_MODE`]. This is the access gate: set it (with
+        /// `group` below) to the least privilege a local sidecar needs, e.g. `"0660"`. Parsed as base-8
+        /// and validated `<= 0o777` at config load (fail-closed). Expressed as a string because a RON
+        /// integer cannot carry the octal intent unambiguously.
+        #[serde(default)]
+        mode: Option<String>,
+        /// Optional group name to `chown` the socket to (pairs with a group-readable `mode` like
+        /// `"0660"`). Absent ⇒ the socket keeps its creating-process group. A group that does not exist,
+        /// or a `chown` failure, is fail-closed at serve time (the node refuses to serve).
+        #[serde(default)]
+        group: Option<String>,
+    },
 }
 
 /// `[serve.on_demand_tls]` — on-demand per-SNI TLS issuance (cap-req 03). Off unless `enabled`. When
@@ -4220,6 +4589,35 @@ pub struct S3IngressCloud {
 /// `[serve].s3_ingress_mint_max_ttl_secs` is unset: 1 hour — long enough for a browser UGC upload or a
 /// bulk-agent burst, short enough to bound a leaked short-lived credential.
 pub const DEFAULT_S3_INGRESS_MINT_MAX_TTL_SECS: u64 = 3600;
+
+/// `[serve.s3_ingress_containers]` — per-container policy for the local S3-ingress face
+/// (CORS allow-list + size/concurrency/GC caps). Each entry registers a policy for its
+/// (project, site, container) triple on the face. Empty (the default) ⇒ no per-container
+/// overrides: every container falls back to same-origin-only CORS (no cross-origin browser
+/// PUT) + the global default caps. This is the operator path that makes a container's
+/// documented `cors_allowed_origins` + caps actually take effect. File-only (no env parity,
+/// mirroring `[serve.dns_providers]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct S3IngressContainerPolicy {
+    /// The policy's project (the first term of the `(project, site, container)` scope triple).
+    /// Required — a blank value is refused at config load.
+    pub project: String,
+    /// The policy's site (the second term of the scope triple). Required — blank is refused.
+    pub site: String,
+    /// The policy's container (the third term of the scope triple). Required — blank is refused.
+    pub container: String,
+    /// Exact origins the CORS preflight/actual-request may echo. NEVER `*` (rejected at load);
+    /// an arbitrary Origin is never reflected. Empty ⇒ same-origin only.
+    pub cors_allowed_origins: Vec<String>,
+    /// Per-container object-size ceiling in bytes. `None` ⇒ the global default.
+    pub max_object_bytes: Option<u64>,
+    /// Cap on simultaneously-open multipart uploads for this container. `None` ⇒ the global default.
+    pub max_concurrent_uploads: Option<usize>,
+    /// Staging-GC TTL (seconds) for this container's incomplete multipart uploads. `None` ⇒ the
+    /// global default.
+    pub staging_gc_ttl_secs: Option<u64>,
+}
 
 /// `[serve.console]` — the embedded web console (a Wasm SPA baked into the
 /// binary with the `console` build feature). Opt-in: the static shell holds no
@@ -5621,16 +6019,19 @@ mod tests {
             ("BOATRAMP_HANDLERS_SERVE_CONCURRENCY", "0"),
             ("BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY", "128"),
             ("BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY", "16"),
+            ("BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY", "3"),
         ]))
         .expect("valid env overrides apply");
         let h = cfg.handlers.expect("handlers materialised from env");
         assert_eq!(h.serve_concurrency, Some(0), "0 = disable must round-trip");
         assert_eq!(h.sync_max_concurrency, Some(128));
         assert_eq!(h.async_max_concurrency, Some(16));
+        assert_eq!(h.serve_compile_concurrency, Some(3));
         for var in [
             "BOATRAMP_HANDLERS_SERVE_CONCURRENCY",
             "BOATRAMP_HANDLERS_SYNC_MAX_CONCURRENCY",
             "BOATRAMP_HANDLERS_ASYNC_MAX_CONCURRENCY",
+            "BOATRAMP_HANDLERS_SERVE_COMPILE_CONCURRENCY",
         ] {
             assert!(
                 HANDLER_CONCURRENCY_ENV_VARS.contains(&var),
@@ -6896,6 +7297,266 @@ mod tests {
         // Absent cert_sources ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged).
         let cfg = ServerConfig::parse(r#"( serve: () )"#).expect("no cert_sources is fine");
         assert!(cfg.serve.unwrap().cert_sources.is_empty());
+    }
+
+    #[test]
+    fn s3_ingress_containers_config_parses_and_validates() {
+        // Absent ⇒ empty (back-compat: a config without the key is byte-for-byte unchanged — every
+        // container falls back to same-origin-only CORS + the global default caps).
+        let cfg = ServerConfig::parse(r#"( serve: ( addr: "0.0.0.0:8080" ) )"#)
+            .expect("no s3_ingress_containers is fine");
+        assert!(cfg.serve.unwrap().s3_ingress_containers.is_empty());
+
+        // A valid entry parses: the full ContainerPolicy surface (CORS + all three caps).
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "https://app.example.com", "https://admin.example.com" ],
+                  max_object_bytes: 1048576, max_concurrent_uploads: 8, staging_gc_ttl_secs: 3600 ),
+                ( project: "blog", site: "main", container: "videos" ),
+            ] ) )"#,
+        )
+        .expect("a valid s3_ingress_containers list parses");
+        let pols = cfg.serve.unwrap().s3_ingress_containers;
+        assert_eq!(pols.len(), 2);
+        assert_eq!(pols[0].project, "blog");
+        assert_eq!(pols[0].site, "main");
+        assert_eq!(pols[0].container, "photos");
+        assert_eq!(
+            pols[0].cors_allowed_origins,
+            vec![
+                "https://app.example.com".to_string(),
+                "https://admin.example.com".to_string()
+            ]
+        );
+        assert_eq!(pols[0].max_object_bytes, Some(1_048_576));
+        assert_eq!(pols[0].max_concurrent_uploads, Some(8));
+        assert_eq!(pols[0].staging_gc_ttl_secs, Some(3600));
+        // The caps-less entry: identity only, no overrides.
+        assert_eq!(pols[1].container, "videos");
+        assert!(pols[1].cors_allowed_origins.is_empty());
+        assert_eq!(pols[1].max_object_bytes, None);
+
+        // `*` in the CORS list ⇒ refused (the face must never echo `*` on a credentialed write endpoint).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "*" ] ) ] ) )"#,
+        )
+        .expect_err("a `*` CORS origin must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // A blank identity term ⇒ refused (identity is the policy key).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "", container: "photos" ) ] ) )"#,
+        )
+        .expect_err("a blank site must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // A duplicate (project, site, container) triple ⇒ refused (ambiguous override).
+        let err = ServerConfig::parse(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "blog", site: "main", container: "photos" ),
+                ( project: "blog", site: "main", container: "photos",
+                  cors_allowed_origins: [ "https://app.example.com" ] ) ] ) )"#,
+        )
+        .expect_err("a duplicate (project, site, container) triple must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+            "{err:?}"
+        );
+
+        // An unknown field is rejected (`deny_unknown_fields`) — a fat-fingered key fails fast.
+        let err: Result<ServerConfig, _> = ron_options().from_str(
+            r#"( serve: ( s3_ingress_containers: [
+                ( project: "p", site: "s", container: "c", bogus: 1 ) ] ) )"#,
+        );
+        assert!(
+            err.is_err(),
+            "unknown s3_ingress_containers field must be rejected"
+        );
+    }
+
+    /// L3: a `/` in an identity term (policy-key collision), surrounding whitespace, and any CORS origin
+    /// that is not an exact lower-case `scheme://host[:port]` are refused at load; good origins pass.
+    #[test]
+    fn s3_ingress_containers_rejects_key_collisions_and_bad_origins() {
+        let parse = |project: &str, site: &str, container: &str, origin: &str| {
+            ServerConfig::parse(&format!(
+                r#"( serve: ( s3_ingress_containers: [
+                    ( project: "{project}", site: "{site}", container: "{container}",
+                      cors_allowed_origins: [ "{origin}" ] ) ] ) )"#
+            ))
+        };
+        let ok = "https://app.example.com";
+        // Identity: `/` (the policy-key separator) and surrounding whitespace are refused.
+        for (p, s, c) in [
+            ("a/b", "main", "photos"),
+            ("blog", "ma/in", "photos"),
+            ("blog", "main", "pho/tos"),
+            (" blog", "main", "photos"),
+            ("blog", "main ", "photos"),
+        ] {
+            let err = parse(p, s, c, ok).expect_err(&format!("{p}/{s}/{c} must be refused"));
+            assert!(
+                matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+                "{err:?}"
+            );
+        }
+        // Origins that are not an exact serialized origin are refused.
+        for bad in [
+            "null",
+            "NULL",
+            "https://*.example.com",
+            "https://app.example.com/",
+            "https://app.example.com/path",
+            "https://App.Example.com",
+            "ftp://app.example.com",
+            "app.example.com",
+            " https://app.example.com",
+            "https://user@app.example.com",
+            "https://app.example.com:0",
+            "https://app.example.com:99999",
+            "https://",
+            // L3 nits: an explicit default port never matches a browser Origin; junk after `]`.
+            "https://app.example.com:443",
+            "http://app.example.com:80",
+            "https://[::1]x",
+            "https://[::1]:8443x",
+        ] {
+            let err = parse("blog", "main", "photos", bad)
+                .expect_err(&format!("origin {bad:?} must be refused"));
+            assert!(
+                matches!(err, ConfigError::InvalidS3IngressContainer { .. }),
+                "{bad:?}: {err:?}"
+            );
+        }
+        // Good origins pass.
+        for good in [
+            "https://app.example.com",
+            "http://localhost:3000",
+            "https://[::1]:8443",
+            "https://[::1]",
+            "http://127.0.0.1:5173",
+            "https://app.example.com:8443",
+            "http://app.example.com:443",
+        ] {
+            parse("blog", "main", "photos", good)
+                .unwrap_or_else(|e| panic!("origin {good:?} should be accepted: {e}"));
+        }
+    }
+
+    #[test]
+    fn control_listen_config_parses_and_validates() {
+        use super::{ControlListen, DEFAULT_CONTROL_SOCKET_MODE, parse_octal_mode};
+
+        // Absent ⇒ None (back-compat: `/api` stays merged on the public listener).
+        let cfg = ServerConfig::parse(r#"( serve: ( addr: "0.0.0.0:8080" ) )"#)
+            .expect("no control_listen is fine");
+        assert!(cfg.serve.unwrap().control_listen.is_none());
+
+        // A valid Tcp control address (DIFFERENT from `addr`) parses.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( addr: "0.0.0.0:443", control_listen: Tcp("10.0.0.2:9000") ) )"#,
+        )
+        .expect("a valid Tcp control_listen parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Tcp(a) => assert_eq!(a, "10.0.0.2:9000".parse().unwrap()),
+            other => panic!("expected Tcp, got {other:?}"),
+        }
+
+        // A valid Unix control socket WITHOUT a mode parses (default 0600 applies at serve time).
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/boatramp/api.sock") ) )"#,
+        )
+        .expect("a valid Unix control_listen (no mode) parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Unix { path, mode, group } => {
+                assert_eq!(path, std::path::PathBuf::from("/run/boatramp/api.sock"));
+                assert!(
+                    mode.is_none(),
+                    "absent mode ⇒ the 0600 default at serve time"
+                );
+                assert!(group.is_none());
+            }
+            other => panic!("expected Unix, got {other:?}"),
+        }
+        // The default-mode constant is owner-only 0600.
+        assert_eq!(DEFAULT_CONTROL_SOCKET_MODE, 0o600);
+
+        // A valid Unix control socket WITH an octal mode + group parses.
+        let cfg = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/boatramp/api.sock", mode: "0660", group: "boatramp") ) )"#,
+        )
+        .expect("a valid Unix control_listen (mode + group) parses");
+        match cfg.serve.unwrap().control_listen.unwrap() {
+            ControlListen::Unix { mode, group, .. } => {
+                assert_eq!(parse_octal_mode(&mode.unwrap()), Some(0o660));
+                assert_eq!(group.as_deref(), Some("boatramp"));
+            }
+            other => panic!("expected Unix, got {other:?}"),
+        }
+
+        // A Tcp control address EQUAL to `addr` ⇒ refused (the listener must be different).
+        let err = ServerConfig::parse(
+            r#"( serve: ( addr: "0.0.0.0:443", control_listen: Tcp("0.0.0.0:443") ) )"#,
+        )
+        .expect_err("control_listen == addr must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A relative Unix path ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( control_listen: Unix(path: "api.sock") ) )"#)
+            .expect_err("a relative Unix path must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A blank Unix path ⇒ refused.
+        let err = ServerConfig::parse(r#"( serve: ( control_listen: Unix(path: "") ) )"#)
+            .expect_err("a blank Unix path must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A non-octal mode ⇒ refused.
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/x.sock", mode: "9999") ) )"#,
+        )
+        .expect_err("a non-octal mode must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // A mode > 0o777 ⇒ refused.
+        let err = ServerConfig::parse(
+            r#"( serve: ( control_listen: Unix(path: "/run/x.sock", mode: "1000") ) )"#,
+        )
+        .expect_err("a mode > 0o777 must be refused");
+        assert!(
+            matches!(err, ConfigError::InvalidControlListen { .. }),
+            "{err:?}"
+        );
+
+        // The octal parser accepts the common operator spellings.
+        assert_eq!(parse_octal_mode("0600"), Some(0o600));
+        assert_eq!(parse_octal_mode("600"), Some(0o600));
+        assert_eq!(parse_octal_mode("0o640"), Some(0o640));
+        assert_eq!(parse_octal_mode("777"), Some(0o777));
+        assert_eq!(parse_octal_mode(""), None);
+        assert_eq!(parse_octal_mode("8"), None); // 8 is not an octal digit
     }
 
     /// Equivalence (project): a `project.cfg` authored in RON and in equivalent JSON

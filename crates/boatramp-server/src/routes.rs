@@ -32,12 +32,78 @@ pub fn router_with(
 /// opaque; a caller only passes it (with the router) into a serve loop
 /// ([`serve_tls`](crate::serve_tls) / [`serve_plaintext`](crate::serve_plaintext) / the
 /// splice loop) via [`ServeInput`](crate::ServeInput).
+///
+/// This is the DEFAULT (merged) build: the control-plane `/api` sub-router is merged onto the one
+/// returned public router, reachable (token-gated) on the public listener — byte-for-byte the historical
+/// behaviour. For the opt-in SPLIT build (serve `/api` on a dedicated control listener, removed from the
+/// public router) use [`router_with_fast_split`].
 pub fn router_with_fast(
     deploy: DeployStore,
     auth: Auth,
     handlers: HandlerRuntime,
     options: ServerOptions,
 ) -> (Router, crate::serve_pipeline::FastServe) {
+    let (public, _control, fast) = build_app_routers(deploy, auth, handlers, options, None);
+    debug_assert!(
+        _control.is_none(),
+        "the merged build returns no separate control router"
+    );
+    (public, fast)
+}
+
+/// Like [`router_with_fast`] but builds the SPLIT control-plane deployment (PLAN-control-listener):
+/// the returned PUBLIC router has the WHOLE control surface **removed** — `/api`, the embedded console,
+/// and the in-serve `/mcp` endpoint (a request to any of them gets a fixed terminal 404 from the
+/// control-surface tombstone and never reaches `serve_by_host`) — and the returned CONTROL router
+/// carries ALL THREE (plus `/.well-known/boatramp-bootstrap-identity`): the
+/// standalone, SELF-SUFFICIENT `/api` router (every shared extension replicated onto it directly), its
+/// own `/healthz` + `/readyz`, the console mount, and `/mcp`. The [`FastServe`] handle belongs to the
+/// PUBLIC router (the `serve_by_host` hot path); the control router is a plain axum router served
+/// without a fast path.
+///
+/// Serving the public router alone is exactly the merged build minus the control surface, so a
+/// deployment that sets `[serve.control_listen]` serves the control surface on a SEPARATE listener with
+/// no other behavioural change. See [`router_with_fast`] for the default (merged) build.
+///
+/// (A browser cannot reach a console served over a unix-domain control socket, so with a `Unix`
+/// control listener the console is effectively not browser-reachable — an accepted consequence; use a
+/// `Tcp` control listener for a browsable console on the split listener.)
+///
+/// `control` is WHERE the control router will be served; it fixes the control router's own
+/// [`ServedOverTls`] (a unix socket is plaintext even on a TLS node — see [`control_served_over_tls`]).
+pub fn router_with_fast_split(
+    deploy: DeployStore,
+    auth: Auth,
+    handlers: HandlerRuntime,
+    options: ServerOptions,
+    control: &crate::ControlListenTarget,
+) -> (Router, Router, crate::serve_pipeline::FastServe) {
+    let split = ControlSplit {
+        served_over_tls: control_served_over_tls(control, options.served_over_tls),
+    };
+    let (public, control, fast) = build_app_routers(deploy, auth, handlers, options, Some(split));
+    (
+        public,
+        control.expect("the split build always returns a control router"),
+        fast,
+    )
+}
+
+/// The shared router builder behind [`router_with_fast`] (merged, `split_control = false`) and
+/// [`router_with_fast_split`] (`split_control = true`). It builds the public `app` and the
+/// self-sufficient control `api` router once; `split_control` decides whether the whole control surface
+/// (`/api` + the console + `/mcp`) is merged onto the public router (and no separate control router is
+/// returned) or assembled onto a separate control router (returned as the second element). The
+/// `FastServe` handle, the daemon-reload task, and the `project_scope`/`access_log` outer wrap are
+/// identical on both builds; only WHERE the control surface mounts differs.
+fn build_app_routers(
+    deploy: DeployStore,
+    auth: Auth,
+    handlers: HandlerRuntime,
+    options: ServerOptions,
+    split: Option<ControlSplit>,
+) -> (Router, Option<Router>, crate::serve_pipeline::FastServe) {
+    let split_control = split.is_some();
     // Opt-in CORS allowlist for the control-plane API; empty ⇒ CORS off.
     // Captured before `options` is partially moved below.
     let cors_origins = options.cors_allowed_origins.clone();
@@ -1016,7 +1082,7 @@ pub fn router_with_fast(
     // for the operator `sql move` maintenance op. Only present with the handlers
     // runtime (no guest SQL ⇒ nothing to relocate); a lean static server leaves it
     // `None`, and the move handler then fails closed with a clear 501. Rides as an
-    // app-level extension so it reaches the merged control-plane API.
+    // app-level extension so it reaches the control-plane API.
     #[cfg(feature = "handlers")]
     let sql_backends_cap: Option<Arc<dyn boatramp_core::sql::SqlBackends>> =
         handlers.sql_backends();
@@ -1036,42 +1102,77 @@ pub fn router_with_fast(
         // Set later by `FastServe::advertise_http3` where the router gets the Alt-Svc layer.
         alt_svc: None,
     };
+
+    // === Make the control-plane `/api` router SELF-SUFFICIENT ===
+    // Replicate onto `api` EXACTLY the shared extensions the `/api` handlers read — the ones the
+    // historical single-listener code layered on the merged app AFTER `.merge(api)`, so they reached
+    // the api routes: the handler runtime, the guest-SQL provider, implicit-routing, the preview policy
+    // + the `Auth` handle (`whoami` et al. read `Extension<Auth>`), the security posture, the listener
+    // scheme, and the daemon runtime. (`readiness` / `rate_limiter` / `BootstrapAttestation` were layered
+    // PRE-merge — read only by the PUBLIC serving/health/attestation routes (`serve_by_host`, `/readyz`,
+    // `/.well-known/boatramp-bootstrap-identity`) — so they are NOT replicated onto `api`; the dedicated
+    // control listener's own `/healthz`+`/readyz` get their own `readiness`+`daemon`+state below.)
+    // Replicating the SAME values makes the default merged build byte-equivalent (the merge just layers
+    // identical values on both sub-routers; proved by `control_listen_none_merge_is_byte_equivalent`) and
+    // lets `api` stand alone on a dedicated listener. A MISSING extension here would be a runtime 500 on
+    // that `/api` endpoint — the split test asserts a representative endpoint returns 401-not-500.
+    let api = api
+        .layer(Extension(handlers.clone()))
+        .layer(Extension(sql_backends_cap.clone()))
+        .layer(Extension(implicit_routing))
+        .layer(Extension(preview_policy))
+        .layer(Extension(preview_auth.clone()))
+        .layer(Extension(posture))
+        .layer(Extension(daemon.clone()));
+    // The listener scheme (`ServedOverTls`) is the one shared extension whose VALUE depends on the
+    // listener: merged ⇒ the node's transport (exactly as before); split ⇒ the control listener's own
+    // transport (L6 — a unix control socket is plaintext even on a TLS node).
+    let api = match split {
+        None => api.layer(Extension(served_over_tls)),
+        Some(ControlSplit {
+            served_over_tls: control_tls,
+        }) => api.layer(Extension(ServedOverTls(control_tls))),
+    };
+
+    // Clones for the SPLIT control listener's OWN health probes (readyz needs `deploy` state, healthz
+    // the `daemon`, readyz the `readiness` flag). Captured BEFORE `deploy`/`readiness` move into the
+    // public app below. `None` in the merged build — the public listener keeps the probes it already has.
+    let control_health_deploy = split_control.then(|| deploy.clone());
+    let control_health_readiness = split_control.then(|| readiness.clone());
+    let control_health_daemon = split_control.then(|| daemon.clone());
+    // The bootstrap-TLS identity attestation is ALSO served on the control listener in the split build
+    // (M3): `cluster join` and the `auth` pin fetch read `/.well-known/boatramp-bootstrap-identity` from
+    // the SAME base URL as `/api`, so a split seed must answer it where `/api` lives.
+    let control_bootstrap_attestation = split_control.then(|| bootstrap_attestation.clone());
+    // The live daemon runtime for the PUBLIC listener's control-surface tombstone (M3), which needs the
+    // live console mount to recognise the console path.
+    let public_tombstone_daemon = split_control.then(|| daemon.clone());
+
+    // The PUBLIC app: health + serving + previews + webhooks + the `serve_by_host` fallback, carrying
+    // the extensions those routes read. Applied directly here (rather than post-merge on one combined
+    // app, as the historical code did) so they wrap exactly the public routes; the control `api` carries
+    // its own identical copies of the shared ones, so `app.merge(api)` below reproduces the old
+    // single-listener router exactly.
     let app = app
         .fallback(serve_by_host)
         .with_state(deploy)
         .layer(Extension(BootstrapAttestation(bootstrap_attestation)))
-        // Readiness/drain flag read by `/readyz` (AC-1); layered on the public `app`
-        // so the probe sees it without going through the authed `api` sub-router.
+        // Readiness/drain flag read by `/readyz` (AC-1) + rate limiter read by the serving path. These
+        // are PUBLIC-serving-only (the historical pre-merge layers), not replicated onto `api`.
         .layer(Extension(readiness))
         .layer(Extension(rate_limiter))
-        .merge(api)
-        // The handler runtime (engine + per-site binding backends) rides as an
-        // extension, like the rate limiter; added after `merge` so it reaches
-        // both the public serving routes and the control-plane API (activation
-        // runs the handler compile-gate). An empty runtime means handlers off.
-        .layer(Extension(handlers))
-        // The guest SQL data-plane provider, for the `sql move` maintenance op
-        // (`None` on a node without handlers ⇒ the handler returns 501).
+        .layer(Extension(handlers.clone()))
         .layer(Extension(sql_backends_cap))
-        // Whether an unmatched host may resolve implicitly (first-label / sole
-        // site); gated to dev/single-tenant/loopback by `serve`.
         .layer(Extension(implicit_routing))
-        // Preview-access policy + an Auth handle the preview handlers consult
-        // when previews are token-gated.
         .layer(Extension(preview_policy))
-        .layer(Extension(preview_auth));
-    // (`issuer`, `bootstrap`, `mesh_control`, and `oidc_state` are control-plane
-    // only; they are layered on the `api` sub-router above so they stay off the
-    // hot-path serving route. `whoami` reads the `Auth` extension directly.)
-    // The resolved security posture, for the gateway / proxy / domain-verify /
-    // upload paths to consult (the findings read it via `Extension`).
-    let app = app.layer(Extension(posture));
-    // The listener's connection scheme.
-    let app = app.layer(Extension(served_over_tls));
-    // The dynamic daemon-config runtime, for the API + request-path reads.
-    // Convergence is notification-driven: an immediate reload at startup, then on
-    // every `notify_reload()` (SIGHUP / changelog / local write), with a long
-    // backstop tick for the Raft-follower path that isn't hooked to a notification.
+        .layer(Extension(preview_auth))
+        .layer(Extension(posture))
+        .layer(Extension(served_over_tls))
+        .layer(Extension(daemon.clone()));
+
+    // The dynamic daemon-config runtime reload task. Convergence is notification-driven: an immediate
+    // reload at startup, then on every `notify_reload()` (SIGHUP / changelog / local write), with a long
+    // backstop tick for the Raft-follower path that isn't hooked to a notification. Spawned ONCE.
     tokio::spawn({
         let daemon = daemon.clone();
         let deploy = daemon_init_deploy;
@@ -1087,42 +1188,180 @@ pub fn router_with_fast(
             }
         }
     });
-    // A handle for the console middleware (a live read of the daemon config),
-    // captured before `daemon` is moved into the extension below.
+    // Handles for the console middleware + the `/mcp` live enable/disable kill-switch (live reads of the
+    // daemon config). `daemon` itself is already carried as an Extension on both `api` and `app` above.
     #[cfg(feature = "console")]
     let console_daemon = daemon.clone();
-    // Likewise for the `/mcp` live enable/disable kill-switch.
     #[cfg(feature = "mcp")]
     let mcp_daemon = daemon.clone();
-    let app = app.layer(Extension(daemon));
-    // Embedded web console (feature `console`): a middleware that intercepts the
-    // configured host+path before the site fallback. Always layered — the mount is
-    // a live `DaemonConfig` value, so the console can be enabled/disabled at runtime
-    // (a disabled console is a pass-through). See [`console::mount`].
-    #[cfg(feature = "console")]
-    let app = console::mount(app, console_daemon);
-    // The in-`serve` HTTP MCP endpoint (`/mcp`): on by default when compiled. Its
-    // tools dispatch in-process through a clone of the fully-assembled app (all
-    // extensions + the API's `require_auth`), carrying the caller's forwarded
-    // bearer. Built from `app.clone()` here — before `/mcp` itself is merged in — so
-    // the backend router has every handler extension but not `/mcp` (no recursion).
-    #[cfg(feature = "mcp")]
-    let app = {
-        let mcp = crate::mcp_http::mcp_router(app.clone(), mcp_auth, mcp_origin, mcp_daemon);
-        app.merge(mcp)
+
+    // Assemble the WHOLE control surface (`/api` + the embedded console + the in-serve `/mcp`) onto a
+    // base router and finalize it into a served router. The console is a middleware that intercepts its
+    // configured host+path (a disabled console is a pass-through); `/mcp` is an in-serve endpoint whose
+    // tools dispatch in-process into `mcp_backend` (`None` ⇒ the console-mounted app itself). The result
+    // is wrapped in the `project_scope` → `access_log` outer middleware (see [`wrap_control_surface`]).
+    //
+    // In the DEFAULT (merged) build this is called ONCE on `public.merge(api)`, so `/api`, the console
+    // and `/mcp` all ride the one public listener — byte-for-byte the historical behaviour. In the SPLIT
+    // build it is called ONCE on the CONTROL base (`/api` + health), so the console and `/mcp` follow
+    // `/api` onto the dedicated control listener; the public listener gets the plain outer wrap only
+    // (no `/api`, no console, no `/mcp`).
+    let assemble_control_surface = |app: Router, mcp_backend_override: Option<Router>| -> Router {
+        #[cfg(feature = "console")]
+        let app = console::mount(app, console_daemon.clone());
+        #[cfg(feature = "mcp")]
+        let app = {
+            let backend = mcp_backend_override.unwrap_or_else(|| app.clone());
+            let mcp = crate::mcp_http::mcp_router(
+                backend,
+                mcp_auth.clone(),
+                mcp_origin.clone(),
+                mcp_daemon.clone(),
+            );
+            app.merge(mcp)
+        };
+        #[cfg(not(feature = "mcp"))]
+        let _ = mcp_backend_override;
+        wrap_control_surface(app)
     };
-    // Project-scope rewrite must run *before* routing so `/api/projects/{proj}/sites/…`
-    // is rewritten to its global form (and tagged with its `ProjectContext`) before the
-    // route/fallback is chosen. A `Router::layer` runs *after* routing, so instead wrap
-    // the fully-assembled app as the `fallback_service` of a thin outer router: every
-    // request hits that fallback, so the outer layer runs for all of them ahead of the
-    // inner router's own routing. `access_log` stays outermost (it logs the original
-    // path the client sent); `project_scope` is a no-op for every non-project path.
-    let router = Router::new()
+
+    if split_control {
+        // SPLIT: the WHOLE control surface (`/api` + console + `/mcp`) is served ONLY on the dedicated
+        // control listener. The public router serves the public vhosts + its own health and NOTHING of
+        // the control surface. A request to `/api[/…]`, `/mcp[/…]`, or the live console path on the
+        // public listener gets a fixed terminal 404 from the control-surface TOMBSTONE (M3) — it never
+        // falls through to `serve_by_host`, so a stale client's bearer token / PoP proof / bootstrap
+        // secret / join token can never reach tenant guest code or a proxied upstream. The tombstone
+        // runs inside `access_log` (so it is logged) and BEFORE `project_scope` (no control-plane path
+        // rewriting on the public edge).
+        let public = Router::new()
+            .fallback_service(app)
+            .layer(axum::middleware::from_fn(project_scope))
+            .layer(axum::middleware::from_fn_with_state(
+                ControlSurfaceTombstone(
+                    public_tombstone_daemon.expect("split build captures the tombstone daemon"),
+                ),
+                control_surface_tombstone,
+            ))
+            .layer(axum::middleware::from_fn(access_log));
+        // The control listener's OWN health probes (the public listener keeps its own). `readyz` needs
+        // `deploy` state + the `readiness` flag; `healthz` needs the `daemon` runtime. A separate
+        // sub-router merged in, so these carry their own extensions distinct from `api`'s.
+        // Plus the bootstrap-TLS identity attestation (M3): `cluster join` / the `auth` pin fetch read it
+        // from the same base URL as `/api`, so a split seed answers it on the control listener too.
+        let health = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
+            .route(
+                "/.well-known/boatramp-bootstrap-identity",
+                get(serve_bootstrap_identity),
+            )
+            .with_state(control_health_deploy.expect("split build captures the control deploy"))
+            .layer(Extension(
+                control_health_readiness.expect("split build captures the control readiness"),
+            ))
+            .layer(Extension(
+                control_health_daemon.expect("split build captures the control daemon"),
+            ))
+            .layer(Extension(BootstrapAttestation(
+                control_bootstrap_attestation.expect("split build captures the attestation"),
+            )));
+        // The control router = `/api` (self-sufficient) + health + console + `/mcp`. `/mcp`'s backend
+        // (`None`) is the console-mounted control app, which carries the full auth-gated `/api`. Give it
+        // an explicit 404 fallback (the control listener serves the control surface + health and nothing
+        // else): a CUSTOM fallback is what the console-intercept layer wraps and what survives the later
+        // `/mcp` merge — the public merged build gets this for free from its `serve_by_host` fallback,
+        // but the control base has no such catch-all, so without this the console path 404s.
+        let control_base = api.merge(health).fallback(control_not_found);
+        let control = assemble_control_surface(control_base, None);
+        (public, Some(control), fast)
+    } else {
+        // DEFAULT (merged): `/api` + console + `/mcp` all merged onto the public router — byte-for-byte
+        // the historical single-listener build. `mcp_backend_override = None` ⇒ `/mcp`'s backend is the
+        // console-mounted merged app itself, exactly as before.
+        let router = assemble_control_surface(app.merge(api), None);
+        (router, None, fast)
+    }
+}
+
+/// Wrap a fully-assembled control/public app in the `project_scope` → `access_log` outer middleware,
+/// as the `fallback_service` of a thin outer router. `project_scope` must run BEFORE routing (so
+/// `/api/projects/{proj}/…` is rewritten + tagged before the route is chosen), and a `Router::layer`
+/// runs AFTER routing — so every request hits the wrapped app via the outer router's fallback, which
+/// runs the outer layers first. `access_log` stays outermost (it logs the original client path).
+fn wrap_control_surface(app: Router) -> Router {
+    Router::new()
         .fallback_service(app)
         .layer(axum::middleware::from_fn(project_scope))
-        .layer(axum::middleware::from_fn(access_log));
-    (router, fast)
+        .layer(axum::middleware::from_fn(access_log))
+}
+
+/// The split-build parameters [`build_app_routers`] needs about the dedicated control listener.
+#[derive(Clone, Copy)]
+struct ControlSplit {
+    /// The control router's own [`ServedOverTls`] (its transport, not the public listener's).
+    served_over_tls: bool,
+}
+
+/// The listener scheme the CONTROL router must report (L6): a `Tcp` control listener uses the node's
+/// transport (TLS iff the node serves TLS — it shares the node's reloadable cert); a `Unix` control
+/// socket is ALWAYS plaintext, even on a TLS node, so it must not inherit `ServedOverTls(true)`.
+/// (Consequence: with `require_channel_bound_tokens`, holder-bound tokens are refused over the socket —
+/// there is no TLS client key to bind.)
+pub(crate) fn control_served_over_tls(
+    control: &crate::ControlListenTarget,
+    node_served_over_tls: bool,
+) -> bool {
+    match control {
+        crate::ControlListenTarget::Tcp(_) => node_served_over_tls,
+        crate::ControlListenTarget::Unix { .. } => false,
+    }
+}
+
+/// Middleware state for the public listener's control-surface tombstone: the live daemon runtime (the
+/// console mount is a live `DaemonConfig` value).
+#[derive(Clone)]
+struct ControlSurfaceTombstone(Arc<DaemonRuntime>);
+
+/// The PUBLIC listener's terminal guard in the split build (M3): `/api`, `/api/*`, `/mcp`, `/mcp/*`, and
+/// the live console path (+ its subpaths, using the SAME predicate the console middleware and the
+/// fast-path classifier use) answer a fixed `404` WITHOUT consulting `serve_by_host`. Before the split,
+/// `/api` never reached tenant code; this keeps it that way when the control surface moves elsewhere —
+/// a stale client's credentials sent to the old base URL are dropped here, not handed to a guest
+/// handler, a default site, or a proxied upstream.
+async fn control_surface_tombstone(
+    axum::extract::State(state): axum::extract::State<ControlSurfaceTombstone>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    #[allow(unused_mut)]
+    let mut control_path =
+        path == "/api" || path.starts_with("/api/") || path == "/mcp" || path.starts_with("/mcp/");
+    #[cfg(feature = "console")]
+    if !control_path {
+        let host = request
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(crate::strip_port)
+            .unwrap_or("");
+        control_path = crate::console::would_intercept(&state.0.effective(), host, path);
+    }
+    #[cfg(not(feature = "console"))]
+    let _ = &state.0;
+    if control_path {
+        return (axum::http::StatusCode::NOT_FOUND, "not found\n").into_response();
+    }
+    next.run(request).await
+}
+
+/// The dedicated control listener's catch-all: anything that is not the control surface (`/api`,
+/// `/mcp`, the console) or a health probe → `404`. Set as an EXPLICIT fallback on the control router so
+/// the console-intercept layer wraps it (a default fallback is reset by the later `/mcp` merge, losing
+/// the layer) — the public merged build gets the same behaviour from its `serve_by_host` fallback.
+async fn control_not_found() -> axum::http::StatusCode {
+    axum::http::StatusCode::NOT_FOUND
 }
 
 #[cfg(test)]
@@ -1500,6 +1739,484 @@ mod readyz_drain_tests {
             status(&app, "/healthz").await,
             StatusCode::OK,
             "liveness must stay green while draining (AC-1)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod control_listen_split_tests {
+    //! PLAN-control-listener: the opt-in configurable split of the WHOLE control surface (`/api` + the
+    //! embedded console + the in-serve `/mcp`) onto a dedicated listener. These prove the routing split
+    //! in-process (no full node bind):
+    //!
+    //! 1. SPLIT removal — with the split build, `/api`, `/mcp`, and the console path are PRESENT on the
+    //!    control router and ABSENT on the public router (each is a terminal 404 from the tombstone,
+    //!    REMOVED not filtered), while both routers keep their own `/healthz` + `/readyz`.
+    //! 2. Extension completeness — a representative `/api` endpoint that reads the MOST-replicated shared
+    //!    extension (`Extension<Arc<HandlerRuntime>>`, the `handlers` runtime) runs to a NON-500 response
+    //!    on the standalone control router with auth disabled. A 500 ("Missing request extension") is
+    //!    exactly what an incomplete replication would produce, so this is the decisive check.
+    //! 3. Control-surface gating — with auth ENABLED (and the console enabled), the control router serves
+    //!    `/api` (401 auth challenge, NOT 500), `/mcp` (401 token gate, present — NOT 404), and the
+    //!    console path (200), while the public router has all three REMOVED (404).
+    //! 4. Merge equivalence — with the DEFAULT merged build, the whole control surface rides the one
+    //!    public router exactly as before (`/api` 401, `/mcp` 401, console 200, and handlers run to 200).
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use boatramp_core::cose::Signer as _;
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::kv::MemoryKv;
+    use tower::ServiceExt as _;
+
+    use crate::{Auth, HandlerRuntime, ServerOptions};
+
+    /// A TCP control target (the transport only fixes the control router's `ServedOverTls`).
+    fn tcp_target() -> crate::ControlListenTarget {
+        crate::ControlListenTarget::Tcp("127.0.0.1:0".parse().unwrap())
+    }
+
+    /// The console mount path the tests enable (via [`opts_with_console`]).
+    #[cfg_attr(not(feature = "console"), allow(dead_code))]
+    const CONSOLE_PATH: &str = "/_console";
+
+    fn deploy() -> DeployStore {
+        DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(std::env::temp_dir())),
+            Arc::new(MemoryKv::new()),
+        )
+    }
+
+    /// A real (verify-capable) auth config, so an unauthenticated `/api` request is CHALLENGED (401)
+    /// by `require_auth` rather than let straight through.
+    fn enabled_auth() -> Auth {
+        let signer =
+            boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256);
+        Auth::with_key(signer.public_key(), Arc::new(MemoryKv::new()))
+    }
+
+    /// Options with the embedded console ENABLED at `*` + [`CONSOLE_PATH`], so the console mount is
+    /// present (and can be observed following the control surface). A no-op without the `console`
+    /// feature (there is nothing to mount), so the console assertions are feature-gated to match.
+    fn opts_with_console() -> ServerOptions {
+        #[cfg(feature = "console")]
+        {
+            ServerOptions {
+                console: Some(crate::console::ConsoleMount::resolve(
+                    Some("*".to_string()),
+                    Some(CONSOLE_PATH.to_string()),
+                )),
+                ..Default::default()
+            }
+        }
+        #[cfg(not(feature = "console"))]
+        {
+            ServerOptions::default()
+        }
+    }
+
+    async fn status(app: &axum::Router, path: &str) -> StatusCode {
+        // Seed a peer `ConnectInfo` the way a real connection does — the `serve_by_host` fallback
+        // extracts `ConnectInfo<SocketAddr>`, so a public-listener fall-through (`/api` removed) reaches
+        // it properly instead of 500-ing on a missing extractor in this in-process `oneshot`.
+        let mut req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// (1) + (2): with the split build and auth DISABLED, `/api/*` endpoints RUN on the standalone
+    /// control router (proving the extension replication is complete — no 500), and are GONE from the
+    /// public router (a `/api/...` request there is a terminal 404). Both routers
+    /// keep health.
+    #[tokio::test]
+    async fn split_removes_api_from_public_and_control_extensions_are_complete() {
+        let (public, control, _fast) = crate::router_with_fast_split(
+            deploy(),
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            ServerOptions::default(),
+            &tcp_target(),
+        );
+
+        // CONTROL: `/api/sites` runs (State<DeployStore> + Extension<ProjectContext> present) → 200,
+        // never a 500 from a missing extension / un-tagged ProjectContext.
+        assert_eq!(
+            status(&control, "/api/sites").await,
+            StatusCode::OK,
+            "the standalone control router must serve /api/sites (state + ProjectContext replicated)"
+        );
+        // CONTROL: the control listener carries its OWN health probes.
+        assert_eq!(status(&control, "/healthz").await, StatusCode::OK);
+        assert_eq!(status(&control, "/readyz").await, StatusCode::OK);
+
+        // PUBLIC: `/api/sites` is REMOVED — the control-surface tombstone answers a terminal 404
+        // (an unmatched host) → 404. Crucially it does NOT reach `list_sites` (which would be 200).
+        let public_api = status(&public, "/api/sites").await;
+        assert_ne!(
+            public_api,
+            StatusCode::OK,
+            "/api must NOT be served on the public listener in the split build"
+        );
+        assert_eq!(
+            public_api,
+            StatusCode::NOT_FOUND,
+            "a /api request on the public listener is a terminal 404"
+        );
+        // PUBLIC: keeps its own health + serving fallback.
+        assert_eq!(status(&public, "/healthz").await, StatusCode::OK);
+        assert_eq!(status(&public, "/readyz").await, StatusCode::OK);
+    }
+
+    /// (1): the WHOLE control surface — `/api`, `/mcp`, AND the console path — is REMOVED from the public
+    /// listener in the split build (each → 404 via `serve_by_host`). Console enabled so its path would
+    /// otherwise be served; `/mcp` and the console assertions are feature-gated.
+    #[tokio::test]
+    async fn split_removes_mcp_and_console_from_public_too() {
+        let (public, _control, _fast) = crate::router_with_fast_split(
+            deploy(),
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            opts_with_console(),
+            &tcp_target(),
+        );
+        assert_eq!(
+            status(&public, "/api/sites").await,
+            StatusCode::NOT_FOUND,
+            "/api is removed from the public listener"
+        );
+        #[cfg(feature = "mcp")]
+        assert_eq!(
+            status(&public, "/mcp").await,
+            StatusCode::NOT_FOUND,
+            "/mcp is removed from the public listener (moved to the control listener)"
+        );
+        #[cfg(feature = "console")]
+        assert_eq!(
+            status(&public, CONSOLE_PATH).await,
+            StatusCode::NOT_FOUND,
+            "the console is removed from the public listener (moved to the control listener)"
+        );
+        // The public listener still serves its own health.
+        assert_eq!(status(&public, "/healthz").await, StatusCode::OK);
+    }
+
+    /// (2) decisive: the control router's `handlers` extension (the most-consumed replicated extension,
+    /// read by `node_instance_stats` at `/api/instance-stats`) is present — the endpoint runs to a 200,
+    /// NOT a 500 "Missing request extension". Only meaningful with the `handlers` feature (the route +
+    /// the `Arc<HandlerRuntime>` extension both exist then).
+    #[cfg(feature = "handlers")]
+    #[tokio::test]
+    async fn control_router_has_the_replicated_handlers_extension() {
+        let (_public, control, _fast) = crate::router_with_fast_split(
+            deploy(),
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            ServerOptions::default(),
+            &tcp_target(),
+        );
+        // `node_instance_stats` extracts `Extension<Arc<HandlerRuntime>>`. A missing extension ⇒ axum
+        // returns 500. Present (disabled runtime) ⇒ 200 with `{"handlers": false}`.
+        assert_eq!(
+            status(&control, "/api/instance-stats").await,
+            StatusCode::OK,
+            "the replicated `handlers` extension must reach the control /api handlers (no 500)"
+        );
+    }
+
+    /// (3): with auth ENABLED and the console enabled, the CONTROL router serves the whole control
+    /// surface — `/api` (401 auth challenge, NOT 500), `/mcp` (401 token gate, present — NOT 404), and
+    /// the console path (200) — while the PUBLIC router has all three removed (404). `/mcp` + console
+    /// assertions are feature-gated.
+    #[tokio::test]
+    async fn split_serves_whole_control_surface_on_control_not_public() {
+        let (public, control, _fast) = crate::router_with_fast_split(
+            deploy(),
+            enabled_auth(),
+            HandlerRuntime::disabled(),
+            opts_with_console(),
+            &tcp_target(),
+        );
+
+        // CONTROL serves the whole control surface.
+        assert_eq!(
+            status(&control, "/api/sites").await,
+            StatusCode::UNAUTHORIZED,
+            "an unauthenticated /api request on the control router must be 401, not 500"
+        );
+        #[cfg(feature = "mcp")]
+        assert_eq!(
+            status(&control, "/mcp").await,
+            StatusCode::UNAUTHORIZED,
+            "/mcp is present on the control router and token-gated (401, not 404)"
+        );
+        #[cfg(feature = "console")]
+        assert_eq!(
+            status(&control, CONSOLE_PATH).await,
+            StatusCode::OK,
+            "the console is served on the control router"
+        );
+        assert_eq!(status(&control, "/healthz").await, StatusCode::OK);
+
+        // PUBLIC has all three REMOVED.
+        assert_eq!(
+            status(&public, "/api/sites").await,
+            StatusCode::NOT_FOUND,
+            "the public router must not serve /api — removed, not present-and-gated"
+        );
+        #[cfg(feature = "mcp")]
+        assert_eq!(status(&public, "/mcp").await, StatusCode::NOT_FOUND);
+        #[cfg(feature = "console")]
+        assert_eq!(status(&public, CONSOLE_PATH).await, StatusCode::NOT_FOUND);
+    }
+
+    /// Send `GET path` with an explicit `Host` (+ optional `Authorization`) and a peer `ConnectInfo`.
+    async fn status_host(
+        app: &axum::Router,
+        host: &str,
+        path: &str,
+        bearer: Option<&str>,
+    ) -> StatusCode {
+        let mut req = Request::builder()
+            .uri(path)
+            .header(axum::http::header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        if let Some(b) = bearer {
+            req.headers_mut()
+                .insert(axum::http::header::AUTHORIZATION, b.parse().unwrap());
+        }
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// M3 regression: in the split build, a stale client sending a control-plane credential to the
+    /// PUBLIC listener's `/api`, `/mcp`, or console path must hit a terminal 404 — it must NEVER fall
+    /// through to `serve_by_host` and reach tenant code. The fixture is a gateway site on `gw.local`
+    /// proxying `/**` to a recording upstream: before the tombstone, `GET /api/sites` with
+    /// `Host: gw.local` was proxied there, bearer token and all.
+    #[tokio::test]
+    async fn m3_public_control_paths_never_reach_tenant_code() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use boatramp_core::config::{DomainConfig, SiteConfig};
+        use boatramp_core::deploy::Manifest;
+        use boatramp_core::gateway::{GatewayConfig, GatewayRoute, Upstream};
+        use boatramp_core::project::ProjectRef;
+        use boatramp_core::security::SecurityProfile;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // A recording upstream: counts every connection that reaches it.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        {
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = up.accept().await {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        let body = b"from-upstream";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    });
+                }
+            });
+        }
+
+        // A gateway site on `gw.local` proxying everything to the upstream.
+        let deploy = deploy();
+        deploy
+            .set_site_config(
+                ProjectRef::DEFAULT,
+                "gw",
+                &SiteConfig {
+                    domains: DomainConfig {
+                        primary: Some("gw.local".into()),
+                        ..Default::default()
+                    },
+                    gateway: Some(GatewayConfig {
+                        upstreams: std::iter::once((
+                            "backend".to_string(),
+                            Upstream {
+                                target: format!("http://{up_addr}"),
+                                ..Default::default()
+                            },
+                        ))
+                        .collect(),
+                        routes: vec![GatewayRoute {
+                            matches: "/**".into(),
+                            upstream: "backend".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = deploy.put_manifest(&Manifest::default()).await.unwrap();
+        deploy
+            .activate(ProjectRef::DEFAULT, "gw", &id)
+            .await
+            .unwrap();
+
+        // Permissive Dev posture so the private loopback upstream is reachable (the strict default
+        // would refuse it — we need the leak path to be REAL for the test to mean anything).
+        let opts = ServerOptions {
+            posture: SecurityProfile::Dev.preset(),
+            ..opts_with_console()
+        };
+        let (public, _control, _fast) = crate::router_with_fast_split(
+            deploy,
+            enabled_auth(),
+            HandlerRuntime::disabled(),
+            opts,
+            &tcp_target(),
+        );
+
+        // Sanity: an ordinary site path IS proxied (the fixture leaks if consulted).
+        assert_eq!(
+            status_host(&public, "gw.local", "/hello", None).await,
+            StatusCode::OK
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Every control-surface path on the public listener is a terminal 404, never proxied.
+        #[cfg_attr(not(feature = "console"), allow(unused_mut))]
+        let mut paths = vec![
+            "/api",
+            "/api/sites",
+            "/api/tokens/bootstrap",
+            "/mcp",
+            "/mcp/x",
+        ];
+        #[cfg(feature = "console")]
+        paths.extend([CONSOLE_PATH, "/_console/assets/x.js"]);
+        for path in paths {
+            assert_eq!(
+                status_host(
+                    &public,
+                    "gw.local",
+                    path,
+                    Some("Bearer stale-control-token")
+                )
+                .await,
+                StatusCode::NOT_FOUND,
+                "{path} on the public listener must be a terminal 404"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a control-surface request on the public listener reached the proxied upstream"
+        );
+    }
+
+    /// M3: the bootstrap-TLS identity attestation is served on the CONTROL listener too (cluster join /
+    /// the auth pin fetch read it from the same base URL as `/api`), and stays on the public listener.
+    #[tokio::test]
+    async fn m3_bootstrap_identity_served_on_control_listener() {
+        let opts = ServerOptions {
+            bootstrap_attestation: Some("attestation-xyz".to_string()),
+            ..Default::default()
+        };
+        let (public, control, _fast) = crate::router_with_fast_split(
+            deploy(),
+            enabled_auth(),
+            HandlerRuntime::disabled(),
+            opts,
+            &tcp_target(),
+        );
+        for (name, router) in [("control", &control), ("public", &public)] {
+            let mut req = Request::builder()
+                .uri("/.well-known/boatramp-bootstrap-identity")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name} listener");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], b"attestation-xyz", "{name} listener");
+        }
+    }
+
+    /// L6: the control router's listener scheme follows ITS transport — a unix control socket is
+    /// plaintext even on a TLS node; a TCP control listener shares the node's transport.
+    #[test]
+    fn l6_control_router_served_over_tls_follows_its_transport() {
+        let unix = crate::ControlListenTarget::Unix {
+            path: "/run/boatramp/api.sock".into(),
+            mode: 0o600,
+            group: None,
+        };
+        assert!(!super::control_served_over_tls(&unix, true));
+        assert!(!super::control_served_over_tls(&unix, false));
+        assert!(super::control_served_over_tls(&tcp_target(), true));
+        assert!(!super::control_served_over_tls(&tcp_target(), false));
+    }
+
+    /// (4): the DEFAULT (merged, `control_listen = None`) build is unchanged — the WHOLE control surface
+    /// (`/api` + `/mcp` + console) rides the one public router exactly as before (401 / 401 / 200 with
+    /// auth enabled), and the replicated extensions reach the merged api routes (handler runs to 200
+    /// with auth disabled).
+    #[tokio::test]
+    async fn none_merge_is_byte_equivalent() {
+        // With auth enabled + console enabled, the whole control surface is present + gated on the one
+        // public (merged) router, exactly as before the split existed.
+        let (merged, _fast) = crate::router_with_fast(
+            deploy(),
+            enabled_auth(),
+            HandlerRuntime::disabled(),
+            opts_with_console(),
+        );
+        assert_eq!(
+            status(&merged, "/api/sites").await,
+            StatusCode::UNAUTHORIZED,
+            "the merged (default) build keeps /api reachable + auth-gated on the public listener"
+        );
+        #[cfg(feature = "mcp")]
+        assert_eq!(
+            status(&merged, "/mcp").await,
+            StatusCode::UNAUTHORIZED,
+            "the merged build keeps /mcp on the public listener (token-gated)"
+        );
+        #[cfg(feature = "console")]
+        assert_eq!(
+            status(&merged, CONSOLE_PATH).await,
+            StatusCode::OK,
+            "the merged build keeps the console on the public listener"
+        );
+        assert_eq!(status(&merged, "/healthz").await, StatusCode::OK);
+
+        // With auth disabled, the merged api routes still carry their extensions (handler runs → 200),
+        // exactly as the split control router does — the same replicated values on both builds.
+        let (merged, _fast) = crate::router_with_fast(
+            deploy(),
+            Auth::disabled(),
+            HandlerRuntime::disabled(),
+            ServerOptions::default(),
+        );
+        assert_eq!(status(&merged, "/api/sites").await, StatusCode::OK);
+        #[cfg(feature = "handlers")]
+        assert_eq!(
+            status(&merged, "/api/instance-stats").await,
+            StatusCode::OK,
+            "the merged build's api routes also carry the handlers extension"
         );
     }
 }
