@@ -517,6 +517,12 @@ k8s-openapi = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# The JS build's wizer wrapper (src/function/build.rs): the effective uid for the ownership check of
+# a located wizer, `O_NOFOLLOW` for the wrapper's temp file, and a random temp name.
+libc = "0.2"
+getrandom = "0.2"
+
 [dev-dependencies]
 # Generate a self-signed cert/key in the cluster-TLS bridge tests (avoids
 # embedding a base64 fixture). Already in the tree via boatramp-acme `acme`.

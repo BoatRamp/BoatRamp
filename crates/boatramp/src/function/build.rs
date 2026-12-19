@@ -81,8 +81,13 @@ fn wizer_bin_for(
 }
 
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
-/// The npm `@bytecodealliance/wizer-<platform>` prebuilt installed in a `node_modules` at or
-/// above one of `roots` (the project, or the resolved `@boatramp/sdk` package).
+/// The npm `@bytecodealliance/wizer-<platform>` prebuilt, resolved the way jco resolves it: ONLY from
+/// the `node_modules` of a package root in `roots` (the project, the resolved `@boatramp/sdk`) —
+/// each root is first narrowed to its nearest ancestor holding a `package.json` — never from any
+/// further ancestor (a `node_modules` planted in a shared parent such as `/tmp` must not be run).
+/// A candidate is also refused when it, or any directory above it, is writable by someone else
+/// (see [`path_is_trusted`]). `None` ⇒ the caller lets jco use its own default.
+#[cfg(unix)]
 fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
     let platform = match std::env::consts::ARCH {
         "x86_64" => "linux-x64",
@@ -90,18 +95,77 @@ fn find_npm_wizer(roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
         _ => return None,
     };
     roots.iter().find_map(|root| {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        root.ancestors()
-            .map(|a| {
-                a.join("node_modules/@bytecodealliance")
-                    .join(format!("wizer-{platform}"))
-                    .join("wizer")
-            })
-            .find(|p| p.is_file())
+        let root = std::fs::canonicalize(root).ok()?;
+        let package_root = root
+            .ancestors()
+            .find(|a| a.join("package.json").is_file())?;
+        let candidate = package_root
+            .join("node_modules/@bytecodealliance")
+            .join(format!("wizer-{platform}"))
+            .join("wizer");
+        let candidate = std::fs::canonicalize(&candidate).ok()?;
+        if !candidate.is_file() {
+            return None;
+        }
+        if !path_is_trusted(&candidate) {
+            tracing::warn!(
+                path = %candidate.display(),
+                "not running the npm wizer prebuilt: it or a directory above it is writable by \
+                 another user"
+            );
+            return None;
+        }
+        Some(candidate)
     })
 }
 
+#[cfg(not(unix))]
+fn find_npm_wizer(_roots: &[&std::path::Path]) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Whether nobody but the current user (or root) can have replaced `path` (an already-canonical
+/// path): neither the file nor any directory above it is group/other-writable unless it is owned by
+/// the current user, or is a sticky directory (like `/tmp`, where others may add entries but never
+/// replace ours).
+#[cfg(unix)]
+fn path_is_trusted(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    path.ancestors().all(|p| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|meta| entry_is_trusted(me, meta.uid(), meta.mode(), meta.is_dir()))
+    })
+}
+
+/// One path entry of [`path_is_trusted`]: owned by `me`, or not group/other-writable, or a sticky
+/// directory.
+#[cfg(unix)]
+fn entry_is_trusted(me: u32, owner: u32, mode: u32, is_dir: bool) -> bool {
+    owner == me || mode & 0o022 == 0 || (is_dir && mode & 0o1000 != 0)
+}
+
+/// Open `path` for writing as a NEW file, never following a symlink at it (`create_new` +
+/// `O_NOFOLLOW`): a planted file or symlink there makes the open fail instead of being written
+/// through.
+#[cfg(unix)]
+fn open_new_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o700)
+        .open(path)
+}
+
 /// Write `<project>/.boatramp/wizer`: `XDG_CACHE_HOME=<cache> exec <real> "$@"`.
+///
+/// The script goes to a RANDOM temp name opened `create_new` + `O_NOFOLLOW` (a planted file or
+/// symlink there is never written through), gets its 0755 mode on the open handle, and is then
+/// `rename`d over the final path (which replaces a symlink rather than following it); the temp is
+/// removed if anything fails. A concurrent build never execs a half-written script.
 #[cfg(unix)]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn write_wizer_wrapper(
@@ -109,24 +173,48 @@ fn write_wizer_wrapper(
     real: &std::path::Path,
     cache: &std::path::Path,
 ) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    let quote =
-        |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    // Single-quoted shell words from the raw bytes (non-UTF-8 paths survive); `'` → `'\''`.
+    let quote = |p: &std::path::Path| {
+        let mut out = vec![b'\''];
+        for &b in p.as_os_str().as_bytes() {
+            if b == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(b);
+            }
+        }
+        out.push(b'\'');
+        out
+    };
     let dir = project.join(".boatramp");
     std::fs::create_dir_all(&dir)?;
     let wrapper = std::path::absolute(dir.join("wizer"))?;
-    let script = format!(
-        "#!/bin/sh\n# Generated by `boatramp function build`: componentize-js runs wizer with a replaced\n\
-         # environment, so its wasmtime cache root is set here (see function/build.rs).\n\
-         XDG_CACHE_HOME={}\nexport XDG_CACHE_HOME\nexec {} \"$@\"\n",
-        quote(cache),
-        quote(&std::path::absolute(real)?),
-    );
-    // Write-then-rename, so a concurrent build never execs a half-written script.
-    let tmp = dir.join(format!(".wizer.{}", std::process::id()));
-    std::fs::write(&tmp, script)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&tmp, &wrapper)?;
+    let mut script =
+        b"#!/bin/sh\n# Generated by `boatramp function build`: componentize-js runs wizer with a \
+        replaced\n# environment, so its wasmtime cache root is set here (see function/build.rs).\n\
+        XDG_CACHE_HOME="
+            .to_vec();
+    script.extend(quote(cache));
+    script.extend_from_slice(b"\nexport XDG_CACHE_HOME\nexec ");
+    script.extend(quote(&std::path::absolute(real)?));
+    script.extend_from_slice(b" \"$@\"\n");
+
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
+    let tmp = dir.join(format!(".wizer.{}.tmp", u64::from_le_bytes(nonce)));
+    let mut file = open_new_nofollow(&tmp)?;
+    let written = file
+        .write_all(&script)
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &wrapper));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(wrapper)
 }
 
@@ -575,6 +663,145 @@ mod tests {
                 "XDG={} ARGS=--init-func componentize.wizer",
                 cache.display()
             )
+        );
+    }
+
+    /// LOW-A: the npm wizer prebuilt is taken ONLY from a package root's own `node_modules` — a
+    /// `node_modules` planted in a parent directory (a shared `/tmp`, say) is never run, even when
+    /// the project has none of its own; the project's own install is found.
+    #[cfg(unix)]
+    #[test]
+    fn a_wizer_planted_in_a_parent_directory_is_never_used() {
+        use super::find_npm_wizer;
+        let platform = match std::env::consts::ARCH {
+            "x86_64" => "linux-x64",
+            "aarch64" => "linux-arm64",
+            _ => return,
+        };
+        let root = scratch("planted");
+        let rel = format!("node_modules/@bytecodealliance/wizer-{platform}/wizer");
+        let plant = |base: &std::path::Path| {
+            let bin = base.join(&rel);
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+            bin
+        };
+        plant(root.path()); // the attacker's parent-dir copy
+        let project = root.path().join("ci/proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), b"{}").unwrap();
+        assert_eq!(
+            find_npm_wizer(&[&project]),
+            None,
+            "a parent directory's node_modules must not be searched"
+        );
+        let own = plant(&project);
+        assert_eq!(
+            find_npm_wizer(&[&project]),
+            Some(std::fs::canonicalize(own).unwrap()),
+            "the project's own install is used"
+        );
+    }
+
+    /// LOW-A: a path entry another user could have replaced disqualifies a located wizer.
+    #[cfg(unix)]
+    #[test]
+    fn foreign_writable_path_entries_are_refused() {
+        use super::entry_is_trusted;
+        let (me, other) = (1000, 1001);
+        assert!(entry_is_trusted(me, me, 0o777, true), "own dir, any mode");
+        assert!(
+            entry_is_trusted(me, other, 0o755, true),
+            "foreign but not writable"
+        );
+        assert!(
+            entry_is_trusted(me, 0, 0o1777, true),
+            "sticky shared dir (/tmp)"
+        );
+        assert!(
+            !entry_is_trusted(me, other, 0o777, true),
+            "foreign world-writable dir"
+        );
+        assert!(
+            !entry_is_trusted(me, other, 0o775, true),
+            "foreign group-writable dir"
+        );
+        assert!(
+            !entry_is_trusted(me, other, 0o1777, false),
+            "sticky bit means nothing on a file"
+        );
+        assert!(
+            !entry_is_trusted(me, other, 0o757, false),
+            "foreign other-writable file"
+        );
+    }
+
+    /// LOW-B: the wrapper's temp file never writes through a planted symlink (or file), and a
+    /// symlink planted at the FINAL path is replaced, not followed — its target is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_never_writes_through_a_planted_symlink() {
+        use super::{open_new_nofollow, write_wizer_wrapper};
+        let root = scratch("symlink");
+        let victim = root.path().join("victim");
+        std::fs::write(&victim, b"original").unwrap();
+        let link = root.path().join("tmp-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(
+            open_new_nofollow(&link).is_err(),
+            "a symlink at the temp path is refused"
+        );
+        let file = root.path().join("tmp-file");
+        std::fs::write(&file, b"planted").unwrap();
+        assert!(
+            open_new_nofollow(&file).is_err(),
+            "an existing file is never reused"
+        );
+
+        let project = root.path().join("proj");
+        std::fs::create_dir_all(project.join(".boatramp")).unwrap();
+        std::os::unix::fs::symlink(&victim, project.join(".boatramp/wizer")).unwrap();
+        let wrapper = write_wizer_wrapper(
+            &project,
+            std::path::Path::new("/opt/wizer"),
+            std::path::Path::new("/c"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        let meta = std::fs::symlink_metadata(&wrapper).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "the final path is now a regular file"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        let leftovers: Vec<_> = std::fs::read_dir(project.join(".boatramp"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file left behind");
+    }
+
+    /// Cosmetic: a non-UTF-8 path is quoted byte-for-byte (the wrapper execs exactly it).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_wrapper_quotes_non_utf8_paths_byte_exact() {
+        use super::write_wizer_wrapper;
+        use std::os::unix::ffi::OsStrExt;
+        let root = scratch("nonutf8");
+        let real = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"wiz\xffer it's"));
+        let wrapper = write_wizer_wrapper(root.path(), &real, std::path::Path::new("/c")).unwrap();
+        let script = std::fs::read(wrapper).unwrap();
+        let mut want = b"exec '".to_vec();
+        want.extend_from_slice(root.path().as_os_str().as_bytes());
+        want.extend_from_slice(b"/wiz\xffer it'\\''s' \"$@\"");
+        assert!(
+            script.windows(want.len()).any(|w| w == want.as_slice()),
+            "{}",
+            String::from_utf8_lossy(&script)
         );
     }
 
