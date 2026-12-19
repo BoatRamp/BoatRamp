@@ -742,6 +742,88 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: just publish
 
+  # Publish the JavaScript/TypeScript handler SDK `@boatramp/sdk` (packages/sdk) to npm. Same
+  # gating as crates.io and for the same reason (an npm version can never be re-published — a bad
+  # one can only be deprecated, then superseded by a bump + re-cut): only on a real `vX.Y.Z` tag
+  # push, only after `preflight` + `build` + `container` (the GHCR images — registries publish only
+  # after GHCR is green), and only once a human approves the `npm` environment (required reviewer =
+  # owner, tags `v*` only). It runs alongside `crates-io` (independent registries; neither needs the
+  # other).
+  #
+  # The package ships the host WIT copied at publish (D2, never committed), so the job runs the
+  # SAME self-containment gate as the merge gate (`just sdk-package-check`: stages the canonical
+  # WIT, checks the crate + npm tarball contents, builds the packaged crate in isolation, npm ci +
+  # unit tests + the example type-checks) before publishing; `npm publish` then re-stages through
+  # the package's `prepack` (stage-wit + guest-types + build).
+  #
+  # AUTH: today `NPM_TOKEN` (an `npm` environment secret — a short-lived bootstrap token, needed
+  # because npm Trusted Publishing can only be configured on a package that already exists). After
+  # the FIRST publish: configure Trusted Publishing for `@boatramp/sdk` on npmjs.com (GitHub
+  # Actions, repo BoatRamp/BoatRamp, workflow `release.yml`, environment `npm`), then drop
+  # `NODE_AUTH_TOKEN` below and delete the `NPM_TOKEN` secret — the OIDC `id-token: write` this job
+  # already holds is all Trusted Publishing needs (and it already backs `--provenance`).
+  npm:
+    name: publish @boatramp/sdk to npm
+    needs: [build, container, preflight]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    environment: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance (and, later, Trusted Publishing)
+    steps:
+      - uses: actions/checkout@v5
+      # The merge gate's toolchain (ci.yml `sdk` job): stable Rust + wasm32-wasip2 for the packaged
+      # crate's isolated build, Node 24, just.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Check the package version matches the tag
+        id: version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p 'require("./packages/sdk/package.json").version')"
+          if [ "$pkg" != "$tag" ]; then
+            echo "::error::packages/sdk/package.json is version $pkg but the tag is ${GITHUB_REF_NAME} (run just bump-version before cutting)"
+            exit 1
+          fi
+          echo "version=$pkg" >> "$GITHUB_OUTPUT"
+
+      # Idempotent re-runs: an npm version is immutable, so if a previous (partially failed) run
+      # already published it, skip instead of failing on `npm publish`'s 403.
+      - name: Skip if this version is already on npm
+        id: published
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "@boatramp/sdk@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::@boatramp/sdk@${VERSION} is already on npm — skipping the publish (re-run after a partial release)"
+            echo "already=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package self-containment gate (same as the merge gate)
+        if: steps.published.outputs.already != 'true'
+        run: just sdk-package-check
+
+      - name: Publish (with provenance)
+        if: steps.published.outputs.already != 'true'
+        working-directory: packages/sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
   # ── Publish the docs (docs.boatramp.dev), as a RELEASE STEP ─────────────────
   # The live docs used to be pushed by hand (`just deploy-docs` with a token from a
   # local `.env`), which drifted for months. This terminal job folds that into the
