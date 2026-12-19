@@ -462,7 +462,7 @@ impl Forwarder for HttpForwarder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -529,7 +529,7 @@ mod tests {
 
     /// Generate `n` mesh identities that all trust each other; return each node's
     /// listener TLS context (`MeshTls`) and its dialer (`MeshClients`), keyed by id.
-    fn mesh_cluster(
+    pub(crate) fn mesh_cluster(
         n: u64,
     ) -> (
         BTreeMap<NodeId, Arc<MeshTls>>,
@@ -554,7 +554,7 @@ mod tests {
     }
 
     /// Bind an ephemeral localhost listener; return it + its `https://` peer URL.
-    fn mesh_listener() -> (std::net::TcpListener, String) {
+    pub(crate) fn mesh_listener() -> (std::net::TcpListener, String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
@@ -562,7 +562,11 @@ mod tests {
     }
 
     /// Serve `router` on a pre-bound listener over the node's mutual-TLS config.
-    fn serve_over_tls(listener: std::net::TcpListener, router: Router, mesh: &Arc<MeshTls>) {
+    pub(crate) fn serve_over_tls(
+        listener: std::net::TcpListener,
+        router: Router,
+        mesh: &Arc<MeshTls>,
+    ) {
         let config =
             axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(mesh.server().unwrap()));
         tokio::spawn(async move {
