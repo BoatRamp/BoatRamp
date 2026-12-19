@@ -147,8 +147,10 @@ existing deployment's config, data or guests.
     skipped. On the leader, or in-process, this is a read-index. On a follower behind the HTTP or
     overlay mesh, it is a replicated barrier write the node waits to see applied. The barrier is an
     ordinary `Put`, so mixed-version replicas apply it identically.
-  - **Cost:** topics that already have groups pay nothing extra. Plain work-queue publishes on a
-    networked follower pay about one replication round. Concurrent publishes share a barrier.
+  - **Cost:** topics that already have groups pay nothing extra. Plain work-queue publishes pay
+    one confirm round: a leader read-index on the leader, about one replication round on a
+    networked follower. Concurrent publishes coalesce into at most one running plus one queued
+    round, and a `publish_batch` confirms once for the whole batch.
 - **Purge and retention-sweep delete sets on networked followers.** They now really wait for a
   linearizable view. Before, the HTTP and overlay forwarders made that step a no-op.
 - **Serve-path cold compiles are single-flighted.**
