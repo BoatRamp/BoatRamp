@@ -87,12 +87,12 @@ jobs:
     # cachix push) must fail fast, not burn the 6h default. Generous vs a cold no-cache build.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
       # Read (+ push) the boatramp.cachix.org binary cache as a substituter, so the
       # Rust/Nix closures nightly + cache.yml already built download instead of
       # recompiling from source. Token absent (fork PR) ⇒ reads still work, push skips.
-      - uses: cachix/cachix-action@v15
+      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         continue-on-error: true
         with:
           name: boatramp
@@ -106,7 +106,7 @@ jobs:
           mkdir -p console-dist
           cp -rL result-console/. console-dist/
           ls -l console-dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: console-dist
           path: console-dist/
@@ -138,23 +138,24 @@ jobs:
           # the portable (cargo-built) targets read `extra_features`; the Linux legs build via Nix.
           - { os: windows-latest, target: x86_64-pc-windows-msvc, kind: windows, extra_features: "tun,overlay", timeout: 90 }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Drop the prebuilt console SPA where `boatramp-server/build.rs` embeds it,
       # so the default `console` feature bakes in the real assets (not the
       # build-script placeholder). The dist is OS-independent (wasm + html/css/js).
       - name: Fetch the prebuilt console SPA
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: console-dist
           path: crates/boatramp-console/dist
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -162,7 +163,7 @@ jobs:
       # on the GitHub runners.
       - name: Install NASM (Windows)
         if: matrix.kind == 'windows'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
 
       # The Linux binary is the reproducible static musl + jemalloc artifact from the
       # flake (`nix build .#boatramp-static`, native arch on each Linux runner), staged
@@ -170,13 +171,13 @@ jobs:
       # core via cargo.
       - name: Install Nix (Linux)
         if: matrix.kind == 'linux'
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
       # Substitute the `boatramp-static` (= boatrampMuslBin) closure nightly cached
       # instead of recompiling it on the Linux release leg. macOS/Windows build via
       # cargo (no Nix), so this is Linux-only like the installer above.
       - name: Nix binary cache (Linux)
         if: matrix.kind == 'linux'
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         continue-on-error: true
         with:
           name: boatramp
@@ -285,7 +286,7 @@ jobs:
       # it and let each tool stamp the host architecture (amd64/x86_64, arm64/aarch64).
       - name: Install packaging tools (Linux)
         if: matrix.kind == 'linux'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deb,cargo-generate-rpm
       - name: Build .deb + .rpm (Linux)
@@ -301,7 +302,7 @@ jobs:
           cp target/generate-rpm/*.rpm dist/
           ( cd dist && for f in *.deb *.rpm; do sha256sum "$f" > "$f.sha256"; done )
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: boatramp-${{ matrix.target }}
           path: |
@@ -319,8 +320,8 @@ jobs:
     needs: [build, preflight]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { path: artifacts, merge-multiple: true }
 
       - name: Assemble SHA256SUMS + collect assets
@@ -333,14 +334,14 @@ jobs:
           ( cd release && cat ../artifacts/*.sha256 | sed 's# .*/# #' > SHA256SUMS && cat SHA256SUMS )
 
       - name: Provenance attestation
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
         with:
           # `boatramp*` also covers the `boatramp_<ver>_<arch>.deb` underscore form.
           subject-path: "release/boatramp*"
 
       - name: Create GitHub release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             release/boatramp-*.tar.xz
@@ -394,7 +395,7 @@ jobs:
     env:
       IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Building the boatramp binaries through Nix is disk- and memory-heavy on a
       # stock runner (see the CI `nix` job): reclaim unused toolchains + add swap.
       # The arm64 runner needs the same headroom as the x86_64 one.
@@ -413,13 +414,13 @@ jobs:
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
           free -h
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
       # THE big win: `.#container*` wrap `boatrampMuslBin`, the exact closure the
       # caches push to boatramp.cachix.org — x86_64's by preflight-matrix, arm64's by
       # cache.yml's now-enabled aarch64-linux leg. With the cache as a substituter the
       # Rust build downloads and only the thin `mkImage` layer builds. A cold arm64
       # cache falls back to a (slow but correct) from-source build under `--max-jobs 1`.
-      - uses: cachix/cachix-action@v15
+      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         continue-on-error: true
         with:
           name: boatramp
@@ -513,7 +514,7 @@ jobs:
           rm -f sbom-src-*.tar
           ls -l sbom-*-"${arch}".json
       # Hand the per-arch digests (+ SBOMs on the release path) to the assembly job.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: container-arts-${{ matrix.arch }}
           path: |
@@ -554,7 +555,7 @@ jobs:
     env:
       IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Log in to GHCR
         env:
           GHCR_USER: ${{ github.actor }}
@@ -569,7 +570,7 @@ jobs:
         run: |
           printf 'unqualified-search-registries = []\n' > "$RUNNER_TEMP/registries.conf"
           echo "CONTAINERS_REGISTRIES_CONF=$RUNNER_TEMP/registries.conf" >> "$GITHUB_ENV"
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
       - name: Resolve push mode
         run: |
           set -euo pipefail
@@ -578,7 +579,7 @@ jobs:
           else
             echo "PUSH_TAG=ci-multiarch-test" >> "$GITHUB_ENV"
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: arts
           pattern: container-arts-*
@@ -727,13 +728,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Full history + tags so `just publish`'s `git describe --exact-match`
           # resolves the vX.Y.Z tag it guards on.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: just
       - name: Publish workspace crates (dependency order, resumable)
@@ -789,7 +792,7 @@ jobs:
     steps:
       # Docs CONTENT: the tag on a release; the dispatch `ref` (or the dispatched ref
       # when that is empty) on a manual run. `inputs.ref` is empty on a tag push.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.ref }}
 
@@ -875,7 +878,7 @@ jobs:
       contents: write # move refs/heads/stable to the released commit
     steps:
       - name: Point refs/heads/stable at the released commit
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const sha = context.sha; // the commit the vX.Y.Z tag points at

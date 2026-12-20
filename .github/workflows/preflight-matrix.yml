@@ -39,7 +39,7 @@ jobs:
     # Fail a wedged infra step fast rather than burn the 6h default (release precondition).
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Stock runners ship ~14 GB free — not enough for a debug `--all-features`
       # build of this workspace. Reclaim the preinstalled toolchains we don't use
@@ -75,9 +75,11 @@ jobs:
             sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake nasm
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # all-features *clippy* runs per-push as CI's `shipped-clippy` gate (the crane-cached
       # `checks.musl-clippy` derivation on the shipped musl target). This lane runs the
@@ -98,15 +100,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: preflight-windows-release
       # aws-lc-rs (tls / s3) needs nasm on Windows; cmake is preinstalled on the runner.
-      - uses: ilammy/setup-nasm@v1
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - name: cargo build -p boatramp --release (portable union + tun,overlay)
         run: cargo build -p boatramp --release --locked --target x86_64-pc-windows-msvc --features "tls,handlers,cluster,s3,cloudflare-kv,compression,bundler,oidc,tun,overlay"
 
@@ -175,7 +178,7 @@ jobs:
           - label: release artifacts + OCI images
             build: .#boatramp-static .#container .#container-cloudflare
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # A leg compiles the whole workspace (and, for the VM leg, a NixOS image) into
       # /nix/store on the runner's cramped root disk. Reclaim the preinstalled toolchains
       # (Android SDK, .NET, GHC, CodeQL) for ~25 GB of headroom.
@@ -197,11 +200,11 @@ jobs:
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
           free -h
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
       # Pull the compiled dependency closure from the project's own Cachix (kept warm by
       # `cache.yml` on every push to main), and push newly-built derivations back so later
       # runs — and the release GHCR job — reuse them.
-      - uses: cachix/cachix-action@v15
+      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         continue-on-error: true
         with:
           name: boatramp
@@ -225,9 +228,9 @@ jobs:
     # default on the release precondition. 45m is generous for eval + the pre-commit closure.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: cachix/cachix-action@v15
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main (2026-12-19)
+      - uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         continue-on-error: true
         with:
           name: boatramp
@@ -243,16 +246,16 @@ jobs:
     # Fail a hung kind cluster / pull fast rather than the 6h default.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Free disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: helm/kind-action@v1
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           cluster_name: boatramp-e2e
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
       # Install → found a 3-node cluster → scale 3→5→3 → rolling upgrade →
       # kill-pod recovery, quorum-verified at each step; THEN deploy a
       # compute-hosting cluster (spec.computeBackend) in a DEDICATED namespace and
@@ -294,17 +297,19 @@ jobs:
     # Fail a hung kind cluster / slow image pull fast rather than the 6h default.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Free disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: k8s-compute-e2e
-      - uses: helm/kind-action@v1
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           cluster_name: boatramp-k8s-compute
       - name: Kubernetes compute backend holds live (hard gate — pgvector StatefulSet + exec/logs/volumes)
@@ -354,9 +359,11 @@ jobs:
     # Fail a hung DB container / live gate fast rather than the 6h default.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: export-import-live
 
