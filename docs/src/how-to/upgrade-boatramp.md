@@ -109,10 +109,34 @@ crossing.
 
 ## Upgrading 0.77.x → 0.78.0
 
-0.78.0 needs no store migration, and every existing `serve` config file still
-parses. It does tighten several security checks, so some configs, requests and
-data that 0.77 accepted now behave differently. Check each item below before you
-roll.
+0.78.0 needs no store migration. It does tighten several checks, so some configs,
+requests and data that 0.77 accepted now behave differently. Check each item below
+before you roll.
+
+### Step 1: check your `boatramp.cfg` with the 0.78 binary
+
+**0.78 refuses unknown config keys.** 0.77 silently ignored a key it did not know
+in most sections, so a misspelled or stale key in your `boatramp.cfg` (say
+`control_lisen`, or a key from an old release) never took effect. On 0.78 that same
+file fails to load, and `serve` does not start.
+
+Run the **0.78** binary's offline check against your config **before** you upgrade:
+
+```sh
+boatramp config check --config /etc/boatramp/boatramp.cfg
+```
+
+It lists every unknown key with its section and a did-you-mean, then exits non-zero.
+For example:
+
+```text
+/etc/boatramp/boatramp.cfg: REFUSED
+  - unknown key "control_lisen" in [serve] (did you mean "control_listen"?)
+  - unknown key "serve_concurrensy" in [handlers] (did you mean "serve_concurrency"?)
+```
+
+Fix or delete each key it lists. A deleted key changes nothing in how the node runs,
+because 0.77 was already ignoring it. Repeat until the check prints `OK`.
 
 ### Config that `boatramp apply` now refuses
 
@@ -198,7 +222,8 @@ Every host-injected tenant comparison on MySQL now compares bytes
 | `serve_compile_concurrency` | `[handlers]` | the built-in node-wide cap |
 | `persona_issuer` | `token_claims` | unset (required only as above) |
 
-An older node does **not** refuse every new key. Its behaviour differs by key:
+A 0.78 node refuses any key it does not know. An older node does **not** refuse every
+new key. Its behaviour differs by key:
 
 - **`persona_issuer`:** a 0.77 node and the 0.77 `apply` refuse it as an unknown
   field.

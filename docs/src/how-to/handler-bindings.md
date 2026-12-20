@@ -116,6 +116,7 @@ identity **without the app ever putting a token in JavaScript**. Opt in on the
 site's `handlers` config (it's general — not GraphQL-specific):
 
 ```ron
+// SiteConfig (the site-scoped config in the KV, not boatramp.cfg) — its `handlers` section
 handlers: (
     enabled: true,
     cookie_auth: (

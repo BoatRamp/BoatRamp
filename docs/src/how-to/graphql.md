@@ -32,7 +32,7 @@ you need:
 ## Turn it on
 
 ```ron
-// boatramp.cfg — the site's handler config
+// SiteConfig (the site-scoped config in the KV, not boatramp.cfg) — its `handlers` section
 handlers: (
     enabled: true,
     graphql: (

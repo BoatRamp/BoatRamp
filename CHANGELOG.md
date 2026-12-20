@@ -12,7 +12,7 @@ No store migration is needed. Some security checks are tighter, so read **Breaki
 (behaviour)** and the [0.77.x → 0.78.0 upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-077x--0780)
 before you roll.
 
-Rolling-upgrade caveat for the new config keys:
+Rolling-upgrade caveat for the new config keys (0.78+ refuses every unknown key; 0.77 does not):
 - **`token_claims.persona_issuer`:** a 0.77 node and the 0.77 `apply` refuse it.
 - **`[serve].control_listen`, `[serve].s3_ingress_containers` and `[handlers].serve_compile_concurrency`:**
   a 0.77 `serve` silently ignores them. A 0.77 node with `control_listen` set keeps the control
@@ -23,6 +23,15 @@ rolling back.
 
 ### Breaking changes (behaviour)
 
+- **`boatramp.cfg` refuses unknown keys.** A key the schema does not know, in any section and at
+  any depth, now fails the load with its section and a did-you-mean (for example
+  `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Most sections used
+  to drop such a key silently, so a misspelled setting never took effect. Run the 0.78 binary's
+  new `boatramp config check --config <path>` against your config BEFORE upgrading; it lists
+  every unknown key at once and exits non-zero. An unknown `BOATRAMP_*` environment variable is
+  still ignored, since the resolver reads only the variables it maps. A typo in a repo-scoped
+  `[compute].registry_auth` credential (for example `repo:` for `repos:`) is refused instead of
+  silently making the credential host-wide.
 - **`token_persona_claim` under multi-issuer `issuer_trust` now requires `persona_issuer`.**
   `boatramp apply` refuses the config until `persona_issuer` names an exact `issuer_trust.allow`
   entry. A config already active from 0.77 keeps serving, but seals no persona until you add it.
@@ -63,14 +72,26 @@ rolling back.
   `Forwarder::local_metrics`.
 - **`boatramp-types`:** `HandlerGraphqlTokenClaims` gains `persona_issuer`. The struct derives
   `Default`, so `..Default::default()` literals keep compiling.
-- **`boatramp-node`:** `ServeConfig` gains `control_listen` and `s3_ingress_containers`, and
-  `HandlersConfig` gains `serve_compile_concurrency`.
+- **`boatramp-node`:**
+  - `ServeConfig` gains `control_listen` and `s3_ingress_containers`, and `HandlersConfig` gains
+    `serve_compile_concurrency`.
+  - `config::ConfigError` (not `#[non_exhaustive]`) gains `UnknownKeys`, with the new
+    `config::UnknownKey` type and `ConfigError::unknown_keys()`.
+  - `ServerConfig`, `ServeConfig`, `HandlersConfig`, `ClusterConfig`, `BindingsConfig`,
+    `SqlBindingConfig` and `S3IngressCloud` now `deny_unknown_fields`, so deserializing them
+    directly from a document with an extra key fails.
+- **`boatramp-core`:** `registry_auth::OperatorRegistryAuth` refuses unknown fields in its
+  scoped form.
 - **`boatramp-server`:** `ServerOptions` gains `control_listen` and `control_bound`.
 
 These structs derive `Default` but are not `#[non_exhaustive]`, so a struct literal without
 `..Default::default()` stops compiling.
 
 ### Added
+
+- **`boatramp config check`**: checks a `boatramp.cfg` offline against this binary's schema,
+  lists every unknown key (with its section and a did-you-mean) plus any other parse or
+  validation error, and exits non-zero when the file would be refused.
 
 - **`[serve.control_listen]`: the whole control surface on its own listener.**
   - Set it and `/api`, the console and `/mcp` are served only on a dedicated TCP address (for

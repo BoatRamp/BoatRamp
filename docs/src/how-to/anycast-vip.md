@@ -55,7 +55,7 @@ On **every** node:
 (
     serve: (
         addr: "0.0.0.0:8080",          // reachable as the Anycast VIP on every node
-        blobs: "s3",                    // SHARED object store — not node-local fs
+        blobs: s3,                      // SHARED object store — not node-local fs
         s3_bucket: "my-cluster-blobs",
         cluster_rate_limit: true,       // KV-backed, fleet-wide rate limits
         drain_delay_secs: 5,            // graceful-drain hold on shutdown (see below)
@@ -132,12 +132,12 @@ issues:
 
 ```ron
 serve: (
-    http3: true,              // serve HTTP/3 on the UDP port
     anycast_node_id: 1,       // 0..=255, DISTINCT per node (node B = 2, node C = 3, …)
 )
 ```
 
-or `--anycast-node-id 1`. **The CID-steering contract** — what you configure on the
+or `--anycast-node-id 1`, with HTTP/3 itself turned on by the `--http3` serve flag (there is
+no `serve.http3` config key). **The CID-steering contract** — what you configure on the
 LB:
 
 - Every Connection ID is **8 bytes**.

@@ -42,8 +42,7 @@ seeds fails closed, never a silent second genesis).
 (
     serve: (
         addr: "0.0.0.0:8080",
-        blobs: "s3",
-        kv: "slatedb",
+        blobs: s3,                            // SlateDB (the default `--kv`) keeps the control plane
         auth_root_private_key: "es256:…",     // the cluster's root of trust
     ),
     cluster: (

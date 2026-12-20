@@ -21,6 +21,20 @@ dump`](../explanation/config-model.md#inspecting-the-resolved-config) to print t
 config (secrets redacted). A malformed value (bad number/enum/address, or a `[cluster]` with
 no `listen`) fails loudly at startup rather than defaulting silently.
 
+**Unknown keys are refused (v0.78.0+).** A key the schema does not know, in any section and at
+any depth, fails the load and names its section, with a did-you-mean for a likely typo (for
+example `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Before 0.78
+most sections silently ignored such a key, so a misspelled setting simply never took effect.
+Check a file offline, listing every unknown key at once, with
+[`boatramp config check`](./cli.md#boatramp-config):
+
+```sh
+boatramp config check --config boatramp.cfg
+```
+
+An unknown `BOATRAMP_*` environment variable is not a config key: the resolver reads only the
+variables it maps, and ignores any other.
+
 Top-level sections, all optional:
 
 | Section | Purpose |

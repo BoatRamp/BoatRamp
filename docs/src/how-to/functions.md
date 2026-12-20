@@ -269,7 +269,7 @@ cloud credentials live server-side, not in the CLI):
 ```ron
 serve: (
     // dry-run | provision | verify-only | refuse (default)
-    blob_notify_tier: "provision",
+    blob_notify_tier: provision,
     // S3: the AWS account id (scopes the SQS queue policy).
     // GCS: the GCP project id (for the topic + notificationConfig).
     // Azure: unused (the queue shares the account's shared-key auth).
