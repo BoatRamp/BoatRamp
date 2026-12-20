@@ -1017,13 +1017,14 @@
           # / graphql-edge-scope — ci.yml 3921-3975.)
           boatrampMuslConformanceMarkers = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features handlers";
-            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site --nocapture";
+            testFilter = "--test conformance -- messaging_stats_reads_own_tenant tenant_secrets_scoped_end_to_end handler_secret_allowlist_scopes_the_site_pool_end_to_end edge_visibility_hides_an_internal_op_from_the_external_edge graphql_edge_is_scoped_to_the_endpoint_route_not_the_whole_site split_control_invoke_still_seals_host_authority_headers --nocapture";
             assertMarkers = [
               "MESSAGING-STATS TENANT-SCOPED OK"
               "TENANT SECRETS SCOPED OK"
               "SECRET ALLOWLIST SCOPED OK"
               "EDGE VISIBILITY INTERNAL OK"
               "GRAPHQL EDGE ROUTE-SCOPED OK"
+              "SPLIT-CONTROL HOST-AUTHORITY SEAL OK"
             ];
           };
 
