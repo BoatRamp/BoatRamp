@@ -1858,8 +1858,8 @@ fn prepare_invoke_request(
         .headers_mut()
         .insert(header::HOST, HeaderValue::from_static(INVOKE_AUTHORITY));
     // The host is the SOLE writer of every host-authority header
-    // ([`boatramp_handlers::host_headers::RESERVED`]: verified-claims, stream-principal,
-    // trigger, egress-depth): a caller/guest-supplied value on an invoke request
+    // ([`boatramp_handlers::host_headers::RESERVED`]: verified-claims, verified-issuer-trust,
+    // stream-principal, trigger, egress-depth): a caller/guest-supplied value on an invoke request
     // must NEVER reach the function guest. The engine's guest-boundary `seal` is the authoritative
     // strip for every lane; stripping here too keeps host-side invoke logic from observing a forgery.
     // THE one way host code strips (`strip_inbound_reserved`): it first PINS the nonce-verified
@@ -4874,6 +4874,7 @@ mod verify_caller_invoke_strip_tests {
         // Hard-coded (NOT the implementation's `RESERVED`): shrinking the reserved set must go RED.
         for name in [
             "x-boatramp-verified-claims",
+            "x-boatramp-verified-issuer-trust",
             "x-boatramp-stream-principal",
             "x-boatramp-trigger",
             "x-boatramp-egress-depth",

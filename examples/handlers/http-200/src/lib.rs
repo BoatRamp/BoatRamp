@@ -60,10 +60,11 @@ impl Guest for Component {
                         .unwrap_or_else(|| "ABSENT".to_string())
                 };
                 let out = format!(
-                    "trailers={}\nstream-principal={}\nverified-claims={}\ntrigger={}\negress-depth={}\nx-other={}\n",
+                    "trailers={}\nstream-principal={}\nverified-claims={}\nverified-issuer-trust={}\ntrigger={}\negress-depth={}\nx-other={}\n",
                     if trailers.is_some() { "present" } else { "none" },
                     get("x-boatramp-stream-principal"),
                     get("x-boatramp-verified-claims"),
+                    get("x-boatramp-verified-issuer-trust"),
                     get("x-boatramp-trigger"),
                     get("x-boatramp-egress-depth"),
                     get("x-other"),
@@ -93,11 +94,12 @@ impl Guest for Component {
                 let sp = get("x-boatramp-stream-principal");
                 let trigger = get("x-boatramp-trigger");
                 let depth = get("x-boatramp-egress-depth");
+                let trust = get("x-boatramp-verified-issuer-trust");
                 respond(
                     outparam,
                     format!(
                         "verified-claims={vc}\nauthorization={auth}\nstream-principal={sp}\n\
-                         trigger={trigger}\negress-depth={depth}\n"
+                         trigger={trigger}\negress-depth={depth}\nverified-issuer-trust={trust}\n"
                     )
                     .as_bytes(),
                 );

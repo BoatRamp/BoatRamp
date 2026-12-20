@@ -277,6 +277,7 @@ async fn guest_boundary_seals_every_host_authority_header() {
         // Hard-coded (NOT the implementation's `RESERVED`): shrinking the reserved set must go RED.
         for name in [
             "x-boatramp-verified-claims",
+            "x-boatramp-verified-issuer-trust",
             "x-boatramp-stream-principal",
             "x-boatramp-trigger",
             "x-boatramp-egress-depth",
@@ -315,6 +316,7 @@ async fn guest_boundary_seals_every_host_authority_header() {
         );
         for field in [
             "verified-claims",
+            "verified-issuer-trust",
             "stream-principal",
             "trigger",
             "egress-depth",
@@ -358,9 +360,59 @@ async fn guest_boundary_seals_every_host_authority_header() {
         "the host-asserted trigger reaches the guest: {body}"
     );
     assert!(
-        body.contains("verified-claims=ABSENT") && body.contains("egress-depth=ABSENT"),
+        body.contains("verified-claims=ABSENT")
+            && body.contains("verified-issuer-trust=ABSENT")
+            && body.contains("egress-depth=ABSENT"),
         "un-asserted reserved headers stay absent: {body}"
     );
+
+    // (3) The verified caller: the claims reach the guest ONLY as the host asserted them, on every
+    // lane. A forged `x-boatramp-verified-issuer-trust: single` (which a later handler SDK reads as
+    // "a bare `role(x)` is unambiguous") never survives either — this host asserts no verdict, so
+    // the guest sees none.
+    for lane in [
+        boatramp_handlers::Lane::Sync,
+        boatramp_handlers::Lane::Async,
+        boatramp_handlers::Lane::Streaming,
+    ] {
+        let mut req = http::Request::builder()
+            .uri("http://example.test/echo-header")
+            .header(
+                "x-boatramp-verified-claims",
+                r#"{"sub":"mallory","role":"staff"}"#,
+            )
+            .header("x-boatramp-verified-issuer-trust", "single")
+            .header("X-Boatramp-Verified-Issuer-Trust", "single")
+            .body(empty_body())
+            .expect("request");
+        HostAssertions::new()
+            .with(
+                HostHeader::VerifiedClaims,
+                http::HeaderValue::from_static(r#"{"sub":"u42"}"#),
+            )
+            .attach_to(&mut req);
+        let (resp, _t) = engine
+            .serve_lane(
+                "http-200",
+                HTTP_200,
+                req,
+                no_caps(),
+                Limits::default(),
+                lane,
+            )
+            .await
+            .expect("serves");
+        let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(
+            body.contains(r#"verified-claims={"sub":"u42"}"#) && !body.contains("mallory"),
+            "{lane:?}: only the host's verified claims reach the guest: {body}"
+        );
+        assert!(
+            body.contains("verified-issuer-trust=ABSENT") && !body.contains("=single"),
+            "{lane:?}: a forged issuer-trust verdict never reaches the guest: {body}"
+        );
+    }
     println!("HOST-HEADER GUEST-BOUNDARY SEAL OK");
 }
 
@@ -375,6 +427,7 @@ async fn request_trailers_cannot_carry_a_host_authority_header() {
     let mut trailers = http::HeaderMap::new();
     for name in [
         "x-boatramp-verified-claims",
+        "x-boatramp-verified-issuer-trust",
         "x-boatramp-stream-principal",
         "x-boatramp-trigger",
         "x-boatramp-egress-depth",

@@ -12580,8 +12580,9 @@ async fn verify_caller_strip_and_forward_are_visible_to_the_guest() {
         "the raw bearer reaches the non-opting guest unchanged: {body}"
     );
 
-    const HOST_AUTHORITY_HEADERS: [&str; 4] = [
+    const HOST_AUTHORITY_HEADERS: [&str; 5] = [
         "x-boatramp-verified-claims",
+        "x-boatramp-verified-issuer-trust",
         "x-boatramp-stream-principal",
         "x-boatramp-trigger",
         "x-boatramp-egress-depth",
@@ -12617,6 +12618,7 @@ async fn verify_caller_strip_and_forward_are_visible_to_the_guest() {
     assert_eq!(st, StatusCode::OK, "{body}");
     for field in [
         "verified-claims",
+        "verified-issuer-trust",
         "stream-principal",
         "trigger",
         "egress-depth",
@@ -12632,6 +12634,13 @@ async fn verify_caller_strip_and_forward_are_visible_to_the_guest() {
     assert!(
         body.contains(r#""sub":"u42""#),
         "verified claims forwarded: {body}"
+    );
+    // `x-boatramp-verified-issuer-trust` is reserved strip-only in this release: this host asserts
+    // no verdict, so the client's forged `single` (which a later handler SDK would honour for a
+    // bare `role(x)`) must not reach the opting guest either.
+    assert!(
+        body.contains("verified-issuer-trust=ABSENT\n"),
+        "a forged issuer-trust verdict never reaches the opting guest: {body}"
     );
     for field in ["stream-principal", "trigger", "egress-depth"] {
         assert!(
@@ -12690,7 +12699,7 @@ async fn external_invoke_cannot_forge_a_stream_principal() {
 
 /// The host-authority seal holds on the SPLIT control surface too (`[serve.control_listen]`): the
 /// external invoke lane now lives on the dedicated CONTROL router, and a caller forging
-/// `x-boatramp-stream-principal` / `-egress-depth` there gets none of them
+/// `x-boatramp-stream-principal` / `-verified-issuer-trust` / `-egress-depth` there gets none of them
 /// to the guest (the invoke builder's strip + egress-depth pin and the engine's `seal` are router-
 /// independent). The PUBLIC router answers the same `/api/functions/<name>/invoke` with the terminal
 /// control-surface tombstone (404) — the authorizer never runs there.
@@ -12718,6 +12727,7 @@ async fn split_control_invoke_still_seals_host_authority_headers() {
         for (name, value) in [
             ("x-boatramp-stream-principal", r#"{"sub":"mallory"}"#),
             ("X-Boatramp-Stream-Principal", r#"{"sub":"mallory2"}"#),
+            ("x-boatramp-verified-issuer-trust", "single"),
             ("x-boatramp-egress-depth", "deadbeefdeadbeef:7"),
         ] {
             req.headers_mut().append(
@@ -14031,8 +14041,9 @@ async fn request_trailers_are_sealed_over_h1_chunked_and_h2() {
 
 /// The reserved `x-boatramp-*` names a client tries to forge at an upstream (hard-coded, NOT the
 /// implementation's list, so shrinking the reserved set goes RED).
-const FORGED_HOST_AUTHORITY: [&str; 4] = [
+const FORGED_HOST_AUTHORITY: [&str; 5] = [
     "x-boatramp-verified-claims",
+    "x-boatramp-verified-issuer-trust",
     "x-boatramp-stream-principal",
     "x-boatramp-trigger",
     "x-boatramp-egress-depth",

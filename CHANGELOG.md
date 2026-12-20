@@ -19,7 +19,8 @@ so finish the upgrade before you use them.
   - `orm::OrmError` gains `DialectUnsupported` and `UnsafeMysqlUpsert`.
   - `orm::Expr` gains `ExactValue`.
   - `cose::VerifiedContext` gains an `issuer: Option<SealedIssuer>` field.
-  - New modules and items: `host_headers` (the reserved `x-boatramp-*` names), `path_trust`, and
+  - New modules and items: `host_headers` (the reserved `x-boatramp-*` names, including
+    `x-boatramp-verified-issuer-trust`, which this release only strips and never sets), `path_trust`, and
     `cose::{SealedIssuer, IssuerTrustMode, mint_context_from_issuer}`.
 
   An exhaustive `match` on these enums, or a struct literal of `VerifiedContext`, needs updating.
@@ -34,7 +35,12 @@ so finish the upgrade before you use them.
   `Forwarder::local_metrics`.
 - **`boatramp-types`:** `HandlerGraphqlTokenClaims` gains `persona_issuer`. The struct derives
   `Default`, so `..Default::default()` literals keep compiling.
-- **`boatramp-node`:** `ServeConfig` gains `control_listen` and `s3_ingress_containers`.
+- **`boatramp-node`:** `ServeConfig` gains `control_listen` and `s3_ingress_containers`, and
+  `HandlersConfig` gains `serve_compile_concurrency`.
+- **`boatramp-server`:** `ServerOptions` gains `control_listen` and `control_bound`.
+
+These structs derive `Default` but are not `#[non_exhaustive]`, so a struct literal without
+`..Default::default()` stops compiling.
 
 ### Added
 
@@ -116,6 +122,10 @@ so finish the upgrade before you use them.
   - **Proxied upstreams:** the absolute-URL proxy, gateway TCP / unix / WebSocket and the splice fast
     path never forward a client-sent reserved `x-boatramp-*` header to an upstream. The reserved names
     now live in `boatramp_core::host_headers`.
+  - **Reserved ahead of use:** `x-boatramp-verified-issuer-trust` is reserved too, but this
+    release only strips it and never sets it. A later handler SDK reads it to decide whether a bare
+    `role(x)` is unambiguous, so a forged copy must never reach a guest or an upstream on any
+    v0.78 host.
 - **MySQL tenant comparisons are byte-exact.** Every host-injected tenant/session comparison (the ORM's
   scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement) now renders
   `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its collation, so

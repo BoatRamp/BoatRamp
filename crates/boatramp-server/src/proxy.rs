@@ -2706,6 +2706,7 @@ mod tests {
         let mut src = HeaderMap::new();
         for n in [
             "x-boatramp-verified-claims",
+            "x-boatramp-verified-issuer-trust",
             "x-boatramp-stream-principal",
             "x-boatramp-trigger",
             "x-boatramp-egress-depth",

@@ -30,7 +30,8 @@ use http::{Extensions, HeaderMap, HeaderName, HeaderValue};
 // The reserved names are defined ONCE in `boatramp_core::host_headers` (always compiled) so the
 // reverse-proxy / gateway / splice upstream legs strip the very same set; re-exported here.
 pub use boatramp_core::host_headers::{
-    EGRESS_DEPTH, RESERVED, STREAM_PRINCIPAL, TRIGGER, VERIFIED_CLAIMS, is_reserved,
+    EGRESS_DEPTH, RESERVED, STREAM_PRINCIPAL, TRIGGER, VERIFIED_CLAIMS, VERIFIED_ISSUER_TRUST,
+    is_reserved,
 };
 
 /// A host-authority header the host may ASSERT to a guest (the subset of [`RESERVED`] that carries a
@@ -168,8 +169,9 @@ mod tests {
     use super::*;
 
     /// Hard-coded (NOT `RESERVED`), so shrinking the reserved set goes RED.
-    const ALL_NAMES: [&str; 4] = [
+    const ALL_NAMES: [&str; 5] = [
         "x-boatramp-verified-claims",
+        "x-boatramp-verified-issuer-trust",
         "x-boatramp-stream-principal",
         "x-boatramp-trigger",
         "x-boatramp-egress-depth",
@@ -224,6 +226,7 @@ mod tests {
             "only the host value survives"
         );
         assert!(h.get(VERIFIED_CLAIMS).is_none());
+        assert!(h.get(VERIFIED_ISSUER_TRUST).is_none());
         assert!(h.get(TRIGGER).is_none());
         assert!(h.get(EGRESS_DEPTH).is_none());
         assert!(
