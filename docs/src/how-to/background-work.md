@@ -328,7 +328,11 @@ function before activating the stream** — activation refuses a stream whose `h
 function, so a misconfigured name fails loudly at deploy, not silently per subscribe.
 
 The host invokes the `stream-authorizer` function with the connection's request (and, when
-`token_claims` is set, the host-verified principal as the `x-boatramp-stream-principal` header); the
+`token_claims` is set, the host-verified principal as the `x-boatramp-stream-principal` header). The
+host is the **sole writer** of that header: a copy sent by a client or another guest — on a site
+route, `POST /api/functions/<name>/invoke`, or an in-process `invoke` — is stripped before any guest
+sees it, so the authorizer can trust it whenever it is present (the same holds for
+`x-boatramp-verified-claims` and `x-boatramp-trigger`). The
 function returns the topic set to grant (`["shared/abc/events"]` or `{"topics": […]}`) or a non-2xx to
 refuse. The returned topics are **confined to the declared `topics` templates** — a guest chooses
 *which* declared scopes, never a new topic namespace.

@@ -250,6 +250,19 @@ pub enum Expr {
     /// without a raw `ORDER BY (tenant_id IS NOT NULL)`. **Fails closed:** if no own-tenant scope is
     /// applied (an unscoped/`disabled` function), it is never lowered and rendering it is an error.
     IsOwn,
+    /// A **host-injected exact-match literal**: a tenancy identity (tenant / session / owner value
+    /// the host resolved) or the right side of a declared public-subset `=` term — never guest input
+    /// (the WIT conversion never produces it). Bound as a `?N` parameter
+    /// like [`Expr::Value`], but compared **byte-exactly on every engine**: on MySQL it renders
+    /// `CAST(?N AS BINARY)`, because a MySQL text column compares under its collation — the default
+    /// `utf8mb4_0900_ai_ci` folds case + accents and the legacy `*_general_ci` / PAD SPACE ones also
+    /// ignore trailing spaces, so `tenant = 'acme'` would also match `ACME` / `acmé` / `acme `, a
+    /// cross-tenant read/write. `col = CAST(? AS BINARY)` keeps the column side bare, so the tenant
+    /// index is still used (verified with EXPLAIN on MySQL 8.0: `range` on the tenant key). (Do NOT
+    /// add a redundant `col = ? AND col = CAST(? AS BINARY)`: MySQL's equality propagation folds the
+    /// pair and the collation-folding match survives.) Postgres (deterministic collation) and SQLite
+    /// (`BINARY` default) already compare exactly, so it renders a plain `?N` there.
+    ExactValue(SqlValue),
 }
 
 impl Expr {
@@ -599,10 +612,20 @@ impl Scope {
             match term {
                 PublicTermSql::Cmp { column, op, value } => {
                     ident(column)?;
+                    // An `=` visibility term is byte-exact (on MySQL `visibility = 'public'` would
+                    // otherwise also admit `PUBLIC` / `públic` rows). Every other operator keeps the
+                    // collation compare, which is the NARROWER side for it: `<>` under a folding
+                    // collation excludes every collation-equal spelling, a byte-exact `<>` would admit
+                    // them. (Ordering terms are left to the column's own semantics.)
+                    let right = if *op == CmpOp::Eq {
+                        Expr::ExactValue(value.clone())
+                    } else {
+                        Expr::Value(value.clone())
+                    };
                     preds.push(Predicate::Cmp {
                         left: Self::col_expr(column, qualifier),
                         op: *op,
-                        right: Expr::Value(value.clone()),
+                        right,
                     });
                 }
                 PublicTermSql::Null { column, negated } => {
@@ -654,7 +677,7 @@ impl Scope {
         let eq = |v: SqlValue| Predicate::Cmp {
             left: Self::col_expr(column, qualifier),
             op: CmpOp::Eq,
-            right: Expr::Value(v),
+            right: Expr::ExactValue(v),
         };
         Ok(match self.mode {
             ScopeMode::All => None,
@@ -702,7 +725,7 @@ impl Scope {
         let eq = |column: &str, v: SqlValue| Predicate::Cmp {
             left: Self::col_expr(column, qualifier),
             op: CmpOp::Eq,
-            right: Expr::Value(v),
+            right: Expr::ExactValue(v),
         };
         let mut arms = Vec::new();
         if let Some(v) = self.value.clone() {
@@ -1464,7 +1487,7 @@ fn own_rank_expr(scope: &Scope) -> Expr {
         Predicate::Cmp {
             left: col(),
             op: CmpOp::Eq,
-            right: Expr::Value(value),
+            right: Expr::ExactValue(value),
         },
     ]);
     Expr::Case {
@@ -1531,7 +1554,11 @@ fn inject_scope_expr(scope: &Scope, e: &mut Expr) -> Result<(), OrmError> {
                 inject_scope_expr(scope, e)?;
             }
         }
-        Expr::Column(_) | Expr::Value(_) | Expr::Star | Expr::VectorLiteral(_) => {}
+        Expr::Column(_)
+        | Expr::Value(_)
+        | Expr::ExactValue(_)
+        | Expr::Star
+        | Expr::VectorLiteral(_) => {}
     }
     Ok(())
 }
@@ -1674,6 +1701,25 @@ impl Delete {
 /// Why compilation failed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum OrmError {
+    /// A construct the target SQL dialect cannot express (e.g. `RETURNING` on MySQL). Refused at
+    /// compile time — never silently dropped or rendered into SQL the engine would reject.
+    #[error("{feature} is not supported on the {dialect:?} dialect: {hint}")]
+    DialectUnsupported {
+        feature: &'static str,
+        dialect: Dialect,
+        hint: &'static str,
+    },
+    /// A tenant-scoped MySQL upsert that could reach another tenant's row through the table's
+    /// UPDATE triggers was refused (see [`guard_mysql_scoped_upsert`]).
+    #[error(
+        "tenant-scoped upsert on `{table}` refused on MySQL: {reason}. MySQL's ON DUPLICATE KEY \
+         UPDATE fires on any unique key and runs the matched row's UPDATE triggers even when it is \
+         another tenant's. Fix it by tenant-partitioning every unique key (include the tenant column, \
+         with a binary collation such as utf8mb4_bin or a VARBINARY column; an omitted AUTO_INCREMENT \
+         primary key is fine), or grant this account the TRIGGER privilege on the table so the host \
+         can verify it has no UPDATE trigger"
+    )]
+    UnsafeMysqlUpsert { table: String, reason: String },
     /// An identifier was not a plain `[A-Za-z_][A-Za-z0-9_]*` (optionally `table.column`) name.
     #[error("invalid identifier: {0:?}")]
     InvalidIdentifier(String),
@@ -1844,22 +1890,57 @@ fn same_col(a: &str, b: &str) -> bool {
     base(a) == base(b)
 }
 
-/// Accumulates the parameter list and mints `?N` placeholders in order.
+/// Accumulates the parameter list and mints `?N` placeholders in order. Also carries the one piece
+/// of render CONTEXT a sub-expression can't see from its own shape: whether it sits in a MySQL
+/// `ON DUPLICATE KEY UPDATE` value, where the proposed row's `excluded.<col>` (the Postgres/SQLite
+/// pseudo-relation the ORM exposes) must render as MySQL's `VALUES(<col>)`.
 #[derive(Default)]
-struct Params(Vec<SqlValue>);
+struct Params(Vec<SqlValue>, bool);
 
 impl Params {
     fn bind(&mut self, v: SqlValue) -> String {
         self.0.push(v);
         format!("?{}", self.0.len())
     }
+
+    /// Render `f` with `excluded.<col>` lowered to MySQL `VALUES(<col>)` (restored afterwards, on
+    /// error too).
+    fn with_mysql_excluded<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.1, true);
+        let out = f(self);
+        self.1 = prev;
+        out
+    }
 }
+
+/// The ORM's name for the proposed (would-be-inserted) row inside an upsert's update arm — the
+/// Postgres/SQLite `excluded` pseudo-relation.
+const EXCLUDED: &str = "excluded";
 
 /// Render a scalar expression, binding any literals.
 fn render_expr(e: &Expr, params: &mut Params, dialect: Dialect) -> Result<String, OrmError> {
     Ok(match e {
-        Expr::Column(name) => ident(name)?.to_string(),
+        Expr::Column(name) => {
+            let name = ident(name)?;
+            match name.split_once('.') {
+                // Inside a MySQL `ON DUPLICATE KEY UPDATE` value: the proposed row is `VALUES(col)`
+                // (MySQL + MariaDB portable; MySQL has no `excluded` relation).
+                Some((rel, col)) if params.1 && rel.eq_ignore_ascii_case(EXCLUDED) => {
+                    format!("VALUES({col})")
+                }
+                _ => name.to_string(),
+            }
+        }
         Expr::Value(v) => params.bind(v.clone()),
+        Expr::ExactValue(v) => {
+            let p = params.bind(v.clone());
+            // Only a TEXT value compares under a collation; a number/boolean binds plain.
+            if dialect == Dialect::Mysql && matches!(v, SqlValue::Text(_)) {
+                format!("CAST({p} AS BINARY)")
+            } else {
+                p
+            }
+        }
         Expr::Star => {
             return Err(OrmError::BadExpr(
                 "`*` is only valid as the count(*) argument",
@@ -2218,7 +2299,7 @@ fn single_scope_pred(scope: Option<&Scope>, table: &str) -> Result<Option<Predic
                 Predicate::Cmp {
                     left: col_expr,
                     op: CmpOp::Eq,
-                    right: Expr::Value(value),
+                    right: Expr::ExactValue(value),
                 }
             };
             Ok(Some(pred))
@@ -2248,7 +2329,11 @@ fn render_select_items(
     Ok(parts?.join(", "))
 }
 
-/// Render a `RETURNING` clause, if any.
+/// Render a `RETURNING` clause, if any. MySQL has no `RETURNING` (on any statement), so a write
+/// carrying one is REFUSED there with a typed [`OrmError::DialectUnsupported`] — never silently
+/// dropped (the caller would then read back nothing and misbehave quietly). Emulating it (e.g.
+/// `LAST_INSERT_ID()`) would only cover a single-row auto-increment INSERT returning its key, so the
+/// honest contract is: re-read with a SELECT.
 fn render_returning(
     items: &[SelectItem],
     params: &mut Params,
@@ -2256,6 +2341,12 @@ fn render_returning(
 ) -> Result<String, OrmError> {
     if items.is_empty() {
         Ok(String::new())
+    } else if dialect == Dialect::Mysql {
+        Err(OrmError::DialectUnsupported {
+            feature: "RETURNING",
+            dialect,
+            hint: "MySQL has no RETURNING clause; re-read the written row(s) with a SELECT",
+        })
     } else {
         Ok(format!(
             " RETURNING {}",
@@ -2461,6 +2552,21 @@ impl Select {
 }
 
 impl Insert {
+    /// Whether this INSERT compiles, for `dialect`, to a **tenant-scoped MySQL upsert** — an
+    /// `ON DUPLICATE KEY UPDATE` bounded in-line to the actor's own rows. Such a statement must pass
+    /// [`guard_mysql_scoped_upsert`] before it runs (MySQL fires a table's UPDATE triggers on the
+    /// duplicate-key branch even when the guard turns the update into a no-op on another tenant's
+    /// row). An undeclared / unscoped-write target errors exactly as compiling would.
+    pub fn is_mysql_scoped_upsert(&self, dialect: Dialect) -> Result<bool, OrmError> {
+        if dialect != Dialect::Mysql || self.conflict.is_none() {
+            return Ok(false);
+        }
+        Ok(match &self.scope {
+            Some(s) => s.write_target(&self.table)?.is_some(),
+            None => false,
+        })
+    }
+
     /// Compile to `?N` SQL + bound parameters for the given dialect.
     pub fn compile(&self, dialect: Dialect) -> Result<Compiled, OrmError> {
         let table = ident(&self.table)?;
@@ -2564,14 +2670,14 @@ impl Insert {
     }
 }
 
-/// Render an `ON CONFLICT (...) DO NOTHING|UPDATE SET ...` clause (empty when `None`). The
-/// DO UPDATE assignments bind params, so it takes the shared [`Params`].
+/// Render an upsert clause (empty when `None`): `ON CONFLICT (...) DO NOTHING|UPDATE SET ...` on
+/// Postgres/SQLite, `ON DUPLICATE KEY UPDATE ...` on MySQL (see [`render_duplicate_key_update`]). The
+/// update assignments bind params, so it takes the shared [`Params`].
 ///
-/// Under a tenant scope with a stampable value (own/null — `all` bounds nothing), the DO UPDATE is
+/// Under a tenant scope with a stampable value (own/null — `all` bounds nothing), the update is
 /// **bounded to the tenant's own rows** so a guest upsert can't overwrite another tenant's row via
 /// a conflict on a non-tenant-partitioned key, and any assignment targeting the scope column is
-/// **dropped** so the tenant of an existing row is never reassigned. MySQL's `ON DUPLICATE KEY
-/// UPDATE` can't carry that bound, so a scoped upsert on MySQL is refused (fail-closed).
+/// **dropped** so the tenant of an existing row is never reassigned.
 fn render_conflict(
     conflict: Option<&OnConflict>,
     table: &str,
@@ -2590,22 +2696,22 @@ fn render_conflict(
     // The resolved write stamp `(column, value)` that must bound the upsert (own/session/null →
     // a predicate; `all` / no-scope → `None`, nothing to guard).
     let guard = stamp;
-    let do_nothing = || format!(" ON CONFLICT ({}) DO NOTHING", conflict_cols.join(", "));
-    if oc.update.is_empty() {
-        return Ok(do_nothing());
-    }
-    if guard.is_some() && matches!(dialect, Dialect::Mysql) {
-        return Err(OrmError::BadExpr(
-            "a tenant-scoped upsert (ON CONFLICT DO UPDATE) is unsupported on MySQL \
-             (ON DUPLICATE KEY UPDATE cannot be bounded to the tenant's rows)",
-        ));
-    }
     // Drop any assignment to the stamped (tenant/session) column: a guest upsert never reassigns an
     // existing row's owning axis. If that leaves nothing to update, degrade to DO NOTHING.
-    let sets = oc
+    let kept: Vec<&Assignment> = oc
         .update
         .iter()
         .filter(|a| guard.is_none_or(|(col, _)| !same_col(&a.column, col)))
+        .collect();
+    if dialect == Dialect::Mysql {
+        return render_duplicate_key_update(table, &conflict_cols, &kept, guard, params);
+    }
+    let do_nothing = || format!(" ON CONFLICT ({}) DO NOTHING", conflict_cols.join(", "));
+    if kept.is_empty() {
+        return Ok(do_nothing());
+    }
+    let sets = kept
+        .iter()
         .map(|a| {
             let c = ident(&a.column)?;
             Ok::<String, OrmError>(format!("{c} = {}", render_expr(&a.value, params, dialect)?))
@@ -2620,33 +2726,499 @@ fn render_conflict(
         sets.join(", ")
     );
     if let Some((col, value)) = guard {
-        ident(col)?;
         // Bound the DO UPDATE to the actor's own partition (Postgres/SQLite support a trailing
         // WHERE), keyed on the stamped column — `= value`, or `IS NULL` for the null baseline.
-        // **Qualify with the target table** (`<table>.<col>`): inside `DO UPDATE` the target table
-        // and the `excluded` pseudo-relation both expose the tenant column, so a bare `<col>` is
-        // ambiguous on Postgres (`column reference "<col>" is ambiguous`) and the whole upsert fails.
-        // `excluded` is never the guard's subject — the guard bounds the row being *updated* — so
-        // target-qualifying is always correct. (The target table is `ident`-validated by the caller.)
-        let col_expr = Expr::Column(format!("{table}.{col}"));
-        let pred = if matches!(value, SqlValue::Null) {
-            Predicate::Null {
-                expr: col_expr,
-                negated: false,
-            }
-        } else {
-            Predicate::Cmp {
-                left: col_expr,
-                op: CmpOp::Eq,
-                right: Expr::Value(value.clone()),
-            }
-        };
         clause.push_str(&format!(
             " WHERE {}",
-            render_pred(&pred, params, false, dialect)?
+            render_pred(
+                &upsert_guard_pred(table, col, value)?,
+                params,
+                false,
+                dialect
+            )?
         ));
     }
     Ok(clause)
+}
+
+/// The predicate bounding an upsert's update arm to the actor's own partition: `<table>.<col> = v`,
+/// or `<table>.<col> IS NULL` for the null baseline. **Qualified with the target table**: inside
+/// Postgres `DO UPDATE` the target table and the `excluded` pseudo-relation both expose the tenant
+/// column, so a bare `<col>` is ambiguous (`column reference "<col>" is ambiguous`) and the whole
+/// upsert fails. `excluded` is never the guard's subject — the guard bounds the row being *updated*
+/// (the EXISTING row) — so target-qualifying is always correct, on MySQL too (where a bare column in
+/// `ON DUPLICATE KEY UPDATE` also means the existing row). The target table is `ident`-validated by
+/// the caller.
+fn upsert_guard_pred(table: &str, col: &str, value: &SqlValue) -> Result<Predicate, OrmError> {
+    ident(col)?;
+    let col_expr = Expr::Column(format!("{table}.{col}"));
+    Ok(if matches!(value, SqlValue::Null) {
+        Predicate::Null {
+            expr: col_expr,
+            negated: false,
+        }
+    } else {
+        Predicate::Cmp {
+            left: col_expr,
+            op: CmpOp::Eq,
+            right: Expr::ExactValue(value.clone()),
+        }
+    })
+}
+
+/// One column of a MySQL table as `information_schema.COLUMNS` reports it (the facts
+/// [`mysql_upsert_partition_verdict`] needs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlColumnFacts {
+    /// `COLLATION_NAME` (`None` for a non-string / binary-string column).
+    pub collation: Option<String>,
+    /// `DATA_TYPE` (lower-case, e.g. `varchar`, `char`, `int`).
+    pub data_type: String,
+    /// `EXTRA` contains `auto_increment`.
+    pub auto_increment: bool,
+}
+
+/// One column of a unique index (`information_schema.STATISTICS`, `NON_UNIQUE = 0`): the column name
+/// (`None` for a functional key part) and its prefix length (`SUB_PART`, `None` = whole column).
+pub type MysqlUniqueKeyPart = (Option<String>, Option<i64>);
+
+/// Whether a tenant/session column's collation compares **byte-exactly**: a non-string or binary
+/// string column (`None` / `binary`), or a `*_bin` collation. (`*_bin` collations other than
+/// `*_0900_bin` are PAD SPACE — `'a' = 'a '` — which is harmless here because the host never stamps a
+/// tenant/session value with trailing whitespace: the tenancy resolver refuses one.)
+fn mysql_collation_is_exact(collation: Option<&str>) -> bool {
+    match collation {
+        None => true,
+        Some(c) => {
+            let c = c.to_ascii_lowercase();
+            c == "binary" || c.ends_with("_bin")
+        }
+    }
+}
+
+/// **Route 1 of [`guard_mysql_scoped_upsert`], pure:** can a tenant-scoped MySQL upsert on this table
+/// *structurally* never hit another tenant's row on its duplicate-key branch?
+///
+/// MySQL's `ON DUPLICATE KEY UPDATE` fires on a conflict with **any** unique index (including the
+/// `PRIMARY` key), not just the declared conflict columns. A cross-tenant duplicate is impossible iff
+/// EVERY unique index either (a) contains the whole scope column (`scope_col`, no prefix) compared
+/// byte-exactly — two rows of different tenants then never collide — or (b) is a single
+/// `AUTO_INCREMENT` column the insert does not supply (MySQL assigns a fresh value, which never
+/// collides; the persisted counter never moves below the column's maximum). A functional key part, a
+/// prefix of the tenant column, or a case/accent/space-folding tenant collation (`ACME` would collide
+/// with `acme` inside `UNIQUE (tenant_id, k)`) fails it. `Err(reason)` names the first offending
+/// index. A table with no unique index at all has no duplicate branch and passes.
+pub fn mysql_upsert_partition_verdict(
+    unique_indexes: &std::collections::BTreeMap<String, Vec<MysqlUniqueKeyPart>>,
+    columns: &std::collections::BTreeMap<String, MysqlColumnFacts>,
+    scope_col: &str,
+    inserted_columns: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let lc = |s: &str| s.rsplit('.').next().unwrap_or(s).to_ascii_lowercase();
+    let scope_col = lc(scope_col);
+    let Some(scope_facts) = columns.get(&scope_col) else {
+        return Err(format!(
+            "the tenant column `{scope_col}` is not visible in information_schema.COLUMNS"
+        ));
+    };
+    let exact = mysql_collation_is_exact(scope_facts.collation.as_deref());
+    for (name, parts) in unique_indexes {
+        let has_scope = parts
+            .iter()
+            .any(|(c, sub)| c.as_deref().map(lc).as_deref() == Some(&*scope_col) && sub.is_none());
+        if has_scope {
+            if !exact {
+                return Err(format!(
+                    "unique key `{name}` contains `{scope_col}`, but `{scope_col}` compares under the \
+                     folding collation {:?}, so differently-spelled tenants (`ACME`/`acme`) still \
+                     collide",
+                    scope_facts.collation.as_deref().unwrap_or("")
+                ));
+            }
+            continue;
+        }
+        let fresh_auto_increment = match parts.as_slice() {
+            [(Some(c), None)] => {
+                let c = lc(c);
+                columns.get(&c).is_some_and(|f| f.auto_increment) && !inserted_columns.contains(&c)
+            }
+            _ => false,
+        };
+        if !fresh_auto_increment {
+            return Err(format!(
+                "unique key `{name}` does not contain the tenant column `{scope_col}`, so a key value \
+                 another tenant already holds hits that tenant's row"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `SELECT` a single integer (a `COUNT(*)` / sum) from `tx`, or `None` on any error or a
+/// non-integer answer (callers treat `None` as a refusal).
+async fn mysql_scalar_count(
+    tx: &mut dyn crate::sql::SqlTransaction,
+    sql: &str,
+    params: &[SqlValue],
+) -> Option<i64> {
+    let rows = tx.query(sql, params).await.ok()?;
+    match rows.rows.first().and_then(|r| r.first())? {
+        SqlValue::Integer(n) => Some(*n),
+        SqlValue::Text(n) => n.parse().ok(),
+        SqlValue::Real(f) if f.fract() == 0.0 => Some(*f as i64),
+        _ => None,
+    }
+}
+
+/// `?1, ?2, …` starting at `*next`, advancing it.
+fn mysql_placeholders(next: &mut usize, n: usize) -> String {
+    let out: Vec<String> = (0..n).map(|i| format!("?{}", *next + i)).collect();
+    *next += n;
+    out.join(", ")
+}
+
+/// **Refuse an unsafe tenant-scoped MySQL upsert** (LOW-A4, made fail-closed by MEDIUM-N1).
+///
+/// The hazard: MySQL's `ON DUPLICATE KEY UPDATE` takes no `WHERE`, so the tenant bound is in-line
+/// (`col = IF(<own row>, <new>, col)`) and a conflict on ANOTHER tenant's row becomes a no-op — but
+/// MySQL still runs that row's `UPDATE` triggers (with `OLD`/`NEW` = the foreign row), so tenant A
+/// could drive tenant B's row through arbitrary trigger logic. Postgres has no such path.
+///
+/// Why not just look for triggers: MySQL (and MariaDB) list a trigger in
+/// `information_schema.TRIGGERS` only to a user holding the TRIGGER privilege on its table. For the
+/// usual least-privilege (DML-only) app user that probe answers 0 **with no error** on a triggered
+/// table — a probe-only guard fails open. So the upsert is admitted only if ONE of these holds,
+/// checked in the SAME transaction immediately before it runs:
+///
+/// 1. **Structural:** every unique index on the table rules out a cross-tenant duplicate
+///    ([`mysql_upsert_partition_verdict`]: each contains the byte-exact tenant column, or is an
+///    omitted `AUTO_INCREMENT` key) — then no foreign row is ever reached, triggers or not.
+///    `information_schema.STATISTICS` / `COLUMNS` are visible to any user with a privilege on the
+///    table.
+/// 2. **Complete trigger probe:** the current account provably holds TRIGGER on the table — granted
+///    globally (credited only while `@@partial_revokes` is provably OFF: a partial revoke is invisible
+///    to information_schema), on the schema, or on the table, to `CURRENT_USER()` or an enabled role, as listed in
+///    `information_schema.USER_PRIVILEGES` / `SCHEMA_PRIVILEGES` / `TABLE_PRIVILEGES` (a
+///    wildcard-pattern schema grant or a role grant not listed there is not recognised, so it refuses)
+///    — AND `information_schema.TRIGGERS` then shows no UPDATE trigger on it.
+///
+/// The target must be a `BASE TABLE`: an upsert through a VIEW is refused (it would hit the base
+/// table's keys and triggers, which the view's own metadata does not show).
+///
+/// Anything else — including any probe error or unexpected answer — refuses with
+/// [`OrmError::UnsafeMysqlUpsert`], naming both remedies. Per execution (not cached; the compiler is
+/// DB-free and a migration can add a trigger or a key at any time). Triggers and keys are trusted
+/// developer DDL, so the residual probe-to-upsert window is a deploy-ordering concern, not a
+/// tenant-reachable race.
+pub async fn guard_mysql_scoped_upsert(
+    tx: &mut dyn crate::sql::SqlTransaction,
+    insert: &Insert,
+) -> Result<(), OrmError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let table = ident(&insert.table)?;
+    let refuse = |reason: String| OrmError::UnsafeMysqlUpsert {
+        table: table.to_string(),
+        reason,
+    };
+    let Some(scope) = insert.scope.as_ref() else {
+        return Ok(()); // not tenant-scoped — nothing to guard
+    };
+    let Some((scope_col, _)) = scope.write_target(&insert.table)? else {
+        return Ok(()); // `all` write — no tenant bound to escape
+    };
+    let (schema, name) = match table.split_once('.') {
+        Some((schema, name)) => (SqlValue::Text(schema.to_string()), name),
+        None => (SqlValue::Null, table),
+    };
+    let name = SqlValue::Text(name.to_string());
+    let lc = |s: &str| s.to_ascii_lowercase();
+
+    // ---- Route 1: structural tenant partitioning of every unique key -------------------------------
+    // The target must be a BASE TABLE. An upsert through an (updatable) VIEW runs against the base
+    // table's unique keys and UPDATE triggers, but STATISTICS / TRIGGERS report none for the view
+    // itself — both routes would pass vacuously. Refused outright (name the view case clearly).
+    let base_tables = mysql_scalar_count(
+        tx,
+        "SELECT COUNT(*) FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2) \
+         AND TABLE_TYPE = 'BASE TABLE'",
+        &[schema.clone(), name.clone()],
+    )
+    .await
+    .ok_or_else(|| refuse("the table-visibility probe failed".into()))?;
+    if base_tables != 1 {
+        let any = mysql_scalar_count(
+            tx,
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2)",
+            &[schema.clone(), name.clone()],
+        )
+        .await
+        .unwrap_or(0);
+        return Err(refuse(if any > 0 {
+            "it is a VIEW (or another non-base table): an upsert through a view runs against the \
+             base table's unique keys and triggers, which cannot be checked through the view; \
+             upsert into the base table instead"
+                .to_string()
+        } else {
+            format!("the table is not visible in information_schema.TABLES ({base_tables} matches)")
+        }));
+    }
+    let cols = tx
+        .query(
+            "SELECT COLUMN_NAME, COLLATION_NAME, DATA_TYPE, EXTRA FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2)",
+            &[schema.clone(), name.clone()],
+        )
+        .await
+        .map_err(|_| refuse("the column probe failed".into()))?;
+    let text = |v: &SqlValue| match v {
+        SqlValue::Text(s) => Some(s.clone()),
+        SqlValue::Blob(b) => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    };
+    let mut columns = BTreeMap::new();
+    for row in &cols.rows {
+        let [c, coll, dt, extra] = row.as_slice() else {
+            return Err(refuse("unexpected column-probe shape".into()));
+        };
+        let c = text(c).ok_or_else(|| refuse("unexpected column-probe value".into()))?;
+        columns.insert(
+            lc(&c),
+            MysqlColumnFacts {
+                collation: text(coll),
+                data_type: text(dt).map(|d| lc(&d)).unwrap_or_default(),
+                auto_increment: text(extra).is_some_and(|e| lc(&e).contains("auto_increment")),
+            },
+        );
+    }
+    // A `CHAR(n)` tenant column right-trims on store (a tenant stamped `x ` reads back as `x`). The
+    // resolver refuses whitespace-edged tenant IDs, so it is not exploitable via the host, but it is
+    // a schema smell worth surfacing where the column is introspected.
+    if columns
+        .get(&lc(scope_col.rsplit('.').next().unwrap_or(&scope_col)))
+        .is_some_and(|f| f.data_type == "char")
+    {
+        tracing::warn!(
+            table,
+            column = %scope_col,
+            "MySQL tenant column is CHAR(n), which strips trailing spaces on store; use VARCHAR or \
+             VARBINARY for tenant/session columns"
+        );
+    }
+    let stats = tx
+        .query(
+            "SELECT INDEX_NAME, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = COALESCE(?1, DATABASE()) AND LOWER(TABLE_NAME) = LOWER(?2) \
+             AND NON_UNIQUE = 0 ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+            &[schema.clone(), name.clone()],
+        )
+        .await
+        .map_err(|_| refuse("the unique-index probe failed".into()))?;
+    let mut unique: BTreeMap<String, Vec<MysqlUniqueKeyPart>> = BTreeMap::new();
+    for row in &stats.rows {
+        let [idx, col, sub] = row.as_slice() else {
+            return Err(refuse("unexpected unique-index-probe shape".into()));
+        };
+        let idx = text(idx).ok_or_else(|| refuse("unexpected unique-index name".into()))?;
+        let sub = match sub {
+            SqlValue::Null => None,
+            SqlValue::Integer(n) => Some(*n),
+            other => Some(text(other).and_then(|s| s.parse().ok()).unwrap_or(-1)),
+        };
+        unique.entry(idx).or_default().push((text(col), sub));
+    }
+    let mut inserted: BTreeSet<String> = insert
+        .rows
+        .iter()
+        .flat_map(|r| r.cells.iter().map(|a| lc(&a.column)))
+        .collect();
+    if let Some((cols, _)) = &insert.from_select {
+        inserted.extend(cols.iter().map(|c| lc(c)));
+    }
+    let structural = mysql_upsert_partition_verdict(&unique, &columns, &scope_col, &inserted);
+    let Err(structural_reason) = structural else {
+        return Ok(());
+    };
+
+    // ---- Route 2: a COMPLETE trigger probe (the account provably holds TRIGGER) --------------------
+    let current = tx
+        .query("SELECT CURRENT_USER()", &[])
+        .await
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(text))
+        .ok_or_else(|| refuse(format!("{structural_reason}; and CURRENT_USER() failed")))?;
+    let grantee = |user: &str, host: &str| {
+        format!(
+            "'{}'@'{}'",
+            user.replace('\'', "''"),
+            host.replace('\'', "''")
+        )
+    };
+    let mut grantees = match current.rsplit_once('@') {
+        Some((u, h)) => vec![grantee(u, h)],
+        None => {
+            return Err(refuse(format!(
+                "{structural_reason}; unparseable CURRENT_USER()"
+            )));
+        }
+    };
+    // Enabled roles (MySQL ≥ 8.0.19). Absent view / error ⇒ no roles counted (fail-closed: fewer
+    // grantees can only make the privilege check fail).
+    if let Ok(roles) = tx
+        .query(
+            "SELECT ROLE_NAME, ROLE_HOST FROM information_schema.ENABLED_ROLES",
+            &[],
+        )
+        .await
+    {
+        for row in &roles.rows {
+            if let [n, h] = row.as_slice()
+                && let (Some(n), Some(h)) = (text(n), text(h))
+            {
+                grantees.push(grantee(&n, &h));
+            }
+        }
+    }
+    // Partial revokes (MySQL ≥ 8.0.16, `@@partial_revokes = ON`): a GLOBAL TRIGGER grant can carry
+    // a per-schema `REVOKE TRIGGER ON db.*` that is stored in mysql.user.User_attributes and is NOT
+    // reflected in information_schema — USER_PRIVILEGES still lists the global grant while TRIGGERS
+    // hides the schema's triggers. So a global grant is credited ONLY when partial revokes are
+    // provably OFF; otherwise (ON, or the variable is unreadable — e.g. MariaDB) only a schema- or
+    // table-level grant counts (partial revokes restrict global grants only, so those are exact).
+    // Not "always ignore global grants": with partial revokes off a global grant is complete, and
+    // ignoring it would refuse every global-privileged (e.g. root / admin) account for no reason.
+    let partial_revokes = tx
+        .query("SELECT CAST(@@partial_revokes AS CHAR)", &[])
+        .await
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(text));
+    let credit_global = partial_revokes
+        .as_deref()
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+    let mut next = 1;
+    let mut params = Vec::new();
+    let global_term = if credit_global {
+        let g1 = mysql_placeholders(&mut next, grantees.len());
+        params.extend(grantees.iter().cloned().map(SqlValue::Text));
+        format!(
+            "(SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES \
+             WHERE GRANTEE IN ({g1}) AND PRIVILEGE_TYPE = 'TRIGGER')"
+        )
+    } else {
+        "0".to_string()
+    };
+    let g2 = mysql_placeholders(&mut next, grantees.len());
+    params.extend(grantees.iter().cloned().map(SqlValue::Text));
+    let s2 = mysql_placeholders(&mut next, 1);
+    params.push(schema.clone());
+    let g3 = mysql_placeholders(&mut next, grantees.len());
+    params.extend(grantees.iter().cloned().map(SqlValue::Text));
+    let s3 = mysql_placeholders(&mut next, 1);
+    params.push(schema.clone());
+    let t3 = mysql_placeholders(&mut next, 1);
+    params.push(name.clone());
+    let privilege_sql = format!(
+        "SELECT {global_term} + \
+         (SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES \
+          WHERE GRANTEE IN ({g2}) AND TABLE_SCHEMA = COALESCE({s2}, DATABASE()) \
+          AND PRIVILEGE_TYPE = 'TRIGGER') + \
+         (SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES \
+          WHERE GRANTEE IN ({g3}) AND TABLE_SCHEMA = COALESCE({s3}, DATABASE()) \
+          AND LOWER(TABLE_NAME) = LOWER({t3}) AND PRIVILEGE_TYPE = 'TRIGGER')"
+    );
+    let holds_trigger = mysql_scalar_count(tx, &privilege_sql, &params)
+        .await
+        .ok_or_else(|| refuse(format!("{structural_reason}; the privilege probe failed")))?;
+    if holds_trigger == 0 {
+        return Err(refuse(format!(
+            "{structural_reason}; and this database account does not provably hold the TRIGGER \
+             privilege on the table (a global grant is not credited while @@partial_revokes is ON \
+             or unreadable), so its triggers may be invisible to it and trigger-freedom cannot be \
+             proven"
+        )));
+    }
+    let triggers = mysql_scalar_count(
+        tx,
+        "SELECT COUNT(*) FROM information_schema.TRIGGERS \
+         WHERE EVENT_OBJECT_SCHEMA = COALESCE(?1, DATABASE()) \
+         AND LOWER(EVENT_OBJECT_TABLE) = LOWER(?2) AND EVENT_MANIPULATION = 'UPDATE'",
+        &[schema, name],
+    )
+    .await
+    .ok_or_else(|| refuse(format!("{structural_reason}; the trigger probe failed")))?;
+    if triggers > 0 {
+        return Err(refuse(format!(
+            "{structural_reason}; and the table has {triggers} UPDATE trigger(s), which MySQL runs on \
+             the duplicate-key branch even for another tenant's row"
+        )));
+    }
+    Ok(())
+}
+
+/// The MySQL upsert: `ON DUPLICATE KEY UPDATE …` (MySQL has no `ON CONFLICT`).
+///
+/// - **Proposed row.** The ORM's `excluded.<col>` renders as `VALUES(<col>)` — the form both MySQL
+///   (all 8.0.x; deprecated-but-supported since 8.0.20) and MariaDB accept, for `VALUES` AND
+///   `INSERT … SELECT` sources alike (the 8.0.19+ `AS new` row alias works on neither MariaDB nor an
+///   `INSERT … SELECT`).
+/// - **DO NOTHING** (no assignments, or only the dropped owning-axis one) renders as a no-op
+///   self-assignment of the first conflict column (`ON DUPLICATE KEY UPDATE id = t.id`) — NOT
+///   `INSERT IGNORE`, which would also downgrade unrelated errors (NOT NULL, FK, truncation, a
+///   CHECK) to warnings and silently skip the row.
+/// - **Tenant bound.** `ON DUPLICATE KEY UPDATE` takes no `WHERE`, so under a stampable scope each
+///   assignment is guarded in-line: `col = IF(<table>.<tenant> = ?, <new>, <table>.col)` — a conflict on
+///   another tenant's row keeps every column unchanged (a no-op, exactly like the Postgres
+///   `DO UPDATE … WHERE` skipping it). The guard reads only the owning-axis column, which no
+///   assignment may touch (dropped above), so MySQL's left-to-right assignment evaluation can't flip
+///   it mid-row.
+///
+/// Note MySQL fires `ON DUPLICATE KEY` on a conflict with ANY unique key (it can't target the named
+/// conflict columns); the guard keeps that broader match from ever writing a foreign row.
+fn render_duplicate_key_update(
+    table: &str,
+    conflict_cols: &[String],
+    kept: &[&Assignment],
+    guard: Option<(&str, &SqlValue)>,
+    params: &mut Params,
+) -> Result<String, OrmError> {
+    let dialect = Dialect::Mysql;
+    // The EXISTING row's value of `c`, target-qualified: in an `INSERT … SELECT` a bare column on the
+    // right of `ON DUPLICATE KEY UPDATE` is ambiguous with the source's same-named column.
+    let existing = |c: &str| {
+        if c.contains('.') {
+            c.to_string()
+        } else {
+            format!("{table}.{c}")
+        }
+    };
+    if kept.is_empty() {
+        let c = conflict_cols.first().ok_or(OrmError::Empty(
+            "upsert has no conflict columns (DO NOTHING needs one for the MySQL no-op update)",
+        ))?;
+        return Ok(format!(" ON DUPLICATE KEY UPDATE {c} = {}", existing(c)));
+    }
+    let mut sets = Vec::with_capacity(kept.len());
+    for a in kept {
+        let c = ident(&a.column)?;
+        // Textual order == bind order: the guard (when present) renders before the new value.
+        let g = guard
+            .map(|(col, value)| {
+                render_pred(
+                    &upsert_guard_pred(table, col, value)?,
+                    params,
+                    false,
+                    dialect,
+                )
+            })
+            .transpose()?;
+        let v = params.with_mysql_excluded(|p| render_expr(&a.value, p, dialect))?;
+        sets.push(match g {
+            Some(g) => format!("{c} = IF({g}, {v}, {})", existing(c)),
+            None => format!("{c} = {v}"),
+        });
+    }
+    Ok(format!(" ON DUPLICATE KEY UPDATE {}", sets.join(", ")))
 }
 
 impl Update {
@@ -2797,7 +3369,7 @@ pub fn compile_promote(scope: &Scope, table: &str, dialect: Dialect) -> Result<C
             Predicate::Cmp {
                 left: Expr::Column(session_col),
                 op: CmpOp::Eq,
-                right: Expr::val(session),
+                right: Expr::ExactValue(session),
             },
             Predicate::Null {
                 expr: Expr::Column(tenant_col),
@@ -3778,11 +4350,366 @@ mod tests {
             vec![t("k"), t("OWN"), SqlValue::Integer(999), t("OWN")]
         );
         assert!(!params.contains(&t("VICTIM")));
-        // The same scoped upsert is refused on MySQL (no bounded DO UPDATE).
-        assert!(matches!(
-            ins.compile(Dialect::Mysql),
-            Err(OrmError::BadExpr(_))
+        // The same scoped upsert on MySQL: `ON DUPLICATE KEY UPDATE` (no WHERE) bounded IN-LINE —
+        // each assignment keeps the existing value unless the conflicting row is OWN's; the
+        // respelled TENANT_ID reassignment is still dropped and VICTIM never binds.
+        let (sql, params) = ins.compile(Dialect::Mysql).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO orders (id, tenant_id) VALUES (?1, ?2) \
+             ON DUPLICATE KEY UPDATE total = IF(orders.tenant_id = CAST(?3 AS BINARY), ?4, orders.total)"
+        );
+        assert_eq!(
+            params,
+            vec![t("k"), t("OWN"), t("OWN"), SqlValue::Integer(999)]
+        );
+        assert!(!params.contains(&t("VICTIM")));
+    }
+
+    /// LOW-N2: a declared public-subset `=` term on a TEXT value is byte-exact on MySQL (else
+    /// `visibility = 'public'` also admits `PUBLIC` / `públic`); a `<>` term keeps the collation
+    /// compare (the narrower side), and a non-text `=` term (a boolean flag) binds plain.
+    #[test]
+    fn mysql_public_subset_eq_terms_are_byte_exact() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let scope = Scope {
+            column: "tenant_id".into(),
+            value: Some(SqlValue::Text("tenant_B".into())),
+            session: None,
+            mode: ScopeMode::Own,
+            keys: TableKeys::PerTableTarget {
+                keys: BTreeMap::from([(
+                    "items".to_string(),
+                    ResolvedScope::Column("tenant_id".to_string()),
+                )]),
+                public: BTreeMap::from([(
+                    "items".to_string(),
+                    vec![
+                        PublicTermSql::Cmp {
+                            column: "visibility".into(),
+                            op: CmpOp::Eq,
+                            value: SqlValue::Text("public".into()),
+                        },
+                        PublicTermSql::Cmp {
+                            column: "state".into(),
+                            op: CmpOp::Ne,
+                            value: SqlValue::Text("draft".into()),
+                        },
+                        PublicTermSql::Cmp {
+                            column: "published".into(),
+                            op: CmpOp::Eq,
+                            value: SqlValue::Boolean(true),
+                        },
+                    ],
+                )]),
+                write: BTreeSet::new(),
+                require_public: true,
+            },
+            unscoped_writes: BTreeSet::new(),
+            pass_unresolved: false,
+        };
+        let mut sel = Select::from("items");
+        sel.force_scope(&scope).unwrap();
+        let (sql, _) = sel.compile(Dialect::Mysql).unwrap();
+        assert!(sql.contains("visibility = CAST(?"), "{sql}");
+        assert!(sql.contains("tenant_id = CAST(?"), "{sql}");
+        assert!(
+            !sql.contains("state <> CAST") && sql.contains("state <> ?"),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("published = CAST") && sql.contains("published = ?"),
+            "{sql}"
+        );
+        let (pg, _) = sel.compile(Dialect::Postgres).unwrap();
+        assert!(!pg.contains("CAST"), "{pg}");
+    }
+
+    /// MEDIUM-N1: the structural route of the MySQL upsert guard. Admitted only when EVERY unique
+    /// key (incl. PRIMARY) contains the whole, byte-exact tenant column, or is an omitted
+    /// AUTO_INCREMENT key; a shared key, a folding tenant collation, a tenant prefix, a functional key
+    /// part, a supplied auto-increment value, or an invisible tenant column refuses.
+    #[test]
+    fn mysql_upsert_partition_verdict_requires_every_unique_key_tenant_exact() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let col = |coll: Option<&str>, dt: &str, ai: bool| MysqlColumnFacts {
+            collation: coll.map(str::to_string),
+            data_type: dt.into(),
+            auto_increment: ai,
+        };
+        let cols = |tenant_coll: Option<&str>| {
+            BTreeMap::from([
+                ("id".to_string(), col(None, "int", true)),
+                ("tenant_id".to_string(), col(tenant_coll, "varchar", false)),
+                (
+                    "k".to_string(),
+                    col(Some("utf8mb4_0900_ai_ci"), "varchar", false),
+                ),
+            ])
+        };
+        let key = |parts: &[(&str, Option<i64>)]| {
+            parts
+                .iter()
+                .map(|(c, s)| (Some(c.to_string()), *s))
+                .collect::<Vec<_>>()
+        };
+        let idx = |list: &[(&str, Vec<MysqlUniqueKeyPart>)]| {
+            list.iter()
+                .map(|(n, p)| (n.to_string(), p.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let ins = |c: &[&str]| c.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
+        let partitioned = idx(&[
+            ("PRIMARY", key(&[("id", None)])),
+            ("tk", key(&[("tenant_id", None), ("k", None)])),
+        ]);
+        let v = |i: &BTreeMap<_, _>, coll, inserted: &[&str]| {
+            mysql_upsert_partition_verdict(i, &cols(coll), "tenant_id", &ins(inserted))
+        };
+        // Admitted: byte-exact tenant in every key; omitted AUTO_INCREMENT PK.
+        for coll in [
+            Some("utf8mb4_bin"),
+            Some("utf8mb4_0900_bin"),
+            Some("binary"),
+            None,
+        ] {
+            assert!(
+                v(&partitioned, coll, &["tenant_id", "k"]).is_ok(),
+                "{coll:?}"
+            );
+        }
+        // No unique key at all ⇒ no duplicate branch.
+        assert!(v(&BTreeMap::new(), Some("utf8mb4_0900_ai_ci"), &["k"]).is_ok());
+        // Refused: folding tenant collation (ACME/acme collide inside the partitioned key).
+        assert!(
+            v(
+                &partitioned,
+                Some("utf8mb4_0900_ai_ci"),
+                &["tenant_id", "k"]
+            )
+            .is_err()
+        );
+        assert!(
+            v(
+                &partitioned,
+                Some("utf8mb4_general_ci"),
+                &["tenant_id", "k"]
+            )
+            .is_err()
+        );
+        // Refused: the AUTO_INCREMENT PK is supplied by the insert (could hit a foreign id).
+        assert!(v(&partitioned, Some("utf8mb4_bin"), &["id", "tenant_id", "k"]).is_err());
+        // Refused: a shared key without the tenant column.
+        let shared = idx(&[("PRIMARY", key(&[("k", None)]))]);
+        assert!(v(&shared, Some("utf8mb4_bin"), &["tenant_id", "k"]).is_err());
+        // Refused: a second unique key that is shared, even if another is partitioned.
+        let mixed = idx(&[
+            ("tk", key(&[("tenant_id", None), ("k", None)])),
+            ("k_only", key(&[("k", None)])),
+        ]);
+        assert!(v(&mixed, Some("utf8mb4_bin"), &["tenant_id", "k"]).is_err());
+        // Refused: a tenant PREFIX in the key.
+        let prefix = idx(&[("tk", key(&[("tenant_id", Some(3)), ("k", None)]))]);
+        assert!(v(&prefix, Some("utf8mb4_bin"), &["tenant_id", "k"]).is_err());
+        // Refused: a functional key part.
+        let functional = idx(&[("f", vec![(None, None)])]);
+        assert!(v(&functional, Some("utf8mb4_bin"), &["tenant_id", "k"]).is_err());
+        // Refused: the tenant column is not visible.
+        assert!(
+            mysql_upsert_partition_verdict(&partitioned, &BTreeMap::new(), "tenant_id", &ins(&[]))
+                .is_err()
+        );
+    }
+
+    /// LOW-A5: every host-injected tenant/session comparison the ORM emits is byte-exact on MySQL
+    /// (`CAST(?N AS BINARY)` — a MySQL text column otherwise compares under a case/accent/space-
+    /// folding collation, a cross-tenant match); Postgres/SQLite render the plain `?N`.
+    #[test]
+    fn mysql_tenant_predicates_are_byte_exact() {
+        let own = Scope {
+            column: "tenant_id".into(),
+            value: Some(SqlValue::Text("acme".into())),
+            session: None,
+            mode: ScopeMode::Own,
+            keys: TableKeys::Uniform,
+            unscoped_writes: std::collections::BTreeSet::new(),
+            pass_unresolved: false,
+        };
+        let mut sel = Select::from("t");
+        sel.force_scope(&own).unwrap();
+        assert_eq!(
+            sel.compile(Dialect::Mysql).unwrap().0,
+            "SELECT * FROM t WHERE tenant_id = CAST(?1 AS BINARY)"
+        );
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                sel.compile(d).unwrap().0,
+                "SELECT * FROM t WHERE tenant_id = ?1"
+            );
+        }
+        let mut upd = Update {
+            table: "t".into(),
+            set: vec![Assignment {
+                column: "v".into(),
+                value: Expr::val(SqlValue::Integer(1)),
+            }],
+            filter: Predicate::And(vec![]),
+            scope: None,
+            returning: vec![],
+        };
+        upd.force_scope(&own).unwrap();
+        assert_eq!(
+            upd.compile(Dialect::Mysql).unwrap().0,
+            "UPDATE t SET v = ?1 WHERE tenant_id = CAST(?2 AS BINARY)"
+        );
+    }
+
+    /// BUG (MySQL upsert/RETURNING): the compiler rendered Postgres-only `ON CONFLICT … DO
+    /// UPDATE/NOTHING` and `RETURNING` for the MySQL dialect — SQL MySQL rejects. MySQL now gets
+    /// `ON DUPLICATE KEY UPDATE` (proposed row = `VALUES(col)`), DO NOTHING = a no-op self-assignment
+    /// (never `INSERT IGNORE`), and `RETURNING` is refused with a typed error. Postgres/SQLite output
+    /// is byte-for-byte unchanged. (Executed against a REAL MySQL in
+    /// `boatramp-storage/tests/orm_tenant_isolation_sqlx_live.rs`.)
+    #[test]
+    fn mysql_upsert_and_returning_render_valid_mysql() {
+        let ins = |update: Vec<Assignment>, returning: Vec<SelectItem>| Insert {
+            table: "kv".into(),
+            rows: vec![RowValues {
+                cells: vec![
+                    Assignment {
+                        column: "k".into(),
+                        value: Expr::val(SqlValue::Text("a".into())),
+                    },
+                    Assignment {
+                        column: "v".into(),
+                        value: Expr::val(SqlValue::Integer(1)),
+                    },
+                ],
+            }],
+            conflict: Some(OnConflict {
+                conflict_columns: vec!["k".into()],
+                update,
+            }),
+            scope: None,
+            returning,
+            from_select: None,
+        };
+        let do_update = vec![Assignment {
+            column: "v".into(),
+            // `v = kv.v + excluded.v` — both the existing row and the proposed row (qualified:
+            // a bare `v` is ambiguous on Postgres, and on MySQL under INSERT … SELECT).
+            value: Expr::Binary(
+                BinOp::Add,
+                Box::new(Expr::col("kv.v")),
+                Box::new(Expr::col("excluded.v")),
+            ),
+        }];
+
+        // DO UPDATE.
+        let (sql, params) = ins(do_update.clone(), vec![])
+            .compile(Dialect::Mysql)
+            .unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE v = (kv.v + VALUES(v))"
+        );
+        assert_eq!(params.len(), 2);
+        // Postgres/SQLite unchanged.
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                ins(do_update.clone(), vec![]).compile(d).unwrap().0,
+                "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = (kv.v + excluded.v)"
+            );
+        }
+        // `EXCLUDED.v` (any case) is the proposed row too.
+        let upper = vec![Assignment {
+            column: "v".into(),
+            value: Expr::col("EXCLUDED.v"),
+        }];
+        assert_eq!(
+            ins(upper, vec![]).compile(Dialect::Mysql).unwrap().0,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE v = VALUES(v)"
+        );
+
+        // DO NOTHING → a no-op self-assignment of the conflict column (not INSERT IGNORE).
+        let (sql, _) = ins(vec![], vec![]).compile(Dialect::Mysql).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE k = kv.k"
+        );
+        assert!(!sql.contains("IGNORE") && !sql.contains("ON CONFLICT"));
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert_eq!(
+                ins(vec![], vec![]).compile(d).unwrap().0,
+                "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO NOTHING"
+            );
+        }
+
+        // RETURNING on MySQL → a typed refusal (never silently dropped), for INSERT, UPDATE, DELETE.
+        let ret = vec![SelectItem {
+            expr: Expr::col("v"),
+            alias: None,
+        }];
+        let refused = |r: Result<Compiled, OrmError>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(OrmError::DialectUnsupported {
+                        feature: "RETURNING",
+                        dialect: Dialect::Mysql,
+                        ..
+                    })
+                ),
+                "{r:?}"
+            );
+        };
+        refused(ins(do_update.clone(), ret.clone()).compile(Dialect::Mysql));
+        let filter = Predicate::Cmp {
+            left: Expr::col("k"),
+            op: CmpOp::Eq,
+            right: Expr::val(SqlValue::Text("a".into())),
+        };
+        let upd = Update {
+            table: "kv".into(),
+            set: vec![Assignment {
+                column: "v".into(),
+                value: Expr::val(SqlValue::Integer(2)),
+            }],
+            filter: filter.clone(),
+            scope: None,
+            returning: ret.clone(),
+        };
+        refused(upd.compile(Dialect::Mysql));
+        let del = Delete {
+            table: "kv".into(),
+            filter,
+            scope: None,
+            returning: ret.clone(),
+        };
+        refused(del.compile(Dialect::Mysql));
+        // Postgres/SQLite still render RETURNING.
+        for d in [Dialect::Postgres, Dialect::Sqlite] {
+            assert!(
+                ins(do_update.clone(), ret.clone())
+                    .compile(d)
+                    .unwrap()
+                    .0
+                    .ends_with(" RETURNING v")
+            );
+            assert!(upd.compile(d).unwrap().0.ends_with(" RETURNING v"));
+            assert!(del.compile(d).unwrap().0.ends_with(" RETURNING v"));
+        }
+
+        // INSERT … SELECT upsert on MySQL: `VALUES(col)` is valid there too.
+        let mut from_sel = ins(do_update, vec![]);
+        from_sel.from_select = Some((
+            vec!["k".into(), "v".into()],
+            Box::new(Select::from("staging")),
         ));
+        assert_eq!(
+            from_sel.compile(Dialect::Mysql).unwrap().0,
+            "INSERT INTO kv (k, v) SELECT * FROM staging ON DUPLICATE KEY UPDATE v = (kv.v + VALUES(v))"
+        );
     }
 
     // ---- #503: scoped writes to global tables (write-global + per-route allowlist) --------------

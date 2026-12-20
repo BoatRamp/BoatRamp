@@ -61,14 +61,9 @@ pub(super) async fn proxy(
     let out_headers = builder
         .headers_mut()
         .expect("fresh request builder has no error");
-    // Forward request headers minus hop-by-hop and Host. `append` mirrors reqwest's
-    // header semantics (preserves any inbound X-Forwarded-* chain).
-    for (name, value) in &parts.headers {
-        if name == header::HOST || is_hop_by_hop(name) {
-            continue;
-        }
-        out_headers.append(name.clone(), value.clone());
-    }
+    // Forward request headers minus hop-by-hop, Host, and any client-forged host-authority header.
+    // `append` mirrors reqwest's header semantics (preserves any inbound X-Forwarded-* chain).
+    forward_client_request_headers(&parts.headers, out_headers);
     if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
         out_headers.append(HeaderName::from_static("x-forwarded-for"), v);
     }
@@ -118,6 +113,25 @@ pub(super) async fn proxy(
         )
             .into_response(),
     }
+}
+
+/// The absolute-URL proxy leg's request-header forward: every client header except `Host`,
+/// hop-by-hop, and a reserved host-authority header.
+fn forward_client_request_headers(src: &HeaderMap, out: &mut HeaderMap) {
+    for (name, value) in src {
+        if name == header::HOST || is_hop_by_hop(name) || is_host_authority(name) {
+            continue;
+        }
+        out.append(name.clone(), value.clone());
+    }
+}
+
+/// A reserved host-authority `x-boatramp-*` request header ([`boatramp_core::host_headers`]). A
+/// client-sent copy is NEVER forwarded to an upstream on any proxy leg (absolute-URL proxy, gateway
+/// TCP/unix/WebSocket, splice): an operator upstream must not be handed a client-forged
+/// identity/provenance header. (An operator's own `header_up.set` is applied after this strip.)
+pub(crate) fn is_host_authority(name: &HeaderName) -> bool {
+    boatramp_core::host_headers::is_reserved(name.as_str())
 }
 
 /// Connection-level (hop-by-hop) headers that must not be forwarded end to end.
@@ -1876,6 +1890,7 @@ async fn proxy_upstream(
         // + hop-by-hop, and any header the upstream removes.
         if name == header::HOST
             || is_hop_by_hop(name)
+            || is_host_authority(name)
             || upstream
                 .header_up
                 .remove
@@ -2051,6 +2066,7 @@ async fn proxy_upstream_unix(
     for (name, value) in &parts.headers {
         if name == header::HOST
             || is_hop_by_hop(name)
+            || is_host_authority(name)
             || upstream
                 .header_up
                 .remove
@@ -2374,6 +2390,7 @@ where
     // replacing Host and honoring the upstream's header rewrites.
     for (name, value) in &req_headers {
         if name == header::HOST
+            || is_host_authority(name)
             || upstream
                 .header_up
                 .remove
@@ -2654,6 +2671,33 @@ mod tests {
     /// to the login page. Hop-by-hop headers + the upstream's `header_down.remove` are dropped;
     /// a known `Content-Length` is now KEPT (preserved so the re-streamed body keeps its
     /// length); other repeated headers survive too.
+    /// INFO-A3 (absolute-URL proxy leg): a client-forged reserved `x-boatramp-*` header (any case)
+    /// is never forwarded upstream; ordinary headers are. Mutation: drop `is_host_authority` from
+    /// the filter ⇒ RED.
+    #[test]
+    fn absolute_proxy_never_forwards_a_client_host_authority_header() {
+        let mut src = HeaderMap::new();
+        for n in [
+            "x-boatramp-verified-claims",
+            "x-boatramp-stream-principal",
+            "x-boatramp-trigger",
+            "x-boatramp-egress-depth",
+        ] {
+            src.append(
+                HeaderName::from_bytes(n.to_ascii_uppercase().as_bytes()).unwrap(),
+                HeaderValue::from_static("FORGED"),
+            );
+        }
+        src.insert("x-app", HeaderValue::from_static("kept"));
+        let mut out = HeaderMap::new();
+        forward_client_request_headers(&src, &mut out);
+        assert!(
+            out.iter().all(|(_, v)| v != "FORGED"),
+            "no reserved header forwarded: {out:?}"
+        );
+        assert_eq!(out.get("x-app").unwrap(), "kept");
+    }
+
     #[test]
     fn forward_response_headers_preserves_repeated_set_cookie() {
         // A Gitea-shaped login 303's header set: five distinct cookies, plus a hop-by-hop

@@ -36,6 +36,40 @@ impl Guest for Component {
                     format!("greeting={greeting} path_leaked={path_leaked}").as_bytes(),
                 );
             }
+            "/echo-trailers" => {
+                // Drain the body, then reflect the request TRAILERS the guest receives — so a host
+                // test can assert a client-sent reserved header delivered as a TRAILER is sealed.
+                let body = request.consume().unwrap();
+                {
+                    let stream = body.stream().unwrap();
+                    loop {
+                        match stream.blocking_read(64 * 1024) {
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let fut = wasi::http::types::IncomingBody::finish(body);
+                fut.subscribe().block();
+                let trailers = fut.get().and_then(|r| r.ok()).and_then(|r| r.ok()).flatten();
+                let get = |name: &str| {
+                    trailers
+                        .as_ref()
+                        .and_then(|t| t.get(&name.to_string()).into_iter().next())
+                        .and_then(|v| String::from_utf8(v).ok())
+                        .unwrap_or_else(|| "ABSENT".to_string())
+                };
+                let out = format!(
+                    "trailers={}\nstream-principal={}\nverified-claims={}\ntrigger={}\negress-depth={}\nx-other={}\n",
+                    if trailers.is_some() { "present" } else { "none" },
+                    get("x-boatramp-stream-principal"),
+                    get("x-boatramp-verified-claims"),
+                    get("x-boatramp-trigger"),
+                    get("x-boatramp-egress-depth"),
+                    get("x-other"),
+                );
+                respond(outparam, out.as_bytes());
+            }
             "/echo-header" => {
                 // Reflect exactly what the GUEST receives for the host-verified-caller header (and
                 // the raw Authorization), so a host test can assert the host STRIPPED a client spoof
@@ -53,9 +87,19 @@ impl Guest for Component {
                 };
                 let vc = get("x-boatramp-verified-claims");
                 let auth = get("authorization");
+                // Every OTHER host-authority header too, so the host tests can assert the
+                // guest-boundary seal on each one (stripped when forged, present only when the
+                // host asserted it).
+                let sp = get("x-boatramp-stream-principal");
+                let trigger = get("x-boatramp-trigger");
+                let depth = get("x-boatramp-egress-depth");
                 respond(
                     outparam,
-                    format!("verified-claims={vc}\nauthorization={auth}\n").as_bytes(),
+                    format!(
+                        "verified-claims={vc}\nauthorization={auth}\nstream-principal={sp}\n\
+                         trigger={trigger}\negress-depth={depth}\n"
+                    )
+                    .as_bytes(),
                 );
             }
             _ => respond(outparam, b"hello from boatramp handler\n"),

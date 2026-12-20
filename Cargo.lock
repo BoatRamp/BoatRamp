@@ -2161,6 +2161,7 @@ dependencies = [
  "getrandom 0.2.17",
  "google-cloud-auth 1.17.0",
  "google-cloud-storage 1.16.0",
+ "h2 0.4.20",
  "h3",
  "h3-quinn",
  "hex",

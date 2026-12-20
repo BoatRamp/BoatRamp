@@ -14,6 +14,12 @@
 //!        `["shared/<mailbox>/events", "shared/<mailbox>/secret", "evil/<mailbox>/events"]`
 //!     The host must confine the grant to `["shared/<mailbox>/events"]` (the `secret` tail and the
 //!     `evil` namespace are dropped) — the clamp the confinement test asserts.
+//!
+//! **Principal-keyed grant (host-authority header gate).** Whenever the request carries an
+//! `x-boatramp-stream-principal` header, the guest TRUSTS it (as a real authorizer would) and ALSO
+//! grants `principal/<sub>/events` for the principal's `sub` claim. So the granted set reveals exactly
+//! which principal the authorizer saw: the host-verified one on the stream lane, and NONE on any lane
+//! where a client/guest tried to forge it (the host strips forgeries at the guest boundary).
 wit_bindgen::generate!({
     world: "wasi:http/proxy",
     path: "wit",
@@ -30,6 +36,17 @@ struct Component;
 impl Guest for Component {
     fn handle(request: IncomingRequest, outparam: ResponseOutparam) {
         let path = request.path_with_query().unwrap_or_default();
+        // The principal the authorizer sees (trusted, as a real authorizer would trust it).
+        let principal_sub = request
+            .headers()
+            .get(&"x-boatramp-stream-principal".to_string())
+            .into_iter()
+            .next()
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|json| claim_str(&json, "sub"));
+        let principal_topic = principal_sub
+            .map(|sub| format!(",\"principal/{sub}/events\""))
+            .unwrap_or_default();
         // The per-connection scope is the last non-empty path segment (the `{mailbox}` capture).
         let mailbox = path
             .split('?')
@@ -67,7 +84,7 @@ impl Guest for Component {
         // Default: grant three topics; only `shared/<mailbox>/events` matches the declared template —
         // the other two (`.../secret`, `evil/...`) MUST be clamped by the host's confinement.
         let body = format!(
-            "[\"shared/{m}/events\",\"shared/{m}/secret\",\"evil/{m}/events\"]",
+            "[\"shared/{m}/events\",\"shared/{m}/secret\",\"evil/{m}/events\"{principal_topic}]",
             m = mailbox
         );
         respond(outparam, 200, body.as_bytes());
@@ -83,6 +100,15 @@ fn respond(outparam: ResponseOutparam, status: u16, message: &[u8]) {
     stream.blocking_write_and_flush(message).unwrap();
     drop(stream);
     OutgoingBody::finish(body, None).unwrap();
+}
+
+/// Extract a top-level string claim `"<name>":"<value>"` from compact JSON (no serde in the guest; the
+/// host serialises the principal compactly). Values containing a quote/backslash are not supported.
+fn claim_str(json: &str, name: &str) -> Option<String> {
+    let key = format!("\"{name}\":\"");
+    let start = json.find(&key)? + key.len();
+    let end = json[start..].find('"')? + start;
+    Some(json[start..end].to_string())
 }
 
 fn refuse(outparam: ResponseOutparam, status: u16) {

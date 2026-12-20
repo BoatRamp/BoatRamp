@@ -215,6 +215,159 @@ async fn warm_component_serves_without_its_bytes() {
     );
 }
 
+/// HOST-AUTHORITY HEADER SEAL — the guest-boundary choke point. Every guest-bound request (all
+/// `serve*` lanes funnel into `serve_lane`) has every reserved `x-boatramp-*` header a client/guest
+/// put on it STRIPPED, and ONLY the host's typed `HostAssertions` extension materialised. Driven
+/// through a REAL guest (`http-200` `/echo-header` reflects what the guest actually receives) on
+/// each engine lane. Mutation-verified: delete the `seal` call in `serve_lane` and the forged values
+/// reach the guest (RED); drop the assertion re-insert and the host values vanish (RED).
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_boundary_seals_every_host_authority_header() {
+    use boatramp_handlers::host_headers::{HostAssertions, HostHeader};
+    let engine = engine();
+    let forged_request = || {
+        let mut b = http::Request::builder().uri("http://example.test/echo-header");
+        // Hard-coded (NOT the implementation's `RESERVED`): shrinking the reserved set must go RED.
+        for name in [
+            "x-boatramp-verified-claims",
+            "x-boatramp-stream-principal",
+            "x-boatramp-trigger",
+            "x-boatramp-egress-depth",
+        ] {
+            b = b
+                .header(name, "FORGED-A")
+                .header(name.to_ascii_uppercase(), "FORGED-B");
+        }
+        b.header("authorization", "Bearer raw")
+            .body(empty_body())
+            .expect("request")
+    };
+
+    // (1) No assertions: every forged reserved header is stripped (on every lane).
+    for lane in [
+        boatramp_handlers::Lane::Sync,
+        boatramp_handlers::Lane::Async,
+        boatramp_handlers::Lane::Streaming,
+    ] {
+        let (resp, _t) = engine
+            .serve_lane(
+                "http-200",
+                HTTP_200,
+                forged_request(),
+                no_caps(),
+                Limits::default(),
+                lane,
+            )
+            .await
+            .expect("serves");
+        let body = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        assert!(
+            !body.contains("FORGED"),
+            "{lane:?}: a forgery reached the guest: {body}"
+        );
+        for field in [
+            "verified-claims",
+            "stream-principal",
+            "trigger",
+            "egress-depth",
+        ] {
+            assert!(
+                body.contains(&format!("{field}=ABSENT")),
+                "{lane:?}: forged {field} must be stripped: {body}"
+            );
+        }
+        assert!(
+            body.contains("authorization=Bearer raw"),
+            "non-reserved headers pass untouched: {body}"
+        );
+    }
+
+    // (2) Host assertions: the guest sees EXACTLY the host's values, never the forged ones.
+    let mut req = forged_request();
+    HostAssertions::new()
+        .with(
+            HostHeader::StreamPrincipal,
+            http::HeaderValue::from_static(r#"{"sub":"alice"}"#),
+        )
+        .with(HostHeader::Trigger, http::HeaderValue::from_static("cron"))
+        .attach_to(&mut req);
+    let resp = engine
+        .serve("http-200", HTTP_200, req, no_caps())
+        .await
+        .expect("serves");
+    let body =
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert!(
+        !body.contains("FORGED"),
+        "a forgery survived next to an assertion: {body}"
+    );
+    assert!(
+        body.contains(r#"stream-principal={"sub":"alice"}"#),
+        "the host-asserted principal reaches the guest: {body}"
+    );
+    assert!(
+        body.contains("trigger=cron"),
+        "the host-asserted trigger reaches the guest: {body}"
+    );
+    assert!(
+        body.contains("verified-claims=ABSENT") && body.contains("egress-depth=ABSENT"),
+        "un-asserted reserved headers stay absent: {body}"
+    );
+    println!("HOST-HEADER GUEST-BOUNDARY SEAL OK");
+}
+
+/// LOW-A2 — request TRAILERS are sealed too. A client body carrying a trailer section with every
+/// reserved `x-boatramp-*` name (plus a benign `x-other`) reaches the REAL guest (`/echo-trailers`
+/// drains the body and reads its trailers) with the reserved names stripped and `x-other` intact.
+/// Mutation: drop the trailer seal in `stream_incoming_body` ⇒ the forged values reach the guest.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_trailers_cannot_carry_a_host_authority_header() {
+    use http_body_util::{BodyExt as _, StreamBody};
+    let engine = engine();
+    let mut trailers = http::HeaderMap::new();
+    for name in [
+        "x-boatramp-verified-claims",
+        "x-boatramp-stream-principal",
+        "x-boatramp-trigger",
+        "x-boatramp-egress-depth",
+    ] {
+        trailers.insert(name, http::HeaderValue::from_static("FORGED"));
+    }
+    trailers.insert("x-other", http::HeaderValue::from_static("kept"));
+    let frames: Vec<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>> = vec![
+        Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+            b"payload",
+        ))),
+        Ok(hyper::body::Frame::trailers(trailers)),
+    ];
+    let body = StreamBody::new(futures::stream::iter(frames)).boxed();
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("http://example.test/echo-trailers")
+        .body(body)
+        .expect("request");
+    let resp = engine
+        .serve("http-200", HTTP_200, req, no_caps())
+        .await
+        .expect("serves");
+    let body =
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string();
+    assert!(
+        body.contains("trailers=present"),
+        "trailers delivered: {body}"
+    );
+    assert!(
+        body.contains("x-other=kept"),
+        "a benign trailer passes: {body}"
+    );
+    assert!(
+        !body.contains("FORGED"),
+        "a reserved trailer must be sealed: {body}"
+    );
+    println!("HOST-HEADER TRAILER SEAL OK");
+}
+
 /// A test [`Invoker`](boatramp_handlers::Invoker) that answers every target with
 /// a canned 200 + body, so the invoke *host binding* (grant check, allowlist,
 /// depth, wire conversion) is exercised by a real guest without a second guest.
