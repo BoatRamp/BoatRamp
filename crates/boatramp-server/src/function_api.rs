@@ -1537,4 +1537,25 @@ mod tests {
         // Garbage bytes are handled gracefully (best-effort parse).
         assert!(!component_declares_subgraph(b"not a wasm module"));
     }
+
+    /// The streaming-lane pre-check reads the same manifest sections the `requires` admission
+    /// does: a route is streaming only when its own line says so, matched on the path part.
+    #[test]
+    fn a_streaming_route_is_detected_per_route() {
+        let module = module_with_manifest(
+            b"{\"name\":\"create\",\"triggers\":[{\"on\":\"http\",\"route\":\"POST /orders\"}]}\n\
+              {\"name\":\"watch\",\"triggers\":[{\"on\":\"http\",\"route\":\"GET /orders/watch\"}],\"streaming\":true,\"requires\":[\"streaming\"]}\n",
+        );
+        assert!(component_declares_streaming_route(&module, "/orders/watch"));
+        assert!(
+            !component_declares_streaming_route(&module, "/orders"),
+            "a non-streaming route stays non-streaming"
+        );
+        assert_eq!(component_requires(&module), vec!["streaming"]);
+        // No manifest at all: nothing is streaming.
+        assert!(!component_declares_streaming_route(
+            &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+            "/orders/watch"
+        ));
+    }
 }
