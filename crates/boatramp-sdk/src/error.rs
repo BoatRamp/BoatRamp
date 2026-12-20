@@ -82,6 +82,26 @@ pub enum Error {
     },
     /// Any other failure: a sanitized `500` (the message is logged, not sent).
     Internal(String),
+    /// A `migrate` call failed.
+    Migrate(crate::migrate::MigrateError),
+    /// A `kv` call failed.
+    Kv(crate::kv::KvError),
+    /// A `blob` call failed.
+    Blob(crate::blob::BlobError),
+    /// A `messaging` publish failed.
+    Messaging(crate::messaging::MessagingError),
+    /// A `messaging::stats` read failed.
+    Stats(crate::messaging::stats::StatsError),
+    /// An outbound `http` request failed.
+    Fetch(crate::http::FetchError),
+    /// An `http::dynamic` request failed.
+    Egress(crate::http::dynamic::EgressError),
+    /// An `email` send was refused.
+    Email(crate::email::EmailError),
+    /// An `invoke` call failed.
+    Invoke(crate::invoke::InvokeError),
+    /// A `graphql` run was refused.
+    Graphql(crate::graphql::GraphqlError),
 }
 
 impl Error {
@@ -132,6 +152,16 @@ impl std::fmt::Display for Error {
             Self::Decode(e) => write!(f, "decode: {e}"),
             Self::Http { status, message } => write!(f, "{status}: {message}"),
             Self::Internal(m) => write!(f, "{m}"),
+            Self::Migrate(e) => write!(f, "migrate: {e}"),
+            Self::Kv(e) => write!(f, "kv: {e}"),
+            Self::Blob(e) => write!(f, "blob: {e}"),
+            Self::Messaging(e) => write!(f, "messaging: {e}"),
+            Self::Stats(e) => write!(f, "messaging stats: {e}"),
+            Self::Fetch(e) => write!(f, "http: {e}"),
+            Self::Egress(e) => write!(f, "http dynamic: {e}"),
+            Self::Email(e) => write!(f, "email: {e}"),
+            Self::Invoke(e) => write!(f, "invoke: {e}"),
+            Self::Graphql(e) => write!(f, "graphql: {e}"),
         }
     }
 }

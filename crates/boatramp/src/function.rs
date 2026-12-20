@@ -920,6 +920,8 @@ pub struct RouteRow {
     pub route: Option<String>,
     /// Allowed methods (empty = any).
     pub methods: Vec<String>,
+    /// A `#[consumer]`'s topic pattern (`*` = what no pattern claims); `None` for an HTTP handler.
+    pub consumer: Option<String>,
     /// `required` / `optional`.
     pub caller: String,
     pub authorize: Option<String>,
@@ -932,6 +934,9 @@ pub struct RouteRow {
 #[derive(Debug, Serialize)]
 pub struct RoutesView {
     pub component: std::path::PathBuf,
+    /// The entry points the component exposes (its exported interfaces, unversioned) — exactly the
+    /// kinds of handler it declares.
+    pub entry_points: Vec<String>,
     pub routes: Vec<RouteRow>,
     /// Registration markers with no manifest declaration.
     pub undeclared: Vec<String>,
@@ -958,6 +963,7 @@ impl RoutesView {
                 line: h.line,
                 route: h.route.clone(),
                 methods: h.methods.clone(),
+                consumer: h.consumer.clone(),
                 caller: h.caller.clone(),
                 authorize: line.authorize.clone(),
                 streaming: line.streaming,
@@ -967,6 +973,7 @@ impl RoutesView {
         routes.sort_by(|a, b| (&a.route, &a.function).cmp(&(&b.route, &b.function)));
         Ok(Self {
             component,
+            entry_points: insp.exports.iter().cloned().collect(),
             routes,
             undeclared: check.undeclared.clone(),
             problems: check.problems.clone(),
@@ -978,16 +985,37 @@ impl RoutesView {
 
     fn render(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
         writeln!(w, "component: {}", self.component.display())?;
+        writeln!(
+            w,
+            "entry points: {}",
+            if self.entry_points.is_empty() {
+                "(none)".to_string()
+            } else {
+                self.entry_points.join(", ")
+            }
+        )?;
         if self.routes.is_empty() && self.undeclared.is_empty() {
-            writeln!(w, "  no SDK handlers (#[handler] / #[http]) declared")?;
+            writeln!(
+                w,
+                "  no SDK handlers (#[handler] / #[http] / #[consumer]) declared"
+            )?;
         } else {
             let rows: Vec<[String; 7]> = self
                 .routes
                 .iter()
                 .map(|r| {
                     [
-                        r.route.clone().unwrap_or_else(|| "(every request)".into()),
-                        inspect::method_list(&r.methods),
+                        match (&r.consumer, &r.route) {
+                            (Some(t), _) if t == "*" => "consume (any topic)".to_string(),
+                            (Some(t), _) => format!("consume {t}"),
+                            (None, Some(route)) => route.clone(),
+                            (None, None) => "(every request)".to_string(),
+                        },
+                        if r.consumer.is_some() {
+                            "-".to_string()
+                        } else {
+                            inspect::method_list(&r.methods)
+                        },
                         format!("{}  {}:{}", r.function, r.file, r.line),
                         r.caller.clone(),
                         r.authorize.clone().unwrap_or_else(|| "-".into()),

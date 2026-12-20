@@ -8,6 +8,10 @@
 //! - **Neighbour missing and `wit/` present**: do nothing.
 //! - **Neither present**: fail the build with an explicit message, so a forgotten staging step is a
 //!   red `cargo publish` verification instead of a broken published crate.
+//!
+//! Then it encodes the SDK's per-entry-point worlds (`sdk-wit/world.wit` `*-entry`) as component-type
+//! metadata into `OUT_DIR` — the bytes `#[handler]`/`#[http]`/`#[consumer]` embed in the guest crate,
+//! so a component exposes exactly the entry points its code declares (`SPIKES.md` (h)).
 
 use std::fs;
 use std::io;
@@ -36,6 +40,7 @@ fn main() {
                 panic!("copy {} -> {}: {e}", neighbour.display(), wit.display())
             });
         }
+        encode_entry_worlds(&manifest_dir);
         return;
     }
 
@@ -50,6 +55,42 @@ fn main() {
              (`just publish` / `just publish-dry` do this for you).",
             wit.join("world.wit").display()
         );
+    }
+    encode_entry_worlds(&manifest_dir);
+}
+
+/// The entry-point worlds whose encodings the guest-side macros embed: `(world, file)`.
+const ENTRY_WORLDS: &[(&str, &str)] = &[
+    ("http-entry", "entry-http.bin"),
+    ("consumer-entry", "entry-consumer.bin"),
+];
+
+/// Encode each `boatramp:sdk/<kind>-entry` world as a `component-type` custom-section payload (the
+/// format `wit-component` reads back when the linker componentizes the guest) into `OUT_DIR`.
+fn encode_entry_worlds(manifest_dir: &Path) {
+    println!("cargo:rerun-if-changed=sdk-wit");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut resolve = wit_parser::Resolve::default();
+    // Canonical first: sdk-wit's wasi:http closure needs the canonical `wasi:io` (spike (d)).
+    resolve
+        .push_dir(manifest_dir.join("wit"))
+        .unwrap_or_else(|e| panic!("parse wit/: {e:#}"));
+    let (sdk, _) = resolve
+        .push_dir(manifest_dir.join("sdk-wit"))
+        .unwrap_or_else(|e| panic!("parse sdk-wit/: {e:#}"));
+    for (world, file) in ENTRY_WORLDS {
+        let id = resolve
+            .select_world(&[sdk], Some(world))
+            .unwrap_or_else(|e| panic!("sdk-wit has no world `{world}`: {e:#}"));
+        let bytes = wit_component::metadata::encode(
+            &resolve,
+            id,
+            wit_component::StringEncoding::UTF8,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("encode world `{world}`: {e:#}"));
+        fs::write(out.join(file), bytes)
+            .unwrap_or_else(|e| panic!("write {}: {e}", out.join(file).display()));
     }
 }
 

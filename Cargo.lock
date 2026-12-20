@@ -2139,6 +2139,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen 0.46.0",
+ "wit-component 0.252.0",
  "wit-parser 0.252.0",
 ]
 

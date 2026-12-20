@@ -1,4 +1,4 @@
-//! Run requests through the component's real router off-host — for unit-testing handlers with
+//! Run requests (and messages) through the component's real router off-host — for unit-testing handlers with
 //! `cargo test` (the same dispatch, prologue and error mapping the `wasi:http` export uses).
 //!
 //! ```ignore
@@ -57,4 +57,11 @@ pub fn call(req: Request) -> Response {
             r
         }
     }
+}
+
+/// Deliver a message to the registered `#[consumer]`s and return what the component would answer
+/// the host (`Ok` acks; `Err` redelivers) — the same topic routing the messaging-handler export
+/// uses.
+pub fn deliver(topic: &str, data: impl Into<Vec<u8>>) -> crate::Result<()> {
+    crate::messaging::dispatch(crate::messaging::Delivered::new(topic, data))
 }

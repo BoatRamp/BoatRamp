@@ -1,8 +1,16 @@
-//! The component's `wasi:http/incoming-handler` export (wasm32 only): read the request, dispatch
-//! to the registered handlers, write the response.
+//! The component's entry points (wasm32 only): `wasi:http/incoming-handler` (read the request,
+//! dispatch to the registered handlers, write the response) and
+//! `boatramp:handlers/messaging-handler` (dispatch a delivery to the registered consumers).
 //!
-//! The SDK owns this export: a component built on `boatramp-sdk` declares its handlers with
-//! `#[handler]` / `#[http]` and never implements `wasi:http` itself.
+//! The SDK owns these exports: a component declares `#[handler]` / `#[http]` / `#[consumer]` and
+//! never implements a WIT export itself.
+//!
+//! **Exposure follows use** (`SPIKES.md` (h)). The core functions below are always present, but a
+//! core export only becomes a COMPONENT export when a world in the module's `component-type`
+//! sections declares it — `wit-component` ignores any other core export. The SDK's own bindings
+//! section declares no export (`pub_export_macro`), and each `#[handler]` / `#[http]` /
+//! `#[consumer]` embeds its entry-point world in the guest crate; so a component exposes exactly the
+//! entry points its code declares.
 
 use crate::raw::exports::wasi::http::incoming_handler::Guest;
 use crate::raw::wasi::http::types::{
@@ -14,7 +22,29 @@ use crate::web::{Request, Response, ResponseStream, StreamSink};
 
 struct SdkHttp;
 
-crate::raw::export!(SdkHttp with_types_in crate::raw);
+crate::raw::exports::wasi::http::incoming_handler::__export_wasi_http_incoming_handler_0_2_10_cabi!(
+    SdkHttp with_types_in crate::raw::exports::wasi::http::incoming_handler
+);
+
+struct SdkConsumer;
+
+crate::raw::exports::boatramp::handlers::messaging_handler::__export_boatramp_handlers_messaging_handler_cabi!(
+    SdkConsumer with_types_in crate::raw::exports::boatramp::handlers::messaging_handler
+);
+
+impl crate::raw::exports::boatramp::handlers::messaging_handler::Guest for SdkConsumer {
+    fn handle(
+        msg: crate::raw::boatramp::handlers::messaging_types::Message,
+    ) -> Result<(), crate::raw::boatramp::handlers::messaging_types::Error> {
+        crate::messaging::dispatch(crate::messaging::Delivered::new(msg.topic, msg.data)).map_err(
+            |e| {
+                let detail = e.to_string();
+                crate::log::error(&format!("boatramp-sdk: consumer failed: {detail}"));
+                crate::raw::boatramp::handlers::messaging_types::Error::Other(detail)
+            },
+        )
+    }
+}
 
 impl Guest for SdkHttp {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {

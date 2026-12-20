@@ -3,6 +3,7 @@
 //! Do not depend on this crate directly; use the re-exports from `boatramp-sdk`.
 //!
 //! - [`macro@handler`] / [`macro@http`] — declare HTTP handlers (they register themselves);
+//! - [`macro@consumer`] — declare a messaging consumer (it registers itself);
 //! - [`derive@Table`] / [`derive@FromRow`] — the typed query layer;
 //! - [`manifest!`] — embed one raw `boatramp:function-manifest` line.
 
@@ -426,6 +427,7 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
         )
     };
 
+    let entry_world = entry_world("http", ident);
     Ok(quote! {
         #func
 
@@ -434,6 +436,8 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
         static #marker_ident: &str = #marker_concat;
 
         #entry_fn
+
+        #entry_world
 
         ::boatramp_sdk::__private::inventory::submit! {
             ::boatramp_sdk::__private::handler_def(
@@ -458,6 +462,46 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
                 ::boatramp_sdk::__private::bytes::<{ __LINE.len() }>(__LINE);
         };
     })
+}
+
+/// A stable, unique-per-declaration suffix for an entry-world custom section: FNV-1a over the
+/// declaration's file, line, column and function name. `wasm-ld` CONCATENATES same-named custom
+/// sections, so every declaration embeds its entry world under its own name.
+fn unique_suffix(file: &str, line: usize, column: usize, name: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{file}:{line}:{column}:{name}").bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Embed the `boatramp:sdk/<kind>-entry` world (encoded by `boatramp-sdk`'s build script) as a
+/// `component-type` custom section of the guest crate: the component then EXPOSES that entry point
+/// — and a component that declares no handler of the kind does not (SPIKES.md (h)). Every
+/// declaration of a kind embeds the same world (under its own section name); `wit-component`
+/// merges them into one export.
+fn entry_world(kind: &str, ident: &Ident) -> TokenStream2 {
+    let site = ident.span().unwrap();
+    let section = format!(
+        "component-type:boatramp-sdk:{kind}-entry:{}",
+        unique_suffix(&site.file(), site.line(), site.column(), &ident.to_string())
+    );
+    let konst = match kind {
+        "consumer" => format_ident!("ENTRY_CONSUMER"),
+        _ => format_ident!("ENTRY_HTTP"),
+    };
+    quote! {
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            #[unsafe(link_section = #section)]
+            #[used]
+            static __BOATRAMP_ENTRY_WORLD: [u8; ::boatramp_sdk::__private::#konst.len()] =
+                ::boatramp_sdk::__private::array::<{ ::boatramp_sdk::__private::#konst.len() }>(
+                    ::boatramp_sdk::__private::#konst,
+                );
+        };
+    }
 }
 
 /// The route grammar (`boatramp_sdk::Pattern::compile`): a `:` names a segment, `**` at most once.
@@ -552,6 +596,169 @@ pub fn http(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     let func = parse_macro_input!(item as ItemFn);
     expand_handler(args, func, true)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+// ---- #[consumer] --------------------------------------------------------------------------------
+
+fn parse_consumer_args(attr: TokenStream) -> syn::Result<Option<(String, Span)>> {
+    let parser = Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated;
+    let list = syn::parse::Parser::parse(parser, attr)?;
+    let mut topic = None;
+    for nv in list {
+        if !nv.path.is_ident("topic") {
+            return Err(syn::Error::new_spanned(
+                &nv.path,
+                "unknown #[consumer] argument (expected `topic = \"…\"`)",
+            ));
+        }
+        if topic.is_some() {
+            return Err(syn::Error::new_spanned(
+                &nv.path,
+                "`topic` is given more than once",
+            ));
+        }
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(l),
+            ..
+        }) = &nv.value
+        else {
+            return Err(syn::Error::new_spanned(
+                &nv.value,
+                "`topic` is a string literal",
+            ));
+        };
+        let v = l.value();
+        if v.trim().is_empty() {
+            return Err(syn::Error::new(l.span(), "an empty `topic`"));
+        }
+        validate_pattern(&v).map_err(|e| syn::Error::new(l.span(), e))?;
+        topic = Some((v, l.span()));
+    }
+    Ok(topic)
+}
+
+fn expand_consumer(topic: Option<(String, Span)>, func: ItemFn) -> syn::Result<TokenStream2> {
+    let sig = &func.sig;
+    if sig.asyncness.is_some() {
+        return Err(syn::Error::new_spanned(
+            sig.asyncness,
+            "consumers are synchronous (`fn`, not `async fn`)",
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "a consumer cannot be generic",
+        ));
+    }
+    if sig.inputs.len() != 1 || sig.inputs.iter().any(|a| matches!(a, FnArg::Receiver(_))) {
+        return Err(syn::Error::new_spanned(
+            &sig.inputs,
+            "a consumer is `fn(msg: boatramp_sdk::messaging::Delivered) -> Result<()>`",
+        ));
+    }
+    let ident = &sig.ident;
+    let site = ident.span().unwrap();
+    let file = site.file();
+    let line = u32::try_from(site.line()).unwrap_or(0);
+    let fn_name = ident.to_string();
+    let qualified = format!("{MODULE}::{fn_name}");
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), qualified.clone().into());
+    if let Some((t, _)) = &topic {
+        obj.insert(
+            "triggers".into(),
+            serde_json::json!([{"on": "queue", "channel": t}]),
+        );
+    }
+    let mut info = serde_json::Map::new();
+    info.insert("fn".into(), qualified.into());
+    info.insert("file".into(), file.clone().into());
+    info.insert("line".into(), line.into());
+    info.insert(
+        "consumer".into(),
+        topic.as_ref().map_or("*", |(t, _)| t.as_str()).into(),
+    );
+    obj.insert("handler".into(), serde_json::Value::Object(info));
+    let mut line_json = serde_json::Value::Object(obj).to_string();
+    line_json.push('\n');
+    let manifest_concat = concat_with_module(&line_json);
+    let marker_concat = concat_with_module(&format!("{HANDLER_MARKER}{MODULE}::{fn_name}\0"));
+    let name_concat = concat_with_module(&format!("{MODULE}::{fn_name}"));
+    let entry_ident = format_ident!("__boatramp_consumer_entry_{}", ident);
+    let marker_ident = format_ident!("__BOATRAMP_CONSUMER_MARKER_{}", ident);
+    let topic_tok = match &topic {
+        Some((t, _)) => quote!(::core::option::Option::Some(#t)),
+        None => quote!(::core::option::Option::None),
+    };
+    let entry_world = entry_world("consumer", ident);
+
+    Ok(quote! {
+        #func
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        static #marker_ident: &str = #marker_concat;
+
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        fn #entry_ident(
+            msg: ::boatramp_sdk::messaging::Delivered,
+        ) -> ::boatramp_sdk::Result<()> {
+            ::boatramp_sdk::__private::mark_handler(#marker_ident);
+            ::core::result::Result::map_err(#ident(msg), ::core::convert::Into::into)
+        }
+
+        #entry_world
+
+        ::boatramp_sdk::__private::inventory::submit! {
+            ::boatramp_sdk::__private::consumer_def(
+                #topic_tok,
+                #name_concat,
+                #entry_ident,
+                #file,
+                #line,
+            )
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            const __LINE: &str = #manifest_concat;
+            #[unsafe(link_section = #SECTION)]
+            #[used]
+            static __BOATRAMP_CONSUMER_MANIFEST: [u8; __LINE.len()] =
+                ::boatramp_sdk::__private::bytes::<{ __LINE.len() }>(__LINE);
+        };
+    })
+}
+
+/// Declare a messaging consumer: the host calls it once per delivered message — `Ok` acks, `Err`
+/// (or a panic) redelivers the message and eventually dead-letters it. It registers itself, and a
+/// component that declares one exposes the `boatramp:handlers/messaging-handler` entry point.
+///
+/// ```ignore
+/// #[boatramp_sdk::consumer(topic = "orders/*")]
+/// fn on_order(msg: Delivered) -> Result<()> { … }
+///
+/// #[boatramp_sdk::consumer]           // every delivery no topic pattern claims
+/// fn fallback(msg: Delivered) -> Result<()> { … }
+/// ```
+///
+/// `topic` is a pattern over the (guest-relative) topic with the route globs (`:name` and `*` one
+/// segment, `**` the rest); the most specific matching pattern wins, a consumer without `topic`
+/// receives what no pattern claims, and a delivery nothing matches is an error (redelivered, never
+/// silently acked). Which topics reach the component at all is the deploy's `consumers` config.
+#[proc_macro_attribute]
+pub fn consumer(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let topic = match parse_consumer_args(attr) {
+        Ok(t) => t,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let func = parse_macro_input!(item as ItemFn);
+    expand_consumer(topic, func)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

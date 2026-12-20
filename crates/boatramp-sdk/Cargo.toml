@@ -59,6 +59,12 @@ wit-bindgen = "0.46"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = { workspace = true }
 
+# build.rs encodes the per-entry-point worlds (`sdk-wit` `*-entry`) the handler macros embed, so a
+# component exposes only the entry points it declares (SPIKES.md (h)).
+[build-dependencies]
+wit-parser = { workspace = true }
+wit-component = { workspace = true }
+
 [dev-dependencies]
 # The consistency tests (tests/host_surface.rs) parse the CANONICAL host WIT straight from the
 # neighbouring crates/boatramp-handlers/wit at test time — no committed copy (§3.5).

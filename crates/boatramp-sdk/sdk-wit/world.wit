@@ -51,26 +51,37 @@ world imports {
   import boatramp:handlers/run;
 }
 
-/// An HTTP handler component (the `wasi:http/proxy` shape).
-world handler {
+/// Every entry point the SDK implements — the bindings `boatramp_sdk::raw` is generated from.
+///
+/// A component never exposes this world. `generate!` runs with `pub_export_macro`, so the world
+/// section it embeds has the exports REMOVED (only the imports, pruned to what is called); each
+/// entry point is exposed by its own `*-entry` world below, whose encoding the handler macros
+/// (`#[handler]`/`#[http]`, `#[consumer]`) embed in the guest crate — so a component exposes
+/// exactly the entry points its code declares (`SPIKES.md` (h)).
+world all {
   include imports;
+  export wasi:http/incoming-handler@0.2.10;
+  export boatramp:handlers/messaging-handler;
+  export boatramp:handlers/session-handler;
+  export boatramp:handlers/tcp-connection-handler;
+}
+
+/// The HTTP entry point (`#[handler]` / `#[http]`).
+world http-entry {
   export wasi:http/incoming-handler@0.2.10;
 }
 
-/// A messaging consumer component.
-world consumer {
-  include imports;
+/// The messaging-consumer entry point (`#[consumer]`).
+world consumer-entry {
   export boatramp:handlers/messaging-handler;
 }
 
-/// A session handler component (re-entered per message).
-world session {
-  include imports;
+/// The session entry point.
+world session-entry {
   export boatramp:handlers/session-handler;
 }
 
-/// A host-owned inbound-TCP listener's connection handler.
-world tcp-listener {
-  include imports;
+/// The host-owned inbound-TCP listener's connection entry point.
+world tcp-listener-entry {
   export boatramp:handlers/tcp-connection-handler;
 }

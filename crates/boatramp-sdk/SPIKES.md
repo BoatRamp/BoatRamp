@@ -18,6 +18,7 @@ directory; the commands are reproduced below.
 | e | Is Cargo `include` of a gitignored dir clean under `cargo publish --dry-run`? | Packaged: **yes**. Clean: **no**. cargo treats the included, uncommitted files as dirty. | `just publish` passes a guarded `--allow-dirty` for `boatramp-sdk` only. The published `.cargo_vcs_info.json` says `"dirty": true`. |
 | f | StarlingMonkey: sync or async handlers? `jco guest-types`? | **Async works.** Both an `async handle()` export and the fetch-event API resolve. `guest-types` works. | The P1 JS API may return a `Promise`. Typings are generated at pack time. |
 | g | Handler auto-collection on wasm32-wasip2? | `inventory` 0.3.27 **works**. `linkme` 0.3.40 **does not compile** for the target. | Auto-collection through `inventory`. The owner amended D4: handlers auto-collect (no `export_handlers!` list), guarded by a build-time completeness check (P1). |
+| h | Can a component expose ONLY the entry points its code uses (P2, owner decision)? | **Yes, in both languages.** Rust: the export a component exposes is decided by the `component-type` worlds in its core module, and `wit-component` ignores any core export no world declares — so each handler macro embeds its own entry-point world. JS: the derived world names only the exports of the registered handler kinds. | Implemented. No "always all entry points" fallback. |
 
 ## (a) Rust: import pruning
 
@@ -170,6 +171,79 @@ would be byte-identical, as verified with `diff -r`.
   link-section static, always kept) and a registration marker referenced only from its dispatch
   entry (kept only when the registration is linked); `boatramp function build` fails when a
   declared handler's marker is missing, and `boatramp function routes` shows the comparison.
+
+## (h) Entry points follow use (P2)
+
+**The question.** Unused *imports* fall away by themselves (spike a). *Exports* do not:
+`wit-component` requires a core export for every export of the world it is given, and the SDK
+implements the exports itself. P1 bound the SDK to a world that exports `wasi:http/incoming-handler`,
+so every SDK component exposed HTTP. The owner decided that a component exposes only the entry
+points its code uses: HTTP, messaging consumer, and (P3) session and TCP listener.
+
+**What decides a component's exports (read in `wit-component` 0.239 `validation.rs`).** The linker
+(`wasm-component-ld`) builds the component's world as the union of every `component-type:*`
+custom section in the core module. A core export that matches an export of that world is lifted.
+A core export that matches no world export is **ignored**: `classify_component_export` returns
+`Ok(None)` and logs "unknown export". Two consequences follow:
+
+1. The SDK can define the core functions of **every** entry point unconditionally. A core export
+   that no world names is ignored.
+2. A component exposes exactly the entry points whose worlds are present in its sections.
+
+**Why not emit the export functions from the macros.** HTTP is the hard case. A component has
+many `#[handler]`s but exactly one `wasi:http/incoming-handler#handle`. A proc macro cannot emit
+an item exactly once per crate without shared mutable state between invocations. That state is
+unsupported (rust-analyzer reuses the proc-macro server) and breaks when handlers live in two
+crates, which would produce a duplicate symbol. `#[linkage = "weak"]` is unstable, and `linkme` does not
+compile for the target (spike g). An `#[export_name]` function defined in a dependency rlib is
+always exported from the cdylib, because rustc passes `--export` for every C-level symbol.
+Gating it in the SDK would need feature flags (ruled out by D3) or a cfg that a plain
+`cargo build` cannot set.
+
+**Mechanism (Rust).**
+
+- `sdk-wit/world.wit` defines `all` (every import plus every entry point) and one slim world per
+  entry point: `http-entry`, `consumer-entry`, `session-entry` and `tcp-listener-entry`.
+- `boatramp_sdk::raw` is generated from `all` with `pub_export_macro: true`. wit-bindgen then embeds
+  `all` **with its exports removed** (only imports, which are pruned to what is called). It does
+  not invoke the world `export!`. Instead `export.rs` invokes the per-interface `*_cabi` export
+  macros for HTTP and the consumer, which define the core functions and add no section.
+- `build.rs` encodes each `*-entry` world as `component-type` metadata into `OUT_DIR`, using
+  `wit_component::metadata::encode`, the same format wit-bindgen embeds.
+- `#[handler]` / `#[http]` embed the `http-entry` bytes, and `#[consumer]` the `consumer-entry`
+  bytes, as a `#[used] #[link_section = "component-type:boatramp-sdk:<kind>-entry:<hash>"]` static
+  in the guest crate. `wasm-ld` concatenates same-named custom sections, so each declaration gets
+  its own section name (a hash of file:line:column:fn). `wit-component` merges identical worlds.
+  `wit-component` strips the sections, so they cost nothing in the final component.
+
+**Results** (wasm-tools 1.261, rustc 1.99.1 / wasm-component-ld 0.5.27, release LTO and dev):
+
+| component | declares | exports |
+|---|---|---|
+| `sql-counter` | one `#[http]` | `wasi:http/incoming-handler@0.2.10` only |
+| `orders` | seven `#[handler]`s (seven identical entry sections, merged) | `wasi:http/incoming-handler@0.2.10` only |
+| `event-consumer` | one `#[consumer]` | `boatramp:handlers/messaging-handler` only |
+| two `#[consumer]`s (one with `topic`) | | `boatramp:handlers/messaging-handler` only |
+
+The engine test `compile_failures_are_classified_by_error_type` confirms this independently: the
+SDK-built `event-consumer` is **not** a `wasi:http` proxy on the request lane.
+
+**One residue, by design.** A component without an HTTP handler still links the SDK's HTTP
+dispatch code. Its core export is ignored, and its baseline imports (`wasi:http/types`, `wasi:io`)
+stay, because the core module references them. `wasi:http` is a `BASELINE_PKGS` package that
+every host links and the deploy policy never gates, so the component asks for nothing it is not
+granted. Dropping that dead code would need the once-per-crate emission ruled out above.
+
+**Mechanism (JS).** The derived world already names exactly the imports that survive
+tree-shaking. The build now also derives the exports. It writes `export
+wasi:http/incoming-handler` only when `handler(...)`/`http(...)` registered, and `export
+boatramp:handlers/messaging-handler` only when `consumer(...)` registered. The generated entry
+module exports `messagingHandler` / calls `serve()` to match. A spike: a bundle exporting only
+`messagingHandler`, built against a world `{ import wasi:keyvalue/*; export
+boatramp:handlers/messaging-handler; }` with `jco componentize -d stdio` (jco 1.43.0 /
+componentize-js 0.23.0), builds a 12 MB component whose only export is
+`boatramp:handlers/messaging-handler`. StarlingMonkey still adds `wasi:http/outgoing-handler`
+(its `fetch`), plus `-d stdio`'s stderr, clocks and random. All of these are baseline.
 
 ## JS execution gate (not a spike, recorded for completeness)
 

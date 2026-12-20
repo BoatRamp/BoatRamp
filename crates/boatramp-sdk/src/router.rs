@@ -164,6 +164,9 @@ enum Tok {
     Splat,
 }
 
+/// How specific a pattern is: more literal characters, then no `**`, then fewer variables.
+pub(crate) type Specificity = (usize, bool, std::cmp::Reverse<usize>);
+
 /// A compiled route pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
@@ -319,7 +322,7 @@ impl Pattern {
 
     /// Specificity for choosing among several matching routes: more literal characters first,
     /// then no `**`, then fewer variable tokens.
-    fn specificity(&self) -> (usize, bool, std::cmp::Reverse<usize>) {
+    pub(crate) fn specificity(&self) -> Specificity {
         let literals = self
             .toks
             .iter()

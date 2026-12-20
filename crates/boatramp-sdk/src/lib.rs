@@ -22,22 +22,36 @@
 //! every `#[handler]` in the source made it into the component's route table, and
 //! `boatramp function routes` prints that table.
 //!
-//! Modules (P1): [`orm`] (typed query builder), [`sql`] (raw SQL), [`env`], [`id`], [`log`], the
+//! Modules: [`orm`] (typed query builder), [`sql`] (raw SQL), [`migrate`] (in-app migration
+//! steps), [`kv`], [`blob`], [`messaging`] (publish, [`macro@consumer`], stats), [`http`] (outbound,
+//! plus [`http::dynamic`]), [`email`], [`invoke`], [`graphql`], [`env`], [`id`], [`log`], the
 //! caller/policy layer ([`caller`]), and the foundations: [`manifest`] (the
 //! `boatramp:function-manifest` format) and [`requires`] (deriving a component's `requires` from
 //! what it actually uses). [`raw`] (wasm32 only) is the generated bindings for the whole host
 //! surface — the escape hatch.
 //!
+//! **Entry points follow use too.** A component exposes `wasi:http/incoming-handler` only when it
+//! declares a `#[handler]`/`#[http]`, and `boatramp:handlers/messaging-handler` only when it
+//! declares a `#[consumer]` — never an entry point its code does not implement.
+//!
 //! The wasm-only half is gated on `cfg(target_arch = "wasm32")`; on a native target the crate
 //! builds (for unit tests and tooling) and host calls return [`Error::OffHost`].
 
+pub mod blob;
 pub mod caller;
 mod ctx;
+pub mod email;
 pub mod env;
 mod error;
+pub mod graphql;
+pub mod http;
 pub mod id;
+pub mod invoke;
+pub mod kv;
 pub mod log;
 pub mod manifest;
+pub mod messaging;
+pub mod migrate;
 pub mod orm;
 pub mod requires;
 mod router;
@@ -52,7 +66,7 @@ mod export;
 #[cfg(target_arch = "wasm32")]
 mod hostconv;
 
-pub use boatramp_sdk_macros::{FromRow, Table, handler, http, manifest};
+pub use boatramp_sdk_macros::{FromRow, Table, consumer, handler, http, manifest};
 pub use caller::{Authenticator, Caller, Criterion, Decision, DefaultPolicy, IssuerTrust, Policy};
 pub use ctx::Ctx;
 pub use error::{Error, Result, SqlError};
@@ -68,16 +82,18 @@ pub use web::{IntoResponse, Request, Response, ResponseStream};
 /// workspace sentinel test, forcing the "does the SDK need a wrapper?" question in the same change.
 pub const ACKNOWLEDGED_HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 17, 0);
 
-/// The generated bindings for the SDK's maximal `handler` world: every `boatramp:handlers`
-/// import plus the standard WASI capability interfaces, and the `wasi:http` incoming-handler
-/// export. An escape hatch below the ergonomic modules; only interfaces a component actually
-/// calls end up imported by it (`SPIKES.md`, spike a). The SDK implements the incoming-handler
-/// export itself (it dispatches to the registered handlers).
+/// The generated bindings for the SDK's maximal `all` world: every `boatramp:handlers` import plus
+/// the standard WASI capability interfaces, and every entry-point export. An escape hatch below the
+/// ergonomic modules; only interfaces a component actually calls end up imported by it
+/// (`SPIKES.md`, spike a), and only the entry points it declares are exposed (spike h: the world
+/// section embedded here has its exports removed — `pub_export_macro` — and each `#[handler]` /
+/// `#[consumer]` embeds its own entry-point world). The SDK implements the exports itself (it
+/// dispatches to the registered handlers).
 #[cfg(target_arch = "wasm32")]
 #[allow(missing_docs, clippy::all, clippy::pedantic)]
 pub mod raw {
     wit_bindgen::generate!({
-        world: "boatramp:sdk/handler",
+        world: "boatramp:sdk/all",
         path: ["wit", "sdk-wit"],
         generate_all,
         pub_export_macro: true,
@@ -111,6 +127,19 @@ pub mod __private {
     }
     pub use inventory;
 
+    /// The one constructor of a [`ConsumerDef`](crate::messaging::ConsumerDef) — for
+    /// `#[consumer]` only.
+    #[must_use]
+    pub const fn consumer_def(
+        topic: Option<&'static str>,
+        name: &'static str,
+        entry: crate::messaging::ConsumerFn,
+        file: &'static str,
+        line: u32,
+    ) -> crate::messaging::ConsumerDef {
+        crate::messaging::ConsumerDef::new(topic, name, entry, file, line)
+    }
+
     /// Copy a `&str` into a fixed-size byte array (for a `#[link_section]` manifest static whose
     /// text is built with `concat!`).
     #[must_use]
@@ -129,6 +158,27 @@ pub mod __private {
     #[inline]
     pub fn mark_handler(marker: &'static str) {
         std::hint::black_box(marker.as_ptr());
+    }
+
+    /// The encoded `boatramp:sdk/http-entry` world (`component-type` metadata): `#[handler]` /
+    /// `#[http]` embed it in the guest crate so the component exposes `wasi:http/incoming-handler`.
+    pub const ENTRY_HTTP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entry-http.bin"));
+
+    /// The encoded `boatramp:sdk/consumer-entry` world: `#[consumer]` embeds it so the component
+    /// exposes `boatramp:handlers/messaging-handler`.
+    pub const ENTRY_CONSUMER: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/entry-consumer.bin"));
+
+    /// Copy a byte slice into a fixed-size array (for an entry-world `#[link_section]` static).
+    #[must_use]
+    pub const fn array<const N: usize>(b: &[u8]) -> [u8; N] {
+        let mut out = [0u8; N];
+        let mut i = 0;
+        while i < N {
+            out[i] = b[i];
+            i += 1;
+        }
+        out
     }
 
     /// Reference the streaming usage marker.

@@ -191,7 +191,10 @@ impl Inspection {
             .cloned()
             .collect();
         let http = declared.values().filter(|h| h.http).count();
-        let routed = declared.len() - http;
+        let routed = declared
+            .values()
+            .filter(|h| !h.http && h.consumer.is_none())
+            .count();
         let mut problems = Vec::new();
         if http > 1 {
             problems.push(format!(
@@ -208,7 +211,11 @@ impl Inspection {
         // Two equally specific routes that can both answer one request (some path matches both,
         // and their methods overlap): which one serves it is decided by nothing the author wrote —
         // the SDK routers refuse it at runtime (`500`), so the build refuses it first.
-        let routes: Vec<&HandlerInfo> = declared.values().filter(|h| !h.http).copied().collect();
+        let routes: Vec<&HandlerInfo> = declared
+            .values()
+            .filter(|h| !h.http && h.consumer.is_none())
+            .copied()
+            .collect();
         for (i, a) in routes.iter().enumerate() {
             for b in &routes[i + 1..] {
                 let (Some(ra), Some(rb)) = (&a.route, &b.route) else {
@@ -228,6 +235,44 @@ impl Inspection {
                     problems.push(format!(
                         "ambiguous routes: {} ({ra}) and {} ({rb}) match the same requests — \
                          make one more specific or give them disjoint methods",
+                        a.function, b.function
+                    ));
+                }
+            }
+        }
+        // Consumers: at most one catch-all, and no two equally specific topic patterns that can
+        // both claim one topic (the SDK refuses such a delivery at runtime — redelivered, then
+        // dead-lettered — so the build refuses it first).
+        let consumers: Vec<&HandlerInfo> = declared
+            .values()
+            .filter(|h| h.consumer.is_some())
+            .copied()
+            .collect();
+        let catch_all: Vec<&str> = consumers
+            .iter()
+            .filter(|h| h.consumer.as_deref() == Some("*"))
+            .map(|h| h.function.as_str())
+            .collect();
+        if catch_all.len() > 1 {
+            problems.push(format!(
+                "{} #[consumer]s without a topic ({}): at most one receives what no pattern claims",
+                catch_all.len(),
+                catch_all.join(", ")
+            ));
+        }
+        let patterns: Vec<(&HandlerInfo, &str)> = consumers
+            .iter()
+            .filter_map(|h| h.consumer.as_deref().filter(|t| *t != "*").map(|t| (*h, t)))
+            .collect();
+        for (i, (a, ta)) in patterns.iter().enumerate() {
+            for (b, tb) in &patterns[i + 1..] {
+                if boatramp_core::route::route_specificity(ta)
+                    == boatramp_core::route::route_specificity(tb)
+                    && boatramp_core::route::route_patterns_overlap(ta, tb)
+                {
+                    problems.push(format!(
+                        "ambiguous consumers: {} ({ta}) and {} ({tb}) claim the same topics — \
+                         make one more specific",
                         a.function, b.function
                     ));
                 }
