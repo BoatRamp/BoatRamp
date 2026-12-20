@@ -2932,6 +2932,17 @@ pub struct HandlerGraphqlTokenClaims {
     /// guest-named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_persona_claim: Option<String>,
+    /// The EXACT issuer whose tokens may seal a persona ([`token_persona_claim`](Self::token_persona_claim))
+    /// when this verifier trusts several issuers. Under multi-issuer [`issuer_trust`](Self::issuer_trust)
+    /// (an allow-list of more than one issuer, or a `suffix` family) every trusted issuer can mint
+    /// `"role": "admin"`, so a persona is only meaningful from the one issuer the app takes roles from:
+    /// a `token_persona_claim` there is an apply error unless this names a member of
+    /// [`IssuerTrust::allow`] (never a suffix-matched or discovered issuer), and at seal time the persona
+    /// is sealed only when the token's verified `iss` equals it (a token from any other trusted issuer
+    /// still seals its tenant, with no persona). Optional under single-issuer trust, where it must equal
+    /// that issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona_issuer: Option<String>,
     /// **Multi-issuer trust** (the trust-axis dual of the claim transform): instead of the single
     /// `issuer`, verify the token's `iss` against this policy — an explicit allow-list and/or an
     /// anchored host-suffix — then discover the JWKS per verified `iss` (see [`jwks`](Self::jwks)).
@@ -3044,6 +3055,47 @@ pub fn host_matches_suffix(host: &str, bare_suffix: &str) -> bool {
 }
 
 impl HandlerGraphqlTokenClaims {
+    /// Whether this verifier trusts exactly ONE issuer: the single-issuer form (`issuer`), or an
+    /// [`issuer_trust`](Self::issuer_trust) allow-list of at most one entry with no `suffix` family.
+    /// Under single-issuer trust every verified token was minted by THE app IdP, so its role claims
+    /// are unambiguous; otherwise several issuers could have minted the same role.
+    #[must_use]
+    pub fn trusts_single_issuer(&self) -> bool {
+        match self.issuer_trust.as_ref() {
+            None => true,
+            Some(t) => t.suffix.is_none() && t.allow.len() <= 1,
+        }
+    }
+
+    /// The ONE issuer this verifier trusts, when it trusts exactly one: the single-issuer form's
+    /// `issuer`, or the sole `issuer_trust.allow` entry. `None` under multi-issuer trust.
+    #[must_use]
+    pub fn single_issuer(&self) -> Option<&str> {
+        if !self.trusts_single_issuer() {
+            return None;
+        }
+        if !self.issuer.is_empty() {
+            return Some(&self.issuer);
+        }
+        self.issuer_trust
+            .as_ref()
+            .and_then(|t| t.allow.first())
+            .map(String::as_str)
+    }
+
+    /// Whether a token whose verified issuer is `iss` may seal a persona: always under single-issuer
+    /// trust (or when [`persona_issuer`](Self::persona_issuer), if set, equals `iss`); under
+    /// multi-issuer trust only when `persona_issuer` is set AND equals `iss` exactly. The runtime
+    /// backstop of the apply-time rule in [`validate`](Self::validate), so a config that bypassed
+    /// apply still never seals a persona from an ambiguous issuer.
+    #[must_use]
+    pub fn persona_issuer_permits(&self, iss: Option<&str>) -> bool {
+        match self.persona_issuer.as_deref() {
+            Some(bound) => iss == Some(bound),
+            None => self.trusts_single_issuer(),
+        }
+    }
+
     /// Apply-time validation (a `boatramp apply` error on failure). The single-issuer form
     /// (`issuer`/`jwks_url`/`jwks_env`) and the multi-issuer form (`issuer_trust`/`jwks`) are
     /// mutually exclusive; the multi-issuer form needs a non-empty policy, well-formed `allow`
@@ -3097,6 +3149,40 @@ impl HandlerGraphqlTokenClaims {
                     sw.issuer
                 )));
             }
+        }
+        // Issuer-bound personas: under multi-issuer trust any trusted issuer can mint the persona
+        // claim (`"role": "admin"`), so a `token_persona_claim` needs `persona_issuer` naming the ONE
+        // exact issuer personas come from (an `allow` member — never a suffix-matched or discovered
+        // issuer, exactly like `system_when.issuer`). Under single-issuer trust it is optional and must
+        // equal that issuer.
+        if let Some(pi) = &self.persona_issuer {
+            if self.token_persona_claim.is_none() {
+                return Err(ConfigError::parse(
+                    "token_claims.persona_issuer is set but token_persona_claim is not — it only \
+                     bounds which issuer may seal a persona",
+                ));
+            }
+            let exact_ok = if multi {
+                self.issuer_trust
+                    .as_ref()
+                    .is_some_and(|t| t.allow.iter().any(|a| a == pi))
+            } else {
+                !self.issuer.is_empty() && &self.issuer == pi
+            };
+            if !exact_ok {
+                return Err(ConfigError::parse(format!(
+                    "token_claims.persona_issuer {pi:?} must be an EXACT trusted issuer — the single \
+                     `issuer`, or a member of `issuer_trust.allow` (never a `suffix`-matched or \
+                     discovered issuer)"
+                )));
+            }
+        } else if self.token_persona_claim.is_some() && !self.trusts_single_issuer() {
+            return Err(ConfigError::parse(
+                "token_claims.token_persona_claim under multi-issuer trust (issuer_trust with several \
+                 `allow` entries or a `suffix`) needs `persona_issuer`: every trusted issuer can mint \
+                 the persona claim, so name the one exact `issuer_trust.allow` issuer personas come \
+                 from",
+            ));
         }
         // A single-issuer form that names a JWKS source MUST also set a non-empty `issuer`. Without
         // it the verifier pins `set_issuer(&[""])` and EVERY token fails the `iss` check at runtime —
@@ -4689,6 +4775,66 @@ mod tests {
             equals: String::new(),
         });
         assert!(bad.validate().is_err(), "empty system_when.equals refused");
+    }
+
+    #[test]
+    fn a_persona_under_multi_issuer_trust_needs_an_exact_persona_issuer() {
+        // Under multi-issuer trust every trusted issuer can mint `"role": "admin"`; a persona claim
+        // there is refused at apply unless `persona_issuer` names one exact `allow` member.
+        let two = |persona_issuer: Option<&str>, suffix: Option<&str>| HandlerGraphqlTokenClaims {
+            issuer_trust: Some(IssuerTrust {
+                allow: vec!["https://a.example".into(), "https://b.example".into()],
+                suffix: suffix.map(Into::into),
+            }),
+            jwks: Some(JwksDiscovery {
+                template: Some("{iss}/keys".into()),
+                ..Default::default()
+            }),
+            token_persona_claim: Some("role".into()),
+            persona_issuer: persona_issuer.map(Into::into),
+            ..Default::default()
+        };
+        assert!(
+            two(None, None).validate().is_err(),
+            "two issuers, no persona_issuer"
+        );
+        two(Some("https://a.example"), None)
+            .validate()
+            .expect("an exact allow member binds the persona");
+        assert!(
+            two(Some("https://evil.vendor.example"), Some(".vendor.example"))
+                .validate()
+                .is_err(),
+            "a suffix-matched issuer may never be the persona issuer"
+        );
+        assert!(two(None, Some(".vendor.example")).validate().is_err());
+        // A one-entry allow-list with no suffix is single-issuer trust: no persona_issuer needed.
+        let mut one = two(None, None);
+        one.issuer_trust.as_mut().unwrap().allow.truncate(1);
+        one.validate()
+            .expect("single-issuer allow-list needs no persona_issuer");
+        // Single-issuer form: optional, and when set it must equal the issuer.
+        let single = |pi: Option<&str>| HandlerGraphqlTokenClaims {
+            issuer: "https://a.example".into(),
+            jwks_env: Some("JWKS".into()),
+            token_persona_claim: Some("role".into()),
+            persona_issuer: pi.map(Into::into),
+            ..Default::default()
+        };
+        single(None).validate().expect("single issuer");
+        single(Some("https://a.example")).validate().expect("equal");
+        assert!(single(Some("https://b.example")).validate().is_err());
+        // persona_issuer without a persona claim is a misconfiguration.
+        let mut orphan = single(Some("https://a.example"));
+        orphan.token_persona_claim = None;
+        assert!(orphan.validate().is_err());
+        // The runtime backstop agrees with the apply rule.
+        let bound = two(Some("https://a.example"), None);
+        assert!(bound.persona_issuer_permits(Some("https://a.example")));
+        assert!(!bound.persona_issuer_permits(Some("https://b.example")));
+        assert!(!bound.persona_issuer_permits(None));
+        assert!(!two(None, None).persona_issuer_permits(Some("https://a.example")));
+        assert!(single(None).persona_issuer_permits(Some("https://a.example")));
     }
 
     #[test]

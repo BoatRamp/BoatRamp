@@ -340,6 +340,32 @@ pub(crate) fn persona_from_claims(
     }
 }
 
+/// The verified issuer of a presented bearer and whether its roles are unambiguous for `cfg`'s
+/// verifier: [`IssuerTrustMode::Single`](boatramp_core::cose::IssuerTrustMode) under single-issuer
+/// trust or when the issuer is the bound `persona_issuer`, else `Multi`. A token that omits `iss`
+/// (the JWT verifier checks `iss` only when present) can only have been accepted by a single-issuer
+/// verifier, so it is sealed as THAT configured issuer — a new seal is never issuer-less. `None` only
+/// when neither the token nor a single-issuer config names one.
+#[cfg(all(feature = "handlers", feature = "oidc"))]
+pub(crate) fn sealed_issuer_for(
+    cfg: &boatramp_core::config::HandlerGraphqlTokenClaims,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> Option<boatramp_core::cose::SealedIssuer> {
+    let iss = match claims.get("iss") {
+        Some(v) => v.as_str().filter(|s| !s.is_empty())?,
+        None => cfg.single_issuer().filter(|s| !s.is_empty())?,
+    };
+    let trust = if cfg.persona_issuer_permits(Some(iss)) {
+        boatramp_core::cose::IssuerTrustMode::Single
+    } else {
+        boatramp_core::cose::IssuerTrustMode::Multi
+    };
+    Some(boatramp_core::cose::SealedIssuer {
+        issuer: iss.to_string(),
+        trust,
+    })
+}
+
 /// Process-global "warn once" guard for the configured-but-absent persona-claim signal (UX C1): the
 /// loud operator WARN fires once (so a misconfigured `token_persona_claim` is visible without flooding
 /// the log on a hot async lane); every occurrence still emits a `debug` carrying the stable counter
@@ -401,7 +427,25 @@ impl boatramp_handlers::ProducerContextSource for ServerProducerContextSource {
             // never guest-named. Configured-but-absent/unusable ⇒ seal NO persona (fail-closed) + a
             // once-WARN and a per-occurrence counter (UX C1); a `role(…)` field then refuses on the
             // async lane exactly as before this feature. Sealed ⇒ a debug/counter at seal time.
+            // Issuer-bound personas: seal the bearer's verified `iss` and whether its roles are
+            // unambiguous for THIS verifier (single-issuer trust, or the operator-bound
+            // `persona_issuer`). Under multi-issuer trust any trusted issuer can mint the persona
+            // claim, so a persona is sealed ONLY from the bound issuer; every other trusted issuer
+            // still seals its tenant, with no persona.
+            let issuer = sealed_issuer_for(&self.token_cfg, &claims);
+            let persona_permitted = issuer.as_ref().map_or_else(
+                || self.token_cfg.persona_issuer_permits(None),
+                |i| i.trust == boatramp_core::cose::IssuerTrustMode::Single,
+            );
             let persona = match self.token_cfg.token_persona_claim.as_deref() {
+                Some(_) if !persona_permitted => {
+                    tracing::debug!(
+                        target: "boatramp::handler",
+                        counter = "persona_issuer_not_bound",
+                        "presented token's issuer is not the bound persona issuer; sealing no persona"
+                    );
+                    None
+                }
                 Some(persona_claim) => {
                     match persona_from_claims(&claims, persona_claim) {
                         Some(p) => {
@@ -437,9 +481,10 @@ impl boatramp_handlers::ProducerContextSource for ServerProducerContextSource {
                 }
                 None => None,
             };
-            boatramp_core::cose::mint_context(
+            boatramp_core::cose::mint_context_from_issuer(
                 &tenant,
                 persona.as_deref(),
+                issuer.as_ref(),
                 DURABLE_CONTEXT_TTL_SECS,
                 now_unix(),
                 self.signer.as_ref(),
@@ -1450,14 +1495,12 @@ pub(super) async fn build_function_bindings(
     // scope here unconditionally.)
     let sealed_principal: Option<boatramp_handlers::SealedPrincipal> = match tenant {
         FnTenant::Durable(signed_context) => {
-            let anchor = inner
-                .session_signer
-                .get()
-                .map(|s| boatramp_core::cose::Signer::public_key(s.as_ref()));
-            super::handler_dispatch::resolve_sealed_principal(
+            super::handler_dispatch::resolve_admitted_sealed_principal(
+                inner,
+                project,
                 signed_context.as_deref(),
-                anchor.as_ref(),
             )
+            .await
         }
         FnTenant::Inherited(_, sealed, _) => sealed.clone(),
         _ => None,
@@ -3403,6 +3446,7 @@ mod gap3_tests {
             jwks_url: None,
             audience: None,
             token_persona_claim: None,
+            persona_issuer: None,
             issuer_trust: None,
             jwks: None,
             system_when: None,
@@ -3544,6 +3588,80 @@ mod gap3_tests {
             None,
             "a multi-valued role claim is not a single scalar and seals no persona"
         );
+        // (1c) ISSUER-BOUND PERSONA: the seal names the verified issuer, `single` for this
+        // one-issuer verifier ...
+        let v = verify_context_full(
+            &persona_source.seal_presented(&with_role).await.unwrap(),
+            &fleet.public_key(),
+            boatramp_core::time::now_unix(),
+        )
+        .unwrap();
+        assert_eq!(
+            v.issuer,
+            Some(boatramp_core::cose::SealedIssuer {
+                issuer: ISS.to_string(),
+                trust: boatramp_core::cose::IssuerTrustMode::Single,
+            })
+        );
+        // An IdP token that omits `iss` (accepted: the verifier checks `iss` only when present) seals
+        // the configured single issuer — never an issuer-less persona — so the seal's issuer verdict
+        // is `single`.
+        let no_iss = ed25519_token(
+            &app_key,
+            "app-1",
+            serde_json::json!({ "exp": exp, "tid": "tenant_B", "role": "Integration" }),
+        );
+        let sealed = persona_source.seal_presented(&no_iss).await.unwrap();
+        let v = verify_context_full(
+            &sealed,
+            &fleet.public_key(),
+            boatramp_core::time::now_unix(),
+        )
+        .unwrap();
+        assert_eq!(v.persona.as_deref(), Some("Integration"));
+        assert_eq!(
+            v.issuer,
+            Some(boatramp_core::cose::SealedIssuer {
+                issuer: ISS.to_string(),
+                trust: boatramp_core::cose::IssuerTrustMode::Single,
+            }),
+            "an iss-less token seals the configured single issuer"
+        );
+        let resolved = crate::handler_dispatch::resolve_sealed_principal(
+            Some(&sealed),
+            Some(&fleet.public_key()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.issuer().map(|i| i.trust),
+            Some(boatramp_handlers::PrincipalIssuerTrust::Single)
+        );
+        // ... and when the persona is bound to ANOTHER issuer (a config that bypassed apply), the
+        // runtime backstop seals the tenant with NO persona and `multi` trust.
+        let mut unbound_cfg = token_cfg.clone();
+        unbound_cfg.token_persona_claim = Some("role".to_string());
+        unbound_cfg.persona_issuer = Some("https://other.example".to_string());
+        let unbound = ServerProducerContextSource {
+            token_cfg: unbound_cfg,
+            claim: "tid".to_string(),
+            extract: None,
+            namespace: None,
+            signer: fleet.clone(),
+            env_source: env_source.clone(),
+            component_hash: "test-component".to_string(),
+        };
+        let v = verify_context_full(
+            &unbound.seal_presented(&with_role).await.unwrap(),
+            &fleet.public_key(),
+            boatramp_core::time::now_unix(),
+        )
+        .unwrap();
+        assert_eq!(v.tenant.as_deref(), Some("tenant_B"));
+        assert_eq!(v.persona, None, "an unbound issuer seals no persona");
+        assert_eq!(
+            v.issuer.map(|i| i.trust),
+            Some(boatramp_core::cose::IssuerTrustMode::Multi)
+        );
 
         // (2) A token forged with a DIFFERENT key (same kid) → the host does not verify it → seals
         // nothing (the guest cannot name a tenant it holds no valid token for).
@@ -3600,6 +3718,60 @@ mod gap3_tests {
             None,
             "message 2 must not inherit message 1's presented tenant (no cross-message leak)"
         );
+    }
+
+    /// Issuer-bound personas: with two trusted issuers and the persona bound to A, only A is
+    /// `single`; B can never seal a persona.
+    #[test]
+    fn sealed_issuer_is_single_only_for_the_bound_persona_issuer() {
+        use boatramp_core::config::{HandlerGraphqlTokenClaims, IssuerTrust};
+        use boatramp_core::cose::IssuerTrustMode::{Multi, Single};
+        let claims = |iss: &str| match serde_json::json!({ "iss": iss, "role": "admin" }) {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        let two = |persona_issuer: Option<&str>| HandlerGraphqlTokenClaims {
+            issuer_trust: Some(IssuerTrust {
+                allow: vec!["https://a.example".into(), "https://b.example".into()],
+                suffix: None,
+            }),
+            token_persona_claim: Some("role".into()),
+            persona_issuer: persona_issuer.map(Into::into),
+            ..Default::default()
+        };
+        let trust = |cfg: &HandlerGraphqlTokenClaims, iss: &str| {
+            sealed_issuer_for(cfg, &claims(iss)).map(|i| (i.issuer, i.trust))
+        };
+        // Bound to A: A's roles are unambiguous; B (equally trusted) can never yield a persona.
+        let bound = two(Some("https://a.example"));
+        assert_eq!(
+            trust(&bound, "https://a.example"),
+            Some(("https://a.example".into(), Single))
+        );
+        assert_eq!(
+            trust(&bound, "https://b.example"),
+            Some(("https://b.example".into(), Multi))
+        );
+        // Unbound multi-issuer trust (refused at apply; the runtime backstop): every issuer is multi.
+        assert_eq!(trust(&two(None), "https://a.example").unwrap().1, Multi);
+        // Single-issuer trust: single.
+        let single = HandlerGraphqlTokenClaims {
+            issuer: "https://a.example".into(),
+            ..Default::default()
+        };
+        assert_eq!(trust(&single, "https://a.example").unwrap().1, Single);
+        // A token with no `iss` under single-issuer trust is sealed as THE configured issuer.
+        assert_eq!(
+            sealed_issuer_for(&single, &serde_json::Map::new()).map(|i| (i.issuer, i.trust)),
+            Some(("https://a.example".to_string(), Single))
+        );
+        // … never under multi-issuer trust, and a present-but-unusable `iss` is never replaced.
+        assert!(sealed_issuer_for(&two(None), &serde_json::Map::new()).is_none());
+        let empty_iss = match serde_json::json!({ "iss": "" }) {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert!(sealed_issuer_for(&single, &empty_iss).is_none());
     }
 
     /// The persona extractor (PLAN-async-persona / Backend C3): a SINGLE scalar only — a string, or a

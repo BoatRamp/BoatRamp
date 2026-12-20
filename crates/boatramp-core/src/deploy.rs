@@ -5287,6 +5287,32 @@ impl DeployStore {
             .collect())
     }
 
+    /// Every site `project` knows of in ANY form: a current deployment, a named alias, or a stored
+    /// site config — sorted, deduplicated. For a project-wide policy scan that must not miss a site
+    /// that serves only through an alias, or whose config alone carries a setting.
+    pub async fn list_known_sites(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Vec<String>, DeployError> {
+        let mut out = std::collections::BTreeSet::new();
+        for prefix in [
+            keys::current_prefix(project),
+            keys::alias_project_prefix(project),
+            keys::site_prefix(project),
+        ] {
+            for key in self.kv.list_prefix(&prefix).await? {
+                if let Some(site) = key
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.split('/').next())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.insert(site.to_string());
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// Every `(project, site)` with a current deployment across **all** projects —
     /// the cross-project fan-out for the scheduler/operator.
     pub async fn list_sites_all(&self) -> Result<Vec<(String, String)>, DeployError> {

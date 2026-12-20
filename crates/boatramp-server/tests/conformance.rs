@@ -11873,6 +11873,7 @@ async fn graphql_data_connector_isolates_by_a_verified_app_token_claim() {
             jwks_url: None,
             audience: None,
             token_persona_claim: None,
+            persona_issuer: None,
             issuer_trust: None,
             jwks: None,
             system_when: None,

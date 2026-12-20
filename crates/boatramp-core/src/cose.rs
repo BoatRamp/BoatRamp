@@ -58,6 +58,18 @@ const CLAIM_CTX: &str = "br_ctx";
 /// `None`), never a panic. Absent when no persona was configured (unchanged for every existing
 /// producer).
 const CLAIM_PERSONA: &str = "br_persona";
+/// Text claim key for the verified `iss` of the bearer a durable signed-context envelope was sealed
+/// from (issuer-bound personas). Sealed together with [`CLAIM_ISS_TRUST`] by
+/// [`mint_context_from_issuer`]; a seal from a host-resolved principal (no presented bearer) carries
+/// neither. Bounded by [`MAX_ISSUER_LEN`].
+const CLAIM_ISS: &str = "br_iss";
+/// Text claim key for whether the [`CLAIM_ISS`] issuer's roles are unambiguous for the verifier that
+/// sealed it: `single` (single-issuer trust, or the operator-bound `persona_issuer`) or `multi`. A
+/// persona is only ever sealed under `single`; a seal claiming `multi` WITH a persona is a
+/// contradiction and its persona is dropped on verify.
+const CLAIM_ISS_TRUST: &str = "br_iss_trust";
+/// Bound on the sealed `br_iss` (bytes) — an issuer URL; longer is refused at mint, dropped on verify.
+const MAX_ISSUER_LEN: usize = 512;
 /// Text claim key for a signed-context envelope's **principal class** (a
 /// `cron-system-principal` request). Present (value [`SCOPE_KIND_SYSTEM`]) ONLY on a SYSTEM seal — a
 /// no-tenant platform/super-admin principal. A tenant seal omits it entirely (so existing seals are
@@ -1392,6 +1404,41 @@ pub struct VerifiedContext {
     /// carried value was corrupt/oversized/non-text (dropped fail-closed — the async-lane `role(…)`
     /// guard then refuses, unchanged from before this feature). A single scalar, never a set.
     pub persona: Option<String>,
+    /// The verified issuer of the bearer this context was sealed from, and whether its roles are
+    /// unambiguous ([`SealedIssuer`]). `None` for a seal with no presented bearer (a host-resolved
+    /// producer), a seal from a host predating issuer-bound personas, or a malformed pair — every
+    /// reader then treats the issuer as unknown (multi-issuer: a bare `role(x)` denies).
+    pub issuer: Option<SealedIssuer>,
+}
+
+/// Whether a sealed principal's issuer is the ONE issuer its roles may come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuerTrustMode {
+    /// Single-issuer trust, or the issuer is the operator-bound `persona_issuer`: its roles are
+    /// unambiguous.
+    Single,
+    /// The verifier trusts several issuers and this is not the bound persona issuer.
+    Multi,
+}
+
+impl IssuerTrustMode {
+    /// The wire form (`single` / `multi`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Multi => "multi",
+        }
+    }
+}
+
+/// The verified issuer a durable signed context was sealed from (issuer-bound personas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedIssuer {
+    /// The presented bearer's verified `iss`.
+    pub issuer: String,
+    /// Whether roles from it are unambiguous.
+    pub trust: IssuerTrustMode,
 }
 
 /// Mint a **durable signed-context** envelope (R1): a `COSE_Sign1` CWT with `br_kind = "context"`,
@@ -1409,6 +1456,21 @@ pub struct VerifiedContext {
 pub async fn mint_context(
     tenant: &str,
     persona: Option<&str>,
+    ttl_secs: u64,
+    now_unix: u64,
+    signer: &dyn Signer,
+) -> Result<String, TokenError> {
+    mint_context_from_issuer(tenant, persona, None, ttl_secs, now_unix, signer).await
+}
+
+/// [`mint_context`] for a context sealed from a presented bearer: also seals the bearer's verified
+/// issuer and its [`IssuerTrustMode`] (`br_iss` + `br_iss_trust`), so the async lane can tell whose
+/// roles it carries. A persona may only be sealed with [`IssuerTrustMode::Single`] — a persona under
+/// `Multi` is refused (`TokenError::Claims`): an ambiguous-issuer role must never be sealed.
+pub async fn mint_context_from_issuer(
+    tenant: &str,
+    persona: Option<&str>,
+    issuer: Option<&SealedIssuer>,
     ttl_secs: u64,
     now_unix: u64,
     signer: &dyn Signer,
@@ -1436,6 +1498,27 @@ pub async fn mint_context(
             CLAIM_PERSONA.to_string(),
             CborValue::Text(persona.to_string()),
         );
+        if issuer.is_some_and(|i| i.trust != IssuerTrustMode::Single) {
+            return Err(TokenError::Claims(
+                "a persona may only be sealed from a single-trust issuer".into(),
+            ));
+        }
+    }
+    if let Some(issuer) = issuer {
+        if issuer.issuer.is_empty() || issuer.issuer.len() > MAX_ISSUER_LEN {
+            return Err(TokenError::Claims(format!(
+                "context issuer must be 1..={MAX_ISSUER_LEN} bytes"
+            )));
+        }
+        builder = builder
+            .text_claim(
+                CLAIM_ISS.to_string(),
+                CborValue::Text(issuer.issuer.clone()),
+            )
+            .text_claim(
+                CLAIM_ISS_TRUST.to_string(),
+                CborValue::Text(issuer.trust.as_str().to_string()),
+            );
     }
     sign_claims(builder.build(), signer).await
 }
@@ -1513,12 +1596,22 @@ fn verify_context_inner(
     let mut ctx = None;
     let mut scope_kind = None;
     let mut persona = None;
+    let mut iss = None;
+    let mut iss_trust = None;
     for (name, value) in &claims.rest {
         if let (coset::cwt::ClaimName::Text(t), CborValue::Text(v)) = (name, value) {
             match t.as_str() {
                 CLAIM_KIND => kind = Some(v.clone()),
                 CLAIM_CTX => ctx = Some(v.clone()),
                 CLAIM_SCOPE_KIND => scope_kind = Some(v.clone()),
+                CLAIM_ISS if !v.is_empty() && v.len() <= MAX_ISSUER_LEN => iss = Some(v.clone()),
+                CLAIM_ISS_TRUST => {
+                    iss_trust = match v.as_str() {
+                        "single" => Some(IssuerTrustMode::Single),
+                        "multi" => Some(IssuerTrustMode::Multi),
+                        _ => None,
+                    }
+                }
                 // Bounded, non-panicking: accept the persona ONLY if it is a single text value within
                 // the cap. A non-text or oversized value is silently dropped (persona `None`) — a
                 // corrupt/hostile envelope must never truncate a role or panic (Security C5).
@@ -1529,6 +1622,19 @@ fn verify_context_inner(
     }
     if kind.as_deref() != Some(KIND_CONTEXT) {
         return Err(TokenError::Claims("not a signed-context envelope".into()));
+    }
+    // The issuer is read only as a well-formed pair; anything partial reads as unknown.
+    let issuer = match (iss, iss_trust) {
+        (Some(issuer), Some(trust)) => Some(SealedIssuer { issuer, trust }),
+        _ => None,
+    };
+    // A persona is only ever minted under single trust; one riding a `multi` seal is a contradiction
+    // (never produced by this host) and is dropped — never honoured as an ambiguous-issuer role.
+    if issuer
+        .as_ref()
+        .is_some_and(|i| i.trust == IssuerTrustMode::Multi)
+    {
+        persona = None;
     }
     // POSITIVE-marker class precedence (Security S4 / Backend #2), fail-closed at every fork:
     //   br_scope_kind=system  ⇒ System, and `br_ctx` MUST be absent (a seal with both is a
@@ -1548,6 +1654,7 @@ fn verify_context_inner(
                 kind: crate::tenancy::PrincipalKind::System,
                 tenant: None,
                 persona,
+                issuer,
             })
         }
         Some(other) => Err(TokenError::Claims(format!(
@@ -1565,6 +1672,7 @@ fn verify_context_inner(
                     kind: crate::tenancy::PrincipalKind::System,
                     tenant: None,
                     persona,
+                    issuer,
                 });
             }
             let tenant =
@@ -1573,6 +1681,7 @@ fn verify_context_inner(
                 kind: crate::tenancy::PrincipalKind::Tenant,
                 tenant: Some(tenant),
                 persona,
+                issuer,
             })
         }
     }
@@ -2701,6 +2810,66 @@ mod tests {
         let cookie = mint_session("sid-1", 300, 1000, &signer).await.unwrap();
         assert!(verify_context(&cookie, &pubkey, 1000).is_err());
         assert!(verify_session(&ctx, &pubkey, 1000).is_err());
+    }
+
+    /// Issuer-bound personas: the sealed issuer + trust round-trip; a persona can never be sealed
+    /// under multi trust, and one riding a `multi` seal is dropped on verify.
+    #[tokio::test]
+    async fn signed_context_issuer_round_trips_and_binds_the_persona() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let pubkey = signer.public_key();
+        let a = SealedIssuer {
+            issuer: "https://a.example".into(),
+            trust: IssuerTrustMode::Single,
+        };
+        let b = SealedIssuer {
+            issuer: "https://b.example".into(),
+            trust: IssuerTrustMode::Multi,
+        };
+        let sealed = mint_context_from_issuer("acme", Some("admin"), Some(&a), 300, 1000, &signer)
+            .await
+            .unwrap();
+        let v = verify_context_full(&sealed, &pubkey, 1000).unwrap();
+        assert_eq!(v.persona.as_deref(), Some("admin"));
+        assert_eq!(v.issuer.as_ref(), Some(&a));
+        // Issuer B (multi trust) seals its tenant + issuer, never a persona.
+        assert!(
+            mint_context_from_issuer("acme", Some("admin"), Some(&b), 300, 1000, &signer)
+                .await
+                .is_err(),
+            "a persona under multi trust is refused at mint"
+        );
+        let sealed = mint_context_from_issuer("acme", None, Some(&b), 300, 1000, &signer)
+            .await
+            .unwrap();
+        let v = verify_context_full(&sealed, &pubkey, 1000).unwrap();
+        assert_eq!((v.persona, v.issuer.as_ref()), (None, Some(&b)));
+        // A hand-built contradiction (persona + multi) — not producible by mint — drops the persona.
+        let forged_shape = ClaimsSetBuilder::new()
+            .expiration_time(Timestamp::WholeSeconds(1300))
+            .text_claim(CLAIM_KIND.into(), CborValue::Text(KIND_CONTEXT.into()))
+            .text_claim(CLAIM_CTX.into(), CborValue::Text("acme".into()))
+            .text_claim(CLAIM_PERSONA.into(), CborValue::Text("admin".into()))
+            .text_claim(
+                CLAIM_ISS.into(),
+                CborValue::Text("https://b.example".into()),
+            )
+            .text_claim(CLAIM_ISS_TRUST.into(), CborValue::Text("multi".into()))
+            .build();
+        let env = sign_claims(forged_shape, &signer).await.unwrap();
+        let v = verify_context_full(&env, &pubkey, 1000).unwrap();
+        assert_eq!(
+            v.persona, None,
+            "a persona on a multi-trust seal is dropped"
+        );
+        // A legacy seal (no issuer) reads as an unknown issuer.
+        let legacy = mint_context("acme", Some("admin"), 300, 1000, &signer)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_context_full(&legacy, &pubkey, 1000).unwrap().issuer,
+            None
+        );
     }
 
     #[tokio::test]

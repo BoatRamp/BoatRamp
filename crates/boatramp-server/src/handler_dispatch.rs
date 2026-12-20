@@ -3143,15 +3143,7 @@ pub(super) async fn build_bindings(
     // kind checks the tenancy source uses), so a consumer's `sealed-principal()` returns the host
     // -verified `{tenant, persona}`. `None` on the sync/request lane (no envelope) ⇒ `sealed-principal()`
     // returns `none`. Threaded onto the `graphql::run`/`invoke` sub-fetch below alongside the tenant.
-    let sealed_principal = {
-        let anchor = signed_context.and_then(|_| {
-            inner
-                .session_signer
-                .get()
-                .map(|s| boatramp_core::cose::Signer::public_key(s.as_ref()))
-        });
-        resolve_sealed_principal(signed_context, anchor.as_ref())
-    };
+    let sealed_principal = resolve_admitted_sealed_principal(inner, project, signed_context).await;
     if let Some(principal) = sealed_principal.clone() {
         bindings = bindings.with_sealed_principal(principal);
     }
@@ -4246,21 +4238,216 @@ pub(super) fn resolve_sealed_principal(
     let (env, anchor) = (signed_context?, anchor?);
     let v = boatramp_core::cose::verify_context_full(env, anchor, boatramp_core::time::now_unix())
         .ok()?;
+    // The verified issuer the seal came from (issuer-bound personas), carried with the principal
+    // so a sub-fetch reseals it and a persona from a `multi` seal is never delivered.
+    let issuer = v.issuer.map(|i| boatramp_handlers::PrincipalIssuer {
+        issuer: i.issuer,
+        trust: match i.trust {
+            boatramp_core::cose::IssuerTrustMode::Single => {
+                boatramp_handlers::PrincipalIssuerTrust::Single
+            }
+            boatramp_core::cose::IssuerTrustMode::Multi => {
+                boatramp_handlers::PrincipalIssuerTrust::Multi
+            }
+        },
+    });
     // Lower the verified seal's CLASS to the matching `SealedPrincipal` arm — a `System` seal (no
     // tenant) becomes `System`, a `Tenant` seal keeps its tenant. The seal's own positive marker is
     // the only thing that produces `System` (C2), so this never fabricates a system principal.
     Some(match v.kind {
         boatramp_core::tenancy::PrincipalKind::System => {
-            boatramp_handlers::SealedPrincipal::System { persona: v.persona }
+            boatramp_handlers::SealedPrincipal::System {
+                persona: v.persona,
+                issuer,
+            }
         }
         boatramp_core::tenancy::PrincipalKind::Tenant => {
             // A Tenant seal always carries `br_ctx` (verify rejects otherwise), so `tenant` is `Some`.
             boatramp_handlers::SealedPrincipal::Tenant {
                 tenant: v.tenant?,
                 persona: v.persona,
+                issuer,
             }
         }
     })
+}
+
+/// Whether every persona-sealing verifier config (`token_claims` with a `token_persona_claim`) in
+/// `cfgs` trusts a single issuer — vacuously `true` when none seals a persona.
+#[cfg(feature = "handlers")]
+pub(crate) fn personas_single_issuer<'a>(
+    mut cfgs: impl Iterator<Item = &'a boatramp_core::config::HandlerGraphqlTokenClaims>,
+) -> bool {
+    cfgs.all(|c| c.token_persona_claim.is_none() || c.trusts_single_issuer())
+}
+
+/// Whether, under the project's CURRENT configuration, every verifier that can seal a persona
+/// trusts a single issuer: the `token_claims` of every site handler and consumer on every served
+/// deploy (current or aliased) of every site the project knows, every site's site-level
+/// `handlers.graphql.data.claims_from_token` (the fallback a site handler's / consumer's
+/// `present-token` verifies against), and every top-level function's `token_claims`. A read error
+/// is `false` (fail closed).
+#[cfg(feature = "handlers")]
+pub(crate) async fn project_personas_single_issuer(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+) -> bool {
+    let mut cfgs: Vec<boatramp_core::config::HandlerGraphqlTokenClaims> = Vec::new();
+    let Ok(sites) = deploy.list_known_sites(project).await else {
+        return false;
+    };
+    for site in sites {
+        match deploy.get_site_config(project, &site).await {
+            Ok(Some(cfg)) => cfgs.extend(
+                cfg.handlers
+                    .as_ref()
+                    .and_then(|h| h.graphql.as_ref())
+                    .and_then(|g| g.data.as_ref())
+                    .and_then(|d| d.claims_from_token.clone()),
+            ),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        let mut ids: Vec<String> = Vec::new();
+        match deploy.current_id(project, &site).await {
+            Ok(Some(id)) => ids.push(id),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        match deploy.list_aliases(project, &site).await {
+            Ok(aliases) => ids.extend(aliases.into_values()),
+            Err(_) => return false,
+        }
+        for id in ids {
+            match deploy.get_manifest(&id).await {
+                Ok(Some(m)) => {
+                    cfgs.extend(
+                        m.config
+                            .handlers
+                            .iter()
+                            .filter_map(|h| h.token_claims.clone()),
+                    );
+                    cfgs.extend(
+                        m.config
+                            .consumers
+                            .iter()
+                            .filter_map(|c| c.token_claims.clone()),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    match deploy.list_stored_functions(project).await {
+        Ok(functions) => cfgs.extend(functions.into_iter().filter_map(|f| f.config.token_claims)),
+        Err(_) => return false,
+    }
+    personas_single_issuer(cfgs.iter())
+}
+
+/// How long a project's [`project_personas_single_issuer`] verdict is reused. The scan is
+/// O(project) store reads and only ever needed for a LEGACY (pre-0.17, issuer-less) seal, which
+/// exists for at most the 48h durable-context TTL after an upgrade; a 30s reuse bounds it to one
+/// scan per project per 30s however many such messages arrive. A trust change is honoured within
+/// this window.
+#[cfg(feature = "handlers")]
+pub(crate) const PERSONA_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Per-project cache of the [`project_personas_single_issuer`] verdict (see [`PERSONA_SCAN_TTL`]).
+#[cfg(feature = "handlers")]
+#[derive(Default)]
+pub(crate) struct PersonaScanCache {
+    verdicts: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
+}
+
+#[cfg(feature = "handlers")]
+impl PersonaScanCache {
+    /// The project's verdict as of `now`: reused while younger than [`PERSONA_SCAN_TTL`], else
+    /// re-scanned. A poisoned lock just re-scans (never a stale `true`).
+    pub(crate) async fn verdict_at(
+        &self,
+        deploy: &DeployStore,
+        project: boatramp_core::project::ProjectRef<'_>,
+        now: std::time::Instant,
+    ) -> bool {
+        if let Ok(map) = self.verdicts.lock()
+            && let Some((at, verdict)) = map.get(project.as_str())
+            && now.saturating_duration_since(*at) < PERSONA_SCAN_TTL
+        {
+            return *verdict;
+        }
+        let verdict = project_personas_single_issuer(deploy, project).await;
+        if let Ok(mut map) = self.verdicts.lock() {
+            map.insert(project.as_str().to_string(), (now, verdict));
+        }
+        verdict
+    }
+}
+
+/// The issuer-binding policy for a LEGACY seal — one minted before issuer-bound personas (0.17),
+/// which carries a persona but names no issuer (≤ the 48h durable-context TTL after an upgrade).
+/// Such a persona is kept only when it can have come from one issuer alone: under the project's
+/// current config every persona-sealing verifier trusts a single issuer. If any trusts several
+/// (multi-issuer `issuer_trust`), the persona is dropped — it may be another trusted org's role.
+/// Applied where the envelope is resolved, so every reader (`current-principal()`, a subgraph's
+/// `sealed-principal()`) sees the same result. A seal that names its issuer passes unchanged.
+#[cfg(feature = "handlers")]
+pub(super) async fn admit_legacy_persona(
+    deploy: Option<&DeployStore>,
+    cache: &PersonaScanCache,
+    project: boatramp_core::project::ProjectRef<'_>,
+    principal: boatramp_handlers::SealedPrincipal,
+) -> boatramp_handlers::SealedPrincipal {
+    if principal.issuer().is_some() || principal.persona().is_none() {
+        return principal;
+    }
+    let single = match deploy {
+        Some(deploy) => {
+            cache
+                .verdict_at(deploy, project, std::time::Instant::now())
+                .await
+        }
+        None => false,
+    };
+    if single {
+        principal
+    } else {
+        tracing::debug!(
+            target: "boatramp::handler",
+            counter = "legacy_persona_dropped",
+            "dropping the persona of an issuer-less seal under multi-issuer trust"
+        );
+        principal.without_persona()
+    }
+}
+
+/// The sealed principal an async-lane invocation runs with: the envelope verified against the fleet
+/// anchor ([`resolve_sealed_principal`]), then the legacy-persona policy ([`admit_legacy_persona`])
+/// against this runtime's deploy store. The ONE resolution both the site consumer lane and the
+/// function durable lane use.
+#[cfg(feature = "handlers")]
+pub(super) async fn resolve_admitted_sealed_principal(
+    inner: &crate::HandlerRuntimeInner,
+    project: boatramp_core::project::ProjectRef<'_>,
+    signed_context: Option<&str>,
+) -> Option<boatramp_handlers::SealedPrincipal> {
+    let anchor = signed_context.and_then(|_| {
+        inner
+            .session_signer
+            .get()
+            .map(|s| boatramp_core::cose::Signer::public_key(s.as_ref()))
+    });
+    let principal = resolve_sealed_principal(signed_context, anchor.as_ref())?;
+    Some(
+        admit_legacy_persona(
+            inner.invoker.get().map(|inv| inv.deploy_store()),
+            &inner.persona_scan_cache,
+            project,
+            principal,
+        )
+        .await,
+    )
 }
 
 /// **Async-lane persona gate battery** (PLAN-async-persona) — mutation-verified, host toolchain.
@@ -4280,6 +4467,237 @@ mod persona_seal_gate {
         boatramp_core::time::now_unix()
     }
 
+    /// Legacy (pre-0.17, issuer-less) seals, two issuers: the persona is kept while every
+    /// persona-sealing config in the project trusts ONE issuer, and dropped as soon as any trusts
+    /// several (another trusted org could have minted it) — also when the config cannot be read.
+    /// A seal that names its issuer is never touched by this policy.
+    #[tokio::test]
+    async fn a_legacy_issuerless_persona_follows_the_projects_current_trust() {
+        use boatramp_core::config::DeployConfig;
+        use boatramp_core::deploy::{DeployStore, Manifest};
+        use boatramp_core::project::ProjectRef;
+        let signer = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let anchor = signer.public_key();
+        let deploy = DeployStore::new(
+            Arc::new(crate::tests::MemStorage::default()),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        let p = ProjectRef::new("acme");
+        let stage = |site: &'static str, token_claims: serde_json::Value| {
+            let deploy = deploy.clone();
+            async move {
+                let handler: boatramp_core::config::HandlerConfig =
+                    serde_json::from_value(serde_json::json!({
+                        "route": "/x", "component": "c.wasm", "token_claims": token_claims,
+                    }))
+                    .unwrap();
+                let manifest = Manifest {
+                    config: DeployConfig {
+                        handlers: vec![handler],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let id = deploy.put_manifest(&manifest).await.unwrap();
+                deploy
+                    .activate(ProjectRef::new("acme"), site, &id)
+                    .await
+                    .unwrap();
+            }
+        };
+        let legacy = mint_context("acme", Some("admin"), 300, now(), signer.as_ref())
+            .await
+            .unwrap();
+        let resolve = |env: String| {
+            let deploy = deploy.clone();
+            let anchor = anchor.clone();
+            async move {
+                let principal = resolve_sealed_principal(Some(&env), Some(&anchor)).unwrap();
+                admit_legacy_persona(
+                    Some(&deploy),
+                    &PersonaScanCache::default(),
+                    ProjectRef::new("acme"),
+                    principal,
+                )
+                .await
+            }
+        };
+        // Single-issuer persona config: the issuer-less persona can only be that issuer's — kept.
+        stage(
+            "web",
+            serde_json::json!({ "issuer": "https://a.example", "jwks_env": "J",
+                                "token_persona_claim": "role" }),
+        )
+        .await;
+        assert!(project_personas_single_issuer(&deploy, p).await);
+        assert_eq!(resolve(legacy.clone()).await.persona(), Some("admin"));
+        // No deploy store to read the config from ⇒ fail closed.
+        let principal = resolve_sealed_principal(Some(&legacy), Some(&anchor)).unwrap();
+        assert_eq!(
+            admit_legacy_persona(None, &PersonaScanCache::default(), p, principal)
+                .await
+                .persona(),
+            None
+        );
+        // Another site of the project now trusts TWO issuers for its persona: dropped.
+        stage(
+            "partner",
+            serde_json::json!({
+                "issuer_trust": { "allow": ["https://a.example", "https://b.example"] },
+                "jwks": { "template": "{iss}/keys" },
+                "token_persona_claim": "role",
+                "persona_issuer": "https://a.example",
+            }),
+        )
+        .await;
+        assert!(!project_personas_single_issuer(&deploy, p).await);
+        let dropped = resolve(legacy.clone()).await;
+        assert_eq!(
+            dropped.persona(),
+            None,
+            "an issuer-less persona under multi trust"
+        );
+        assert_eq!(dropped.tenant(), Some("acme"), "the tenant still resolves");
+        // A 0.17 seal naming its (bound) issuer keeps its persona regardless.
+        use boatramp_core::cose::{IssuerTrustMode, SealedIssuer, mint_context_from_issuer};
+        let bound = mint_context_from_issuer(
+            "acme",
+            Some("admin"),
+            Some(&SealedIssuer {
+                issuer: "https://a.example".into(),
+                trust: IssuerTrustMode::Single,
+            }),
+            300,
+            now(),
+            signer.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolve(bound).await.persona(), Some("admin"));
+        // The pure policy: a config without a persona claim never counts.
+        let multi_no_persona = boatramp_core::config::HandlerGraphqlTokenClaims {
+            issuer_trust: Some(boatramp_core::config::IssuerTrust {
+                allow: vec!["https://a.example".into(), "https://b.example".into()],
+                suffix: None,
+            }),
+            ..Default::default()
+        };
+        assert!(personas_single_issuer(std::iter::once(&multi_no_persona)));
+
+        // The runtime's resolution (both async lanes) applies the policy against ITS deploy store.
+        let runtime = crate::HandlerRuntime::new(
+            boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 4).unwrap(),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+            Arc::new(crate::tests::MemStorage::default()),
+            None,
+            None,
+        );
+        runtime.set_session_signer(signer.clone());
+        let inner = runtime.inner.as_ref().unwrap();
+        // No invoker (deploy store) wired ⇒ the legacy persona is dropped (fail closed).
+        let got = resolve_admitted_sealed_principal(inner, p, Some(&legacy))
+            .await
+            .unwrap();
+        assert_eq!(got.persona(), None);
+        runtime.set_invoker(deploy.clone());
+        let got = resolve_admitted_sealed_principal(inner, p, Some(&legacy))
+            .await
+            .unwrap();
+        assert_eq!(got.persona(), None, "the project trusts two issuers");
+        let single_only = ProjectRef::new("solo");
+        let handler: boatramp_core::config::HandlerConfig =
+            serde_json::from_value(serde_json::json!({
+                "route": "/x", "component": "c.wasm",
+                "token_claims": { "issuer": "https://a.example", "jwks_env": "J",
+                                  "token_persona_claim": "role" },
+            }))
+            .unwrap();
+        let id = deploy
+            .put_manifest(&Manifest {
+                config: DeployConfig {
+                    handlers: vec![handler],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        deploy.activate(single_only, "web", &id).await.unwrap();
+        let got = resolve_admitted_sealed_principal(inner, single_only, Some(&legacy))
+            .await
+            .unwrap();
+        assert_eq!(
+            got.persona(),
+            Some("admin"),
+            "a single-issuer project keeps it"
+        );
+    }
+
+    /// The SITE-level verifier a site handler's / consumer's `present-token` falls back to
+    /// (`handlers.graphql.data.claims_from_token`) counts: when it is the project's ONLY multi-issuer
+    /// persona source, a legacy issuer-less persona is still dropped. And the verdict is cached per
+    /// project for [`PERSONA_SCAN_TTL`]: within it a store change is not re-read; after it, it is.
+    #[tokio::test]
+    async fn the_legacy_scan_sees_site_level_verifiers_and_is_cached() {
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::project::ProjectRef;
+        let deploy = DeployStore::new(
+            Arc::new(crate::tests::MemStorage::default()),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        let p = ProjectRef::new("acme");
+        let site_cfg = |claims: serde_json::Value| -> boatramp_core::config::SiteConfig {
+            serde_json::from_value(serde_json::json!({
+                "handlers": { "enabled": true,
+                              "graphql": { "data": { "claims_from_token": claims } } }
+            }))
+            .unwrap()
+        };
+        let single = serde_json::json!({
+            "issuer": "https://a.example", "jwks_env": "J", "token_persona_claim": "role" });
+        let multi = serde_json::json!({
+            "issuer_trust": { "allow": ["https://a.example", "https://b.example"] },
+            "jwks": { "template": "{iss}/keys" },
+            "token_persona_claim": "role", "persona_issuer": "https://a.example" });
+        // A site with NO deploy — only its stored config — is still scanned.
+        deploy
+            .set_site_config(p, "web", &site_cfg(single))
+            .await
+            .unwrap();
+        assert!(project_personas_single_issuer(&deploy, p).await);
+        deploy
+            .set_site_config(p, "partner", &site_cfg(multi))
+            .await
+            .unwrap();
+        assert!(
+            !project_personas_single_issuer(&deploy, p).await,
+            "a multi-issuer site-level verifier makes the project multi"
+        );
+
+        let cache = PersonaScanCache::default();
+        let t0 = std::time::Instant::now();
+        assert!(!cache.verdict_at(&deploy, p, t0).await);
+        // Make the project single again: within the TTL the cached verdict is served (no re-scan)…
+        deploy
+            .set_site_config(
+                p,
+                "partner",
+                &site_cfg(serde_json::json!({
+                "issuer": "https://a.example", "jwks_env": "J" })),
+            )
+            .await
+            .unwrap();
+        assert!(project_personas_single_issuer(&deploy, p).await);
+        assert!(
+            !cache
+                .verdict_at(&deploy, p, t0 + PERSONA_SCAN_TTL / 2)
+                .await,
+            "a cache hit does not read the store"
+        );
+        // …and once it expires the store is read again.
+        assert!(cache.verdict_at(&deploy, p, t0 + PERSONA_SCAN_TTL).await);
+    }
+
     #[tokio::test]
     async fn resolve_sealed_principal_is_fail_closed_on_every_bad_seal() {
         let signer = LocalSigner::generate(TokenAlg::Es256);
@@ -4292,6 +4710,41 @@ mod persona_seal_gate {
             .expect("a valid seal resolves the principal");
         assert_eq!(p.tenant(), Some("acme"));
         assert_eq!(p.persona(), Some("Integration"));
+        assert_eq!(p.issuer(), None, "a seal naming no issuer surfaces none");
+        // Issuer-bound personas, two issuers: A (the bound persona issuer) resolves its persona as
+        // `single`; B — equally trusted for its tenant — resolves NO persona and `multi`, so no
+        // reader (`current-principal()`, a subgraph's `role(…)` field via the same seal) gets an
+        // A-scoped role.
+        use boatramp_core::cose::{IssuerTrustMode, SealedIssuer, mint_context_from_issuer};
+        let a = SealedIssuer {
+            issuer: "https://a.example".into(),
+            trust: IssuerTrustMode::Single,
+        };
+        let from_a = mint_context_from_issuer("acme", Some("admin"), Some(&a), 300, now(), &signer)
+            .await
+            .unwrap();
+        let p = resolve_sealed_principal(Some(&from_a), Some(&anchor)).unwrap();
+        assert_eq!(p.persona(), Some("admin"));
+        assert_eq!(
+            p.issuer().map(|i| (i.issuer.as_str(), i.trust)),
+            Some((
+                "https://a.example",
+                boatramp_handlers::PrincipalIssuerTrust::Single
+            ))
+        );
+        let b = SealedIssuer {
+            issuer: "https://b.example".into(),
+            trust: IssuerTrustMode::Multi,
+        };
+        let from_b = mint_context_from_issuer("acme", None, Some(&b), 300, now(), &signer)
+            .await
+            .unwrap();
+        let p = resolve_sealed_principal(Some(&from_b), Some(&anchor)).unwrap();
+        assert_eq!(p.persona(), None);
+        assert_eq!(
+            p.issuer().map(|i| i.trust),
+            Some(boatramp_handlers::PrincipalIssuerTrust::Multi)
+        );
         // Fail-closed #1 — ABSENT envelope (a producer that never presented a token).
         assert!(resolve_sealed_principal(None, Some(&anchor)).is_none());
         // Fail-closed #2 — NO fleet anchor wired ⇒ nothing can verify.

@@ -66,13 +66,36 @@ pub enum SealedPrincipal {
         tenant: String,
         /// The caller's host-verified persona/role, or `None` when none was sealed / usable.
         persona: Option<String>,
+        /// The verified issuer the seal came from, or `None` when it names none.
+        issuer: Option<PrincipalIssuer>,
     },
     /// A SYSTEM principal (a cron-system-principal request): a platform/super-admin with NO tenant —
     /// there is structurally no tenant to read, so a consumer that needs one must handle this arm.
     System {
         /// The caller's host-verified persona/role, or `None`.
         persona: Option<String>,
+        /// The verified issuer the seal came from, or `None` when it names none.
+        issuer: Option<PrincipalIssuer>,
     },
+}
+
+/// Whether a sealed principal's issuer is the ONE issuer its roles may come from (issuer-bound
+/// personas): `Single` under single-issuer trust or for the operator-bound `persona_issuer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalIssuerTrust {
+    /// Roles from this issuer are unambiguous.
+    Single,
+    /// Several trusted issuers could mint the same role.
+    Multi,
+}
+
+/// The verified issuer a sealed principal came from (sealed into the durable envelope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalIssuer {
+    /// The presented bearer's verified `iss`.
+    pub issuer: String,
+    /// Whether roles from it are unambiguous.
+    pub trust: PrincipalIssuerTrust,
 }
 
 impl SealedPrincipal {
@@ -86,7 +109,28 @@ impl SealedPrincipal {
     /// The host-verified persona/role (either class), or `None`.
     pub fn persona(&self) -> Option<&str> {
         match self {
-            Self::Tenant { persona, .. } | Self::System { persona } => persona.as_deref(),
+            Self::Tenant { persona, .. } | Self::System { persona, .. } => persona.as_deref(),
+        }
+    }
+    /// The verified issuer the seal came from, or `None`.
+    pub fn issuer(&self) -> Option<&PrincipalIssuer> {
+        match self {
+            Self::Tenant { issuer, .. } | Self::System { issuer, .. } => issuer.as_ref(),
+        }
+    }
+    /// The same principal with its persona removed (a role it may not carry).
+    #[must_use]
+    pub fn without_persona(self) -> Self {
+        match self {
+            Self::Tenant { tenant, issuer, .. } => Self::Tenant {
+                tenant,
+                persona: None,
+                issuer,
+            },
+            Self::System { issuer, .. } => Self::System {
+                persona: None,
+                issuer,
+            },
         }
     }
     /// Whether this is the system (no-tenant) class.
@@ -157,7 +201,9 @@ impl tenancy_iface::Host for TenancyHost<'_> {
     /// supply it. Synchronous — a pure read of the per-invocation binding.
     async fn current_principal(&mut self) -> Option<tenancy_iface::SealedPrincipal> {
         match self.sealed_principal? {
-            SealedPrincipal::Tenant { tenant, persona } => Some(tenancy_iface::SealedPrincipal {
+            SealedPrincipal::Tenant {
+                tenant, persona, ..
+            } => Some(tenancy_iface::SealedPrincipal {
                 tenant: tenant.clone(),
                 persona: persona.clone(),
             }),
@@ -242,6 +288,7 @@ mod tests {
         let sealed = SealedPrincipal::Tenant {
             tenant: "acme".into(),
             persona: Some("Integration".into()),
+            issuer: None,
         };
         let mut host = TenancyHost::new(None, Some(&sealed));
         let p = host
@@ -256,6 +303,7 @@ mod tests {
         let tenant_only = SealedPrincipal::Tenant {
             tenant: "acme".into(),
             persona: None,
+            issuer: None,
         };
         let mut host = TenancyHost::new(None, Some(&tenant_only));
         let p = host
@@ -270,6 +318,10 @@ mod tests {
         // fail-closed `authenticate_sealed` default. The system CLASS is enforced host-side.
         let system = SealedPrincipal::System {
             persona: Some("super_admin".into()),
+            issuer: Some(PrincipalIssuer {
+                issuer: "https://a.example".into(),
+                trust: PrincipalIssuerTrust::Single,
+            }),
         };
         let mut host = TenancyHost::new(None, Some(&system));
         assert!(
