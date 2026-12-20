@@ -1812,10 +1812,15 @@ jobs:
       # (2026-12-04) that the bare, unfiltered run already executes all 5 of those named
       # tests; --nocapture is required to see their markers (cargo captures a passing
       # test's stdout by default).
+      # Per-JOB cargo dirs under the runner's own temp dir: the fixed, world-predictable
+      # /tmp/boatramp-cargo-cluster-raft was shared by every run on the runner (and any workflow
+      # mirroring this recipe), so an interrupted or concurrent run could leave a half-extracted
+      # registry crate behind (run 50511772229 died on `heck-0.5.0: no targets specified in the
+      # manifest` before compiling anything). Removed afterwards below.
       - name: "test-cluster: raft+http core suite (incl. cluster_purge, DLQ-matrix, B10-multinode)"
         env:
-          CARGO_TARGET_DIR: /tmp/boatramp-cargo-cluster-raft/target
-          CARGO_HOME: /tmp/boatramp-cargo-cluster-raft/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/boatramp-cargo-cluster-raft/target
+          CARGO_HOME: ${{ runner.temp }}/boatramp-cargo-cluster-raft/cargo-home
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
@@ -1855,6 +1860,9 @@ jobs:
           grep -qF 'ASYNC-SHARD MULTINODE NODE-LOSS OK' "$log" \
             || { echo "::error::cluster-raft-suite never reached its marker: ASYNC-SHARD MULTINODE NODE-LOSS OK" >&2; exit 1; }
           echo "cluster-raft-suite: GREEN"
+      - name: Clean the per-job cluster-raft cargo dirs
+        if: always()
+        run: rm -rf "${{ runner.temp }}/boatramp-cargo-cluster-raft" 2>/dev/null || true
 
       # #499 deploy-does-not-stall-healthz -- genuinely timing-sensitive (asserts a < 2s
       # healthz bound under a real compile batch on a 1-worker runtime) but NOT YET its
