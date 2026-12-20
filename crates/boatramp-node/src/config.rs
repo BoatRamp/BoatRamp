@@ -65,6 +65,74 @@ pub fn resolve_format(path: &Path, override_: Option<ConfigFormat>) -> ConfigFor
     }
 }
 
+pub use crate::config_strict::UnknownKey;
+
+/// The [`ConfigError::UnknownKeys`] message: one line per unknown key.
+fn unknown_keys_message(keys: &[UnknownKey], other: Option<&ConfigError>) -> String {
+    let mut out = match keys {
+        [one] => one.to_string(),
+        many => {
+            let mut s = format!("{} unknown keys:", many.len());
+            for k in many {
+                s.push_str("\n  - ");
+                s.push_str(&k.to_string());
+            }
+            s
+        }
+    };
+    if let Some(other) = other {
+        out.push_str(&format!("\nalso: {other}"));
+    }
+    out
+}
+
+impl ConfigError {
+    /// Every unknown key this error reports (empty for any other error), looking through the
+    /// [`File`](Self::File) wrapper.
+    #[must_use]
+    pub fn unknown_keys(&self) -> &[UnknownKey] {
+        match self {
+            Self::File { source, .. } => source.unknown_keys(),
+            Self::UnknownKeys { keys, .. } => keys,
+            _ => &[],
+        }
+    }
+}
+
+/// Decode a `boatramp.cfg` document STRICTLY (v0.78.0): every key the schema does not know —
+/// in any section, at any depth, including the shared types the config embeds — is refused and
+/// reported (all of them) with its section, instead of being silently dropped.
+fn decode_server_config(text: &str, fmt: ConfigFormat) -> Result<ServerConfig, ConfigError> {
+    use crate::config_strict::StrictError;
+    match fmt {
+        ConfigFormat::Ron => {
+            crate::config_strict::decode_ron(text, &ron_options()).map_err(|e| match e {
+                StrictError::Other(e) => ConfigError::Ron(e),
+                StrictError::Unknown { keys, other } => ConfigError::UnknownKeys {
+                    keys,
+                    other: other.map(|e| Box::new(ConfigError::Ron(e))),
+                },
+            })
+        }
+        ConfigFormat::Json => crate::config_strict::decode_json(text).map_err(|e| match e {
+            StrictError::Other(e) => ConfigError::Json(e),
+            StrictError::Unknown { keys, other } => ConfigError::UnknownKeys {
+                keys,
+                other: other.map(|e| Box::new(ConfigError::Json(e))),
+            },
+        }),
+    }
+}
+
+/// Test access to the strict decode alone (no post-decode validators).
+#[cfg(test)]
+pub(crate) fn decode_server_config_for_test(
+    text: &str,
+    fmt: ConfigFormat,
+) -> Result<ServerConfig, ConfigError> {
+    decode_server_config(text, fmt)
+}
+
 /// A failure loading or parsing a local config file (`project.cfg` / `boatramp.cfg`).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -83,6 +151,17 @@ pub enum ConfigError {
     /// structs makes a typo'd/unknown key a hard error here, not a silent drop.
     #[error("invalid JSON config: {0}")]
     Json(#[from] serde_json::Error),
+    /// The document names keys the `boatramp.cfg` schema does not know (v0.78.0: refused, never
+    /// silently ignored). Lists EVERY unknown key with the section it sits in; `other` carries a
+    /// further decode error found after them, if any.
+    #[error("{}", unknown_keys_message(keys, other.as_deref()))]
+    UnknownKeys {
+        /// Each unknown key, with its section and a did-you-mean when one is close.
+        keys: Vec<UnknownKey>,
+        /// A further, unrelated decode error (syntax, type) found once the unknown keys were set
+        /// aside.
+        other: Option<Box<Self>>,
+    },
     /// The `routing` section failed its compile-check.
     #[error("routing: {0}")]
     Routing(#[from] boatramp_core::ConfigError),
@@ -279,7 +358,7 @@ impl ProjectConfig {
 /// Server daemon configuration, loaded from `boatramp.cfg` (RON). Read by
 /// `boatramp serve`; flags/env override the `serve` values.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     /// Server defaults for `serve` (flag/env override these).
     pub serve: Option<ServeConfig>,
@@ -469,10 +548,7 @@ impl ServerConfig {
     /// a file-only config path — e.g. `boatramp cloudflare` rendering, or the
     /// operator-resources loader — is guarded even without going through `load`.
     pub fn parse_with_format(text: &str, fmt: ConfigFormat) -> Result<Self, ConfigError> {
-        let config: Self = match fmt {
-            ConfigFormat::Ron => ron_options().from_str(text)?,
-            ConfigFormat::Json => serde_json::from_str(text)?,
-        };
+        let config = decode_server_config(text, fmt)?;
         config.validate_sql_db_names()?;
         config.validate_blob_backend_projects()?;
         config.validate_listeners()?;
@@ -2109,6 +2185,7 @@ impl Default for ComputeConfig {
 /// feature is compiled in (`boatramp serve --mode cluster`).
 #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     /// Address to bind this node's Raft **peer mesh** on (the `/raft/*` +
     /// `/stream/*` endpoints) — distinct from the public `serve.addr`.
@@ -2174,7 +2251,7 @@ pub struct MeshConfig {
 /// when the `handlers` feature is compiled in.
 #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HandlersConfig {
     /// `handlers.bindings` — which backend serves each handler binding.
     pub bindings: BindingsConfig,
@@ -2451,7 +2528,7 @@ pub struct HandlersConfig {
 /// libsql backend, whose single-node-vs-cluster split is the only choice.
 #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BindingsConfig {
     /// `handlers.bindings.sql` — libsql settings. Absent ⇒ single-node,
     /// per-site embedded files under `<data-dir>/handlers-sql`.
@@ -2465,7 +2542,7 @@ pub struct BindingsConfig {
 /// everything else stays identical.
 #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SqlBindingConfig {
     /// Single-node: root directory for the per-site embedded database files
     /// (default `<data-dir>/handlers-sql`). Ignored when `url` is set.
@@ -3099,7 +3176,7 @@ impl AuthSignerConfig {
 
 /// `serve` section — server defaults, overridden by flags/env.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServeConfig {
     /// Bind address (e.g. `0.0.0.0:8080`).
     pub addr: Option<SocketAddr>,
@@ -4552,6 +4629,7 @@ pub struct SqlKvConfig {
 /// credential the mint brokers when the node's blob backend is a cloud object store). Only the fields
 /// for the active blob backend are consulted; a `None` here ⇒ the local S3 face mints.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct S3IngressCloud {
     /// **AWS**: the IAM role ARN the base credential assumes to broker the scoped session-policy
     /// credential (`sts:AssumeRole`, the default). Absent AND `aws_use_federation_token = true` ⇒
@@ -9031,6 +9109,41 @@ pub(crate) mod figment_resolve {
             assert!(
                 unhandled.is_empty(),
                 "overlay produced nothing for these serve vars: {unhandled:?}"
+            );
+        }
+
+        /// v0.78.0 strict config: the env and flag layers are unaffected (they only ever emit
+        /// schema keys, now also checked by the `deny_unknown_fields` sections at extract), while
+        /// an unknown key in the FILE fails the whole load with its section, even when env would
+        /// have set the same section. An unknown `BOATRAMP_*` variable is not a config key and is
+        /// still ignored.
+        #[test]
+        fn strict_file_keys_and_env_overrides() {
+            let path = std::env::temp_dir().join(format!(
+                "brtest-strict-{}-{:?}.cfg",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let env = map(&[
+                ("BOATRAMP_HANDLERS_SERVE_CONCURRENCY", "7"),
+                ("BOATRAMP_S3_BUCKET", "from-env"),
+                ("BOATRAMP_NOT_A_REAL_KNOB", "x"),
+            ]);
+            std::fs::write(&path, r#"( serve: ( s3_region: "r" ), handlers: () )"#).unwrap();
+            let cfg = load_with_figment(&path, None, &env, Dict::new()).expect("known keys load");
+            assert_eq!(cfg.handlers.as_ref().unwrap().serve_concurrency, Some(7));
+            let serve = cfg.serve.unwrap();
+            assert_eq!(serve.s3_bucket.as_deref(), Some("from-env"));
+            assert_eq!(serve.s3_region.as_deref(), Some("r"));
+
+            std::fs::write(&path, r#"( serve: ( s3_regin: "r" ), handlers: () )"#).unwrap();
+            let err = load_with_figment(&path, None, &env, Dict::new()).expect_err("typo refused");
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(err.unknown_keys().len(), 1, "{err}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(r#"unknown key "s3_regin" in [serve] (did you mean "s3_region"?)"#),
+                "{msg}"
             );
         }
 

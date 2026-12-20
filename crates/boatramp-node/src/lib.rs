@@ -55,6 +55,7 @@ pub mod compute;
 /// replica's snapshot artifact to/from the project's own blob backend under a project-scoped key.
 pub mod compute_snapshot_store;
 pub mod config;
+mod config_strict;
 /// Serve-time guards for the dedicated control-surface listener (`[serve.control_listen]`): the
 /// unauthenticated-bind guard applied where the control surface actually lives (H1) and the
 /// wildcard-aware listener-collision check against the resolved addresses (L5).

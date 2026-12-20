@@ -78,6 +78,12 @@ serde = { workspace = true, features = ["derive"] }
 # (JSON, matching DeployStore's KV value encoding). Only used under the sql features,
 # but a tiny dep so it stays unconditional (as with getrandom below).
 serde_json.workspace = true
+# Strict boatramp.cfg loading (`config::strict`): every unknown key is refused with its path
+# (serde_ignored catches keys a lenient struct anywhere in the tree would drop; serde_path_to_error
+# locates a `deny_unknown_fields` refusal), with a did-you-mean from strsim.
+serde_ignored.workspace = true
+serde_path_to_error.workspace = true
+strsim.workspace = true
 thiserror.workspace = true
 # Naming the detached reconcile `JoinHandle`s that `assemble` returns; `sync` adds the
 # bounded mpsc/oneshot channels the project-export streaming bridge uses to talk between
