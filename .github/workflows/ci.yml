@@ -257,7 +257,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdk-examples
         run: |
-          for ex in sql-counter sql-named orders; do
+          for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn; do
             ( cd "examples/handlers/$ex" \
               && cargo build --locked --release --target wasm32-wasip2 \
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )

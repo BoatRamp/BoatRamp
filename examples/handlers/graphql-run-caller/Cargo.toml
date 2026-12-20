@@ -1,20 +1,25 @@
-# Example WebAssembly handler guest: a wasi:http handler that runs a GraphQL operation
-# against the project's composed supergraph through the boatramp `graphql` capability,
-# returning the response. Exercises the engine's graphql host binding end to end. Built to a
-# component with `cargo build --release --target wasm32-wasip2`; consumed as a fixture by the
-# boatramp-handlers engine tests. Excluded from the workspace (targets wasm).
+# Example handler guest, written on the boatramp SDK (`boatramp-sdk`): an `#[http]` handler that runs a
+# GraphQL operation against the project's composed supergraph through the `graphql` module
+# (`boatramp:handlers/graphql`), forwarding its own Authorization. Built with
+# `boatramp function build`; consumed as a fixture by the boatramp-handlers engine tests. Excluded
+# from the workspace (targets wasm).
 [package]
 name = "boatramp-example-graphql-run-caller"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0.46"
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
 
 [profile.release]
 opt-level = "s"
 strip = true
+lto = true

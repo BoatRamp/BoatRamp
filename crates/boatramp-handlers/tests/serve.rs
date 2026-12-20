@@ -24,18 +24,18 @@ const HTTP_200: &[u8] = include_bytes!("fixtures/http-200.wasm");
 /// A `wasi:http` + `wasi:keyvalue` guest: increments a per-site "hits" counter
 /// and returns it. See `examples/handlers/kv-counter`. Regenerate with:
 /// ```sh
-/// (cd examples/handlers/kv-counter && cargo build --release --target wasm32-wasip2)
-/// cp examples/handlers/kv-counter/target/wasm32-wasip2/release/boatramp_example_kv_counter.wasm \
-///    crates/boatramp-handlers/tests/fixtures/kv-counter.wasm
+/// boatramp function build --dir examples/handlers/kv-counter   # (written on boatramp-sdk)
+/// # then copy the built component to crates/boatramp-handlers/tests/fixtures/kv-counter.wasm,
+/// # or rebuild every fixture: `just build-fixtures`
 /// ```
 const KV_COUNTER: &[u8] = include_bytes!("fixtures/kv-counter.wasm");
 /// A `wasi:http` guest that calls a sibling function through the boatramp
 /// `invoke` capability and echoes the callee's response. See
 /// `examples/handlers/invoke-caller`. Regenerate with:
 /// ```sh
-/// (cd examples/handlers/invoke-caller && cargo build --release --target wasm32-wasip2)
-/// cp examples/handlers/invoke-caller/target/wasm32-wasip2/release/boatramp_example_invoke_caller.wasm \
-///    crates/boatramp-handlers/tests/fixtures/invoke-caller.wasm
+/// boatramp function build --dir examples/handlers/invoke-caller   # (written on boatramp-sdk)
+/// # then copy the built component to crates/boatramp-handlers/tests/fixtures/invoke-caller.wasm,
+/// # or rebuild every fixture: `just build-fixtures`
 /// ```
 #[cfg(feature = "invoke")]
 const INVOKE_CALLER: &[u8] = include_bytes!("fixtures/invoke-caller.wasm");
@@ -43,9 +43,9 @@ const INVOKE_CALLER: &[u8] = include_bytes!("fixtures/invoke-caller.wasm");
 /// boatramp `graphql` capability and returns the response. See `examples/handlers/graphql-run-caller`.
 /// Regenerate with:
 /// ```sh
-/// (cd examples/handlers/graphql-run-caller && cargo build --release --target wasm32-wasip2)
-/// cp examples/handlers/graphql-run-caller/target/wasm32-wasip2/release/boatramp_example_graphql_run_caller.wasm \
-///    crates/boatramp-handlers/tests/fixtures/graphql-run-caller.wasm
+/// boatramp function build --dir examples/handlers/graphql-run-caller   # (written on boatramp-sdk)
+/// # then copy the built component to crates/boatramp-handlers/tests/fixtures/graphql-run-caller.wasm,
+/// # or rebuild every fixture: `just build-fixtures`
 /// ```
 #[cfg(feature = "graphql")]
 const GRAPHQL_RUN_CALLER: &[u8] = include_bytes!("fixtures/graphql-run-caller.wasm");
@@ -900,13 +900,13 @@ async fn invalid_component_is_a_compile_error() {
     assert!(matches!(err, HandlerError::Compile(_)), "{err}");
 }
 
-/// A boatramp messaging consumer guest: exports `handle`, counts deliveries in
-/// wasi:keyvalue, fails on a `fail` payload. See `examples/handlers/event-consumer`.
-/// Regenerate with:
+/// A boatramp messaging consumer guest (a `#[consumer]` on boatramp-sdk): exports ONLY the
+/// messaging-handler `handle`, counts deliveries in wasi:keyvalue, fails on a `fail` payload. See
+/// `examples/handlers/event-consumer`. Regenerate with:
 /// ```sh
-/// (cd examples/handlers/event-consumer && cargo build --release --target wasm32-wasip2)
-/// cp examples/handlers/event-consumer/target/wasm32-wasip2/release/boatramp_example_event_consumer.wasm \
-///    crates/boatramp-handlers/tests/fixtures/event-consumer.wasm
+/// boatramp function build --dir examples/handlers/event-consumer
+/// # then copy the built component to crates/boatramp-handlers/tests/fixtures/event-consumer.wasm,
+/// # or rebuild every fixture: `just build-fixtures`
 /// ```
 #[cfg(feature = "messaging")]
 const EVENT_CONSUMER: &[u8] = include_bytes!("fixtures/event-consumer.wasm");
