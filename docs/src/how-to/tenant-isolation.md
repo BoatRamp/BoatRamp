@@ -69,12 +69,12 @@ and when you federate several IdPs you want a per-issuer namespace (`sfdc:<orgId
 so keys never collide. The `token` source can optionally **derive** the key from the verified claim:
 
 ```ron
-# template-primary (recommended) — pull one path segment out of the SF `sub` URL, namespace it
+// template-primary (recommended) — pull one path segment out of the SF `sub` URL, namespace it
 sources: [(kind: "token", claim: "sub",
            extract: (syntax: "template", pattern: "https://login.salesforce.com/id/{tenant}/{_}"),
-           namespace: "sfdc")]            # ⇒ tenant key "sfdc:00D5f0000000abcEAA"
+           namespace: "sfdc")]            // ⇒ tenant key "sfdc:00D5f0000000abcEAA"
 
-# regex escape hatch — one named capture, for a tenant embedded in a non-path string
+// regex escape hatch — one named capture, for a tenant embedded in a non-path string
 sources: [(kind: "token", claim: "sub",
            extract: (syntax: "regex", pattern: "/id/(?<tenant>[0-9A-Za-z]+)/"),
            namespace: "sfdc")]

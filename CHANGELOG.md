@@ -23,6 +23,19 @@ rolling back.
 
 ### Breaking changes (behaviour)
 
+- **Tenancy config refuses unknown keys.** A handler route's or site's `tenancy` block (including
+  every `sources` entry) and the project tenancy schema (`PUT /api/tenancy`: table scopes and
+  public-subset terms) now refuse a key they do not know.
+  - **Upload:** a deployment, site config or schema with a stale or misspelled tenancy key is
+    rejected with `422` naming the key, and nothing is stored. Before, the key was silently
+    dropped. Some dropped keys weakened tenancy: a host that dropped `TenantSource::Token`'s
+    `namespace` or `extract` keyed tenants on the raw claim, so tenants from different identity
+    providers could share keys.
+  - **Stored values:** a stored site config, deployment or schema this build cannot decode (for
+    example, written by a newer version before a rollback) fails closed. The site is not served
+    (5xx), the admin reads error, and a handler's schema lookup denies all. The function view
+    (`GET /api/functions`) and the persisted-operation subset check now also error instead of
+    silently skipping an unreadable site config.
 - **`boatramp.cfg` refuses unknown keys.** A key the schema does not know, in any section and at
   any depth, now fails the load with its section and a did-you-mean (for example
   `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Most sections used
@@ -70,8 +83,12 @@ rolling back.
 - **`boatramp-cluster`:** `Forwarder::ensure_linearizable` now returns `LocalView`
   (`Linearized` | `NeedsBarrier`) instead of `()`. There is also a new provided method,
   `Forwarder::local_metrics`.
-- **`boatramp-types`:** `HandlerGraphqlTokenClaims` gains `persona_issuer`. The struct derives
-  `Default`, so `..Default::default()` literals keep compiling.
+- **`boatramp-types`:**
+  - `HandlerGraphqlTokenClaims` gains `persona_issuer`. The struct derives `Default`, so
+    `..Default::default()` literals keep compiling.
+  - `tenancy::{Tenancy, TenantSource, TableScope, TenancyClass, PublicTerm, PublicPredicate}`
+    refuse unknown fields, including an extra key beside a unit variant's tag. Their `Serialize` /
+    `Deserialize` are now hand-written impls over the derived code; the wire shape is unchanged.
 - **`boatramp-node`:**
   - `ServeConfig` gains `control_listen` and `s3_ingress_containers`, and `HandlersConfig` gains
     `serve_compile_concurrency`.

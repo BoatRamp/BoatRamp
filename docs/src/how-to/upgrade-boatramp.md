@@ -166,6 +166,13 @@ because 0.77 was already ignoring it. Repeat until the check prints `OK`.
 
 ### Requests and deploys that are now refused
 
+- **Tenancy blocks refuse unknown keys.** A handler route's or site's `tenancy` (including each
+  `sources` entry) and the project tenancy schema (`boatramp tenancy` / `PUT /api/tenancy`) now
+  reject a key they do not know. A deploy, site config or schema with a stale or misspelled tenancy
+  key fails with `422` naming the key, and nothing changes. Before 0.78 such a key was silently
+  dropped, so the tenancy you deployed could be weaker than the one you wrote. Run
+  `boatramp validate` on each `project.cfg` with the 0.78 binary, and fix the keys it names.
+
 - **Non-canonical handler paths get `400`.** A request to a handler route whose
   path has a `.` or `..` segment (including `%2e`) or a backslash is refused
   before any guest runs. Static files, redirects and rewrites still see the

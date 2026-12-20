@@ -1045,6 +1045,19 @@
             ];
           };
 
+          # test-tenancy-strict: tenancy config refuses unknown keys end to end — a deployment / site
+          # config / schema upload with an unknown tenancy key is a 422 that stores nothing, and an
+          # undecodable STORED value fails closed (`tests/tenancy_strict.rs`).
+          boatrampMuslTenancyStrict = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features handlers";
+            testFilter = "--test tenancy_strict -- --nocapture";
+            assertMarkers = [
+              "TENANCY STRICT (deployment upload) OK"
+              "TENANCY STRICT (site config + schema upload) OK"
+              "TENANCY STRICT (stored state fails closed) OK"
+            ];
+          };
+
           # test-cluster grab-bag → the s3/blob NAME-encoded `BOATRAMP_*_MUTATE_<x>=1` has-teeth gates
           # (ci.yml 4068-4316). All `--lib`, sandbox-safe; each marker-asserted + every mutation must go
           # RED (via the mutationsFull NAME-encoded form). Toolchain matches ci.yml: s3-ingress + blob-upload
@@ -2237,6 +2250,7 @@
             test-mut-blob-dim0 = boatrampMuslBlobDim0Gate;
             test-conformance-markers = boatrampMuslConformanceMarkers;
             test-requires-admission = boatrampMuslRequiresAdmission;
+            test-tenancy-strict = boatrampMuslTenancyStrict;
             # test-cluster grab-bag → the s3/blob NAME-encoded has-teeth gates (Batch 3b).
             test-mut-s3-ingress = boatrampMuslS3IngressGate;
             test-mut-blob-upload = boatrampMuslBlobUploadGate;

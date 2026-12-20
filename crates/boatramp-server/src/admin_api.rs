@@ -1028,9 +1028,13 @@ async fn check_op_in_site_subset(
 ) -> Result<(), Response> {
     let cfg = match deploy.get_site_config(project.as_ref(), site).await {
         Ok(Some(cfg)) => cfg,
-        // No such site yet, or a transient read error: the config PUT validates the subset itself —
-        // don't block a register-only call on it.
-        Ok(None) | Err(_) => return Ok(()),
+        // No such site yet: the config PUT validates the subset itself — don't block a
+        // register-only call on it.
+        Ok(None) => return Ok(()),
+        // A site config that exists but cannot be read (a backend fault, or a body this build
+        // cannot decode — e.g. written by a newer version before a rollback) FAILS CLOSED: the
+        // subset restriction it may carry is never skipped.
+        Err(err) => return Err(deploy_error_response(err)),
     };
     let Some(subset) = cfg
         .handlers

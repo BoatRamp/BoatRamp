@@ -1922,10 +1922,10 @@ jobs:
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
         run: df -h /nix/store
-      - name: "Build test-cluster's 15 crane sub-gate checks (conformance markers, requires admission, managed-db x2, async-shard-b10, s3/blob mutation gates, glibc leftovers) -- pinned OFF the isolated lane core(s)"
+      - name: "Build test-cluster's 16 crane sub-gate checks (conformance markers, requires admission, tenancy strict, managed-db x2, async-shard-b10, s3/blob mutation gates, glibc leftovers) -- pinned OFF the isolated lane core(s)"
         run: |
           set -eo pipefail
-          for check in test-conformance-markers test-requires-admission test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
+          for check in test-conformance-markers test-requires-admission test-tenancy-strict test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
             mkdir -p "$NIX_GCROOT_DIR" || true

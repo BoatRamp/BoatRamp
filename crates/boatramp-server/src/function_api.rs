@@ -43,11 +43,12 @@ pub(super) async fn list_functions(
         // The EFFECTIVE tenancy of a site-derived route is its own declared tenancy when present,
         // else the site-level fallback — mirroring the serve path's route-vs-site selection — so the
         // reported `on_unresolved` matches what gets bound. One extra store read per site.
-        let site_cfg = deploy
-            .get_site_config(project.as_ref(), &site)
-            .await
-            .ok()
-            .flatten();
+        // An unreadable site config is an error here too (never a silently weaker report that
+        // omits the site-level tenancy fallback).
+        let site_cfg = match deploy.get_site_config(project.as_ref(), &site).await {
+            Ok(c) => c,
+            Err(err) => return deploy_error_response(err),
+        };
         let site_tenancy = site_cfg
             .as_ref()
             .and_then(|c| c.handlers.as_ref())
