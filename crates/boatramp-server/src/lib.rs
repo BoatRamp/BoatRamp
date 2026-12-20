@@ -9509,8 +9509,18 @@ mod tests {
         let settled = poll_invocation_settled(&deploy, acme, "worker", "inv1").await;
         // The invocation settled Succeeded **in `acme`** …
         assert_eq!(settled.status, InvocationStatus::Succeeded);
-        // … metered in `acme` …
-        let metering = deploy.get_metering(acme, "worker").await.unwrap().unwrap();
+        // … metered in `acme` … The drain meters only AFTER its settle CAS wins (a stale outcome is
+        // never metered), so the metering write trails the observable `Succeeded` by a scheduling
+        // gap that widens under contention: poll for it (same hang-guard as the settle poll).
+        let mut metering = None;
+        for _ in 0..600 {
+            metering = deploy.get_metering(acme, "worker").await.unwrap();
+            if metering.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let metering = metering.expect("the settled invocation is metered in `acme`");
         assert_eq!(metering.invocations, 1);
         // … and nothing leaked into `default` (no record, no metering there).
         assert!(
