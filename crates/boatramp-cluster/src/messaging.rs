@@ -3112,6 +3112,161 @@ mod tests {
         }
     }
 
+    /// LOW-3: the networked follower path end to end — a 3-node cluster over the REAL HTTP mesh
+    /// (mutual-TLS `HttpForwarder`) with DURABLE `PersistentStateMachine`s. A no-groups publish from
+    /// a follower right after a group registered on the leader takes the replicated-barrier path
+    /// (the follower has no read-index RPC) and the group still receives it; a purge issued on the
+    /// follower converges to an empty topic on every node.
+    #[cfg(feature = "http")]
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn networked_follower_publish_and_purge_over_the_http_mesh() {
+        use crate::http::tests::{mesh_cluster, mesh_listener, serve_over_tls};
+        use crate::http::{HttpForwarder, HttpNetworkFactory, Peers, raft_router};
+        use crate::persist::{PersistentLogStore, PersistentStateMachine};
+        use boatramp_core::kv::{KvStore, MemoryKv};
+        use boatramp_core::messaging::StartPosition;
+
+        let (tls, clients) = mesh_cluster(3);
+        let mut listeners = Vec::new();
+        let mut peer_map = BTreeMap::new();
+        for id in 1..=3u64 {
+            let (listener, url) = mesh_listener();
+            peer_map.insert(id, url);
+            listeners.push((id, listener));
+        }
+        let peers = Peers::new(peer_map);
+        let config = Arc::new(
+            Config {
+                heartbeat_interval: 150,
+                election_timeout_min: 1500,
+                election_timeout_max: 3000,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+        );
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let bus = InProcessStreamBus::new();
+        let (mut rafts, mut mqs) = (BTreeMap::new(), BTreeMap::new());
+        for (id, listener) in listeners {
+            let store: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+            let sm = PersistentStateMachine::new(store.clone()).await.unwrap();
+            let raft = Raft::new(
+                id,
+                config.clone(),
+                HttpNetworkFactory::new(peers.clone(), clients[&id].clone()),
+                PersistentLogStore::new(store),
+                sm.clone(),
+            )
+            .await
+            .unwrap();
+            serve_over_tls(listener, raft_router(raft.clone()), &tls[&id]);
+            let forward = Arc::new(HttpForwarder::new(
+                raft.clone(),
+                peers.clone(),
+                clients[&id].clone(),
+            ));
+            mqs.insert(
+                id,
+                Arc::new(RaftMessaging::new(
+                    storage.clone(),
+                    forward,
+                    Arc::new(sm),
+                    id,
+                    bus.register(),
+                    Arc::new(bus.clone()),
+                )),
+            );
+            rafts.insert(id, raft);
+        }
+        let members: BTreeMap<NodeId, BasicNode> =
+            (1..=3u64).map(|id| (id, BasicNode::default())).collect();
+        rafts[&1].initialize(members).await.unwrap();
+        for raft in rafts.values() {
+            raft.wait(Some(Duration::from_secs(30)))
+                .metrics(|m| m.current_leader.is_some(), "leader known over HTTP")
+                .await
+                .unwrap();
+        }
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+
+        // Register on the leader, publish from the follower immediately (no convergence wait).
+        let t = "bus/http-race";
+        assert!(
+            mqs[&leader]
+                .claim_grouped(t, "g", StartPosition::Earliest, LEASE, 4, 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        mqs[&follower].publish(t, b"over-http").await.unwrap();
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while got.is_empty() && std::time::Instant::now() < deadline {
+            got = mqs[&leader]
+                .claim_grouped(t, "g", StartPosition::Earliest, LEASE, 4, 5)
+                .await
+                .unwrap();
+            if got.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(
+            got.iter().map(|m| m.payload.as_slice()).collect::<Vec<_>>(),
+            vec![b"over-http".as_slice()],
+            "the group receives a follower's publish over the HTTP mesh"
+        );
+        // A publish to a topic with NO groups must confirm that on the follower: exactly one
+        // networked round, and it is the replicated barrier (its key lands in the follower's
+        // DURABLE applied state).
+        let rounds = mqs[&follower].linearize_rounds.load(Ordering::SeqCst);
+        mqs[&follower].publish("bus/plain", b"wq").await.unwrap();
+        let ran = mqs[&follower].linearize_rounds.load(Ordering::SeqCst) - rounds;
+        assert_eq!(
+            ran, 1,
+            "one confirm round for a follower's no-groups publish"
+        );
+        let barrier_prefix = format!("{LINEARIZE_KEY_PREFIX}{follower}/");
+        assert!(
+            !mqs[&follower]
+                .state
+                .list_prefix(&barrier_prefix)
+                .await
+                .is_empty(),
+            "the follower confirmed through the replicated barrier"
+        );
+
+        // A purge issued on the follower is complete everywhere.
+        let p = "bus/http-purge";
+        for i in 0..5 {
+            mqs[&leader]
+                .publish(p, format!("x{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+        mqs[&follower].purge_topic(p).await.unwrap();
+        for (id, mq) in &mqs {
+            let mut empty = false;
+            for _ in 0..1500 {
+                if mq.backlog(p).await.unwrap() == 0 {
+                    empty = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                empty,
+                "node {id}: the follower-issued purge converged to an empty topic"
+            );
+        }
+        println!("NETWORKED FOLLOWER (HTTP mesh + durable state) PUBLISH + PURGE OK");
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
     async fn shutdown(rafts: BTreeMap<NodeId, Raft<TypeConfig>>) {
         for raft in rafts.into_values() {
             raft.shutdown().await.unwrap();
