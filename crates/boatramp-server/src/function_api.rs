@@ -150,21 +150,12 @@ pub(super) struct DeployFunctionQuery {
 
 /// Invoke `f` with the bytes of every `boatramp:function-manifest` custom section in a
 /// component — descending into its embedded core module(s), where the guest's `#[link_section]`
-/// manifest lives. Best-effort: a malformed component just yields nothing.
+/// manifest lives. Best-effort: a malformed component just yields nothing. (One parser for the
+/// in-memory and the streamed form: [`crate::manifest_scan`].)
 #[cfg(feature = "handlers")]
 fn scan_manifest_sections(bytes: &[u8], f: &mut impl FnMut(&[u8])) {
-    use wasmparser::{Parser, Payload};
-    for payload in Parser::new(0).parse_all(bytes) {
-        match payload {
-            Ok(Payload::CustomSection(reader)) if reader.name() == "boatramp:function-manifest" => {
-                f(reader.data());
-            }
-            Ok(Payload::ModuleSection {
-                unchecked_range, ..
-            }) => scan_manifest_sections(&bytes[unchecked_range], f),
-            Ok(_) => {}
-            Err(_) => return,
-        }
+    for section in crate::manifest_scan::manifest_sections(bytes) {
+        f(&section);
     }
 }
 
@@ -191,11 +182,18 @@ fn component_declares_subgraph(component: &[u8]) -> bool {
 /// path `route` is a **streaming** handler (`#[handler(stream)]` emits `"streaming": true` on that
 /// function's manifest line). Matches by the http trigger's path (the part after an optional
 /// `METHOD `), so a multi-route component reports per route. Returns `false` when no line matches
-/// or none declares streaming — including for a guest built before the flag existed.
-#[cfg(feature = "handlers")]
+/// or none declares streaming — including for a guest built before the flag existed. (The
+/// activation pre-check runs [`sections_declare_streaming_route`] over the streamed sections.)
+#[cfg(all(test, feature = "handlers"))]
 pub(crate) fn component_declares_streaming_route(component: &[u8], route: &str) -> bool {
+    sections_declare_streaming_route(&crate::manifest_scan::manifest_sections(component), route)
+}
+
+/// [`component_declares_streaming_route`] over already-extracted manifest sections.
+#[cfg(feature = "handlers")]
+pub(crate) fn sections_declare_streaming_route(sections: &[Vec<u8>], route: &str) -> bool {
     let mut declared = false;
-    scan_manifest_sections(component, &mut |data| {
+    for data in sections {
         for line in data.split(|&b| b == b'\n') {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
                 continue;
@@ -220,7 +218,7 @@ pub(crate) fn component_declares_streaming_route(component: &[u8], route: &str) 
                 }
             }
         }
-    });
+    }
     declared
 }
 
@@ -552,8 +550,16 @@ pub fn host_capability_features() -> Vec<&'static str> {
 /// by host build declares it here so the deploy can fail loud on a host that lacks it.
 #[cfg(feature = "handlers")]
 pub fn component_requires(component: &[u8]) -> Vec<String> {
+    let mut sections = Vec::new();
+    scan_manifest_sections(component, &mut |data| sections.push(data.to_vec()));
+    requires_of_sections(&sections)
+}
+
+/// The deduped `requires` tokens over a component's manifest sections (NDJSON lines).
+#[cfg(feature = "handlers")]
+pub(crate) fn requires_of_sections(sections: &[Vec<u8>]) -> Vec<String> {
     let mut reqs = Vec::new();
-    scan_manifest_sections(component, &mut |data| {
+    for data in sections {
         for line in data.split(|&b| b == b'\n') {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
                 && let Some(arr) = v.get("requires").and_then(serde_json::Value::as_array)
@@ -561,7 +567,7 @@ pub fn component_requires(component: &[u8]) -> Vec<String> {
                 reqs.extend(arr.iter().filter_map(|r| r.as_str().map(str::to_string)));
             }
         }
-    });
+    }
     reqs.sort();
     reqs.dedup();
     reqs
@@ -576,6 +582,140 @@ pub fn unmet_requires(component: &[u8]) -> Vec<String> {
         .into_iter()
         .filter(|r| !host.contains(&r.as_str()))
         .collect()
+}
+
+/// [`unmet_requires`] for the component blob `hash` in the store, **streamed**: only the
+/// manifest sections are kept in memory (bounded by [`crate::manifest_scan::MAX_MANIFEST_BYTES`]),
+/// never the whole blob. The one admission every activation path runs — a top-level function's
+/// deploy, rollback and alias, and a site deploy's activation and alias.
+#[cfg(feature = "handlers")]
+pub(crate) async fn blob_unmet_requires(
+    deploy: &DeployStore,
+    hash: &str,
+) -> Result<Vec<String>, crate::manifest_scan::ManifestScanError> {
+    let sections = crate::manifest_scan::blob_manifest_sections(deploy, hash).await?;
+    Ok(unmet_of_sections(&sections))
+}
+
+/// The `requires` tokens over `sections` that this host does not implement.
+#[cfg(feature = "handlers")]
+fn unmet_of_sections(sections: &[Vec<u8>]) -> Vec<String> {
+    let host = host_capability_features();
+    requires_of_sections(sections)
+        .into_iter()
+        .filter(|r| !host.contains(&r.as_str()))
+        .collect()
+}
+
+/// The `requires` admission of one component of a SITE deploy (`label` names the route or
+/// consumer): `Ok(manifest sections)` — streamed, bounded — when this host implements everything
+/// it requires (or the component is not in the deploy: the activation pre-check reports that),
+/// else the refusal reason.
+#[cfg(feature = "handlers")]
+pub(crate) async fn site_component_requires(
+    deploy: &DeployStore,
+    manifest: &boatramp_core::deploy::Manifest,
+    component: &str,
+    label: &str,
+) -> Result<Vec<Vec<u8>>, String> {
+    let Some(entry) = manifest.files.get(component) else {
+        return Ok(Vec::new());
+    };
+    let sections = crate::manifest_scan::blob_manifest_sections(deploy, &entry.hash)
+        .await
+        .map_err(|err| format!("{label}: {err}"))?;
+    let unmet = unmet_of_sections(&sections);
+    if unmet.is_empty() {
+        Ok(sections)
+    } else {
+        Err(format!(
+            "{label} requires capabilities this host does not implement: {}. Upgrade boatramp or \
+             enable those features — see `boatramp capabilities`.",
+            unmet.join(", ")
+        ))
+    }
+}
+
+/// [`site_component_requires`] over every route handler and consumer of a site deploy — the
+/// admission a site ALIAS runs (an alias serves its deploy's handlers, so it must not point at
+/// components this host cannot run, exactly like activation).
+#[cfg(feature = "handlers")]
+pub(crate) async fn site_manifest_requires(
+    deploy: &DeployStore,
+    manifest: &boatramp_core::deploy::Manifest,
+) -> Result<(), String> {
+    for handler in &manifest.config.handlers {
+        let label = format!("route {:?} [{}]", handler.route, handler.methods.join(","));
+        site_component_requires(deploy, manifest, &handler.component, &label).await?;
+    }
+    for consumer in &manifest.config.consumers {
+        let label = format!("consumer {:?}", consumer.topic);
+        site_component_requires(deploy, manifest, &consumer.component, &label).await?;
+    }
+    Ok(())
+}
+
+/// The unmet `requires` tokens over every route handler and consumer of a site deploy, with no
+/// route / topic labels — what a refusal may tell a caller who does not own the deploy (manifests
+/// are content-addressed and global, so an alias can name another project's deploy id). `Err`
+/// when a component's manifest cannot be read.
+#[cfg(feature = "handlers")]
+pub(crate) async fn site_manifest_unmet_tokens(
+    deploy: &DeployStore,
+    manifest: &boatramp_core::deploy::Manifest,
+) -> Result<Vec<String>, crate::manifest_scan::ManifestScanError> {
+    let mut unmet = std::collections::BTreeSet::new();
+    let components = manifest
+        .config
+        .handlers
+        .iter()
+        .map(|h| &h.component)
+        .chain(manifest.config.consumers.iter().map(|c| &c.component));
+    for component in components {
+        if let Some(entry) = manifest.files.get(component) {
+            unmet.extend(blob_unmet_requires(deploy, &entry.hash).await?);
+        }
+    }
+    Ok(unmet.into_iter().collect())
+}
+
+/// The `requires` admission of a top-level function `version` (its component `hash`): `None` to
+/// proceed, or the refusal response — 422 naming the unmet tokens (or an unreadable manifest), the
+/// store's error otherwise. Only a wasm component carries a function-manifest; a microvm/container
+/// blob is not read for it.
+#[cfg(feature = "handlers")]
+async fn refuse_unmet_requires(
+    deploy: &DeployStore,
+    runtime: &boatramp_core::function::Runtime,
+    name: &str,
+    hash: &str,
+) -> Option<Response> {
+    use crate::manifest_scan::ManifestScanError;
+    if !matches!(runtime, boatramp_core::function::Runtime::Wasm) {
+        return None;
+    }
+    match blob_unmet_requires(deploy, hash).await {
+        Ok(unmet) if unmet.is_empty() => None,
+        Ok(unmet) => Some(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "function {name:?} requires capabilities this host does not implement: {}. \
+                     Upgrade boatramp or enable those features — see `boatramp capabilities`.\n",
+                    unmet.join(", ")
+                ),
+            )
+                .into_response(),
+        ),
+        Err(ManifestScanError::Store(err)) => Some(deploy_error_response(err)),
+        Err(err @ (ManifestScanError::TooLarge | ManifestScanError::TooDeep)) => Some(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("function {name:?}: {err}\n"),
+            )
+                .into_response(),
+        ),
+    }
 }
 
 /// Keep the project's GraphQL supergraph correct across a function deploy. The function is a
@@ -755,6 +895,18 @@ pub(super) async fn deploy_function(
                 .into_response();
         }
         Err(err) => return deploy_error_response(err),
+    }
+    // Fail loud at deploy if the component's function-manifest `requires` a capability feature this
+    // host build does not implement — the same admission a site route gets at activation
+    // (`unmet_requires`), now also on the top-level function lane, so a function that needs (say)
+    // `orm-subquery` is refused cleanly here instead of failing on its first query. Checked before
+    // the `?wait=false` branch so the async path is covered too. Only a wasm component carries a
+    // function-manifest; a microvm/container blob is not read for it.
+    #[cfg(feature = "handlers")]
+    if let Some(refused) =
+        refuse_unmet_requires(&deploy, &body.config.runtime, &name, &body.component).await
+    {
+        return refused;
     }
     let now = now_unix();
     // #1b: `?wait=false` accepts the deploy and validates it in the background, flipping `active`
@@ -1000,18 +1152,42 @@ pub(super) async fn rollback_function(
     Json(body): Json<RollbackBody>,
 ) -> Response {
     match deploy.get_function(project.as_ref(), &name).await {
-        Ok(Some(mut f)) => match f.rollback(&body.to) {
-            Ok(()) => {
-                if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
-                    return deploy_error_response(err);
-                }
-                Json(f).into_response()
+        Ok(Some(mut f)) => {
+            #[cfg(feature = "handlers")]
+            if let Some(refused) = refuse_version_requires(&deploy, &f, &body.to).await {
+                return refused;
             }
-            Err(msg) => (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
-        },
+            match f.rollback(&body.to) {
+                Ok(()) => {
+                    if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
+                        return deploy_error_response(err);
+                    }
+                    Json(f).into_response()
+                }
+                Err(msg) => (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
+            }
+        }
         Ok(None) => (StatusCode::NOT_FOUND, format!("no function {name:?}\n")).into_response(),
         Err(err) => deploy_error_response(err),
     }
+}
+
+/// Re-run the deploy's `requires` admission on the version a rollback / alias is about to make
+/// reachable. It was admitted when deployed — but possibly by a different host build (one with a
+/// capability feature this one lacks), so pointing traffic back at it must be refused here, not
+/// fail at its first use. `None` (proceed) for an unknown version: the operation itself reports it.
+#[cfg(feature = "handlers")]
+async fn refuse_version_requires(
+    deploy: &DeployStore,
+    f: &boatramp_core::function::Function,
+    version: &str,
+) -> Option<Response> {
+    let hash = f
+        .versions
+        .iter()
+        .find(|v| v.id == version)
+        .map(|v| v.component.as_str())?;
+    refuse_unmet_requires(deploy, &f.config.runtime, &f.name, hash).await
 }
 
 /// Body of `PUT /api/functions/:name/aliases/:label`.
@@ -1028,15 +1204,21 @@ pub(super) async fn alias_function(
     Json(body): Json<AliasBody>,
 ) -> Response {
     match deploy.get_function(project.as_ref(), &name).await {
-        Ok(Some(mut f)) => match f.set_alias(&label, &body.version) {
-            Ok(()) => {
-                if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
-                    return deploy_error_response(err);
-                }
-                Json(f).into_response()
+        Ok(Some(mut f)) => {
+            #[cfg(feature = "handlers")]
+            if let Some(refused) = refuse_version_requires(&deploy, &f, &body.version).await {
+                return refused;
             }
-            Err(msg) => (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
-        },
+            match f.set_alias(&label, &body.version) {
+                Ok(()) => {
+                    if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
+                        return deploy_error_response(err);
+                    }
+                    Json(f).into_response()
+                }
+                Err(msg) => (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
+            }
+        }
         Ok(None) => (StatusCode::NOT_FOUND, format!("no function {name:?}\n")).into_response(),
         Err(err) => deploy_error_response(err),
     }

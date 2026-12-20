@@ -206,6 +206,8 @@ pub(crate) use handler_dispatch::{
 #[cfg(all(feature = "handlers", test))]
 use handler_dispatch::{resolve_env, set_forwarded_headers};
 mod function_api;
+#[cfg(feature = "handlers")]
+mod manifest_scan;
 #[cfg(all(test, feature = "handlers"))]
 use function_api::{AliasBody, DeployFunctionQuery, FunctionUpsert, RollbackBody};
 /// Capability-surface types (`boatramp capabilities` / `/api/capabilities`). Ungated — a build
@@ -2644,14 +2646,25 @@ impl HandlerRuntime {
                          that isn't possible — move the work to the async lane"
                 );
             }
+            // ONE streamed, bounded read of the component's function-manifest serves both checks
+            // below — never the whole blob in memory (`crate::manifest_scan`).
+            //
+            // Fail loud at deploy if the guest's function-manifest `requires` a capability feature
+            // this host build does not implement — availability lives in metadata, not the linkable
+            // WIT (PLAN v2). A clear message beats an opaque runtime failure later.
+            let sections = crate::function_api::site_component_requires(
+                deploy,
+                manifest,
+                &handler.component,
+                &format!("route {:?} [{}]", handler.route, handler.methods.join(",")),
+            )
+            .await?;
             // A guest that self-declares a streaming handler (`#[handler(stream)]`) but whose
             // config doesn't mark the route `streaming` would run on the tight sync request lane
             // and be cut at the sync timeout — a silent footgun for a long-lived SSE/agent stream.
             // Warn (don't block) so the operator sets `streaming = true` for the dedicated lane.
             if !handler.streaming
-                && let Some(entry) = manifest.files.get(&handler.component)
-                && let Ok(bytes) = read_blob_bytes(deploy, &entry.hash).await
-                && crate::function_api::component_declares_streaming_route(&bytes, &handler.route)
+                && crate::function_api::sections_declare_streaming_route(&sections, &handler.route)
             {
                 let route = &handler.route;
                 tracing::warn!(
@@ -2661,24 +2674,6 @@ impl HandlerRuntime {
                                  streaming = true so it serves on the dedicated streaming lane (its \
                                  own concurrency budget + a much larger wall-clock)."
                 );
-            }
-            // Fail loud at deploy if the guest's function-manifest `requires` a capability feature
-            // this host build does not implement — availability lives in metadata, not the linkable
-            // WIT (PLAN v2). A clear message beats an opaque runtime failure later.
-            if let Some(entry) = manifest.files.get(&handler.component)
-                && let Ok(bytes) = read_blob_bytes(deploy, &entry.hash).await
-            {
-                let unmet = crate::function_api::unmet_requires(&bytes);
-                if !unmet.is_empty() {
-                    return Err(format!(
-                        "route {:?} [{}] requires capabilities this host does not implement: \
-                             {}. Upgrade boatramp or enable those features — see `boatramp \
-                             capabilities`.",
-                        handler.route,
-                        handler.methods.join(","),
-                        unmet.join(", ")
-                    ));
-                }
             }
             precheck_component(
                 deploy,
@@ -2696,6 +2691,15 @@ impl HandlerRuntime {
             .await?;
         }
         for consumer in &manifest.config.consumers {
+            // The same `requires` admission as a route: a consumer's component may need a
+            // capability feature this host build lacks.
+            crate::function_api::site_component_requires(
+                deploy,
+                manifest,
+                &consumer.component,
+                &format!("consumer {:?}", consumer.topic),
+            )
+            .await?;
             precheck_component(
                 deploy,
                 manifest,
@@ -4651,14 +4655,25 @@ mod tests {
         use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
 
         // A storage whose `head` (hence `has_blob`) is toggleable — enough to drive
-        // both the blob-present deploy path and the absent-blob 400.
+        // both the blob-present deploy path and the absent-blob 400. A present blob reads as
+        // empty (no function-manifest, so the deploy's `requires` admission has nothing to refuse).
         struct FakeStorage {
             present: bool,
         }
         #[async_trait::async_trait]
         impl Storage for FakeStorage {
-            async fn get(&self, _: &str) -> Result<GetObject, StorageError> {
-                Err(StorageError::NotFound(String::new()))
+            async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
+                if self.present {
+                    Ok(GetObject {
+                        meta: ObjectMeta {
+                            key: key.to_string(),
+                            ..Default::default()
+                        },
+                        body: Box::pin(futures::stream::empty()),
+                    })
+                } else {
+                    Err(StorageError::NotFound(key.to_string()))
+                }
             }
             async fn get_range(
                 &self,

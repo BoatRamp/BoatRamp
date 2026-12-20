@@ -6269,6 +6269,52 @@ pub(super) async fn set_alias(
     Path((site, name)): Path<(String, String)>,
     Json(request): Json<SetAliasRequest>,
 ) -> Response {
+    // An alias serves its deploy's handlers + consumers (previews, background aliases), so it gets
+    // activation's `requires` admission: never point one at a component needing a capability
+    // feature this host build lacks (it may have been built for a host that had it).
+    #[cfg(feature = "handlers")]
+    match deploy.get_manifest(&request.id).await {
+        Ok(Some(manifest)) => {
+            if let Err(reason) =
+                crate::function_api::site_manifest_requires(&deploy, &manifest).await
+            {
+                tracing::warn!(
+                    site,
+                    alias = name,
+                    reason,
+                    "alias refused by requires admission"
+                );
+                // Manifests are content-addressed and global: an alias may name ANOTHER project's
+                // deploy id. The detailed reason (route patterns, consumer topics) is for a deploy
+                // this site has run (its history, current or aliases); anyone else learns only the
+                // unmet capability tokens.
+                let message = if alias_target_owned(&deploy, project.as_ref(), &site, &request.id)
+                    .await
+                {
+                    reason
+                } else {
+                    match crate::function_api::site_manifest_unmet_tokens(&deploy, &manifest).await
+                    {
+                        Ok(unmet) if !unmet.is_empty() => format!(
+                            "deployment {} requires capabilities this host does not implement: \
+                             {}. Upgrade boatramp or enable those features — see `boatramp \
+                             capabilities`.",
+                            request.id,
+                            unmet.join(", ")
+                        ),
+                        _ => format!(
+                            "deployment {} cannot be aliased: its components' requires cannot be \
+                             admitted on this host",
+                            request.id
+                        ),
+                    }
+                };
+                return (StatusCode::UNPROCESSABLE_ENTITY, format!("{message}\n")).into_response();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return deploy_error_response(err),
+    }
     match deploy
         .set_alias(project.as_ref(), &site, &name, &request.id)
         .await
@@ -6276,6 +6322,37 @@ pub(super) async fn set_alias(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => deploy_error_response(err),
     }
+}
+
+/// Whether `id` is a deployment this site has run: its current deploy, one in its activation
+/// history, or one of its aliases. Store errors read as "not owned" (the refusal then says less).
+#[cfg(feature = "handlers")]
+async fn alias_target_owned(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    site: &str,
+    id: &str,
+) -> bool {
+    if deploy
+        .current_id(project, site)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|c| c == id)
+    {
+        return true;
+    }
+    if deploy
+        .history(project, site)
+        .await
+        .is_ok_and(|h| h.iter().any(|e| e.id == id))
+    {
+        return true;
+    }
+    deploy
+        .list_aliases(project, site)
+        .await
+        .is_ok_and(|a| a.values().any(|v| v == id))
 }
 
 /// List a site's named aliases (`name → deployment id`).
