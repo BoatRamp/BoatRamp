@@ -134,7 +134,10 @@ let
       let
         libc = if useGlibc then "glibc" else "musl";
       in
-      if scoped then "boatramp-${libc}-test-${builtins.hashString "sha1" cargoSelect}" else "boatramp-${libc}-${operation}";
+      if scoped then
+        "boatramp-${libc}-test-${builtins.hashString "sha1" cargoSelect}"
+      else
+        "boatramp-${libc}-${operation}";
     version = "0.1.0";
     # crane's own check phase is off; the op runs in `buildPhaseCargoCommand` below.
     doCheck = false;
@@ -264,7 +267,9 @@ let
                   exit 1
                 fi
                 grep -qF ${lib.escapeShellArg (e.marker or "")} ${logf} || {
-                  echo "HOLLOW GATE: positive mutation ${e.env}=${e.val} did not print its marker ${lib.escapeShellArg (e.marker or "")} — the structural claim is unproven" >&2
+                  echo "HOLLOW GATE: positive mutation ${e.env}=${e.val} did not print its marker ${
+                    lib.escapeShellArg (e.marker or "")
+                  } — the structural claim is unproven" >&2
                   exit 1
                 }
                 echo "positive mutation verified: ${e.env}=${e.val} flips behavior and prints its marker"
@@ -299,10 +304,16 @@ let
           --target ${target} \
           --workspace ${lib.optionalString libOnly "--lib"} ${excludePackages} \
           ${cargoFeatures} \
-          --no-fail-fast ${lib.optionalString (skipTests != "") "-- ${lib.concatMapStringsSep " " (t: "--skip ${t}") (lib.splitString " " skipTests)}"}
+          --no-fail-fast ${
+            lib.optionalString (skipTests != "")
+              "-- ${lib.concatMapStringsSep " " (t: "--skip ${t}") (lib.splitString " " skipTests)}"
+          }
       '';
   resultMarker =
-    if operation == "test" then "tests passed for ${target}" else "clippy clean for ${target} (${cargoFeatures})";
+    if operation == "test" then
+      "tests passed for ${target}"
+    else
+      "clippy clean for ${target} (${cargoFeatures})";
 in
 craneLib.mkCargoDerivation (
   commonArgs
