@@ -203,7 +203,10 @@ These structs derive `Default` but are not `#[non_exhaustive]`, so a struct lite
   - Deterministic failures are negative-cached for 5 seconds; transient ones are never cached.
   - The per-component gate maps are reaped, so they no longer grow with every deploy.
 - **CI:**
-  - The in-VM attic cache is a cache, not a dependency: it falls back to building from source.
+  - The in-VM attic cache is a cache, not a dependency. If the attic is down, the cache wiring
+    falls back to building from source instead of failing the job. Substituter `fallback` is set in
+    the pool VMs' system nix config, never appended per job.
+  - A failed pool job dumps host health so infrastructure faults can be diagnosed.
   - The cluster raft suite uses per-job cargo directories under `$RUNNER_TEMP`.
   - Every third-party action on the release path is pinned to a full commit SHA.
 
