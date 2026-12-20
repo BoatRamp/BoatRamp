@@ -184,34 +184,25 @@ impl FastServe {
             return false;
         }
         let path = request.uri().path();
-        let reserved = path == "/api"
-            || path.starts_with("/api/")
-            || path.starts_with("/_") // /_deploy /_sites /_webhooks (path-form; host-form previews still serve)
+        let reserved = path.starts_with("/_") // /_deploy /_sites /_webhooks (path-form; host-form previews still serve)
             || path.starts_with("/.well-known/")
             || path == "/healthz"
-            || path == "/readyz"
-            || path == "/mcp"
-            || path.starts_with("/mcp/");
+            || path == "/readyz";
         if reserved {
             return false;
         }
-        // The console owns a runtime-configured host+path — never serve it as site
-        // content. This is the *same* predicate the console middleware uses (host from the
-        // `Host` header only, exactly as it resolves it), so the two can't disagree.
-        #[cfg(feature = "console")]
-        {
-            let effective = self.daemon.effective();
-            let host = request
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(crate::strip_port)
-                .unwrap_or("");
-            if crate::console::would_intercept(&effective, host, path) {
-                return false;
-            }
-        }
-        true
+        // The control surface (`/api`, `/mcp`, and the console's runtime-configured host+path) is
+        // never served as site content — THE shared predicate the tombstone and the splice path use
+        // too (the console part is the console middleware's own, host from the `Host` header only),
+        // so none of them can disagree.
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(crate::strip_port)
+            .unwrap_or("");
+        let effective = self.daemon.effective();
+        !crate::control_surface::is_control_surface_path(Some(&effective), host, path)
     }
 
     /// Serve an already-[`eligible`](Self::eligible) `request` directly, applying the same
