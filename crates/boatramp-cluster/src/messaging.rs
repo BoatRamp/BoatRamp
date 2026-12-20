@@ -372,6 +372,14 @@ pub use boatramp_core::messaging::LINEARIZE_KEY_PREFIX;
 /// How long a linearize barrier may take to apply locally before the read fails (transient).
 const LINEARIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The overall deadline of ONE linearize round (read-index or barrier commit + local apply wait).
+/// The commit path itself has no overall deadline (the mesh forwarders retry the leader), and rounds
+/// run one after another, so a stuck round would otherwise block every later no-groups publish /
+/// purge on the node. It is the barrier's own apply budget ([`LINEARIZE_TIMEOUT`]) plus headroom for
+/// the commit; on expiry the round fails (the caller's publish errors — retryable), and the next
+/// caller starts a fresh round.
+const LINEARIZE_ROUND_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// The cluster [`Messaging`]: a durable log whose **index** is the Raft state
 /// machine and whose **payloads** live in a shared [`Storage`]. The single-writer
 /// coordinator is the Raft leader (claim/ack/nack/publish are proposals).
@@ -411,6 +419,8 @@ pub struct RaftMessaging {
     linearize_seq: AtomicU64,
     /// Linearize rounds actually run (read-index or barrier) — observability + the coalescing test.
     linearize_rounds: Arc<AtomicU64>,
+    /// The overall deadline of one linearize round ([`LINEARIZE_ROUND_TIMEOUT`]; shortened in tests).
+    linearize_round_timeout: Duration,
     /// This coordinator's barrier incarnation (distinguishes its barrier values from a previous
     /// process's under the same per-node key).
     linearize_incarnation: u64,
@@ -476,6 +486,7 @@ impl RaftMessaging {
             linearize: Arc::new(StdMutex::new(LinearizeSlots::default())),
             linearize_seq: AtomicU64::new(0),
             linearize_rounds: Arc::new(AtomicU64::new(0)),
+            linearize_round_timeout: LINEARIZE_ROUND_TIMEOUT,
             linearize_incarnation: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -803,12 +814,13 @@ impl RaftMessaging {
                 let g = self.linearize_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let running = slots.running.clone();
                 let slots_ref = self.linearize.clone();
-                let (forward, state, node, incarnation, rounds) = (
+                let (forward, state, node, incarnation, rounds, deadline) = (
                     self.forward.clone(),
                     self.state.clone(),
                     self.node_id,
                     self.linearize_incarnation,
                     self.linearize_rounds.clone(),
+                    self.linearize_round_timeout,
                 );
                 let f = async move {
                     // Start only after the barrier running when this one was queued has finished.
@@ -823,9 +835,18 @@ impl RaftMessaging {
                         }
                     }
                     rounds.fetch_add(1, Ordering::SeqCst);
-                    linearize_once(forward, state, node, incarnation, g)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match tokio::time::timeout(
+                        deadline,
+                        linearize_once(forward, state, node, incarnation, g),
+                    )
+                    .await
+                    {
+                        Ok(r) => r.map_err(|e| e.to_string()),
+                        Err(_) => Err(format!(
+                            "messaging backend error: could not establish a linearizable view: \
+                             the linearize round on node {node} did not finish within {deadline:?}"
+                        )),
+                    }
                 }
                 .boxed()
                 .shared();
@@ -3605,6 +3626,69 @@ mod tests {
             }
             Ok(WriteResponse::Kv)
         }
+    }
+
+    /// A forwarder whose linearize barrier commit STALLS (never returns) while `stalled` is set —
+    /// a networked leader that is unreachable for the barrier — and that reports a linearized local
+    /// view once un-stalled. Every other write commits.
+    #[derive(Default)]
+    struct StallingForwarder {
+        stalled: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl Forwarder for StallingForwarder {
+        async fn commit(&self, op: WriteOp) -> Result<WriteResponse, crate::raft::ForwardError> {
+            let barrier = matches!(&op, WriteOp::Batch(ops) if ops.iter().any(|o| matches!(o,
+                WriteOp::Put { key, .. } if key.starts_with(LINEARIZE_KEY_PREFIX))));
+            if barrier && self.stalled.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            Ok(WriteResponse::Kv)
+        }
+        async fn ensure_linearizable(
+            &self,
+        ) -> Result<crate::raft::LocalView, crate::raft::ForwardError> {
+            Ok(if self.stalled.load(Ordering::SeqCst) {
+                crate::raft::LocalView::NeedsBarrier
+            } else {
+                crate::raft::LocalView::Linearized
+            })
+        }
+    }
+
+    /// A stuck linearize round FAILS at its overall deadline instead of hanging: a no-groups publish
+    /// whose barrier commit never returns errors (retryable) within the round deadline, and once the
+    /// leader is reachable again the next publish runs a fresh round and succeeds. Mutation: drop
+    /// the round deadline ⇒ the first publish never returns (RED, bounded by the outer timeout).
+    #[tokio::test]
+    async fn a_stuck_linearize_round_fails_at_its_deadline() {
+        let forward = Arc::new(StallingForwarder::default());
+        forward.stalled.store(true, Ordering::SeqCst);
+        let bus = InProcessStreamBus::new();
+        let mut mq = RaftMessaging::new(
+            Arc::new(MemStorage::default()),
+            forward.clone(),
+            Arc::new(SeededState {
+                data: BTreeMap::new(),
+            }),
+            1,
+            bus.register(),
+            Arc::new(bus.clone()),
+        );
+        mq.linearize_round_timeout = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(Duration::from_secs(10), mq.publish("plain", b"x"))
+            .await
+            .expect("a stuck round must fail at its deadline, not hang");
+        let err = first.expect_err("the publish fails while the barrier is stuck");
+        assert!(err.to_string().contains("did not finish within"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        forward.stalled.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), mq.publish("plain", b"y"))
+            .await
+            .expect("a fresh round after the failed one")
+            .expect("the publish succeeds once the leader is reachable");
+        assert_eq!(mq.linearize_rounds.load(Ordering::SeqCst), 2);
     }
 
     /// An [`AppliedState`] seeded with a fixed key set — the read side a purge enumerates.
