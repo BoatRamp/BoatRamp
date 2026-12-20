@@ -1143,6 +1143,11 @@ struct StateMachineInner {
 pub struct StateMachineStore {
     inner: Arc<Mutex<StateMachineInner>>,
     snapshot_idx: Arc<AtomicU64>,
+    /// Test-only apply-lag injection (ms slept before each `apply` batch), so a test can hold one
+    /// replica's applied view behind the committed log DETERMINISTICALLY (replication + votes keep
+    /// flowing; only the state machine lags).
+    #[cfg(test)]
+    apply_delay_ms: Arc<AtomicU64>,
 }
 
 /// The cluster's locally-applied control-plane state, read by the serving path
@@ -1186,6 +1191,12 @@ pub trait ApplyObserver: Send + Sync {
 }
 
 impl StateMachineStore {
+    /// Test-only: sleep `ms` before applying each committed batch on THIS replica (0 = no lag).
+    #[cfg(test)]
+    pub(crate) fn set_apply_delay_ms(&self, ms: u64) {
+        self.apply_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
     /// Read an applied key from the local state (the serving-path read).
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.inner.lock().await.data.get(key).cloned()
@@ -1284,6 +1295,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + Send,
     {
+        #[cfg(test)]
+        {
+            let lag = self.apply_delay_ms.load(Ordering::SeqCst);
+            if lag > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(lag)).await;
+            }
+        }
         let mut inner = self.inner.lock().await;
         let mut responses = Vec::new();
         for entry in entries {
@@ -1598,14 +1616,66 @@ pub trait Forwarder: Send + Sync {
     /// Commit `op` on the leader and return its applied response.
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError>;
 
-    /// Block until THIS node's applied state reflects everything committed as of
-    /// the call, so a subsequent LOCAL enumeration (e.g. a purge / retention delete
-    /// set computed from `AppliedState`) is correct even on a follower that is
-    /// mid-replication. The default is a no-op — correct for single-node and for a
-    /// forwarder whose local view is already leader-authoritative; a multi-node
-    /// in-process forwarder overrides it with a leader-anchored read-index + local wait.
-    async fn ensure_linearizable(&self) -> Result<(), ForwardError> {
-        Ok(())
+    /// Try to make THIS node's applied state reflect everything committed as of the call, so a
+    /// subsequent LOCAL read (a purge / retention delete set, the publisher's "does this topic have
+    /// consumer groups" retain decision) is correct even on a follower that is mid-replication.
+    ///
+    /// Returns [`LocalView::Linearized`] once that holds, or [`LocalView::NeedsBarrier`] when this
+    /// forwarder cannot establish it locally (a follower behind a NETWORKED forwarder has no read-index
+    /// RPC to the leader) — the caller then commits a replicated barrier write through
+    /// [`commit`](Self::commit) and waits for it to apply locally, which is equally linearizable and
+    /// needs nothing a peer of any version lacks. The default is `Linearized` — correct for a
+    /// single-node forwarder and for one whose local view is already leader-authoritative.
+    async fn ensure_linearizable(&self) -> Result<LocalView, ForwardError> {
+        Ok(LocalView::Linearized)
+    }
+
+    /// A watch on THIS node's Raft metrics (it changes whenever the local apply advances), so a
+    /// caller waiting for a replicated write to apply locally is woken event-driven instead of
+    /// polling. `None` (the default) ⇒ the caller polls.
+    fn local_metrics(&self) -> Option<crate::raft::LocalMetricsRx> {
+        None
+    }
+}
+
+/// A watch on a node's Raft metrics (see [`Forwarder::local_metrics`]).
+pub type LocalMetricsRx = tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, BasicNode>>;
+
+/// The outcome of [`Forwarder::ensure_linearizable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalView {
+    /// This node's applied state now reflects everything committed before the call.
+    Linearized,
+    /// Not established locally: commit a replicated barrier and wait for it to apply here.
+    NeedsBarrier,
+}
+
+/// [`Forwarder::ensure_linearizable`] for a forwarder that reaches the leader over the network
+/// (HTTP / overlay mesh): on the LEADER, a local read-index (`Raft::ensure_linearizable` — a quorum
+/// heartbeat round confirming leadership) plus a wait for the local apply to reach it; on a
+/// follower (or a leader that just lost leadership), [`LocalView::NeedsBarrier`].
+pub(crate) async fn networked_ensure_linearizable(
+    raft: &openraft::Raft<TypeConfig>,
+) -> Result<LocalView, ForwardError> {
+    let (me, leader) = {
+        let m = raft.metrics();
+        let m = m.borrow();
+        (m.id, m.current_leader)
+    };
+    if leader != Some(me) {
+        return Ok(LocalView::NeedsBarrier);
+    }
+    match raft.ensure_linearizable().await {
+        Ok(read_log_id) => {
+            raft.wait(Some(std::time::Duration::from_secs(10)))
+                .applied_index_at_least(read_log_id.map(|l| l.index), "leader read-index catch-up")
+                .await
+                .map_err(|e| ForwardError::NotLinearizable(e.to_string()))?;
+            Ok(LocalView::Linearized)
+        }
+        // Leadership moved between the metrics read and the read-index: use the barrier.
+        Err(e) if e.forward_to_leader().is_some() => Ok(LocalView::NeedsBarrier),
+        Err(e) => Err(ForwardError::NotLinearizable(e.to_string())),
     }
 }
 
@@ -1628,19 +1698,31 @@ impl Forwarder for InProcessForwarder {
         propose_to_leader(&self.raft, &self.registry, op).await
     }
 
-    async fn ensure_linearizable(&self) -> Result<(), ForwardError> {
+    fn local_metrics(&self) -> Option<crate::raft::LocalMetricsRx> {
+        Some(self.raft.metrics())
+    }
+
+    async fn ensure_linearizable(&self) -> Result<LocalView, ForwardError> {
         // Anchor to the leader's quorum-confirmed read log-id, then block until THIS
         // node's state machine has applied up to it. On the leader this is a local
         // read-index; on a follower it waits out replication+apply instead of racing it,
         // so a read-then-propose op (purge / retention sweep) never enumerates an
         // incomplete delete set. The *propose* always forwarded to the leader; the *read*
         // did not — this closes that gap.
-        let leader_id = self
-            .raft
-            .metrics()
-            .borrow()
-            .current_leader
-            .ok_or(ForwardError::NoLeader)?;
+        // A node that does not know the leader YET (just booted / mid-election) waits for one, as
+        // the commit path does — an unknown leader is transient, never a reason to fail the read.
+        let known = self.raft.metrics().borrow().current_leader;
+        let leader_id = match known {
+            Some(id) => id,
+            None => self
+                .raft
+                .wait(Some(std::time::Duration::from_secs(10)))
+                .metrics(|m| m.current_leader.is_some(), "a known leader")
+                .await
+                .ok()
+                .and_then(|m| m.current_leader)
+                .ok_or(ForwardError::NoLeader)?,
+        };
         let leader = self
             .registry
             .get(leader_id)
@@ -1654,7 +1736,7 @@ impl Forwarder for InProcessForwarder {
             .applied_index_at_least(read_log_id.map(|l| l.index), "ensure_linearizable catch-up")
             .await
             .map_err(|e| ForwardError::NotLinearizable(e.to_string()))?;
-        Ok(())
+        Ok(LocalView::Linearized)
     }
 }
 
@@ -2261,6 +2343,47 @@ mod tests {
             .await
             .unwrap();
         (registry, rafts, sms)
+    }
+
+    /// The networked forwarders' local linearize step: on the LEADER a read-index that also waits
+    /// for the local apply to reach it (`Linearized` — a write committed before the call is
+    /// visible locally afterwards); on a follower `NeedsBarrier` (no read-index RPC to the
+    /// leader — the caller commits a replicated barrier instead).
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn networked_linearize_reads_index_on_the_leader_and_asks_followers_for_a_barrier() {
+        let (_registry, rafts, sms) = cluster(3).await;
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        for raft in rafts.values() {
+            raft.wait(Some(Duration::from_secs(30)))
+                .metrics(|m| m.current_leader == Some(leader), "leader known")
+                .await
+                .unwrap();
+        }
+        rafts[&leader]
+            .client_write(WriteOp::Put {
+                key: "k".into(),
+                value: b"v".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            networked_ensure_linearizable(&rafts[&leader])
+                .await
+                .unwrap(),
+            LocalView::Linearized
+        );
+        assert_eq!(sms[&leader].get("k").await.as_deref(), Some(&b"v"[..]));
+        for id in (1..=3u64).filter(|id| *id != leader) {
+            assert_eq!(
+                networked_ensure_linearizable(&rafts[&id]).await.unwrap(),
+                LocalView::NeedsBarrier,
+                "follower {id}"
+            );
+        }
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
     }
 
     /// **Dynamic membership** (beyond the static

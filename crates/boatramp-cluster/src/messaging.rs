@@ -37,8 +37,8 @@ use boatramp_core::{
     ByteStream, ChangeStream, DrainPair, GetObject, ListPage, ObjectMeta, PutMeta, Storage,
     StorageError,
 };
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 
 use crate::raft::{AppliedState, Forwarder, NodeId, WriteOp, WriteResponse};
 
@@ -275,6 +275,90 @@ impl Storage for LateStorage {
     }
 }
 
+/// One linearize barrier for [`RaftMessaging::ensure_caught_up`]: the forwarder's local read-index
+/// when it has one, else a replicated barrier write committed through the leader and awaited in THIS
+/// node's applied state.
+///
+/// The barrier writes its OWN key `mqlinearize/<node>/<incarnation>/<n>` (zero-padded `n`) and, in
+/// the same batch, deletes this node's older barrier keys it can see (so the set stays a handful of
+/// keys). Barriers may overlap and commit in either order, so the wait is satisfied by ANY key of
+/// this incarnation numbered `>= n` being applied: barrier `m >= n` started no earlier than `n`,
+/// i.e. after every caller `n` serves arrived, so everything committed before those arrivals precedes
+/// it in the log. A key of another incarnation (a restarted process) never satisfies the wait.
+async fn linearize_once(
+    forward: Arc<dyn Forwarder>,
+    state: Arc<dyn AppliedState>,
+    node_id: NodeId,
+    incarnation: u64,
+    n: u64,
+) -> Result<(), MessagingError> {
+    let view = forward
+        .ensure_linearizable()
+        .await
+        .map_err(|e| MessagingError::Backend(e.to_string()))?;
+    if view == crate::raft::LocalView::Linearized {
+        return Ok(());
+    }
+    let node_prefix = format!("{LINEARIZE_KEY_PREFIX}{node_id}/");
+    let mine = format!("{node_prefix}{incarnation}/");
+    let key = format!("{mine}{n:020}");
+    let mut ops: Vec<WriteOp> = state
+        .list_prefix(&node_prefix)
+        .await
+        .into_iter()
+        .filter(|k| !k.starts_with(&mine) || k.as_str() < key.as_str())
+        .map(|k| WriteOp::Delete { key: k })
+        .collect();
+    ops.push(WriteOp::Put {
+        key: key.clone(),
+        value: Vec::new(),
+    });
+    forward
+        .commit(WriteOp::Batch(ops))
+        .await
+        .map_err(|e| MessagingError::Backend(e.to_string()))?;
+    // The barrier is committed (and applied on the leader); wait for THIS replica's apply —
+    // woken by the local Raft metrics watch (it ticks on every local apply), so the wait ends
+    // as soon as the barrier lands instead of on a timer tick. The watch is marked seen BEFORE
+    // each check, so an apply between the check and the wait is never missed; the bounded wait
+    // is only a safety net.
+    let deadline = std::time::Instant::now() + LINEARIZE_TIMEOUT;
+    let mut metrics = forward.local_metrics();
+    loop {
+        if let Some(rx) = metrics.as_mut() {
+            rx.borrow_and_update();
+        }
+        if state
+            .list_prefix(&mine)
+            .await
+            .iter()
+            .any(|k| k.as_str() >= key.as_str())
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(MessagingError::Backend(format!(
+                "could not establish a linearizable view: the replicated barrier did not apply \
+                 on node {node_id} within {LINEARIZE_TIMEOUT:?}"
+            )));
+        }
+        match metrics.as_mut() {
+            Some(rx) => {
+                let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+            }
+            None => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+}
+
+/// Applied-state key prefix of the linearize barriers (`mqlinearize/<node>/<incarnation>/<n>`, a
+/// handful of keys per node — each barrier deletes the older ones it sees) — see
+/// `RaftMessaging::ensure_caught_up`.
+pub const LINEARIZE_KEY_PREFIX: &str = "mqlinearize/";
+
+/// How long a linearize barrier may take to apply locally before the read fails (transient).
+const LINEARIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The cluster [`Messaging`]: a durable log whose **index** is the Raft state
 /// machine and whose **payloads** live in a shared [`Storage`]. The single-writer
 /// coordinator is the Raft leader (claim/ack/nack/publish are proposals).
@@ -307,6 +391,22 @@ pub struct RaftMessaging {
     commit_queue: StdMutex<Vec<ClusterPublishJob>>,
     /// The group-commit gate (A2): the single propose turn (see [`commit_queue`](Self::commit_queue)).
     commit_gate: futures::lock::Mutex<()>,
+    /// The latest linearize barrier in flight ([`ensure_caught_up`](Self::ensure_caught_up)) and its
+    /// start sequence: a caller joins it iff it started after the caller arrived, else starts a new
+    /// one (barriers may overlap — a late arrival never waits for an older barrier to finish first).
+    #[allow(clippy::type_complexity)]
+    linearize_flight: StdMutex<
+        Option<(
+            u64,
+            futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>,
+        )>,
+    >,
+    /// Linearize barriers started / completed (monotonic) — the coalescing bookkeeping.
+    linearize_started: AtomicU64,
+    linearize_completed: Arc<AtomicU64>,
+    /// This coordinator's barrier incarnation (distinguishes its barrier values from a previous
+    /// process's under the same per-node key).
+    linearize_incarnation: u64,
     /// Per-node per-topic publish **token bucket** (Feature B `max_rate_per_sec`, best-effort): the
     /// live `(tokens, last_refill_ms)` per rate-capped topic. Per-node by design (a cluster-wide exact
     /// rate would need a replicated counter on the hot path). Only touched by rate-capped topics.
@@ -366,6 +466,13 @@ impl RaftMessaging {
             rate_buckets: StdMutex::new(std::collections::HashMap::new()),
             wake: messaging::Wake::new(),
             last_rebuild_ms: AtomicU64::new(0),
+            linearize_flight: StdMutex::new(None),
+            linearize_started: AtomicU64::new(0),
+            linearize_completed: Arc::new(AtomicU64::new(0)),
+            linearize_incarnation: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
         }
     }
 
@@ -574,7 +681,16 @@ impl RaftMessaging {
         priority: u8,
     ) -> Result<(String, WriteOp), MessagingError> {
         let id = self.next_id();
-        let retain = self.topic_has_groups(topic).await;
+        // Retain for the topic's consumer groups iff it has any. The local applied view can LAG a
+        // registration committed on another node, and trusting a stale "no groups" would leave this
+        // message out of that group's log forever (a publish right after a group registered
+        // elsewhere must never miss it). "Groups exist" is safe to act on as-is (retaining for a
+        // just-deleted group only costs a sweep-reclaimed copy), so only a NO-groups answer is
+        // confirmed against a linearizable view first; a grouped topic pays nothing extra.
+        let retain = self.topic_has_groups(topic).await || {
+            self.ensure_caught_up().await?;
+            self.topic_has_groups(topic).await
+        };
         // A3: a small work-queue payload rides IN the replicated index record (via the proposal
         // below) — no object-store write, no round-trip. Only work-queue (grouped keeps the shared
         // object every group reads) and only up to `INLINE_MAX` (larger ⇒ object store). Otherwise:
@@ -644,16 +760,59 @@ impl RaftMessaging {
             .map_err(|e| MessagingError::Backend(e.to_string()))
     }
 
-    /// Make this node's applied view linearizable w.r.t. the leader before a LOCAL
-    /// enumeration (purge / retention sweep). Without it a follower computes its delete
-    /// set from a mid-replication view and proposes an INCOMPLETE (or empty) batch that
-    /// never converges — only the *propose* forwards to the leader, the *read* does not.
-    /// A no-op on single-node (the local view is already authoritative). See `purge_topic`.
+    /// Make this node's applied view linearizable w.r.t. the leader before a LOCAL read whose
+    /// answer must not lag a committed write: a purge / retention-sweep delete set (else a follower
+    /// proposes an INCOMPLETE batch that never converges) and the publisher's NO-groups retain
+    /// decision (else a publish right after a group registered elsewhere is never retained for it —
+    /// see `build_publish_op`). Only the *propose* forwards to the leader; the *read* does not, so it
+    /// is anchored here.
+    ///
+    /// The forwarder establishes it locally when it can (a read-index — in-process, or on the leader
+    /// of a networked cluster); otherwise this commits a replicated BARRIER — a `Put` of a per-node
+    /// nonce under [`LINEARIZE_KEY_PREFIX`] through the leader — and waits until it is visible in this
+    /// node's applied state. The barrier is an ordinary write every replica of every version applies
+    /// identically, and since it is committed after anything committed before the call, seeing it
+    /// applied locally means everything before it is applied too.
+    ///
+    /// Concurrent callers COALESCE: a caller is satisfied by any barrier that STARTED after it
+    /// arrived, so a burst of no-groups publishes costs one barrier round, not one each.
     async fn ensure_caught_up(&self) -> Result<(), MessagingError> {
-        self.forward
-            .ensure_linearizable()
-            .await
-            .map_err(|e| MessagingError::Backend(e.to_string()))
+        // Any barrier that STARTED after this point satisfies the caller.
+        let arrived = self.linearize_started.load(Ordering::SeqCst);
+        let flight = {
+            let mut slot = self.linearize_flight.lock().expect("linearize lock");
+            if self.linearize_completed.load(Ordering::SeqCst) > arrived {
+                return Ok(());
+            }
+            match slot.as_ref() {
+                // Join a barrier already in flight that started after we arrived.
+                Some((g, f)) if *g > arrived => f.clone(),
+                _ => {
+                    let g = self.linearize_started.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (forward, state, node, incarnation, completed) = (
+                        self.forward.clone(),
+                        self.state.clone(),
+                        self.node_id,
+                        self.linearize_incarnation,
+                        self.linearize_completed.clone(),
+                    );
+                    let f = async move {
+                        let r = linearize_once(forward, state, node, incarnation, g)
+                            .await
+                            .map_err(|e| e.to_string());
+                        if r.is_ok() {
+                            completed.fetch_max(g, Ordering::SeqCst);
+                        }
+                        r
+                    }
+                    .boxed()
+                    .shared();
+                    *slot = Some((g, f.clone()));
+                    f
+                }
+            }
+        };
+        flight.await.map_err(MessagingError::Backend)
     }
 
     /// Read a message payload from the shared store.
@@ -683,10 +842,11 @@ impl RaftMessaging {
 
     /// Whether `topic` has ≥1 registered consumer group, read from this node's
     /// applied state. A publisher uses this to decide whether to **retain** the
-    /// fan-out log/payload. It can lag a just-committed registration on a follower;
-    /// in the fabric's register-then-publish usage the window is narrow, and the
-    /// publisher passes the same decision into the proposal so the replicated log
-    /// entry and the `Storage` payload always agree (no dangling log entry).
+    /// fan-out log/payload. It can lag a just-committed registration on a follower,
+    /// so the publisher confirms a NO answer against a linearizable view first
+    /// (`build_publish_op` / `ensure_caught_up`), and passes the final decision into
+    /// the proposal so the replicated log entry and the `Storage` payload always
+    /// agree (no dangling log entry).
     async fn topic_has_groups(&self, topic: &str) -> bool {
         let prefix = messaging::gstate_prefix(topic);
         self.state
@@ -2667,6 +2827,147 @@ mod tests {
             .await
             .unwrap();
         (rafts, mqs)
+    }
+
+    /// A [`Forwarder`] that commits through the in-process leader but never establishes a
+    /// linearizable view locally — the shape of a FOLLOWER behind a networked (HTTP / overlay)
+    /// forwarder, which has no read-index RPC — so the replicated-barrier path is exercised.
+    struct BarrierOnlyForwarder(InProcessForwarder);
+
+    #[async_trait::async_trait]
+    impl Forwarder for BarrierOnlyForwarder {
+        async fn commit(&self, op: WriteOp) -> Result<WriteResponse, crate::raft::ForwardError> {
+            self.0.commit(op).await
+        }
+        async fn ensure_linearizable(
+            &self,
+        ) -> Result<crate::raft::LocalView, crate::raft::ForwardError> {
+            Ok(crate::raft::LocalView::NeedsBarrier)
+        }
+    }
+
+    /// An initialized 3-node cluster whose state machines are returned too (for apply-lag
+    /// injection). `barrier_only` fronts every node with [`BarrierOnlyForwarder`]. The election
+    /// timeout is generous so an injected apply lag can never look like a dead leader.
+    async fn cluster_mq_with_sms(
+        barrier_only: bool,
+    ) -> (
+        BTreeMap<NodeId, Raft<TypeConfig>>,
+        BTreeMap<NodeId, Arc<RaftMessaging>>,
+        BTreeMap<NodeId, StateMachineStore>,
+    ) {
+        let registry = Registry::default();
+        let bus = InProcessStreamBus::new();
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let config = Arc::new(
+            Config {
+                heartbeat_interval: 150,
+                election_timeout_min: 3000,
+                election_timeout_max: 4000,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+        );
+        let (mut rafts, mut mqs, mut sms) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for id in 1..=3u64 {
+            let sm = StateMachineStore::default();
+            let raft = Raft::new(
+                id,
+                config.clone(),
+                NetworkFactory::new(registry.clone()),
+                LogStore::default(),
+                sm.clone(),
+            )
+            .await
+            .unwrap();
+            registry.register(id, raft.clone());
+            let inproc = InProcessForwarder::new(raft.clone(), registry.clone());
+            let forward: Arc<dyn Forwarder> = if barrier_only {
+                Arc::new(BarrierOnlyForwarder(inproc))
+            } else {
+                Arc::new(inproc)
+            };
+            let mq = Arc::new(RaftMessaging::new(
+                storage.clone(),
+                forward,
+                Arc::new(sm.clone()),
+                id,
+                bus.register(),
+                Arc::new(bus.clone()),
+            ));
+            rafts.insert(id, raft);
+            mqs.insert(id, mq);
+            sms.insert(id, sm);
+        }
+        let members: BTreeMap<NodeId, BasicNode> =
+            (1..=3).map(|id| (id, BasicNode::default())).collect();
+        rafts[&1].initialize(members).await.unwrap();
+        for raft in rafts.values() {
+            raft.wait(Some(Duration::from_secs(30)))
+                .metrics(|m| m.current_leader.is_some(), "leader known")
+                .await
+                .unwrap();
+        }
+        (rafts, mqs, sms)
+    }
+
+    /// THE consumer-group retention race (CI run 50266024820, `cluster_groups_fan_out_across_nodes`
+    /// 29/30), forced DETERMINISTICALLY: a follower's state machine is held 1.5s behind the
+    /// committed log, a group registers on the leader, and the lagging follower publishes at once.
+    /// Its local view still says "no groups"; trusting it skipped retention and the group never saw
+    /// the message. The fix confirms a no-groups answer linearizably before skipping retention — via
+    /// the in-process read-index AND via the replicated barrier a networked follower uses. Mutation:
+    /// drop the confirm in `build_publish_op` ⇒ the group receives nothing (RED on both paths).
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_publish_right_after_a_remote_group_registration_is_retained_for_it() {
+        use boatramp_core::messaging::StartPosition;
+        for barrier_only in [false, true] {
+            let (rafts, mqs, sms) = cluster_mq_with_sms(barrier_only).await;
+            let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+            let lagging = (1..=3u64).find(|id| *id != leader).unwrap();
+            let t = "bus/race";
+            sms[&lagging].set_apply_delay_ms(1500);
+            assert!(
+                mqs[&leader]
+                    .claim_grouped(t, "g", StartPosition::Earliest, LEASE, 4, 5)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                !mqs[&lagging].topic_has_groups(t).await,
+                "precondition: the lagging follower's applied view does not show the group yet"
+            );
+            let started = std::time::Instant::now();
+            mqs[&lagging].publish(t, b"right-after").await.unwrap();
+            let publish_took = started.elapsed();
+            sms[&lagging].set_apply_delay_ms(0);
+
+            let mut got = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while got.is_empty() && std::time::Instant::now() < deadline {
+                got = mqs[&leader]
+                    .claim_grouped(t, "g", StartPosition::Earliest, LEASE, 4, 5)
+                    .await
+                    .unwrap();
+                if got.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            assert_eq!(
+                got.iter().map(|m| m.payload.as_slice()).collect::<Vec<_>>(),
+                vec![b"right-after".as_slice()],
+                "barrier_only={barrier_only}: the group must receive the message published right \
+                 after it registered on another node"
+            );
+            println!(
+                "GROUP-RETENTION RACE OK (barrier_only={barrier_only}): lagging-follower publish \
+                 took {publish_took:?} (waited out the injected 1.5s apply lag)"
+            );
+            shutdown(rafts).await;
+        }
     }
 
     async fn shutdown(rafts: BTreeMap<NodeId, Raft<TypeConfig>>) {
@@ -4813,6 +5114,61 @@ mod tests {
         );
     }
 
+    /// Cost of the no-groups retain confirm (`build_publish_op` → `ensure_caught_up`) on a plain
+    /// work-queue publish: sequential p50/mean and concurrent throughput, from the leader and from a
+    /// follower, over the in-process read-index and over the replicated barrier (the networked
+    /// follower path). Perf measurement only (the one isolate exception).
+    /// `cargo test -p boatramp-cluster --features raft,http --lib cluster_no_group_publish_latency_bench -- --ignored --nocapture`
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "cluster perf bench — run manually with --ignored"]
+    async fn cluster_no_group_publish_latency_bench() {
+        for barrier_only in [false, true] {
+            let (rafts, mqs, _sms) = cluster_mq_with_sms(barrier_only).await;
+            let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+            let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+            for (role, id) in [("leader", leader), ("follower", follower)] {
+                let mq = mqs[&id].clone();
+                let payload = vec![b'x'; 256];
+                for _ in 0..20 {
+                    mq.publish("bench-warm", &payload).await.unwrap();
+                }
+                let n = 300usize;
+                let mut lat = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let t = std::time::Instant::now();
+                    mq.publish("bench-seq", &payload).await.unwrap();
+                    lat.push(t.elapsed());
+                }
+                lat.sort();
+                let mean = lat.iter().sum::<Duration>() / n as u32;
+                let (conc, per) = (64usize, 20usize);
+                let t = std::time::Instant::now();
+                let mut hs = Vec::new();
+                for _ in 0..conc {
+                    let mq = mq.clone();
+                    let p = payload.clone();
+                    hs.push(tokio::spawn(async move {
+                        for _ in 0..per {
+                            mq.publish("bench-conc", &p).await.unwrap();
+                        }
+                    }));
+                }
+                for h in hs {
+                    h.await.unwrap();
+                }
+                let rate = (conc * per) as f64 / t.elapsed().as_secs_f64();
+                println!(
+                    "NO-GROUP PUBLISH BENCH barrier_only={barrier_only} {role}: p50 {:?} p99 {:?} \
+                     mean {mean:?}; concurrent(64) {rate:.0} msg/s",
+                    lat[n / 2],
+                    lat[n * 99 / 100]
+                );
+            }
+            shutdown(rafts).await;
+        }
+    }
+
     /// **C2 (cluster): purging an inline dead-letter releases its SA1 budget.** An A3-inlined
     /// work-queue payload is charged to `inline_inflight_bytes` at publish and stays charged while
     /// it sits dead-lettered (the record still carries the bytes). `purge_dead_letters` must release
@@ -4941,6 +5297,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Publish from every node right away: a node whose applied view still lags the
+        // registration confirms its "no groups" answer linearizably before skipping retention
+        // (`build_publish_op`), so no message misses the group.
         const N: usize = 30;
         for i in 0..N {
             let node = (i as u64 % 3) + 1;
