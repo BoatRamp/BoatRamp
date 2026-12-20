@@ -112,3 +112,38 @@ security: (
 
 Each named profile is a set of overrides layered over the strict multi-tenant
 baseline.
+
+## Serve the control surface on a separate listener
+
+The control surface — the `/api` sub-router, the embedded console, and the `/mcp`
+endpoint — rides the public `addr` listener by default. You can instead configure it
+to serve on a **separate listener**: set
+[`[serve].control_listen`](../reference/boatramp-cfg.md#servecontrol_listen) and the
+whole control surface is served **only** on a dedicated listener (a separate TCP
+address, or a local unix socket) and **removed** from the public one, which keeps
+serving the public vhosts.
+
+```ron
+// a separate address (here a mesh IP): control surface reachable only on the private
+// interface; the public :443 keeps serving vhosts without it
+serve: ( addr: "0.0.0.0:443", control_listen: Tcp("10.0.0.2:9000") )
+
+// or a local unix socket (plaintext; the parent directory's permissions + the socket
+// mode are the access gate)
+serve: ( addr: "0.0.0.0:443", control_listen: Unix(path: "/run/boatramp/api.sock", mode: "0660", group: "boatramp-admin") )
+```
+
+A request to `/api/...`, `/mcp`, or the console path on the public listener then
+gets a fixed `404` — it is never handed to host routing, so a stale client's
+credentials cannot reach a site, handler, or proxied upstream. This is
+**fail-closed**: if the dedicated listener can't bind, the node refuses to serve
+rather than silently falling back to merging the control surface onto the public
+listener. With control-plane auth disabled, the unauthenticated-bind guard checks
+the dedicated listener (a non-loopback TCP control address, or a socket mode with
+group/other bits, is refused outside the `dev` posture). A common application is keeping the control surface off the public edge
+entirely — reachable only from a mesh IP, or only from a co-located admin socket —
+but the mechanism is a plain configurable split, not a fixed posture. (A browser
+cannot reach a console over a unix socket, so use the `Tcp` variant if you want a
+browsable console on the split listener.) See the
+[config reference](../reference/boatramp-cfg.md#servecontrol_listen) for the TLS
+transport and the socket permission model.

@@ -530,6 +530,13 @@ pub async fn build_handler_runtime(
         .with_async_limits(async_limits)
         .with_streaming_limits(streaming_limits)
     }
+    // Node-wide cap on concurrent serve-path cold compiles (distinct components; a burst to ONE
+    // component already shares a single compile). Absent ⇒ host parallelism.
+    .with_serve_compile_concurrency(
+        handlers_cfg
+            .and_then(|h| h.serve_compile_concurrency)
+            .unwrap_or_else(boatramp_handlers::default_serve_compile_concurrency),
+    )
     .with_outbound_timeout(outbound_timeout)
     .with_private_egress(allow_guest_private_egress)
     .with_tcp_egress(allow_guest_tcp_egress)

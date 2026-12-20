@@ -1905,7 +1905,7 @@ pub async fn run(args: ServeArgs, config: &ServerConfig) -> Result<()> {
             // No `[cluster]` section: synthesize defaults (a flag-only bring-up).
             // The mesh binds the default port on the same host as `serve.addr`.
             crate::config::ClusterConfig {
-                listen: std::net::SocketAddr::new(addr.ip(), DEFAULT_MESH_PORT),
+                listen: synthesized_mesh_listen(addr),
                 root_pubkeys: Vec::new(),
                 seeds: Vec::new(),
                 join_token: None,
@@ -2619,13 +2619,30 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
     // it; the `Readiness` handle in `options` is already shared with the router's `/readyz`.
     options.drain_delay = resolve_drain_delay(&args, &serve_cfg);
 
+    // Opt-in dedicated control-surface listener (PLAN-control-listener). Translate the node-config
+    // `[serve.control_listen]` enum into the server-side `ControlListenTarget` carried on `options`, so
+    // the ONE shared serve tail — BOTH the plaintext (`serve_with`) and TLS (`serve_router_over_tls`)
+    // paths, single-node AND cluster — serves the control surface (`/api` + console + `/mcp`) on the
+    // dedicated listener and removes it from the public listener. Absent ⇒ `None` (merged onto the public
+    // listener, unchanged). The `Unix` mode string was validated octal `<= 0o777` at load; absent ⇒ 0600.
+    options.control_listen = serve_cfg.control_listen.as_ref().map(|c| match c {
+        crate::config::ControlListen::Tcp(addr) => boatramp_server::ControlListenTarget::Tcp(*addr),
+        crate::config::ControlListen::Unix { path, mode, group } => {
+            boatramp_server::ControlListenTarget::Unix {
+                path: path.clone(),
+                mode: mode
+                    .as_deref()
+                    .and_then(crate::config::parse_octal_mode)
+                    .unwrap_or(crate::config::DEFAULT_CONTROL_SOCKET_MODE),
+                group: group.clone(),
+            }
+        }
+    });
+
     // Cluster-wide rate limiting (already resolved per path to the right store).
     if let Some(rl_kv) = cluster_rate_limit_kv {
         options.cluster_rate_limit_kv = Some(rl_kv);
     }
-    // SIGHUP force-reloads the daemon config (the cluster ApplyObserver already handles replicated
-    // `daemon/*` writes; this is the manual override). Both paths set `options.daemon_runtime` above.
-    spawn_sighup_reload(kv.clone(), options.daemon_runtime.clone());
     // Control-plane auth. The only per-path difference is `shared_authz` (multi-writer single-node vs
     // `None` everywhere else), carried as a field.
     let auth = boatramp_node::auth::configure_auth(
@@ -2637,9 +2654,55 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
         shared_authz,
     )
     .await?;
+    // `[serve.control_listen]` serve-time validation (L5) against the RESOLVED addresses: `addr` here
+    // is the flag/env/config-resolved public bind, which config-load validation cannot see. A dedicated
+    // TCP control address must not collide (wildcard-aware) with any other listener this node binds.
+    {
+        let tls_on = !matches!(args.tls, TlsMode::Off);
+        let others = control_listen_others(
+            &serve_cfg,
+            effective_mesh_listen(
+                config.cluster.as_ref(),
+                args.cluster_init || args.cluster_join.is_some(),
+                addr,
+            ),
+            tls_on,
+        );
+        boatramp_node::control_listen::validate_control_listen_runtime(
+            addr,
+            options.control_listen.as_ref(),
+            &others,
+            tls_on,
+        )?;
+    }
+    // Fail-closed (H1): don't expose an unauthenticated control surface on a public bind. Checked where
+    // the control surface ACTUALLY lives — the public `addr` when merged, the dedicated TCP address or
+    // the socket mode when `[serve.control_listen]` splits it off.
+    boatramp_node::control_listen::enforce_control_surface_bind(
+        addr,
+        options.control_listen.as_ref(),
+        &auth,
+        &options.posture,
+    )?;
+    // THE single fail-early point for `[serve.control_listen]`: BIND the dedicated control listener NOW
+    // — after the pure validation + auth guards above, and BEFORE any background work this tail starts
+    // (the SIGHUP reloader, the OIDC JWKS refresher, node assembly, `[serve.listeners]`, the HTTP→HTTPS
+    // redirect, the S3-ingress face, the ACME / ACME-DNS machinery the TLS variants start, the
+    // scheduler). A bind/chmod/chown failure therefore returns here with nothing to tear down, and the
+    // node never serves with the control surface silently re-merged onto the public edge. The bound
+    // listener rides `options.control_bound` down to whichever serve tail runs it (`serve_with` /
+    // `serve_router_over_tls`), which serves it without binding again.
+    if let Some(target) = options.control_listen.as_ref() {
+        let bound = boatramp_server::bind_control_listener(target)
+            .await
+            .map_err(|e| Error::Serve(e.into()))?;
+        options.control_bound = boatramp_server::PreboundControlListener::new(bound);
+    }
+    // SIGHUP force-reloads the daemon config (the cluster ApplyObserver already handles replicated
+    // `daemon/*` writes; this is the manual override). Both paths set `options.daemon_runtime` above.
+    spawn_sighup_reload(kv.clone(), options.daemon_runtime.clone());
+    // OIDC → token exchange verifier (starts its background JWKS refresher).
     configure_oidc(&args, &mut options).await?;
-    // Fail-closed: don't expose an unauthenticated control plane on a public bind.
-    boatramp_node::auth::enforce_auth_bind(addr, &auth, &options.posture)?;
     // Cluster mesh control hook (`POST /api/cluster/join` + `/rotate-key`): built from the
     // post-`configure_auth` root signer (`options.issuer`), so the cluster hands in a builder closure.
     if let Some(build_mesh_control) = mesh_control_builder {
@@ -2728,6 +2791,7 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
             &options,
             serve_cfg.s3_ingress_secret_file.clone(),
             deployment,
+            &serve_cfg.s3_ingress_containers,
             #[cfg(feature = "blob-upload")]
             &handlers,
             #[cfg(feature = "blob-upload")]
@@ -4059,6 +4123,33 @@ async fn wire_cloud_blob_upload(
     Ok(())
 }
 
+/// Fold each operator-configured `[serve.s3_ingress_containers]` entry onto the local S3-face state,
+/// translating the node-config [`S3IngressContainerPolicy`](boatramp_node::config::S3IngressContainerPolicy)
+/// shape into the server [`ContainerPolicy`](boatramp_server::s3_ingress::config::ContainerPolicy)
+/// (`staging_gc_ttl_secs` seconds → `Duration`). An empty slice returns the state unchanged — no policy
+/// is registered, so every container keeps same-origin-only CORS + the global default caps (the current
+/// behaviour). Shared by [`spawn_s3_ingress`] and its wiring test so the exact operator-config→face path
+/// is what is exercised.
+fn apply_s3_container_policies(
+    mut state: boatramp_server::s3_ingress::config::S3IngressState,
+    policies: &[boatramp_node::config::S3IngressContainerPolicy],
+) -> boatramp_server::s3_ingress::config::S3IngressState {
+    for p in policies {
+        state = state.with_container_policy(
+            &p.project,
+            &p.site,
+            &p.container,
+            boatramp_server::s3_ingress::config::ContainerPolicy {
+                cors_allowed_origins: p.cors_allowed_origins.clone(),
+                max_object_bytes: p.max_object_bytes,
+                max_concurrent_uploads: p.max_concurrent_uploads,
+                staging_gc_ttl: p.staging_gc_ttl_secs.map(std::time::Duration::from_secs),
+            },
+        );
+    }
+    state
+}
+
 // Private serve-wiring fn; the arg count only trips the lint under `--all-features` (the 4
 // `blob-upload` mint params). Grouping them would just move the churn — allow it here.
 #[allow(clippy::too_many_arguments)]
@@ -4069,6 +4160,10 @@ fn spawn_s3_ingress(
     options: &boatramp_server::ServerOptions,
     secret_file: Option<PathBuf>,
     deployment: boatramp_server::s3_ingress::config::Deployment,
+    // Per-container policy for the local face (CORS allow-list + size/concurrency/GC caps), from
+    // `[serve.s3_ingress_containers]`. Empty ⇒ no overrides (byte-for-byte current behaviour). Applies
+    // to the face itself (not the mint path), so it is NOT `blob-upload`-gated.
+    container_policies: &[boatramp_node::config::S3IngressContainerPolicy],
     // Guest/operator upload-mint wiring (M3): the runtime to register the mint config on (its
     // `session_signer` mints the session token), plus the public endpoint + operator ceilings. Only
     // used with the `blob-upload` feature; ignored otherwise.
@@ -4101,7 +4196,11 @@ fn spawn_s3_ingress(
         ));
     }
     let guard = Arc::new(boatramp_server::UploadGuard::new(options.limits.clone()));
-    let state = Arc::new(listener::build_state(public_key, secret, deploy, guard));
+    // Fold each operator-configured per-container policy onto the face state BEFORE it is `Arc`'d +
+    // served. Empty slice ⇒ no policies registered ⇒ same-origin-only CORS + global default caps
+    // (byte-for-byte current behaviour).
+    let state = listener::build_state(public_key, secret, deploy, guard);
+    let state = Arc::new(apply_s3_container_policies(state, container_policies));
     tokio::spawn(async move {
         tracing::info!(%addr, "serving local S3-ingress face (dedicated listener)");
         if let Err(err) = listener::serve_s3(addr, state, boatramp_server::shutdown_signal()).await
@@ -4423,6 +4522,72 @@ fn spawn_listeners(
 /// `[cluster]` section). Distinct from the public `serve.addr` port.
 #[cfg(feature = "cluster")]
 const DEFAULT_MESH_PORT: u16 = 7000;
+
+/// The Raft peer-mesh address a flag-only cluster bring-up (`--cluster-init` / `--cluster-join`, no
+/// `[cluster]` section) binds: the default mesh port on the same host as `serve.addr`.
+#[cfg(feature = "cluster")]
+fn synthesized_mesh_listen(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip(), DEFAULT_MESH_PORT)
+}
+
+/// The Raft peer-mesh address this node will bind when it runs as a cluster member: `[cluster].listen`
+/// when configured; for a flag-only bring-up (`cluster_flags`), the [synthesized](synthesized_mesh_listen)
+/// default; `None` on a single node.
+///
+/// A build WITHOUT the `cluster` feature never binds a mesh listener (a `[cluster]` section is refused
+/// with `Error::NoClusterSupport` and the cluster flags have no runtime), so it is always `None` there.
+#[cfg(feature = "cluster")]
+fn effective_mesh_listen(
+    cluster: Option<&crate::config::ClusterConfig>,
+    cluster_flags: bool,
+    addr: SocketAddr,
+) -> Option<SocketAddr> {
+    match cluster {
+        Some(c) => Some(c.listen),
+        None => cluster_flags.then(|| synthesized_mesh_listen(addr)),
+    }
+}
+
+/// Non-`cluster` build: no Raft peer mesh is ever bound, so there is no mesh listener to
+/// collision-check (see the `cluster` variant).
+#[cfg(not(feature = "cluster"))]
+fn effective_mesh_listen(
+    _cluster: Option<&crate::config::ClusterConfig>,
+    _cluster_flags: bool,
+    _addr: SocketAddr,
+) -> Option<SocketAddr> {
+    None
+}
+
+/// Every OTHER listener this node binds, as `(description, addr)`, for the `[serve.control_listen]`
+/// collision check (L5): the S3-ingress face, the HTTP→HTTPS redirect (TLS modes only — it is only
+/// bound there), the Raft peer mesh (configured OR synthesized for a flag-only cluster), and each
+/// `[serve.listeners]` bind.
+fn control_listen_others(
+    serve_cfg: &crate::config::ServeConfig,
+    mesh_listen: Option<SocketAddr>,
+    tls_on: bool,
+) -> Vec<(String, SocketAddr)> {
+    let mut others: Vec<(String, SocketAddr)> = Vec::new();
+    if let Some(a) = serve_cfg.s3_ingress_addr {
+        others.push(("`serve.s3_ingress_addr` (S3-ingress face)".to_string(), a));
+    }
+    if tls_on
+        && cfg!(feature = "tls")
+        && let Some(a) = serve_cfg.http_redirect_addr
+    {
+        others.push(("`serve.http_redirect_addr`".to_string(), a));
+    }
+    if let Some(mesh) = mesh_listen {
+        others.push(("the cluster Raft peer mesh".to_string(), mesh));
+    }
+    for (name, listener) in &serve_cfg.listeners {
+        if let Some(bind) = listener.bind {
+            others.push((format!("`serve.listeners.{name}`"), bind));
+        }
+    }
+    others
+}
 
 // The mesh-rotation propagation delay, the join proof-skew / member-assertion TTLs, the mesh
 // key-rotation cadence parser (`parse_rotation_interval`), the `/api/cluster/*` control bridge
@@ -5808,18 +5973,59 @@ async fn serve_router_over_tls(
     // QUIC-CID steering keeps clients on HTTP/2 over TCP (only consulted when an endpoint is served).
     #[cfg(feature = "http3")] advertise_h3: bool,
 ) -> Result<()> {
-    let (deploy, auth, handlers, options) = serve;
+    let (deploy, auth, handlers, mut options) = serve;
     // AC-1: the drain flag (shared with the router's `/readyz`) + the drain hold, captured before
     // `options` moves into the router. The serve loops below use a drain-aware shutdown future so a
     // SIGTERM flips `/readyz` to 503 and holds the listener(s) open until the LB withdraws this node.
     let readiness = options.readiness.clone();
     let drain_delay = options.drain_delay;
+    // Opt-in dedicated control-surface listener (PLAN-control-listener), taken out of `options` before
+    // the router is built. `None` ⇒ the control surface (`/api` + console + `/mcp`) is merged onto the
+    // public TLS listener (today). `Some` ⇒ serve the PUBLIC router (vhosts + health, no control surface)
+    // on `addr` and the control-surface router on a SEPARATE listener with the SAME transport (TLS with
+    // this node's reloadable cert for a `Tcp` target; a `Unix` target is always plaintext, gated by the
+    // socket's filesystem permissions).
+    let control_listen = options.control_listen.take();
+    // The dedicated control listener was BOUND by `serve_assembled` before ANY background work started
+    // (the single fail-early point); take it here. (An embedder that bound nothing gets a fresh bind —
+    // still before this tail spawns the scheduler — fail-closed.)
+    let control_bound = boatramp_server::take_or_bind_control_listener(
+        control_listen.as_ref(),
+        &options.control_bound,
+    )
+    .await
+    .map_err(|e| Error::Serve(e.into()))?;
     // Background scheduler (consumers/crons) — must run under TLS too, not only `--tls off`; in cluster
     // mode its cron tick is gated on `is_leader`. The handle is fully quiesced on graceful shutdown
     // (below) so no scheduler task can issue a KV write after the store is closed (Part A).
     #[cfg(feature = "handlers")]
     let scheduler = handlers.spawn_scheduler(deploy.clone());
-    let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
+    // ONE drain-aware shutdown drives both the public listener and the dedicated control listener: the
+    // public listener's shutdown future flips `fired` once the AC-1 drain hold has elapsed, and the
+    // control listener stops on the same flip. `stop` is the supervisor's signal to stop one listener
+    // when the other ends unexpectedly (M2).
+    let (fired_tx, fired_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (app, fast, control_task) = match control_listen.zip(control_bound) {
+        None => {
+            let (app, fast) = boatramp_server::router_with_fast(deploy, auth, handlers, options);
+            (app, fast, None)
+        }
+        Some((target, bound)) => {
+            let (public, control, fast) =
+                boatramp_server::router_with_fast_split(deploy, auth, handlers, options, &target);
+            // Serve the already-bound control listener: a `Tcp` listener shares this node's reloadable
+            // TLS cert; a `Unix` socket ignores it (always plaintext). SUPERVISED below (an early exit
+            // fails the node; its drain completes before we return).
+            let task = boatramp_server::serve_bound_control_listener(
+                bound,
+                control,
+                Some(tls.clone()),
+                boatramp_server::shutdown_when_any(fired_rx.clone(), stop_rx.clone()),
+            );
+            (public, fast, Some(task))
+        }
+    };
     // Serve h3 over the prepared QUIC endpoint (sharing the port + the same router) and — unless
     // advertisement is disabled (AC-3) — advertise it (`Alt-Svc`) on the HTTPS responses so clients
     // upgrade to h3; without the header the h3 listener is never discovered and clients stay on
@@ -5851,11 +6057,21 @@ async fn serve_router_over_tls(
     } else {
         (app, fast)
     };
-    let serve_result = boatramp_server::serve_tls(
-        addr,
-        tls,
-        (app, fast),
-        boatramp_server::drain_aware_shutdown(readiness, drain_delay),
+    let public_shutdown = async move {
+        tokio::select! {
+            () = boatramp_server::drain_aware_shutdown(readiness, drain_delay) => {}
+            () = boatramp_server::shutdown_when_fired(stop_rx) => {}
+        }
+        let _ = fired_tx.send(true);
+    };
+    // Supervise the optional control listener alongside the public TLS serve (M2): an early control
+    // exit stops + drains the public listener and fails the node; on shutdown both drains finish before
+    // the store is closed.
+    let serve_result = boatramp_server::run_with_control_listener(
+        boatramp_server::serve_tls(addr, tls, (app, fast), public_shutdown),
+        control_task,
+        fired_rx,
+        stop_tx,
     )
     .await;
     // Fully quiesce the background scheduler (delivery drainer + blob watchers + in-flight crons)
@@ -6256,9 +6472,14 @@ mod tests {
         control_plane_tls_uses_alpn01, on_demand_tls_uses_alpn01,
         tls_alpn01_entrypoints_refused_under_cluster,
     };
+    use boatramp_core::deploy::DeployStore;
     use boatramp_core::kv::WriterModel;
     use boatramp_node::backends::KvBackend;
     use boatramp_node::config::SqlKvConfig;
+    // The `[serve.control_listen]` / s3-ingress-container tests run in EVERY tier (incl. the
+    // non-`cluster` lean lane), so they cannot lean on the cluster-only `use super::*` glob.
+    use std::net::SocketAddr;
+    use std::sync::Arc;
 
     /// AC-2: `--tls acme` (TLS-ALPN-01) is refused ONLY in a clustered/Anycast posture;
     /// every Anycast-safe mode (and single-node `--tls acme`) is unaffected.
@@ -7776,5 +7997,168 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&data_dir);
         println!("CLUSTER SEALED MESSAGING OK");
+    }
+
+    /// Wiring: an operator `[serve.s3_ingress_containers]` entry, translated through the SAME
+    /// `apply_s3_container_policies` the serve path uses, actually reaches the face — `cors_allows`
+    /// echoes a LISTED origin and refuses an unlisted one, `container_policy` reflects the configured
+    /// caps (seconds → `Duration`), and an unconfigured container is untouched (same-origin only). An
+    /// empty config leaves the face byte-for-byte at its defaults. This is the operator path the gap
+    /// was missing: before this, only `#[cfg(test)]` code ever set a policy.
+    #[test]
+    fn s3_ingress_container_policy_from_config_reaches_the_face() {
+        use boatramp_core::cose::Signer as _;
+        use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
+
+        // A trivial object backend — the face's `cors_allows`/`container_policy` never touch it; it
+        // only satisfies the `DeployStore` constructor.
+        struct NullStorage;
+        #[async_trait::async_trait]
+        impl Storage for NullStorage {
+            async fn get(&self, _: &str) -> std::result::Result<GetObject, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn get_range(
+                &self,
+                _: &str,
+                _: u64,
+                _: Option<u64>,
+            ) -> std::result::Result<GetObject, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: ByteStream,
+                _: PutMeta,
+            ) -> std::result::Result<ObjectMeta, StorageError> {
+                Err(StorageError::unsupported("null"))
+            }
+            async fn head(&self, _: &str) -> std::result::Result<ObjectMeta, StorageError> {
+                Err(StorageError::NotFound(String::new()))
+            }
+            async fn delete(&self, _: &str) -> std::result::Result<(), StorageError> {
+                Ok(())
+            }
+            async fn list(&self, _: &str) -> std::result::Result<Vec<ObjectMeta>, StorageError> {
+                Ok(Vec::new())
+            }
+        }
+
+        fn face_state() -> boatramp_server::s3_ingress::config::S3IngressState {
+            let public_key =
+                boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256)
+                    .public_key();
+            let secret =
+                boatramp_server::s3_ingress::credential::S3IngressSecret::generate().unwrap();
+            let deploy = DeployStore::new(
+                Arc::new(NullStorage),
+                Arc::new(boatramp_core::kv::MemoryKv::new()),
+            );
+            let guard = Arc::new(boatramp_server::UploadGuard::new(Default::default()));
+            boatramp_server::s3_ingress::listener::build_state(public_key, secret, deploy, guard)
+        }
+
+        // One operator-configured policy (CORS + all three caps), applied via the real wiring fn.
+        let policies = vec![boatramp_node::config::S3IngressContainerPolicy {
+            project: "blog".into(),
+            site: "main".into(),
+            container: "photos".into(),
+            cors_allowed_origins: vec!["https://app.example.com".into()],
+            max_object_bytes: Some(1_048_576),
+            max_concurrent_uploads: Some(8),
+            staging_gc_ttl_secs: Some(3600),
+        }];
+        let state = super::apply_s3_container_policies(face_state(), &policies);
+
+        // CORS: the listed origin is allowed (echoed), an unlisted one is not, and `*` is never a
+        // member (the pre-auth preflight unions by container name).
+        assert!(state.cors_allows("photos", "https://app.example.com"));
+        assert!(!state.cors_allows("photos", "https://evil.example.com"));
+        assert!(!state.cors_allows("photos", "*"));
+        // An unconfigured container gets nothing (same-origin only).
+        assert!(!state.cors_allows("videos", "https://app.example.com"));
+
+        // Caps: the configured container reflects the overrides (seconds → Duration).
+        let p = state.container_policy("blog", "main", "photos");
+        assert_eq!(
+            p.cors_allowed_origins,
+            vec!["https://app.example.com".to_string()]
+        );
+        assert_eq!(p.max_object_bytes, Some(1_048_576));
+        assert_eq!(p.max_concurrent_uploads, Some(8));
+        assert_eq!(p.staging_gc_ttl, Some(std::time::Duration::from_secs(3600)));
+
+        // An EMPTY config leaves the face at its defaults — no origin allowed anywhere.
+        let bare = super::apply_s3_container_policies(face_state(), &[]);
+        assert!(!bare.cors_allows("photos", "https://app.example.com"));
+        let d = bare.container_policy("blog", "main", "photos");
+        assert!(d.cors_allowed_origins.is_empty());
+        // The merged policy still carries the GLOBAL default caps (never `None` out of `container_policy`).
+        assert!(d.max_concurrent_uploads.is_some());
+        assert!(d.staging_gc_ttl.is_some());
+    }
+
+    /// L5 gap: a FLAG-ONLY cluster (`--cluster-init`/`--cluster-join`, no `[cluster]` section) binds a
+    /// SYNTHESIZED Raft mesh listener (`addr.ip():DEFAULT_MESH_PORT`). It must be in the control-listen
+    /// collision set, so a control listener on that port is refused at startup instead of racing the
+    /// mesh for it.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn l5_flag_only_cluster_mesh_listener_is_collision_checked() {
+        let addr: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let serve_cfg = crate::config::ServeConfig::default();
+        // Flag-only cluster ⇒ the synthesized mesh listener is in the collision set.
+        let mesh = super::effective_mesh_listen(None, true, addr).expect("flag-only cluster mesh");
+        assert_eq!(mesh, SocketAddr::new(addr.ip(), super::DEFAULT_MESH_PORT));
+        let others = super::control_listen_others(&serve_cfg, Some(mesh), false);
+        assert!(others.iter().any(|(_, a)| *a == mesh), "{others:?}");
+        let ctrl = boatramp_server::ControlListenTarget::Tcp(SocketAddr::new(
+            addr.ip(),
+            super::DEFAULT_MESH_PORT,
+        ));
+        assert!(matches!(
+            boatramp_node::control_listen::validate_control_listen_runtime(
+                addr,
+                Some(&ctrl),
+                &others,
+                false
+            ),
+            Err(boatramp_node::error::Error::ControlListenCollision { .. })
+        ));
+        // No cluster ⇒ no mesh listener; a configured `[cluster]` wins over the synthesized default.
+        assert!(super::effective_mesh_listen(None, false, addr).is_none());
+        let configured = crate::config::ClusterConfig {
+            listen: "10.0.0.2:7100".parse().unwrap(),
+            root_pubkeys: Vec::new(),
+            seeds: Vec::new(),
+            join_token: None,
+            store_dir: None,
+            mesh: None,
+        };
+        assert_eq!(
+            super::effective_mesh_listen(Some(&configured), true, addr),
+            Some("10.0.0.2:7100".parse().unwrap())
+        );
+    }
+
+    /// A build WITHOUT `cluster` binds no Raft mesh, so neither a `[cluster]` section nor the cluster
+    /// flags put a (phantom) mesh listener into the `[serve.control_listen]` collision set — and the
+    /// helper must compile without the cluster-only `DEFAULT_MESH_PORT` (lean-lane build regression).
+    #[cfg(not(feature = "cluster"))]
+    #[test]
+    fn l5_non_cluster_build_has_no_mesh_listener() {
+        let addr: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        assert!(super::effective_mesh_listen(None, true, addr).is_none());
+        assert!(super::effective_mesh_listen(None, false, addr).is_none());
+        let configured = crate::config::ClusterConfig {
+            listen: "10.0.0.2:7100".parse().unwrap(),
+            root_pubkeys: Vec::new(),
+            seeds: Vec::new(),
+            join_token: None,
+            store_dir: None,
+            mesh: None,
+        };
+        assert!(super::effective_mesh_listen(Some(&configured), true, addr).is_none());
     }
 }

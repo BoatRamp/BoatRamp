@@ -71,7 +71,37 @@ enum Intent {
 }
 
 /// Handle one S3 request end-to-end. Returns the HTTP [`Response`] (S3-shaped body).
+///
+/// CORS (L2): a browser upload needs CORS on the ACTUAL response too, not just the preflight — without
+/// `Access-Control-Allow-Origin` on the PUT/UploadPart/Complete/Abort (and on their error responses) the
+/// browser hides the result from the page, and without `Access-Control-Expose-Headers: ETag` the SDK
+/// cannot read the part ETag it needs to complete a multipart upload. So every non-preflight response
+/// whose `Origin` passes the container's allow-list is decorated here (exact origin echo, never `*`,
+/// `Vary: Origin`); a disallowed/absent `Origin` gets no CORS headers at all.
 pub async fn handle(state: &S3IngressState, req: S3Request, now_unix: i64) -> Response {
+    // Capture the CORS context BEFORE the request (and its body) is consumed by the engine.
+    let origin = header_val(&req.headers, "origin")
+        .filter(|o| !o.is_empty())
+        .map(str::to_string);
+    let (bucket, is_preflight) = match parse_route(&req) {
+        Some(r) => (Some(r.bucket), matches!(r.intent, Intent::Options)),
+        None => (None, false),
+    };
+    let resp = handle_inner(state, req, now_unix).await;
+    // The preflight builds its own CORS answer (method/header validation + Max-Age).
+    if is_preflight {
+        return resp;
+    }
+    match (origin, bucket) {
+        (Some(origin), Some(bucket)) if state.cors_allows(&bucket, &origin) => {
+            with_actual_cors(resp, &origin)
+        }
+        _ => resp,
+    }
+}
+
+/// The engine behind [`handle`] (auth + dispatch), without the actual-response CORS decoration.
+async fn handle_inner(state: &S3IngressState, req: S3Request, now_unix: i64) -> Response {
     let Some(route) = parse_route(&req) else {
         return S3Error::new(S3ErrorCode::MethodNotAllowed, "unsupported S3 request")
             .into_response();
@@ -490,20 +520,103 @@ fn cors_preflight(state: &S3IngressState, headers: &[(String, String)], bucket: 
         // disallowed origin). Return 403 without echoing anything.
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut headers = HeaderMap::new();
-    insert(&mut headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    // Validate the requested method against what the face actually serves. A preflight for any other
+    // method (e.g. `PATCH`) is refused (bare 403, no CORS) rather than advertising a method the face
+    // would 405. An absent `Access-Control-Request-Method` (not a real browser preflight) is tolerated.
+    if let Some(method) = header_val(headers, "access-control-request-method")
+        && !CORS_ALLOWED_METHODS
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method.trim()))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut out = HeaderMap::new();
+    insert(&mut out, header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     insert(
-        &mut headers,
+        &mut out,
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        "PUT, POST, DELETE, HEAD",
+        &CORS_ALLOWED_METHODS.join(", "),
     );
     insert(
-        &mut headers,
+        &mut out,
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        "authorization,x-amz-date,x-amz-content-sha256,x-amz-security-token,content-type,content-length",
+        &cors_allow_headers(header_val(headers, "access-control-request-headers")),
     );
-    insert(&mut headers, header::VARY, "Origin");
-    (StatusCode::NO_CONTENT, headers).into_response()
+    insert(
+        &mut out,
+        header::ACCESS_CONTROL_MAX_AGE,
+        &CORS_PREFLIGHT_MAX_AGE_SECS.to_string(),
+    );
+    insert(
+        &mut out,
+        header::VARY,
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+    );
+    (StatusCode::NO_CONTENT, out).into_response()
+}
+
+/// The methods the face serves cross-origin (PutObject/UploadPart = PUT, Create/Complete = POST,
+/// Abort = DELETE, HeadObject = HEAD).
+const CORS_ALLOWED_METHODS: &[&str] = &["PUT", "POST", "DELETE", "HEAD"];
+
+/// How long a browser may cache a successful preflight (seconds). Ten minutes keeps a burst of part
+/// uploads from preflighting every request while still picking up an allow-list change promptly.
+const CORS_PREFLIGHT_MAX_AGE_SECS: u32 = 600;
+
+/// Request headers the face accepts cross-origin by exact (lower-case) name — the SigV4 set plus what
+/// the AWS JS SDK v3 sends. Any `x-amz-*` / `amz-sdk-*` name is also accepted (see [`cors_header_ok`]):
+/// that covers `x-amz-checksum-*`, `x-amz-user-agent`, `x-amz-meta-*`, and SDK metadata headers.
+const CORS_ALLOWED_HEADERS: &[&str] = &[
+    "authorization",
+    "content-type",
+    "content-length",
+    "content-md5",
+    "content-encoding",
+    "x-amz-date",
+    "x-amz-content-sha256",
+    "x-amz-security-token",
+    "x-amz-user-agent",
+    "amz-sdk-invocation-id",
+    "amz-sdk-request",
+];
+
+/// Whether a requested header name may be allowed cross-origin.
+fn cors_header_ok(name: &str) -> bool {
+    CORS_ALLOWED_HEADERS.contains(&name)
+        || name.starts_with("x-amz-")
+        || name.starts_with("amz-sdk-")
+}
+
+/// The `Access-Control-Allow-Headers` value: when the browser lists what it intends to send
+/// (`Access-Control-Request-Headers`), echo back exactly the requested names that pass
+/// [`cors_header_ok`] (a credentialed endpoint cannot use `*`); otherwise the static allow-list. An
+/// unacceptable requested header is simply omitted, so the browser blocks that request.
+fn cors_allow_headers(requested: Option<&str>) -> String {
+    match requested {
+        Some(req) if !req.trim().is_empty() => req
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && cors_header_ok(h))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => CORS_ALLOWED_HEADERS.join(", "),
+    }
+}
+
+/// Decorate an ACTUAL (non-preflight) face response for an allowed `origin`: echo the exact origin
+/// (never `*`), add `Vary: Origin` (appended — never clobbering an existing `Vary`), and expose the
+/// headers a browser SDK must read (`ETag` for multipart completion, `x-amz-version-id`).
+fn with_actual_cors(mut resp: Response, origin: &str) -> Response {
+    let headers = resp.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    headers.append(header::VARY, axum::http::HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static("ETag, x-amz-version-id"),
+    );
+    resp
 }
 
 // ---- shared helpers -------------------------------------------------------------------------
@@ -1630,6 +1743,171 @@ mod e2e {
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
+        );
+    }
+
+    /// L2: CORS must be on the ACTUAL response (success AND error), not only the preflight — else a
+    /// browser hides the result and the SDK can't read `ETag`. Exact origin echo, `Vary: Origin`,
+    /// `Expose-Headers: ETag`; a disallowed origin gets none.
+    #[tokio::test]
+    async fn cors_is_echoed_on_actual_responses_including_errors() {
+        let h = harness_with(|s| {
+            s.with_container_policy(
+                "default",
+                "blog",
+                "photos",
+                crate::s3_ingress::config::ContainerPolicy {
+                    cors_allowed_origins: vec!["https://app.example".into()],
+                    ..Default::default()
+                },
+            )
+        });
+        let acao = |r: &Response| {
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+
+        // (a) A successful signed PUT from an allowed origin carries the CORS headers.
+        let mut req = signed_request(
+            &h,
+            "PUT",
+            "photos",
+            S3Target::Key("a.jpg".into()),
+            vec![S3Perm::Put],
+            S3Constraints::default(),
+            "/photos/a.jpg",
+            "",
+            b"bytes",
+            None,
+        )
+        .await;
+        req.headers
+            .push(("origin".into(), "https://app.example".into()));
+        let resp = handle(&h.state, req, NOW).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(acao(&resp).as_deref(), Some("https://app.example"));
+        let expose = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(expose.contains("ETag"), "{expose}");
+        assert!(
+            resp.headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|v| v.to_str().unwrap().contains("Origin"))
+        );
+
+        // (b) An ERROR response (an unauthenticated PUT ⇒ the uniform 403) also carries CORS, so the
+        // page can see the failure instead of an opaque network error.
+        let req = S3Request {
+            method: "PUT".into(),
+            uri_path: "/photos/b.jpg".into(),
+            query: String::new(),
+            headers: vec![("origin".into(), "https://app.example".into())],
+            body: Body::from("x"),
+        };
+        let resp = handle(&h.state, req, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(acao(&resp).as_deref(), Some("https://app.example"));
+
+        // (c) A disallowed origin gets NO CORS headers on the actual response (never reflected).
+        let mut req = signed_request(
+            &h,
+            "PUT",
+            "photos",
+            S3Target::Key("c.jpg".into()),
+            vec![S3Perm::Put],
+            S3Constraints::default(),
+            "/photos/c.jpg",
+            "",
+            b"bytes",
+            None,
+        )
+        .await;
+        req.headers
+            .push(("origin".into(), "https://evil.example".into()));
+        let resp = handle(&h.state, req, NOW).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(acao(&resp).is_none());
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .is_none()
+        );
+    }
+
+    /// L2: the preflight validates the requested method, reflects only acceptable requested headers
+    /// (incl. the AWS JS SDK's `amz-sdk-*` / `x-amz-checksum-*`), and sets a `Max-Age`.
+    #[tokio::test]
+    async fn cors_preflight_validates_method_and_reflects_sdk_headers() {
+        let h = harness_with(|s| {
+            s.with_container_policy(
+                "default",
+                "blog",
+                "photos",
+                crate::s3_ingress::config::ContainerPolicy {
+                    cors_allowed_origins: vec!["https://app.example".into()],
+                    ..Default::default()
+                },
+            )
+        });
+        let preflight = |method: &str, hdrs: &str| S3Request {
+            method: "OPTIONS".into(),
+            uri_path: "/photos/x".into(),
+            query: String::new(),
+            headers: vec![
+                ("origin".into(), "https://app.example".into()),
+                ("access-control-request-method".into(), method.into()),
+                ("access-control-request-headers".into(), hdrs.into()),
+            ],
+            body: Body::empty(),
+        };
+        // An unsupported method is refused (bare 403, no CORS).
+        let resp = handle(&h.state, preflight("PATCH", ""), NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        // A PUT preflight reflects the SDK headers it may send, drops an unacceptable one, sets Max-Age.
+        let resp = handle(
+            &h.state,
+            preflight(
+                "PUT",
+                "amz-sdk-invocation-id, amz-sdk-request, x-amz-checksum-crc32, content-md5, x-evil",
+            ),
+            NOW,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let allow = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        for want in [
+            "amz-sdk-invocation-id",
+            "amz-sdk-request",
+            "x-amz-checksum-crc32",
+            "content-md5",
+        ] {
+            assert!(allow.contains(want), "{want} missing from {allow}");
+        }
+        assert!(!allow.contains("x-evil"), "{allow}");
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_MAX_AGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "600"
         );
     }
 

@@ -176,6 +176,53 @@ async fn instance_stats_measures_warm_cold_and_eviction_on_real_components() {
     assert_eq!(t.warm_now, 1, "one component resident after the churn");
 }
 
+/// COLD-START THUNDERING HERD (the `activation_during_traffic_drops_no_requests` 504 root cause): a
+/// burst of concurrent requests to a component that is NOT yet warm must pay exactly ONE cranelift
+/// compile — the rest wait (asynchronously, off the worker threads) for that compile and then hit
+/// the warm cache. Before the single-flight, every concurrent miss compiled the SAME component
+/// synchronously ON a tokio worker: N duplicate compiles pinned every worker, starving in-flight
+/// guests whose epoch deadline kept ticking, so under host load innocent requests trapped
+/// `Timeout` → 504. Deterministic: the assertion is on the compile COUNT, not on timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_requests_compile_the_component_once() {
+    let engine = Arc::new(
+        HandlerEngine::new(
+            Limits {
+                max_concurrency: 512,
+                ..Limits::default()
+            },
+            16,
+        )
+        .expect("engine"),
+    );
+    // Release every request at once so they all observe the cold cache together.
+    let start = Arc::new(tokio::sync::Barrier::new(64));
+    let mut handles = Vec::new();
+    for _ in 0..64 {
+        let (engine, start) = (engine.clone(), start.clone());
+        handles.push(tokio::spawn(async move {
+            start.wait().await;
+            engine
+                .serve("http-200", HTTP_200, request(), no_caps())
+                .await
+                .map(|r| r.status())
+        }));
+    }
+    for handle in handles {
+        assert_eq!(handle.await.unwrap().expect("handler serves"), 200);
+    }
+    let r = engine.instance_stats().request;
+    assert_eq!(
+        r.cold_misses, 1,
+        "a concurrent cold burst must compile the component exactly once (single-flight), \
+         not once per request"
+    );
+    assert_eq!(
+        r.warm_hits, 63,
+        "every other request served from the warm cache"
+    );
+}
+
 /// PERF (memory-instance observability): a WARM component serves WITHOUT its bytes — so the request path
 /// can skip re-reading (and, on a remote blob backend, re-fetching over the network) a component it
 /// would only discard on a warm hit. Proves `request_component_warm` + that `serve` ignores the
