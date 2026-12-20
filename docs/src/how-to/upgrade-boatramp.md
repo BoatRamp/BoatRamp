@@ -107,6 +107,112 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.77.x → 0.78.0
+
+0.78.0 needs no store migration, and every existing `serve` config file still
+parses. It does tighten several security checks, so some configs, requests and
+data that 0.77 accepted now behave differently. Check each item below before you
+roll.
+
+### Config that `boatramp apply` now refuses
+
+- **`token_persona_claim` under multi-issuer trust needs `persona_issuer`.** If a
+  `token_claims` block trusts several issuers (an `issuer_trust` allow-list of more
+  than one, or a `suffix` family) and sets `token_persona_claim`, `apply` now
+  refuses it. Name the one issuer that personas may come from. It must be an exact
+  `allow` entry, never a suffix match:
+
+  ```json
+  "token_claims": {
+    "issuer_trust": { "allow": ["https://idp.example.com", "https://partner.example.org"] },
+    "jwks": { "discover": "oidc" },
+    "token_persona_claim": "role",
+    "persona_issuer": "https://idp.example.com"
+  }
+  ```
+
+  A config already active from 0.77 keeps serving, but until you add
+  `persona_issuer` the host seals **no** persona for it. Tokens still seal their
+  tenant. Under single-issuer trust nothing changes; `persona_issuer` is optional
+  there and must equal that issuer. See
+  [issuer-bound personas](./visitor-access.md#the-caller-on-the-other-lanes).
+- **A cron `route` must be a canonical path.** `sync` refuses a cron route with a
+  `.` or `..` segment (including `%2e`) or a backslash, and the scheduler never
+  fires one.
+
+### Requests and deploys that are now refused
+
+- **Non-canonical handler paths get `400`.** A request to a handler route whose
+  path has a `.` or `..` segment (including `%2e`) or a backslash is refused
+  before any guest runs. Static files, redirects and rewrites still see the
+  normalized path. A client that sent such paths to a handler must send the
+  canonical path.
+- **`requires` is checked on every path that makes a component reachable.**
+  `PUT /api/functions/{name}`, function rollback and alias, and site alias now
+  refuse with `422` and change nothing when the component's manifest `requires` a
+  capability this host lacks. Before, only a site route's activation checked it.
+  Run `boatramp capabilities --check <component.wasm>` in CI to catch this before
+  deploy.
+- **Tenant IDs with leading or trailing whitespace no longer resolve.** A token,
+  header or session that carries `" acme"` or `"acme "` as its tenant (own or
+  target) is refused instead of resolving a principal.
+- **Reserved `x-boatramp-*` headers are stripped.** A client, another guest, or
+  an `invoke` caller can no longer set any host-authority header
+  (`x-boatramp-verified-claims`, `x-boatramp-verified-issuer-trust`,
+  `x-boatramp-stream-principal`, `x-boatramp-trigger`, `x-boatramp-egress-depth`).
+  The host removes them before any guest runs and before any proxied upstream sees
+  the request. An integration that set one of these headers on purpose, for
+  example to test a guest, must go through the real host path instead.
+
+### MySQL tenancy is byte-exact
+
+Every host-injected tenant comparison on MySQL now compares bytes
+(`tenant = CAST(? AS BINARY)`) instead of using the column's collation.
+
+- **Rows can disappear.** Tenants that differ only by case, accent or trailing
+  space (`acme`, `ACME`, `acmé`, `acme `) are now distinct. If your data relied
+  on collation folding, so that a token saying `ACME` read rows stored as
+  `acme`, those rows stop matching after the upgrade. Before you roll, normalize
+  the stored tenant values to exactly what your tokens carry. Use a `VARCHAR` or
+  `VARBINARY` tenant column, not `CHAR(n)`.
+- **Tenant-scoped upserts have conditions.** A scoped ORM upsert on MySQL is
+  admitted only when one of these holds:
+  - every unique key includes the tenant column (an omitted `AUTO_INCREMENT`
+    key is fine);
+  - the account holds `TRIGGER` on the table and the table has no `UPDATE`
+    trigger. A global `TRIGGER` grant counts only while `partial_revokes` is off.
+
+  Upserts through a view are refused. Otherwise the ORM refuses with
+  `OrmError::UnsafeMysqlUpsert`, which names both fixes. ORM upserts and
+  `RETURNING` on MySQL failed outright in 0.77, so this does not take away a
+  working path. It does define what now works.
+
+### New config keys and rolling upgrades
+
+0.78.0 adds four optional keys. Each defaults to the 0.77 behaviour:
+
+| Key | Where | Default |
+| --- | --- | --- |
+| `control_listen` | `[serve]` | unset: `/api`, the console and `/mcp` stay on `serve.addr` |
+| `s3_ingress_containers` | `[serve]` | empty: no per-container CORS or caps |
+| `serve_compile_concurrency` | `[handlers]` | the built-in node-wide cap |
+| `persona_issuer` | `token_claims` | unset (required only as above) |
+
+An older node does **not** refuse every new key. Its behaviour differs by key:
+
+- **`persona_issuer`:** a 0.77 node and the 0.77 `apply` refuse it as an unknown
+  field.
+- **`control_listen`, `s3_ingress_containers`, `serve_compile_concurrency`:** a
+  0.77 `serve` **silently ignores** these keys. A 0.77 node given a
+  `control_listen` config still serves `/api`, the console and `/mcp` on its
+  public `serve.addr`.
+
+So, on a cluster, finish rolling every node to 0.78.0 first
+([below](#3-roll-a-cluster-node-by-node)), then add the keys. If you
+[roll back](#rollback) to 0.77 after adding `control_listen`, keep the public
+listener firewalled the way your control surface needs, because 0.77 merges the
+control surface back onto it.
+
 ## 3. Roll a cluster node by node
 
 A cluster is the same binary and the same commands as a single node. Upgrade it

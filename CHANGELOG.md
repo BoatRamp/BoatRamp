@@ -8,10 +8,38 @@ versions.
 ## [Unreleased]
 
 Targets **v0.78.0** (a minor bump: it changes some public library-crate APIs, listed first).
-Nothing changes for an existing deployment's data or guests. One config caveat during a rolling
-upgrade: a node older than this release refuses a config that uses the new
-`token_claims.persona_issuer`, `[serve].control_listen` or `[serve].s3_ingress_containers` keys,
-so finish the upgrade before you use them.
+No store migration is needed. Some security checks are tighter, so read **Breaking changes
+(behaviour)** and the [0.77.x → 0.78.0 upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-077x--0780)
+before you roll.
+
+Rolling-upgrade caveat for the new config keys:
+- **`token_claims.persona_issuer`:** a 0.77 node and the 0.77 `apply` refuse it.
+- **`[serve].control_listen`, `[serve].s3_ingress_containers` and `[handlers].serve_compile_concurrency`:**
+  a 0.77 `serve` silently ignores them. A 0.77 node with `control_listen` set keeps the control
+  surface on its public listener.
+
+Finish the upgrade on every node before you use these keys, and keep the caveat in mind when
+rolling back.
+
+### Breaking changes (behaviour)
+
+- **`token_persona_claim` under multi-issuer `issuer_trust` now requires `persona_issuer`.**
+  `boatramp apply` refuses the config until `persona_issuer` names an exact `issuer_trust.allow`
+  entry. A config already active from 0.77 keeps serving, but seals no persona until you add it.
+  Tokens still seal their tenant.
+- **MySQL tenant comparisons are byte-exact.** Tenants that differ only by case, accent or trailing
+  space no longer match each other. A deployment whose stored tenant values relied on collation
+  folding (a token's `ACME` reading rows stored as `acme`) will stop seeing those rows. Normalize
+  the stored values before upgrading.
+- **Scoped MySQL upserts have admission conditions.** A unique key must include the tenant column,
+  or the account must hold `TRIGGER` with no `UPDATE` trigger on the table. Otherwise the upsert is
+  refused with `OrmError::UnsafeMysqlUpsert`, and upserts through a view are always refused.
+- **Tenant IDs with leading or trailing whitespace are refused.**
+- **Handler paths with `.`, `..` (including `%2e`) or a backslash get `400`**, and a cron `route`
+  must be canonical (refused at `sync`).
+- **`requires` is checked on function `PUT`, rollback and alias, and on site alias** (`422`).
+- **Reserved `x-boatramp-*` headers sent by a client, a guest or an `invoke` caller are stripped**
+  before any guest or proxied upstream sees them.
 
 ### Breaking changes (public library crates)
 
