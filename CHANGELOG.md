@@ -7,7 +7,91 @@ versions.
 
 ## [Unreleased]
 
+Targets **v0.78.0** (a minor bump: it changes some public library-crate APIs, listed first).
+Nothing changes for an existing deployment's data or guests. One config caveat during a rolling
+upgrade: a node older than this release refuses a config that uses the new
+`token_claims.persona_issuer`, `[serve].control_listen` or `[serve].s3_ingress_containers` keys,
+so finish the upgrade before you use them.
+
+### Breaking changes (public library crates)
+
+- **`boatramp-core`:**
+  - `orm::OrmError` gains `DialectUnsupported` and `UnsafeMysqlUpsert`.
+  - `orm::Expr` gains `ExactValue`.
+  - `cose::VerifiedContext` gains an `issuer: Option<SealedIssuer>` field.
+  - New modules and items: `host_headers` (the reserved `x-boatramp-*` names), `path_trust`, and
+    `cose::{SealedIssuer, IssuerTrustMode, mint_context_from_issuer}`.
+
+  An exhaustive `match` on these enums, or a struct literal of `VerifiedContext`, needs updating.
+- **`boatramp-handlers`:**
+  - `SealedPrincipal::{Tenant, System}` each gain an `issuer` field, with new
+    `PrincipalIssuer` / `PrincipalIssuerTrust` types.
+  - `HandlerEngine::serve_admission` is now `async` and returns a `KeyedPermit`.
+  - `HandlerError` is now `Clone` (additive).
+  - New `host_headers` module: `HostHeader`, `HostAssertions`, `seal`, `strip_reserved`.
+- **`boatramp-cluster`:** `Forwarder::ensure_linearizable` now returns `LocalView`
+  (`Linearized` | `NeedsBarrier`) instead of `()`. There is also a new provided method,
+  `Forwarder::local_metrics`.
+- **`boatramp-types`:** `HandlerGraphqlTokenClaims` gains `persona_issuer`. The struct derives
+  `Default`, so `..Default::default()` literals keep compiling.
+- **`boatramp-node`:** `ServeConfig` gains `control_listen` and `s3_ingress_containers`.
+
+### Added
+
+- **`[serve.control_listen]`: the whole control surface on its own listener.**
+  - Set it and `/api`, the console and `/mcp` are served only on a dedicated TCP address (for
+    example a mesh IP) or a local unix socket.
+  - The public listener answers those paths with a terminal `404` and never hands them to host
+    routing.
+  - The control listener binds fail-closed before any background work starts, and it is
+    supervised and drained together with the public listener.
+  - Every directory on a unix socket's path is checked for ownership and mode. The check is aware
+    of user namespaces and of macOS ACLs.
+  - Unset (the default): nothing changes, and the control surface stays merged on `addr`.
+- **`[serve.s3_ingress_containers]`: per-container policy for the local S3-ingress face.**
+  - Each `(project, site, container)` entry sets a CORS allow-list and the `max_object_bytes`,
+    `max_concurrent_uploads` and `staging_gc_ttl_secs` caps.
+  - Until now there was no operator config path for this, so cross-origin browser `PUT`s to the
+    local face were always blocked.
+  - A `*` origin and duplicate entries are refused at load time.
+  - Empty (the default): nothing changes.
+- **`token_claims.persona_issuer`**, which binds the sealed async-lane persona to one issuer (see
+  Security).
+
 ### Security
+
+- **The async-lane persona is issuer-bound (MEDIUM).**
+  - **Before:** under multi-issuer `issuer_trust` with `token_persona_claim`, the host sealed the
+    persona from any trusted issuer's bearer. Issuer B's `"role": "admin"` then reached every async
+    consumer as if issuer A had minted it. That includes `current-principal()` and a subgraph
+    reading `sealed-principal()` through the gateway's sub-fetches.
+  - **Config:** under multi-issuer trust, `boatramp apply` now refuses `token_persona_claim` unless
+    `persona_issuer` names an exact `issuer_trust.allow` member.
+  - **Seal:** the host seals a persona only for that issuer's bearers. The envelope also records
+    the verified issuer and the host's verdict on it.
+  - **Verify:** a persona riding a `multi` seal is dropped.
+  - **Legacy seals:** a seal minted before this release carries no issuer and stays valid for up
+    to 48 hours. Its persona is kept only while every persona-sealing verifier in the project trusts
+    a single issuer, including site-level verifiers. This verdict is cached per project for 30
+    seconds.
+- **Non-canonical paths never reach a handler guest (MEDIUM).** The host matches handler routes on
+  the raw path. A guest that re-parses its URL (such as JavaScript's WHATWG `URL`) collapses
+  `..` / `%2e%2e` / `\`, so `/partner/../admin/x` could pass a `/partner/**` route and its
+  `verify_caller`, then run the guest's admin route.
+  - The host now refuses such a path with `400` before dispatch on site routes.
+  - The internal invoke funnel, also used by the stream authorizer, refuses it too.
+  - A cron `route` must be canonical: it is refused at `sync`, and the scheduler never fires one.
+- **`requires` is admitted on every path that makes a component reachable.**
+  - Until now, a component's function-manifest `requires` was only checked at a site route's
+    activation.
+  - `PUT /api/functions/{name}`, function rollback and alias, and site alias now refuse a
+    component needing a feature this host lacks, with `422` and nothing changed.
+  - The manifest is read by a streaming parser capped at 1 MiB and 32 nesting levels, instead of
+    the whole blob being buffered.
+  - A site alias's refusal names routes only for a deploy that site has run.
+- **The split control surface keeps every host-authority property.** On the control listener,
+  `/api/functions/<name>/invoke` still strips reserved headers and pins the nonce-verified egress
+  depth. The engine seals every guest-bound request whichever listener it arrived on.
 
 - **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
   `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer receives was never
@@ -54,6 +138,36 @@ versions.
   columns, and the upsert check logs a warning when it finds a `CHAR` tenant column.
 
 ### Fixed
+
+- **A consumer group could miss a message published right after it registered on another node
+  (cluster).**
+  - **Cause:** a publisher decided whether to retain a message for the topic's groups from its OWN
+    applied view, which can lag a registration just committed elsewhere. A stale "no groups" left
+    the message out of the group's log permanently.
+  - **Fix:** a "no groups" answer is now confirmed against a linearizable view before retention is
+    skipped. On the leader, or in-process, this is a read-index. On a follower behind the HTTP or
+    overlay mesh, it is a replicated barrier write the node waits to see applied. The barrier is an
+    ordinary `Put`, so replicas on different versions apply it identically.
+  - **Cost:** topics that already have groups pay nothing extra. A plain work-queue publish pays one
+    confirm round, and concurrent publishes coalesce into at most one running plus one queued round.
+    A `publish_batch` confirms once for the whole batch.
+  - **Stuck rounds:** each round has an overall deadline of 45 seconds and fails retryably instead
+    of hanging.
+  - **Barrier keys** (`mqlinearize/…`) are excluded from KV export, import and migrate, and a
+    revoked node's barrier keys are swept with its trust keys.
+- **Purge and retention-sweep delete sets on networked followers.** They now really wait for a
+  linearizable view. Before, the HTTP and overlay forwarders made that step a no-op.
+- **Serve-path cold compiles are single-flighted.**
+  - Before, a burst of requests to a cold component ran one compile per request on the async
+    workers, which could starve already-running guests into `504` timeouts.
+  - Now one compile runs per `(lane, component)`, off the async workers, under a node-wide cap
+    (`[handlers] serve_compile_concurrency`).
+  - Deterministic failures are negative-cached for 5 seconds; transient ones are never cached.
+  - The per-component gate maps are reaped, so they no longer grow with every deploy.
+- **CI:**
+  - The in-VM attic cache is a cache, not a dependency: it falls back to building from source.
+  - The cluster raft suite uses per-job cargo directories under `$RUNNER_TEMP`.
+  - Every third-party action on the release path is pinned to a full commit SHA.
 
 - **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only
   `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for the MySQL dialect, so every ORM upsert or
