@@ -484,6 +484,12 @@ impl ClusterNode {
         // Also drop the node's advisory address (the `MeshAddrObserver` removes it
         // from every node's live directory as the delete replicates).
         batch.push(KvWriteOp::Delete(crate::raft::addr_key(node)));
+        // And its messaging linearize-barrier keys (`mqlinearize/<node>/…`): per-node coordination
+        // state only that node's barriers ever clean up, so a removed node's would otherwise linger.
+        let barrier_prefix = format!("{}{node}/", boatramp_core::messaging::LINEARIZE_KEY_PREFIX);
+        for key in self.kv.list_prefix(&barrier_prefix).await? {
+            batch.push(KvWriteOp::Delete(key));
+        }
         if !batch.is_empty() {
             self.kv.write_batch(batch).await?;
         }
@@ -1664,6 +1670,13 @@ mod tests {
         // couldn't drop the voter).
         let target = if leader == 3 { 1 } else { 3 };
         let target_key = ids[&target].public_key().to_vec();
+        // The target has left linearize-barrier keys behind (and a survivor has its own).
+        use boatramp_core::kv::KvStore as _;
+        let target_barrier = format!("mqlinearize/{target}/1734/00000000000000000003");
+        let survivor_barrier = format!("mqlinearize/{leader}/1734/00000000000000000009");
+        for key in [&target_barrier, &survivor_barrier] {
+            nodes[&leader].kv.put(key, Vec::new()).await.unwrap();
+        }
 
         nodes[&leader].revoke(target).await.unwrap();
 
@@ -1708,6 +1721,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(dropped, "the revoked node must be dropped from the quorum");
+
+        // The revoked node's barrier keys are swept with it; a survivor's are untouched.
+        let mut swept = false;
+        for _ in 0..600 {
+            if nodes[&leader]
+                .kv
+                .get(&target_barrier)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                swept = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            swept,
+            "the revoked node's linearize-barrier keys must be swept"
+        );
+        assert!(
+            nodes[&leader]
+                .kv
+                .get(&survivor_barrier)
+                .await
+                .unwrap()
+                .is_some(),
+            "a surviving node's barrier key is kept"
+        );
 
         for (_, node) in nodes {
             node.raft.shutdown().await.unwrap();
