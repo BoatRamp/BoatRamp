@@ -89,8 +89,8 @@ flags unique to each command:
 | [`scrub`](#boatramp-scrub) | Verify every stored blob still hashes to its key. |
 | [`cert-status`](#boatramp-cert-status) | Show cluster-managed certificate status. |
 | [`version`](#boatramp-version) | Report the boatramp version — this binary's, or a running daemon's. |
-| [`completions <shell>`](#boatramp-completions-man) | Print a shell-completion script. |
-| [`man`](#boatramp-completions-man) | Render the man page to stdout. |
+| [`completions <shell>`](#boatramp-completions--man) | Print a shell-completion script. |
+| [`man`](#boatramp-completions--man) | Render the man page to stdout. |
 | [`cloudflare`](#boatramp-cloudflare) | Deploy to Cloudflare Containers natively over the REST API (`cluster` feature). |
 | [`forward`](#boatramp-forward) | Forward a local port to an in-cluster service over the overlay fabric (`overlay` feature). |
 | [`expose`](#boatramp-expose) | Publish a local service INTO the cluster over the overlay fabric — the reverse of `forward` (`overlay` feature). |
@@ -329,6 +329,14 @@ object. With no flag it is a plain report; `--check <component.wasm>` is the
 shift-left CI gate — it scans a component's manifest `requires` and exits
 non-zero if this build is missing any required capability (needs the `handlers`
 feature).
+
+The server applies the same check at deploy time, on every path that makes a
+component reachable. It refuses with `422` and changes nothing when a component's
+`requires` names a capability the host lacks. The paths are: a site route's
+activation (including queue consumers), `PUT /api/functions/{name}`, a function
+rollback or alias, and a site alias. The manifest is read as a stream, capped at
+1 MiB and 32 nesting levels; a larger or deeper one is refused rather than
+guessed.
 
 | Flag | Description |
 | --- | --- |

@@ -21,7 +21,7 @@ single-project behaviour, and cannot be deleted.
 a content hash. A deployment is created, then [activated](#activation); it never
 changes in place.
 
-**Activation** — flipping a site's *current* pointer to a deployment, making it the
+<a id="activation"></a>**Activation** — flipping a site's *current* pointer to a deployment, making it the
 live one. The reverse is a rollback (activating an earlier deployment).
 
 **Current** — the deployment a site serves by default. One per site.
@@ -43,7 +43,7 @@ of) activation. The id is an unguessable content hash.
 **Handler** — a WebAssembly [component](#component) bound to a route, run in an
 in-process sandbox. See the [compute model](../explanation/compute-model.md).
 
-**Component** — a `wasm32-wasip2` WebAssembly component: the artifact a handler,
+<a id="component"></a>**Component** — a `wasm32-wasip2` WebAssembly component: the artifact a handler,
 consumer, or stream runs.
 
 **Consumer** — a message-triggered handler, invoked once per message on a topic.

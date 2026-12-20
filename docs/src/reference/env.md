@@ -214,7 +214,7 @@ See [boatramp.cfg](./boatramp-cfg.md) and
 
 The four tenancy/capability variables above set the **fleet** posture; a **per-project** override of
 the same knobs is config-file only (see
-[`security.projects`](./boatramp-cfg.md#securityprojects)). Guest-admin surface knobs
+[`security.projects`](./boatramp-cfg.md#securityprojects-per-project-posture-v047)). Guest-admin surface knobs
 (`allow_guest_admin_*`) and `allow_guest_email` are **file-only** — not env-settable.
 
 ## Handler backends
