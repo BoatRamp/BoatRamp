@@ -351,6 +351,19 @@ async fn linearize_once(
     }
 }
 
+type LinearizeFlight =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>;
+
+/// [`RaftMessaging::ensure_caught_up`]'s coalescing slots.
+#[derive(Default)]
+struct LinearizeSlots {
+    /// The barrier currently running (or the last one that ran).
+    running: Option<LinearizeFlight>,
+    /// The barrier queued behind it (not started yet), with its sequence number — every caller
+    /// arriving meanwhile joins it.
+    queued: Option<(u64, LinearizeFlight)>,
+}
+
 /// Applied-state key prefix of the linearize barriers (`mqlinearize/<node>/<incarnation>/<n>`, a
 /// handful of keys per node — each barrier deletes the older ones it sees) — see
 /// `RaftMessaging::ensure_caught_up`.
@@ -391,19 +404,13 @@ pub struct RaftMessaging {
     commit_queue: StdMutex<Vec<ClusterPublishJob>>,
     /// The group-commit gate (A2): the single propose turn (see [`commit_queue`](Self::commit_queue)).
     commit_gate: futures::lock::Mutex<()>,
-    /// The latest linearize barrier in flight ([`ensure_caught_up`](Self::ensure_caught_up)) and its
-    /// start sequence: a caller joins it iff it started after the caller arrived, else starts a new
-    /// one (barriers may overlap — a late arrival never waits for an older barrier to finish first).
-    #[allow(clippy::type_complexity)]
-    linearize_flight: StdMutex<
-        Option<(
-            u64,
-            futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>,
-        )>,
-    >,
-    /// Linearize barriers started / completed (monotonic) — the coalescing bookkeeping.
-    linearize_started: AtomicU64,
-    linearize_completed: Arc<AtomicU64>,
+    /// The linearize coalescer ([`ensure_caught_up`](Self::ensure_caught_up)): at most one running
+    /// and one queued barrier.
+    linearize: Arc<StdMutex<LinearizeSlots>>,
+    /// Barrier sequence (numbers each barrier's key).
+    linearize_seq: AtomicU64,
+    /// Linearize rounds actually run (read-index or barrier) — observability + the coalescing test.
+    linearize_rounds: Arc<AtomicU64>,
     /// This coordinator's barrier incarnation (distinguishes its barrier values from a previous
     /// process's under the same per-node key).
     linearize_incarnation: u64,
@@ -466,9 +473,9 @@ impl RaftMessaging {
             rate_buckets: StdMutex::new(std::collections::HashMap::new()),
             wake: messaging::Wake::new(),
             last_rebuild_ms: AtomicU64::new(0),
-            linearize_flight: StdMutex::new(None),
-            linearize_started: AtomicU64::new(0),
-            linearize_completed: Arc::new(AtomicU64::new(0)),
+            linearize: Arc::new(StdMutex::new(LinearizeSlots::default())),
+            linearize_seq: AtomicU64::new(0),
+            linearize_rounds: Arc::new(AtomicU64::new(0)),
             linearize_incarnation: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -670,7 +677,9 @@ impl RaftMessaging {
     /// [`publish_ctx`](Messaging::publish_ctx) (single) and
     /// [`publish_batch_ctx`](Messaging::publish_batch_ctx) (A4 batch) so both take the identical
     /// A3-inline / SA1-budget / grouped-retain decisions. Returns the minted id (for the post-commit
-    /// broadcast) + the op the caller's group-commit will propose.
+    /// broadcast) + the op the caller's group-commit will propose. `retain` is the caller's
+    /// [`retain_for_groups`](Self::retain_for_groups) decision for `topic`.
+    #[allow(clippy::too_many_arguments)]
     async fn build_publish_op(
         &self,
         topic: &str,
@@ -679,18 +688,9 @@ impl RaftMessaging {
         not_before_ms: u64,
         expires_at_ms: u64,
         priority: u8,
+        retain: bool,
     ) -> Result<(String, WriteOp), MessagingError> {
         let id = self.next_id();
-        // Retain for the topic's consumer groups iff it has any. The local applied view can LAG a
-        // registration committed on another node, and trusting a stale "no groups" would leave this
-        // message out of that group's log forever (a publish right after a group registered
-        // elsewhere must never miss it). "Groups exist" is safe to act on as-is (retaining for a
-        // just-deleted group only costs a sweep-reclaimed copy), so only a NO-groups answer is
-        // confirmed against a linearizable view first; a grouped topic pays nothing extra.
-        let retain = self.topic_has_groups(topic).await || {
-            self.ensure_caught_up().await?;
-            self.topic_has_groups(topic).await
-        };
         // A3: a small work-queue payload rides IN the replicated index record (via the proposal
         // below) — no object-store write, no round-trip. Only work-queue (grouped keeps the shared
         // object every group reads) and only up to `INLINE_MAX` (larger ⇒ object store). Otherwise:
@@ -760,56 +760,77 @@ impl RaftMessaging {
             .map_err(|e| MessagingError::Backend(e.to_string()))
     }
 
+    /// Whether a publish to `topic` must be retained for the topic's consumer groups (iff it has
+    /// any). The local applied view can LAG a registration committed on another node, and trusting
+    /// a stale "no groups" would leave the message out of that group's log forever (a publish right
+    /// after a group registered elsewhere must never miss it). "Groups exist" is safe to act on as-is
+    /// (retaining for a just-deleted group only costs a sweep-reclaimed copy), so only a NO-groups
+    /// answer is confirmed against a linearizable view ([`ensure_caught_up`](Self::ensure_caught_up))
+    /// first; a grouped topic pays nothing extra.
+    async fn retain_for_groups(&self, topic: &str) -> Result<bool, MessagingError> {
+        if self.topic_has_groups(topic).await {
+            return Ok(true);
+        }
+        self.ensure_caught_up().await?;
+        Ok(self.topic_has_groups(topic).await)
+    }
+
     /// Make this node's applied view linearizable w.r.t. the leader before a LOCAL read whose
     /// answer must not lag a committed write: a purge / retention-sweep delete set (else a follower
     /// proposes an INCOMPLETE batch that never converges) and the publisher's NO-groups retain
     /// decision (else a publish right after a group registered elsewhere is never retained for it —
-    /// see `build_publish_op`). Only the *propose* forwards to the leader; the *read* does not, so it
-    /// is anchored here.
+    /// see `retain_for_groups`). Only the *propose* forwards to the leader; the *read* does not, so
+    /// it is anchored here.
     ///
     /// The forwarder establishes it locally when it can (a read-index — in-process, or on the leader
-    /// of a networked cluster); otherwise this commits a replicated BARRIER — a `Put` of a per-node
-    /// nonce under [`LINEARIZE_KEY_PREFIX`] through the leader — and waits until it is visible in this
-    /// node's applied state. The barrier is an ordinary write every replica of every version applies
+    /// of a networked cluster); otherwise this commits a replicated BARRIER — a `Put` of this node's
+    /// next `mqlinearize/<node>/<incarnation>/<n>` key (see [`linearize_once`]) through the leader —
+    /// and waits until it is visible in this node's applied state. The barrier is an ordinary write every replica of every version applies
     /// identically, and since it is committed after anything committed before the call, seeing it
     /// applied locally means everything before it is applied too.
     ///
-    /// Concurrent callers COALESCE: a caller is satisfied by any barrier that STARTED after it
-    /// arrived, so a burst of no-groups publishes costs one barrier round, not one each.
+    /// Concurrent callers COALESCE into at most ONE running barrier plus ONE queued barrier: a
+    /// caller that arrives while a barrier runs joins the single queued one (which starts only once
+    /// the running one finishes — i.e. after every caller joined to it arrived), so a burst of N
+    /// no-groups publishes costs about two rounds, not N. A caller never joins a barrier that has
+    /// already started (its commit / read-index might precede the caller's own predecessor write).
     async fn ensure_caught_up(&self) -> Result<(), MessagingError> {
-        // Any barrier that STARTED after this point satisfies the caller.
-        let arrived = self.linearize_started.load(Ordering::SeqCst);
         let flight = {
-            let mut slot = self.linearize_flight.lock().expect("linearize lock");
-            if self.linearize_completed.load(Ordering::SeqCst) > arrived {
-                return Ok(());
-            }
-            match slot.as_ref() {
-                // Join a barrier already in flight that started after we arrived.
-                Some((g, f)) if *g > arrived => f.clone(),
-                _ => {
-                    let g = self.linearize_started.fetch_add(1, Ordering::SeqCst) + 1;
-                    let (forward, state, node, incarnation, completed) = (
-                        self.forward.clone(),
-                        self.state.clone(),
-                        self.node_id,
-                        self.linearize_incarnation,
-                        self.linearize_completed.clone(),
-                    );
-                    let f = async move {
-                        let r = linearize_once(forward, state, node, incarnation, g)
-                            .await
-                            .map_err(|e| e.to_string());
-                        if r.is_ok() {
-                            completed.fetch_max(g, Ordering::SeqCst);
-                        }
-                        r
+            let mut slots = self.linearize.lock().expect("linearize lock");
+            if let Some((_, queued)) = slots.queued.as_ref() {
+                queued.clone()
+            } else {
+                let g = self.linearize_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let running = slots.running.clone();
+                let slots_ref = self.linearize.clone();
+                let (forward, state, node, incarnation, rounds) = (
+                    self.forward.clone(),
+                    self.state.clone(),
+                    self.node_id,
+                    self.linearize_incarnation,
+                    self.linearize_rounds.clone(),
+                );
+                let f = async move {
+                    // Start only after the barrier running when this one was queued has finished.
+                    if let Some(running) = running {
+                        let _ = running.await;
                     }
-                    .boxed()
-                    .shared();
-                    *slot = Some((g, f.clone()));
-                    f
+                    // Promote: from here on this barrier is RUNNING, so later arrivals queue anew.
+                    {
+                        let mut slots = slots_ref.lock().expect("linearize lock");
+                        if slots.queued.as_ref().is_some_and(|(q, _)| *q == g) {
+                            slots.running = slots.queued.take().map(|(_, f)| f);
+                        }
+                    }
+                    rounds.fetch_add(1, Ordering::SeqCst);
+                    linearize_once(forward, state, node, incarnation, g)
+                        .await
+                        .map_err(|e| e.to_string())
                 }
+                .boxed()
+                .shared();
+                slots.queued = Some((g, f.clone()));
+                f
             }
         };
         flight.await.map_err(MessagingError::Backend)
@@ -979,7 +1000,15 @@ impl Messaging for RaftMessaging {
         // then commit it in one group-commit. Factored so `publish_batch_ctx` reuses the identical
         // A3/SA1/retain decisions and coalesces N messages into one Raft entry.
         let (id, op) = self
-            .build_publish_op(topic, payload, signed_context, 0, 0, 0)
+            .build_publish_op(
+                topic,
+                payload,
+                signed_context,
+                0,
+                0,
+                0,
+                self.retain_for_groups(topic).await?,
+            )
             .await?;
         // Group-commit (A2): coalesce this MqPublish with other concurrent ones into a single
         // WriteOp::Batch proposal (one Raft round-trip per group). Returns only after the group is
@@ -1008,7 +1037,15 @@ impl Messaging for RaftMessaging {
             now_unix_ms().saturating_add(delay.as_millis() as u64)
         };
         let (id, op) = self
-            .build_publish_op(topic, payload, signed_context, not_before_ms, 0, 0)
+            .build_publish_op(
+                topic,
+                payload,
+                signed_context,
+                not_before_ms,
+                0,
+                0,
+                self.retain_for_groups(topic).await?,
+            )
             .await?;
         self.group_commit(vec![op]).await?;
         self.bus.broadcast(topic, &id, payload);
@@ -1032,7 +1069,15 @@ impl Messaging for RaftMessaging {
             now_unix_ms().saturating_add(ttl.as_millis() as u64)
         };
         let (id, op) = self
-            .build_publish_op(topic, payload, signed_context, 0, expires_at_ms, 0)
+            .build_publish_op(
+                topic,
+                payload,
+                signed_context,
+                0,
+                expires_at_ms,
+                0,
+                self.retain_for_groups(topic).await?,
+            )
             .await?;
         self.group_commit(vec![op]).await?;
         self.bus.broadcast(topic, &id, payload);
@@ -1050,7 +1095,15 @@ impl Messaging for RaftMessaging {
         self.enforce_topic_policy(topic, 1).await?;
         // Delivery-mode priority (P2): higher leases first (ties FIFO); 0 = normal. Work-queue only.
         let (id, op) = self
-            .build_publish_op(topic, payload, signed_context, 0, 0, priority)
+            .build_publish_op(
+                topic,
+                payload,
+                signed_context,
+                0,
+                0,
+                priority,
+                self.retain_for_groups(topic).await?,
+            )
             .await?;
         self.group_commit(vec![op]).await?;
         self.bus.broadcast(topic, &id, payload);
@@ -1080,11 +1133,33 @@ impl Messaging for RaftMessaging {
         // `MqPublish` op (each doing its own payload-first object-store write + A3/SA1 decision), then
         // a single `group_commit`. Fail-all: any build error returns before we commit, so no message
         // in the batch is delivered. Every message shares the one host-minted `signed_context`.
+        // The retain decision ONCE per distinct topic, with at most ONE linearize round for the whole
+        // batch (every no-groups topic is re-read after the same barrier) — never one per message.
+        let mut retain: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+        for topic in per_topic_count.keys() {
+            retain.insert(topic, self.topic_has_groups(topic).await);
+        }
+        if retain.values().any(|r| !r) {
+            self.ensure_caught_up().await?;
+            for (topic, r) in &mut retain {
+                if !*r {
+                    *r = self.topic_has_groups(topic).await;
+                }
+            }
+        }
         let mut ops = Vec::with_capacity(messages.len());
         let mut broadcasts: Vec<(&str, String, &[u8])> = Vec::with_capacity(messages.len());
         for (topic, payload) in messages {
             let (id, op) = self
-                .build_publish_op(topic, payload, signed_context, 0, 0, 0)
+                .build_publish_op(
+                    topic,
+                    payload,
+                    signed_context,
+                    0,
+                    0,
+                    0,
+                    retain[topic.as_str()],
+                )
                 .await?;
             ops.push(op);
             broadcasts.push((topic.as_str(), id, payload.as_slice()));
@@ -2965,6 +3040,73 @@ mod tests {
             println!(
                 "GROUP-RETENTION RACE OK (barrier_only={barrier_only}): lagging-follower publish \
                  took {publish_took:?} (waited out the injected 1.5s apply lag)"
+            );
+            shutdown(rafts).await;
+        }
+    }
+
+    /// The no-groups confirm COALESCES: N concurrent no-groups publishes on a lagging follower cost
+    /// at most two linearize rounds (one running + one queued that every later arrival joins), and a
+    /// guest `publish_batch` of N messages costs exactly ONE round — never one per message (a
+    /// guest-triggerable amplification otherwise). The follower's apply is held back so every
+    /// concurrent caller arrives while the first round is still running (deterministic under any
+    /// load). Over both the read-index and the barrier path. Mutations: let a caller start its own
+    /// round instead of joining the queued one ⇒ ~N rounds (RED); confirm per message in the batch ⇒
+    /// N rounds (RED).
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_no_groups_confirm_coalesces_concurrent_and_batched_publishes() {
+        const N: usize = 64;
+        for barrier_only in [false, true] {
+            let (rafts, mqs, sms) = cluster_mq_with_sms(barrier_only).await;
+            let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+            let f = (1..=3u64).find(|id| *id != leader).unwrap();
+            let mq = mqs[&f].clone();
+            // Warm up (first contact with the leader), then hold the follower's apply back.
+            mq.publish("warm", b"w").await.unwrap();
+            sms[&f].set_apply_delay_ms(300);
+            // Leave the follower an apply backlog, so a linearize round (which must wait it out)
+            // spans the whole burst's arrival.
+            mqs[&leader].publish("prime", b"p").await.unwrap();
+
+            let before = mq.linearize_rounds.load(Ordering::SeqCst);
+            let gate = Arc::new(tokio::sync::Barrier::new(N));
+            let mut tasks = Vec::new();
+            for i in 0..N {
+                let (mq, gate) = (mq.clone(), gate.clone());
+                tasks.push(tokio::spawn(async move {
+                    gate.wait().await;
+                    mq.publish("plain", format!("m{i}").as_bytes())
+                        .await
+                        .unwrap();
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            let concurrent = mq.linearize_rounds.load(Ordering::SeqCst) - before;
+            assert!(
+                (1..=2).contains(&concurrent),
+                "barrier_only={barrier_only}: {N} concurrent no-groups publishes ran {concurrent} \
+                 linearize rounds (want <= 2)"
+            );
+
+            mqs[&leader].publish("prime", b"p").await.unwrap();
+            let before = mq.linearize_rounds.load(Ordering::SeqCst);
+            let batch: Vec<(String, Vec<u8>)> = (0..N)
+                .map(|i| (format!("plain-{}", i % 2), format!("b{i}").into_bytes()))
+                .collect();
+            mq.publish_batch_ctx(&batch, None).await.unwrap();
+            let batched = mq.linearize_rounds.load(Ordering::SeqCst) - before;
+            assert_eq!(
+                batched, 1,
+                "barrier_only={barrier_only}: a batch of {N} no-groups messages over 2 topics must \
+                 cost exactly ONE linearize round"
+            );
+            sms[&f].set_apply_delay_ms(0);
+            println!(
+                "LINEARIZE COALESCING OK (barrier_only={barrier_only}): {N} concurrent -> \
+                 {concurrent} round(s); batch of {N} -> {batched}"
             );
             shutdown(rafts).await;
         }
