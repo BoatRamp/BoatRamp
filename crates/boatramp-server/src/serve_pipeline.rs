@@ -1178,6 +1178,15 @@ async fn serve_resolved(
             request.method().as_str(),
             request_path,
         ) {
+            // Canonical-path guard: the host matched this handler route on the RAW path; a guest
+            // that re-parses its request URL (the WHATWG `URL` of a JavaScript component) would
+            // collapse `..` / `%2e%2e` / `\` and could dispatch to a different route than the one
+            // the host verified (`verify_caller`, route config). Such a path never reaches a guest.
+            if !route::handler_path_is_canonical(request_path)
+                || !route::handler_path_is_canonical(request.uri().path())
+            {
+                return (StatusCode::BAD_REQUEST, "non-canonical request path\n").into_response();
+            }
             return apply_vary(
                 dispatch_handler(
                     handlers,

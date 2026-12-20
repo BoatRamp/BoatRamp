@@ -12254,6 +12254,114 @@ async fn verify_caller_forwards_verified_sub_and_fails_closed_before_guest() {
     println!("VERIFY-CALLER E2E OK");
 }
 
+/// Canonical-path guard (host-route confusion): a handler route is matched on the RAW path, so a
+/// path a guest's URL parser would rewrite (`..`, `%2e%2e`, `.%2E`, `.`, `\\`) must never reach the
+/// guest — a JavaScript component re-parsing `/partner/../admin/x` would dispatch its admin route
+/// under the host's partner-route verification. Each such request is `400` and the guest never runs
+/// (witnessed by the `kv-counter` hit count); a canonical path still serves. Marker
+/// `HANDLER CANONICAL-PATH GUARD OK`.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn handler_routes_refuse_non_canonical_paths_before_the_guest() {
+    use boatramp_core::config::{HandlerConfig, HandlersSiteConfig};
+    use boatramp_handlers::{HandlerEngine, Limits};
+
+    const KV_COUNTER: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/kv-counter.wasm");
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let hash = sha256_hex(KV_COUNTER);
+    let stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(KV_COUNTER)) }).boxed();
+    deploy.put_blob(&hash, stream).await.unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "c.wasm".to_string(),
+        FileEntry {
+            hash: hash.clone(),
+            size: KV_COUNTER.len() as u64,
+            content_type: None,
+            variants: BTreeMap::new(),
+        },
+    );
+    let handler = HandlerConfig {
+        route: "/partner/**".to_string(),
+        component: "c.wasm".to_string(),
+        imports: vec!["wasi:keyvalue".to_string()],
+        ..serde_json::from_value(serde_json::json!({ "route": "/", "component": "c.wasm" }))
+            .unwrap()
+    };
+    let manifest = Manifest {
+        files,
+        config: DeployConfig {
+            handlers: vec![handler],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "web", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "web",
+            &SiteConfig {
+                handlers: Some(
+                    HandlersSiteConfig::builder()
+                        .enabled(true)
+                        .allow_imports(vec!["wasi:keyvalue".to_string()])
+                        .build(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv, storage, None, None);
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+    let call = |app: axum::Router, path: &str| {
+        let uri = format!("/_sites/web{path}");
+        async move {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    let (st, body) = call(app.clone(), "/partner/x").await;
+    assert_eq!((st, body.as_str()), (StatusCode::OK, "hits=1\n"));
+    for bad in [
+        "/partner/../admin/x",
+        "/partner/%2e%2e/admin/x",
+        "/partner/.%2E/admin/x",
+        "/partner/./x",
+        "/partner/%2E/x",
+        "/partner/a\\..\\x",
+    ] {
+        let (st, body) = call(app.clone(), bad).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad} must be refused: {body}");
+    }
+    let (st, body) = call(app.clone(), "/partner/a.b/...").await;
+    assert_eq!(
+        (st, body.as_str()),
+        (StatusCode::OK, "hits=2\n"),
+        "the guest ran only on the two canonical paths"
+    );
+    println!("HANDLER CANONICAL-PATH GUARD OK");
+}
+
 /// F1 gate (Security review): observe the GUEST-VISIBLE `x-boatramp-verified-claims` header end to
 /// end, via the `http-200` fixture's `/echo-header` branch (which reflects the header the guest
 /// actually received). This is the mutation-resistant proof of the SOLE-WRITER invariant for the

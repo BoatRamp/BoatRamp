@@ -305,6 +305,15 @@ impl DeployConfig {
         }
         for cron in &self.crons {
             check_cron_schedule(&cron.schedule)?;
+            // A cron dispatches to a handler like a request does, so its route obeys the same
+            // canonical-path rule the host enforces on every handler request.
+            if !crate::route::handler_path_is_canonical(&cron.route) {
+                return Err(ConfigError::parse(format!(
+                    "cron route {:?} has a `.`/`..` segment (also `%2e`) or a backslash — use the \
+                     canonical path",
+                    cron.route
+                )));
+            }
             if !handler_patterns.iter().any(|p| p.is_match(&cron.route)) {
                 return Err(ConfigError::parse(format!(
                     "cron route {} is not served by any declared handler",
@@ -4466,6 +4475,14 @@ mod tests {
             )
             .is_err()
         );
+        // A non-canonical cron route is refused even when a handler pattern matches it.
+        for bad in ["/tasks/../x", "/tasks/%2e%2e/x", "/tasks/./x", "/tasks\\x"] {
+            let ron = format!(
+                r#"( handlers: [ ( route: "/**", component: "a.wasm" ) ],
+                 crons: [ ( schedule: "0 0 * * *", route: {bad:?} ) ] )"#
+            );
+            assert!(DeployConfig::from_ron(&ron).is_err(), "{bad}");
+        }
         // A cron whose route IS served validates.
         assert!(
             DeployConfig::from_ron(

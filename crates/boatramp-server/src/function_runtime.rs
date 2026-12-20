@@ -2197,6 +2197,17 @@ fn build_internal_request(request: boatramp_handlers::InvokeRequest) -> Result<R
     } else {
         format!("/{}", request.path)
     };
+    // Canonical-path guard (the internal-invoke twin of the handler-route guard in
+    // `serve_pipeline`): this is the one funnel for a guest's `invoke` AND the stream lane's guest
+    // authorizer (which forwards the CLIENT's raw request path). A callee that re-parses its URL
+    // (a JavaScript component's WHATWG `URL`) would collapse `..` / `%2e%2e` / `\` and could route
+    // differently than the path that was authorized — so such a path never reaches a callee.
+    let path_only = path.split(['?', '#']).next().unwrap_or("/");
+    if !boatramp_core::route::handler_path_is_canonical(path_only) {
+        return Err(format!(
+            "non-canonical invoke path {path_only:?} (dot segments or backslashes) is refused"
+        ));
+    }
     let mut builder = axum::http::Request::builder()
         .method(request.method.as_str())
         .uri(format!("http://{INVOKE_AUTHORITY}{path}"));
@@ -4767,5 +4778,30 @@ mod verify_caller_invoke_strip_tests {
             "the forwarded bearer is preserved"
         );
         println!("VERIFY-CALLER INVOKE-STRIP OK");
+    }
+
+    /// The internal-invoke funnel (guest `invoke` + the stream authorizer) refuses a non-canonical
+    /// path before any callee runs; a canonical one (query and all) builds unchanged.
+    #[test]
+    fn internal_invoke_refuses_non_canonical_paths() {
+        let req = |path: &str| boatramp_handlers::InvokeRequest {
+            method: "GET".to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        for bad in [
+            "/partner/../admin",
+            "/partner/%2e%2e/admin",
+            "partner/.%2E/admin",
+            "/partner/./x",
+            "/partner\\admin",
+            "/partner/..?x=1",
+        ] {
+            assert!(build_internal_request(req(bad)).is_err(), "{bad}");
+        }
+        let ok = build_internal_request(req("/partner/a.b/...?next=/../x")).unwrap();
+        assert_eq!(ok.uri().path(), "/partner/a.b/...");
+        assert_eq!(ok.uri().query(), Some("next=/../x"));
     }
 }

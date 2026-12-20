@@ -243,6 +243,26 @@ pub fn match_handler<'a>(
     })
 }
 
+/// Whether a raw request `path` is canonical for HANDLER routing: no `.` / `..` path segment —
+/// also when spelled with `%2e` / `%2E` (`.%2e`, `%2E%2E`, …) — and no backslash. A URL normaliser
+/// (the WHATWG `URL` a JavaScript guest parses its request with) rewrites exactly these, so a
+/// non-canonical path could be matched to one handler route by the host and dispatched to a
+/// different route inside the guest; the host refuses such a request to a handler (`400`) before
+/// dispatch.
+#[must_use]
+pub fn handler_path_is_canonical(path: &str) -> bool {
+    !path.contains('\\') && path.split('/').all(|seg| !is_dot_segment(seg))
+}
+
+/// `.` / `..`, each dot possibly percent-encoded as `%2e` / `%2E`.
+fn is_dot_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
+}
+
 /// Whether a handler's declared `methods` answer a request `method`. This is the SINGLE
 /// method-matching predicate [`match_handler`] enforces, so the tested predicate is the
 /// enforced predicate.
@@ -528,6 +548,36 @@ fn is_html(path: &str, content_type: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_paths_with_dot_segments_or_backslashes_are_not_canonical() {
+        for ok in [
+            "/",
+            "/a/b",
+            "/a/...",
+            "/a/.b",
+            "/a/b.",
+            "/a//b",
+            "/a/%2f..",
+            "/%2e%2e%2e",
+            "",
+        ] {
+            assert!(handler_path_is_canonical(ok), "{ok}");
+        }
+        for bad in [
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a/%2E./b",
+            "/a/.%2e",
+            "/..",
+            "/.",
+            "/a\\b",
+            "/a/%2E",
+        ] {
+            assert!(!handler_path_is_canonical(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn dot_segments_are_collapsed_and_cannot_escape_root() {
