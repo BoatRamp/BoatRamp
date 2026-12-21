@@ -45,42 +45,66 @@ the host executes each statement as the owner. The function can also do everythi
 function can — sync an external source over `wasi:http`, compute, log — so a data migration
 and its schema change live in one author-controlled step.
 
-Write the step with the [handler SDK](./author-with-the-sdk.md)'s `migrate` module. In Rust
-(from `examples/handlers/migrate-fn`):
+Write the step with the [handler SDK](./author-with-the-sdk.md)'s `migrate` module. The step's
+`args` (from the migration plan you uploaded — trusted, operator-authored input) arrive as the
+request body; use them to **select** fixed DDL the function carries, never as SQL to run: the
+statements execute as the project's owner role, so interpolating anything untrusted into them is
+owner-level SQL injection. In Rust:
 
 ```rust
 use boatramp_sdk::migrate::{self, MigrateError};
 use boatramp_sdk::{Ctx, Request, Response};
 
+/// The DDL this step can run, by name. Nothing from the request becomes SQL.
+fn ddl(step: &str) -> Option<&'static str> {
+    match step {
+        "add-order-note" => Some("ALTER TABLE orders ADD COLUMN IF NOT EXISTS note TEXT"),
+        "index-order-status" => Some("CREATE INDEX IF NOT EXISTS orders_status ON orders (status)"),
+        _ => None,
+    }
+}
+
 #[boatramp_sdk::http]
 fn step(_ctx: Ctx, req: Request) -> Response {
-    // The step's `args` arrive as the request body.
-    let sql = String::from_utf8_lossy(req.body()).to_string();
-    match migrate::exec(&sql) {
-        Ok(()) => Response::text("exec-ok"),
+    let Some(sql) = ddl(String::from_utf8_lossy(req.body()).trim()) else {
+        return Response::text("unknown step").with_status(400);
+    };
+    match migrate::exec(sql) {
+        Ok(()) => Response::text("ok"),
         // Every refusal is a typed case: not-a-migration / ledger-protected / txn-control / sql.
-        Err(MigrateError::Sql(m)) => Response::text(format!("exec-err:sql:{m}")).with_status(500),
-        Err(e) => Response::text(format!("exec-err:{}", e.kind())).with_status(500),
+        Err(MigrateError::Sql(m)) => Response::text(format!("sql: {m}")).with_status(500),
+        Err(e) => Response::text(e.kind()).with_status(500),
     }
 }
 ```
 
-In TypeScript (from `examples/handlers/migrate-fn-js`):
+In TypeScript:
 
 ```ts
 import { http, text } from "@boatramp/sdk";
 import * as migrate from "@boatramp/sdk/migrate";
 
+/** The DDL this step can run, by name. Nothing from the request becomes SQL. */
+const DDL: Record<string, string> = {
+  "add-order-note": "ALTER TABLE orders ADD COLUMN IF NOT EXISTS note TEXT",
+  "index-order-status": "CREATE INDEX IF NOT EXISTS orders_status ON orders (status)",
+};
+
 http(async (_ctx, req) => {
+  const sql = DDL[(await req.text()).trim()];
+  if (sql === undefined) return text("unknown step", 400);
   try {
-    migrate.exec(await req.text());
-    return text("exec-ok");
+    migrate.exec(sql);
+    return text("ok");
   } catch (e) {
-    if (e instanceof migrate.MigrateError) return text(`exec-err:${e.kind}`, 500);
+    if (e instanceof migrate.MigrateError) return text(e.kind, 500);
     throw e;
   }
 });
 ```
+
+(The repository's `examples/handlers/migrate-fn` and `migrate-fn-js` are TEST fixtures that run
+their body as SQL on purpose, to drive the gates' guard cases — never copy that pattern.)
 
 `migrate::exec_batch` / `migrate.execBatch` run several scripts in order, and a verification
 query comes back typed: `migrate::query_as::<(i64,)>("SELECT count(*) FROM t")` /

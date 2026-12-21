@@ -408,7 +408,9 @@ component could register one — and none can be added or changed after that.
 The format of what gets stamped is in the
 [function manifest reference](../reference/function-manifest.md).
 
-For a TypeScript project, `function build` bundles your code and then **runs it in
+**`function build` executes your project's code on the build machine**, like any build: for
+Rust, cargo runs your crate's (and its dependencies') build scripts and procedural macros; for a
+TypeScript project, `function build` bundles your code and then **runs it in
 Node** to see which handlers register (the probe behind the completeness check), so
 your modules' top-level code executes on the build machine — trust it as you would
 a `build.rs`. The `BOATRAMP_JCO_WIZER_BIN` variable that build honours points jco
