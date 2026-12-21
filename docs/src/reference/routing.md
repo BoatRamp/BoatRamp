@@ -410,7 +410,9 @@ The runtime egress overlay above is edited by an **operator** through the contro
 that imports the `egress-register` capability can instead set **its OWN workload's** overlay from
 inside its guest code — the guest-facing companion to that control-plane edit, for a workload that
 discovers its upstreams at runtime (e.g. a mailroom fetch handler that replace-sets its per-customer
-IMAP/POP3 hosts each tick before it dials). The guest calls:
+IMAP/POP3 hosts each tick before it dials). With the handler SDK that is `egress::set(&[..])` /
+`egress.set([..])` ([Upload credentials, project administration and egress](../how-to/author-with-the-sdk.md#upload-credentials-project-administration-and-egress));
+the raw WIT the guest calls is:
 
 ```wit
 set-egress: func(hosts: list<string>) -> result<_, egress-register-error>

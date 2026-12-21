@@ -251,7 +251,9 @@ only safelisted operations run** (register them above — `run` hashes the suppl
 checks the same allowlist), the function forwards its own bearer (re-verified by each
 subgraph — no escalation), and the run dispatches at the guest's own call depth against the
 shared in-process cap (so a run → subgraph-fetch → run chain can't loop). Grant it by
-importing `graphql` (and allowing it in the site's `allow_imports`).
+importing `graphql` (and allowing it in the site's `allow_imports`). With the
+[handler SDK](./author-with-the-sdk.md#send-email-call-functions-query-the-supergraph):
+`graphql::Query::new(..).run()` in Rust, `graphql.run(..)` in TypeScript.
 
 ## Subscriptions
 

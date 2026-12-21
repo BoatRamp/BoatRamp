@@ -67,9 +67,33 @@ All of these are **project-scoped** via the global `--project` flag (default
 
 ## Use it from a guest
 
-Grant the capability by importing `email`, then call `send` with a finished
-message. The guest picks a profile by name (`none` ⇒ `default`) and supplies its
-own `text` and/or `html`:
+Grant the capability by importing `email` (the route's `imports`), then send a finished message
+with the [handler SDK](./author-with-the-sdk.md#send-email-call-functions-query-the-supergraph).
+The guest picks a profile by name (none ⇒ `default`) and supplies its own `text` and/or `html`:
+
+```rust
+use boatramp_sdk::email::Email;
+
+Email::new()
+    .to("dest@example.org")
+    .subject("Confirm your email")
+    .text("Visit https://…/verify?t=abc to confirm.")
+    .html("<p>Visit <a href=\"https://…/verify?t=abc\">confirm</a>.</p>")
+    .send()?; // Ok = accepted for delivery (spooled), not yet delivered
+```
+
+```ts
+import * as email from "@boatramp/sdk/email";
+
+email.send({
+  to: ["dest@example.org"],
+  subject: "Confirm your email",
+  text: "Visit https://…/verify?t=abc to confirm.",
+  html: '<p>Visit <a href="https://…/verify?t=abc">confirm</a>.</p>',
+});
+```
+
+Without the SDK, the same call is the `boatramp:handlers/email-sender` WIT function:
 
 ```wit
 // the host interface your component imports
@@ -99,8 +123,8 @@ use the default. `send` returns as soon as the message is **accepted for deliver
 — delivery happens asynchronously off the request path, so a slow relay never
 blocks your handler.
 
-Declare the requirement in your function manifest's `requires` so a deploy is
-refused on a host that doesn't offer `email`, rather than failing at first send.
+`email` is granted like every binding: the route's (or function's) `imports` must list it, and
+`boatramp function build` prints it on its `imports:` line.
 
 ## Best-effort vs durable delivery
 

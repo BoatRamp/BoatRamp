@@ -57,7 +57,7 @@ s3_ingress_addr = "0.0.0.0:9000"            # the dedicated S3 face
 # secret_access_key. MUST be the SAME file on every node in a cluster (the face
 # refuses to start on a multi-node deployment without an explicit, uniform one).
 s3_ingress_secret_file = "/etc/boatramp/s3-ingress.key"
-# The publicly-reachable base URL the client SDK / a browser targets. Absent ⇒
+# The publicly-reachable base URL the S3 client SDK / a browser targets. Absent ⇒
 # derived from s3_ingress_addr as http://<addr> (fine for localhost/dev; set the
 # real public URL in production, e.g. behind a TLS terminator).
 s3_ingress_public_url = "https://uploads.example.com"
@@ -260,7 +260,7 @@ for cloud bulk credentials.
 
 Enable the cloud broker feature for your store (`blob-upload-aws`,
 `blob-upload-gcs`, `blob-upload-azure`) and configure `[serve.s3_ingress_cloud]`.
-The client SDK usage and both recipes are **identical** — only the operator setup
+The S3 client SDK usage and both recipes are **identical** — only the operator setup
 differs.
 
 ### AWS

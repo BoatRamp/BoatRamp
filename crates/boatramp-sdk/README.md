@@ -38,6 +38,12 @@ fn pay(_ctx: Ctx, req: Request) -> Result<Response> { /* … */ }
 - **`orm`**: an untyped and a typed (`#[derive(Table)]`) query builder lowered to the host's
   arena; **`sql`**: raw SQL with `params![…]`; rows decode by column name (`#[derive(FromRow)]`,
   jiff for time values).
+- **Every native `boatramp:handlers` capability has a module** (`migrate`, `kv`, `blob`,
+  `messaging` with `#[consumer]`, `http`, `email`, `invoke`, `graphql`, `run`, `session` with
+  `#[session]`, `tcp` with `#[tcp_connection]`, `dns`, `secrets`, `sealed_state`, `capability`,
+  `blob_upload`, `admin`, `egress`, `tenancy`, `target_context`), plus `connect` (Connect /
+  gRPC-web serving) and `subgraph` (GraphQL federation); `testing` unit-tests handlers off-host.
+  See [Write handlers with the SDK](https://docs.boatramp.dev/how-to/author-with-the-sdk.html).
 - **`requires` is derived from what you use**: `boatramp function build` reads the built
   component's imports and the SDK's usage markers and stamps the manifest — there are no
   capability feature flags. It also checks that every `#[handler]` is registered, and

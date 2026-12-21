@@ -92,14 +92,29 @@ variant instead so the body is never buffered whole in host memory. It hands bac
 body from incrementally:
 
 ```rust
-let resp = invoke::invoke_streaming("report", &request)?;   // same target allowlist
-let status = resp.status();
+use boatramp_sdk::invoke::Call;
+use std::io::Read;
+
+let mut resp = Call::get("report", "/monthly").send_streaming()?; // same target allowlist
+let status = resp.status;
+let mut chunk = vec![0u8; 64 * 1024];
 loop {
-    let chunk = resp.read(64 * 1024)?;   // up to N more bytes, blocking
-    if chunk.is_empty() { break; }        // empty ⇒ end of stream
-    sink.write_all(&chunk);
+    let n = resp.read(&mut chunk)?; // blocking; 0 ⇒ end of stream
+    if n == 0 { break; }
+    sink.write_all(&chunk[..n])?;
 }
 ```
+
+```ts
+import * as invoke from "@boatramp/sdk/invoke";
+
+const resp = invoke.invokeStreaming("report", { path: "/monthly" });
+for (const chunk of resp) sink.write(chunk); // up to 64 KiB per chunk
+```
+
+(With the [handler SDK](./author-with-the-sdk.md#send-email-call-functions-query-the-supergraph);
+raw guests call the `boatramp:handlers/invoke` WIT's `invoke-streaming` and read the
+`incoming-response` resource.)
 
 Both variants share the exact same in-process path, target allowlist, and
 call-depth cap; only the response body's delivery differs. The **request** body is

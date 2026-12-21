@@ -6,8 +6,9 @@ Background work runs as WebAssembly handlers that boatramp invokes for you
 instead of per HTTP request: **consumers** process messages off a topic, and
 **crons** invoke a route on a schedule. You declare each one in the `routing`
 section of `project.cfg`, pointing it at a handler, and boatramp runs it for the
-live deployment. For the component build and site policy, see
-[Deploy a handler](./deploy-handler.md).
+live deployment. Write a consumer with the handler SDK's `#[consumer]` / `consumer(...)`
+([Publish and consume messages](./author-with-the-sdk.md#publish-and-consume-messages)); for the
+component build and site policy, see [Deploy a handler](./deploy-handler.md).
 
 ## Declare a consumer
 

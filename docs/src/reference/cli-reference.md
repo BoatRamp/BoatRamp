@@ -623,7 +623,7 @@ Scaffold a new function project from a language template
 
 ### `boatramp function build`
 
-Build a function project to a `wasi:http` component (`cargo build --release --target wasm32-wasip2`), check that every SDK `#[handler]` is registered in it, and stamp its `requires` (derived from what it uses). Prints the produced `.wasm` path
+Build a function project to a component — Rust: `cargo build --release --target wasm32-wasip2`; TypeScript/JS on `@boatramp/sdk`: the SDK package's pipeline (bundle, derived world, `jco componentize`); raw JS / Python: jco / componentize-py — check that every declared SDK handler is registered in it, and stamp its `requires` (derived from what it uses). Prints the produced `.wasm` path and the deploy `imports` grants the component needs
 
 **Usage:** `boatramp function build [OPTIONS]`
 

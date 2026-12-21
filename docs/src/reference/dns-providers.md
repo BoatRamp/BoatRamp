@@ -152,7 +152,9 @@ the guest holds no persistent zone-write secret.
 
 The credential is supplied as a **field map** (`list<credential-field>`), covering the **full** operator
 serve-static adapter set. Two WIT verbs on the `boatramp:handlers/dns-publish` interface drive it (they
-ride the existing `dns-publish` grant — no new grant kind):
+ride the existing `dns-publish` grant — no new grant kind); with the handler SDK they are
+`dns::publish::register_zone_credential` / `dns.publish.registerZoneCredential` and the matching
+`unregister_…` ([Resolve and publish DNS](../how-to/author-with-the-sdk.md#resolve-and-publish-dns)):
 
 ```wit
 record credential-field { name: string, value: string }

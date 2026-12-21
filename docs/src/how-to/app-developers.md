@@ -15,6 +15,7 @@ lands in a how-to group. For the full menu, see the [how-to index](./index.md).
 Read the Functions, handlers & workflows group (in the [how-to index](./index.md))
 roughly in order:
 
+- [Write handlers with the SDK](./author-with-the-sdk.md) — the Rust and TypeScript SDK.
 - [Deploy a handler](./deploy-handler.md) — put a function behind a route.
 - [Use handler bindings](./handler-bindings.md) — data bindings ([kv](./handler-binding-kv.md), [sql & orm](./handler-binding-sql.md), [blobstore](./handler-binding-blob.md), [messaging](./handler-binding-messaging.md)).
 - [Compose components into one handler](./compose.md)

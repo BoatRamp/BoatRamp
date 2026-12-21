@@ -55,7 +55,16 @@ export const pay = handler(
   `attachReference`, `col`/`val`, predicates, aggregates, `CASE`, JSON, joins, one-level union)
   and a typed layer (`defineTable` + `@boatramp/sdk/columns`), lowered to the host's `orm` arena
   exactly as the Rust SDK lowers it. The tenant scope is never an input: the host injects it.
+- **Every other native capability has its own subpath module** (imported only when used, so the
+  component imports — and requires — only what it calls): `/migrate`, `/kv`, `/blob`,
+  `/blob-upload`, `/messaging` (publish + `consumer(...)`), `/http` (+ `http.dynamic`), `/egress`,
+  `/email`, `/invoke`, `/graphql`, `/run`, `/session` (+ `session(...)`), `/tcp` (+
+  `tcpConnection(...)`), `/io`, `/dns`, `/secrets`, `/sealed-state`, `/capability`, `/tenancy`,
+  `/target-context`, `/admin`, `/secret`; `/connect` serves Connect / gRPC-web RPCs and
+  `/subgraph` a GraphQL federation subgraph; `/testing` unit-tests handlers off-host.
 - `@boatramp/sdk/env`, `/id` (UUIDv7), `/log`, `/manifest`.
+
+See [Write handlers with the SDK](https://docs.boatramp.dev/how-to/author-with-the-sdk.html).
 
 `boatramp function build` (for a project whose `package.json` depends on `@boatramp/sdk`) runs
 this package's build (`@boatramp/sdk/build`, bin `boatramp-sdk-build`): esbuild bundle → a

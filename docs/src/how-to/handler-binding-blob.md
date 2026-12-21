@@ -8,7 +8,8 @@ generated artifacts too large for the key/value store.
 
 This is one of the four data bindings an operator wires up — see
 [Use handler bindings](./handler-bindings.md) for the shared mechanics (granting a
-binding, calling a sibling function, cookie auth).
+binding, calling a sibling function, cookie auth). From code, use the
+[handler SDK](./author-with-the-sdk.md#store-keys-and-blobs)'s `blob` module.
 
 ## Grant it
 

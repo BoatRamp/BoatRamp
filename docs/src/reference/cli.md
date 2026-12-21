@@ -460,10 +460,11 @@ sub-actions also read `--site`.
 | `invocation <name> <id>` | Show a durable (async) invocation's status/result by id. |
 | `usage <name>` | Show a function's usage aggregate (invocations, duration, bytes). |
 | `trigger add\|ls\|rm` | Manage a function's scheduled/event triggers: `add` takes exactly one of `--cron` / `--queue` / `--blob`. |
-| `init <name> [--lang rust\|js\|python] [--dir <path>]` | Scaffold a new function project from a language template. |
-| `build [<dir>]` | Build a function project to a `wasi:http` component; prints the produced `.wasm` path. |
-| `test <wasm> [--path <p>] [--method <m>] [--body <b>] [--content-type <ct>] [--expect-status <n>] [--expect-body <substr>]` | Run a component locally against one request and assert on the response. |
-| `dev <wasm> [--port <n>]` | Serve a component locally on an HTTP port (the local dev harness). |
+| `init <name> [--lang rust\|js\|python] [--dir <path>] [--sdk-path <checkout>]` | Scaffold a new function project from a language template (Rust / TypeScript: a handler-SDK project at this CLI's version, or a checkout's SDK with `--sdk-path`). |
+| `build [--dir <dir>]` | Build a function project to a component: checks every declared SDK handler is registered, stamps the derived `requires`, and prints the `.wasm` path and the `imports` grants it needs. |
+| `routes [<component>] [--dir <dir>]` | List the handlers a built component registers (routes, entry points, completeness), its derived `requires` and the `imports` to grant. |
+| `test --component <wasm> [--path <p>] [--method <m>] [--body <b>] [--content-type <ct>] [--expect-status <n>] [--expect-body <substr>]` | Run a component locally against one request and assert on the response. |
+| `dev --component <wasm> [--port <n>]` | Serve a component locally on an HTTP port (the local dev harness). |
 
 ## `boatramp workflow`
 

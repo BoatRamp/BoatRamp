@@ -512,7 +512,8 @@ unconditional and independent of these — they are backstops/tuning):
 Host-owned **inbound-TCP listeners**: a `[serve.listeners.<name>]` block makes the
 node bind + listen + accept on an address and dispatch each accepted connection to
 a guest `component`'s `tcp-connection-handler` (or, in session mode,
-`session-handler`) export, with tenancy **operator-pinned** here (a raw socket
+`session-handler`) export (with the handler SDK: `#[tcp_connection]` / `tcpConnection(...)`, or
+`#[session]` / `session(...)` — [Serve sessions and TCP](../how-to/author-with-the-sdk.md#serve-sessions-and-tcp)), with tenancy **operator-pinned** here (a raw socket
 carries no Host/path/principal). The guest is handed only the connection's
 `wasi:io` byte streams — it holds **no** `wasi:sockets` authority. Needs the
 `tcp-listener` feature, and is **posture-gated**: off unless

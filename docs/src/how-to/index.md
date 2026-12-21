@@ -86,17 +86,19 @@ security posture, and manage secrets.
 
 The guest-developer path. Read these roughly in order:
 
-1. [Deploy & invoke a function](./functions.md) — start here; the compute primitive.
-2. [Deploy a handler](./deploy-handler.md) — put a function behind a route.
-3. [Use handler bindings](./handler-bindings.md) — give it data bindings. One focused
+1. [Write handlers with the SDK](./author-with-the-sdk.md) — the Rust and TypeScript SDK, every
+   capability.
+2. [Deploy & invoke a function](./functions.md) — the compute primitive.
+3. [Deploy a handler](./deploy-handler.md) — put a function behind a route.
+4. [Use handler bindings](./handler-bindings.md) — give it data bindings. One focused
    page each: [kv](./handler-binding-kv.md), [sql & orm](./handler-binding-sql.md),
    [blobstore](./handler-binding-blob.md), [messaging](./handler-binding-messaging.md).
-4. [Compose components into one handler](./compose.md) — assemble multiple components.
-5. [Run consumers, crons, and streams](./background-work.md) — background work.
-6. [Orchestrate functions with workflows](./workflows.md) — chain into a durable DAG.
-7. [Build a duplex agent session (SSE + resume)](./sessions.md) — long-lived streams.
-8. [Serve a GraphQL API](./graphql.md) — a GraphQL surface over your data.
-9. [Send email from a function or handler](./send-email.md) — the email capability.
+5. [Compose components into one handler](./compose.md) — assemble multiple components.
+6. [Run consumers, crons, and streams](./background-work.md) — background work.
+7. [Orchestrate functions with workflows](./workflows.md) — chain into a durable DAG.
+8. [Build a duplex agent session (SSE + resume)](./sessions.md) — long-lived streams.
+9. [Serve a GraphQL API](./graphql.md) — a GraphQL surface over your data.
+10. [Send email from a function or handler](./send-email.md) — the email capability.
 
 ### Data: databases, migrations & blobs
 

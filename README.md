@@ -60,7 +60,7 @@ commands and the same config*.
 
 **Functions — everything that runs is a function**
 - One portable **WASI 0.2 component**, many doors: run it behind a route, **invoke it by name** (sync or async, durable + idempotency-keyed), put it on a **cron**, or drive it from a **queue**
-- Author in **Rust, JavaScript (jco), or Python (componentize-py)** — scaffold, build, and test locally (`function init · build · test · dev`)
+- Author in **Rust or TypeScript on the handler SDK** (`boatramp-sdk` / `@boatramp/sdk`: every native capability, Connect RPCs, GraphQL subgraphs), or raw **Python** (componentize-py) — scaffold, build, and test locally (`function init · build · test · dev`)
 - Per-function bindings: a **SQL** database, KV, a blob store, and a durable message queue (`wasi:messaging`), plus captured logs
 - Durable **workflows** — chain functions into a DAG with fan-out, barrier fan-in, per-step retries, and saga compensation; runs survive restarts
 - Event triggers (signature-verified webhooks, blob-change events), per-invocation metering, and fail-closed rate/concurrency quotas
@@ -200,8 +200,9 @@ Docker host), a **Firecracker-class microVM** (an embedded rust-vmm VMM with
 jailing, SMP, snapshot/restore, and scale-to-zero), or **Cloudflare Containers**.
 The runtime is a config choice — the workload and the commands don't change.
 
-See [Deploy & invoke a function](https://docs.boatramp.dev/how-to/functions.html)
-and [`examples/handlers`](examples/handlers) to get started.
+See [Write handlers with the SDK](https://docs.boatramp.dev/how-to/author-with-the-sdk.html),
+[Deploy & invoke a function](https://docs.boatramp.dev/how-to/functions.html) and
+[`examples/handlers`](examples/handlers) to get started.
 
 ---
 
@@ -319,6 +320,7 @@ server: store manifest, report missing server: stream blob from Storage
 | `boatramp-storage`    | Backends: blobs (`fs`, `s3`, `gcs`, `azure`), KV (`SlateKv`, `CloudflareKv`), and function SQL (libsql, external Postgres/MySQL). |
 | `boatramp-server`     | Axum HTTP server + publishing API (library).                           |
 | `boatramp-handlers`   | The WebAssembly (`wasi:http`) handler engine.                          |
+| `boatramp-sdk`        | The handler SDK for guests (Rust; `boatramp-sdk-macros` holds its macros). Its TypeScript twin, `@boatramp/sdk`, is `packages/sdk`. |
 | `boatramp-firecracker`| Embedded microVM backend (rust-vmm).                                   |
 | `boatramp-container`  | Native self-jailing OCI container runtime.                             |
 | `boatramp-docker`     | Remote Docker-host container backend.                                  |
