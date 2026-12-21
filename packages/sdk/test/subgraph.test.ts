@@ -205,11 +205,29 @@ test("fragments on abstract types apply to their members; open entities are repo
   expect(r.data.users[0]?.id).toBe("1");
   const f = (await sg().execute(staff(), "query { users { ...N } } fragment N on Node { id }")) as { data: { users: { id: string }[] } };
   expect(f.data.users[1]?.id).toBe("2");
-  const open = sg();
-  await open.execute(anon(), "{ users { id } }");
-  expect(open.warnedOpenEntities).toBe(true);
-  for (const guarded of [sg().authorize("User", "authenticated"), sg().authorize("Query._entities", "authenticated"), sg().requireCaller()]) {
-    await guarded.execute(anon(), "{ users { id } }");
-    expect(guarded.warnedOpenEntities).toBe(false);
+  expect(sg().openEntityTypes()).toEqual(["User"]);
+  for (const guarded of [
+    sg().authorize("User", "authenticated"),
+    sg().authorize("Node", "authenticated"),
+    sg().authorize("Query._entities", "authenticated"),
+    sg().requireCaller(),
+  ]) {
+    expect(guarded.openEntityTypes()).toEqual([]);
   }
+});
+
+test("interface rules are transitive (an interface implementing an interface)", async () => {
+  const SDL3 = `
+    type Query { users: [User] entity: Entity }
+    interface Entity { id: ID! }
+    interface Node implements Entity { id: ID! }
+    type User implements Node { id: ID! }
+  `;
+  const g = new Subgraph(SDL3)
+    .query("users", () => [{ id: "1" }])
+    .query("entity", () => ({ __typename: "User", id: "2" }))
+    .authorize("Entity.id", "role(staff)");
+  // `id` is non-null: the denial nulls the whole user.
+  expect(((await g.execute(anon(), "{ users { id } }")).data as { users: unknown[] }).users).toEqual([null]);
+  expect(((await g.execute(staff(), "{ entity { id } }")).data as { entity: { id: string } }).entity.id).toBe("2");
 });

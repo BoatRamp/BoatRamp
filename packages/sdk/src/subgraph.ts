@@ -82,7 +82,7 @@ function named(t: Ty): string {
 
 type Def =
   | { kind: "object"; fields: Map<string, Ty>; implements: Set<string> }
-  | { kind: "interface"; fields: Map<string, Ty> }
+  | { kind: "interface"; fields: Map<string, Ty>; implements: Set<string> }
   | { kind: "union"; members: Set<string> }
   | { kind: "scalar" | "enum" | "input" };
 
@@ -116,7 +116,11 @@ function parseSchema(sdl: string): Schema {
       case Kind.INTERFACE_TYPE_DEFINITION:
       case Kind.INTERFACE_TYPE_EXTENSION: {
         const d = s.types.get(def.name.value);
-        const o = d?.kind === "interface" ? d : { kind: "interface" as const, fields: new Map<string, Ty>() };
+        const o =
+          d?.kind === "interface"
+            ? d
+            : { kind: "interface" as const, fields: new Map<string, Ty>(), implements: new Set<string>() };
+        for (const i of def.interfaces ?? []) o.implements.add(i.name.value);
         for (const f of def.fields ?? []) o.fields.set(f.name.value, toTy(f.type));
         s.types.set(def.name.value, o);
         break;
@@ -150,15 +154,34 @@ function fieldsOf(s: Schema, type: string): Map<string, Ty> | undefined {
   return d?.kind === "object" || d?.kind === "interface" ? d.fields : undefined;
 }
 
+/** Every interface `typeName` implements, transitively (an interface may implement another). */
+function interfacesOf(s: Schema, typeName: string): string[] {
+  const out: string[] = [];
+  const todo = [typeName];
+  for (let t = todo.pop(); t !== undefined; t = todo.pop()) {
+    const d = s.types.get(t);
+    if (d?.kind !== "object" && d?.kind !== "interface") continue;
+    for (const i of d.implements) {
+      if (i !== typeName && !out.includes(i)) {
+        out.push(i);
+        todo.push(i);
+      }
+    }
+  }
+  return out;
+}
+
 function isPossible(s: Schema, declared: string, concrete: string): boolean {
   const d = s.types.get(declared);
   if (d?.kind === "union") return d.members.has(concrete);
   if (d?.kind === "interface") {
-    const c = s.types.get(concrete);
-    return c?.kind === "object" && c.implements.has(declared);
+    return s.types.get(concrete)?.kind === "object" && interfacesOf(s, concrete).includes(declared);
   }
   return false;
 }
+
+/** The open-entity warning was logged (once per module instance: a `Subgraph` is often per request). */
+let warnedOpenEntities = false;
 
 /** The deepest bracket nesting of `text` outside strings and comments. */
 function textNesting(text: string): number {
@@ -218,7 +241,6 @@ export class Subgraph {
   /** `Type.field` field rules, `Type` type rules. */
   readonly #authorize = new Map<string, string>();
   #requireCaller = false;
-  #warned = false;
 
   /** A subgraph with this SDL (`_service { sdl }` returns it verbatim). */
   constructor(sdl: string) {
@@ -264,22 +286,19 @@ export class Subgraph {
     return this;
   }
 
-  /** @internal Whether the open-entity warning was logged (tests). */
-  get warnedOpenEntities(): boolean {
-    return this.#warned;
+  /** @internal The entity types anyone can resolve through `_entities` (tests). */
+  openEntityTypes(): string[] {
+    const schema = this.#schema;
+    if (schema instanceof Error || this.#requireCaller) return [];
+    const ruled = (k: string) => this.#authorize.has(k);
+    if (ruled(schema.query) || ruled(`${schema.query}._entities`)) return [];
+    return [...this.#entities.keys()].filter((t) => !ruled(t) && !interfacesOf(schema, t).some(ruled));
   }
 
-  #warnOpenEntities(schema: Schema): void {
-    if (this.#warned || this.#requireCaller) return;
-    const ruled = (k: string) => this.#authorize.has(k);
-    if (ruled(schema.query) || ruled(`${schema.query}._entities`)) return;
-    const open = [...this.#entities.keys()].filter((t) => {
-      const d = schema.types.get(t);
-      const ifaces = d?.kind === "object" ? [...d.implements] : [];
-      return !ruled(t) && !ifaces.some(ruled);
-    });
-    if (open.length > 0) {
-      this.#warned = true;
+  #warnOpenEntities(): void {
+    const open = this.openEntityTypes();
+    if (open.length > 0 && !warnedOpenEntities) {
+      warnedOpenEntities = true;
       try {
         console.warn(
           `boatramp-sdk: subgraph: anyone who can reach this route can resolve ${open.join(", ")} through \`_entities\` (no \`authorize\` on the type, \`Query._entities\` or \`Query\`, and no \`requireCaller\`)`,
@@ -354,7 +373,7 @@ export class Subgraph {
       logError(`subgraph misconfigured: ${bad.join("; ")}`);
       return only("the subgraph is misconfigured");
     }
-    this.#warnOpenEntities(schema);
+    this.#warnOpenEntities();
     if (textNesting(query) > MAX_TEXT_NESTING) return only("the query is nested too deeply");
     let doc: DocumentNode;
     try {
@@ -483,7 +502,7 @@ class Exec {
   check(typeName: string, field?: string): string | undefined {
     if (this.sg.requireCaller && this.ctx.caller === undefined) return this.#code();
     const d = this.schema.types.get(typeName);
-    const owners = [typeName, ...(d?.kind === "object" ? [...d.implements] : [])];
+    const owners = [typeName, ...interfacesOf(this.schema, typeName)];
     for (const owner of owners) {
       const keys = field === undefined ? [owner] : [owner, `${owner}.${field}`];
       for (const k of keys) {

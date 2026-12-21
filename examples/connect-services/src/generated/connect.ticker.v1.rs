@@ -20,7 +20,7 @@ pub struct Tick {
 /// A minimal server-streaming ticker.
 ///
 /// The `connect.ticker.v1.Ticker` service for the boatramp handler SDK (generated — see `just codegen`):
-/// implement it and declare it with `serve_connect_ticker_v1_ticker!(impl)`.
+/// implement it and declare it with `serve_connect_ticker_v1_ticker!(impl, authorize = "…")`.
 pub trait Ticker {
     /// Subscribe to a bounded stream of ticks (one request, a stream of responses).
     /// Server-streaming RPC `Subscribe`: send each `Tick` through `out`.

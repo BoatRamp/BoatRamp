@@ -103,8 +103,17 @@ pub(super) fn init_project(
     let target = dir
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(&crate_name);
-    if target.exists() {
-        return Err(FunctionError::AlreadyExists(target));
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Create the project directory EXCLUSIVELY (never reuse one that appeared since a check — a
+    // planted symlink in a shared `--dir` would redirect the writes).
+    match std::fs::create_dir(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(FunctionError::AlreadyExists(target));
+        }
+        Err(e) => return Err(e.into()),
     }
     write_template(template, &target, &crate_name, sdk)?;
     Ok(Scaffolded {
@@ -132,11 +141,14 @@ fn write_template(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e == "tmpl");
         let (rel, contents) = if is_tmpl {
-            let text = std::str::from_utf8(file.contents())
-                .unwrap_or_default()
-                .replace("BOATRAMP_FUNCTION_NAME", crate_name)
-                .replace("BOATRAMP_SDK_NPM_DEP", &sdk.npm_dep())
-                .replace("BOATRAMP_SDK_DEP", &sdk.cargo_dep());
+            let text = substitute(
+                std::str::from_utf8(file.contents()).unwrap_or_default(),
+                &[
+                    ("BOATRAMP_FUNCTION_NAME", crate_name),
+                    ("BOATRAMP_SDK_NPM_DEP", &sdk.npm_dep()),
+                    ("BOATRAMP_SDK_DEP", &sdk.cargo_dep()),
+                ],
+            );
             (rel.with_extension(""), text.into_bytes())
         } else {
             (rel.to_path_buf(), file.contents().to_vec())
@@ -148,6 +160,31 @@ fn write_template(
         std::fs::write(&dest, contents)?;
     }
     Ok(())
+}
+
+/// Replace every placeholder in ONE pass over the TEMPLATE text: a substituted value is never
+/// scanned again (a path that happens to contain a placeholder name stays that path). At each
+/// position the longest matching placeholder wins.
+fn substitute(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while !rest.is_empty() {
+        let mut best: Option<(&str, &str)> = None;
+        for (k, v) in vars {
+            if rest.starts_with(k) && best.is_none_or(|(bk, _)| k.len() > bk.len()) {
+                best = Some((k, v));
+            }
+        }
+        if let Some((k, v)) = best {
+            out.push_str(v);
+            rest = &rest[k.len()..];
+            continue 'scan;
+        }
+        let c = rest.chars().next().expect("non-empty");
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// Recursively gather every file in the embedded directory (paths are relative to
@@ -207,6 +244,22 @@ mod tests {
             sdk.npm_dep()
         );
         let parsed: serde_json::Value = serde_json::from_str(&pkg).expect("valid JSON");
+        // A path holding a placeholder name stays that path (one-pass substitution).
+        let tricky = SdkSource::Checkout("/x/BOATRAMP_SDK_DEP/BOATRAMP_FUNCTION_NAME".into());
+        let text = super::substitute(
+            "{\"d\": \"BOATRAMP_SDK_NPM_DEP\"}\nsdk = BOATRAMP_SDK_DEP\n",
+            &[
+                ("BOATRAMP_FUNCTION_NAME", "fn"),
+                ("BOATRAMP_SDK_NPM_DEP", &tricky.npm_dep()),
+                ("BOATRAMP_SDK_DEP", &tricky.cargo_dep()),
+            ],
+        );
+        let json_line = text.lines().next().unwrap();
+        let v: serde_json::Value = serde_json::from_str(json_line).expect("valid JSON");
+        assert_eq!(
+            v["d"],
+            "file:/x/BOATRAMP_SDK_DEP/BOATRAMP_FUNCTION_NAME/packages/sdk"
+        );
         assert_eq!(
             parsed["dependencies"]["@boatramp/sdk"],
             format!("file:{}", root.join("packages/sdk").display())

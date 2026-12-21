@@ -196,7 +196,7 @@ impl ServiceGenerator for SdkServiceGenerator {
         }
         buf.push_str(&format!(
             "///\n/// The `{fq_name}` service for the boatramp handler SDK (generated — see `just codegen`):\n\
-             /// implement it and declare it with `{macro_name}!(impl)`.\n"
+             /// implement it and declare it with `{macro_name}!(impl, authorize = \"…\")`.\n"
         ));
         buf.push_str(&format!("pub trait {trait_name} {{\n"));
         for m in &service.methods {

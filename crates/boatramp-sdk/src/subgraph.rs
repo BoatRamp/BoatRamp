@@ -91,9 +91,12 @@ pub struct Subgraph {
     authorize: BTreeMap<(String, Option<String>), String>,
     /// Every field (but `_service`) needs a host-verified caller.
     require_caller: bool,
-    /// The open-entity warning was logged (once per instance).
-    warned: std::cell::Cell<bool>,
 }
+
+/// The open-entity warning was logged (once per process: the documented pattern builds a
+/// `Subgraph` per request).
+static WARNED_OPEN_ENTITIES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl std::fmt::Debug for Subgraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,6 +117,7 @@ enum Def {
     },
     Interface {
         fields: BTreeMap<String, Type>,
+        implements: BTreeSet<String>,
     },
     Union {
         members: BTreeSet<String>,
@@ -137,7 +141,7 @@ const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 impl Schema {
     fn fields(&self, type_name: &str) -> Option<&BTreeMap<String, Type>> {
         match self.types.get(type_name) {
-            Some(Def::Object { fields, .. } | Def::Interface { fields }) => Some(fields),
+            Some(Def::Object { fields, .. } | Def::Interface { fields, .. }) => Some(fields),
             _ => None,
         }
     }
@@ -146,20 +150,34 @@ impl Schema {
     fn is_possible(&self, declared: &str, concrete: &str) -> bool {
         match self.types.get(declared) {
             Some(Def::Union { members }) => members.contains(concrete),
-            Some(Def::Interface { .. }) => matches!(
-                self.types.get(concrete),
-                Some(Def::Object { implements, .. }) if implements.contains(declared)
-            ),
+            Some(Def::Interface { .. }) => {
+                matches!(self.types.get(concrete), Some(Def::Object { .. }))
+                    && self.interfaces(concrete).contains(&declared)
+            }
             _ => false,
         }
     }
 
     /// The interfaces `type_name` implements (whose rules apply to it too).
+    /// Every interface `type_name` implements, transitively (an interface may implement another).
     fn interfaces(&self, type_name: &str) -> Vec<&str> {
-        match self.types.get(type_name) {
-            Some(Def::Object { implements, .. }) => implements.iter().map(String::as_str).collect(),
-            _ => Vec::new(),
+        let mut out: Vec<&str> = Vec::new();
+        let mut todo = vec![type_name];
+        while let Some(t) = todo.pop() {
+            let direct = match self.types.get(t) {
+                Some(Def::Object { implements, .. } | Def::Interface { implements, .. }) => {
+                    implements
+                }
+                _ => continue,
+            };
+            for i in direct {
+                if i != type_name && !out.contains(&i.as_str()) {
+                    out.push(i.as_str());
+                    todo.push(i.as_str());
+                }
+            }
         }
+        out
     }
 }
 
@@ -204,9 +222,11 @@ fn parse_schema(sdl: &str) -> std::result::Result<Schema, String> {
                     TypeKind::Interface(i) => {
                         let entry = s.types.entry(name).or_insert_with(|| Def::Interface {
                             fields: BTreeMap::new(),
+                            implements: BTreeSet::new(),
                         });
-                        if let Def::Interface { fields } = entry {
+                        if let Def::Interface { fields, implements } = entry {
                             fields.extend(field_map(&i.fields));
+                            implements.extend(i.implements.iter().map(|x| x.node.to_string()));
                         }
                     }
                     TypeKind::Union(u) => {
@@ -249,7 +269,6 @@ impl Subgraph {
             fields: BTreeMap::new(),
             authorize: BTreeMap::new(),
             require_caller: false,
-            warned: std::cell::Cell::new(false),
         }
     }
 
@@ -330,30 +349,36 @@ impl Subgraph {
     /// type (or an interface of it), on `Query._entities` or `Query`, and no `require_caller`.
     /// The route is reachable without the gateway, so such an entity is public data.
     fn warn_open_entities(&self, schema: &Schema) {
-        if self.warned.get() || self.require_caller {
-            return;
-        }
-        let ruled = |t: &str, f: Option<&str>| {
-            self.authorize
-                .contains_key(&(t.to_string(), f.map(str::to_string)))
-        };
-        if ruled(&schema.query, None) || ruled(&schema.query, Some("_entities")) {
-            return;
-        }
-        let open: Vec<&str> = self
-            .entities
-            .keys()
-            .map(String::as_str)
-            .filter(|t| !ruled(t, None) && !schema.interfaces(t).iter().any(|i| ruled(i, None)))
-            .collect();
-        if !open.is_empty() {
-            self.warned.set(true);
+        let open = self.open_entities(schema);
+        if !open.is_empty()
+            && !WARNED_OPEN_ENTITIES.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             crate::log::warn(&format!(
                 "subgraph: anyone who can reach this route can resolve {} through `_entities` (no \
                  `authorize` on the type, `Query._entities` or `Query`, and no `require_caller`)",
                 open.join(", ")
             ));
         }
+    }
+
+    /// The entity types anyone can resolve through `_entities` (no rule on the type or an
+    /// interface of it, on `Query._entities` or `Query`, and no `require_caller`).
+    fn open_entities(&self, schema: &Schema) -> Vec<&str> {
+        if self.require_caller {
+            return Vec::new();
+        }
+        let ruled = |t: &str, f: Option<&str>| {
+            self.authorize
+                .contains_key(&(t.to_string(), f.map(str::to_string)))
+        };
+        if ruled(&schema.query, None) || ruled(&schema.query, Some("_entities")) {
+            return Vec::new();
+        }
+        self.entities
+            .keys()
+            .map(String::as_str)
+            .filter(|t| !ruled(t, None) && !schema.interfaces(t).iter().any(|i| ruled(i, None)))
+            .collect()
     }
 
     /// The rules the schema cannot honour (each is a configuration error).
@@ -1576,20 +1601,44 @@ mod tests {
         assert_eq!(r["data"]["users"][1]["id"], "2", "{r}");
     }
 
-    /// The review's L1: an entity anyone can resolve is reported (once); a rule or
+    /// The review's L1: an entity anyone can resolve is reported (once per process); a rule or
     /// `require_caller` silences it.
     #[test]
-    fn open_entities_are_reported_once() {
-        let open = sg();
-        let _ = run(&open, &Ctx::for_test(None), "{ users { id } }");
-        assert!(open.warned.get());
+    fn open_entities_are_reported() {
+        let schema = parse_schema(SDL).unwrap();
+        assert_eq!(sg().open_entities(&schema), ["User"]);
         for guarded in [
             sg().authorize("User", "authenticated"),
+            sg().authorize("Node", "authenticated"),
             sg().authorize("Query._entities", "authenticated"),
             sg().require_caller(),
         ] {
-            let _ = run(&guarded, &Ctx::for_test(None), "{ users { id } }");
-            assert!(!guarded.warned.get());
+            assert!(guarded.open_entities(&schema).is_empty());
         }
+        let _ = run(&sg(), &Ctx::for_test(None), "{ users { id } }");
+        assert!(WARNED_OPEN_ENTITIES.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The independent review's L2: an interface implementing an interface carries that one's
+    /// rules to its implementations (and makes them possible types of it).
+    #[test]
+    fn interface_rules_are_transitive() {
+        const SDL3: &str = r#"
+            type Query { users: [User] entity: Entity }
+            interface Entity { id: ID! }
+            interface Node implements Entity { id: ID! }
+            type User implements Node { id: ID! }
+        "#;
+        let g = Subgraph::new(SDL3)
+            .query("users", |_, _| Ok(json!([{ "id": "1" }])))
+            .query("entity", |_, _| {
+                Ok(json!({ "__typename": "User", "id": "2" }))
+            })
+            .authorize("Entity.id", "role(staff)");
+        // `id` is non-null: the denial nulls the whole user.
+        let r = run(&g, &Ctx::for_test(None), "{ users { id } }");
+        assert_eq!(r["data"]["users"], json!([Value::Null]), "{r}");
+        let r = run(&g, &staff(), "{ entity { id } }");
+        assert_eq!(r["data"]["entity"]["id"], "2", "{r}");
     }
 }

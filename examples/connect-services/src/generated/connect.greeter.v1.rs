@@ -17,7 +17,7 @@ pub struct SayHelloResponse {
 /// A minimal unary greeter.
 ///
 /// The `connect.greeter.v1.Greeter` service for the boatramp handler SDK (generated — see `just codegen`):
-/// implement it and declare it with `serve_connect_greeter_v1_greeter!(impl)`.
+/// implement it and declare it with `serve_connect_greeter_v1_greeter!(impl, authorize = "…")`.
 pub trait Greeter {
     /// Greet the caller by name (one request, one response).
     /// Unary RPC `SayHello`.
