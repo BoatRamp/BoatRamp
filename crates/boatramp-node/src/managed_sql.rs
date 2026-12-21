@@ -703,6 +703,49 @@ impl ManagedSqlCredentials {
         }
     }
 
+    /// REISSUE a credential this project incarnation OWNS (or an adoptable pre-incarnation one): a
+    /// fresh password, sealed and marked for the CURRENT incarnation with the provisioning bit
+    /// CLEARED, replacing the old one in one write — so the next provision resumes as this tenant's
+    /// own (re-creating its roles with the new password) instead of meeting its own database as a
+    /// stranger's. Refused for a foreign or absent credential: a reissue never adopts. Used by the
+    /// sync self-heal, which drops and re-creates the tenant's roles. Returns the new password.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn reissue(&self, project: &str, workload: &str) -> Result<String, String> {
+        match self.state_with_blob(project, workload).await? {
+            (CredState::Owned { .. } | CredState::LegacyUnbound, Some(_)) => {}
+            (CredState::Foreign(why), _) => {
+                return Err(format!("refusing to reissue a foreign credential: {why}"));
+            }
+            _ => {
+                return Err(format!(
+                    "credential {} is absent; nothing to reissue",
+                    Self::key(project, workload)
+                ));
+            }
+        }
+        let key = Self::key(project, workload);
+        let incarnation = self.incarnation(project).await?;
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).map_err(|e| format!("rng: {e}"))?;
+        let password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let sealed = self
+            .envelope
+            .wrap(password.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let marker = self
+            .marker_bytes(&key, &incarnation, &sealed, false)
+            .await?;
+        self.kv
+            .write_batch(vec![
+                boatramp_core::kv::WriteOp::Put(key, sealed),
+                boatramp_core::kv::WriteOp::Put(Self::marker_key(project, workload), marker),
+            ])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(password)
+    }
+
     /// Delete a workload's sealed credential and its ownership marker (a tenant deprovision hook).
     /// Idempotent: deleting an absent credential is a no-op.
     #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
@@ -4841,6 +4884,36 @@ mod tests {
             missed: std::sync::atomic::AtomicBool::new(false),
         });
         assert_eq!(marker_mac_key(&racing, &env, true).await.unwrap(), expected);
+    }
+
+    /// The sync self-heal's REISSUE: a credential this incarnation owns gets a fresh password, still
+    /// marked as its own with the provisioning bit cleared (so the reprovision resumes as the tenant's
+    /// own instead of meeting its database as a stranger's); a foreign or absent one is refused.
+    #[tokio::test]
+    async fn reissue_keeps_ownership_and_never_adopts() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        create_test_projects(&kv, TEST_PROJECTS).await;
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+        let old = creds.mint("acme", "pg/t", true).await.unwrap();
+        let new = creds.reissue("acme", "pg/t").await.unwrap();
+        assert_ne!(old, new);
+        assert_eq!(
+            creds.state("acme", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: false }
+        );
+        assert_eq!(creds.read("acme", "pg/t").await.unwrap(), new);
+        assert!(creds.reissue("acme", "pg/absent").await.is_err());
+        rebind_test_incarnation(&kv, "acme", "0123456789abcdef0123456789abcdef").await;
+        let err = creds.reissue("acme", "pg/t").await.unwrap_err();
+        assert!(err.contains("foreign"), "{err}");
+        assert_eq!(
+            creds
+                .read("acme", "pg/t")
+                .await
+                .unwrap_err()
+                .contains("foreign"),
+            true
+        );
     }
 
     /// LOW-1 (round 4): the marker is an HMAC record under a DEDICATED key, never a sealed blob.

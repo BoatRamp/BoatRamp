@@ -2620,12 +2620,24 @@ pub async fn untangle_colliding_orphan_roles(
         }
     }
 
-    // (F) Delete the sealed per-tenant credentials so the reprovision mints FRESH ones.
+    // (F) REISSUE the sealed per-tenant credentials — fresh passwords, still marked as THIS
+    //     incarnation's own (provisioning bit cleared) — so the reprovision re-creates the roles with
+    //     them and treats the live db as the tenant's own. (Deleting them, as before, made the
+    //     reprovision a FIRST provision, whose adoption probe rightly refuses an existing database a
+    //     project holds no credential for.) A credential this incarnation does not own is never
+    //     reissued: the heal refuses rather than adopt another tenant's database. An ABSENT one (a
+    //     crash between a delete and a mint) is left to the reprovision's own guard.
     let login_cred = credential_workload_key(compute, &ident);
     let owner_cred = owner_credential_workload_key(compute, &ident);
     for cred in [&login_cred, &owner_cred] {
-        if let Err(e) = creds.delete(project, cred).await {
-            tracing::info!(cred = %cred, error = %e, "self-heal: sealed credential delete skipped");
+        match creds.state(project, cred).await? {
+            CredState::Absent => {}
+            _ => {
+                creds
+                    .reissue(project, cred)
+                    .await
+                    .map_err(|e| format!("self-heal: credential {cred}: {e}"))?;
+            }
         }
     }
     // (G) REPROVISION fresh — new roles + fresh credentials — and RE-GRANT the login role on the live
