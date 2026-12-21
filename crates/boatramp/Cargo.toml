@@ -524,6 +524,8 @@ libc = "0.2"
 getrandom = "0.2"
 
 [dev-dependencies]
+# `function init --sdk-path`: the scaffolded Cargo.toml must parse whatever the path holds.
+toml = { workspace = true }
 # Generate a self-signed cert/key in the cluster-TLS bridge tests (avoids
 # embedding a base64 fixture). Already in the tree via boatramp-acme `acme`.
 rcgen = "0.13"

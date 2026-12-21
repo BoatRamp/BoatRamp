@@ -43,24 +43,46 @@ impl SdkSource {
         Ok(())
     }
 
-    /// The `boatramp-sdk` dependency value for `Cargo.toml`.
+    /// The `boatramp-sdk` dependency value for `Cargo.toml` (a TOML value).
     fn cargo_dep(&self) -> String {
         match self {
-            Self::Published => format!("\"{}\"", env!("CARGO_PKG_VERSION")),
+            Self::Published => toml_string(env!("CARGO_PKG_VERSION")),
             Self::Checkout(root) => format!(
-                "{{ path = {:?} }}",
-                root.join("crates/boatramp-sdk").display().to_string()
+                "{{ path = {} }}",
+                toml_string(&root.join("crates/boatramp-sdk").display().to_string())
             ),
         }
     }
 
-    /// The `@boatramp/sdk` dependency value for `package.json` (inside the string quotes).
+    /// The `@boatramp/sdk` dependency value for `package.json` (the CONTENTS of a JSON string:
+    /// escaped, without the surrounding quotes the template has).
     fn npm_dep(&self) -> String {
-        match self {
+        let raw = match self {
             Self::Published => env!("CARGO_PKG_VERSION").to_string(),
             Self::Checkout(root) => format!("file:{}", root.join("packages/sdk").display()),
+        };
+        let quoted = serde_json::Value::String(raw).to_string();
+        quoted[1..quoted.len() - 1].to_string()
+    }
+}
+
+/// `s` as a TOML basic string (quotes, backslashes and control characters escaped), so a path
+/// with any characters lands in `Cargo.toml` as exactly that path.
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
         }
     }
+    out.push('"');
+    out
 }
 
 /// Scaffold a new function project from a language template.
@@ -156,5 +178,39 @@ pub(super) fn sanitize_crate_name(name: &str) -> String {
         "function".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SdkSource;
+
+    /// A checkout path with quotes, backslashes, braces or a newline lands in the manifests as
+    /// exactly that path — never as TOML / JSON structure of its own.
+    #[test]
+    fn sdk_paths_are_escaped_in_both_manifests() {
+        let root = std::path::PathBuf::from("/tmp/a \"b\" \\c {d}\n\"],x=1");
+        let sdk = SdkSource::Checkout(root.clone());
+        let cargo = format!("[dependencies]\nboatramp-sdk = {}\n", sdk.cargo_dep());
+        let parsed: toml::Value = toml::from_str(&cargo).expect("valid TOML");
+        assert_eq!(
+            parsed["dependencies"]["boatramp-sdk"]["path"].as_str(),
+            Some(
+                root.join("crates/boatramp-sdk")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        let pkg = format!(
+            "{{\"dependencies\": {{\"@boatramp/sdk\": \"{}\"}}}}",
+            sdk.npm_dep()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&pkg).expect("valid JSON");
+        assert_eq!(
+            parsed["dependencies"]["@boatramp/sdk"],
+            format!("file:{}", root.join("packages/sdk").display())
+        );
+        assert_eq!(parsed["dependencies"].as_object().unwrap().len(), 1);
     }
 }
