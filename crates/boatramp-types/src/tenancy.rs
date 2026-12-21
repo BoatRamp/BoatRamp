@@ -17,18 +17,42 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
+/// The buffered form of an internally tagged map: the value to hand the derived decode, plus every
+/// key other than the tag (so the caller can refuse them beside a unit variant).
+struct Tagged {
+    value: serde_value::Value,
+    others: Vec<String>,
+    tag: &'static str,
+}
+
+impl Tagged {
+    /// The decoded variant is a UNIT variant: refuse any key beside its tag. serde's derive
+    /// silently ignores such keys even under `deny_unknown_fields`; this is called from an
+    /// EXHAUSTIVE `match` on the decoded value (no `_` arm), so a new variant cannot compile
+    /// without deciding whether it is a unit variant.
+    fn unit<E: de::Error>(&self, variant: &str) -> Result<(), E> {
+        match self.others.first() {
+            None => Ok(()),
+            Some(extra) => Err(E::custom(format_args!(
+                "unknown field {extra:?}: `{}: {variant}` takes no other fields",
+                self.tag
+            ))),
+        }
+    }
+}
+
 /// Strict decode for an internally tagged enum (`tag = "<tag>"`), shared by the tenancy enums.
 ///
-/// serde's derive refuses an unknown key in a STRUCT variant under `deny_unknown_fields`, but
-/// silently ignores any extra key beside a UNIT variant's tag. This reads the map the way serde's
-/// internally tagged decode does (the tag through `deserialize_identifier`, so a bare RON identifier
-/// like `kind: tenant` still works; every other field buffered as a self-describing value), refuses
-/// an extra key next to a `unit` variant, and hands the buffered map to the derived decode.
+/// Reads the map the way serde's internally tagged decode does (the tag through
+/// `deserialize_identifier`, so a bare RON identifier like `kind: tenant` still works; every other
+/// field buffered as a self-describing value), refusing a DUPLICATE key at this level (a buffer
+/// would otherwise keep the last one silently). The caller decodes the buffer with the derived
+/// (`deny_unknown_fields`) impl, then refuses extra keys beside a unit variant via
+/// [`Tagged::unit`].
 fn strict_tagged<'de, D: Deserializer<'de>>(
     deserializer: D,
     tag: &'static str,
-    unit: &'static [&'static str],
-) -> Result<serde_value::Value, D::Error> {
+) -> Result<Tagged, D::Error> {
     /// The tag's variant name, read as an identifier (bare RON ident or string).
     struct TagName(String);
     impl<'de> Deserialize<'de> for TagName {
@@ -54,46 +78,37 @@ fn strict_tagged<'de, D: Deserializer<'de>>(
 
     struct StrictTagged {
         tag: &'static str,
-        unit: &'static [&'static str],
     }
     impl<'de> Visitor<'de> for StrictTagged {
-        type Value = serde_value::Value;
+        type Value = Tagged;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             write!(f, "a map with a `{}` field", self.tag)
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut out = BTreeMap::new();
-            let mut variant: Option<String> = None;
             let mut others: Vec<String> = Vec::new();
             while let Some(key) = map.next_key::<String>()? {
+                let k = serde_value::Value::String(key.clone());
+                if out.contains_key(&k) {
+                    return Err(de::Error::custom(format_args!("duplicate field {key:?}")));
+                }
                 if key == self.tag {
-                    if variant.is_some() {
-                        return Err(de::Error::duplicate_field(self.tag));
-                    }
                     let name = map.next_value::<TagName>()?.0;
-                    out.insert(
-                        serde_value::Value::String(key),
-                        serde_value::Value::String(name.clone()),
-                    );
-                    variant = Some(name);
+                    out.insert(k, serde_value::Value::String(name));
                 } else {
                     let value = map.next_value::<serde_value::Value>()?;
-                    others.push(key.clone());
-                    out.insert(serde_value::Value::String(key), value);
+                    others.push(key);
+                    out.insert(k, value);
                 }
             }
-            if let Some(variant) = variant.as_deref().filter(|v| self.unit.contains(v))
-                && let Some(extra) = others.first()
-            {
-                return Err(de::Error::custom(format_args!(
-                    "unknown field `{extra}`: `{}: {variant}` takes no other fields",
-                    self.tag
-                )));
-            }
-            Ok(serde_value::Value::Map(out))
+            Ok(Tagged {
+                value: serde_value::Value::Map(out),
+                others,
+                tag: self.tag,
+            })
         }
     }
-    deserializer.deserialize_any(StrictTagged { tag, unit })
+    deserializer.deserialize_any(StrictTagged { tag })
 }
 
 /// How the host resolves an app's in-site "own" tenant for a request. Every source is
@@ -233,8 +248,16 @@ impl Serialize for TenantSource {
 
 impl<'de> Deserialize<'de> for TenantSource {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = strict_tagged(deserializer, "kind", &["domain", "signed_context", "none"])?;
-        Self::deserialize(value).map_err(de::Error::custom)
+        let tagged = strict_tagged(deserializer, "kind")?;
+        let decoded = Self::deserialize(tagged.value.clone()).map_err(de::Error::custom)?;
+        // Exhaustive (no `_` arm): every unit variant refuses a key beside its tag.
+        match &decoded {
+            Self::Domain => tagged.unit("domain")?,
+            Self::SignedContext => tagged.unit("signed_context")?,
+            Self::None => tagged.unit("none")?,
+            Self::Token { .. } | Self::SealedState { .. } | Self::PreAuthRequest { .. } => {}
+        }
+        Ok(decoded)
     }
 }
 
@@ -484,8 +507,14 @@ impl Serialize for TenancyClass {
 
 impl<'de> Deserialize<'de> for TenancyClass {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = strict_tagged(deserializer, "scope", &["own"])?;
-        Self::deserialize(value).map_err(de::Error::custom)
+        let tagged = strict_tagged(deserializer, "scope")?;
+        let decoded = Self::deserialize(tagged.value.clone()).map_err(de::Error::custom)?;
+        // Exhaustive (no `_` arm): every unit variant refuses a key beside its tag.
+        match &decoded {
+            Self::Own => tagged.unit("own")?,
+            Self::Target { .. } => {}
+        }
+        Ok(decoded)
     }
 }
 
@@ -734,11 +763,51 @@ where
 {
     use serde::Deserialize;
     match Option::<ron::Value>::deserialize(deserializer)? {
-        Some(value) => value
-            .into_rust::<Tenancy>()
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some(value) => {
+            // The bridge is LOSSY for a bare RON identifier: `ron::Value` records `namespace: idpa`
+            // as `Unit`, which `into_rust` then turns into `None` for an `Option<String>` — silently
+            // dropping the namespace (tenants from different IdPs would share keys). No tenancy
+            // field takes a unit value, so a `Unit` anywhere in the tree is refused.
+            if let Some(path) = find_unit(&value, &mut Vec::new()) {
+                return Err(serde::de::Error::custom(format_args!(
+                    "tenancy: {path:?} is a bare identifier or `()`; quote string values \
+                     (e.g. \"value\")"
+                )));
+            }
+            value
+                .into_rust::<Tenancy>()
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
         None => Ok(None),
+    }
+}
+
+/// The path of the first `Unit` in a `ron::Value` tree (see [`de_opt_tenancy`]).
+fn find_unit(value: &ron::Value, path: &mut Vec<String>) -> Option<String> {
+    match value {
+        ron::Value::Unit => Some(if path.is_empty() {
+            "(root)".to_string()
+        } else {
+            path.join(".")
+        }),
+        ron::Value::Option(Some(inner)) => find_unit(inner, path),
+        ron::Value::Seq(items) => items.iter().enumerate().find_map(|(i, v)| {
+            path.push(i.to_string());
+            let hit = find_unit(v, path);
+            path.pop();
+            hit
+        }),
+        ron::Value::Map(map) => map.iter().find_map(|(k, v)| {
+            path.push(match k {
+                ron::Value::String(s) => s.clone(),
+                other => format!("{other:?}"),
+            });
+            let hit = find_unit(v, path);
+            path.pop();
+            hit
+        }),
+        _ => None,
     }
 }
 
@@ -879,8 +948,14 @@ impl Serialize for Tenancy {
 
 impl<'de> Deserialize<'de> for Tenancy {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = strict_tagged(deserializer, "mode", &["disabled"])?;
-        Self::deserialize(value).map_err(de::Error::custom)
+        let tagged = strict_tagged(deserializer, "mode")?;
+        let decoded = Self::deserialize(tagged.value.clone()).map_err(de::Error::custom)?;
+        // Exhaustive (no `_` arm): every unit variant refuses a key beside its tag.
+        match &decoded {
+            Self::Disabled => tagged.unit("disabled")?,
+            Self::Scoped { .. } | Self::Target { .. } => {}
+        }
+        Ok(decoded)
     }
 }
 
@@ -1141,8 +1216,16 @@ impl Serialize for TableScope {
 
 impl<'de> Deserialize<'de> for TableScope {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = strict_tagged(deserializer, "kind", &["tenant", "tenant_or_session"])?;
-        Self::deserialize(value).map_err(de::Error::custom)
+        let tagged = strict_tagged(deserializer, "kind")?;
+        let decoded = Self::deserialize(tagged.value.clone()).map_err(de::Error::custom)?;
+        // Exhaustive (no `_` arm): every unit variant refuses a key beside its tag.
+        match &decoded {
+            Self::Tenant => tagged.unit("tenant")?,
+            Self::TenantOrSession => tagged.unit("tenant_or_session")?,
+            Self::TenantOrBase => tagged.unit("tenant_or_base")?,
+            Self::TenantKeyed { .. } | Self::Owned { .. } | Self::Unscoped { .. } => {}
+        }
+        Ok(decoded)
     }
 }
 
@@ -1552,6 +1635,9 @@ mod tests {
             assert!(err.to_string().contains(key), "{err}");
         }
         for doc in [
+            // `tenant_or_base` was missing from the first hand-maintained unit list: an extra
+            // `key` decoded Ok and silently scoped on the DEFAULT key.
+            json!({"kind": "tenant_or_base", "key": "org_id"}),
             json!({"kind": "tenant", "key": "k"}),
             json!({"kind": "tenant_or_session", "zz": 1}),
         ] {
@@ -1659,6 +1745,81 @@ mod tests {
             schema.table_key_map().get("oauth_state"),
             Some(&ResolvedScope::SharedWritable)
         );
+    }
+
+    /// A bare RON identifier in a string field (`namespace: idpa`) used to decode through the
+    /// `ron::Value` bridge as `Unit` → `None`, silently dropping the namespace. It is refused.
+    #[test]
+    fn a_bare_identifier_in_a_tenancy_string_field_is_refused() {
+        #[derive(Debug, serde::Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "de_opt_tenancy")]
+            tenancy: Option<Tenancy>,
+        }
+        let ron_opts = ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+        let err = ron_opts
+            .from_str::<W>(
+                r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: idpa)], read: "own", write: "own"))"#,
+            )
+            .expect_err("a bare identifier is refused, not read as None");
+        assert!(err.to_string().contains("namespace"), "{err}");
+        let ok = ron_opts
+            .from_str::<W>(
+                r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: "idpa")], read: "own", write: "own"))"#,
+            )
+            .expect("quoted");
+        match ok.tenancy {
+            Some(Tenancy::Scoped { sources, .. }) => assert!(matches!(
+                &sources[0],
+                TenantSource::Token { namespace: Some(n), .. } if n == "idpa"
+            )),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Every UNIT variant of every strict tenancy enum refuses a key beside its tag (the check is
+    /// an exhaustive `match`, so this table must list each unit variant), and a duplicate key at
+    /// the tagged level is refused rather than last-wins.
+    #[test]
+    fn every_unit_variant_refuses_extra_keys_and_duplicates_are_refused() {
+        use serde_json::json;
+        for (doc, ty) in [
+            (json!({"kind": "domain", "x": 1}), "src"),
+            (json!({"kind": "signed_context", "x": 1}), "src"),
+            (json!({"kind": "none", "x": 1}), "src"),
+            (json!({"scope": "own", "x": 1}), "class"),
+            (json!({"mode": "disabled", "x": 1}), "tenancy"),
+            (json!({"kind": "tenant", "x": 1}), "table"),
+            (json!({"kind": "tenant_or_session", "x": 1}), "table"),
+            (json!({"kind": "tenant_or_base", "x": 1}), "table"),
+        ] {
+            let err = match ty {
+                "src" => serde_json::from_value::<TenantSource>(doc.clone()).err(),
+                "class" => serde_json::from_value::<TenancyClass>(doc.clone()).err(),
+                "tenancy" => serde_json::from_value::<Tenancy>(doc.clone()).err(),
+                _ => serde_json::from_value::<TableScope>(doc.clone()).err(),
+            };
+            let err = err.unwrap_or_else(|| panic!("{doc} must be refused"));
+            assert!(err.to_string().contains("\"x\""), "{doc}: {err}");
+        }
+        // Duplicate keys (serde_json::Value would collapse them, so parse the text).
+        for text in [
+            r#"{"kind": "tenant_keyed", "key": "a", "key": "b"}"#,
+            r#"{"kind": "tenant", "kind": "unscoped"}"#,
+        ] {
+            let err = serde_json::from_str::<TableScope>(text).expect_err(text);
+            assert!(err.to_string().contains("duplicate"), "{text}: {err}");
+        }
+        let err = serde_json::from_str::<TenantSource>(
+            r#"{"kind": "token", "namespace": "a", "namespace": "b"}"#,
+        )
+        .expect_err("duplicate namespace");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        // An attacker-chosen key is escaped in the message (no raw newline / quote injection).
+        let err = serde_json::from_value::<Tenancy>(json!({"mode": "disabled", "a\nb\"c": 1}))
+            .expect_err("refused");
+        assert!(!err.to_string().contains('\n'), "{err}");
     }
 
     #[test]
