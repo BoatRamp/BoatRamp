@@ -96,7 +96,9 @@ if sdk_wit != want_sdk_wit:
     sys.exit(f"npm pack sdk-wit/ differs from crates/boatramp-sdk/sdk-wit: missing={set(want_sdk_wit)-set(sdk_wit)} extra={set(sdk_wit)-set(want_sdk_wit)}")
 for need in ("dist/index.js", "dist/index.d.ts", "dist/manifest.js", "dist/sql.js", "dist/orm/index.js",
              "dist/orm/columns.js", "dist/build/index.js", "dist/build/cli.js", "dist/build/probe-runner.js",
-             "dist/build/probe-hooks.js", "types/handler.d.ts"):
+             "dist/build/probe-hooks.js", "types/all.d.ts", "dist/migrate.js", "dist/kv/index.js",
+             "dist/blob/index.js", "dist/messaging/index.js", "dist/http/index.js", "dist/email.js",
+             "dist/invoke.js", "dist/graphql.js", "dist/consumer.js"):
     if need not in files:
         sys.exit(f"npm pack is missing {need}")
 if not any(p.startswith("types/interfaces/boatramp-handlers-") for p in files):
