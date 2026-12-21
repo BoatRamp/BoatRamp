@@ -246,9 +246,9 @@ jobs:
         with:
           tool: just
       - name: Test (native) — unit + host-surface consistency
-        run: cargo test -p boatramp-sdk -p boatramp-sdk-macros
+        run: cargo test -p boatramp-sdk -p boatramp-sdk-macros -p boatramp-sdk-build
       - name: Clippy (native, all targets)
-        run: cargo clippy -p boatramp-sdk -p boatramp-sdk-macros --all-targets -- -D warnings
+        run: cargo clippy -p boatramp-sdk -p boatramp-sdk-macros -p boatramp-sdk-build --all-targets -- -D warnings
       - name: Build + clippy the guest half for wasm32-wasip2
         run: |
           cargo build -p boatramp-sdk --target wasm32-wasip2
@@ -259,7 +259,8 @@ jobs:
         run: |
           for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn \
             session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter \
-            connect-greeter-sdk connect-ticker-sdk graphql-accounts-sdk graphql-reviews-sdk; do
+            connect-greeter-sdk connect-ticker-sdk connect-greeter-build graphql-accounts-sdk graphql-reviews-sdk \
+            graphql-guarded-sdk; do
             ( cd "examples/handlers/$ex" \
               && cargo build --locked --release --target wasm32-wasip2 \
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
@@ -268,6 +269,23 @@ jobs:
           # The generated Connect services: `authorize` is required by the serve macros (doc tests,
           # one of them `compile_fail`).
           ( cd examples/connect-services && cargo test --locked --doc )
+      # One implementation: the vendored Connect code (clients + SDK services) is what the published
+      # `boatramp-sdk-build` generates — regenerate it through the crate and fail on any drift.
+      - name: Vendored Connect code == boatramp-sdk-build output
+        run: |
+          set -euo pipefail
+          rustup component add rustfmt
+          committed="$(mktemp -d)"
+          cp -R examples/connect-services/src/generated "$committed/services"
+          cargo run --locked --quiet --manifest-path tools/connect-codegen/Cargo.toml
+          # The clients are formatted by prost-build itself: byte-exact.
+          git diff --exit-code -- examples/connect-clients/src/generated \
+            || { echo "::error::the vendored Connect clients drifted from boatramp-sdk-build's output (run just codegen)" >&2; exit 1; }
+          # The services go through rustfmt (the devshell's pinned one in `just codegen`); normalise
+          # both copies with THIS runner's rustfmt so only a codegen change can differ.
+          rustfmt --edition 2021 "$committed"/services/*.rs examples/connect-services/src/generated/*.rs
+          diff -r "$committed/services" examples/connect-services/src/generated \
+            || { echo "::error::the vendored Connect services drifted from boatramp-sdk-build's output (run just codegen)" >&2; exit 1; }
       # The release registry guard (`just publish` / release.yml): never skip an existing version
       # that is not provably ours (owner + identical bytes); a squatted name fails the release.
       - name: Release registry guard decisions

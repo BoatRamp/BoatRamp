@@ -68,6 +68,16 @@ tar xzf "$pkgdir/boatramp-sdk-macros-$ver.crate" -C "$iso"
 )
 echo "packaged boatramp-sdk builds in isolation for wasm32-wasip2 — OK"
 
+# ---- 3b. boatramp-sdk-build (host build.rs helper): contents + an isolated verify build -----------
+build_list="$(cargo package -p boatramp-sdk-build --list)"
+build_stray="$(grep -vE '^src/' <<<"$build_list" \
+  | grep -vxE '\.cargo_vcs_info\.json|Cargo\.lock|Cargo\.toml|Cargo\.toml\.orig|README\.md' || true)"
+[[ -z "$build_stray" ]] || fail "unexpected files in the boatramp-sdk-build package: $build_stray"
+grep -qx 'src/lib.rs' <<<"$build_list" || fail "boatramp-sdk-build package has no src/lib.rs"
+# `cargo package` (with verify) builds the packaged crate from its tarball alone (no internal deps).
+cargo package -q -p boatramp-sdk-build >/dev/null
+echo "packaged boatramp-sdk-build: contents + isolated verify build — OK"
+
 # ---- 4. npm ------------------------------------------------------------------------------------
 (
   cd packages/sdk

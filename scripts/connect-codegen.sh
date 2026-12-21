@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Connect / gRPC-web CLIENT codegen (PLAN-connect-grpc §9 / IU-5). Compiles the `.proto` under
-# `proto/` into the VENDORED/committed clients — the Rust client (prost + a typed client per service,
-# on `boatramp-connect-client`) and the Web/TypeScript connect-es client. Reproducible: the same
-# Nix-pinned `protoc` + `buf` + the exact-pinned `prost-build` (tools/connect-codegen) and
-# `@bufbuild/protoc-gen-es` (clients/ts/package-lock.json) ⇒ identical bytes.
+# Connect / gRPC-web codegen (PLAN-connect-grpc §9 / IU-5). Compiles the `.proto` under `proto/`
+# into the VENDORED/committed code: the Rust clients + SDK services through `boatramp-sdk-build`
+# (tools/connect-codegen drives the crate; pure Rust, no protoc), and the Web/TypeScript connect-es
+# client. Reproducible: the exact-pinned codegen crates (tools/connect-codegen/Cargo.lock) and
+# `@bufbuild/protoc-gen-es` (clients/ts/package-lock.json) + the Nix-pinned `buf` / rustfmt ⇒
+# identical bytes.
 #
-# Run via `just codegen` (which wraps this in `nix develop` so protoc + buf are the pinned ones).
+# Run via `just codegen` (which wraps this in `nix develop` so buf + rustfmt are the pinned ones).
 set -euo pipefail
 
 # Resolve the repo root from this script's location (scripts/..).
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "== Rust client codegen (prost) =="
+echo "== Rust clients + SDK services (boatramp-sdk-build) =="
 # `--manifest-path` keeps the codegen tool in its own workspace so it never enters the normal build.
 cargo run --quiet --manifest-path tools/connect-codegen/Cargo.toml
 

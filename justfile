@@ -176,7 +176,7 @@ build-fixtures:
     # The Connect services on the SDK (`connect`, the generated traits + `serve_*!` from
     # examples/connect-services) the boatramp-server Connect live gates serve beside the raw ABI
     # fixtures. Copied into the SERVER fixtures dir.
-    for name in connect-greeter-sdk connect-ticker-sdk; do
+    for name in connect-greeter-sdk connect-ticker-sdk connect-greeter-build; do
       sdk_build "$name" "crates/boatramp-server/tests/fixtures"
     done
     # The compose edge/plugin components the `boatramp compose` test loads.
@@ -320,7 +320,9 @@ bump-version version:
     perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*-js/package-lock.json
     # The Rust SDK examples (workspace-excluded, built with `--locked` in CI) lock the in-repo
     # boatramp-sdk / boatramp-sdk-macros path deps by version too.
-    perl -0pi -e 's/(name = "boatramp-sdk(?:-macros)?"\nversion = ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*/Cargo.lock
+    perl -0pi -e 's/(name = "boatramp-sdk(?:-macros|-build)?"\nversion = ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*/Cargo.lock
+    # The codegen tool (its own workspace) locks the in-repo boatramp-sdk-build path dep by version.
+    perl -0pi -e 's/(name = "boatramp-sdk-build"\nversion = ")[^"]*"/${1}'"$v"'"/g' tools/connect-codegen/Cargo.lock
     # Refresh the lockfiles' workspace-member versions.
     cargo update --workspace
     ( cd crates/boatramp-console && cargo update --workspace )
@@ -328,7 +330,7 @@ bump-version version:
 
 # The workspace crates in dependency (publish) order — leaf crates first, so each
 # crate's internal deps are already on crates.io by the time it publishes.
-crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
+crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-sdk-build boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
 
 # Stage the canonical host WIT into the SDK packages (PLAN-first-party-ergonomic-sdk D2): the SDK's
 # `wit/` is gitignored and never committed, so the release path copies it FRESH (rm + cp, never

@@ -15,6 +15,10 @@ members = [
   # builds in the `sdk-wasm` CI job (`cargo build -p boatramp-sdk --target wasm32-wasip2`).
   "crates/boatramp-sdk-macros",
   "crates/boatramp-sdk",
+  # The SDK's build-script codegen helper (published): a component's `build.rs` compiles its own
+  # `.proto` into Connect service traits + `serve_*!` macros (and clients). A host crate; also what
+  # `just codegen` (tools/connect-codegen) drives for the repo's vendored Connect code.
+  "crates/boatramp-sdk-build",
   # Generic attenuable COSE_Sign1/CWT capability-credential engine (ES256/Ed25519
   # Signer + offline chain-walk with engine-enforced monotonic narrowing). The
   # vocabulary-free core under boatramp-core's `cose` module. Publishes BEFORE
@@ -188,6 +192,7 @@ boatramp-connect-client = { path = "crates/boatramp-connect-client", version = "
 # `boatramp-connect-frame` in the justfile `crate_order` (macros first).
 boatramp-sdk-macros = { path = "crates/boatramp-sdk-macros", version = "0.77.3" }
 boatramp-sdk = { path = "crates/boatramp-sdk", version = "0.77.3" }
+boatramp-sdk-build = { path = "crates/boatramp-sdk-build", version = "0.77.3" }
 # Protobuf runtime for the Connect/gRPC-web message types (the client shim + generated code). PINNED
 # EXACT to match the `boatramp-connect` serving shim + the Nix-pinned `prost-build` codegen, so the
 # generated message bytes are reproducible across both repos (PLAN-connect-grpc §11.3).

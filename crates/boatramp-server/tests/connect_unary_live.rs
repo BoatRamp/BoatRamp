@@ -66,6 +66,9 @@ const CONNECT_GREETER: &[u8] = include_bytes!("fixtures/connect-greeter.wasm");
 /// generated `connect.greeter.v1` trait + `serve_*!`); the JS twin (`connect-js`, both services) is loaded at
 /// run time (`BOATRAMP_JS_SDK_FIXTURES`).
 const CONNECT_GREETER_SDK: &[u8] = include_bytes!("fixtures/connect-greeter-sdk.wasm");
+/// The same service, its code generated in the component's OWN `build.rs` by the published
+/// `boatramp-sdk-build` (`examples/handlers/connect-greeter-build`) — a user's own-`.proto` path.
+const CONNECT_GREETER_BUILD: &[u8] = include_bytes!("fixtures/connect-greeter-build.wasm");
 
 /// How long one exchange may take. Generous on purpose: the first request compiles the component
 /// (a ~15 MB StarlingMonkey build for the JS twin, seconds on a contended runner) — a slow host is
@@ -485,6 +488,14 @@ async fn connect_unary_round_trips_over_the_http_stack() {
             loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
 async fn connect_unary_round_trips_over_the_http_stack_rust_sdk() {
     connect_unary_round_trips_over_the_http_stack_gate(CONNECT_GREETER_SDK, "rust-sdk").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: serves a real Connect-unary round trip over the hand-rolled HTTP stack on a \
+            loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
+async fn connect_unary_round_trips_over_the_http_stack_rust_sdk_build() {
+    connect_unary_round_trips_over_the_http_stack_gate(CONNECT_GREETER_BUILD, "rust-sdk-build")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
