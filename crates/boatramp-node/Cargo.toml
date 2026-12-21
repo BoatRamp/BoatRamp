@@ -58,9 +58,9 @@ boatramp-cluster = { workspace = true, optional = true }
 # in the cluster run-entry. OPTIONAL + pulled only by `cluster` (the binary forwards `dep:axum`
 # the same way). A dev-dependency `axum` also exists for the in-process router test.
 axum = { workspace = true, optional = true }
-# Join-ticket codec (magic-prefixed base64url of JSON) in the lifted `cluster::join` module.
-# OPTIONAL + pulled only by `cluster`.
-base64 = { workspace = true, optional = true }
+# Join-ticket codec (magic-prefixed base64url of JSON) in the lifted `cluster::join` module, and
+# the tenant-tombstone migration's sealed-credential encoding (every build).
+base64 = { workspace = true }
 # The joiner-side HTTP client in `cluster::join`: redeeming the join ticket over the seed's pinned
 # (RPK-TLS) control plane. OPTIONAL + pulled only by `cluster` (it rides the workspace reqwest
 # feature set the binary already uses). A dev-dependency `reqwest` also exists for the blob-robustness
@@ -143,7 +143,8 @@ cloudflare-kv = ["dep:boatramp-storage", "boatramp-storage/cloudflare-kv"]
 # (`cluster::join`), the mesh write-gate + control bridge, and the `cluster::bootstrap`
 # run-entry (identity → startup decision → `build_node` → peer-mesh serve → bootstrap → key
 # rotation) — which genuinely needs the `boatramp-cluster` Raft bootstrap, the `axum` mesh
-# router layering, and the `base64` join-ticket codec. `cluster` still forwards `tls`. Both
+# router layering, and the join-ticket codec (`base64`, always linked: the
+# tenant-tombstone migration needs it in every build). `cluster` still forwards `tls`. Both
 # mesh transports (`http` + `overlay`) compile in so the transport choice stays pure config,
 # mirroring the binary's own `cluster` feature.
 cluster = [
@@ -152,7 +153,6 @@ cluster = [
   "boatramp-cluster/http",
   "boatramp-cluster/overlay",
   "dep:axum",
-  "dep:base64",
   "dep:reqwest",
 ]
 console = ["boatramp-server/console"]
