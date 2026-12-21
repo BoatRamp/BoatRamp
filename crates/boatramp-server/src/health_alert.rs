@@ -581,6 +581,36 @@ async fn deliver_event(deps: &HealthAlertDeps, cfg: &AlertsConfig, event: &Alert
     any_ok || !any_channel
 }
 
+/// The DESIRED `(project, workload)` set the managed-SQL replica-health signal judges against. A
+/// HELD workload (its record cannot be decoded by this build, e.g. a newer version wrote it) is
+/// still desired — kept in the set so its replicas are never judged orphaned — and warned about so
+/// it gets repaired. One such record never empties the set for every other workload; only an
+/// unreadable STORE does (warned).
+async fn desired_workloads(deploy: &DeployStore) -> std::collections::BTreeSet<(String, String)> {
+    match deploy.list_compute_workloads_all().await {
+        Ok(ws) => {
+            for h in &ws.held {
+                tracing::warn!(
+                    project = %h.project,
+                    workload = %h.name,
+                    key = %h.key,
+                    "node-health alert: a compute workload record cannot be decoded (newer \
+                     version?) — treated as desired (held)"
+                );
+            }
+            ws.rows
+                .into_iter()
+                .map(|(p, w)| (p, w.name))
+                .chain(ws.held.into_iter().map(|h| (h.project, h.name)))
+                .collect()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "node-health alert: desired-workload read failed");
+            std::collections::BTreeSet::new()
+        }
+    }
+}
+
 /// Run ONE evaluation + delivery pass (factored out of the loop so it is directly
 /// testable with a fake clock). Reads the three signals, reconciles against the de-dup
 /// state, delivers the resulting alert/resolve events, rolls back any ALERT whose
@@ -612,14 +642,7 @@ async fn run_pass(
 
     // Signal 2: managed-SQL / desired-compute replica health.
     if cfg.managed_sql.enabled() && !replicas.is_empty() {
-        let desired: std::collections::BTreeSet<(String, String)> =
-            match deps.deploy.list_compute_workloads_all().await {
-                Ok(ws) => ws.into_iter().map(|(p, w)| (p, w.name)).collect(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "node-health alert: desired-workload read failed");
-                    std::collections::BTreeSet::new()
-                }
-            };
+        let desired = desired_workloads(&deps.deploy).await;
         let projected: Vec<ReplicaHealth> = replicas
             .iter()
             .map(|o| ReplicaHealth {
@@ -744,6 +767,45 @@ pub fn spawn_health_alert_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One workload record this build cannot decode keeps the desired set intact (it used to
+    /// empty it for EVERY workload) and stays in it as held, so its replicas are not orphans.
+    #[tokio::test]
+    async fn the_desired_set_keeps_every_workload_when_one_record_is_undecodable() {
+        use boatramp_core::kv::KvStore;
+        let kv = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(crate::tests::MemStorage::default()), kv.clone());
+        let hash = "0".repeat(64);
+        deploy
+            .set_compute_workload(
+                boatramp_core::project::ProjectRef::new("acme"),
+                &boatramp_core::compute::ComputeWorkload {
+                    version: 1,
+                    name: "good".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        kv.put(
+            &boatramp_core::compute::workload_key("other", "held"),
+            b"{\"name\":\"held\",\"replicas\":\"many\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        let desired = desired_workloads(&deploy).await;
+        assert!(
+            desired.contains(&("acme".to_string(), "good".to_string())),
+            "{desired:?}"
+        );
+        assert!(
+            desired.contains(&("other".to_string(), "held".to_string())),
+            "{desired:?}"
+        );
+    }
     use boatramp_core::health_alert::{DiskAlertConfig, ManagedSqlAlertConfig};
 
     fn disk_cfg(warn: f64, crit: f64) -> AlertsConfig {

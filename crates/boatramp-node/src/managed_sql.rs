@@ -1548,8 +1548,10 @@ pub async fn authorized_legacy_migrations(
     // flat dir named after itself (`managed_volume_name` returns the workload name for a non-default
     // Single). `default`-project rows are the `data` case (handled above).
     match deploy.list_compute_workloads_all().await {
-        Ok(rows) => {
-            for (project, wl) in rows {
+        Ok(listing) => {
+            // A held (undecodable) workload is not migrated here; the launch-time adoption
+            // remains its backstop once the record is readable again.
+            for (project, wl) in listing.rows {
                 if project == DEFAULT_PROJECT {
                     continue;
                 }

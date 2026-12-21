@@ -1204,30 +1204,58 @@ impl NodeComputeVolumes {
     /// backing would corrupt live data. Resolves each workload's content-addressed
     /// spec to read its `volumes[].name`; a workload whose spec can't be resolved
     /// is skipped (it can't be actively mounting a volume the backend still backs).
+    ///
+    /// A HELD workload (its record cannot be decoded by this build — e.g. a newer version wrote
+    /// it) still owns its volumes: they are resolved from the active spec id read off the raw
+    /// record. When even that is unreadable, [`Referenced::unknown`] is set and EVERY volume is
+    /// treated as in use (never reaped) — the listing never fails fleet-wide because of one record.
     async fn referenced_volume_names(
         &self,
-    ) -> Result<std::collections::BTreeSet<String>, boatramp_core::compute::VolumeError> {
+    ) -> Result<Referenced, boatramp_core::compute::VolumeError> {
         use boatramp_core::compute::VolumeError;
-        let mut names = std::collections::BTreeSet::new();
-        let workloads = self
+        let mut out = Referenced::default();
+        let listing = self
             .deploy
             .list_compute_workloads_all()
             .await
             .map_err(|e| VolumeError::Other(e.to_string()))?;
-        for (_project, workload) in workloads {
+        let mut actives: Vec<String> = listing.rows.into_iter().map(|(_, w)| w.active).collect();
+        for h in listing.held {
+            tracing::warn!(
+                project = %h.project,
+                workload = %h.name,
+                key = %h.key,
+                "compute volumes: a workload record cannot be decoded (newer version?) — its \
+                 volumes are held (never reaped)"
+            );
+            match h.active {
+                Some(active) => actives.push(active),
+                None => out.unknown = true,
+            }
+        }
+        for active in actives {
             let spec = self
                 .deploy
-                .get_compute_spec(&workload.active)
+                .get_compute_spec(&active)
                 .await
                 .map_err(|e| VolumeError::Other(e.to_string()))?;
             if let Some(spec) = spec {
                 for vol in spec.volumes {
-                    names.insert(vol.name);
+                    out.names.insert(vol.name);
                 }
             }
         }
-        Ok(names)
+        Ok(out)
     }
+}
+
+/// The volume names referenced by the registered workloads (see
+/// [`NodeComputeVolumes::referenced_volume_names`]).
+#[derive(Default)]
+struct Referenced {
+    names: std::collections::BTreeSet<String>,
+    /// A held workload's volumes could not be named: treat every volume as in use.
+    unknown: bool,
 }
 
 #[async_trait::async_trait]
@@ -1238,6 +1266,12 @@ impl boatramp_core::compute::ComputeVolumes for NodeComputeVolumes {
     {
         use boatramp_core::compute::{VolumeError, VolumeStatus};
         let referenced = self.referenced_volume_names().await?;
+        if referenced.unknown {
+            tracing::warn!(
+                "compute volumes: a held workload's volumes are unknown — reporting every volume \
+                 as in use"
+            );
+        }
         // Union the volumes every backend reports (dedup by name — a name is unique
         // per node's volumes dir). A backend that doesn't back volumes returns the
         // empty default, so this naturally reduces to the volume-capable backend(s).
@@ -1257,7 +1291,7 @@ impl boatramp_core::compute::ComputeVolumes for NodeComputeVolumes {
         Ok(by_name
             .into_iter()
             .map(|(name, size_bytes)| VolumeStatus {
-                in_use: referenced.contains(&name),
+                in_use: referenced.unknown || referenced.names.contains(&name),
                 info: boatramp_core::compute::VolumeInfo { name, size_bytes },
             })
             .collect())
@@ -1272,8 +1306,12 @@ impl boatramp_core::compute::ComputeVolumes for NodeComputeVolumes {
         // Safety guard: refuse to pull a volume out from under a registered
         // workload unless the operator forces it. `compute rm <workload>` first is
         // the safe flow; `--force` is the disposable-data override.
-        if !force && self.referenced_volume_names().await?.contains(name) {
-            return Err(VolumeError::InUse(name.to_string()));
+        if !force {
+            let referenced = self.referenced_volume_names().await?;
+            // A held workload whose volumes cannot be named could own ANY volume: refuse.
+            if referenced.unknown || referenced.names.contains(name) {
+                return Err(VolumeError::InUse(name.to_string()));
+            }
         }
         // Remove from whichever backend owns it. `true` from any backend ⇒ existed.
         // Every backend reports `Unsupported` ⇒ no volume-capable backend here.
@@ -1467,11 +1505,24 @@ impl NodeComputeReaper {
 
         // (2) The DESIRED workload must be absent. A replica that is part of a current
         // desired spec is NEVER an orphan — the reconcile loop owns it.
-        let desired = self
+        let desired = match self
             .deploy
             .get_compute_workload(ProjectRef::new(&project), &workload)
             .await
-            .map_err(|e| ReaperError::Store(e.to_string()))?;
+        {
+            Ok(d) => d,
+            // A desired record this build cannot decode (a newer version wrote it) is HELD: the
+            // workload exists, so its replica is never an orphan — and one such record never
+            // aborts the reap of every other replica.
+            Err(boatramp_core::error::DeployError::UndecodableRecords { .. }) => {
+                return Ok(Err(
+                    "the desired workload's record cannot be decoded by this build \
+                     (newer version?) — HELD, never reaped"
+                        .to_string(),
+                ));
+            }
+            Err(e) => return Err(ReaperError::Store(e.to_string())),
+        };
         if desired.is_some() {
             return Ok(Err(
                 "a desired workload still exists for this replica — the reconcile plane \
@@ -2136,6 +2187,53 @@ mod tests {
         assert!(vols.list().await.unwrap().is_empty());
     }
 
+    /// A held workload (record undecodable by this build) keeps its volumes: resolved from the
+    /// active spec id on the raw record when readable; when even that is unknown, EVERY volume is
+    /// reported in use and a non-forced remove is refused. The listing never fails.
+    #[tokio::test]
+    async fn a_held_workloads_volumes_are_never_reaped() {
+        let vols = setup(Some("data"), &[("data", 100), ("old", 50)]).await;
+        let key = boatramp_core::compute::workload_key("default", "wl");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&vols.deploy.kv().get(&key).await.unwrap().unwrap()).unwrap();
+        // Undecodable, but its active spec id is still readable → "data" stays in use.
+        let mut bad = raw.clone();
+        bad["replicas"] = serde_json::json!("many");
+        vols.deploy
+            .kv()
+            .put(&key, serde_json::to_vec(&bad).unwrap())
+            .await
+            .unwrap();
+        let listed = vols
+            .list()
+            .await
+            .expect("list never fails on a held record");
+        assert!(
+            listed
+                .iter()
+                .find(|v| v.info.name == "data")
+                .unwrap()
+                .in_use
+        );
+        assert!(!listed.iter().find(|v| v.info.name == "old").unwrap().in_use);
+        assert!(matches!(
+            vols.remove("data", false).await,
+            Err(VolumeError::InUse(_))
+        ));
+        // Not even the active spec id is readable → every volume is in use.
+        vols.deploy
+            .kv()
+            .put(&key, b"\xff not json".to_vec())
+            .await
+            .unwrap();
+        let listed = vols.list().await.expect("list");
+        assert!(listed.iter().all(|v| v.in_use), "{listed:?}");
+        assert!(matches!(
+            vols.remove("old", false).await,
+            Err(VolumeError::InUse(_))
+        ));
+    }
+
     #[tokio::test]
     async fn remove_orphan_succeeds_and_absent_reports_false() {
         // No workload references "old"; it removes without force.
@@ -2541,6 +2639,53 @@ mod tests {
         assert_eq!(
             store
                 .list_replica_states(ProjectRef::DEFAULT, "pg")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A replica whose DESIRED workload record cannot be decoded by this build (a newer version
+    /// wrote it) is HELD, never reaped — and that one record does not abort the reap / scan of
+    /// every other replica (it used to propagate the decode error fleet-wide).
+    #[tokio::test]
+    #[serial_test::serial(reaper_mutation)]
+    async fn reaper_holds_a_replica_whose_workload_record_is_undecodable() {
+        let states = [
+            observed_at("acme", "pg", 0, ReplicaPhase::Running, None),
+            observed_at("default", "gone", 0, ReplicaPhase::Running, None),
+        ];
+        let (reaper, store, backend) = reaper_with(Some(false), &states, &[("acme", "pg")]).await;
+        store
+            .kv()
+            .put(
+                &boatramp_core::compute::workload_key("acme", "pg"),
+                b"{\"name\":\"pg\",\"replicas\":\"many\"}".to_vec(),
+            )
+            .await
+            .unwrap();
+        let orphans = reaper
+            .scan(0)
+            .await
+            .expect("scan never fails on one record");
+        assert_eq!(
+            orphans
+                .iter()
+                .map(|o| o.workload.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gone"],
+            "only the genuine orphan"
+        );
+        let report = reaper.reap(reap_one("acme", "pg", 0, false)).await.unwrap();
+        match &report.entries[0].disposition {
+            ReapDisposition::Skipped { reason } => assert!(reason.contains("HELD"), "{reason}"),
+            other => panic!("held replica must be skipped, got {other:?}"),
+        }
+        assert!(backend.stopped.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_replica_states(ProjectRef::new("acme"), "pg")
                 .await
                 .unwrap()
                 .len(),

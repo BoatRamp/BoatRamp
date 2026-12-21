@@ -4460,7 +4460,16 @@ fn deploy_error_response(err: DeployError) -> Response {
     let body = match &err {
         DeployError::Storage(
             StorageError::BackendRead { .. } | StorageError::Backend(_) | StorageError::Io(_),
-        ) => "backend unavailable\n".to_string(),
+        )
+        | DeployError::Kv(_) => "backend unavailable\n".to_string(),
+        // A stored record this build cannot decode: the keys (which can name ANOTHER tenant's
+        // project / workload, e.g. on a cross-project listing) and the decode detail stay in the
+        // WARN above — the client gets a generic message.
+        DeployError::UndecodableRecords { .. } | DeployError::Serde(_) => {
+            "a stored record could not be read by this server version; the operator has the \
+             details in the server log\n"
+                .to_string()
+        }
         _ => format!("{err}\n"),
     };
     (status, body).into_response()
@@ -4564,6 +4573,33 @@ mod tests {
     /// PUBLIC serve/dispatch response body; it collapses to a coarse reason (the operator
     /// still gets the full detail in the WARN log). The surgical collapse must not touch
     /// the deterministic, caller-facing variants (e.g. `NotFound` keeps its message + 404).
+    /// A stored record this build cannot decode answers a GENERIC public body: the keys (which can
+    /// name another tenant's project / workload) and the decode detail stay in the server log.
+    #[tokio::test]
+    async fn deploy_error_response_hides_undecodable_record_keys() {
+        for err in [
+            DeployError::UndecodableRecords {
+                what: "project \"othertenant\" compute workloads".into(),
+                keys: vec!["project/othertenant/compute/secretworkload".into()],
+            },
+            DeployError::Serde("unknown field `secretfield` at project/othertenant".into()),
+        ] {
+            let resp = deploy_error_response(err);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("could not be read"), "{body}");
+            for leak in ["othertenant", "secretworkload", "secretfield"] {
+                assert!(
+                    !body.contains(leak),
+                    "public body leaked `{leak}`: {body:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn deploy_error_response_hides_backend_internals_from_the_public_body() {
         // The new granular read fault, carrying would-be-leaky backend metadata.

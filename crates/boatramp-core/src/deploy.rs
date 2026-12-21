@@ -154,6 +154,48 @@ pub fn is_blob_key(key: &str) -> bool {
 /// makes that one atomic bump rather than one per field (the multi-`Arc` clone/drop
 /// was a measurable per-request cost under proxy load). All state lives in
 /// [`DeployStoreInner`]; `Deref` exposes its fields, so methods read `self.kv`
+
+/// A compute workload whose stored record this build cannot decode (e.g. written by a newer
+/// version). Its desired state is unknown, so it is HELD: its replicas are left running (never
+/// stopped, never reaped), its IPs and volumes kept, and it is never (re)scheduled — while every
+/// other workload reconciles normally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWorkload {
+    /// The owning project.
+    pub project: String,
+    /// The workload name (from the record's key).
+    pub name: String,
+    /// The stored record's KV key.
+    pub key: String,
+    /// The active spec id, when it could still be read from the raw record.
+    pub active: Option<String>,
+}
+
+/// [`DeployStore::list_compute_workloads_all`]: every decodable workload with its project, plus
+/// every [`HeldWorkload`].
+#[derive(Debug, Clone, Default)]
+pub struct ComputeWorkloadsAll {
+    /// `(project, workload)` for every decodable record.
+    pub rows: Vec<(String, crate::compute::ComputeWorkload)>,
+    /// Every record this build cannot decode.
+    pub held: Vec<HeldWorkload>,
+}
+
+impl ComputeWorkloadsAll {
+    /// No workload at all (decodable or held).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.held.is_empty()
+    }
+    /// Whether `(project, name)` is a held workload.
+    #[must_use]
+    pub fn is_held(&self, project: &str, name: &str) -> bool {
+        self.held
+            .iter()
+            .any(|h| h.project == project && h.name == name)
+    }
+}
+
 /// etc. unchanged.
 #[derive(Clone)]
 pub struct DeployStore(Arc<DeployStoreInner>);
@@ -3849,58 +3891,85 @@ impl DeployStore {
         project: ProjectRef<'_>,
         name: &str,
     ) -> Result<Option<crate::compute::ComputeWorkload>, DeployError> {
-        match self
-            .kv
-            .get(&crate::compute::workload_key(project.as_str(), name))
-            .await?
-        {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        let key = crate::compute::workload_key(project.as_str(), name);
+        match self.kv.get(&key).await? {
+            // Undecodable (e.g. written by a newer version) is its own error, so the reaper can
+            // HOLD it (never treat the workload as absent and reap its replicas).
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("project {project:?} compute workload"),
+                    keys: vec![key],
+                }
+            }),
             None => Ok(None),
         }
     }
 
-    /// List a project's compute workloads' desired state.
+    /// List a project's compute workloads' desired state. STRICT: a record this build cannot decode
+    /// is an error naming its key (never a partial desired-state set) — for the project-scoped
+    /// callers (the project's own listing, the project-delete cascade). The cross-project fan-out
+    /// uses [`list_compute_workloads_all`](Self::list_compute_workloads_all), which isolates such a
+    /// record per workload instead.
     pub async fn list_compute_workloads(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::compute::ComputeWorkload>, DeployError> {
-        let prefix = crate::compute::workloads_prefix(project.as_str());
-        let mut out = Vec::new();
-        let mut undecodable = Vec::new();
-        for key in self.kv.list_prefix(&prefix).await? {
-            if let Some(bytes) = self.kv.get(&key).await? {
-                match serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes) {
-                    Ok(w) => out.push(w),
-                    Err(_) => undecodable.push(key),
-                }
-            }
-        }
-        // Never a partial desired-state set: the reconcilers stop replicas / reap volumes of
-        // workloads absent from it, and the project-delete cascade tears down what it lists.
-        if !undecodable.is_empty() {
+        let (out, held) = self.list_compute_workloads_lossy(project).await?;
+        if !held.is_empty() {
             return Err(DeployError::UndecodableRecords {
                 what: format!("project {project:?} compute workloads"),
-                keys: undecodable,
+                keys: held.into_iter().map(|h| h.key).collect(),
             });
         }
         Ok(out)
     }
 
-    /// List **every** compute workload across **all** projects, each paired with
-    /// its owning project — the cross-project fan-out the scheduler runs.
-    pub async fn list_compute_workloads_all(
+    /// A project's compute workloads as `(decoded, held)`: a record this build cannot decode (e.g.
+    /// written by a newer version during a rolling upgrade / after a rollback) is returned as a
+    /// [`HeldWorkload`] by key — never silently dropped, never fatal to the others.
+    pub async fn list_compute_workloads_lossy(
         &self,
-    ) -> Result<Vec<(String, crate::compute::ComputeWorkload)>, DeployError> {
+        project: ProjectRef<'_>,
+    ) -> Result<(Vec<crate::compute::ComputeWorkload>, Vec<HeldWorkload>), DeployError> {
+        let prefix = crate::compute::workloads_prefix(project.as_str());
         let mut out = Vec::new();
-        for project in self.discover_projects().await? {
-            for w in self
-                .list_compute_workloads(ProjectRef::new(&project))
-                .await?
-            {
-                out.push((project.clone(), w));
+        let mut held = Vec::new();
+        for key in self.kv.list_prefix(&prefix).await? {
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes) {
+                    Ok(w) => out.push(w),
+                    Err(_) => held.push(HeldWorkload {
+                        project: project.as_str().to_string(),
+                        name: key[prefix.len()..].to_string(),
+                        // Best effort: the content-addressed active spec id, so the held
+                        // workload's volumes stay known (and kept) while it is undecodable.
+                        active: serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|v| v.get("active")?.as_str().map(str::to_string)),
+                        key,
+                    }),
+                }
             }
         }
-        Ok(out)
+        Ok((out, held))
+    }
+
+    /// Every compute workload across **all** projects (the cross-project fan-out the scheduler,
+    /// the volume reaper and the health alerts run). PER-PROJECT ISOLATION: a record this build
+    /// cannot decode in one project never fails (or empties) the listing for any other — it is
+    /// returned in [`ComputeWorkloadsAll::held`], and every consumer must treat it as HELD (its
+    /// replicas left running, its volumes kept, never rescheduled) rather than as absent.
+    pub async fn list_compute_workloads_all(&self) -> Result<ComputeWorkloadsAll, DeployError> {
+        let mut all = ComputeWorkloadsAll::default();
+        for project in self.discover_projects().await? {
+            let (rows, held) = self
+                .list_compute_workloads_lossy(ProjectRef::new(&project))
+                .await?;
+            all.rows
+                .extend(rows.into_iter().map(|w| (project.clone(), w)));
+            all.held.extend(held);
+        }
+        Ok(all)
     }
 
     /// Remove a workload's desired state (the executor then stops its replicas).

@@ -1739,8 +1739,11 @@ async fn compute_priority_dry_run(
 ) -> Response {
     use boatramp_core::compute::{Readiness, ReplicaPhase};
     let (class_name, class) = catalog.resolve(priority);
+    // Tenant-reachable: a record another project holds that this build cannot decode never fails
+    // (or leaks into) this preview — held workloads are simply not candidate victims (reconcile
+    // never preempts them either).
     let all = match deploy.list_compute_workloads_all().await {
-        Ok(w) => w,
+        Ok(w) => w.rows,
         Err(err) => return deploy_error_response(err),
     };
     let mut same: Vec<PreviewVictim> = Vec::new();
@@ -5699,6 +5702,7 @@ pub(super) async fn compute_status(
                 .list_compute_workloads_all()
                 .await
                 .unwrap_or_default()
+                .rows
                 .into_iter()
                 .map(|(proj, wl)| ((proj, wl.name.clone()), wl.priority))
                 .collect();
@@ -6960,6 +6964,45 @@ pub(super) struct InvalidateRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tenant-reachable `compute set --dry-run` preview never fails because ANOTHER project
+    /// holds a workload record this build cannot decode, and never names that project / workload
+    /// (it used to return the cross-project listing's error, keys included, to the tenant).
+    #[tokio::test]
+    async fn the_dry_run_preview_is_isolated_from_another_projects_undecodable_workload() {
+        use boatramp_core::kv::KvStore;
+        let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(
+            std::sync::Arc::new(crate::tests::MemStorage::default()),
+            kv.clone(),
+        );
+        kv.put(
+            &boatramp_core::compute::workload_key("othertenant", "secretworkload"),
+            b"{\"name\":\"secretworkload\",\"replicas\":\"many\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+        let resp = compute_priority_dry_run(
+            &deploy,
+            &catalog,
+            "acme",
+            "w",
+            &boatramp_core::compute::Priority::default(),
+            None,
+        )
+        .await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("othertenant") && !body.contains("secretworkload"),
+            "{body}"
+        );
+    }
 
     #[test]
     fn egress_overlay_edit_requires_facet_qualified_handler_policy_right() {
