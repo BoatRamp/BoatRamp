@@ -743,7 +743,12 @@ jobs:
         with:
           tool: just
       - name: Every crate and npm name is ours or free
-        run: just registry-preflight
+        run: |
+          set -euo pipefail
+          # sigstore-js (pinned) verifies each existing @boatramp/* version's provenance locally.
+          npm ci --prefix scripts/release-guard --no-audit --no-fund
+          node scripts/release-registry-guard.mjs verify-selftest
+          just registry-preflight
 
   crates-io:
     name: publish to crates.io
@@ -876,6 +881,7 @@ jobs:
           TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           set -euo pipefail
+          npm ci --prefix scripts/release-guard --no-audit --no-fund
           decision="$(node scripts/release-registry-guard.mjs npm @boatramp/sdk "$VERSION" "$RUNNER_TEMP/npm-dist/$TARBALL")"
           case "$decision" in
             publish|skip) echo "decision=$decision" >> "$GITHUB_OUTPUT" ;;

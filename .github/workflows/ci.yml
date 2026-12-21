@@ -289,7 +289,13 @@ jobs:
       # The release registry guard (`just publish` / release.yml): never skip an existing version
       # that is not provably ours (owner + identical bytes); a squatted name fails the release.
       - name: Release registry guard decisions
-        run: node --test scripts/release-registry-guard.test.mjs
+        run: |
+          set -euo pipefail
+          node --test scripts/release-registry-guard.test.mjs
+          # The LOCAL sigstore verifier end to end (trust root, Fulcio chain, Rekor, identity pin):
+          # a public package's provenance verifies for its own identity and is rejected for ours.
+          npm ci --prefix scripts/release-guard --no-audit --no-fund
+          node scripts/release-registry-guard.mjs verify-selftest
       - name: Package contents + isolated packaged build (D2)
         run: |
           set -o pipefail

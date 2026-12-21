@@ -151,8 +151,10 @@ existing deployment's config, data or guests.
   skipped only when it is provably the release's AND its bytes equal the locally packaged artifact
   (crates.io checksum / npm integrity — packaging is reproducible from the tag): on crates.io EVERY
   owner of the crate must be a release identity and the version published by one; on npm every
-  maintainer must be one AND the version's SLSA provenance must name this repository's
-  `release.yml` on a `v*` tag for exactly those bytes. Anything else fails the release. A new `registry-preflight` job fails before any upload if a
+  maintainer must be one AND the version's SLSA provenance bundle must verify LOCALLY (sigstore-js,
+  pinned in `scripts/release-guard`) with its certificate identity pinned to this repository's
+  `release.yml` on that version's own `v<version>` tag and the GitHub OIDC issuer, and attest
+  exactly those bytes. Anything else fails the release. A new `registry-preflight` job fails before any upload if a
   `crate_order` name or an `@boatramp/*` npm package has a foreign owner (a name that does not
   exist yet is fine: the publish claims it).
 

@@ -378,6 +378,7 @@ sdk-publish-flags crate:
 # in `crate_order` is owned by the release owner on crates.io or not there yet (claimed by the
 # publish), and every `@boatramp/*` npm package has only release-identity publishers.
 registry-preflight:
+    npm ci --prefix scripts/release-guard --no-audit --no-fund --silent
     node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
 

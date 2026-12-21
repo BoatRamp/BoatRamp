@@ -1,0 +1,9 @@
+{
+  "name": "boatramp-release-guard",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The pinned dependencies of scripts/release-registry-guard.mjs: sigstore-js, to verify an npm version's provenance bundle locally (certificate identity pinned to this repository's release workflow on the version's tag) instead of trusting the registry's acceptance.",
+  "dependencies": {
+    "sigstore": "5.0.3"
+  }
+}

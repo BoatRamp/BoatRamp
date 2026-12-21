@@ -24,6 +24,8 @@
 //   node scripts/release-registry-guard.mjs npm <package> <version> <local .tgz>    -> publish|skip
 //   node scripts/release-registry-guard.mjs preflight-crates <name>...              -> ok
 //   node scripts/release-registry-guard.mjs preflight-npm <scope> <package>...      -> ok
+//   node scripts/release-registry-guard.mjs verify-selftest                         -> ok
+// The npm paths verify provenance with sigstore-js: `npm ci --prefix scripts/release-guard` first.
 // Exit 0 with the decision on stdout; exit 1 with the reason on stderr on FAIL.
 
 import { createHash } from "node:crypto";
@@ -100,12 +102,21 @@ export function preflightNpm({ name, status, packument, expected }) {
 }
 
 /** The release provenance a published `@boatramp/*` version must carry: built by THIS repository's
- * release workflow on a `vX.Y.Z` tag (the SLSA v1 attestation npm stores — and verifies — when a
- * version is published with `--provenance`). Override with BOATRAMP_PROVENANCE_REPO / _WORKFLOW. */
+ * release workflow on the version's own `vX.Y.Z` tag. Override with BOATRAMP_PROVENANCE_REPO /
+ * _WORKFLOW. */
 export const DEFAULT_PROVENANCE = {
   repository: "https://github.com/BoatRamp/BoatRamp",
   workflow: ".github/workflows/release.yml",
 };
+
+/** The Fulcio certificate issuer of a GitHub Actions OIDC identity. */
+export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+
+/** The exact signing identity a version's provenance must carry: the release workflow of the
+ * repository, run on the version's own tag (`…/release.yml@refs/tags/v<version>`). */
+export function signingIdentity(provenance, version) {
+  return `${provenance.repository}/${provenance.workflow}@refs/tags/v${version}`;
+}
 
 /** sha512 hex of an npm `sha512-<base64>` integrity string (`undefined` if it is not one). */
 export function integrityHex(integrity) {
@@ -113,15 +124,31 @@ export function integrityHex(integrity) {
   return Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
 }
 
-/** Whether `attestationsJson` (`GET /-/npm/v1/attestations/<pkg>@<version>`) carries a SLSA v1
- * provenance for exactly `name@version` with tarball digest `sha512Hex`, built by `expected`'s
- * repository + workflow from a `refs/tags/v*` ref. `undefined` when it does; else why not. */
-export function provenanceProblem({ attestationsJson, name, version, sha512Hex, expected }) {
+/**
+ * Why `attestationsJson` (`GET /-/npm/v1/attestations/<pkg>@<version>`) is NOT a valid release
+ * provenance for exactly `name@version` with tarball digest `sha512Hex` (`undefined` when it is):
+ *
+ * 1. the SLSA v1 sigstore bundle is verified LOCALLY by `verifyBundle(bundle, policy)` (sigstore-js
+ *    `verify`: the Fulcio certificate chain + Rekor inclusion against the public-good trust root,
+ *    with the certificate identity pinned to [`signingIdentity`] — this repository's release
+ *    workflow on the version's own tag — and the GitHub OIDC issuer). Registry acceptance is NOT
+ *    trusted;
+ * 2. the statement is read from that SAME verified bundle: its subject must be this package and
+ *    version with exactly these bytes, and its build parameters this repository + workflow on
+ *    exactly `refs/tags/v<version>` (anchored).
+ */
+export async function provenanceProblem({ attestationsJson, name, version, sha512Hex, expected, verifyBundle }) {
   const slsa = (attestationsJson?.attestations ?? []).find((a) => a?.predicateType === "https://slsa.dev/provenance/v1");
-  if (!slsa) return "no SLSA provenance attestation";
+  if (!slsa?.bundle) return "no SLSA provenance attestation";
+  const identity = signingIdentity(expected, version);
+  try {
+    await verifyBundle(slsa.bundle, { certificateIdentityURI: identity, certificateIssuer: GITHUB_OIDC_ISSUER });
+  } catch (e) {
+    return `its provenance signature does not verify for ${identity} (${e?.code ?? e?.message ?? e})`;
+  }
   let statement;
   try {
-    statement = JSON.parse(Buffer.from(slsa.bundle?.dsseEnvelope?.payload ?? "", "base64").toString("utf8"));
+    statement = JSON.parse(Buffer.from(slsa.bundle.dsseEnvelope?.payload ?? "", "base64").toString("utf8"));
   } catch {
     return "an unreadable provenance statement";
   }
@@ -130,18 +157,21 @@ export function provenanceProblem({ attestationsJson, name, version, sha512Hex, 
   if (!subject) return `the provenance is for another package (${(statement?.subject ?? []).map((s) => s?.name).join(", ")})`;
   if (!sha512Hex || subject.digest?.sha512 !== sha512Hex) return "the provenance attests different tarball bytes";
   const wf = statement?.predicate?.buildDefinition?.externalParameters?.workflow ?? {};
-  if (String(wf.repository ?? "").toLowerCase() !== expected.repository.toLowerCase()) {
+  if (wf.repository !== expected.repository) {
     return `built by ${wf.repository ?? "an unknown repository"}, not ${expected.repository}`;
   }
   if (wf.path !== expected.workflow) return `built by workflow ${wf.path ?? "unknown"}, not ${expected.workflow}`;
-  if (!/^refs\/tags\/v\d+\.\d+\.\d+/.test(String(wf.ref ?? ""))) return `built from ${wf.ref ?? "an unknown ref"}, not a release tag`;
+  const tag = `refs/tags/v${version}`;
+  if (!/^refs\/tags\/v\d+\.\d+\.\d+$/.test(String(wf.ref ?? "")) || wf.ref !== tag) {
+    return `built from ${wf.ref ?? "an unknown ref"}, not ${tag}`;
+  }
   return undefined;
 }
 
 /** The npm decision for `name@version` given the packument, the version's attestations and the
  * local tarball's integrity (`sha512-<base64>`): skip only OUR identical version (same bytes AND a
- * release provenance from this repo's release workflow); anything else that exists fails. */
-export function decideNpm({ name, version, status, packument, attestationsJson, localIntegrity, expected, provenance = DEFAULT_PROVENANCE }) {
+ * locally verified release provenance); anything else that exists fails. */
+export async function decideNpm({ name, version, status, packument, attestationsJson, localIntegrity, expected, provenance = DEFAULT_PROVENANCE, verifyBundle }) {
   const pre = preflightNpm({ name, status, packument, expected });
   if (pre.action === "fail") return pre;
   const m = packument?.versions?.[version];
@@ -150,9 +180,23 @@ export function decideNpm({ name, version, status, packument, attestationsJson, 
   if (!localIntegrity || integrity !== localIntegrity) {
     return fail(`${name}@${version}: already on npm with integrity ${integrity ?? "none"}, but the local tarball is ${localIntegrity ?? "missing"} — refusing to skip`);
   }
-  const why = provenanceProblem({ attestationsJson, name, version, sha512Hex: integrityHex(localIntegrity), expected: provenance });
+  const why = await provenanceProblem({ attestationsJson, name, version, sha512Hex: integrityHex(localIntegrity), expected: provenance, verifyBundle });
   if (why) return fail(`${name}@${version}: already on npm, but ${why} — refusing to skip`);
   return ok("skip", `${name}@${version}: already published from ${provenance.repository} (${provenance.workflow}) with the identical tarball`);
+}
+
+/** sigstore-js `verify`, from the guard's own pinned dependency set (`scripts/release-guard`,
+ * `npm ci --prefix scripts/release-guard`). Loaded lazily: only the npm paths need it. */
+export async function sigstoreVerifier() {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(new URL("./release-guard/package.json", import.meta.url));
+  let mod;
+  try {
+    mod = await import(pathToFileURL(require.resolve("sigstore")).href);
+  } catch (e) {
+    throw new Error(`sigstore is not installed: run \`npm ci --prefix scripts/release-guard\` (${e.message})`);
+  }
+  return (bundle, policy) => mod.verify(bundle, policy);
 }
 
 /** The scope packages to check in `preflight-npm`: the release's packages plus every package the
@@ -229,10 +273,10 @@ async function main(argv) {
       const att = p.json?.versions?.[version]
         ? await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${version}`)
         : { json: null };
-      const d = decideNpm({
+      const d = await decideNpm({
         name, version, expected: npmPublishers, status: p.status, packument: p.json,
         attestationsJson: att.json, localIntegrity: npmIntegrity(readFileSync(file)),
-        provenance: provenanceIdentity(),
+        provenance: provenanceIdentity(), verifyBundle: await sigstoreVerifier(),
       });
       if (!report(d)) return 1;
       console.log(d.action);
@@ -265,13 +309,35 @@ async function main(argv) {
         // Every published version must carry this repo's release provenance.
         for (const [ver, m] of Object.entries(p.json?.versions ?? {})) {
           const att = await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${ver}`);
-          const why = provenanceProblem({
-            attestationsJson: att.json, name, version: ver, sha512Hex: integrityHex(m?.dist?.integrity), expected: provenanceIdentity(),
+          const why = await provenanceProblem({
+            attestationsJson: att.json, name, version: ver, sha512Hex: integrityHex(m?.dist?.integrity),
+            expected: provenanceIdentity(), verifyBundle: await sigstoreVerifier(),
           });
           if (why) good = report(fail(`${name}@${ver}: ${why}`)) && good;
         }
       }
       if (!good) return 1;
+      console.log("ok");
+      return 0;
+    }
+    case "verify-selftest": {
+      // Proves the LOCAL verifier works end to end (trust root, Fulcio chain, Rekor, identity
+      // pinning) on a public package with a known provenance identity: it must verify for its
+      // real identity and be REJECTED for ours.
+      const verifyBundle = await sigstoreVerifier();
+      const name = "sigstore";
+      const version = "3.0.0";
+      const att = await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${version}`);
+      const p = await getJson(`https://registry.npmjs.org/${name}/${version}`);
+      const sha512Hex = integrityHex(p.json?.dist?.integrity);
+      const slsa = (att.json?.attestations ?? []).find((a) => a?.predicateType === "https://slsa.dev/provenance/v1");
+      await verifyBundle(slsa.bundle, {
+        certificateIdentityURI: "https://github.com/sigstore/sigstore-js/.github/workflows/release.yml@refs/heads/main",
+        certificateIssuer: GITHUB_OIDC_ISSUER,
+      });
+      const ours = await provenanceProblem({ attestationsJson: att.json, name, version, sha512Hex, expected: provenanceIdentity(), verifyBundle });
+      if (!ours || !ours.includes("does not verify")) throw new Error(`a foreign provenance was not rejected: ${ours}`);
+      console.error(`release-registry-guard: verifier self-test: ${name}@${version} verifies for its own identity and is rejected for ours`);
       console.log("ok");
       return 0;
     }

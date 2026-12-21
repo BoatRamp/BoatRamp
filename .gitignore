@@ -24,6 +24,8 @@ tools/**/target
 # `npm ci` from the committed package-lock.json; the generated client (clients/ts/generated/) and
 # the lockfile ARE committed.
 clients/ts/node_modules
+# The release registry guard's pinned dependencies (sigstore-js): `npm ci --prefix scripts/release-guard`.
+/scripts/release-guard/node_modules/
 # The web console (crates/boatramp-console) is workspace-excluded, so it builds
 # into its own nested target dir.
 crates/boatramp-console/target

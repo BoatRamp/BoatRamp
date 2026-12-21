@@ -3,6 +3,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_PROVENANCE,
+  GITHUB_OIDC_ISSUER,
+  signingIdentity,
   decideCrate,
   decideNpm,
   integrityHex,
@@ -115,21 +117,39 @@ const attestations = ({
     },
   ],
 });
+/** A stand-in for sigstore-js `verify`: accepts exactly the policy it was built for (the real
+ * verifier is exercised end to end by `verify-selftest` in CI). Records every policy it saw. */
+const policies = [];
+const verifierFor = (identity) => async (_bundle, policy) => {
+  policies.push(policy);
+  if (policy.certificateIdentityURI !== identity || policy.certificateIssuer !== GITHUB_OIDC_ISSUER) {
+    throw Object.assign(new Error("untrusted signer"), { code: "UNTRUSTED_SIGNER_ERROR" });
+  }
+};
+const OUR_IDENTITY = "https://github.com/BoatRamp/BoatRamp/.github/workflows/release.yml@refs/tags/v0.78.0";
 const npm = (o) =>
-  decideNpm({ name: "@boatramp/sdk", version: "0.78.0", expected: npmExpected, localIntegrity: integrity, attestationsJson: attestations(), ...o });
+  decideNpm({
+    name: "@boatramp/sdk",
+    version: "0.78.0",
+    expected: npmExpected,
+    localIntegrity: integrity,
+    attestationsJson: attestations(),
+    verifyBundle: verifierFor(OUR_IDENTITY),
+    ...o,
+  });
 
-test("npm: unclaimed or a new version publishes; our identical, release-provenanced tarball skips", () => {
-  assert.equal(npm({ status: 404 }).action, "publish");
-  assert.equal(npm({ status: 200, packument: { maintainers: [{ name: "giacomocariello" }], versions: {} } }).action, "publish");
-  assert.equal(npm({ status: 200, packument: packument("giacomocariello", integrity) }).action, "skip");
+test("npm: unclaimed or a new version publishes; our identical, release-provenanced tarball skips", async () => {
+  assert.equal((await npm({ status: 404 })).action, "publish");
+  assert.equal((await npm({ status: 200, packument: { maintainers: [{ name: "giacomocariello" }], versions: {} } })).action, "publish");
+  assert.equal((await npm({ status: 200, packument: packument("giacomocariello", integrity) })).action, "skip");
   // The publisher NAME is irrelevant (Trusted Publishing publishes as "GitHub Actions"): the
   // provenance is what proves the build.
-  assert.equal(npm({ status: 200, packument: packument("GitHub Actions", integrity) }).action, "skip");
+  assert.equal((await npm({ status: 200, packument: packument("GitHub Actions", integrity) })).action, "skip");
   // The URL-encoded purl form is the same package.
-  assert.equal(npm({ status: 200, packument: packument("x", integrity), attestationsJson: attestations({ name: "pkg:npm/%40boatramp/sdk@0.78.0" }) }).action, "skip");
+  assert.equal((await npm({ status: 200, packument: packument("x", integrity), attestationsJson: attestations({ name: "pkg:npm/%40boatramp/sdk@0.78.0" }) })).action, "skip");
 });
 
-test("npm: the provenance must be this repo's release workflow, on a tag, for these bytes (L5)", () => {
+test("npm: the provenance must be this repo's release workflow, on a tag, for these bytes (L5)", async () => {
   const ourPackument = packument("giacomocariello", integrity);
   for (const [why, att] of [
     ["no attestation", { attestations: [] }],
@@ -137,25 +157,51 @@ test("npm: the provenance must be this repo's release workflow, on a tag, for th
     ["another repository", attestations({ repository: "https://github.com/squatter/BoatRamp" })],
     ["another workflow", attestations({ path: ".github/workflows/evil.yml" })],
     ["a branch, not a tag", attestations({ ref: "refs/heads/main" })],
+    ["another tag", attestations({ ref: "refs/tags/v0.77.0" })],
+    ["a tag with a suffix (anchored)", attestations({ ref: "refs/tags/v0.78.0-evil" })],
     ["other bytes", attestations({ digest: "00" })],
     ["another package", attestations({ name: "pkg:npm/@boatramp/evil@0.78.0" })],
   ]) {
-    const d = npm({ status: 200, packument: ourPackument, attestationsJson: att });
+    const d = await npm({ status: 200, packument: ourPackument, attestationsJson: att });
     assert.equal(d.action, "fail", why);
   }
   assert.equal(
-    provenanceProblem({ attestationsJson: attestations(), name: "@boatramp/sdk", version: "0.78.0", sha512Hex: integrityHex(integrity), expected: DEFAULT_PROVENANCE }),
+    await provenanceProblem({
+      attestationsJson: attestations(),
+      name: "@boatramp/sdk",
+      version: "0.78.0",
+      sha512Hex: integrityHex(integrity),
+      expected: DEFAULT_PROVENANCE,
+      verifyBundle: verifierFor(OUR_IDENTITY),
+    }),
     undefined,
   );
 });
 
-test("npm: a squatted package or a foreign/different version FAILS", () => {
-  assert.equal(npm({ status: 200, packument: packument("squatter", integrity, ["squatter"]) }).action, "fail");
-  assert.equal(npm({ status: 200, packument: packument("giacomocariello", integrity, ["giacomocariello", "squatter"]) }).action, "fail");
-  const d = npm({ status: 200, packument: packument("giacomocariello", npmIntegrity(Buffer.from("x"))) });
+test("npm: the bundle signature is verified locally, pinned to the version's own tag (L3)", async () => {
+  policies.length = 0;
+  const ours = packument("giacomocariello", integrity);
+  assert.equal((await npm({ status: 200, packument: ours })).action, "skip");
+  assert.deepEqual(policies.at(-1), { certificateIdentityURI: OUR_IDENTITY, certificateIssuer: GITHUB_OIDC_ISSUER });
+  assert.equal(signingIdentity(DEFAULT_PROVENANCE, "0.78.0"), OUR_IDENTITY);
+  // A signature that does not verify (wrong signer, forged statement) fails, whatever the
+  // statement claims.
+  for (const verifyBundle of [verifierFor("https://github.com/squatter/x/.github/workflows/release.yml@refs/tags/v0.78.0"), async () => {
+    throw new Error("bad signature");
+  }]) {
+    const d = await npm({ status: 200, packument: ours, verifyBundle });
+    assert.equal(d.action, "fail");
+    assert.match(d.reason, /does not verify/);
+  }
+});
+
+test("npm: a squatted package or a foreign/different version FAILS", async () => {
+  assert.equal((await npm({ status: 200, packument: packument("squatter", integrity, ["squatter"]) })).action, "fail");
+  assert.equal((await npm({ status: 200, packument: packument("giacomocariello", integrity, ["giacomocariello", "squatter"]) })).action, "fail");
+  const d = await npm({ status: 200, packument: packument("giacomocariello", npmIntegrity(Buffer.from("x"))) });
   assert.equal(d.action, "fail");
   assert.match(d.reason, /integrity/);
-  assert.equal(npm({ status: 500 }).action, "fail");
+  assert.equal((await npm({ status: 500 })).action, "fail");
 });
 
 test("npm preflight checks every package the scope search lists", () => {
