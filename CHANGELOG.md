@@ -60,6 +60,39 @@ rolling back.
   - **Records that stay readable:** a token whose metadata cannot be decoded can still be revoked.
     The project-delete cascade still removes an undecodable function. The scheduler keeps running
     every decodable function and logs the others by key.
+- **One undecodable compute workload never halts compute fleet-wide.**
+  - **The held workload:** a workload record this build cannot decode (common during a
+    mixed-version rolling upgrade) is HELD. Its replicas are left running and its IPs and volumes
+    kept. It is never rescheduled or preempted, and it is reported (`ReconcileReport.held`, an
+    ERROR log).
+  - **Everything else** reconciles normally, including the orphan reaper, the volume reaper and
+    the health alert's desired set.
+  - **Tenant isolation:** the tenant-reachable `compute set --dry-run` preview is unaffected by
+    another project's record.
+  - **Public errors:** a stored-record decode error now answers a generic public body (keys only in
+    the server log), as do KV backend errors.
+- **A project force-delete refuses an incomplete teardown plan.** The plan cannot be completed
+  when a managed-database declaration (or a compute workload) cannot be decoded. The cascade then
+  answers `409`, naming the records, before touching anything. It used to skip deprovisioning and
+  purge the declarations, orphaning every managed database and its data. The plan and the dry-run
+  now list `databases` and `undecodable_records`.
+- **A shared-server managed database is never adopted by a re-created project.**
+  - **The old behaviour:** a project re-created with the same name and binding derived the same
+    database and role names, treated "database already exists" as success, and re-passworded the
+    existing roles. So it got working credentials to a previous owner's orphaned data.
+  - **Now:** a FIRST provision (no credential held for the tenant) probes for the derived database
+    and roles before any DDL. It refuses if any exists, naming them for the operator.
+  - Existing tenants always hold their credential and are unaffected.
+- **Shared-mode cache:** a store read error trips the authorization fences but no longer flushes the
+  cache (avoiding a flush every second during an outage). Only an undecodable invalidation entry
+  flushes the cache, and it also reloads the dynamic daemon config.
+- **Tenancy JSON `null` is absent:** an API client sending `"namespace": null` (or another optional
+  tenancy field as `null`) is no longer refused. A bare RON identifier still is. Duplicate tenancy
+  keys are now refused at every depth, including inside a token source's `extract`.
+- **Repair for a corrupt site tenant-context record:**
+  `PUT /api/sites/<site>/config?replace_contexts=true` replaces the per-host context map wholesale
+  and never decodes the old record. Until such a repair, a corrupt record refuses every other write
+  to that site's config.
 - **Duplicate keys in `boatramp.cfg` are refused** at every level, in RON and JSON. They used to
   be last-wins, so `"control_listen"` set and then set to `null` loaded as unset.
 - **`boatramp.cfg` refuses unknown keys.** A key the schema does not know, in any section and at
@@ -129,6 +162,14 @@ rolling back.
   - `DeployStore::list_stored_functions` now errors on an undecodable record. The new
     `list_stored_functions_lossy` returns `(decoded, undecodable_keys)`.
   - `GcReport` gains `undecodable_records`; a struct literal needs `..Default::default()`.
+  - `list_compute_workloads_all` returns `ComputeWorkloadsAll { rows, held }` (new types
+    `ComputeWorkloadsAll`, `HeldWorkload`; new `list_compute_workloads_lossy`), and
+    `get_compute_workload` reports an undecodable record as `UndecodableRecords`.
+  - `compute::ReconcileReport` gains `held`, and `ProjectTeardownPlan` gains `databases` and
+    `undecodable_records`.
+  - `cache_coherence::Changelog::poll_checked` returns the new `Poll`.
+  - `DeployStore` gains `set_site_config_replacing_contexts` and
+    `get_site_config_without_contexts`.
 - **`boatramp-server`:** `ServerOptions` gains `control_listen` and `control_bound`.
 
 These structs derive `Default` but are not `#[non_exhaustive]`, so a struct literal without
