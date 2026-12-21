@@ -576,8 +576,12 @@ connect.service(Greeter, {
 });
 ```
 
-A server-streaming method gets a sender (`out.send(&msg)?` / `out.send(msg)`) and is declared as a
-`stream` route — configure the host route `streaming = true`. A method returns (or throws) a
+A server-streaming method gets a sender (`out.send(&msg)?` in Rust, which blocks until the bytes
+are flushed; `await out.send(msg)` in TypeScript, which resolves when the client is ready for more)
+and is declared as a `stream` route — configure the host route `streaming = true`. A request
+carries exactly one message (client and bidirectional streaming are not served). Route arguments
+apply to every RPC: `serve_…!(impl, caller = required, authorize = "role(staff)")` in Rust,
+`connect.service(svc, impl, { caller: "required", authorize: "role(staff)" })` in TypeScript. A method returns (or throws) a
 `Status`: its code and message reach the client as written. Any other error becomes `internal`
 with no detail (it is logged), compressed requests are refused (`unimplemented`), and responses are
 never compressed. Without codegen, call `connect::unary` / `connect::server_stream` (TS:
@@ -620,11 +624,23 @@ handler({ route: "POST /", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
 `Subgraph` answers `_service` and `_entities`, executes the root fields, and projects nested
 selections from the JSON your resolvers return (aliases, fragments, `@skip` / `@include`,
 variables, GraphQL null propagation); `field("Type", "field", …)` computes a field instead of reading
-it. **Field-level authorization:** `authorize("Type.field", criterion)` is decided by your
-component's Policy against the caller the host verified — declare `verify_caller` on the subgraph's
-function (the gateway forwards the caller's bearer on every fetch). A denied field is `null` with an
-`UNAUTHENTICATED` or `FORBIDDEN` error at its path, and its resolver never runs. In TypeScript a
-resolver may be `async`. See [Federation](./graphql.md#federation).
+it. Only what the query selects and the SDL declares is returned: a field of an object type must
+have a selection, a scalar field returns a scalar, and keys your resolver returns that the SDL does
+not declare never reach the client. An interface or union value picks its concrete type with
+`__typename`, which must name one of its possible types. In TypeScript a resolver may be `async`.
+
+**Authorization:** `authorize(target, criterion)` is decided by your component's Policy against the
+caller the host verified — declare `verify_caller` on the subgraph's function (the gateway forwards
+the caller's bearer on every fetch). The target is a field (`"User.email"`, `"Query.users"`,
+`"Query._entities"`) or a whole type (`"User"`: every `User` object, and its entity resolver); an
+interface's rules apply to its implementations. A denied field or object is `null` with an
+`UNAUTHENTICATED` or `FORBIDDEN` error at its path, and its resolver never runs. A target the SDL
+does not declare (a typo) makes every request fail rather than leaving the data unprotected.
+
+**Limits:** a request is `Content-Type: application/json`; a query nests at most 64 levels,
+expands to at most 10 000 fields (fragments counted at every use) and may not contain a fragment
+cycle; an `_entities` fetch carries at most 1 000 representations. See
+[Federation](./graphql.md#federation).
 
 ## Entry points follow use
 

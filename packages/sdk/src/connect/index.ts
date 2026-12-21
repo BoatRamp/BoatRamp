@@ -49,7 +49,8 @@ export class Status extends Error {
   constructor(code: frame.Code, message = "") {
     super(message);
     this.name = "Status";
-    this.code = code;
+    // An unknown code (plain JS, a cast) is `unknown`, never an encoder failure mid-stream.
+    this.code = frame.isCode(code) ? code : "unknown";
   }
 
   /** `invalid_argument`. */
@@ -199,8 +200,11 @@ export async function unary<I extends DescMessage, O extends DescMessage>(
 
 /** The sending half of a server-streaming RPC. */
 export interface Sender<O extends DescMessage> {
-  /** Send one message (throws `Status("canceled")` once the client went away). */
-  send(message: MessageInitShape<O>): void;
+  /**
+   * Send one message (throws `Status("canceled")` once the client went away). The returned promise
+   * resolves when the client is ready for more — `await` it to apply backpressure.
+   */
+  send(message: MessageInitShape<O>): Promise<void>;
   /** How many messages were sent. */
   readonly sent: number;
 }
@@ -221,42 +225,66 @@ export async function serverStream<I extends DescMessage, O extends DescMessage>
   if (w instanceof Response) return w;
   if (!frame.isEnveloped(w)) return unsupportedMediaType();
   const raw = await body(req);
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let gone = false;
-      let sent = 0;
-      const sender: Sender<O> = {
-        send(message) {
-          if (gone) throw new Status("canceled", "the client went away");
-          const bytes = frame.encodeEnvelope(0, encode(output, w, message));
-          try {
-            controller.enqueue(bytes);
-          } catch {
-            gone = true;
-            throw new Status("canceled", "the client went away");
-          }
-          sent += 1;
-        },
-        get sent() {
-          return sent;
-        },
-      };
-      let status: Status | undefined;
-      try {
-        await fn(ctx, decode(input, w, raw), sender);
-      } catch (e) {
-        status = toStatus(e);
-      }
-      if (!gone) {
+  let gone = false;
+  // Senders waiting for the client to drain (resolved on `pull` / `cancel`).
+  let waiting: (() => void)[] = [];
+  const wake = () => {
+    const w2 = waiting;
+    waiting = [];
+    for (const f of w2) f();
+  };
+  // The producer runs beside the stream (not inside `start`, whose completion gates `pull`): a
+  // sender awaiting backpressure is woken by `pull`, and by `cancel` when the client leaves.
+  const run = async (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    let sent = 0;
+    const sender: Sender<O> = {
+      send(message) {
+        if (gone) throw new Status("canceled", "the client went away");
+        const bytes = frame.encodeEnvelope(0, encode(output, w, message));
         try {
-          controller.enqueue(endFrame(w, status));
-          controller.close();
+          controller.enqueue(bytes);
         } catch {
-          // the client went away during the last frame
+          gone = true;
+          throw new Status("canceled", "the client went away");
         }
+        sent += 1;
+        if ((controller.desiredSize ?? 1) > 0) return Promise.resolve();
+        return new Promise<void>((resolve) => waiting.push(resolve));
+      },
+      get sent() {
+        return sent;
+      },
+    };
+    let status: Status | undefined;
+    try {
+      await fn(ctx, decode(input, w, raw), sender);
+    } catch (e) {
+      status = toStatus(e);
+    }
+    if (!gone) {
+      try {
+        controller.enqueue(endFrame(w, status));
+        controller.close();
+      } catch {
+        // the client went away during the last frame
       }
+    }
+  };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        void run(controller);
+      },
+      pull() {
+        wake();
+      },
+      cancel() {
+        gone = true;
+        wake();
+      },
     },
-  });
+    { highWaterMark: 16 },
+  );
   return new Response(stream, { status: 200, headers: { "content-type": frame.responseContentType(w) } });
 }
 

@@ -185,13 +185,52 @@ export interface HasHeaders {
  */
 const HOST_FACTS = new WeakMap<object, { claims: string | null; trust: string | null; stream: string | null }>();
 
-/** @internal Record `req` as the request the host delivered (the SDK's serving glue only). */
-export function markHostRequest(req: HasHeaders): void {
+function markHostRequest(req: HasHeaders): void {
   HOST_FACTS.set(req, {
     claims: req.headers.get(VERIFIED_CLAIMS_HEADER),
     trust: req.headers.get(VERIFIED_ISSUER_TRUST_HEADER),
     stream: req.headers.get(STREAM_PRINCIPAL_HEADER),
   });
+}
+
+/** Set (for good) once the off-host test harness obtained the marking function. */
+let testDelivery = false;
+
+interface FetchEvent {
+  readonly request: Request;
+  respondWith(r: Response | Promise<Response>): void;
+}
+
+/**
+ * @internal The component's fetch listener (what `serve()` installs): marks each request the HOST
+ * delivered, then dispatches it. Once the test harness is loaded (`enableTestDelivery`), every
+ * request is refused instead — a component that could mark arbitrary requests never serves.
+ */
+export function serveHostRequests(dispatch: (req: Request) => Promise<Response>): void {
+  (globalThis as unknown as {
+    addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
+  }).addEventListener("fetch", (event) => {
+    if (testDelivery) {
+      try {
+        console.error("boatramp-sdk: the off-host test harness (@boatramp/sdk/testing) is loaded: refusing to serve");
+      } catch {
+        // logging is best-effort
+      }
+      event.respondWith(new Response("internal error\n", { status: 500 }));
+      return;
+    }
+    markHostRequest(event.request);
+    event.respondWith(dispatch(event.request));
+  });
+}
+
+/**
+ * @internal The off-host test harness's way to simulate the host's delivery (`testing.host`).
+ * Obtaining it disables serving for good (see `serveHostRequests`).
+ */
+export function enableTestDelivery(): (req: HasHeaders) => void {
+  testDelivery = true;
+  return markHostRequest;
 }
 
 /** Whether the host delivered `req` (only then are its identity headers host-verified facts). */

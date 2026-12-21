@@ -5,7 +5,7 @@ import {
   DefaultPolicy,
   decide,
   httpCaller,
-  markHostRequest,
+  enableTestDelivery,
   parseCriterion,
   STREAM_PRINCIPAL_HEADER,
   streamPrincipal,
@@ -98,7 +98,7 @@ test("the issuer trust is read from the host header", () => {
     const h = new Headers({ [VERIFIED_CLAIMS_HEADER]: claims });
     for (const t of trust) h.append(VERIFIED_ISSUER_TRUST_HEADER, t);
     const r = { headers: h };
-    markHostRequest(r);
+    enableTestDelivery()(r);
     return httpCaller(r) as Caller;
   };
   expect(mk().issuerTrust).toBe("multi");
@@ -116,7 +116,7 @@ test("a policy that throws or answers anything but 'allow' denies", () => {
 
 test("verified claims are read only from one well-formed host header", () => {
   const hosted = <R extends { headers: { get(n: string): string | null } }>(r: R): R => {
-    markHostRequest(r);
+    enableTestDelivery()(r);
     return r;
   };
   const req = hosted(

@@ -21,11 +21,11 @@ connect.service(Greeter, {
 });
 
 connect.service(Ticker, {
-  subscribe(_ctx, request, out) {
+  async subscribe(_ctx, request, out) {
     const count = request.count === 0 ? DEFAULT_TICKS : request.count;
     if (count > MAX_TICKS) throw connect.Status.invalidArgument(`count is at most ${MAX_TICKS}`);
     for (let seq = 1; seq <= count; seq += 1) {
-      out.send({ seq: BigInt(seq), note: `tick ${seq} of ${count}` });
+      await out.send({ seq: BigInt(seq), note: `tick ${seq} of ${count}` }); // awaits a slow client
     }
   },
 });

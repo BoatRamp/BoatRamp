@@ -63,10 +63,10 @@ test("unary: statuses reach the client; internal details never do", async () => 
 
 test("server stream: messages then the status frame; streaming is always enveloped", async () => {
   connect.service(Ticker, {
-    subscribe(_ctx, req, out) {
+    async subscribe(_ctx, req, out) {
       for (let i = 1; i <= req.count; i += 1) {
         if (i === 3) throw new connect.Status("resource_exhausted", "slow down");
-        out.send({ seq: BigInt(i), note: `t${i}` });
+        await out.send({ seq: BigInt(i), note: `t${i}` });
       }
     },
   });
@@ -97,4 +97,33 @@ test("the descriptor copies these tests use are the generated ones (rerun `just 
     const b = readFileSync(new URL(`../../../examples/handlers/connect-js/src/gen/connect/${gen}`, import.meta.url), "utf8");
     expect(a).toBe(b);
   }
+});
+
+test("an unknown status code is `unknown`, never an encoder failure; two request messages are refused", async () => {
+  expect(new connect.Status("bogus" as never, "x").code).toBe("unknown");
+  greeter();
+  const two = new Uint8Array([...frame.encodeEnvelope(0, hello("a")), ...frame.encodeEnvelope(0, hello("b"))]);
+  const r = await post(PATH, "application/grpc-web+proto", two);
+  const end = frame.decodeFrames(new Uint8Array(await r.arrayBuffer())).at(-1);
+  expect(new TextDecoder().decode(end?.payload)).toContain("grpc-status: 3");
+});
+
+test("server stream: a client that cancels stops the sender", async () => {
+  let thrown: unknown;
+  connect.service(Ticker, {
+    async subscribe(_ctx, _req, out) {
+      try {
+        for (let i = 1; i <= 1000; i += 1) await out.send({ seq: BigInt(i), note: "x".repeat(1000) });
+      } catch (e) {
+        thrown = e;
+      }
+    },
+  });
+  const sub = frame.encodeEnvelope(0, toBinary(SubscribeRequestSchema, create(SubscribeRequestSchema, { count: 1 })));
+  const r = await post("/connect.ticker.v1.Ticker/Subscribe", "application/connect+proto", sub);
+  const reader = (r.body as ReadableStream<Uint8Array>).getReader();
+  await reader.read();
+  await reader.cancel();
+  await new Promise((res) => setTimeout(res, 20));
+  expect((thrown as connect.Status | undefined)?.code).toBe("canceled");
 });

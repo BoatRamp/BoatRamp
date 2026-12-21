@@ -433,13 +433,16 @@ pub fn decode_one(buf: &[u8]) -> Result<(Frame<'_>, usize), FrameError> {
         return Err(FrameError::Compressed);
     }
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    let end = 5 + len;
-    if buf.len() < end {
+    // Compare against what is present (never `5 + len`, which wraps on a 32-bit target such as
+    // wasm32 when `len` is near `u32::MAX`, and would then slice out of bounds).
+    let available = buf.len() - 5;
+    if len > available {
         return Err(FrameError::ShortPayload {
             declared: len,
-            available: buf.len() - 5,
+            available,
         });
     }
+    let end = 5 + len;
     Ok((
         Frame {
             flags,
@@ -1010,5 +1013,24 @@ mod tests {
         );
         assert_eq!(split_rpc_path("/nomethod"), None);
         assert_eq!(split_rpc_path("noslash/Method"), None);
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    /// A declared length near `u32::MAX` is a short payload, never an out-of-bounds slice (on a
+    /// 32-bit target `5 + len` would wrap).
+    #[test]
+    fn a_huge_declared_length_is_refused() {
+        for len in [u32::MAX, u32::MAX - 4, u32::MAX - 5] {
+            let mut buf = vec![0u8];
+            buf.extend_from_slice(&len.to_be_bytes());
+            assert!(matches!(
+                decode_one(&buf),
+                Err(FrameError::ShortPayload { available: 0, .. })
+            ));
+        }
     }
 }

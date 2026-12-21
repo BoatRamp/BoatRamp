@@ -1,5 +1,5 @@
 // `@boatramp/sdk/subgraph` — serve a GraphQL federation SUBGRAPH from a handler (parity with the
-// Rust SDK's `subgraph` module: the same API, the same execution rules).
+// Rust SDK's `subgraph` module: the same API, the same execution and authorization rules).
 //
 // boatramp's federation gateway composes the project's subgraphs into one supergraph and sends each
 // subgraph its part of a query: root fields, and `_entities(representations: …)` fetches resolving
@@ -15,18 +15,29 @@
 //     .authorize("User.email", "role(staff)");
 //   handler({ route: "POST /", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
 //
-// Resolvers return plain JSON; nested fields are read from it (or computed by a `field` resolver).
-// Aliases, fragments, `@skip` / `@include`, variables and GraphQL null propagation are applied.
-// Field-level `authorize` is decided by the component's Policy against the HOST-verified caller
-// (declare `verify_caller`; the gateway forwards the caller's bearer on every fetch): a denied field
-// is `null` with an error at its path (`UNAUTHENTICATED` / `FORBIDDEN`) and its resolver never runs.
-// A resolver's `HttpError` keeps its message; any other error is `internal error` (logged).
+// Resolvers return plain JSON (or a Promise of it); nested fields are read from it (or computed by
+// a `field` resolver). Only what the query selects AND the schema declares is returned: a composite
+// field must have a selection, a leaf field returns a leaf value, and a resolver's extra keys never
+// reach the client. Aliases, fragments, `@skip` / `@include`, variables and GraphQL null propagation
+// are applied.
+//
+// Authorization: `authorize("Type.field" | "Query._entities" | "Type", criterion)` is decided by
+// the component's Policy against the HOST-verified caller (declare `verify_caller`; the gateway
+// forwards the caller's bearer on every fetch). A denied field or object is `null` with an error at
+// its path (`UNAUTHENTICATED` / `FORBIDDEN`) and its resolver never runs; a type rule also guards its
+// entity resolver; an interface's rules apply to its implementations. A rule naming a type or field
+// the SDL does not declare fails every request (a misconfiguration fails closed).
+//
+// Limits: nesting 64, 10 000 fields per query (fragments counted), no fragment cycles, 1 000
+// `_entities` representations; the request is `Content-Type: application/json`. A resolver's
+// `HttpError` keeps its message; any other error is `internal error` (logged).
 
 import {
   type DefinitionNode,
   type DirectiveNode,
   type DocumentNode,
   type FieldNode,
+  type FragmentDefinitionNode,
   Kind,
   type OperationDefinitionNode,
   parse,
@@ -46,6 +57,12 @@ type RootFn = (ctx: Ctx, args: Args) => Json | Promise<Json>;
 type EntityFn = (ctx: Ctx, representation: Record<string, unknown>) => Json | Promise<Json>;
 type FieldFn = (ctx: Ctx, parent: Json, args: Args) => Json | Promise<Json>;
 
+const MAX_DEPTH = 64;
+const MAX_FIELDS = 10_000;
+const MAX_REPRESENTATIONS = 1_000;
+const MAX_TEXT_NESTING = 256;
+const BUILTIN_SCALARS = new Set(["Int", "Float", "String", "Boolean", "ID"]);
+
 /** A field type: a named type or a list, nullable or not. */
 interface Ty {
   nullable: boolean;
@@ -59,15 +76,25 @@ function toTy(t: TypeNode, nullable = true): Ty {
   return { nullable, name: t.name.value };
 }
 
+function named(t: Ty): string {
+  return t.list ? named(t.list) : (t.name as string);
+}
+
+type Def =
+  | { kind: "object"; fields: Map<string, Ty>; implements: Set<string> }
+  | { kind: "interface"; fields: Map<string, Ty> }
+  | { kind: "union"; members: Set<string> }
+  | { kind: "scalar" | "enum" | "input" };
+
 interface Schema {
-  objects: Map<string, Map<string, Ty>>;
+  types: Map<string, Def>;
   query: string;
   mutation: string;
 }
 
 function parseSchema(sdl: string): Schema {
   const doc = parse(sdl);
-  const s: Schema = { objects: new Map(), query: "Query", mutation: "Mutation" };
+  const s: Schema = { types: new Map(), query: "Query", mutation: "Mutation" };
   for (const def of doc.definitions as readonly DefinitionNode[]) {
     switch (def.kind) {
       case Kind.SCHEMA_DEFINITION:
@@ -78,14 +105,39 @@ function parseSchema(sdl: string): Schema {
         }
         break;
       case Kind.OBJECT_TYPE_DEFINITION:
-      case Kind.OBJECT_TYPE_EXTENSION:
-      case Kind.INTERFACE_TYPE_DEFINITION:
-      case Kind.INTERFACE_TYPE_EXTENSION: {
-        const fields = s.objects.get(def.name.value) ?? new Map<string, Ty>();
-        for (const f of def.fields ?? []) fields.set(f.name.value, toTy(f.type));
-        s.objects.set(def.name.value, fields);
+      case Kind.OBJECT_TYPE_EXTENSION: {
+        const d = s.types.get(def.name.value);
+        const o = d?.kind === "object" ? d : { kind: "object" as const, fields: new Map<string, Ty>(), implements: new Set<string>() };
+        for (const f of def.fields ?? []) o.fields.set(f.name.value, toTy(f.type));
+        for (const i of def.interfaces ?? []) o.implements.add(i.name.value);
+        s.types.set(def.name.value, o);
         break;
       }
+      case Kind.INTERFACE_TYPE_DEFINITION:
+      case Kind.INTERFACE_TYPE_EXTENSION: {
+        const d = s.types.get(def.name.value);
+        const o = d?.kind === "interface" ? d : { kind: "interface" as const, fields: new Map<string, Ty>() };
+        for (const f of def.fields ?? []) o.fields.set(f.name.value, toTy(f.type));
+        s.types.set(def.name.value, o);
+        break;
+      }
+      case Kind.UNION_TYPE_DEFINITION:
+      case Kind.UNION_TYPE_EXTENSION: {
+        const d = s.types.get(def.name.value);
+        const u = d?.kind === "union" ? d : { kind: "union" as const, members: new Set<string>() };
+        for (const m of def.types ?? []) u.members.add(m.name.value);
+        s.types.set(def.name.value, u);
+        break;
+      }
+      case Kind.SCALAR_TYPE_DEFINITION:
+        if (!s.types.has(def.name.value)) s.types.set(def.name.value, { kind: "scalar" });
+        break;
+      case Kind.ENUM_TYPE_DEFINITION:
+        if (!s.types.has(def.name.value)) s.types.set(def.name.value, { kind: "enum" });
+        break;
+      case Kind.INPUT_OBJECT_TYPE_DEFINITION:
+        if (!s.types.has(def.name.value)) s.types.set(def.name.value, { kind: "input" });
+        break;
       default:
         break;
     }
@@ -93,8 +145,68 @@ function parseSchema(sdl: string): Schema {
   return s;
 }
 
-/** How deeply a query may nest (selections and fragments). */
-const MAX_DEPTH = 64;
+function fieldsOf(s: Schema, type: string): Map<string, Ty> | undefined {
+  const d = s.types.get(type);
+  return d?.kind === "object" || d?.kind === "interface" ? d.fields : undefined;
+}
+
+function isPossible(s: Schema, declared: string, concrete: string): boolean {
+  const d = s.types.get(declared);
+  if (d?.kind === "union") return d.members.has(concrete);
+  if (d?.kind === "interface") {
+    const c = s.types.get(concrete);
+    return c?.kind === "object" && c.implements.has(declared);
+  }
+  return false;
+}
+
+/** The deepest bracket nesting of `text` outside strings and comments. */
+function textNesting(text: string): number {
+  let depth = 0;
+  let max = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "#") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+    } else if (c === '"') {
+      i += 1;
+      while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+    } else if (c === "{" || c === "[" || c === "(") {
+      depth += 1;
+      if (depth > max) max = depth;
+    } else if (c === "}" || c === "]" || c === ")") {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return max;
+}
+
+/** A fragment that (transitively) spreads itself, if any. */
+function fragmentCycle(doc: DocumentNode): string | undefined {
+  const frags = new Map<string, FragmentDefinitionNode>();
+  for (const d of doc.definitions) if (d.kind === Kind.FRAGMENT_DEFINITION) frags.set(d.name.value, d);
+  const spreads = (set: SelectionSetNode, out: string[]): void => {
+    for (const sel of set.selections) {
+      if (sel.kind === Kind.FRAGMENT_SPREAD) out.push(sel.name.value);
+      else if (sel.selectionSet) spreads(sel.selectionSet, out);
+    }
+  };
+  const state = new Map<string, 1 | 2>();
+  const visit = (n: string): boolean => {
+    const st = state.get(n);
+    if (st === 1) return true;
+    if (st === 2) return false;
+    state.set(n, 1);
+    const def = frags.get(n);
+    const out: string[] = [];
+    if (def) spreads(def.selectionSet, out);
+    for (const m of out) if (visit(m)) return true;
+    state.set(n, 2);
+    return false;
+  };
+  for (const n of frags.keys()) if (visit(n)) return n;
+  return undefined;
+}
 
 /** A federation subgraph: its SDL and resolvers. Build it once, then `serve` each request. */
 export class Subgraph {
@@ -103,6 +215,7 @@ export class Subgraph {
   readonly #roots = new Map<string, RootFn>();
   readonly #entities = new Map<string, EntityFn>();
   readonly #fields = new Map<string, FieldFn>();
+  /** `Type.field` field rules, `Type` type rules. */
   readonly #authorize = new Map<string, string>();
 
   /** A subgraph with this SDL (`_service { sdl }` returns it verbatim). */
@@ -139,14 +252,37 @@ export class Subgraph {
     return this;
   }
 
-  /** Require `criterion` for `typeField` (`"User.email"`), decided by the component's policy. */
-  authorize(typeField: string, criterion: string): this {
-    this.#authorize.set(typeField, criterion);
+  /** Require `criterion` for a field (`"User.email"`, `"Query._entities"`) or a type (`"User"`). */
+  authorize(target: string, criterion: string): this {
+    this.#authorize.set(target, criterion);
     return this;
   }
 
-  /** Execute the gateway's request (`POST` JSON `{query, variables?, operationName?}`). */
+  #misconfigured(schema: Schema): string[] {
+    const bad: string[] = [];
+    for (const target of this.#authorize.keys()) {
+      const dot = target.indexOf(".");
+      if (dot < 0) {
+        const d = schema.types.get(target);
+        if (d?.kind !== "object" && d?.kind !== "interface") {
+          bad.push(`authorize("${target}"): the SDL declares no such object type`);
+        }
+        continue;
+      }
+      const t = target.slice(0, dot);
+      const f = target.slice(dot + 1);
+      const ok = f === "_entities" || f === "_service" ? t === schema.query : (fieldsOf(schema, t)?.has(f) ?? false);
+      if (!ok) bad.push(`authorize("${target}"): the SDL declares no such field`);
+    }
+    return bad;
+  }
+
+  /** Execute the gateway's request (`POST`, `Content-Type: application/json`, `{query, variables?, operationName?}`). */
   async serve(ctx: Ctx, req: Request): Promise<Response> {
+    const ct = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (ct !== "application/json") {
+      return errorResponse(415, "a GraphQL request is `Content-Type: application/json`");
+    }
     let body: unknown;
     try {
       body = JSON.parse(await req.text());
@@ -169,39 +305,50 @@ export class Subgraph {
     variables: Record<string, unknown> = {},
     operationName?: string,
   ): Promise<Record<string, unknown>> {
+    const only = (message: string) => ({ errors: [{ message }] });
     const schema = this.#schema;
     if (schema instanceof Error) {
       logError(`subgraph SDL does not parse: ${schema.message}`);
-      return { errors: [{ message: "the subgraph's schema does not parse" }] };
+      return only("the subgraph's schema does not parse");
     }
+    const bad = this.#misconfigured(schema);
+    if (bad.length > 0) {
+      logError(`subgraph misconfigured: ${bad.join("; ")}`);
+      return only("the subgraph is misconfigured");
+    }
+    if (textNesting(query) > MAX_TEXT_NESTING) return only("the query is nested too deeply");
     let doc: DocumentNode;
     try {
       doc = parse(query);
     } catch (e) {
-      return { errors: [{ message: (e as Error).message }] };
+      return only((e as Error).message);
     }
+    const cyc = fragmentCycle(doc);
+    if (cyc !== undefined) return only(`fragment \`${cyc}\` spreads itself`);
     const ops = doc.definitions.filter((d): d is OperationDefinitionNode => d.kind === Kind.OPERATION_DEFINITION);
     let op: OperationDefinitionNode | undefined;
     if (operationName !== undefined) {
       op = ops.find((o) => o.name?.value === operationName);
-      if (!op) return { errors: [{ message: `unknown operation \`${operationName}\`` }] };
+      if (!op) return only(`unknown operation \`${operationName}\``);
     } else if (ops.length === 1) {
       op = ops[0];
     } else {
-      return { errors: [{ message: "several operations: name one with `operationName`" }] };
+      return only("several operations: name one with `operationName`");
     }
-    if (op === undefined) return { errors: [{ message: "no operation" }] };
-    if (op.operation === "subscription") return { errors: [{ message: "subscriptions are not served by a subgraph" }] };
+    if (op === undefined) return only("no operation");
+    if (op.operation === "subscription") return only("subscriptions are not served by a subgraph");
     const kind = op.operation;
     const rootType = kind === "query" ? schema.query : schema.mutation;
-    const x = new Exec(this, schema, ctx, doc, variables);
+    const x = new Exec(
+      { sdl: this.#sdl, roots: this.#roots, entities: this.#entities, fields: this.#fields, authorize: this.#authorize },
+      schema,
+      ctx,
+      doc,
+      variables,
+    );
     const data = await x.root(rootType, kind, op.selectionSet);
+    if (x.tooLarge) return only(`the query expands to more than ${MAX_FIELDS} fields`);
     return x.errors.length > 0 ? { data, errors: x.errors } : { data };
-  }
-
-  /** @internal */
-  get internals() {
-    return { sdl: this.#sdl, roots: this.#roots, entities: this.#entities, fields: this.#fields, authorize: this.#authorize };
   }
 }
 
@@ -218,24 +365,30 @@ function logError(message: string): void {
 }
 
 /** A non-null field resolved to `null`: propagates to the nearest nullable parent. */
-class Bubble {}
-const BUBBLE = new Bubble();
+const BUBBLE = Symbol("bubble");
 
 type Path = (string | number)[];
 
+interface Parts {
+  sdl: string;
+  roots: ReadonlyMap<string, RootFn>;
+  entities: ReadonlyMap<string, EntityFn>;
+  fields: ReadonlyMap<string, FieldFn>;
+  authorize: ReadonlyMap<string, string>;
+}
+
 class Exec {
   readonly errors: Record<string, unknown>[] = [];
-  readonly #sg: ReturnType<() => Subgraph["internals"]>;
+  fieldsSeen = 0;
+  tooLarge = false;
 
   constructor(
-    sg: Subgraph,
+    private readonly sg: Parts,
     private readonly schema: Schema,
     private readonly ctx: Ctx,
     private readonly doc: DocumentNode,
     private readonly variables: Record<string, unknown>,
-  ) {
-    this.#sg = sg.internals;
-  }
+  ) {}
 
   error(message: string, path: Path, code?: string): void {
     this.errors.push(code ? { message, path: [...path], extensions: { code } } : { message, path: [...path] });
@@ -267,17 +420,40 @@ class Exec {
     return false;
   }
 
-  allowed(typeName: string, field: string): string | undefined {
-    const c = this.#sg.authorize.get(`${typeName}.${field}`);
-    if (c === undefined || this.ctx.can(c)) return undefined;
-    return this.ctx.caller === undefined ? "UNAUTHENTICATED" : "FORBIDDEN";
+  /** The denial code for `typeName.field` (`field` undefined = the type rule), interfaces included. */
+  denied(typeName: string, field?: string): string | undefined {
+    const d = this.schema.types.get(typeName);
+    const owners = [typeName, ...(d?.kind === "object" ? [...d.implements] : [])];
+    for (const owner of owners) {
+      const c = this.sg.authorize.get(field === undefined ? owner : `${owner}.${field}`);
+      if (c !== undefined && !this.ctx.can(c)) return this.ctx.caller === undefined ? "UNAUTHENTICATED" : "FORBIDDEN";
+    }
+    return undefined;
+  }
+
+  /** Why `field`'s selection does not fit its declared type (checked before anything resolves). */
+  shapeError(ty: Ty, field: FieldNode): string | undefined {
+    const name = named(ty);
+    const selected = (field.selectionSet?.selections.length ?? 0) > 0;
+    const d = this.schema.types.get(name);
+    const leaf = BUILTIN_SCALARS.has(name) || d?.kind === "scalar" || d?.kind === "enum";
+    const composite = d?.kind === "object" || d?.kind === "interface" || d?.kind === "union";
+    if (leaf && selected) return `field "${field.name.value}" of type \`${name}\` has no subfields`;
+    if (composite && !selected) return `field "${field.name.value}" of type \`${name}\` must have a selection of subfields`;
+    if (!leaf && !composite) return `the subgraph's schema does not declare the output type \`${name}\``;
+    return undefined;
   }
 
   collect(typeName: string, set: SelectionSetNode, out: FieldNode[], depth = 0): void {
-    if (depth > MAX_DEPTH) return;
+    if (depth > MAX_DEPTH || this.tooLarge) return;
     for (const sel of set.selections) {
       if (this.skipped(sel.directives)) continue;
       if (sel.kind === Kind.FIELD) {
+        this.fieldsSeen += 1;
+        if (this.fieldsSeen > MAX_FIELDS) {
+          this.tooLarge = true;
+          return;
+        }
         out.push(sel);
       } else if (sel.kind === Kind.INLINE_FRAGMENT) {
         if (!sel.typeCondition || sel.typeCondition.name.value === typeName) {
@@ -285,11 +461,9 @@ class Exec {
         }
       } else {
         const def = this.doc.definitions.find(
-          (d) => d.kind === Kind.FRAGMENT_DEFINITION && d.name.value === sel.name.value,
+          (d): d is FragmentDefinitionNode => d.kind === Kind.FRAGMENT_DEFINITION && d.name.value === sel.name.value,
         );
-        if (def && def.kind === Kind.FRAGMENT_DEFINITION && def.typeCondition.name.value === typeName) {
-          this.collect(typeName, def.selectionSet, out, depth + 1);
-        }
+        if (def && def.typeCondition.name.value === typeName) this.collect(typeName, def.selectionSet, out, depth + 1);
       }
     }
   }
@@ -299,59 +473,100 @@ class Exec {
     this.collect(rootType, set, fields);
     const data: Record<string, unknown> = {};
     for (const field of fields) {
+      if (this.tooLarge) return null;
       const key = field.alias?.value ?? field.name.value;
       const name = field.name.value;
       const path: Path = [key];
       let v: unknown;
       if (name === "__typename") v = rootType;
-      else if (name === "_service" && kind === "query") {
-        v = await this.object("_Service", { sdl: this.#sg.sdl }, field.selectionSet as SelectionSetNode, path);
-      } else if (name === "_entities" && kind === "query") v = await this.entities(field, path);
-      else v = await this.rootField(rootType, kind, field, path);
+      else if ((name === "_service" || name === "_entities") && kind === "query") {
+        const code = this.denied(rootType, name);
+        if (code) {
+          this.error("not authorized", path, code);
+          v = null;
+        } else if (name === "_service") v = this.service(field, path);
+        else v = await this.entities(field, path);
+      } else v = await this.rootField(rootType, kind, field, path);
       if (v === BUBBLE) return null;
       data[key] = v;
     }
     return data;
   }
 
+  service(field: FieldNode, path: Path): unknown {
+    const fields: FieldNode[] = [];
+    if (field.selectionSet) this.collect("_Service", field.selectionSet, fields);
+    const out: Record<string, unknown> = {};
+    for (const f of fields) {
+      const key = f.alias?.value ?? f.name.value;
+      if (f.name.value === "sdl") out[key] = this.sg.sdl;
+      else if (f.name.value === "__typename") out[key] = "_Service";
+      else {
+        this.error(`Cannot query field "${f.name.value}" on type "_Service"`, [...path, key]);
+        out[key] = null;
+      }
+    }
+    return out;
+  }
+
   async rootField(rootType: string, kind: string, field: FieldNode, path: Path): Promise<unknown> {
     const name = field.name.value;
-    const ty = this.schema.objects.get(rootType)?.get(name);
+    const ty = fieldsOf(this.schema, rootType)?.get(name);
     if (!ty) {
       this.error(`Cannot query field "${name}" on type "${rootType}"`, path);
       return null;
     }
-    const denied = this.allowed(rootType, name);
-    if (denied) {
-      this.error("not authorized", path, denied);
-      return await this.complete(null, ty, field, path, true);
+    const shape = this.shapeError(ty, field);
+    if (shape) {
+      this.error(shape, path);
+      return this.complete(null, ty, field, path, true);
     }
-    const fn = this.#sg.roots.get(`${kind}:${name}`);
+    const code = this.denied(rootType, name);
+    if (code) {
+      this.error("not authorized", path, code);
+      return this.complete(null, ty, field, path, true);
+    }
+    const fn = this.sg.roots.get(`${kind}:${name}`);
     let v: unknown;
     try {
       if (!fn) throw new HttpError(400, `no resolver for ${rootType}.${name}`);
       v = await fn(this.ctx, this.args(field));
     } catch (e) {
       this.resolverError(e, path);
-      return await this.complete(null, ty, field, path, true);
+      return this.complete(null, ty, field, path, true);
     }
-    return await this.complete(v, ty, field, path, false);
+    return this.complete(v, ty, field, path, false);
   }
 
   async entities(field: FieldNode, path: Path): Promise<unknown> {
     const reprs = this.args(field).representations;
-    const out: unknown[] = [];
     const list = Array.isArray(reprs) ? reprs : [];
+    if (list.length > MAX_REPRESENTATIONS) {
+      this.error(`at most ${MAX_REPRESENTATIONS} representations per \`_entities\` fetch`, path);
+      return null;
+    }
+    const out: unknown[] = [];
     for (let i = 0; i < list.length; i += 1) {
-      const repr = list[i];
+      const repr = list[i] as Record<string, unknown> | null;
       const p = [...path, i];
-      const typeName = (repr as Record<string, unknown> | null)?.__typename;
+      const typeName = repr?.__typename;
       if (typeof typeName !== "string") {
         this.error("a representation has no `__typename`", p);
         out.push(null);
         continue;
       }
-      const fn = this.#sg.entities.get(typeName);
+      if (this.schema.types.get(typeName)?.kind !== "object") {
+        this.error(`\`${typeName}\` is not an object type of this subgraph`, p);
+        out.push(null);
+        continue;
+      }
+      const code = this.denied(typeName);
+      if (code) {
+        this.error("not authorized", p, code);
+        out.push(null);
+        continue;
+      }
+      const fn = this.sg.entities.get(typeName);
       let v: unknown;
       try {
         if (!fn) throw new HttpError(400, `no entity resolver for ${typeName}`);
@@ -365,14 +580,17 @@ class Exec {
         out.push(null);
         continue;
       }
-      const obj = typeof v === "object" ? { __typename: typeName, ...(v as object) } : v;
-      const r = await this.object(typeName, obj, field.selectionSet as SelectionSetNode, p);
+      const r = await this.object(typeName, v, field.selectionSet as SelectionSetNode, p);
       out.push(r === BUBBLE ? null : r);
     }
     return out;
   }
 
   async complete(value: unknown, ty: Ty, field: FieldNode, path: Path, errored: boolean): Promise<unknown> {
+    const fail = (message: string): unknown => {
+      this.error(message, path);
+      return ty.nullable ? null : BUBBLE;
+    };
     if (value === null || value === undefined) {
       if (!ty.nullable) {
         if (!errored) this.error(`non-null field \`${field.name.value}\` resolved to null`, path);
@@ -381,10 +599,7 @@ class Exec {
       return null;
     }
     if (ty.list) {
-      if (!Array.isArray(value)) {
-        this.error("expected a list", path);
-        return ty.nullable ? null : BUBBLE;
-      }
+      if (!Array.isArray(value)) return fail("expected a list");
       const out: unknown[] = [];
       for (let i = 0; i < value.length; i += 1) {
         const v = await this.complete(value[i], ty.list, field, [...path, i], false);
@@ -393,12 +608,38 @@ class Exec {
       }
       return out;
     }
-    if (!field.selectionSet || field.selectionSet.selections.length === 0) return value;
-    const tn = (value as Record<string, unknown>).__typename;
-    const concrete = typeof tn === "string" ? tn : (ty.name as string);
-    const v = await this.object(concrete, value, field.selectionSet, path);
-    if (v === BUBBLE) return ty.nullable ? null : BUBBLE;
-    return v;
+    const name = ty.name as string;
+    const selected = (field.selectionSet?.selections.length ?? 0) > 0;
+    const d = this.schema.types.get(name);
+    if (BUILTIN_SCALARS.has(name)) {
+      if (selected) return fail(`field of scalar type \`${name}\` has no subfields`);
+      if (typeof value === "object") return fail(`expected a \`${name}\``);
+      return value;
+    }
+    if (d?.kind === "scalar") {
+      if (selected) return fail(`field of scalar type \`${name}\` has no subfields`);
+      return value;
+    }
+    if (d?.kind === "enum") {
+      if (selected || typeof value !== "string") return fail(`expected a \`${name}\` value`);
+      return value;
+    }
+    if (d?.kind === "object" || d?.kind === "interface" || d?.kind === "union") {
+      if (!selected) return fail(`field of type \`${name}\` must have a selection of subfields`);
+      if (typeof value !== "object" || Array.isArray(value)) return fail(`expected a \`${name}\` object`);
+      let concrete = name;
+      if (d.kind !== "object") {
+        const tn = (value as Record<string, unknown>).__typename;
+        if (typeof tn !== "string" || !isPossible(this.schema, name, tn)) {
+          return fail(`a \`${name}\` value must name one of its possible types in \`__typename\``);
+        }
+        concrete = tn;
+      }
+      const v = await this.object(concrete, value, field.selectionSet as SelectionSetNode, path);
+      if (v === BUBBLE) return ty.nullable ? null : BUBBLE;
+      return v;
+    }
+    return fail(`the subgraph's schema does not declare the output type \`${name}\``);
   }
 
   async object(typeName: string, value: unknown, set: SelectionSetNode, path: Path): Promise<unknown> {
@@ -406,11 +647,17 @@ class Exec {
       this.error("the query is nested too deeply", path);
       return BUBBLE;
     }
+    const code = this.denied(typeName);
+    if (code) {
+      this.error("not authorized", path, code);
+      return BUBBLE;
+    }
     const fields: FieldNode[] = [];
     this.collect(typeName, set, fields);
     const out: Record<string, unknown> = {};
     const parent = (value ?? {}) as Record<string, unknown>;
     for (const field of fields) {
+      if (this.tooLarge) return BUBBLE;
       const key = field.alias?.value ?? field.name.value;
       const name = field.name.value;
       const p = [...path, key];
@@ -418,20 +665,23 @@ class Exec {
         out[key] = typeName;
         continue;
       }
-      let ty = this.schema.objects.get(typeName)?.get(name);
-      if (!ty && typeName === "_Service" && name === "sdl") ty = { nullable: false, name: "String" };
+      const ty = fieldsOf(this.schema, typeName)?.get(name);
       if (!ty) {
         this.error(`Cannot query field "${name}" on type "${typeName}"`, p);
         out[key] = null;
         continue;
       }
       let v: unknown;
-      const denied = this.allowed(typeName, name);
-      if (denied) {
+      const shape = this.shapeError(ty, field);
+      const denied = shape ? undefined : this.denied(typeName, name);
+      if (shape) {
+        this.error(shape, p);
+        v = await this.complete(null, ty, field, p, true);
+      } else if (denied) {
         this.error("not authorized", p, denied);
         v = await this.complete(null, ty, field, p, true);
       } else {
-        const fn = this.#sg.fields.get(`${typeName}.${name}`);
+        const fn = this.sg.fields.get(`${typeName}.${name}`);
         let resolved: unknown;
         let failed = false;
         try {

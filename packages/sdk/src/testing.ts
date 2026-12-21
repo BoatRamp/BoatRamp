@@ -10,11 +10,15 @@
 // the simulation can never reach a deployed handler.
 
 import { dispatch } from "./app.js";
-import { markHostRequest } from "./caller.js";
+import { enableTestDelivery } from "./caller.js";
 
-/** `req` as if the HOST had delivered it (its identity headers are read as host-verified facts). */
+/**
+ * `req` as if the HOST had delivered it (its identity headers are read as host-verified facts).
+ * Calling it disables serving in this module instance for good: a deployed component that loaded
+ * the harness refuses every request.
+ */
 export function host<R extends Request>(req: R): R {
-  markHostRequest(req);
+  enableTestDelivery()(req);
   return req;
 }
 

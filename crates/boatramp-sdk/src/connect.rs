@@ -194,6 +194,13 @@ fn decode<M: Message>(wire: frame::Wire, body: &[u8]) -> Result<M, Status> {
         frame::FrameError::Compressed => Status::unimplemented(e.to_string()),
         other => Status::invalid_argument(other.to_string()),
     })?;
+    // Exactly one request message: trailing frames (a client-streaming body) are refused, not
+    // silently dropped.
+    if wire.is_enveloped() && body.len() != 5 + raw.len() {
+        return Err(Status::invalid_argument(
+            "expected exactly one request message (client streaming is not served)",
+        ));
+    }
     let m = match wire.codec {
         frame::Codec::Proto => M::decode_proto(raw),
         frame::Codec::Json => M::decode_json(raw),
@@ -487,6 +494,15 @@ mod tests {
         assert_eq!(r.status(), 501);
         let r = call("application/proto", vec![0xff, 0x01]);
         assert_eq!(r.status(), 400);
+        // Two request messages (client streaming) are refused, not truncated.
+        let mut two = frame::encode_envelope(0, &Text("a".into()).encode_proto());
+        two.extend(frame::encode_envelope(0, &Text("b".into()).encode_proto()));
+        let r = call("application/grpc-web+proto", two);
+        let end = frame::frames(r.body()).last().unwrap().unwrap();
+        assert_eq!(
+            frame::parse_grpc_web_trailers(end.payload).code,
+            Code::InvalidArgument
+        );
     }
 
     /// (status, headers, body, client gone)

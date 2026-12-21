@@ -42,6 +42,11 @@ const CODES: readonly [Code, number, number][] = [
   ["unauthenticated", 16, 401],
 ];
 
+/** Whether `c` is a status code. */
+export function isCode(c: unknown): c is Code {
+  return typeof c === "string" && CODES.some(([k]) => k === c);
+}
+
 /** The gRPC numeric status of `code`. */
 export function grpcStatus(code: Code): number {
   return (CODES.find(([c]) => c === code) as [Code, number, number])[1];
@@ -160,6 +165,9 @@ export function requestMessage(w: Wire, body: Uint8Array): Uint8Array {
   if (flags & FLAG_COMPRESSED) throw new CompressedFrame();
   if (flags & (FLAG_CONNECT_END_STREAM | FLAG_GRPC_WEB_TRAILER)) {
     throw new Error("expected a data frame, found an end-of-stream frame");
+  }
+  if (body.length !== 5 + len) {
+    throw new Error("expected exactly one request message (client streaming is not served)");
   }
   return body.subarray(5, 5 + len);
 }

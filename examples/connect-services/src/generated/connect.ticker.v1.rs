@@ -34,12 +34,13 @@ pub trait Ticker {
 
 /// Serve `connect.ticker.v1.Ticker` with `$service` (an expression implementing [`Ticker`]): declares
 /// one boatramp-SDK handler per RPC on its Connect route. Invoke it once, at module level of
-/// the component crate.
+/// the component crate. Optional route arguments apply to every RPC, exactly as on
+/// `#[handler]`: `serve_connect_ticker_v1_ticker!(impl, caller = required, authorize = "role(staff)")`.
 #[macro_export]
 macro_rules! serve_connect_ticker_v1_ticker {
-    ($service:expr) => {
+    ($service:expr $(, $key:ident = $value:tt)* $(,)?) => {
         const _: () = {
-            #[::boatramp_sdk::handler(route = "POST /connect.ticker.v1.Ticker/Subscribe", stream)]
+            #[::boatramp_sdk::handler(route = "POST /connect.ticker.v1.Ticker/Subscribe", stream $(, $key = $value)*)]
             fn connect_ticker_v1_ticker_subscribe(
                 ctx: ::boatramp_sdk::Ctx,
                 req: ::boatramp_sdk::Request,

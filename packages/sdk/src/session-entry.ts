@@ -24,14 +24,24 @@ const INSPECT = Symbol.for("nodejs.util.inspect.custom");
  */
 class Batch implements SessionInput {
   readonly id: string;
-  readonly resumed: Uint8Array | undefined;
-  readonly frames: readonly Uint8Array[];
+  // Private fields behind getters: no printer that walks own properties (a runtime's console)
+  // ever sees the bytes.
+  readonly #resumed: Uint8Array | undefined;
+  readonly #frames: readonly Uint8Array[];
 
   constructor(id: string, resumed: Uint8Array | undefined, frames: readonly Uint8Array[]) {
     this.id = id;
-    this.resumed = resumed;
-    this.frames = Object.freeze([...frames]);
+    this.#resumed = resumed;
+    this.#frames = Object.freeze([...frames]);
     Object.freeze(this);
+  }
+
+  get resumed(): Uint8Array | undefined {
+    return this.#resumed;
+  }
+
+  get frames(): readonly Uint8Array[] {
+    return this.#frames;
   }
 
   #summary(): string {

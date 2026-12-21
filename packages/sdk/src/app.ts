@@ -24,7 +24,7 @@ import {
   DefaultPolicy,
   decide,
   httpCaller,
-  markHostRequest,
+  serveHostRequests,
   parseCriterion,
   type Policy,
 } from "./caller.js";
@@ -503,11 +503,6 @@ export async function dispatch(
   }
 }
 
-interface FetchEvent {
-  readonly request: Request;
-  respondWith(r: Response | Promise<Response>): void;
-}
-
 let serving = false;
 
 /**
@@ -519,11 +514,6 @@ export function serve(): void {
   if (serving) return;
   serving = true;
   sealed = true;
-  (globalThis as unknown as {
-    addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
-  }).addEventListener("fetch", (event) => {
-    // The one place a host-delivered request is marked as such.
-    markHostRequest(event.request);
-    event.respondWith(dispatch(event.request));
-  });
+  // The one place host-delivered requests are marked as such.
+  serveHostRequests((req) => dispatch(req));
 }

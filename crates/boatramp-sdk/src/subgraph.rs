@@ -10,7 +10,9 @@
 //! gateway's queries — root fields, `_service`, `_entities`, nested selections (aliases,
 //! fragments, `@skip` / `@include`, variables), GraphQL null propagation — over plain JSON values.
 //! A resolver returns the field's JSON; nested fields are read from it (or computed by a
-//! [`field`](Subgraph::field) resolver).
+//! [`field`](Subgraph::field) resolver). Only what the query selects AND the schema declares is
+//! returned: a composite field must have a selection, a leaf field returns a leaf value, and a
+//! resolver's extra keys never reach the client.
 //!
 //! ```ignore
 //! use boatramp_sdk::{Ctx, Request, Response, subgraph::Subgraph};
@@ -31,20 +33,28 @@
 //! }
 //! ```
 //!
-//! **Field-level authorization.** [`authorize`](Subgraph::authorize) attaches a criterion to a
-//! `Type.field`; it is decided by the component's [`Policy`](crate::Policy) against the caller the
-//! HOST verified (declare `verify_caller` on the subgraph's function/route — the gateway forwards
-//! the caller's bearer on every fetch). A denied field resolves to `null` with an error at its
-//! path (`UNAUTHENTICATED` without a caller, else `FORBIDDEN`), and its resolver never runs.
+//! **Authorization.** [`authorize`](Subgraph::authorize) attaches a criterion to a `Type.field`
+//! (also `Query._entities`), or to a whole `Type` — checked for every object of that type, and
+//! before its entity resolver runs. It is decided by the component's [`Policy`](crate::Policy)
+//! against the caller the HOST verified (declare `verify_caller` on the subgraph's function/route —
+//! the gateway forwards the caller's bearer on every fetch). A denied field or object resolves to
+//! `null` with an error at its path (`UNAUTHENTICATED` without a caller, else `FORBIDDEN`), and its
+//! resolver never runs. A rule naming a type or field the SDL does not declare makes every request
+//! fail (a misconfiguration fails closed, it is never silently ignored). On an interface's
+//! implementation, the interface's rules apply too.
+//!
+//! **Limits.** A query nests at most 64 levels, expands to at most 10 000 fields (fragments
+//! counted), may not contain a fragment cycle, and an `_entities` fetch carries at most 1 000
+//! representations. The request must be `Content-Type: application/json`.
 //!
 //! **Errors.** A resolver's [`Error::Http`](crate::Error) keeps its message; any other error is
 //! `internal error` (logged, never sent).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_graphql_parser::Positioned;
 use async_graphql_parser::types::{
-    BaseType, DocumentOperations, ExecutableDocument, Field, OperationType, Selection,
+    BaseType, Directive, DocumentOperations, ExecutableDocument, Field, OperationType, Selection,
     SelectionSet, Type, TypeKind, TypeSystemDefinition,
 };
 use async_graphql_value::{ConstValue, Name};
@@ -61,6 +71,15 @@ type RootFn = Box<dyn Fn(&Ctx, &Args) -> Result<Value>>;
 type EntityFn = Box<dyn Fn(&Ctx, &Value) -> Result<Value>>;
 type FieldFn = Box<dyn Fn(&Ctx, &Value, &Args) -> Result<Value>>;
 
+/// How deeply a query may nest (selections and fragments).
+const MAX_DEPTH: usize = 64;
+/// How many fields a query may expand to (fragments counted at every use).
+const MAX_FIELDS: usize = 10_000;
+/// How many representations one `_entities` fetch may carry.
+const MAX_REPRESENTATIONS: usize = 1_000;
+/// How deeply the query TEXT may nest brackets (checked before parsing).
+const MAX_TEXT_NESTING: usize = 256;
+
 /// A federation subgraph: its SDL and resolvers. Build it, then [`serve`](Self::serve) a request.
 pub struct Subgraph {
     sdl: String,
@@ -68,7 +87,8 @@ pub struct Subgraph {
     roots: BTreeMap<(&'static str, String), RootFn>,
     entities: BTreeMap<String, EntityFn>,
     fields: BTreeMap<(String, String), FieldFn>,
-    authorize: BTreeMap<(String, String), String>,
+    /// `(type, Some(field))` field rules, `(type, None)` type rules.
+    authorize: BTreeMap<(String, Option<String>), String>,
 }
 
 impl std::fmt::Debug for Subgraph {
@@ -81,12 +101,62 @@ impl std::fmt::Debug for Subgraph {
     }
 }
 
-/// The parsed SDL: per object type, its fields' types; the root type names.
+/// What a named type is.
+#[derive(Debug)]
+enum Def {
+    Object {
+        fields: BTreeMap<String, Type>,
+        implements: BTreeSet<String>,
+    },
+    Interface {
+        fields: BTreeMap<String, Type>,
+    },
+    Union {
+        members: BTreeSet<String>,
+    },
+    /// A custom scalar: any JSON value is its serialization.
+    Scalar,
+    Enum,
+    Input,
+}
+
+/// The parsed SDL.
 #[derive(Debug, Default)]
 struct Schema {
-    objects: BTreeMap<String, BTreeMap<String, Type>>,
+    types: BTreeMap<String, Def>,
     query: String,
     mutation: String,
+}
+
+const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+impl Schema {
+    fn fields(&self, type_name: &str) -> Option<&BTreeMap<String, Type>> {
+        match self.types.get(type_name) {
+            Some(Def::Object { fields, .. } | Def::Interface { fields }) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// Whether `concrete` may stand for the abstract `declared` (an interface or union).
+    fn is_possible(&self, declared: &str, concrete: &str) -> bool {
+        match self.types.get(declared) {
+            Some(Def::Union { members }) => members.contains(concrete),
+            Some(Def::Interface { .. }) => matches!(
+                self.types.get(concrete),
+                Some(Def::Object { implements, .. }) if implements.contains(declared)
+            ),
+            _ => false,
+        }
+    }
+
+    /// The interfaces `type_name` implements (whose rules apply to it too).
+    fn interfaces(&self, type_name: &str) -> Vec<&str> {
+        match self.types.get(type_name) {
+            Some(Def::Object { implements, .. }) => implements.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 fn parse_schema(sdl: &str) -> std::result::Result<Schema, String> {
@@ -107,14 +177,51 @@ fn parse_schema(sdl: &str) -> std::result::Result<Schema, String> {
                 }
             }
             TypeSystemDefinition::Type(ty) => {
-                let fields = match &ty.node.kind {
-                    TypeKind::Object(o) => &o.fields,
-                    TypeKind::Interface(i) => &i.fields,
-                    _ => continue,
-                };
-                let entry = s.objects.entry(ty.node.name.node.to_string()).or_default();
-                for f in fields {
-                    entry.insert(f.node.name.node.to_string(), f.node.ty.node.clone());
+                let name = ty.node.name.node.to_string();
+                let field_map =
+                    |fields: &[Positioned<async_graphql_parser::types::FieldDefinition>]| {
+                        fields
+                            .iter()
+                            .map(|f| (f.node.name.node.to_string(), f.node.ty.node.clone()))
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                // `type` and `extend type` merge.
+                match &ty.node.kind {
+                    TypeKind::Object(o) => {
+                        let entry = s.types.entry(name).or_insert_with(|| Def::Object {
+                            fields: BTreeMap::new(),
+                            implements: BTreeSet::new(),
+                        });
+                        if let Def::Object { fields, implements } = entry {
+                            fields.extend(field_map(&o.fields));
+                            implements.extend(o.implements.iter().map(|i| i.node.to_string()));
+                        }
+                    }
+                    TypeKind::Interface(i) => {
+                        let entry = s.types.entry(name).or_insert_with(|| Def::Interface {
+                            fields: BTreeMap::new(),
+                        });
+                        if let Def::Interface { fields } = entry {
+                            fields.extend(field_map(&i.fields));
+                        }
+                    }
+                    TypeKind::Union(u) => {
+                        let entry = s.types.entry(name).or_insert_with(|| Def::Union {
+                            members: BTreeSet::new(),
+                        });
+                        if let Def::Union { members } = entry {
+                            members.extend(u.members.iter().map(|m| m.node.to_string()));
+                        }
+                    }
+                    TypeKind::Scalar => {
+                        s.types.entry(name).or_insert(Def::Scalar);
+                    }
+                    TypeKind::Enum(_) => {
+                        s.types.entry(name).or_insert(Def::Enum);
+                    }
+                    TypeKind::InputObject(_) => {
+                        s.types.entry(name).or_insert(Def::Input);
+                    }
                 }
             }
             TypeSystemDefinition::Directive(_) => {}
@@ -189,21 +296,54 @@ impl Subgraph {
         self
     }
 
-    /// Require `criterion` (e.g. `"role(staff)"`, `"authenticated"`) for `type_field`
-    /// (`"User.email"`, `"Query.users"`), decided by the component's policy against the
-    /// host-verified caller. A malformed criterion denies.
+    /// Require `criterion` (e.g. `"role(staff)"`, `"authenticated"`) for `target`: a field
+    /// (`"User.email"`, `"Query.users"`, `"Query._entities"`) or a whole type (`"User"`), decided by
+    /// the component's policy against the host-verified caller. A malformed criterion denies; a
+    /// target the SDL does not declare fails every request.
     #[must_use]
-    pub fn authorize(mut self, type_field: &str, criterion: &str) -> Self {
-        let (t, f) = type_field.split_once('.').unwrap_or((type_field, ""));
-        self.authorize
-            .insert((t.to_string(), f.to_string()), criterion.to_string());
+    pub fn authorize(mut self, target: &str, criterion: &str) -> Self {
+        let key = match target.split_once('.') {
+            Some((t, f)) => (t.to_string(), Some(f.to_string())),
+            None => (target.to_string(), None),
+        };
+        self.authorize.insert(key, criterion.to_string());
         self
     }
 
-    /// Execute the gateway's GraphQL request (`POST` JSON `{query, variables?, operationName?}`)
-    /// and answer `{data, errors?}`.
+    /// The rules the schema cannot honour (each is a configuration error).
+    fn misconfigured(&self, schema: &Schema) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (t, f) in self.authorize.keys() {
+            let known = match f.as_deref() {
+                None => matches!(
+                    schema.types.get(t),
+                    Some(Def::Object { .. } | Def::Interface { .. })
+                ),
+                Some("_entities" | "_service") => *t == schema.query,
+                Some(f) => schema.fields(t).is_some_and(|fs| fs.contains_key(f)),
+            };
+            if !known {
+                bad.push(match f {
+                    Some(f) => format!("authorize(\"{t}.{f}\"): the SDL declares no such field"),
+                    None => format!("authorize(\"{t}\"): the SDL declares no such object type"),
+                });
+            }
+        }
+        bad
+    }
+
+    /// Execute the gateway's GraphQL request (`POST`, `Content-Type: application/json`,
+    /// `{query, variables?, operationName?}`) and answer `{data, errors?}`.
     #[must_use]
     pub fn serve(&self, ctx: &Ctx, req: &Request) -> Response {
+        let json_body = req
+            .header("content-type")
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("application/json"));
+        if !json_body {
+            return Response::json(&json!({ "errors": [{ "message": "a GraphQL request is `Content-Type: application/json`" }] }))
+                .with_status(415);
+        }
         let body: Value = match serde_json::from_slice(req.body()) {
             Ok(v) => v,
             Err(e) => return bad_request(&format!("the body is not JSON: {e}")),
@@ -229,37 +369,47 @@ impl Subgraph {
         variables: &Map<String, Value>,
         operation_name: Option<&str>,
     ) -> Value {
+        let only = |m: &str| json!({ "errors": [{ "message": m }] });
         let schema = match &self.schema {
             Ok(s) => s,
             Err(e) => {
                 crate::log::error(&format!("subgraph SDL does not parse: {e}"));
-                return json!({ "errors": [{ "message": "the subgraph's schema does not parse" }] });
+                return only("the subgraph's schema does not parse");
             }
         };
+        let bad = self.misconfigured(schema);
+        if !bad.is_empty() {
+            crate::log::error(&format!("subgraph misconfigured: {}", bad.join("; ")));
+            return only("the subgraph is misconfigured");
+        }
+        if text_nesting(query) > MAX_TEXT_NESTING {
+            return only("the query is nested too deeply");
+        }
         let doc = match async_graphql_parser::parse_query(query) {
             Ok(d) => d,
-            Err(e) => return json!({ "errors": [{ "message": e.to_string() }] }),
+            Err(e) => return only(&e.to_string()),
         };
+        if let Some(name) = fragment_cycle(&doc) {
+            return only(&format!("fragment `{name}` spreads itself"));
+        }
         let op = match (&doc.operations, operation_name) {
             (DocumentOperations::Single(op), _) => &op.node,
             (DocumentOperations::Multiple(map), Some(name)) => match map.get(&Name::new(name)) {
                 Some(op) => &op.node,
-                None => {
-                    return json!({ "errors": [{ "message": format!("unknown operation `{name}`") }] });
-                }
+                None => return only(&format!("unknown operation `{name}`")),
             },
             (DocumentOperations::Multiple(map), None) if map.len() == 1 => {
                 &map.values().next().expect("one operation").node
             }
             (DocumentOperations::Multiple(_), None) => {
-                return json!({ "errors": [{ "message": "several operations: name one with `operationName`" }] });
+                return only("several operations: name one with `operationName`");
             }
         };
         let (root_type, kind) = match op.ty {
             OperationType::Query => (schema.query.as_str(), "query"),
             OperationType::Mutation => (schema.mutation.as_str(), "mutation"),
             OperationType::Subscription => {
-                return json!({ "errors": [{ "message": "subscriptions are not served by a subgraph" }] });
+                return only("subscriptions are not served by a subgraph");
             }
         };
         let mut x = Exec {
@@ -269,8 +419,15 @@ impl Subgraph {
             doc: &doc,
             variables,
             errors: Vec::new(),
+            fields_seen: 0,
+            too_large: false,
         };
         let data = x.root(root_type, kind, &op.selection_set.node);
+        if x.too_large {
+            return only(&format!(
+                "the query expands to more than {MAX_FIELDS} fields"
+            ));
+        }
         let mut out = Map::new();
         out.insert("data".into(), data.unwrap_or(Value::Null));
         if !x.errors.is_empty() {
@@ -284,12 +441,89 @@ fn bad_request(message: &str) -> Response {
     Response::json(&json!({ "errors": [{ "message": message }] })).with_status(400)
 }
 
+/// The deepest bracket nesting of `text` outside strings and comments (a parse-free guard against
+/// a recursive-descent stack overflow).
+fn text_nesting(text: &str) -> usize {
+    let (mut depth, mut max) = (0usize, 0usize);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            }
+            '{' | '[' | '(' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// A fragment that (transitively) spreads itself, if any (invalid GraphQL, and a fan-out bomb).
+fn fragment_cycle(doc: &ExecutableDocument) -> Option<String> {
+    fn spreads(set: &SelectionSet, out: &mut Vec<String>) {
+        for item in &set.items {
+            match &item.node {
+                Selection::Field(f) => spreads(&f.node.selection_set.node, out),
+                Selection::InlineFragment(i) => spreads(&i.node.selection_set.node, out),
+                Selection::FragmentSpread(s) => out.push(s.node.fragment_name.node.to_string()),
+            }
+        }
+    }
+    let edges: BTreeMap<String, Vec<String>> = doc
+        .fragments
+        .iter()
+        .map(|(name, def)| {
+            let mut out = Vec::new();
+            spreads(&def.node.selection_set.node, &mut out);
+            (name.to_string(), out)
+        })
+        .collect();
+    // 0 = unvisited, 1 = on the stack, 2 = done.
+    fn visit(
+        n: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        state: &mut BTreeMap<String, u8>,
+    ) -> bool {
+        match state.get(n) {
+            Some(1) => return true,
+            Some(2) => return false,
+            _ => {}
+        }
+        state.insert(n.to_string(), 1);
+        for m in edges.get(n).into_iter().flatten() {
+            if visit(m, edges, state) {
+                return true;
+            }
+        }
+        state.insert(n.to_string(), 2);
+        false
+    }
+    let mut state = BTreeMap::new();
+    edges.keys().find(|n| visit(n, &edges, &mut state)).cloned()
+}
+
 /// A non-null field resolved to `null`: the null propagates to the nearest nullable parent.
 struct Bubble;
-
-/// How deeply a query may nest (selections and fragments): deeper is an error, never a stack
-/// overflow.
-const MAX_DEPTH: usize = 64;
 
 struct Exec<'a> {
     sg: &'a Subgraph,
@@ -298,12 +532,52 @@ struct Exec<'a> {
     doc: &'a ExecutableDocument,
     variables: &'a Map<String, Value>,
     errors: Vec<Value>,
+    fields_seen: usize,
+    too_large: bool,
 }
 
 /// A response path: field keys and list indexes.
 type Path = Vec<Value>;
 
+/// The innermost named type of `ty`.
+fn named(ty: &Type) -> &str {
+    match &ty.base {
+        BaseType::Named(n) => n.as_str(),
+        BaseType::List(inner) => named(inner),
+    }
+}
+
 impl<'a> Exec<'a> {
+    /// Why `field`'s selection does not fit its declared type (checked before anything resolves —
+    /// GraphQL validation): a composite type needs a selection, a leaf type has none.
+    fn shape_error(&self, ty: &Type, field: &Field) -> Option<String> {
+        let name = named(ty);
+        let selected = !field.selection_set.node.items.is_empty();
+        let leaf = BUILTIN_SCALARS.contains(&name)
+            || matches!(self.schema.types.get(name), Some(Def::Scalar | Def::Enum));
+        let composite = matches!(
+            self.schema.types.get(name),
+            Some(Def::Object { .. } | Def::Interface { .. } | Def::Union { .. })
+        );
+        if leaf && selected {
+            Some(format!(
+                "field \"{}\" of type `{name}` has no subfields",
+                field.name.node
+            ))
+        } else if composite && !selected {
+            Some(format!(
+                "field \"{}\" of type `{name}` must have a selection of subfields",
+                field.name.node
+            ))
+        } else if !leaf && !composite {
+            Some(format!(
+                "the subgraph's schema does not declare the output type `{name}`"
+            ))
+        } else {
+            None
+        }
+    }
+
     fn error(&mut self, message: &str, path: &Path, code: Option<&str>) {
         let mut e = Map::new();
         e.insert("message".into(), message.into());
@@ -324,89 +598,78 @@ impl<'a> Exec<'a> {
         }
     }
 
+    fn value_of(&self, v: &async_graphql_value::Value) -> Value {
+        v.clone()
+            .into_const_with(|var| {
+                Ok::<_, std::convert::Infallible>(
+                    self.variables
+                        .get(var.as_str())
+                        .cloned()
+                        .and_then(|j| ConstValue::from_json(j).ok())
+                        .unwrap_or(ConstValue::Null),
+                )
+            })
+            .unwrap_or(ConstValue::Null)
+            .into_json()
+            .unwrap_or(Value::Null)
+    }
+
     fn args(&self, field: &Field) -> Args {
-        let mut out = Map::new();
-        for (name, value) in &field.arguments {
-            let v = value
-                .node
-                .clone()
-                .into_const_with(|var| {
-                    Ok::<_, std::convert::Infallible>(
-                        self.variables
-                            .get(var.as_str())
-                            .cloned()
-                            .and_then(|j| ConstValue::from_json(j).ok())
-                            .unwrap_or(ConstValue::Null),
-                    )
-                })
-                .unwrap_or(ConstValue::Null)
-                .into_json()
-                .unwrap_or(Value::Null);
-            out.insert(name.node.to_string(), v);
-        }
-        out
+        field
+            .arguments
+            .iter()
+            .map(|(name, value)| (name.node.to_string(), self.value_of(&value.node)))
+            .collect()
     }
 
     /// Whether `@skip(if:)` / `@include(if:)` drop this selection.
-    fn skipped(&self, directives: &[Positioned<async_graphql_parser::types::Directive>]) -> bool {
-        for d in directives {
+    fn skipped(&self, directives: &[Positioned<Directive>]) -> bool {
+        directives.iter().any(|d| {
             let name = d.node.name.node.as_str();
             if name != "skip" && name != "include" {
-                continue;
+                return false;
             }
             let cond = d
                 .node
                 .get_argument("if")
-                .map(|v| {
-                    v.node
-                        .clone()
-                        .into_const_with(|var| {
-                            Ok::<_, std::convert::Infallible>(
-                                self.variables
-                                    .get(var.as_str())
-                                    .and_then(|j| ConstValue::from_json(j.clone()).ok())
-                                    .unwrap_or(ConstValue::Null),
-                            )
-                        })
-                        .ok()
-                        == Some(ConstValue::Boolean(true))
-                })
-                .unwrap_or(false);
-            if (name == "skip" && cond) || (name == "include" && !cond) {
-                return true;
+                .is_some_and(|v| self.value_of(&v.node) == Value::Bool(true));
+            (name == "skip" && cond) || (name == "include" && !cond)
+        })
+    }
+
+    /// The criterion guarding `type_name.field` (`None` = the type rule), and the interfaces'.
+    fn denied(&self, type_name: &str, field: Option<&str>) -> Option<&'static str> {
+        let mut owners = vec![type_name];
+        owners.extend(self.schema.interfaces(type_name));
+        for owner in owners {
+            let key = (owner.to_string(), field.map(str::to_string));
+            if let Some(c) = self.sg.authorize.get(&key)
+                && !self.ctx.can(c)
+            {
+                return Some(if self.ctx.caller().is_none() {
+                    "UNAUTHENTICATED"
+                } else {
+                    "FORBIDDEN"
+                });
             }
         }
-        false
+        None
     }
 
-    /// Whether the field `type_name.field` is allowed for this caller (`Err`: the error code).
-    fn allowed(&self, type_name: &str, field: &str) -> std::result::Result<(), &'static str> {
-        match self
-            .sg
-            .authorize
-            .get(&(type_name.to_string(), field.to_string()))
-        {
-            None => Ok(()),
-            Some(c) if self.ctx.can(c) => Ok(()),
-            Some(_) if self.ctx.caller().is_none() => Err("UNAUTHENTICATED"),
-            Some(_) => Err("FORBIDDEN"),
-        }
-    }
-
-    /// The flattened fields of `set` for an object of `type_name` (fragments applied).
-    fn collect(&self, type_name: &str, set: &'a SelectionSet, out: &mut Vec<&'a Field>) {
+    /// The flattened fields of `set` for an object of `type_name` (fragments applied), counting
+    /// toward the request's field budget.
+    fn collect(&mut self, type_name: &str, set: &'a SelectionSet, out: &mut Vec<&'a Field>) {
         self.collect_in(type_name, set, out, 0);
     }
 
-    /// `collect`, `depth` fragments deep (a fragment cycle — invalid GraphQL — stops at the cap).
     fn collect_in(
-        &self,
+        &mut self,
         type_name: &str,
         set: &'a SelectionSet,
         out: &mut Vec<&'a Field>,
         depth: usize,
     ) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || self.too_large {
             return;
         }
         for item in &set.items {
@@ -414,7 +677,14 @@ impl<'a> Exec<'a> {
                 continue;
             }
             match &item.node {
-                Selection::Field(f) => out.push(&f.node),
+                Selection::Field(f) => {
+                    self.fields_seen += 1;
+                    if self.fields_seen > MAX_FIELDS {
+                        self.too_large = true;
+                        return;
+                    }
+                    out.push(&f.node);
+                }
                 Selection::InlineFragment(frag) => {
                     let applies = frag
                         .node
@@ -447,16 +717,25 @@ impl<'a> Exec<'a> {
         self.collect(root_type, set, &mut fields);
         let mut data = Map::new();
         for field in fields {
+            if self.too_large {
+                return None;
+            }
             let key = field.response_key().node.to_string();
             let name = field.name.node.as_str();
             let path: Path = vec![key.clone().into()];
             let value = match name {
                 "__typename" => Ok(Value::String(root_type.to_string())),
-                "_service" if kind == "query" => {
-                    let svc = json!({ "sdl": self.sg.sdl });
-                    self.object("_Service", &svc, &field.selection_set.node, &path)
+                "_service" | "_entities" if kind == "query" => {
+                    if let Some(code) = self.denied(root_type, Some(name)) {
+                        self.error("not authorized", &path, Some(code));
+                        Ok(Value::Null)
+                    } else if name == "_service" {
+                        let svc = json!({ "sdl": self.sg.sdl });
+                        self.service(&svc, &field.selection_set.node, &path)
+                    } else {
+                        self.entities(field, &path)
+                    }
                 }
-                "_entities" if kind == "query" => self.entities(field, &path),
                 _ => self.root_field(root_type, kind, field, &path),
             };
             match value {
@@ -470,6 +749,36 @@ impl<'a> Exec<'a> {
         Some(Value::Object(data))
     }
 
+    /// `_service { sdl }` (the federation spec's `_Service`, not a type of the subgraph's SDL).
+    fn service(
+        &mut self,
+        svc: &Value,
+        set: &'a SelectionSet,
+        path: &Path,
+    ) -> std::result::Result<Value, Bubble> {
+        let mut fields = Vec::new();
+        self.collect("_Service", set, &mut fields);
+        let mut out = Map::new();
+        for f in fields {
+            let key = f.response_key().node.to_string();
+            match f.name.node.as_str() {
+                "sdl" => out.insert(key, svc["sdl"].clone()),
+                "__typename" => out.insert(key, "_Service".into()),
+                other => {
+                    let mut p = path.clone();
+                    p.push(key.clone().into());
+                    self.error(
+                        &format!("Cannot query field \"{other}\" on type \"_Service\""),
+                        &p,
+                        None,
+                    );
+                    out.insert(key, Value::Null)
+                }
+            };
+        }
+        Ok(Value::Object(out))
+    }
+
     fn root_field(
         &mut self,
         root_type: &str,
@@ -480,8 +789,7 @@ impl<'a> Exec<'a> {
         let name = field.name.node.as_str();
         let Some(ty) = self
             .schema
-            .objects
-            .get(root_type)
+            .fields(root_type)
             .and_then(|f| f.get(name))
             .cloned()
         else {
@@ -492,7 +800,11 @@ impl<'a> Exec<'a> {
             );
             return Ok(Value::Null);
         };
-        if let Err(code) = self.allowed(root_type, name) {
+        if let Some(why) = self.shape_error(&ty, field) {
+            self.error(&why, path, None);
+            return self.complete(Value::Null, &ty, field, path, true);
+        }
+        if let Some(code) = self.denied(root_type, Some(name)) {
             self.error("not authorized", path, Some(code));
             return self.complete(Value::Null, &ty, field, path, true);
         }
@@ -521,6 +833,14 @@ impl<'a> Exec<'a> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if reprs.len() > MAX_REPRESENTATIONS {
+            self.error(
+                &format!("at most {MAX_REPRESENTATIONS} representations per `_entities` fetch"),
+                path,
+                None,
+            );
+            return Ok(Value::Null);
+        }
         let mut out = Vec::with_capacity(reprs.len());
         for (i, repr) in reprs.iter().enumerate() {
             let mut p = path.clone();
@@ -530,6 +850,21 @@ impl<'a> Exec<'a> {
                 out.push(Value::Null);
                 continue;
             };
+            if !matches!(self.schema.types.get(type_name), Some(Def::Object { .. })) {
+                self.error(
+                    &format!("`{type_name}` is not an object type of this subgraph"),
+                    &p,
+                    None,
+                );
+                out.push(Value::Null);
+                continue;
+            }
+            // The type rule guards the entity resolver itself.
+            if let Some(code) = self.denied(type_name, None) {
+                self.error("not authorized", &p, Some(code));
+                out.push(Value::Null);
+                continue;
+            }
             let sg: &'a Subgraph = self.sg;
             let resolved = match sg.entities.get(type_name) {
                 Some(f) => f(self.ctx, repr),
@@ -540,14 +875,9 @@ impl<'a> Exec<'a> {
             };
             let v = match resolved {
                 Ok(Value::Null) => Value::Null,
-                Ok(mut v) => {
-                    if let Value::Object(m) = &mut v {
-                        m.entry("__typename")
-                            .or_insert_with(|| type_name.to_string().into());
-                    }
-                    self.object(type_name, &v, &field.selection_set.node, &p)
-                        .unwrap_or(Value::Null)
-                }
+                Ok(v) => self
+                    .object(type_name, &v, &field.selection_set.node, &p)
+                    .unwrap_or(Value::Null),
                 Err(e) => {
                     self.resolver_error(e, &p);
                     Value::Null
@@ -568,6 +898,14 @@ impl<'a> Exec<'a> {
         path: &Path,
         errored: bool,
     ) -> std::result::Result<Value, Bubble> {
+        let fail = |x: &mut Self, msg: &str| {
+            x.error(msg, path, None);
+            if ty.nullable {
+                Ok(Value::Null)
+            } else {
+                Err(Bubble)
+            }
+        };
         if value.is_null() {
             if !ty.nullable {
                 if !errored {
@@ -584,12 +922,7 @@ impl<'a> Exec<'a> {
         match &ty.base {
             BaseType::List(inner) => {
                 let Value::Array(items) = value else {
-                    self.error("expected a list", path, None);
-                    return if ty.nullable {
-                        Ok(Value::Null)
-                    } else {
-                        Err(Bubble)
-                    };
+                    return fail(self, "expected a list");
                 };
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.into_iter().enumerate() {
@@ -609,25 +942,82 @@ impl<'a> Exec<'a> {
                 Ok(Value::Array(out))
             }
             BaseType::Named(name) => {
-                if field.selection_set.node.items.is_empty() {
-                    return Ok(value); // a scalar or enum
-                }
-                // An object: a union/interface value names its concrete type.
-                let concrete = value
-                    .get("__typename")
-                    .and_then(Value::as_str)
-                    .unwrap_or(name.as_str())
-                    .to_string();
-                match self.object(&concrete, &value, &field.selection_set.node, path) {
-                    Ok(v) => Ok(v),
-                    Err(Bubble) if ty.nullable => Ok(Value::Null),
-                    Err(Bubble) => Err(Bubble),
+                let name = name.as_str();
+                let selected = !field.selection_set.node.items.is_empty();
+                let def = self.schema.types.get(name);
+                let builtin = BUILTIN_SCALARS.contains(&name);
+                match def {
+                    _ if builtin => {
+                        if selected {
+                            return fail(
+                                self,
+                                &format!("field of scalar type `{name}` has no subfields"),
+                            );
+                        }
+                        if value.is_object() || value.is_array() {
+                            return fail(self, &format!("expected a `{name}`"));
+                        }
+                        Ok(value)
+                    }
+                    Some(Def::Scalar) => {
+                        if selected {
+                            return fail(
+                                self,
+                                &format!("field of scalar type `{name}` has no subfields"),
+                            );
+                        }
+                        Ok(value)
+                    }
+                    Some(Def::Enum) => {
+                        if selected || !value.is_string() {
+                            return fail(self, &format!("expected a `{name}` value"));
+                        }
+                        Ok(value)
+                    }
+                    Some(Def::Object { .. } | Def::Interface { .. } | Def::Union { .. }) => {
+                        if !selected {
+                            return fail(
+                                self,
+                                &format!(
+                                    "field of type `{name}` must have a selection of subfields"
+                                ),
+                            );
+                        }
+                        if !value.is_object() {
+                            return fail(self, &format!("expected a `{name}` object"));
+                        }
+                        // The concrete type: the declared one, or — for an interface / union only —
+                        // the value's `__typename` when it names one of its possible types.
+                        let concrete = match def {
+                            Some(Def::Object { .. }) => name.to_string(),
+                            _ => match value.get("__typename").and_then(Value::as_str) {
+                                Some(t) if self.schema.is_possible(name, t) => t.to_string(),
+                                _ => {
+                                    return fail(
+                                        self,
+                                        &format!(
+                                            "a `{name}` value must name one of its possible types in `__typename`"
+                                        ),
+                                    );
+                                }
+                            },
+                        };
+                        match self.object(&concrete, &value, &field.selection_set.node, path) {
+                            Ok(v) => Ok(v),
+                            Err(Bubble) if ty.nullable => Ok(Value::Null),
+                            Err(Bubble) => Err(Bubble),
+                        }
+                    }
+                    Some(Def::Input) | None => fail(
+                        self,
+                        &format!("the subgraph's schema does not declare the output type `{name}`"),
+                    ),
                 }
             }
         }
     }
 
-    /// Project the object `value` of `type_name` onto `set`.
+    /// Project the object `value` of the object type `type_name` onto `set`.
     fn object(
         &mut self,
         type_name: &str,
@@ -639,10 +1029,18 @@ impl<'a> Exec<'a> {
             self.error("the query is nested too deeply", path, None);
             return Err(Bubble);
         }
+        // The type rule guards every object of the type.
+        if let Some(code) = self.denied(type_name, None) {
+            self.error("not authorized", path, Some(code));
+            return Err(Bubble);
+        }
         let mut fields = Vec::new();
         self.collect(type_name, set, &mut fields);
         let mut out = Map::new();
         for field in fields {
+            if self.too_large {
+                return Err(Bubble);
+            }
             let key = field.response_key().node.to_string();
             let name = field.name.node.as_str();
             let mut p = path.clone();
@@ -651,29 +1049,24 @@ impl<'a> Exec<'a> {
                 out.insert(key, type_name.to_string().into());
                 continue;
             }
-            let ty = match self
+            let Some(ty) = self
                 .schema
-                .objects
-                .get(type_name)
+                .fields(type_name)
                 .and_then(|f| f.get(name))
                 .cloned()
-            {
-                Some(t) => t,
-                // `_Service.sdl` is the federation spec's, not the subgraph's own SDL.
-                None if type_name == "_Service" && name == "sdl" => {
-                    Type::new("String!").expect("a type")
-                }
-                None => {
-                    self.error(
-                        &format!("Cannot query field \"{name}\" on type \"{type_name}\""),
-                        &p,
-                        None,
-                    );
-                    out.insert(key, Value::Null);
-                    continue;
-                }
+            else {
+                self.error(
+                    &format!("Cannot query field \"{name}\" on type \"{type_name}\""),
+                    &p,
+                    None,
+                );
+                out.insert(key, Value::Null);
+                continue;
             };
-            let completed = if let Err(code) = self.allowed(type_name, name) {
+            let completed = if let Some(why) = self.shape_error(&ty, field) {
+                self.error(&why, &p, None);
+                self.complete(Value::Null, &ty, field, &p, true)
+            } else if let Some(code) = self.denied(type_name, Some(name)) {
                 self.error("not authorized", &p, Some(code));
                 self.complete(Value::Null, &ty, field, &p, true)
             } else {
@@ -708,22 +1101,30 @@ mod tests {
 
     const SDL: &str = r#"
         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-        type Query { users: [User] me: User! }
-        type User @key(fields: "id") { id: ID! name: String email: String reviews: [Review] }
+        type Query { users: [User] me: User! node: Node pet: Pet }
+        interface Node { id: ID! secret: String }
+        type User implements Node @key(fields: "id") { id: ID! name: String email: String secret: String reviews: [Review] }
+        type Note implements Node { id: ID! secret: String email: String }
         type Review { body: String! }
+        union Pet = User | Note
     "#;
 
     fn sg() -> Subgraph {
         Subgraph::new(SDL)
             .query("users", |_, _| {
-                Ok(json!([{ "id": "1", "name": "Alice", "email": "a@x" }, { "id": "2", "name": "Bob" }]))
+                Ok(json!([
+                    { "id": "1", "name": "Alice", "email": "a@x", "passwordHash": "h" },
+                    { "id": "2", "name": "Bob" }
+                ]))
             })
             .query("me", |_, _| Ok(Value::Null))
+            .query("node", |_, _| Ok(json!({ "__typename": "Note", "id": "n", "secret": "s" })))
             .entity("User", |_, repr| Ok(json!({ "id": repr["id"], "name": "Ent" })))
             .field("User", "reviews", |_, parent, _| {
                 Ok(json!([{ "body": format!("review for {}", parent["id"].as_str().unwrap_or("")) }]))
             })
             .authorize("User.email", "role(staff)")
+            .authorize("Node.secret", "role(staff)")
     }
 
     fn staff() -> Ctx {
@@ -734,15 +1135,14 @@ mod tests {
         ))
     }
 
+    fn run(sg: &Subgraph, ctx: &Ctx, q: &str) -> Value {
+        sg.execute(ctx, q, &Map::new(), None)
+    }
+
     #[test]
     fn root_fields_entities_and_service() {
         let ctx = Ctx::for_test(None);
-        let r = sg().execute(
-            &ctx,
-            "{ users { id who: name __typename } }",
-            &Map::new(),
-            None,
-        );
+        let r = run(&sg(), &ctx, "{ users { id who: name __typename } }");
         assert_eq!(
             r,
             json!({ "data": { "users": [
@@ -761,33 +1161,175 @@ mod tests {
             r,
             json!({ "data": { "_entities": [{ "id": "7", "reviews": [{ "body": "review for 7" }] }] } })
         );
-        let r = sg().execute(&ctx, "{ _service { sdl } }", &Map::new(), None);
+        let r = run(&sg(), &ctx, "{ _service { sdl } }");
         assert_eq!(r["data"]["_service"]["sdl"], SDL);
     }
 
     #[test]
     fn field_authorization_uses_the_policy_and_the_host_verified_caller() {
-        let anon = sg().execute(
-            &Ctx::for_test(None),
-            "{ users { id email } }",
-            &Map::new(),
-            None,
-        );
+        let anon = run(&sg(), &Ctx::for_test(None), "{ users { id email } }");
         assert_eq!(anon["data"]["users"][0]["email"], Value::Null);
         assert_eq!(anon["errors"][0]["extensions"]["code"], "UNAUTHENTICATED");
         assert_eq!(anon["errors"][0]["path"], json!(["users", 0, "email"]));
-        let r = sg().execute(&staff(), "{ users { id email } }", &Map::new(), None);
+        let r = run(&sg(), &staff(), "{ users { id email } }");
         assert_eq!(r["data"]["users"][0]["email"], "a@x");
         assert!(r.get("errors").is_none(), "{r}");
     }
 
+    /// The review's H1: a composite field without a selection never returns the resolver's raw
+    /// JSON (no authorize bypass, no undeclared keys); a scalar never returns an object.
+    #[test]
+    fn composite_fields_need_a_selection_and_undeclared_keys_never_leak() {
+        let r = run(&sg(), &Ctx::for_test(None), "{ users }");
+        assert_eq!(r["data"]["users"], Value::Null, "{r}");
+        assert!(!r.to_string().contains("a@x") && !r.to_string().contains("passwordHash"));
+        let leaky = Subgraph::new(SDL).query("users", |_, _| {
+            Ok(json!([{ "id": "1", "name": { "secret": 1 } }]))
+        });
+        let r = run(&leaky, &Ctx::for_test(None), "{ users { id name } }");
+        assert_eq!(r["data"]["users"][0]["name"], Value::Null, "{r}");
+        let r = run(&sg(), &Ctx::for_test(None), "{ users { id name { x } } }");
+        assert!(
+            r["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no subfields")
+        );
+    }
+
+    /// The review's M1: a value's `__typename` picks the concrete type only among an abstract
+    /// type's possible types, and an interface's rules apply to its implementations.
+    #[test]
+    fn typename_cannot_dodge_a_rule() {
+        let lying = Subgraph::new(SDL)
+            .query("users", |_, _| {
+                Ok(json!([{ "__typename": "Note", "id": "1", "email": "a@x" }]))
+            })
+            .authorize("User.email", "role(staff)");
+        let r = run(&lying, &Ctx::for_test(None), "{ users { email } }");
+        assert_eq!(r["data"]["users"][0]["email"], Value::Null, "{r}");
+        // `Node.secret` guards `Note.secret` too.
+        let r = run(
+            &sg(),
+            &Ctx::for_test(None),
+            "{ node { id ... on Note { secret } } }",
+        );
+        assert_eq!(r["data"]["node"]["secret"], Value::Null, "{r}");
+        assert_eq!(r["data"]["node"]["id"], "n");
+        // An abstract value naming a type that is not one of its possible types is refused.
+        let bad = Subgraph::new(SDL).query("pet", |_, _| {
+            Ok(json!({ "__typename": "Review", "body": "x" }))
+        });
+        assert_eq!(
+            run(&bad, &Ctx::for_test(None), "{ pet { __typename } }")["data"]["pet"],
+            Value::Null
+        );
+    }
+
+    /// The review's M2: a rule the schema cannot honour fails every request; `_entities` and type
+    /// rules are honoured.
+    #[test]
+    fn misconfigured_or_type_level_rules_fail_closed() {
+        for target in ["User.mail", "Usr", "User"] {
+            let g = sg().authorize(target, "role(staff)");
+            let r = run(&g, &Ctx::for_test(None), "{ users { id } }");
+            if target == "User" {
+                // A valid type rule: every User is refused to an anonymous caller.
+                assert_eq!(r["data"]["users"], json!([Value::Null, Value::Null]), "{r}");
+            } else {
+                assert_eq!(
+                    r["errors"][0]["message"], "the subgraph is misconfigured",
+                    "{target}"
+                );
+            }
+        }
+        let g = sg().authorize("Query._entities", "authenticated");
+        let vars = json!({ "r": [{ "__typename": "User", "id": "7" }] });
+        let r = g.execute(
+            &Ctx::for_test(None),
+            "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id } } }",
+            vars.as_object().unwrap(),
+            None,
+        );
+        assert_eq!(r["data"]["_entities"], Value::Null, "{r}");
+        // A type rule guards the entity resolver.
+        let g = sg().authorize("User", "role(staff)");
+        let r = g.execute(
+            &Ctx::for_test(None),
+            "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id } } }",
+            vars.as_object().unwrap(),
+            None,
+        );
+        assert_eq!(r["data"]["_entities"], json!([Value::Null]), "{r}");
+    }
+
+    /// The review's M3 / L5: fragment cycles and fan-out bombs end as errors, fast.
+    #[test]
+    fn query_size_is_bounded() {
+        let ctx = Ctx::for_test(None);
+        let r = run(
+            &sg(),
+            &ctx,
+            "query { users { ...A } } fragment A on User { id ...A }",
+        );
+        assert!(
+            r["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("spreads itself"),
+            "{r}"
+        );
+        let mut q = String::from("query { ...F0 }");
+        for i in 0..30 {
+            q.push_str(&format!(
+                " fragment F{i} on Query {{ ...F{} ...F{} }}",
+                i + 1,
+                i + 1
+            ));
+        }
+        q.push_str(" fragment F30 on Query { users { id } }");
+        let started = std::time::Instant::now();
+        let r = run(&sg(), &ctx, &q);
+        assert!(
+            r["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("more than"),
+            "{r}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let deep = format!("{}{}", "{ users ".repeat(300), "}".repeat(300));
+        assert!(
+            run(&sg(), &ctx, &deep)["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("too deeply")
+        );
+        let many: Vec<Value> = (0..1001)
+            .map(|i| json!({ "__typename": "User", "id": i.to_string() }))
+            .collect();
+        let vars = json!({ "r": many });
+        let r = sg().execute(
+            &ctx,
+            "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id } } }",
+            vars.as_object().unwrap(),
+            None,
+        );
+        assert!(
+            r["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("at most 1000")
+        );
+    }
+
     #[test]
     fn non_null_propagates_and_internal_errors_stay_private() {
-        let r = sg().execute(&Ctx::for_test(None), "{ me { id } }", &Map::new(), None);
+        let r = run(&sg(), &Ctx::for_test(None), "{ me { id } }");
         assert_eq!(r["data"], Value::Null);
         let failing =
             Subgraph::new(SDL).query("users", |_, _| Err(Error::internal("password=hunter2")));
-        let r = failing.execute(&Ctx::for_test(None), "{ users { id } }", &Map::new(), None);
+        let r = run(&failing, &Ctx::for_test(None), "{ users { id } }");
         assert_eq!(r["errors"][0]["message"], "internal error");
         assert!(!r.to_string().contains("hunter2"));
         let r = sg().execute(
@@ -797,13 +1339,21 @@ mod tests {
             None,
         );
         assert_eq!(r["data"]["users"][0], json!({ "id": "1" }));
-        // A fragment cycle (invalid GraphQL) and absurd nesting end, as errors or nulls.
-        let r = sg().execute(
-            &Ctx::for_test(None),
-            "query { users { ...A } } fragment A on User { id ...A }",
-            &Map::new(),
-            None,
+    }
+
+    #[test]
+    fn serve_requires_json() {
+        let ctx = Ctx::for_test(None);
+        let req = Request::new("POST", "/").with_body(br#"{"query":"{ users { id } }"}"#.to_vec());
+        assert_eq!(
+            sg().serve(&ctx, &req.clone().with_header("content-type", "text/plain"))
+                .status(),
+            415
         );
-        assert_eq!(r["data"]["users"][0]["id"], "1");
+        let ok = sg().serve(
+            &ctx,
+            &req.with_header("content-type", "application/json; charset=utf-8"),
+        );
+        assert_eq!(ok.status(), 200);
     }
 }
