@@ -2686,11 +2686,82 @@ pub trait MigrationSubstrate: Send + Sync {
 #[async_trait]
 pub trait TenantDeprovisioner: Send + Sync {
     /// Deprovision every `Project`-scoped managed binding for the deleted `project`.
-    async fn deprovision_project(&self, project: &str);
+    ///
+    /// `incarnation` is the deleted project's incarnation
+    /// ([`DeployStore::project_incarnation`](crate::deploy::DeployStore::project_incarnation)),
+    /// read by the caller BEFORE the project record was removed. Anything the teardown leaves
+    /// behind (soft-delete recovery material, a database whose drop failed) is bound to it, so a
+    /// later project of the same name can never reach it.
+    async fn deprovision_project(&self, project: &str, incarnation: &str);
 
     /// Deprovision every `Site`-scoped managed binding for the deleted `site` of
     /// `project`.
     async fn deprovision_site(&self, project: &str, site: &str);
+}
+
+/// One managed-database **leftover**: a soft-deleted database awaiting its grace window, a
+/// teardown that failed, or a record this build cannot decode — each bound to the project
+/// incarnation that left it (see [`crate::managed_sql_state`]). Listed by
+/// `boatramp db leftovers ls`; it never carries a secret (credentials stay sealed inside the
+/// record and are never returned).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct LeftoverInfo {
+    /// The record's control-plane key — the handle `reap` / `recover` / `forget` take.
+    pub key: String,
+    /// The project name that left it.
+    pub project: String,
+    /// The incarnation that left it (empty for a record an older version wrote, not yet bound).
+    pub incarnation: String,
+    /// `soft-deleted` / `failed-teardown` / `legacy` (an unbound older record) / `undecodable`.
+    pub kind: String,
+    /// The tenant's database (its original name).
+    pub database: String,
+    /// Where a soft-deleted database now lives (`<db>__deleted_<ts>`), when it was renamed aside.
+    pub aside: String,
+    /// The engine (`postgres` / `mysql`).
+    pub engine: String,
+    /// The managed server workload it lives on.
+    pub compute: String,
+    /// Unix seconds when it was left.
+    pub deleted_at: u64,
+    /// Unix seconds when the reaper next acts on it (drop, or retry a failed teardown).
+    pub due_at: u64,
+    /// The last teardown error (a failed teardown only).
+    pub error: String,
+    /// Whether `recover` can restore it: a soft-deleted database whose incarnation is the
+    /// project's CURRENT one (a later project of the same name can never recover it).
+    pub recoverable: bool,
+}
+
+impl LeftoverInfo {
+    /// A leftover listed by `key`, of `kind`; the caller fills the rest.
+    #[must_use]
+    pub fn new(key: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            kind: kind.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The operator surface over managed-database leftovers (node-global, `System·Admin`): list
+/// them, reap one now (irreversible), recover a soft-deleted one into the incarnation that
+/// deleted it, or forget a record (drop the record only — for one an operator has dealt with by
+/// hand, or that this build cannot decode). Implemented by the node.
+#[async_trait]
+pub trait ManagedDbLeftovers: Send + Sync {
+    /// Every leftover on this node.
+    async fn list(&self) -> Result<Vec<LeftoverInfo>, String>;
+    /// Destroy the leftover `key` now: drop its database, roles (or a Single tenant's container
+    /// volume) and the credentials it holds, then the record. IRREVERSIBLE.
+    async fn reap(&self, key: &str) -> Result<(), String>;
+    /// Restore the soft-deleted database `key` into the project — only when the project's
+    /// current incarnation is the one that deleted it.
+    async fn recover(&self, key: &str) -> Result<(), String>;
+    /// Delete the record `key` only, leaving whatever it stands for untouched.
+    async fn forget(&self, key: &str) -> Result<(), String>;
 }
 
 /// One transaction's worth of work. Dropping it without [`commit`] must leave

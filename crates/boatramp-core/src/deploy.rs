@@ -161,6 +161,12 @@ pub struct HeldWorkload {
     pub key: String,
     /// The active spec id, when it could still be read from the raw record.
     pub active: Option<String>,
+    /// Every reference the raw record could hold ([`possible_references`]) — `None` when it is
+    /// not even JSON, so nothing it references can be named.
+    pub references: Option<BTreeSet<String>>,
+    /// An operator acknowledged this record ([`ACK_UNDECODABLE_PREFIX`]): the volume reaper and a
+    /// project force-delete no longer hold anything for it.
+    pub acknowledged: bool,
 }
 
 /// [`DeployStore::list_compute_workloads_all`]: every decodable workload with its project, plus
@@ -1345,9 +1351,12 @@ impl DeployStore {
             // A present-but-undecodable map is an ERROR, never an empty map: the per-host tenant
             // contexts feed the `domain` tenant source (an authz decision), so every consumer must
             // fail closed rather than see the bindings silently vanish.
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| DeployError::Serde(format!("site {site:?} tenant contexts: {e}"))),
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("site {site:?} tenant contexts"),
+                    keys: vec![keys::site_contexts(project, site)],
+                }
+            }),
             None => Ok(None),
         }
     }
@@ -1727,11 +1736,14 @@ impl DeployStore {
             .await
     }
 
-    /// [`set_site_config_cooperative_if_egress_unchanged`](Self::set_site_config_cooperative_if_egress_unchanged),
-    /// but the incoming `domains.contexts` REPLACES the site's whole per-host tenant-context map
-    /// (removing any host it omits) instead of merging into it. This is also the REPAIR path for a
-    /// stored contexts record this build cannot decode — every other site-config write refuses on
-    /// it (its tenant bindings are unknown) — so it never decodes the old map before overwriting it.
+    /// The REPAIR path for a stored per-host tenant-context record this build cannot decode — every
+    /// other site-config write refuses on it (its tenant bindings are unknown): the incoming
+    /// `domains.contexts` REPLACES the whole map without the old one ever being decoded.
+    ///
+    /// Only for that case: when the stored record is absent or decodes, it is REFUSED with
+    /// [`DeployError::Conflict`] — a normal (merging) write is the way to change a readable map, and
+    /// a wholesale replace would silently drop host bindings the caller did not mention. Checked
+    /// under the same lock as the write.
     pub async fn set_site_config_replacing_contexts(
         &self,
         project: ProjectRef<'_>,
@@ -1740,6 +1752,16 @@ impl DeployStore {
         expected: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
+        match self.get_site_contexts(project, site).await {
+            Err(DeployError::UndecodableRecords { .. }) => {}
+            Ok(_) => {
+                return Err(DeployError::Conflict(format!(
+                    "site {site:?}: its tenant-context record is readable — use a normal config \
+                     write (`replace_contexts` only repairs a record this server cannot decode)"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
         self.set_site_config_locked(project, site, config, true, Some(expected), true)
             .await
     }
@@ -1845,7 +1867,7 @@ impl DeployStore {
                 }
                 Ok(None) => {}
                 // Undecodable: discarded — the write below replaces it with the incoming map.
-                Err(DeployError::Serde(_)) => {}
+                Err(DeployError::UndecodableRecords { .. }) => {}
                 Err(e) => return Err(e),
             }
             body
@@ -4011,6 +4033,8 @@ impl DeployStore {
                         active: serde_json::from_slice::<serde_json::Value>(&bytes)
                             .ok()
                             .and_then(|v| v.get("active")?.as_str().map(str::to_string)),
+                        references: possible_references(&bytes),
+                        acknowledged: self.undecodable_acknowledged(&key).await?,
                         key,
                     }),
                 }
@@ -4179,10 +4203,28 @@ impl DeployStore {
     /// Create or update a project: store its content-addressed spec body (idempotent)
     /// and flip the `projectmeta/<name>` pointer to it, recording the prior pointer in
     /// the history ring for rollback.
+    ///
+    /// Creating a project (no record yet under the name) also mints its
+    /// [incarnation](crate::project::INCARNATION_PREFIX), and is REFUSED while managed-database
+    /// security state from an earlier project of the same name remains (see
+    /// [`managed_sql_leftovers`](Self::managed_sql_leftovers)): that state belongs to the earlier
+    /// project, and its derived database and role names would collide with the new one's.
     pub async fn put_project(&self, p: &crate::project::Project) -> Result<String, DeployError> {
         let hash = p.id();
         let body = serde_json::to_vec(p).map_err(|e| DeployError::Serde(e.to_string()))?;
         let pointer = crate::project::pointer_key(&p.name);
+        let creating = self.kv.get(&pointer).await?.is_none();
+        let mut incarnation_op = None;
+        if creating && p.name != crate::project::DEFAULT_PROJECT {
+            let leftovers = self.managed_sql_leftovers(&p.name).await?;
+            if !leftovers.is_empty() {
+                return Err(DeployError::Conflict(leftover_refusal(&p.name, &leftovers)));
+            }
+            incarnation_op = Some(WriteOp::Put(
+                crate::project::incarnation_key(&p.name),
+                crate::project::mint_incarnation().into_bytes(),
+            ));
+        }
         // Record the currently-active version in history (most-recent first, capped),
         // so a `rollback_project` can restore it.
         let mut history: Vec<String> =
@@ -4200,17 +4242,137 @@ impl DeployStore {
         }
         // Crown-jewel (C2): first-creating the PROJECT identity (the tenant boundary) — advance the
         // frontier synchronously so an acked project create survives a crash.
-        self.kv
-            .write_batch_checkpointed(vec![
-                WriteOp::Put(crate::project::spec_key(&hash), body),
-                WriteOp::Put(pointer, hash.clone().into_bytes()),
-                WriteOp::Put(
-                    crate::project::history_key(&p.name),
-                    serde_json::to_vec(&history).map_err(|e| DeployError::Serde(e.to_string()))?,
-                ),
-            ])
-            .await?;
+        let mut ops = vec![
+            WriteOp::Put(crate::project::spec_key(&hash), body),
+            WriteOp::Put(pointer, hash.clone().into_bytes()),
+            WriteOp::Put(
+                crate::project::history_key(&p.name),
+                serde_json::to_vec(&history).map_err(|e| DeployError::Serde(e.to_string()))?,
+            ),
+        ];
+        ops.extend(incarnation_op);
+        self.kv.write_batch_checkpointed(ops).await?;
         Ok(hash)
+    }
+
+    /// The managed-database security state still recorded under `project`'s name (credentials,
+    /// ownership markers, soft-deleted or failed-teardown leftovers, legacy tombstones — see
+    /// [`crate::managed_sql_state`]). For a project that does not exist, every such key is a
+    /// leftover of an earlier project of the same name. Keys only; nothing is unsealed.
+    pub async fn managed_sql_leftovers(&self, project: &str) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for prefix in crate::managed_sql_state::project_prefixes(project) {
+            out.extend(self.kv.list_prefix(&prefix).await?);
+        }
+        Ok(out)
+    }
+
+    /// Delete the live managed-database security state still recorded under a DELETED project's
+    /// name — credentials and ownership markers (bound to the deleted incarnation, so unusable by
+    /// anyone) and legacy tombstones (the node's deprovisioner has migrated those into bound
+    /// leftover records by now). Leftover records under `managed-sql-orphan/` are kept: they stand
+    /// for databases that still exist. Called by a plain project delete after the deprovisioner
+    /// ran; [`purge_project`](Self::purge_project) does the same as part of its cascade.
+    pub async fn purge_managed_sql_live_state(&self, project: &str) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Ok(0);
+        }
+        let mut ops = Vec::new();
+        for prefix in crate::managed_sql_state::purged_with_project(project) {
+            for key in self.kv.list_prefix(&prefix).await? {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
+        let n = ops.len();
+        if !ops.is_empty() {
+            self.kv.write_batch_checkpointed(ops).await?;
+        }
+        Ok(n)
+    }
+
+    /// Record an operator ACKNOWLEDGEMENT of the undecodable record `key` (see
+    /// [`ACK_UNDECODABLE_PREFIX`]). Refused unless `key` exists and really does not decode — an
+    /// acknowledgement never applies to a record this build can read.
+    pub async fn acknowledge_undecodable(&self, key: &str, note: &str) -> Result<(), DeployError> {
+        let Some(bytes) = self.kv.get(key).await? else {
+            return Err(DeployError::NotFound(format!("no record {key:?}")));
+        };
+        if self.record_decodes(key, &bytes) {
+            return Err(DeployError::Conflict(format!(
+                "record {key:?} decodes — only an undecodable record can be acknowledged"
+            )));
+        }
+        let ack = UndecodableAck {
+            key: key.to_string(),
+            at: now_unix(),
+            note: note.to_string(),
+        };
+        self.kv
+            .put(
+                &format!("{ACK_UNDECODABLE_PREFIX}{key}"),
+                serde_json::to_vec(&ack).map_err(|e| DeployError::Serde(e.to_string()))?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Withdraw an acknowledgement. Returns whether one existed.
+    pub async fn unacknowledge_undecodable(&self, key: &str) -> Result<bool, DeployError> {
+        let ack_key = format!("{ACK_UNDECODABLE_PREFIX}{key}");
+        let existed = self.kv.get(&ack_key).await?.is_some();
+        self.kv.delete(&ack_key).await?;
+        Ok(existed)
+    }
+
+    /// Every acknowledgement (an undecodable one is skipped — it acknowledges nothing).
+    pub async fn list_undecodable_acks(&self) -> Result<Vec<UndecodableAck>, DeployError> {
+        let mut out = Vec::new();
+        for k in self.kv.list_prefix(ACK_UNDECODABLE_PREFIX).await? {
+            if let Some(bytes) = self.kv.get(&k).await?
+                && let Ok(ack) = serde_json::from_slice::<UndecodableAck>(&bytes)
+                && k.strip_prefix(ACK_UNDECODABLE_PREFIX) == Some(ack.key.as_str())
+            {
+                out.push(ack);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the undecodable record `key` is acknowledged. The acknowledgement covers the key
+    /// until withdrawn; once the record decodes again it is no longer held, so it is moot.
+    pub async fn undecodable_acknowledged(&self, key: &str) -> Result<bool, DeployError> {
+        Ok(self
+            .kv
+            .get(&format!("{ACK_UNDECODABLE_PREFIX}{key}"))
+            .await?
+            .is_some())
+    }
+
+    /// Whether `bytes` decode as the record type stored under `key` (the families whose records
+    /// can be HELD: compute workloads, managed-database declarations, functions, histories,
+    /// manifests). An unknown family counts as decoding (it is never held, so never acknowledged).
+    fn record_decodes(&self, key: &str, bytes: &[u8]) -> bool {
+        let fam = keys::project_of_key(key).and_then(|p| {
+            key.strip_prefix(&format!("project/{p}/"))
+                .and_then(|rest| rest.split('/').next())
+        });
+        match fam {
+            Some("compute") => {
+                serde_json::from_slice::<crate::compute::ComputeWorkload>(bytes).is_ok()
+            }
+            Some("database") => {
+                serde_json::from_slice::<crate::compute::ApplyDatabase>(bytes).is_ok()
+            }
+            Some("functions") => serde_json::from_slice::<crate::function::Function>(bytes).is_ok(),
+            Some("history") => serde_json::from_slice::<Vec<HistoryEntry>>(bytes).is_ok(),
+            _ if key.starts_with("manifests/") => Manifest::from_bytes(bytes).is_ok(),
+            _ => true,
+        }
+    }
+
+    /// The project's current incarnation — see [`load_project_incarnation`].
+    pub async fn project_incarnation(&self, name: &str) -> Result<String, DeployError> {
+        load_project_incarnation(self.kv.as_ref(), name).await
     }
 
     /// The canonical record for the reserved `default` project — the single source
@@ -4358,6 +4520,7 @@ impl DeployStore {
             .write_batch_checkpointed(vec![
                 WriteOp::Delete(crate::project::pointer_key(name)),
                 WriteOp::Delete(crate::project::history_key(name)),
+                WriteOp::Delete(crate::project::incarnation_key(name)),
             ])
             .await?;
         Ok(existed)
@@ -4599,9 +4762,20 @@ impl DeployStore {
         {
             ops.push(WriteOp::Delete(key));
         }
-        // 3. The project pointer + history ring (matches delete_project's cleanup).
+        // 3. The project pointer + history ring + incarnation (matches delete_project's cleanup).
         ops.push(WriteOp::Delete(crate::project::pointer_key(project)));
         ops.push(WriteOp::Delete(crate::project::history_key(project)));
+        ops.push(WriteOp::Delete(crate::project::incarnation_key(project)));
+        // 3b. The project's live managed-database credentials + ownership markers, and any legacy
+        //     tombstone. The node's deprovisioner ran first and moved whatever must outlive the
+        //     project (soft-deleted databases, failed teardowns) into `managed-sql-orphan/`, bound
+        //     to this incarnation; what is left here would otherwise survive the name and be found
+        //     by a later project created under it.
+        for prefix in crate::managed_sql_state::purged_with_project(project) {
+            for key in self.kv.list_prefix(&prefix).await? {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
         // 4. The reverse-index entries this project owns (value == project name).
         for key in self.kv.list_prefix(crate::project::OWNER_PREFIX).await? {
             if let Some(bytes) = self.kv.get(&key).await?
@@ -4756,7 +4930,7 @@ impl DeployStore {
                     match self.get_site_contexts(pref, site).await {
                         Ok(Some(ctx)) => cfg.domains.contexts = ctx,
                         Ok(None) => {}
-                        Err(DeployError::Serde(_)) => {
+                        Err(DeployError::UndecodableRecords { .. }) => {
                             contexts_uncertain.insert(site.to_string());
                         }
                         Err(e) => return Err(e),
@@ -5203,11 +5377,20 @@ impl DeployStore {
         }
         // Every record that feeds the referenced set but cannot be decoded (a retained history, a
         // live / in-grace manifest, a stored function — e.g. written by a newer version before a
-        // rollback). What it references is UNKNOWN, so a prune that skipped it would delete live
-        // blobs / components: the prune is refused (before anything is deleted), and a dry run
-        // lists them.
+        // rollback) is HELD: a prune that skipped it would delete what it references. Each is
+        // resolved PER RECORD (see `hold_undecodable`): everything it could reference is kept, so
+        // one project's unreadable record never stops the prune for every other project; only a
+        // record that is not even JSON (nothing it references can be read) — and that no operator
+        // has acknowledged — refuses the prune (before anything is deleted).
         let mut undecodable: Vec<String> = Vec::new();
-        let live_ids = self.live_deployment_ids(&opts, &mut undecodable).await?;
+        let mut opaque: Vec<String> = Vec::new();
+        let mut live_ids = self.live_deployment_ids(&opts, &mut undecodable).await?;
+        // The held HISTORIES feed the live-deployment set (every string one holds may be an id).
+        for key in &undecodable {
+            self.hold_undecodable(key, &mut live_ids, &mut opaque)
+                .await?;
+        }
+        let held_histories = undecodable.len();
         let now = now_unix();
 
         let manifest_keys = self.kv.list_prefix("manifests/").await?;
@@ -5235,10 +5418,19 @@ impl DeployStore {
         // incident shape). So reference every stored function's active + retained version components.
         self.extend_live_function_components(&mut referenced, &mut undecodable)
             .await?;
-        if prune && !undecodable.is_empty() {
+        // The held MANIFESTS and FUNCTIONS feed the referenced-blob set.
+        for key in &undecodable[held_histories..] {
+            self.hold_undecodable(key, &mut referenced, &mut opaque)
+                .await?;
+        }
+        crate::health_alert::held_records::report("blob-prune", undecodable.iter().cloned());
+        if prune && !opaque.is_empty() {
             return Err(DeployError::UndecodableRecords {
-                what: "prune refused (nothing deleted)".to_string(),
-                keys: undecodable,
+                what: "prune refused (nothing deleted): what these records reference cannot be \
+                       read (not JSON). Inspect them; once dealt with, acknowledge each with \
+                       `boatramp compute ack-undecodable <key>` to let the prune skip it"
+                    .to_string(),
+                keys: opaque,
             });
         }
 
@@ -5305,6 +5497,28 @@ impl DeployStore {
             bytes_reclaimed,
             undecodable_records: undecodable,
         })
+    }
+
+    /// HOLD the undecodable record `key` for a prune: unless an operator acknowledged it, keep
+    /// everything it could reference ([`possible_references`] → `sink`), or — when it is not even
+    /// JSON — record it in `opaque` (the prune must then refuse). Scoped to this one record.
+    async fn hold_undecodable(
+        &self,
+        key: &str,
+        sink: &mut BTreeSet<String>,
+        opaque: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        if self.undecodable_acknowledged(key).await? {
+            return Ok(());
+        }
+        let Some(bytes) = self.kv.get(key).await? else {
+            return Ok(()); // gone meanwhile: references nothing.
+        };
+        match possible_references(&bytes) {
+            Some(refs) => sink.extend(refs),
+            None => opaque.push(key.to_string()),
+        }
+        Ok(())
     }
 
     /// Add every LIVE function's component blob hashes (its `active` + all retained `versions`) to
@@ -5728,6 +5942,133 @@ fn lookup(manifest: &Manifest, path: &str) -> Option<FileEntry> {
         format!("{}/index.html", trimmed.trim_end_matches('/'))
     };
     manifest.files.get(&index).cloned()
+}
+
+/// KV prefix of the operator ACKNOWLEDGEMENTS of undecodable records:
+/// `ack-undecodable/<record key>` → when + why. An acknowledged record is SKIPPED (no longer held)
+/// by the blob prune, the volume reaper and a project force-delete — the operator's explicit,
+/// audited "I have dealt with this record; stop protecting what it may reference".
+pub const ACK_UNDECODABLE_PREFIX: &str = "ack-undecodable/";
+
+/// One operator acknowledgement of an undecodable record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndecodableAck {
+    /// The acknowledged record's key.
+    pub key: String,
+    /// Unix seconds when it was acknowledged.
+    pub at: u64,
+    /// The operator's note.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Every reference an UNDECODABLE record could hold, over-approximated — `None` when the bytes
+/// are not JSON (then nothing can be said and the caller must hold everything).
+///
+/// Every reference the control plane stores is a string inside a JSON record (a deployment id, a
+/// content hash, a spec id), whatever the record's schema version; so the set of every string
+/// value and object key — plus every 64-hex substring of them, for a hash embedded in a path like
+/// `aa/<hash>` — contains every reference the record makes. Treating all of them as live keeps
+/// strictly MORE than the record needs: sound, and scoped to what that one record can name.
+#[must_use]
+pub fn possible_references(bytes: &[u8]) -> Option<BTreeSet<String>> {
+    fn walk(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::String(s) => add(s, out),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    add(k, out);
+                    walk(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn add(s: &str, out: &mut BTreeSet<String>) {
+        out.insert(s.to_string());
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_hexdigit() {
+                let start = i;
+                while i < b.len() && b[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i - start >= 64 {
+                    // Every 64-wide window of a longer hex run (a hash may abut other hex).
+                    for w in start..=i - 64 {
+                        out.insert(s[w..w + 64].to_ascii_lowercase());
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let mut out = BTreeSet::new();
+    walk(&value, &mut out);
+    Some(out)
+}
+
+/// A project's current **incarnation** (see [`crate::project::INCARNATION_PREFIX`]):
+/// - the reserved `default` project → [`DEFAULT_INCARNATION`](crate::project::DEFAULT_INCARNATION);
+/// - a project created by this version → the random id minted at creation;
+/// - a project created by 0.77 or earlier → [`legacy_incarnation`](crate::project::legacy_incarnation)
+///   of its record's creation time;
+/// - no project record → [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION).
+///
+/// A free function over the KV so node code that holds only the store handle can resolve it.
+pub async fn load_project_incarnation(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+) -> Result<String, DeployError> {
+    if name == crate::project::DEFAULT_PROJECT {
+        return Ok(crate::project::DEFAULT_INCARNATION.to_string());
+    }
+    if let Some(bytes) = kv.get(&crate::project::incarnation_key(name)).await? {
+        let id = String::from_utf8(bytes).map_err(|_| DeployError::UndecodableRecords {
+            what: "project incarnation".to_string(),
+            keys: vec![crate::project::incarnation_key(name)],
+        })?;
+        return Ok(id);
+    }
+    let Some(hash) = kv.get(&crate::project::pointer_key(name)).await? else {
+        return Ok(crate::project::IMPLICIT_INCARNATION.to_string());
+    };
+    let hash = String::from_utf8_lossy(&hash).into_owned();
+    let Some(body) = kv.get(&crate::project::spec_key(&hash)).await? else {
+        return Ok(crate::project::IMPLICIT_INCARNATION.to_string());
+    };
+    let record: crate::project::Project =
+        serde_json::from_slice(&body).map_err(|_| DeployError::UndecodableRecords {
+            what: "project".to_string(),
+            keys: vec![crate::project::spec_key(&hash)],
+        })?;
+    Ok(crate::project::legacy_incarnation(record.created_at))
+}
+
+/// The refusal for creating a project whose name still has managed-database state left by an
+/// earlier project of the same name.
+fn leftover_refusal(project: &str, keys: &[String]) -> String {
+    let shown: Vec<&str> = keys.iter().take(8).map(String::as_str).collect();
+    let more = keys.len().saturating_sub(shown.len());
+    format!(
+        "project `{project}` cannot be created yet: an earlier project of the same name left \
+         managed-database state behind ({} record(s): {}{}). It belongs to that project — its \
+         databases and roles would collide with the new project's, and handing them over would \
+         expose the earlier project's data. List it with `boatramp db leftovers ls`, then reap it \
+         (`boatramp db leftovers reap`) or recover it, and create the project again.",
+        keys.len(),
+        shown.join(", "),
+        if more > 0 {
+            format!(", +{more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 #[cfg(test)]
@@ -6906,6 +7247,158 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    fn project_named(name: &str, created_at: u64) -> crate::project::Project {
+        crate::project::Project {
+            version: 1,
+            name: name.into(),
+            created_at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        }
+    }
+
+    /// HIGH-1 (round 3): creating a project mints a fresh, random incarnation; deleting it removes
+    /// the incarnation; creating the name again gets a DIFFERENT one. A pre-incarnation record
+    /// derives `legacy-<created_at>`, the reserved project is `default`, and a record-less name is
+    /// `implicit` — none of which a created project ever gets.
+    /// The over-approximation a held record is kept by: every string (and every 64-hex run inside
+    /// one, e.g. a hash in a path) of a JSON record; `None` for bytes that are not JSON.
+    #[test]
+    fn possible_references_over_approximates_a_json_record() {
+        let h = "ab".repeat(32);
+        let doc = format!(r#"{{"active":"{h}","nested":[{{"path":"aa/{h}"}}],"n":3,"k{h}":null}}"#);
+        let refs = possible_references(doc.as_bytes()).expect("JSON");
+        assert!(refs.contains(&h), "the bare hash");
+        assert!(refs.contains(&format!("aa/{h}")), "the whole string too");
+        assert!(refs.contains(&format!("k{h}")), "object keys count");
+        assert!(possible_references(b"\xff not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn every_project_creation_gets_a_fresh_incarnation() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+
+        assert_eq!(
+            store.project_incarnation("default").await.unwrap(),
+            "default"
+        );
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), "implicit");
+
+        store.put_project(&project_named("acme", 10)).await.unwrap();
+        let first = store.project_incarnation("acme").await.unwrap();
+        assert_eq!(first.len(), 32, "128 random bits, hex: {first}");
+        assert!(!crate::project::is_legacy_class_incarnation(&first));
+        // Updating the record keeps it.
+        let mut updated = project_named("acme", 10);
+        updated.meta.display = "Acme".into();
+        store.put_project(&updated).await.unwrap();
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), first);
+
+        assert!(store.delete_project("acme").await.unwrap());
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), "implicit");
+        store.put_project(&project_named("acme", 20)).await.unwrap();
+        let second = store.project_incarnation("acme").await.unwrap();
+        assert_ne!(first, second, "a re-created project is a new incarnation");
+
+        // A record an older version wrote (no incarnation key) derives from its creation time.
+        kv.delete(&crate::project::incarnation_key("acme"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.project_incarnation("acme").await.unwrap(),
+            "legacy-20"
+        );
+    }
+
+    /// HIGH-1 (round 3): a project cannot be created under a name that still has managed-database
+    /// security state from an earlier project (credentials, markers, leftover records, legacy
+    /// tombstones); a purge removes the live credentials, markers and legacy tombstones but KEEPS
+    /// the leftover records (they stand for databases that still exist).
+    #[tokio::test]
+    async fn creation_refuses_leftovers_and_purge_keeps_leftover_records() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        for key in [
+            "managed-sql-cred/acme/pg/x",
+            "managed-sql-owned/acme/pg/x",
+            "managed-sql-orphan/acme/0123/db__deleted_1",
+            "tenant-tombstone/acme/db__deleted_0",
+        ] {
+            kv.put(key, b"v".to_vec()).await.unwrap();
+            let err = store
+                .put_project(&project_named("acme", 1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeployError::Conflict(m) if m.contains(key)),
+                "{key}: {err}"
+            );
+            assert!(
+                kv.get(&crate::project::pointer_key("acme"))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "nothing created"
+            );
+            kv.delete(key).await.unwrap();
+        }
+        // A sibling name's state is not a leftover of `acme`.
+        kv.put("managed-sql-cred/acme2/pg/x", b"v".to_vec())
+            .await
+            .unwrap();
+        store.put_project(&project_named("acme", 1)).await.unwrap();
+
+        // Purge: live state + legacy tombstone go, the bound leftover record stays.
+        for key in [
+            "managed-sql-cred/acme/pg/x",
+            "managed-sql-owned/acme/pg/x",
+            "tenant-tombstone/acme/db__deleted_0",
+            "managed-sql-orphan/acme/0123/db__deleted_1",
+        ] {
+            kv.put(key, b"v".to_vec()).await.unwrap();
+        }
+        store.purge_project("acme").await.unwrap();
+        assert!(
+            kv.list_prefix("managed-sql-cred/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("managed-sql-owned/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("tenant-tombstone/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.get(&crate::project::incarnation_key("acme"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            kv.list_prefix("managed-sql-orphan/acme/").await.unwrap(),
+            vec!["managed-sql-orphan/acme/0123/db__deleted_1".to_string()]
+        );
+        assert!(
+            kv.get("managed-sql-cred/acme2/pg/x")
+                .await
+                .unwrap()
+                .is_some(),
+            "a sibling name is untouched"
         );
     }
 
@@ -9250,19 +9743,18 @@ mod tests {
             .await
             .unwrap();
 
-        // Prune: refused, nothing deleted.
-        let err = store
-            .collect_garbage(true)
-            .await
-            .expect_err("prune refused");
-        let msg = err.to_string();
+        // An unreferenced blob — garbage either way.
+        let junk = sha256_hex(b"junk");
+        store.put_blob(&junk, once_bytes(b"junk")).await.unwrap();
+
+        // Prune (round 3, MEDIUM-1): the held records are JSON, so everything they could reference
+        // is KEPT and the prune RUNS — one unreadable record no longer stops it for everything else.
+        let report = store.collect_garbage(true).await.expect("prune runs");
         assert!(
-            matches!(err, DeployError::UndecodableRecords { .. }),
-            "{msg}"
-        );
-        assert!(
-            msg.contains(&fkey) && msg.contains(&mkey),
-            "names both keys: {msg}"
+            report.undecodable_records.contains(&fkey)
+                && report.undecodable_records.contains(&mkey),
+            "{:?}",
+            report.undecodable_records
         );
         assert!(
             store.has_blob(&component).await.unwrap(),
@@ -9270,14 +9762,46 @@ mod tests {
         );
         assert!(store.has_blob(&page).await.unwrap(), "live site file kept");
         assert!(kv.get(&mkey).await.unwrap().is_some(), "live manifest kept");
-        // Dry run: lists them.
-        let report = store.collect_garbage(false).await.unwrap();
         assert!(
-            report.undecodable_records.contains(&fkey)
-                && report.undecodable_records.contains(&mkey),
-            "{:?}",
-            report.undecodable_records
+            !store.has_blob(&junk).await.unwrap(),
+            "real garbage reclaimed"
         );
+
+        // A held record that is not even JSON: nothing it references can be read, so the prune
+        // REFUSES (nothing deleted) — until an operator acknowledges it.
+        let junk2 = sha256_hex(b"junk2");
+        store.put_blob(&junk2, once_bytes(b"junk2")).await.unwrap();
+        let opaque = crate::function::keys::meta("default", "opaque");
+        kv.put(&opaque, b"\xff\x00 not json".to_vec())
+            .await
+            .unwrap();
+        let err = store
+            .collect_garbage(true)
+            .await
+            .expect_err("prune refused on an opaque record");
+        assert!(
+            matches!(&err, DeployError::UndecodableRecords { keys, .. } if keys == &vec![opaque.clone()]),
+            "{err}"
+        );
+        assert!(store.has_blob(&junk2).await.unwrap(), "nothing deleted");
+        store
+            .acknowledge_undecodable(&opaque, "planted by a restore; dealt with")
+            .await
+            .unwrap();
+        store
+            .collect_garbage(true)
+            .await
+            .expect("an acknowledged record no longer holds the prune");
+        assert!(!store.has_blob(&junk2).await.unwrap());
+        assert!(store.has_blob(&component).await.unwrap(), "still kept");
+        // An acknowledgement only ever applies to a record that does not decode.
+        assert!(matches!(
+            store
+                .acknowledge_undecodable(&mkey.replace(&id, "missing"), "")
+                .await,
+            Err(DeployError::NotFound(_))
+        ));
+        kv.delete(&opaque).await.unwrap();
         // The authoritative referenced set errors too.
         assert!(store.referenced_blobs(&GcOptions::default()).await.is_err());
 

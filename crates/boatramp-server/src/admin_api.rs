@@ -4297,7 +4297,9 @@ fn resumable_error_response(e: boatramp_core::project_export::ProjectExportError
         )
             .into_response(),
         E::Commingle(m) => (StatusCode::CONFLICT, format!("{m}\n")).into_response(),
+        E::Refused(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
         E::Other(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
+        _ => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
     }
 }
 
@@ -4674,6 +4676,12 @@ pub(super) async fn project_import(
         Err(boatramp_core::project_export::ProjectExportError::Unavailable(m)) => {
             (StatusCode::NOT_IMPLEMENTED, format!("{m}\n")).into_response()
         }
+        // The bundle's own content was refused (LOW-3): the caller's input, a 4xx.
+        Err(boatramp_core::project_export::ProjectExportError::Refused(m)) => (
+            StatusCode::BAD_REQUEST,
+            format!("project import refused: {m}\n"),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("project import failed: {e}\n"),
@@ -6055,6 +6063,189 @@ pub(super) async fn compute_reap(
     }
 }
 
+/// Defense-in-depth for the managed-database leftover verbs: re-derive the right the
+/// authoritative table requires and assert it is node-global `System·Admin` (the leftovers of
+/// EVERY project are listed and destroyed here).
+fn assert_db_leftovers_is_system_admin(method: &str, path: &str) -> Option<Response> {
+    use boatramp_core::authz::{Action, Resource, Right};
+    match Right::required(method, path) {
+        Some(right)
+            if right.resource == Resource::System
+                && right.target.is_none()
+                && right.action == Action::Admin =>
+        {
+            None
+        }
+        _ => Some(
+            (
+                StatusCode::FORBIDDEN,
+                "managed-database leftovers require System·Admin\n",
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// `GET /api/compute/maintenance/db-leftovers` — every managed-database leftover on the node
+/// (soft-deleted databases, failed teardowns, undecodable records), each with the project and
+/// incarnation that left it. Read-only; never returns a credential.
+pub(super) async fn db_leftovers_list(
+    Extension(cap): Extension<Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>>,
+) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("GET", "/api/compute/maintenance/db-leftovers")
+    {
+        return forbidden;
+    }
+    let Some(cap) = cap else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "managed-database leftovers are not available on this node (no [secrets] envelope)\n",
+        )
+            .into_response();
+    };
+    match cap.list().await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("list leftovers: {e}\n")).into_response(),
+    }
+}
+
+/// Body of `POST /api/compute/maintenance/db-leftovers/{action}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DbLeftoverActionBody {
+    /// The leftover's key, as `db-leftovers` lists it.
+    key: String,
+}
+
+/// `POST /api/compute/maintenance/db-leftovers/{reap|recover|forget}` — act on ONE leftover:
+/// `reap` destroys it now (IRREVERSIBLE), `recover` restores a soft-deleted database into the
+/// incarnation that deleted it (refused for any other), `forget` drops the record only.
+/// System·Admin, audited by the node.
+pub(super) async fn db_leftover_action(
+    Extension(cap): Extension<Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>>,
+    Path(action): Path<String>,
+    Json(body): Json<DbLeftoverActionBody>,
+) -> Response {
+    let path = format!("/api/compute/maintenance/db-leftovers/{action}");
+    if let Some(forbidden) = assert_db_leftovers_is_system_admin("POST", &path) {
+        return forbidden;
+    }
+    let Some(cap) = cap else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "managed-database leftovers are not available on this node (no [secrets] envelope)\n",
+        )
+            .into_response();
+    };
+    let result = match action.as_str() {
+        "reap" => cap.reap(&body.key).await,
+        "recover" => cap.recover(&body.key).await,
+        "forget" => cap.forget(&body.key).await,
+        other => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("unknown leftover action {other:?} (want reap / recover / forget)\n"),
+            )
+                .into_response();
+        }
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e.contains("not a leftover key") || e.starts_with("no leftover") => {
+            (StatusCode::NOT_FOUND, format!("{e}\n")).into_response()
+        }
+        Err(e) if e.contains("can never take it over") || e.contains("not a recoverable") => {
+            (StatusCode::CONFLICT, format!("{e}\n")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("{action}: {e}\n")).into_response(),
+    }
+}
+
+/// Body of `POST /api/compute/maintenance/undecodable-acks{,/withdraw}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UndecodableAckBody {
+    /// The undecodable record's key (as a held-record alert, a refused prune or force-delete
+    /// names it).
+    key: String,
+    /// Why it is acknowledged (kept with the acknowledgement; audited).
+    #[serde(default)]
+    note: String,
+}
+
+/// `GET /api/compute/maintenance/undecodable-acks` — every operator acknowledgement of an
+/// undecodable record (System·Admin).
+pub(super) async fn undecodable_acks_list(State(deploy): State<DeployStore>) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("GET", "/api/compute/maintenance/undecodable-acks")
+    {
+        return forbidden;
+    }
+    match deploy.list_undecodable_acks().await {
+        Ok(acks) => Json(acks).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `POST /api/compute/maintenance/undecodable-acks` — ACKNOWLEDGE an undecodable record so the
+/// blob prune, the volume / orphan-replica reaper and a project force-delete stop holding it (the
+/// operator has dealt with it — e.g. a record planted by a restore). Refused for a record that
+/// decodes. System·Admin, audited.
+pub(super) async fn undecodable_ack(
+    State(deploy): State<DeployStore>,
+    Json(body): Json<UndecodableAckBody>,
+) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("POST", "/api/compute/maintenance/undecodable-acks")
+    {
+        return forbidden;
+    }
+    match deploy.acknowledge_undecodable(&body.key, &body.note).await {
+        Ok(()) => {
+            tracing::warn!(
+                target: "boatramp::audit",
+                key = %body.key,
+                note = %body.note,
+                "operator acknowledged an undecodable record (no longer held by prune / reaper / \
+                 force-delete)"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `POST /api/compute/maintenance/undecodable-acks/withdraw` — withdraw an acknowledgement
+/// (System·Admin, audited). `404` if there was none.
+pub(super) async fn undecodable_ack_withdraw(
+    State(deploy): State<DeployStore>,
+    Json(body): Json<UndecodableAckBody>,
+) -> Response {
+    if let Some(forbidden) = assert_db_leftovers_is_system_admin(
+        "POST",
+        "/api/compute/maintenance/undecodable-acks/withdraw",
+    ) {
+        return forbidden;
+    }
+    match deploy.unacknowledge_undecodable(&body.key).await {
+        Ok(true) => {
+            tracing::warn!(
+                target: "boatramp::audit",
+                key = %body.key,
+                "operator withdrew an undecodable-record acknowledgement"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            format!("no acknowledgement for {:?}\n", body.key),
+        )
+            .into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
 /// Attempt a TCP connect to `host:port` with a short timeout — an active reachability
 /// probe. `ToSocketAddrs` resolves both a literal IP (the co-located container case)
 /// and a hostname; a resolve/connect failure or timeout ⇒ `false`.
@@ -6823,11 +7014,28 @@ pub(super) async fn kv_stratum_write(
     // (re)granted by a dest-side System·Admin activation. `current/`/`history/` still carry.
     let neutralized = boatramp_core::project_export::strip_system_principal_markers(&mut entries);
 
+    // MEDIUM-1 (round 3): the SAME vet as `project import` — security / node-runtime state is
+    // dropped (reported as skipped, never written), and a record that does not decode as this
+    // version's type refuses the whole slice (a 400: the caller's input).
+    let vetted = match boatramp_core::project_export::vet_imported_kv(&mut entries, pr) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
+    };
+
     // Coherence: drop any entry under an engine-supplied exclude prefix (uncarried-site dependants),
     // and — for the HISTORY piece — any per-site pointer whose site has no config body on the dest
     // (the `current/`/`history/` → `siteconfig/<hash>` dependency, PLAN rule 3). Skipped, reported,
     // never written; the dest's prior state for the entry stays intact.
-    let mut skipped: Vec<KvStratumSkip> = Vec::new();
+    let mut skipped: Vec<KvStratumSkip> = vetted
+        .stripped
+        .into_iter()
+        .map(|key| KvStratumSkip {
+            key,
+            reason: "security / node-runtime state — never carried (re-provisioned, re-earned or \
+                     re-derived on the destination)"
+                .to_string(),
+        })
+        .collect();
     let mut ops: Vec<WriteOp> = Vec::with_capacity(entries.len());
     for e in entries {
         // Engine coherence excludes (uncarried-site dependants): drop + report.
@@ -7083,10 +7291,20 @@ mod tests {
                 .map(String::as_str),
             Some("t2")
         );
-        // Replace semantics: a host the body omits loses its binding.
+        // LOW-2 (round 3): the record is readable again, so the wholesale replace is REFUSED (409,
+        // telling the client to use a normal write) — it would silently drop the bindings the body
+        // omits — and the stored map is untouched.
         let resp = put(true, SiteConfig::default()).await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(
+            String::from_utf8_lossy(&body).contains("normal config write"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
             deploy
                 .get_site_config(project, "web")
                 .await
@@ -7094,7 +7312,15 @@ mod tests {
                 .unwrap()
                 .domains
                 .contexts
-                .is_empty()
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t2"),
+            "the readable map was not replaced"
+        );
+        // A normal write merges as usual.
+        assert_eq!(
+            put(false, SiteConfig::default()).await.status(),
+            StatusCode::NO_CONTENT
         );
     }
 

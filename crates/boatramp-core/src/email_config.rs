@@ -544,6 +544,12 @@ impl EmailProfileStore {
         })
     }
 
+    /// Whether raw bytes are a well-formed stored email-profile record (the import decode-
+    /// validator's check; the sealed password is verified by unsealing, which the reader does).
+    pub(crate) fn is_valid_record(bytes: &[u8]) -> bool {
+        serde_json::from_slice::<EmailRecord>(bytes).is_ok()
+    }
+
     async fn load_record(&self, key: &str) -> Result<Option<EmailRecord>, EmailProfileError> {
         match self
             .kv

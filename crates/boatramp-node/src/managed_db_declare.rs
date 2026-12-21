@@ -327,8 +327,33 @@ impl NodeManagedDbDeclare {
             .map_err(|e| DeclareError::Other(e.to_string()))?;
         let creds =
             crate::managed_sql::ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone());
+        // OWNERSHIP: a named user is a role on THIS tenant's database — refuse to create, re-password
+        // or drop one on a database this project incarnation did not provision (an earlier project
+        // of the same name left it behind).
+        if let Some((cred_project, cred_workload)) =
+            crate::tenant_sql::primary_credential(&binding, project, "")
+        {
+            use crate::managed_sql::CredState;
+            match creds
+                .state(&cred_project, &cred_workload)
+                .await
+                .map_err(DeclareError::Other)?
+            {
+                CredState::Owned { .. } | CredState::LegacyUnbound => {}
+                CredState::Absent => {
+                    return Err(DeclareError::Other(format!(
+                        "database {database:?} is not provisioned for this project yet"
+                    )));
+                }
+                CredState::Foreign(why) => {
+                    return Err(DeclareError::Other(format!(
+                        "database {database:?} is not this project's: {why}"
+                    )));
+                }
+            }
+        }
         let superuser_pw = creds
-            .password(&target.cred_project, &target.cred_workload)
+            .read(&target.cred_project, &target.cred_workload)
             .await
             .map_err(DeclareError::Other)?;
         let compute = binding
@@ -660,7 +685,7 @@ impl ManagedDbDeclare for NodeManagedDbDeclare {
                 .await
                 .map_err(DeclareError::Other)?;
             let pw = creds
-                .password(project, &role_key)
+                .mint(project, &role_key, true)
                 .await
                 .map_err(DeclareError::Other)?;
             let surfaced = (!was_sealed).then(|| pw.clone());

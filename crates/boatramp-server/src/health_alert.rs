@@ -330,6 +330,38 @@ pub(crate) fn data_used_pct(_dir: &std::path::Path) -> Option<f64> {
     None
 }
 
+/// One firing condition per source that currently holds undecodable records (see
+/// [`boatramp_core::health_alert::held_records`]). The message names up to five keys — the
+/// operator's own control-plane keys, never a value.
+pub(crate) fn held_records_firing(
+    held: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<FiringCondition> {
+    held.iter()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(source, keys)| {
+            let shown: Vec<&str> = keys.iter().take(5).map(String::as_str).collect();
+            FiringCondition {
+                signal: signal::UNDECODABLE_RECORDS,
+                subject: source.clone(),
+                severity: AlertSeverity::Warning,
+                current_value: keys.len() as f64,
+                threshold: 0.0,
+                message: format!(
+                    "{} stored record(s) this node cannot decode are held (kept, not acted on): \
+                     {}{}",
+                    keys.len(),
+                    shown.join(", "),
+                    if keys.len() > shown.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                ),
+            }
+        })
+        .collect()
+}
+
 /// The disk firing condition, if `/data` is over a threshold. Critical wins over warn.
 pub(crate) fn disk_firing(cfg: &AlertsConfig, used_pct: f64) -> Option<FiringCondition> {
     if !cfg.disk.enabled() {
@@ -683,6 +715,12 @@ async fn run_pass(
         }
     }
 
+    // Signal 4: stored records this node is HOLDING because it cannot decode them (always on —
+    // a held record means part of the control plane is not being acted on).
+    firing.extend(held_records_firing(
+        &boatramp_core::health_alert::held_records::snapshot(),
+    ));
+
     let events = state.reconcile(&firing, now, &deps.node_label);
     let emitted = events.len();
     for event in &events {
@@ -767,6 +805,23 @@ pub fn spawn_health_alert_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_records_fire_per_source_and_clear_when_empty() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        held.insert(
+            "compute-reconcile".into(),
+            BTreeSet::from(["project/acme/compute/web".to_string()]),
+        );
+        held.insert("volume-reaper".into(), BTreeSet::new());
+        let f = held_records_firing(&held);
+        assert_eq!(f.len(), 1, "only a non-empty source fires");
+        assert_eq!(f[0].signal, signal::UNDECODABLE_RECORDS);
+        assert_eq!(f[0].subject, "compute-reconcile");
+        assert!(f[0].message.contains("project/acme/compute/web"));
+        assert!(held_records_firing(&BTreeMap::new()).is_empty());
+    }
 
     /// One workload record this build cannot decode keeps the desired set intact (it used to
     /// empty it for EVERY workload) and stays in it as held, so its replicas are not orphans.

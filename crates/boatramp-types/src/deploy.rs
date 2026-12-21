@@ -103,9 +103,11 @@ pub struct GcReport {
     /// Bytes reclaimed (or reclaimable) from removed blobs.
     pub bytes_reclaimed: u64,
     /// Live / in-grace manifests, retained histories and stored functions this build cannot
-    /// decode (e.g. written by a newer version). A PRUNE refuses to run while any exist (what
-    /// they reference is unknown, so nothing may be judged garbage); a dry run lists them here
-    /// and its removable counts are then an over-estimate.
+    /// decode (e.g. written by a newer version). Each is HELD: a prune keeps everything it could
+    /// reference — every string a JSON-readable record holds is treated as a live deployment id /
+    /// blob hash — so one project's unreadable record never stops the prune for the others. A
+    /// prune refuses (nothing deleted) only while one is not JSON at all and has not been
+    /// acknowledged by an operator (`ack-undecodable`), since nothing it references can be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undecodable_records: Vec<String>,
 }

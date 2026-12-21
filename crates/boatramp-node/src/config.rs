@@ -330,7 +330,7 @@ impl ProjectConfig {
     /// cron schedules, imports) regardless of format so a bad config fails fast.
     pub fn parse_with_format(text: &str, fmt: ConfigFormat) -> Result<Self, ConfigError> {
         let config: Self = match fmt {
-            ConfigFormat::Ron => ron_options().from_str(text)?,
+            ConfigFormat::Ron => boatramp_core::tenancy::ron_from_str(&ron_options(), text)?,
             ConfigFormat::Json => serde_json::from_str(text)?,
         };
         config.routing.compile_check()?;

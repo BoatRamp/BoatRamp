@@ -889,7 +889,7 @@ async fn operator_sql_targets_the_tenant_not_default() {
     // back proves the operator path would unseal the TENANT's credential.
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let tenant_pw = creds
-        .password("acme", &acme_wl)
+        .mint("acme", &acme_wl, true)
         .await
         .expect("tenant credential exists");
     assert!(

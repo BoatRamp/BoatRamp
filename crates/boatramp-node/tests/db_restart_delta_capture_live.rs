@@ -460,7 +460,7 @@ async fn launch_and_publish(
     // the production server-init key — so both a fresh `initdb` and a relaunch present
     // the SAME credential.
     let tenant_pw = creds
-        .password(PROJECT, workload_name)
+        .mint(PROJECT, workload_name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     // `lower()` sets BOTH `database` and `user` to the declared binding's own `name`

@@ -180,15 +180,31 @@ pub(super) async fn delete_project(
         return force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
     }
 
-    // The failsafe path — unchanged: delete only an empty project.
+    // The failsafe path: delete only an empty project. The incarnation is read BEFORE the delete
+    // removes it, so whatever the deprovision leaves behind stays bound to THIS project.
+    let incarnation = match deploy.project_incarnation(&proj).await {
+        Ok(i) => i,
+        Err(err) => return deploy_error_response(err),
+    };
     match deploy.delete_project(&proj).await {
         Ok(true) => {
             // The project is gone from the store. Best-effort: drop its managed
             // databases + roles + sealed credentials (the tenant's, nothing else).
             // A failure is logged inside the deprovisioner and never affects this
-            // response — an orphaned DB is a lesser evil than a failed delete.
+            // response — what it could not drop is recorded against this incarnation.
             if let Some(deprovisioner) = deprovisioner {
-                deprovisioner.deprovision_project(&proj).await;
+                deprovisioner.deprovision_project(&proj, &incarnation).await;
+            }
+            // Whatever live managed-database state is still under the name is bound to the
+            // deleted incarnation: drop it, so it neither lingers nor blocks a later project of
+            // the same name (leftover records for databases that still exist are kept).
+            if let Err(err) = deploy.purge_managed_sql_live_state(&proj).await {
+                tracing::error!(
+                    project = %proj,
+                    error = %err,
+                    "project delete: could not purge the deleted project's managed-database \
+                     credentials (they stay bound to the deleted incarnation, unusable)"
+                );
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -232,10 +248,26 @@ async fn force_delete_project(
     // database cannot be deprovisioned, or a workload whose volumes are unknown) REFUSES the whole
     // cascade before anything is touched: purging such a declaration would orphan its database,
     // roles and data. The keys are the operator's own project's, so they are named.
-    if !plan.undecodable_records.is_empty() {
+    // An operator ACKNOWLEDGEMENT (`compute ack-undecodable <key>`, System·Admin, audited) lets the
+    // cascade proceed past that one record: it is purged with the project, and whatever it stood
+    // for is the operator's to clear.
+    let mut blocking = Vec::new();
+    for key in &plan.undecodable_records {
+        match deploy.undecodable_acknowledged(key).await {
+            Ok(true) => tracing::warn!(
+                target: "boatramp::audit",
+                project = %proj,
+                key = %key,
+                "project force-delete proceeds past an ACKNOWLEDGED undecodable record"
+            ),
+            Ok(false) => blocking.push(key.clone()),
+            Err(err) => return deploy_error_response(err),
+        }
+    }
+    if !blocking.is_empty() {
         tracing::warn!(
             project = %proj,
-            keys = ?plan.undecodable_records,
+            keys = ?blocking,
             "project force-delete refused: records this build cannot decode"
         );
         return (
@@ -243,9 +275,10 @@ async fn force_delete_project(
             format!(
                 "project `{proj}` cannot be force-deleted by this server version: {} stored \
                  record(s) cannot be decoded (written by a newer version?), so their databases / \
-                 volumes cannot be torn down: {}\n",
-                plan.undecodable_records.len(),
-                plan.undecodable_records.join(", ")
+                 volumes cannot be torn down: {}. Clear what they stand for by hand, then \
+                 acknowledge each (`boatramp compute ack-undecodable <key>`) to proceed.\n",
+                blocking.len(),
+                blocking.join(", ")
             ),
         )
             .into_response();
@@ -254,10 +287,14 @@ async fn force_delete_project(
     let pref = ProjectRef::new(proj);
 
     // 2. Deprovision managed DBs/roles/creds FIRST (best-effort, logged; a failure
-    //    must not abort the cascade — an orphaned DB is a lesser evil than a
-    //    half-deleted project).
+    //    must not abort the cascade — what could not be dropped is recorded against this
+    //    project's incarnation, so a later project of the same name can never adopt it).
     if let Some(deprovisioner) = &deprovisioner {
-        deprovisioner.deprovision_project(proj).await;
+        let incarnation = match deploy.project_incarnation(proj).await {
+            Ok(i) => i,
+            Err(err) => return deploy_error_response(err),
+        };
+        deprovisioner.deprovision_project(proj, &incarnation).await;
     }
 
     // 3. Compute workloads.
@@ -406,7 +443,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl TenantDeprovisioner for RecordingDeprovisioner {
-        async fn deprovision_project(&self, project: &str) {
+        async fn deprovision_project(&self, project: &str, _incarnation: &str) {
             self.projects.lock().unwrap().push(project.to_string());
         }
         async fn deprovision_site(&self, _project: &str, _site: &str) {}
@@ -754,6 +791,88 @@ mod tests {
         // The cascade asked the snapshot store to purge exactly this project's parked snapshots.
         assert_eq!(*snaps.swept.lock().unwrap(), vec!["acme".to_string()]);
         assert!(deploy.get_project("acme").await.unwrap().is_none());
+    }
+
+    /// HIGH-1 (round 3), end to end through the API: deleting a project passes its incarnation to
+    /// the deprovisioner (read BEFORE the record goes); a plain delete then drops the live
+    /// managed-database state left under the name; and re-creating the name is REFUSED (409) while
+    /// a leftover record from the earlier project exists — the new project gets a fresh incarnation
+    /// once it is gone.
+    #[tokio::test]
+    async fn a_deleted_projects_leftovers_block_recreation_and_are_bound_to_its_incarnation() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<(String, String)>>);
+        #[async_trait::async_trait]
+        impl TenantDeprovisioner for Seen {
+            async fn deprovision_project(&self, project: &str, incarnation: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((project.to_string(), incarnation.to_string()));
+            }
+            async fn deprovision_site(&self, _project: &str, _site: &str) {}
+        }
+        let deploy = deploy();
+        let create = |name: &str| {
+            create_project(
+                State(deploy.clone()),
+                Json(CreateProjectRequest {
+                    name: name.to_string(),
+                    display: String::new(),
+                    description: String::new(),
+                    region: None,
+                }),
+            )
+        };
+        assert_eq!(create("acme").await.status(), StatusCode::CREATED);
+        let first = deploy.project_incarnation("acme").await.unwrap();
+        let kv = deploy.kv();
+        kv.put("managed-sql-cred/acme/pg/x", b"live".to_vec())
+            .await
+            .unwrap();
+        kv.put("managed-sql-orphan/acme/i/db__deleted_1", b"{}".to_vec())
+            .await
+            .unwrap();
+
+        let seen = Arc::new(Seen::default());
+        let resp = delete_project(
+            State(deploy.clone()),
+            Extension(Some(seen.clone() as Arc<dyn TenantDeprovisioner>)),
+            Extension(None),
+            Extension(None),
+            Path("acme".to_string()),
+            Query(DeleteProjectQuery::default()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            vec![("acme".to_string(), first.clone())],
+            "the deprovisioner is handed the DELETED project's incarnation"
+        );
+        assert!(
+            kv.get("managed-sql-cred/acme/pg/x")
+                .await
+                .unwrap()
+                .is_none(),
+            "live credentials under the name are dropped with the project"
+        );
+
+        let resp = create("acme").await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("managed-sql-orphan/acme/"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        kv.delete("managed-sql-orphan/acme/i/db__deleted_1")
+            .await
+            .unwrap();
+        assert_eq!(create("acme").await.status(), StatusCode::CREATED);
+        assert_ne!(deploy.project_incarnation("acme").await.unwrap(), first);
     }
 
     #[tokio::test]

@@ -234,7 +234,7 @@ async fn rls_session_guard_holds_live_postgres() {
     // reconcile injects `POSTGRES_*` from the sealed credential), so provisioning as the
     // superuser later authenticates.
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, COMPUTE)
+        .mint(DEFAULT_PROJECT, COMPUTE, true)
         .await
         .expect("seal superuser credential");
 

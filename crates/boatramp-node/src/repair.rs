@@ -267,6 +267,35 @@ pub async fn repair_tenant(
         "repair: classified backend model"
     );
 
+    // OWNERSHIP: repair re-passwords roles, re-owns databases and creates missing roles on the
+    // tenant's DERIVED names — on objects an earlier project of the same name left behind, that
+    // would hand this project its data. So a managed tenant is repaired only when this project's
+    // incarnation owns its credential (or it is an adoptable pre-incarnation one).
+    if matches!(
+        model,
+        RepairModel::SharedPostgres | RepairModel::DedicatedPostgres | RepairModel::Mysql
+    ) && let Some((cred_project, cred_workload)) =
+        crate::tenant_sql::primary_credential(binding, project, "")
+    {
+        use crate::managed_sql::CredState;
+        let refusal = match creds.state(&cred_project, &cred_workload).await {
+            Ok(CredState::Owned { .. } | CredState::LegacyUnbound) => None,
+            Ok(CredState::Absent) => Some(format!(
+                "this project has not provisioned this database (no credential {cred_workload}); \
+                 provision it first — repair never adopts a database it did not create"
+            )),
+            Ok(CredState::Foreign(why)) => Some(format!(
+                "refusing to repair a database this project does not own: {why}"
+            )),
+            Err(e) => Some(format!("could not establish ownership: {e}")),
+        };
+        if let Some(why) = refusal {
+            let mut report = base_report(binding, project, &backend_class, mode);
+            report.checks.push(error_check("ownership", why));
+            return Ok(report);
+        }
+    }
+
     match model {
         RepairModel::SharedPostgres => {
             repair_shared_postgres(deploy, creds, binding, db_binding_name, project, mode).await
@@ -1112,7 +1141,7 @@ async fn check_owner_role_exists(
             // Seal the owner credential FIRST (create-if-absent + seal), so the CREATE ROLE's
             // password matches what the migrate path will later connect with.
             let owner_cred_workload = owner_credential_workload_key(&d.compute, &d.ident);
-            let owner_pw = match creds.password(&d.project, &owner_cred_workload).await {
+            let owner_pw = match creds.mint(&d.project, &owner_cred_workload, true).await {
                 Ok(pw) => pw,
                 Err(e) => {
                     report.checks.push(error_check(
@@ -2046,7 +2075,7 @@ async fn check_owner_credential_sealed(
         RepairMode::Apply => {
             // Note: if check 1 already sealed it (owner-role-exists apply path), this reads sealed
             // and reports `ok` — the two are idempotent by the same key.
-            match creds.password(&d.project, &owner_cred_workload).await {
+            match creds.mint(&d.project, &owner_cred_workload, true).await {
                 Ok(_) => report.checks.push(RepairCheck {
                     check: "owner-credential-sealed".to_string(),
                     status: RepairStatus::Repaired,
@@ -2194,7 +2223,7 @@ async fn probe_role_can_connect(
         },
         // Apply: the credential is sealed (this run sealed it, or provisioning did). `password()`
         // is a no-op read when present; sealing on an apply is the reconcile, not a dry-run leak.
-        RepairMode::Apply => match creds.password(cred_project, cred_workload).await {
+        RepairMode::Apply => match creds.read(cred_project, cred_workload).await {
             Ok(pw) => pw,
             Err(_) => return ConnectProbe::Refused,
         },
@@ -2365,7 +2394,7 @@ async fn resolve_diagnostic_password(
             Err(e) => Err(BackendBuildError::Other(e)),
         },
         RepairMode::Apply => creds
-            .password(cred_project, cred_workload)
+            .read(cred_project, cred_workload)
             .await
             .map_err(BackendBuildError::Other),
     }
@@ -2537,7 +2566,7 @@ async fn check_credential_sealed(
                 .to_string(),
             ddl: None,
         }),
-        RepairMode::Apply => match creds.password(cred_project, cred_workload).await {
+        RepairMode::Apply => match creds.mint(cred_project, cred_workload, true).await {
             Ok(_) => report.checks.push(RepairCheck {
                 check: check.to_string(),
                 status: RepairStatus::Repaired,

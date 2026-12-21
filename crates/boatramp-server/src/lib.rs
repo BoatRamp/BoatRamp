@@ -63,10 +63,10 @@ pub(crate) use admin_api::{
     compute_dev_bind_blob, compute_dev_bind_messaging, compute_dns, compute_dns_resolve,
     compute_exec, compute_ipam, compute_netdiag, compute_reap, compute_reconcile, compute_restart,
     compute_set_health, compute_status, create_deployment, current_deployment, database_status,
-    declare_database, delete_compute, delete_compute_volume, delete_operator_registry_auth,
-    delete_project_backend_policy, delete_project_log_redaction, delete_project_tenancy,
-    delete_site, drop_database, drop_user, ensure_database, ensure_user, get_compute,
-    get_daemon_config, get_database, get_deployment, get_project_backend_policy,
+    db_leftover_action, db_leftovers_list, declare_database, delete_compute, delete_compute_volume,
+    delete_operator_registry_auth, delete_project_backend_policy, delete_project_log_redaction,
+    delete_project_tenancy, delete_site, drop_database, drop_user, ensure_database, ensure_user,
+    get_compute, get_daemon_config, get_database, get_deployment, get_project_backend_policy,
     get_project_log_redaction, get_project_tenancy, get_site_config, invalidate_cache,
     kv_stratum_read, kv_stratum_write, list_aliases, list_compute, list_compute_volumes,
     list_databases, list_deployments, list_operator_registry_auth, list_sites, migrate_apply,
@@ -75,7 +75,8 @@ pub(crate) use admin_api::{
     put_daemon_config, put_project_tenancy, put_site_config, remove_alias, repair_apply,
     repair_dry_run, restart_database, rollback_daemon_config, scrub_blobs, set_alias,
     set_operator_registry_auth, set_project_backend_policy, set_project_log_redaction, sql_exec,
-    sql_move, sql_ping, sql_query, sql_status,
+    sql_move, sql_ping, sql_query, sql_status, undecodable_ack, undecodable_ack_withdraw,
+    undecodable_acks_list,
 };
 #[cfg(feature = "handlers")]
 pub(crate) use admin_api::{
@@ -3228,6 +3229,12 @@ pub struct ServerOptions {
     /// fail-closed (no desired workload + container gone) before any destroy. Wired by the
     /// node with the compute backends + store.
     pub compute_reaper: Option<Arc<dyn boatramp_core::compute::ComputeReaper>>,
+    /// The managed-database LEFTOVER verbs (list / reap / recover / forget the soft-deleted
+    /// databases and failed teardowns bound to the incarnation that left them). Backs
+    /// `/api/compute/maintenance/db-leftovers{,/reap,/recover,/forget}` (System·Admin,
+    /// `is_compute_maintenance_path`); `None` ⇒ `501`. Wired by the node when a secrets envelope
+    /// is present.
+    pub managed_db_leftovers: Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>,
     /// U14 cross-node scale-to-zero snapshot store. Used by the project force-delete cascade to
     /// sweep a purged tenant's parked snapshots (`csnap/<project>/`) — guest-RAM images that may
     /// hold secrets/PII — so they never orphan in Storage after the tenant is gone (`purge_project`

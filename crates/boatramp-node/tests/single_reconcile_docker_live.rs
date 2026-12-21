@@ -310,7 +310,7 @@ async fn drive(
         ));
     }
     let old_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the pre-drop credential: {e}"))?;
     eprintln!("assertion 2: resolver SELECT current_user = {user_before:?} (reachable)  OK");
@@ -365,7 +365,7 @@ async fn drive(
         .await
         .map_err(|e| format!("re-provision after drop: {e}"))?;
     let new_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the re-provisioned credential: {e}"))?;
     if new_pw == old_pw {
@@ -431,7 +431,7 @@ async fn launch_from_registered_spec(
         .ok_or_else(|| "the workload's active spec is missing".to_string())?;
 
     let tenant_pw = creds
-        .password(TENANT, workload_name)
+        .mint(TENANT, workload_name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     // Apply the SAME rootless privilege directive production's reconcile applies to a

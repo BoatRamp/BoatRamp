@@ -479,6 +479,14 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
     text: &str,
     options: &ron::Options,
 ) -> Result<T, StrictError<ron::error::SpannedError>> {
+    // A RON decode: a tenancy field inside applies the RON rules (see `de_opt_tenancy`).
+    boatramp_core::tenancy::decoding_ron(|| decode_ron_inner(text, options))
+}
+
+fn decode_ron_inner<T: DeserializeOwned>(
+    text: &str,
+    options: &ron::Options,
+) -> Result<T, StrictError<ron::error::SpannedError>> {
     // Duplicate keys first, on the raw text (the typed decode would keep the last one).
     if let Err(e) = options.from_str::<NoDup>(text) {
         return Err(StrictError::Other(e));

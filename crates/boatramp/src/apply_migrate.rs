@@ -44,7 +44,9 @@ pub fn peek_version(text: &str, fmt: crate::config::ConfigFormat) -> Result<Opti
         version: Option<u32>,
     }
     let peek: VersionPeek = match fmt {
-        crate::config::ConfigFormat::Ron => crate::config::ron_options().from_str(text)?,
+        crate::config::ConfigFormat::Ron => {
+            boatramp_core::tenancy::ron_from_str(&crate::config::ron_options(), text)?
+        }
         crate::config::ConfigFormat::Json => serde_json::from_str(text)?,
     };
     Ok(peek.version)
@@ -131,12 +133,13 @@ struct V1ApplyCompute {
 /// `pgvector/pgvector:pg16` image) draws a warning suggesting the new `databases:`
 /// block (added by Stage B; here we only warn — we do not require it).
 fn migrate_v1_to_v2(text: &str) -> Result<ApplyManifest> {
-    let v1: V1ApplyManifest = crate::config::ron_options()
-        .from_str(text)
-        .map_err(|source| Error::Migration {
-            from: 1,
-            reason: format!("this does not parse as a v1 manifest either: {source}"),
-        })?;
+    let v1: V1ApplyManifest =
+        boatramp_core::tenancy::ron_from_str(&crate::config::ron_options(), text).map_err(
+            |source| Error::Migration {
+                from: 1,
+                reason: format!("this does not parse as a v1 manifest either: {source}"),
+            },
+        )?;
 
     let mut compute = Vec::with_capacity(v1.compute.len());
     for c in v1.compute {

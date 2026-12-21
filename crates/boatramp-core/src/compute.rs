@@ -5451,6 +5451,11 @@ pub async fn reconcile_once(
     // GC keeps their slots, and they are left out of placement + preemption entirely.
     let mut held_states: Vec<ObservedInstance> = Vec::new();
     let mut held_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    // Every held record raises the node-health `undecodable_records` alert while it stays held.
+    crate::health_alert::held_records::report(
+        "compute-reconcile",
+        listing.held.iter().map(|h| h.key.clone()),
+    );
     for h in &listing.held {
         tracing::error!(
             project = %h.project,

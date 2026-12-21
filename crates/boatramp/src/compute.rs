@@ -498,6 +498,21 @@ enum ComputeCommand {
         #[arg(long)]
         grace_secs: Option<u64>,
     },
+    /// ACKNOWLEDGE a stored record this version cannot decode (named by a held-record alert, a
+    /// refused prune or a refused `project rm --force`), so the blob prune, the volume /
+    /// orphan-replica reaper and a project force-delete stop holding it — after you have dealt
+    /// with what it stands for (e.g. a record planted by a restore). Node-global System·Admin,
+    /// audited. With no key, list the acknowledgements; `--withdraw` takes one back.
+    AckUndecodable {
+        /// The record's key. Omit to list every acknowledgement.
+        key: Option<String>,
+        /// Why (kept with the acknowledgement).
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Withdraw the acknowledgement instead.
+        #[arg(long)]
+        withdraw: bool,
+    },
 }
 
 /// `boatramp compute policy …` — set / show / clear a project's operator backend policy
@@ -804,6 +819,10 @@ pub enum ComputeOutput {
     },
     /// `compute policy rm` — the project's backend policy was cleared.
     PolicyCleared { project: String },
+    /// `compute ack-undecodable` (no key) — every acknowledgement.
+    Acks { acks: Vec<serde_json::Value> },
+    /// `compute ack-undecodable <key> [--withdraw]` — done.
+    Acked { key: String, withdrawn: bool },
     /// `compute reap` — the orphan-reaper report (dry-run or executed).
     Reap {
         /// Whether this was a dry-run (report-only).
@@ -952,6 +971,34 @@ impl crate::output::Rendered for ComputeOutput {
                 writeln!(w, "cleared backend policy for project {project}")
             }
             Self::Reap { dry_run, entries } => write_reap(*dry_run, entries, w),
+            Self::Acks { acks } => {
+                if acks.is_empty() {
+                    return writeln!(w, "no acknowledged undecodable records");
+                }
+                for a in acks {
+                    writeln!(
+                        w,
+                        "{}  (at {}){}",
+                        a["key"].as_str().unwrap_or("?"),
+                        a["at"].as_u64().unwrap_or_default(),
+                        a["note"]
+                            .as_str()
+                            .map(|n| format!(" — {n}"))
+                            .unwrap_or_default()
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Acked { key, withdrawn } => {
+                if *withdrawn {
+                    writeln!(w, "acknowledgement withdrawn: {key}")
+                } else {
+                    writeln!(
+                        w,
+                        "acknowledged: {key} (prune / reaper / force-delete no longer hold it)"
+                    )
+                }
+            }
         }
     }
 }
@@ -1901,6 +1948,43 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             ComputeOutput::Reap {
                 dry_run: report["dry_run"].as_bool().unwrap_or(true),
                 entries: report["entries"].as_array().cloned().unwrap_or_default(),
+            }
+        }
+        ComputeCommand::AckUndecodable {
+            key,
+            note,
+            withdraw,
+        } => {
+            let base = format!("{server}/api/compute/maintenance/undecodable-acks");
+            let Some(key) = key else {
+                let resp = http.get(&base).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(Error::Server(format!("{status}: {}", text.trim())));
+                }
+                return Ok(ComputeOutput::Acks {
+                    acks: resp.json().await?,
+                });
+            };
+            let url = if withdraw {
+                format!("{base}/withdraw")
+            } else {
+                base
+            };
+            let resp = http
+                .post(url)
+                .json(&serde_json::json!({ "key": key, "note": note }))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(Error::Server(format!("{status}: {}", text.trim())));
+            }
+            ComputeOutput::Acked {
+                key,
+                withdrawn: withdraw,
             }
         }
     };

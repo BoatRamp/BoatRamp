@@ -163,6 +163,20 @@ impl ManagedDbDsnResolver {
         // The compute binding's tenant is `(project, site = workload)` — the SAME tenant a
         // handler for that workload would resolve (the shim passes `workload` as the site),
         // so a workload can never reach another tenant's database.
+        //
+        // PROVISION FIRST, then read: the DSN path never mints a credential. Provisioning is the
+        // one place a tenant's credential is minted, and it refuses a database / roles /
+        // credentials this project incarnation did not create (the adoption guard); the
+        // connection parts below then only READ the credential provisioning vouched for.
+        crate::tenant_sql::ensure_tenant_provisioned(
+            &self.deploy,
+            &self.kv,
+            &self.envelope,
+            &cfg,
+            project,
+            workload,
+        )
+        .await?;
         let mut runtime = resolver
             .connection_parts(project, workload, ConnRole::Runtime)
             .await
@@ -495,6 +509,77 @@ mod tests {
         ComputeBinding::new(BindingKind::Sql).with_name(name)
     }
 
+    /// HIGH-1 (round 3): the DSN path never MINTS a credential. It provisions the tenant first
+    /// through the guarded path (for a Single tenant: registers its dedicated server, mints its
+    /// credential with an ownership marker) and then only reads — and a credential an earlier
+    /// project of the same name left behind (no marker for this incarnation) yields NO DSN.
+    #[tokio::test]
+    async fn the_dsn_path_provisions_first_and_never_adopts_a_foreign_credential() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        for name in ["fresh", "reborn"] {
+            deploy
+                .put_project(&boatramp_core::project::Project {
+                    version: 1,
+                    name: name.into(),
+                    created_at: 1,
+                    meta: Default::default(),
+                    config: Default::default(),
+                    secrets_ref: None,
+                })
+                .await
+                .unwrap();
+        }
+        let resolver = ManagedDbDsnResolver::wrap(
+            None,
+            BTreeMap::from([("app".to_string(), pg_binding_cfg())]),
+            deploy.clone(),
+            kv.clone(),
+            envelope.clone(),
+            None,
+        );
+        let env = BTreeMap::new();
+        let creds = crate::managed_sql::ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+
+        // A fresh project: provisioned by the DSN resolve, then served.
+        let out = resolver
+            .resolve_with_env("fresh", "simertec", 0, &[sql_binding("app")], &env)
+            .await;
+        assert!(get(&out, "BOATRAMP_SQL_URL").is_some(), "{out:?}");
+        let wl = format!(
+            "pg-{}",
+            boatramp_storage::tenant_provision::sanitize_ident("fresh")
+        );
+        assert_eq!(
+            creds.state("fresh", &wl).await.unwrap(),
+            crate::managed_sql::CredState::Owned { provisioned: true },
+            "the credential was minted by PROVISIONING (marker written, provisioning complete)"
+        );
+
+        // A re-created name carrying an earlier incarnation's unmarked credential: refused.
+        let wl = format!(
+            "pg-{}",
+            boatramp_storage::tenant_provision::sanitize_ident("reborn")
+        );
+        kv.put(&format!("managed-sql-cred/reborn/{wl}"), b"dlo".to_vec())
+            .await
+            .unwrap();
+        let out = resolver
+            .resolve_with_env("reborn", "simertec", 0, &[sql_binding("app")], &env)
+            .await;
+        assert!(
+            get(&out, "BOATRAMP_SQL_URL").is_none(),
+            "a foreign credential must never yield a DSN: {out:?}"
+        );
+        assert!(
+            kv.get(&format!("managed-sql-owned/reborn/{wl}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     /// A Shared, project-scoped managed Postgres binding — the ONE shape phase 2's dynamic
     /// per-replica role applies to.
     fn shared_pg_binding_cfg() -> ExternalDatabaseConfig {
@@ -528,6 +613,22 @@ mod tests {
             None,
         );
         (resolver, kv, envelope)
+    }
+
+    /// Provision `acme`'s Shared tenant the way `provision_shared` leaves it (login + owner
+    /// credentials minted, provisioning complete) — no live server in a unit test, so the DDL half
+    /// is skipped and the DSN path's guarded provisioning finds it done.
+    async fn provision_acme_shared(kv: &Arc<dyn KvStore>, envelope: &Arc<dyn KeyEnvelope>) {
+        let creds = crate::managed_sql::ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        let ident = boatramp_storage::tenant_provision::sanitize_ident("acme");
+        creds
+            .mint("acme", &format!("pg/{ident}"), true)
+            .await
+            .unwrap();
+        creds
+            .mint("acme", &format!("pg/{ident}/owner"), true)
+            .await
+            .unwrap();
     }
 
     fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -671,6 +772,7 @@ mod tests {
     #[tokio::test]
     async fn dynamic_cred_rotates_the_runtime_dsn_identity() {
         let (resolver, kv, envelope) = shared_resolver();
+        provision_acme_shared(&kv, &envelope).await;
         // Before any mint: the runtime DSN carries the STATIC runtime identity.
         let before = resolver
             .resolve_with_env(

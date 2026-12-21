@@ -271,7 +271,7 @@ async fn superuser_backend(
     database: &str,
 ) -> Result<ComputeResolvedSqlBackend, String> {
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, &t.compute)
+        .superuser_password(&t.compute)
         .await
         .map_err(|e| format!("superuser credential ({}): {e}", t.compute))?;
     let resolver = Arc::new(DeployEndpointResolver::new_ungated(
@@ -322,9 +322,24 @@ pub async fn mint_dynamic_role(
     };
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
 
+    // The dynamic role operates AS the tenant's owner on the tenant's database, so the tenant must
+    // be provisioned — through the guarded path, which refuses a database / roles / credentials
+    // this project's incarnation did not create. Idempotent (a provisioned tenant is a no-op DDL
+    // re-run).
+    crate::tenant_sql::ensure_tenant_provisioned(
+        deploy,
+        kv,
+        envelope,
+        binding,
+        consumer_project,
+        "",
+    )
+    .await
+    .map_err(|e| format!("provision the tenant before minting {}: {e}", t.dyn_role))?;
+
     // Fresh (per launch cycle) ephemeral password, sealed under the per-replica key.
     let dyn_pw = creds
-        .password(&t.cred_project, &t.cred_workload)
+        .mint(&t.cred_project, &t.cred_workload, true)
         .await
         .map_err(|e| format!("dynamic credential ({}): {e}", t.dyn_role))?;
 
@@ -447,7 +462,7 @@ pub(crate) async fn seal_dynamic_credential_for_test(
     let t = resolve_target(binding, consumer_project, instance_id)?;
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let pw = creds
-        .password(&t.cred_project, &t.cred_workload)
+        .mint(&t.cred_project, &t.cred_workload, true)
         .await
         .expect("seal dynamic credential");
     Some(DynamicDbCredential {

@@ -1,5 +1,6 @@
-//! Soft-delete **tombstones** for the per-tenant managed-database feature
-//! (PLAN-per-tenant-db, safe deprovision).
+//! **Leftover records** for the per-tenant managed-database feature: soft-deleted
+//! databases (tombstones) and teardowns that failed, each bound to the project
+//! INCARNATION that left it.
 //!
 //! # Why a tombstone exists
 //!
@@ -12,55 +13,68 @@
 //! during which:
 //!
 //! - a [reaper](crate::tenant_sql::spawn_tenant_tombstone_reaper) hard-drops it once
-//!   `delete_after` has passed (freeing the aside name + role + sealed credential), and
+//!   `delete_after` has passed (freeing the aside name + roles + sealed credentials), and
 //! - an operator can [`recover`](crate::tenant_sql::recover_tenant) the tenant before
-//!   then (renaming the database back, re-enabling the role).
+//!   then (renaming the database back, re-enabling the role) — but only into the SAME
+//!   incarnation of the project that deleted it.
 //!
-//! Every *other* delete cell (Shared **MySQL** — no database rename; **all Single** —
-//! the unit is a whole container/volume) stays an immediate, irreversible drop and
-//! writes no tombstone.
+//! A teardown that FAILED is recorded the same way ([`LeftoverKind::FailedTeardown`]): the
+//! database, its roles (or a Single tenant's container volume) are still there, so the record
+//! keeps them visible and the reaper retries the teardown.
 //!
-//! # Store scheme
+//! # Binding to the incarnation
 //!
-//! A tombstone lives in the control-plane KV under
-//! `tenant-tombstone/<project>/<renamed_db>` (JSON, matching the encoding
-//! [`DeployStore`](boatramp_core::deploy::DeployStore) uses for its own KV values).
-//! Keying on the *renamed* database name — which is unique per soft-delete because it
-//! carries the delete's unix-second timestamp — means two soft-deletes of the same
-//! logical tenant (delete, re-create, delete again) never collide on one key.
+//! The derived database and role names come from the project NAME, which can be deleted and
+//! created again. The tenant's sealed credentials are MOVED out of the live keyspace into the
+//! record (still sealed), and the record is keyed by the incarnation that left it:
+//! `managed-sql-orphan/<project>/<incarnation>/<id>`. A later project of the same name has a
+//! different incarnation, so it can neither recover the record nor find the credentials — and
+//! it cannot even be created while the record exists (see
+//! [`DeployStore::managed_sql_leftovers`](boatramp_core::deploy::DeployStore::managed_sql_leftovers)).
+//!
+//! Records written by 0.77 and earlier (`tenant-tombstone/<project>/<db>`, credentials still
+//! in the live keyspace) are migrated by [`migrate_legacy`].
 
 #![cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use boatramp_core::kv::KvStore;
+use boatramp_core::kv::{KvStore, WriteOp};
+use boatramp_core::managed_sql_state::{LEGACY_TOMBSTONE_PREFIX, ORPHAN_PREFIX};
 use serde::{Deserialize, Serialize};
 
-/// The KV key prefix under which soft-delete tombstones live.
-const TOMBSTONE_PREFIX: &str = "tenant-tombstone";
+/// What a leftover record stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeftoverKind {
+    /// A Shared-Postgres database renamed aside by a soft delete — recoverable until
+    /// `delete_after`, then hard-dropped by the reaper.
+    #[default]
+    SoftDeleted,
+    /// A teardown that failed: the database / roles / volume may all still exist. The reaper
+    /// retries the teardown (`binding` + `site` + `grace_secs` re-run it).
+    FailedTeardown,
+}
 
-/// A soft-delete tombstone: the record a reaper hard-drops (or an operator recovers)
-/// a soft-deleted **Shared Postgres** tenant from. Serialized as JSON into the
-/// control-plane KV under [`Tombstone::key`].
-///
-/// The sealed per-tenant credential is deliberately **not** deleted at soft-delete
-/// time (it's needed to recover the role); the reaper deletes it on hard-drop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A leftover record — see the module docs. Serialized as JSON into the control-plane KV under
+/// [`Tombstone::key`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
     /// Schema version, pinned at 1 (project convention — no migration until release).
     #[serde(default = "one")]
     pub version: u32,
-    /// The deleted tenant's project (the credential's KV project scope).
+    /// The deleted tenant's project.
     pub project: String,
-    /// The database's **renamed-aside** name (`<original_db>__deleted_<unixts>`) —
-    /// the live physical database the reaper will `DROP` / recovery will rename back.
+    /// The database's **renamed-aside** name (`<original_db>__deleted_<unixts>`) — the live
+    /// physical database the reaper will `DROP` / recovery will rename back. For a failed
+    /// teardown, a unique record id (`failed-<unixts>-<database>`).
     pub renamed_db: String,
     /// The database's **original** name — restored by [recovery](crate::tenant_sql::recover_tenant).
     pub original_db: String,
     /// The tenant's login role (disabled `NOLOGIN` by the soft delete).
     pub role: String,
-    /// The engine string (`postgres`) — recorded for the reaper/recovery, though only
-    /// Shared Postgres is ever soft-deleted.
+    /// The engine string (`postgres` / `mysql`).
     pub engine: String,
     /// The compute workload (the shared server) the tenant's database lives on.
     pub compute: String,
@@ -68,14 +82,41 @@ pub struct Tombstone {
     /// can reach the maintenance database to hard-drop without needing the binding
     /// config, and so recovery uses the same superuser.
     pub superuser: String,
-    /// The per-tenant credential's KV **workload** segment (so the reaper can delete
-    /// exactly the sealed credential this tenant used).
+    /// The tenant's credential UNIT (the `workload` segment of its login credential); every
+    /// credential at or under it was moved into [`sealed_creds`](Self::sealed_creds).
     pub cred_workload: String,
     /// Unix seconds when the soft delete happened.
     pub deleted_at: u64,
     /// Unix seconds at/after which the reaper may hard-drop this tenant (=
-    /// `deleted_at + grace`).
+    /// `deleted_at + grace`). For a failed teardown: when to retry next.
     pub delete_after: u64,
+    /// The incarnation of the project that left this record. Empty only on a record written by
+    /// 0.77 or earlier (before [`migrate_legacy`] binds it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub incarnation: String,
+    /// What this record stands for.
+    #[serde(default)]
+    pub kind: LeftoverKind,
+    /// The tenant's owner (DDL) role, dropped together with [`role`](Self::role).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_role: String,
+    /// The tenant's credentials, moved out of the live keyspace: `workload` segment → sealed
+    /// blob (base64 of the envelope ciphertext — still sealed; never unsealed here).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sealed_creds: BTreeMap<String, String>,
+    /// A failed teardown's binding (the node's `ExternalDatabaseConfig`, as JSON), so the reaper
+    /// can re-run it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<serde_json::Value>,
+    /// A failed teardown's site (empty for a project-scoped tenant).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub site: String,
+    /// A failed teardown's soft-delete grace (seconds; `0` = hard drop).
+    #[serde(default)]
+    pub grace_secs: u64,
+    /// The last teardown error (operator-facing; never a secret).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 /// serde default for [`Tombstone::version`].
@@ -84,9 +125,17 @@ fn one() -> u32 {
 }
 
 impl Tombstone {
-    /// The KV key for this tombstone: `tenant-tombstone/<project>/<renamed_db>`.
+    /// The KV key for this record: `managed-sql-orphan/<project>/<incarnation>/<renamed_db>`, or —
+    /// for an unbound 0.77-era record — `tenant-tombstone/<project>/<renamed_db>`.
     pub fn key(&self) -> String {
-        key_for(&self.project, &self.renamed_db)
+        if self.incarnation.is_empty() {
+            format!(
+                "{LEGACY_TOMBSTONE_PREFIX}{}/{}",
+                self.project, self.renamed_db
+            )
+        } else {
+            key_for(&self.project, &self.incarnation, &self.renamed_db)
+        }
     }
 
     /// Whether this tombstone is due for a hard-drop at wall-clock `now` (unix
@@ -94,14 +143,37 @@ impl Tombstone {
     pub fn is_due(&self, now: u64) -> bool {
         self.delete_after <= now
     }
+
+    /// The moved credentials as raw sealed blobs (an undecodable entry is skipped).
+    pub(crate) fn sealed_blobs(&self) -> BTreeMap<String, Vec<u8>> {
+        use base64::Engine;
+        self.sealed_creds
+            .iter()
+            .filter_map(|(w, b)| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b)
+                    .ok()
+                    .map(|blob| (w.clone(), blob))
+            })
+            .collect()
+    }
+
+    /// Store moved credentials (sealed blobs) in the record.
+    pub(crate) fn set_sealed_blobs(&mut self, blobs: BTreeMap<String, Vec<u8>>) {
+        use base64::Engine;
+        for (w, blob) in blobs {
+            self.sealed_creds
+                .insert(w, base64::engine::general_purpose::STANDARD.encode(blob));
+        }
+    }
 }
 
-/// The KV key for a tombstone of `renamed_db` under `project`.
-fn key_for(project: &str, renamed_db: &str) -> String {
-    format!("{TOMBSTONE_PREFIX}/{project}/{renamed_db}")
+/// The KV key of a bound leftover record.
+fn key_for(project: &str, incarnation: &str, id: &str) -> String {
+    format!("{ORPHAN_PREFIX}{project}/{incarnation}/{id}")
 }
 
-/// Write (or overwrite) a tombstone into the KV.
+/// Write (or overwrite) a record into the KV.
 pub async fn put(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String> {
     let bytes = serde_json::to_vec(ts).map_err(|e| format!("serialize tombstone: {e}"))?;
     kv.put(&ts.key(), bytes)
@@ -109,13 +181,14 @@ pub async fn put(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String> {
         .map_err(|e| format!("store tombstone {}: {e}", ts.key()))
 }
 
-/// Fetch a single tombstone by its `(project, renamed_db)` identity, if present.
+/// Fetch the record `id` (a renamed database name) left by `incarnation` of `project`, if present.
 pub async fn get(
     kv: &Arc<dyn KvStore>,
     project: &str,
-    renamed_db: &str,
+    incarnation: &str,
+    id: &str,
 ) -> Result<Option<Tombstone>, String> {
-    let key = key_for(project, renamed_db);
+    let key = key_for(project, incarnation, id);
     match kv.get(&key).await.map_err(|e| e.to_string())? {
         Some(bytes) => {
             let ts = serde_json::from_slice(&bytes)
@@ -126,23 +199,31 @@ pub async fn get(
     }
 }
 
-/// List every tombstone across all projects (the reaper's input). A value that
-/// fails to deserialize is skipped with a warning rather than failing the whole
-/// sweep, so one bad record can't wedge the reaper.
-pub async fn list(kv: &Arc<dyn KvStore>) -> Result<Vec<Tombstone>, String> {
-    let prefix = format!("{TOMBSTONE_PREFIX}/");
-    let keys = kv
-        .list_prefix(&prefix)
-        .await
-        .map_err(|e| format!("list tombstones: {e}"))?;
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        // A key that vanished between list and get is fine — just skip it.
-        if let Some(bytes) = kv.get(&key).await.map_err(|e| e.to_string())? {
-            match serde_json::from_slice::<Tombstone>(&bytes) {
-                Ok(ts) => out.push(ts),
-                Err(e) => {
-                    tracing::warn!(%key, error = %e, "skipping undeserializable tenant tombstone");
+/// One listed leftover: the decoded record, or the key of one that does not decode (surfaced to
+/// the operator, never silently skipped — it may stand for a database that still exists).
+#[derive(Debug, Clone)]
+pub enum Listed {
+    /// A decoded record.
+    Record(Box<Tombstone>),
+    /// A record this build cannot decode.
+    Undecodable(String),
+}
+
+/// List every bound leftover record (and every legacy tombstone not yet migrated).
+pub async fn list_all(kv: &Arc<dyn KvStore>) -> Result<Vec<Listed>, String> {
+    let mut out = Vec::new();
+    for prefix in [ORPHAN_PREFIX, LEGACY_TOMBSTONE_PREFIX] {
+        let keys = kv
+            .list_prefix(prefix)
+            .await
+            .map_err(|e| format!("list leftovers: {e}"))?;
+        for key in keys {
+            // A key that vanished between list and get is fine — just skip it.
+            if let Some(bytes) = kv.get(&key).await.map_err(|e| e.to_string())? {
+                match serde_json::from_slice::<Tombstone>(&bytes) {
+                    Ok(ts) if ts.key() == key => out.push(Listed::Record(Box::new(ts))),
+                    // A record whose content disagrees with its key is not trusted either.
+                    Ok(_) | Err(_) => out.push(Listed::Undecodable(key)),
                 }
             }
         }
@@ -150,12 +231,150 @@ pub async fn list(kv: &Arc<dyn KvStore>) -> Result<Vec<Tombstone>, String> {
     Ok(out)
 }
 
-/// Delete a tombstone (after a successful hard-drop or a recovery). Idempotent —
-/// deleting an absent key is a no-op in the underlying KV.
+/// Every decoded record (the reaper's input). An undecodable one is logged — at `error`, since it
+/// may stand for a database that still exists — and counted, never acted on.
+pub async fn list(kv: &Arc<dyn KvStore>) -> Result<Vec<Tombstone>, String> {
+    let mut out = Vec::new();
+    let mut held = Vec::new();
+    for item in list_all(kv).await? {
+        match item {
+            Listed::Record(ts) => out.push(*ts),
+            Listed::Undecodable(key) => {
+                tracing::error!(
+                    %key,
+                    "managed-database leftover record does not decode; it is not reaped or \
+                     recovered automatically (inspect it, then `boatramp db leftovers forget`)"
+                );
+                held.push(key);
+            }
+        }
+    }
+    boatramp_core::health_alert::held_records::report("managed-sql-leftover", held);
+    Ok(out)
+}
+
+/// Delete a record (after a successful hard-drop or a recovery). Idempotent.
 pub async fn delete(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String> {
     kv.delete(&ts.key())
         .await
         .map_err(|e| format!("delete tombstone {}: {e}", ts.key()))
+}
+
+/// Migrate the tombstones 0.77 and earlier wrote (`tenant-tombstone/<project>/<db>`, credential
+/// left in the live keyspace) into bound records — for one project, or all (`None`).
+///
+/// Each is bound to the project's CURRENT incarnation when the project's record existed before
+/// the soft delete (a site or `db drop database` soft-delete inside the project that is still
+/// here); otherwise — the project was deleted, or re-created after the delete — to a sentinel
+/// incarnation no project ever has, so nobody can recover it and only the reaper (or an operator)
+/// drops it. The credentials it kept are moved into the record. Idempotent; returns how many
+/// were migrated.
+pub async fn migrate_legacy(kv: &Arc<dyn KvStore>, project: Option<&str>) -> Result<usize, String> {
+    let prefix = match project {
+        Some(p) => format!("{LEGACY_TOMBSTONE_PREFIX}{p}/"),
+        None => LEGACY_TOMBSTONE_PREFIX.to_string(),
+    };
+    let keys = kv.list_prefix(&prefix).await.map_err(|e| e.to_string())?;
+    let mut migrated = 0;
+    for key in keys {
+        let Some(bytes) = kv.get(&key).await.map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let Ok(mut ts) = serde_json::from_slice::<Tombstone>(&bytes) else {
+            // Left in place (and surfaced by `list_all`); never guessed at.
+            continue;
+        };
+        ts.incarnation = legacy_binding(kv, &ts).await?;
+        // Move the credentials the old soft delete kept (the tenant unit: the login credential
+        // and everything under it, e.g. the owner credential).
+        let mut ops = Vec::new();
+        if !ts.cred_workload.is_empty() {
+            let cred_prefix = boatramp_core::managed_sql_state::CRED_PREFIX;
+            let base = format!("{cred_prefix}{}/{}", ts.project, ts.cred_workload);
+            let mut unit_keys = vec![base.clone()];
+            unit_keys.extend(
+                kv.list_prefix(&format!("{base}/"))
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let strip = format!("{cred_prefix}{}/", ts.project);
+            let mut blobs = BTreeMap::new();
+            for k in unit_keys {
+                if let Some(blob) = kv.get(&k).await.map_err(|e| e.to_string())?
+                    && let Some(w) = k.strip_prefix(&strip)
+                {
+                    blobs.insert(w.to_string(), blob);
+                }
+                ops.push(WriteOp::Delete(k.replacen(
+                    cred_prefix,
+                    boatramp_core::managed_sql_state::OWNED_PREFIX,
+                    1,
+                )));
+                ops.push(WriteOp::Delete(k));
+            }
+            ts.set_sealed_blobs(blobs);
+        }
+        let body = serde_json::to_vec(&ts).map_err(|e| e.to_string())?;
+        ops.push(WriteOp::Put(ts.key(), body));
+        ops.push(WriteOp::Delete(key.clone()));
+        kv.write_batch(ops).await.map_err(|e| e.to_string())?;
+        tracing::info!(
+            legacy_key = %key,
+            key = %ts.key(),
+            "migrated a managed-database tombstone into a leftover record bound to its incarnation"
+        );
+        migrated += 1;
+    }
+    Ok(migrated)
+}
+
+/// The incarnation a legacy (unbound) tombstone belongs to — see [`migrate_legacy`].
+async fn legacy_binding(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<String, String> {
+    let current = boatramp_core::deploy::load_project_incarnation(kv.as_ref(), &ts.project)
+        .await
+        .map_err(|e| e.to_string())?;
+    if current == boatramp_core::project::DEFAULT_INCARNATION {
+        return Ok(current);
+    }
+    if current == boatramp_core::project::IMPLICIT_INCARNATION {
+        return Ok(orphaned_incarnation(ts.deleted_at));
+    }
+    // A live record: the tombstone is this project's own only if the project existed when the
+    // soft delete ran.
+    let created_at = project_created_at(kv, &ts.project).await?;
+    match created_at {
+        Some(c) if c <= ts.deleted_at => Ok(current),
+        _ => Ok(orphaned_incarnation(ts.deleted_at)),
+    }
+}
+
+/// A sentinel incarnation for a legacy leftover whose project is gone (or was re-created after
+/// it): never equal to any project's incarnation.
+fn orphaned_incarnation(deleted_at: u64) -> String {
+    format!("orphaned-{deleted_at}")
+}
+
+async fn project_created_at(kv: &Arc<dyn KvStore>, project: &str) -> Result<Option<u64>, String> {
+    let Some(hash) = kv
+        .get(&boatramp_core::project::pointer_key(project))
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let hash = String::from_utf8_lossy(&hash).into_owned();
+    let Some(body) = kv
+        .get(&boatramp_core::project::spec_key(&hash))
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        serde_json::from_slice::<boatramp_core::project::Project>(&body)
+            .ok()
+            .map(|p| p.created_at),
+    )
 }
 
 #[cfg(test)]
@@ -176,14 +395,30 @@ mod tests {
             cred_workload: "pg/acme_hash".into(),
             deleted_at: 1_700_000_000,
             delete_after: 1_700_604_800, // +7 days
+            incarnation: "inc1".into(),
+            kind: LeftoverKind::SoftDeleted,
+            owner_role: String::new(),
+            sealed_creds: BTreeMap::new(),
+            binding: None,
+            site: String::new(),
+            grace_secs: 0,
+            error: String::new(),
         }
     }
 
     #[test]
-    fn key_scheme_folds_project_and_renamed_db() {
+    fn key_scheme_binds_project_incarnation_and_renamed_db() {
         let ts = sample();
         assert_eq!(
             ts.key(),
+            "managed-sql-orphan/acme/inc1/appdb_acme__deleted_1700000000"
+        );
+        let legacy = Tombstone {
+            incarnation: String::new(),
+            ..sample()
+        };
+        assert_eq!(
+            legacy.key(),
             "tenant-tombstone/acme/appdb_acme__deleted_1700000000"
         );
     }
@@ -197,31 +432,32 @@ mod tests {
     }
 
     /// The tombstone round-trips through the KV: put → get → list all return the
-    /// exact same record, then delete removes it.
+    /// exact same record, then delete removes it. A DIFFERENT incarnation of the same project
+    /// cannot get it.
     #[tokio::test]
-    async fn tombstone_kv_round_trip() {
+    async fn tombstone_kv_round_trip_is_bound_to_the_incarnation() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let ts = sample();
 
         put(&kv, &ts).await.unwrap();
 
-        let got = get(&kv, &ts.project, &ts.renamed_db)
+        let got = get(&kv, &ts.project, "inc1", &ts.renamed_db)
             .await
             .unwrap()
             .expect("tombstone present after put");
         assert_eq!(got, ts, "get round-trips the exact record");
+        assert!(
+            get(&kv, &ts.project, "inc2", &ts.renamed_db)
+                .await
+                .unwrap()
+                .is_none(),
+            "another incarnation of the same project name never sees it"
+        );
 
         let listed = list(&kv).await.unwrap();
         assert_eq!(listed, vec![ts.clone()], "list returns the one tombstone");
 
         delete(&kv, &ts).await.unwrap();
-        assert!(
-            get(&kv, &ts.project, &ts.renamed_db)
-                .await
-                .unwrap()
-                .is_none(),
-            "tombstone gone after delete"
-        );
         assert!(
             list(&kv).await.unwrap().is_empty(),
             "list empty after delete"
@@ -246,5 +482,104 @@ mod tests {
         let mut listed = list(&kv).await.unwrap();
         listed.sort_by(|x, y| x.renamed_db.cmp(&y.renamed_db));
         assert_eq!(listed, vec![a, b], "both tombstones coexist");
+    }
+
+    /// A legacy tombstone whose project was deleted (no record) migrates to an incarnation no
+    /// project has, with the credential it kept MOVED out of the live keyspace; one whose project
+    /// still exists and predates the delete binds to that project's current incarnation.
+    #[tokio::test]
+    async fn legacy_tombstones_migrate_bound_and_take_their_credentials() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        // Project `gone` has no record; `live` was created (legacy record) before its tombstone.
+        let live = boatramp_core::project::Project {
+            version: 1,
+            name: "live".into(),
+            created_at: 100,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        let hash = live.id();
+        kv.put(
+            &boatramp_core::project::spec_key(&hash),
+            serde_json::to_vec(&live).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(
+            &boatramp_core::project::pointer_key("live"),
+            hash.into_bytes(),
+        )
+        .await
+        .unwrap();
+        for (project, deleted_at) in [("gone", 500u64), ("live", 500)] {
+            let ts = Tombstone {
+                project: project.into(),
+                incarnation: String::new(),
+                deleted_at,
+                ..sample()
+            };
+            put(&kv, &ts).await.unwrap();
+            kv.put(
+                &format!("managed-sql-cred/{project}/pg/acme_hash"),
+                b"login".to_vec(),
+            )
+            .await
+            .unwrap();
+            kv.put(
+                &format!("managed-sql-cred/{project}/pg/acme_hash/owner"),
+                b"owner".to_vec(),
+            )
+            .await
+            .unwrap();
+            // A sibling unit's credential is not the tombstone's and stays.
+            kv.put(
+                &format!("managed-sql-cred/{project}/pg/acme_hash2"),
+                b"x".to_vec(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(migrate_legacy(&kv, None).await.unwrap(), 2);
+        assert!(
+            kv.list_prefix("tenant-tombstone/")
+                .await
+                .unwrap()
+                .is_empty(),
+            "every legacy tombstone migrated"
+        );
+        let all = list(&kv).await.unwrap();
+        let gone = all.iter().find(|t| t.project == "gone").unwrap();
+        assert_eq!(gone.incarnation, "orphaned-500");
+        let live_ts = all.iter().find(|t| t.project == "live").unwrap();
+        assert_eq!(live_ts.incarnation, "legacy-100");
+        for ts in [gone, live_ts] {
+            let blobs = ts.sealed_blobs();
+            assert_eq!(
+                blobs.get("pg/acme_hash").map(Vec::as_slice),
+                Some(&b"login"[..])
+            );
+            assert_eq!(
+                blobs.get("pg/acme_hash/owner").map(Vec::as_slice),
+                Some(&b"owner"[..])
+            );
+            let p = &ts.project;
+            assert!(
+                kv.get(&format!("managed-sql-cred/{p}/pg/acme_hash"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                kv.get(&format!("managed-sql-cred/{p}/pg/acme_hash2"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a sibling unit is untouched"
+            );
+        }
+        // Idempotent.
+        assert_eq!(migrate_legacy(&kv, None).await.unwrap(), 0);
     }
 }

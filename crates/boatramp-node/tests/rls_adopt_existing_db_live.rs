@@ -263,7 +263,7 @@ async fn rls_session_adopted_on_an_already_provisioned_db_reconciles_the_app_rol
     }
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     assert_eq!(
-        creds.password(DEFAULT_PROJECT, COMPUTE).await.unwrap(),
+        creds.mint(DEFAULT_PROJECT, COMPUTE, true).await.unwrap(),
         su_pw,
         "pre-seal: the sealed superuser credential must round-trip to the real PG password"
     );
@@ -346,7 +346,7 @@ async fn rls_session_adopted_on_an_already_provisioned_db_reconciles_the_app_rol
     // The app role's own sealed credential (distinct key) — `password` get-or-mints it even before
     // the role exists, exactly as the serving path would, so the connection attempt is realistic.
     let app_pw = creds
-        .password(DEFAULT_PROJECT, &format!("{COMPUTE}/rlsapp"))
+        .mint(DEFAULT_PROJECT, &format!("{COMPUTE}/rlsapp"), true)
         .await
         .expect("app-role sealed credential");
 
@@ -419,7 +419,7 @@ async fn rls_session_adopted_on_an_already_provisioned_db_reconciles_the_app_rol
     // (c) BASE CREDENTIAL UNTOUCHED: the superuser still authenticates with the ORIGINAL password,
     //     and the sealed value is unchanged — adoption never rotates the base credential.
     assert_eq!(
-        creds.password(DEFAULT_PROJECT, COMPUTE).await.unwrap(),
+        creds.mint(DEFAULT_PROJECT, COMPUTE, true).await.unwrap(),
         su_pw,
         "DATA-SAFETY: the base superuser credential must be byte-identical after adoption"
     );

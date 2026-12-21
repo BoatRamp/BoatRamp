@@ -520,7 +520,7 @@ async fn drive(
     // credential), relaunch (fresh initdb on the now-empty volume), and prove the resolver
     // authenticates with the NEW credential live. ===
     let old_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the pre-drop credential: {e}"))?;
     // The scoped PGDATA dir the launch staged (the native `container` layout). It must
@@ -580,7 +580,7 @@ async fn drive(
         .await
         .map_err(|e| format!("re-provision after drop: {e}"))?;
     let new_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the re-provisioned credential: {e}"))?;
     if new_pw == old_pw {
@@ -646,7 +646,7 @@ async fn launch_from_registered_spec(
     // BOTH the container is initialized with AND (via the same key) the resolver/operator
     // present — so P1 and P2 are the same value by construction on the production keys.
     let tenant_pw = creds
-        .password(TENANT, workload_name)
+        .mint(TENANT, workload_name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     PrivilegeDirective::Rootless { uid: 999, gid: 999 }.apply(&mut spec);

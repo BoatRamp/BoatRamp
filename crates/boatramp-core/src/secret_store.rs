@@ -75,6 +75,23 @@ fn decode_index(raw: Option<&[u8]>) -> Result<TenantNameIndex, SecretError> {
     }
 }
 
+/// Whether raw bytes are a well-formed stored secret record (a live `SecretRecord` or a
+/// tombstone) — the import decode-validator's check for the `secret/` and `tenant-secret/` families
+/// (the sealed payload itself can only be verified by unsealing, which the reader does).
+pub(crate) fn is_valid_secret_record(bytes: &[u8]) -> bool {
+    decode_record(Some(bytes), "").is_ok()
+}
+
+/// Whether raw bytes are a well-formed per-tenant secret-name index.
+pub(crate) fn is_valid_tenant_name_index(bytes: &[u8]) -> bool {
+    decode_index(Some(bytes)).is_ok()
+}
+
+/// Whether raw bytes are a well-formed stored DNS-zone credential record (or a tombstone).
+pub(crate) fn is_valid_dns_cred_record(bytes: &[u8]) -> bool {
+    decode_cred_record(Some(bytes), "").is_ok()
+}
+
 /// Conditionally delete a secret record by a value-CAS to a [`TOMBSTONE`] (shared by both stores).
 /// Returns `Ok(true)` when a live record was transitioned to a tombstone, `Ok(false)` when it was
 /// already absent/tombstoned (idempotent), and [`SecretError::Conflict`] when a concurrent writer

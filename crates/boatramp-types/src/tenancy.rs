@@ -920,10 +920,10 @@ where
 {
     use serde::Deserialize;
     // Which format the value comes from. serde gives a visitor no way to tell a RON bare
-    // identifier (`namespace: idpa`) from a JSON `null`: both arrive as `visit_unit`. The source
-    // deserializer's type does — every RON path (direct, wrapped by the strict config decoder, or
-    // buffered through serde's internal content with `ron::Error`) names a `ron::` type.
-    let from_ron = std::any::type_name::<D>().contains("ron::");
+    // identifier (`namespace: idpa`) from a JSON `null`: both arrive as `visit_unit`. So the
+    // FORMAT is decided by the call site: every RON decode of a tenancy-bearing document runs
+    // inside [`decoding_ron`] (use [`ron_from_str`]); anything else is JSON.
+    let from_ron = RON_SOURCE.with(std::cell::Cell::get);
     // Buffered duplicate-checked at every depth (a `ron::Value` keeps the last of two equal keys).
     match Option::<NoDupRon>::deserialize(deserializer)?.map(|v| v.0) {
         Some(value) => {
@@ -947,6 +947,36 @@ where
         }
         None => Ok(None),
     }
+}
+
+thread_local! {
+    /// Whether the document being decoded on this thread is RON (see [`decoding_ron`]).
+    static RON_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `decode` as a RON decode: a tenancy field met inside it applies the RON rules (a bare
+/// identifier or `()` is refused instead of read as an absent value — see [`de_opt_tenancy`]).
+/// serde decoding is synchronous, so a thread-local scoped to the call is exact; it is restored
+/// on return or unwind. Every RON entry point of a document that can carry a tenancy decodes
+/// through this (or [`ron_from_str`]).
+pub fn decoding_ron<R>(decode: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RON_SOURCE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(RON_SOURCE.with(|c| c.replace(true)));
+    decode()
+}
+
+/// `options.from_str(text)` as a RON decode ([`decoding_ron`]) — the RON entry point for any
+/// document that can carry a tenancy.
+pub fn ron_from_str<T: serde::de::DeserializeOwned>(
+    options: &ron::Options,
+    text: &str,
+) -> Result<T, ron::error::SpannedError> {
+    decoding_ron(|| options.from_str(text))
 }
 
 /// The path of the first `Unit` in a `ron::Value` tree (see [`de_opt_tenancy`]).
@@ -1924,17 +1954,24 @@ mod tests {
         }
         let ron_opts = ron::Options::default()
             .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
-        let err = ron_opts
-            .from_str::<W>(
-                r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: idpa)], read: "own", write: "own"))"#,
-            )
+        let bare = r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: idpa)], read: "own", write: "own"))"#;
+        let err = ron_from_str::<W>(&ron_opts, bare)
             .expect_err("a bare identifier is refused, not read as None");
         assert!(err.to_string().contains("namespace"), "{err}");
-        let ok = ron_opts
-            .from_str::<W>(
-                r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: "idpa")], read: "own", write: "own"))"#,
-            )
-            .expect("quoted");
+        // The FORMAT is the call site's decision (LOW-1): the same text decoded outside a RON
+        // entry point is JSON-ruled — which is why every RON entry point uses `ron_from_str`.
+        assert!(ron_opts.from_str::<W>(bare).is_ok());
+        // The scope ends with the call (and on unwind): a later decode on this thread is JSON.
+        let _ = std::panic::catch_unwind(|| decoding_ron(|| panic!("unwind")));
+        assert!(
+            !RON_SOURCE.with(std::cell::Cell::get),
+            "restored after an unwind"
+        );
+        let ok = ron_from_str::<W>(
+            &ron_opts,
+            r#"(tenancy: (mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: "idpa")], read: "own", write: "own"))"#,
+        )
+        .expect("quoted");
         match ok.tenancy {
             Some(Tenancy::Scoped { sources, .. }) => assert!(matches!(
                 &sources[0],
@@ -1997,8 +2034,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(
-            ron_opts
-                .from_str::<W>(r#"(tenancy: (mode: "scoped", column: "a", sources: [(kind: "token", namespace: idpa)], read: "own", write: "own"))"#)
+            ron_from_str::<W>(&ron_opts, r#"(tenancy: (mode: "scoped", column: "a", sources: [(kind: "token", namespace: idpa)], read: "own", write: "own"))"#)
                 .is_err()
         );
     }

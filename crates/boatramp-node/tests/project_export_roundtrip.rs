@@ -2757,7 +2757,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     let fresh_ident = sanitize_ident(&fresh_project);
     let fresh_role = tenant_role_name(COMPUTE, &fresh_ident);
     let fresh_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"))
+        .mint(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"), true)
         .await
         .expect("fresh login credential (minted at self-provision)");
     let (c, got) = mysql_run(
@@ -2778,7 +2778,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     let other_ident = sanitize_ident(&other_project);
     let other_role = tenant_role_name(COMPUTE, &other_ident);
     let other_pw = creds
-        .password(&other_project, &format!("{COMPUTE}/{other_ident}"))
+        .mint(&other_project, &format!("{COMPUTE}/{other_ident}"), true)
         .await
         .expect("sibling login credential");
     let (code, out) = mysql_run(
@@ -3238,7 +3238,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
     let a_login = tenant_role_name(COMPUTE, &a_fresh_ident);
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let a_login_pw = creds
-        .password(&a_fresh, &format!("{COMPUTE}/{a_fresh_ident}"))
+        .mint(&a_fresh, &format!("{COMPUTE}/{a_fresh_ident}"), true)
         .await
         .expect("ARM A fresh login credential (minted at self-provision)");
     let a_login_conn = conn(&a_login, &a_login_pw, &host, port, &a_dest_db);
@@ -3980,7 +3980,10 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         // arm, so no backend registry / volume reclaim is exercised here.
         BTreeMap::new(),
     );
-    deprovisioner.deprovision_project(&decl).await;
+    let decl_incarnation = deploy.project_incarnation(&decl).await.unwrap();
+    deprovisioner
+        .deprovision_project(&decl, &decl_incarnation)
+        .await;
     let (_c, after_rm) = psql(
         backend.as_ref(),
         &image,
@@ -8043,9 +8046,14 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
         let dest = format!("shrp-reap-rrrrrrrrrrrrrrrrrrrr-{s}");
         let (dest_db, owner_role, login_role, tomb) = mint(dest.clone(), "reap-keep").await;
         // The KV grace record was written (the lifecycle-unification fix) — the reaper's input.
-        let rec = tenant_tombstone::get(&kv, &dest, &tomb)
-            .await
-            .expect("get tombstone record");
+        let rec = tenant_tombstone::get(
+            &kv,
+            &dest,
+            &deploy.project_incarnation(&dest).await.unwrap(),
+            &tomb,
+        )
+        .await
+        .expect("get tombstone record");
         assert!(
             rec.is_some(),
             "a self-heal-minted tombstone MUST have a KV grace-reaper record (lifecycle unification)"
@@ -8076,10 +8084,15 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
             "the reaper MUST drop the self-heal tombstone db once due"
         );
         assert!(
-            tenant_tombstone::get(&kv, &dest, &tomb)
-                .await
-                .expect("re-get")
-                .is_none(),
+            tenant_tombstone::get(
+                &kv,
+                &dest,
+                &deploy.project_incarnation(&dest).await.unwrap(),
+                &tomb
+            )
+            .await
+            .expect("re-get")
+            .is_none(),
             "the reaper must delete the KV tombstone record"
         );
         // The reaper NEVER touched the reprovisioned LIVE tenant (its db + roles survive).
@@ -8157,10 +8170,15 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
             "recover_tenant must bring the preserved rows back to the live name"
         );
         assert!(
-            tenant_tombstone::get(&kv, &dest, &tomb)
-                .await
-                .expect("re-get")
-                .is_none(),
+            tenant_tombstone::get(
+                &kv,
+                &dest,
+                &deploy.project_incarnation(&dest).await.unwrap(),
+                &tomb
+            )
+            .await
+            .expect("re-get")
+            .is_none(),
             "recover_tenant must consume (delete) the KV tombstone record"
         );
 
@@ -8375,10 +8393,15 @@ async fn project_sync_self_heal_tombstone_configured_grace_live() {
                     }
                     other => panic!("expected Healed for {dest}, got {other:?}"),
                 };
-                let rec = tenant_tombstone::get(&kv, &dest, &tomb)
-                    .await
-                    .expect("get")
-                    .expect("record present");
+                let rec = tenant_tombstone::get(
+                    &kv,
+                    &dest,
+                    &deploy.project_incarnation(&dest).await.unwrap(),
+                    &tomb,
+                )
+                .await
+                .expect("get")
+                .expect("record present");
                 for db in [&dest_db, &old_stray, &tomb] {
                     let _ = psql(
                         backend.as_ref(),
@@ -8863,10 +8886,15 @@ async fn project_sync_boot_preserved_old_tracked_next_sync_live() {
         "the next sync must convert (rename) the preserved `__old_`"
     );
     assert!(
-        tenant_tombstone::get(&kv, &dest, &tomb)
-            .await
-            .expect("get")
-            .is_some(),
+        tenant_tombstone::get(
+            &kv,
+            &dest,
+            &deploy.project_incarnation(&dest).await.unwrap(),
+            &tomb
+        )
+        .await
+        .expect("get")
+        .is_some(),
         "the converted tombstone MUST be KV-tracked by the next sync (approach b: bounded via the sync)"
     );
     let (_c, rows) = psql(
@@ -10946,19 +10974,24 @@ async fn project_export_cross_tenant_leak_gate() {
     let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
 
     // --- acme's OWNED control-plane keyspace (travels) ---
-    kv.put("project/acme/config/tenancy", b"{\"acme\":true}".to_vec())
-        .await
-        .unwrap();
+    // Records in their real stored shapes: an import decode-validates every one (round 3).
+    kv.put(
+        "project/acme/config/tenancy",
+        br#"{"default_tenant_key":"tenant_id"}"#.to_vec(),
+    )
+    .await
+    .unwrap();
     kv.put(
         "project/acme/secret/api-key",
-        b"acme-sealed-secret".to_vec(),
+        br#"{"version":1,"created_at":1,"updated_at":1,"revision":1,"sealed":[97,99,109,101]}"#
+            .to_vec(),
     )
     .await
     .unwrap();
     // A real content-addressed site config: the pointer stores the body's sha256, the body
     // lives at `siteconfig/<that-hash>`. Both must survive a legit clone (and the body must
     // pass the import-side content-address check).
-    let acme_site_body = b"{\"acme\":\"site config body\"}".to_vec();
+    let acme_site_body = br#"{"domains":{"primary":"acme-site.example"}}"#.to_vec();
     let acme_site_key = siteconfig_key(&acme_site_body);
     let acme_site_hash = acme_site_key
         .strip_prefix("siteconfig/")
@@ -14579,7 +14612,7 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
     let other_ident = sanitize_ident(&other_project);
     let other_role = tenant_role_name(COMPUTE, &other_ident);
     let other_pw = creds
-        .password(&other_project, &format!("{COMPUTE}/{other_ident}"))
+        .mint(&other_project, &format!("{COMPUTE}/{other_ident}"), true)
         .await
         .expect("sibling login credential");
     let other_login = conn(
@@ -14780,12 +14813,16 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
     let fresh_ident = sanitize_ident(&fresh_project);
     let fresh_login_role = tenant_role_name(COMPUTE, &fresh_ident);
     let fresh_login_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"))
+        .mint(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"), true)
         .await
         .expect("fresh login credential (minted at self-provision)");
     let fresh_owner_role = tenant_owner_role_name(COMPUTE, &fresh_ident);
     let fresh_owner_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}/owner"))
+        .mint(
+            &fresh_project,
+            &format!("{COMPUTE}/{fresh_ident}/owner"),
+            true,
+        )
         .await
         .expect("fresh owner credential (minted at self-provision)");
 

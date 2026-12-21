@@ -40,6 +40,21 @@ pub enum ClientError {
 /// `client` module result: a control-plane API call; `Err` is [`ClientError`].
 type Result<T> = std::result::Result<T, ClientError>;
 
+/// Pass a success response through; turn a 4xx carrying the server's own explanation into
+/// [`ClientError::Refused`] (surfaced verbatim), and anything else into the HTTP status error.
+async fn refused_or_ok(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_client_error() {
+        let body = resp.text().await.unwrap_or_default();
+        let body = body.trim();
+        if !body.is_empty() {
+            return Err(ClientError::Refused(format!("{status}: {body}")));
+        }
+        return Err(ClientError::Refused(status.to_string()));
+    }
+    Ok(resp.error_for_status()?)
+}
+
 /// The outcome of a [streaming clone](ApiClient::project_clone_from): either the cheap dry-run
 /// PLAN (the default — manifest + diff, no stream), or the APPLIED result (the plan plus the final
 /// import report, after streaming the bundle with live progress).
@@ -2171,6 +2186,40 @@ impl ControlPlane {
             })
             .unwrap_or_default();
         Ok((physical, retained_roles))
+    }
+
+    /// Every managed-database leftover on the node (`GET /api/compute/maintenance/db-leftovers`,
+    /// System·Admin).
+    pub async fn db_leftovers(&self) -> Result<Vec<boatramp_core::sql::LeftoverInfo>> {
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        let resp = client
+            .get(format!("{server}/api/compute/maintenance/db-leftovers"))
+            .send()
+            .await?;
+        Ok(refused_or_ok(resp).await?.json().await?)
+    }
+
+    /// Act on one managed-database leftover: `reap` / `recover` / `forget`
+    /// (`POST /api/compute/maintenance/db-leftovers/{action}`, System·Admin).
+    pub async fn db_leftover_action(&self, action: &str, key: &str) -> Result<()> {
+        let Self {
+            http: client,
+            base: server,
+            ..
+        } = self;
+        let resp = client
+            .post(format!(
+                "{server}/api/compute/maintenance/db-leftovers/{action}"
+            ))
+            .json(&serde_json::json!({ "key": key }))
+            .send()
+            .await?;
+        refused_or_ok(resp).await?;
+        Ok(())
     }
 
     /// Clear the project's tenancy schema (revert to legacy `Uniform` scoping).

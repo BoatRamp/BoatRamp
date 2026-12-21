@@ -1072,15 +1072,18 @@ async fn dry_run_repair_over_unsealed_tenant_writes_no_kv_keys() {
         // maintenance connection reads it; a pre-sealed key is a no-op read, never a new write.
         // The per-tenant owner/runtime credentials are deliberately absent (the pre-v0.4.25 shape).
         creds
-            .password(boatramp_core::project::DEFAULT_PROJECT, "pg")
+            .mint(boatramp_core::project::DEFAULT_PROJECT, "pg", true)
             .await
             .expect("pre-seal the superuser credential");
 
         let before = snapshot(&kv).await;
         assert_eq!(
             before,
-            vec!["managed-sql-cred/default/pg".to_string()],
-            "{label}: only the superuser credential is pre-sealed"
+            vec![
+                "managed-sql-cred/default/pg".to_string(),
+                "managed-sql-owned/default/pg".to_string(),
+            ],
+            "{label}: only the superuser credential (+ its ownership marker) is pre-sealed"
         );
 
         let report = repair_tenant(

@@ -207,7 +207,7 @@ async fn rls_session_guard_holds_live_mysql() {
     // (mirroring how the reconcile injects `MYSQL_ROOT_PASSWORD` from the sealed
     // credential), so provisioning as root later authenticates.
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, COMPUTE)
+        .mint(DEFAULT_PROJECT, COMPUTE, true)
         .await
         .expect("seal superuser credential");
 

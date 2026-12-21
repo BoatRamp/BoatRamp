@@ -244,6 +244,53 @@ pub fn history_key(project: &str) -> String {
     format!("project-history/{project}")
 }
 
+/// KV prefix for a project's **incarnation** id (`projectinc/<name>` → id).
+///
+/// A project NAME can be deleted and created again; the incarnation tells the two apart. It is a
+/// random id minted when the project is created, never reused, and deleted with the project. Every
+/// piece of security state a project accrues outside its own `project/<name>/` prefix (a managed
+/// database's ownership proof, its soft-delete recovery material) is bound to the incarnation, so
+/// a later project of the same name can never inherit it. It lives beside the project record, not
+/// inside it, so a mixed-version cluster's older nodes (whose `Project` decoder refuses unknown
+/// fields) keep reading the record.
+pub const INCARNATION_PREFIX: &str = "projectinc/";
+
+/// The incarnation of the reserved `default` project, which can never be deleted or re-created.
+pub const DEFAULT_INCARNATION: &str = "default";
+
+/// The incarnation of a project that has no project record (a pre-0.2 project that exists only as
+/// resource keys, or a name whose record was deleted). Never matches a created project's id.
+pub const IMPLICIT_INCARNATION: &str = "implicit";
+
+/// The incarnation key for a project.
+pub fn incarnation_key(project: &str) -> String {
+    format!("{INCARNATION_PREFIX}{project}")
+}
+
+/// The incarnation of a project created before incarnations existed (0.77 and earlier): derived
+/// from its record's creation time, so a project deleted and re-created on an older version still
+/// gets a different one.
+pub fn legacy_incarnation(created_at: u64) -> String {
+    format!("legacy-{created_at}")
+}
+
+/// Whether `incarnation` predates incarnation tracking (a `legacy-*` record, the reserved
+/// `default` project, or a record-less project). State written by an older version under such a
+/// project carries no incarnation binding; it is adopted on first use unless a soft-delete
+/// tombstone shows it belonged to an earlier project of the same name.
+pub fn is_legacy_class_incarnation(incarnation: &str) -> bool {
+    incarnation == DEFAULT_INCARNATION
+        || incarnation == IMPLICIT_INCARNATION
+        || incarnation.starts_with("legacy-")
+}
+
+/// Mint a fresh, never-reused incarnation id (128 random bits, hex).
+pub fn mint_incarnation() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("system RNG");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The prefix under which **all** of a project's owned resources live (sites,
 /// functions, compute, …). A single-project sweep is `list_prefix(resource_prefix(p))`.
 pub fn resource_prefix(project: &str) -> String {

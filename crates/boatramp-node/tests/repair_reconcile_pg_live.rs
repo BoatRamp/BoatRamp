@@ -801,7 +801,7 @@ async fn provision_repair_reconciles_pre_v0425_shared_postgres_tenant() {
     // (the load-bearing #1 invariant — repair's connect-lockdown never locks the runtime out), and
     // we probe whether it can READ the row it seeded. ===
     let runtime_pw = creds
-        .password(TENANT_A, &format!("{COMPUTE}/{}", a.ident))
+        .mint(TENANT_A, &format!("{COMPUTE}/{}", a.ident), true)
         .await
         .expect("runtime credential");
     let runtime_url = format!(

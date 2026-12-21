@@ -69,12 +69,108 @@ pub fn managed_db_server_env(
     }
 }
 
-/// Generates + seals + persists a stable password per managed-DB workload.
+/// Generates + seals + persists a stable password per managed-DB workload, and proves which
+/// project INCARNATION minted it.
+///
+/// # Ownership
+///
+/// A credential is the key to a physical database, and the database's name is derived from the
+/// project NAME — which can be deleted and created again. So every credential is paired with an
+/// **ownership marker** (`managed-sql-owned/<project>/<key>`, sealed with the same envelope) naming
+/// the credential's key, the [incarnation](boatramp_core::project::INCARNATION_PREFIX) that minted
+/// it, and the SHA-256 of the sealed credential blob. A credential is usable only when its marker
+/// unseals, names exactly this key, names the project's CURRENT incarnation, and matches the
+/// blob — so a credential left behind by an earlier project of the same name, moved from another
+/// key, or planted by a restore is refused, never adopted. (The envelope takes no associated data,
+/// so the binding lives in the sealed marker instead of the credential's own ciphertext; the
+/// credential blob itself stays in the format older versions read, which keeps a mixed-version
+/// cluster serving during a rolling upgrade.)
+///
+/// Only provisioning mints ([`mint`](Self::mint)); serving and DSN paths read
+/// ([`read`](Self::read)) and refuse an absent or foreign credential.
+///
+/// A credential an older version wrote has no marker. Under a project that predates
+/// incarnations ([`is_legacy_class_incarnation`](boatramp_core::project::is_legacy_class_incarnation))
+/// it is adopted on first use — its marker is written then — unless a soft-delete tombstone shows
+/// it belonged to an earlier project of the same name. Under a project created by this version an
+/// unmarked credential is refused.
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
 pub struct ManagedSqlCredentials {
     kv: Arc<dyn KvStore>,
     envelope: Arc<dyn KeyEnvelope>,
+}
+
+/// The sealed ownership marker stored beside a credential (see [`ManagedSqlCredentials`]).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnershipMarker {
+    /// Format version (1).
+    v: u32,
+    /// The full KV key of the credential this marker vouches for.
+    cred_key: String,
+    /// The incarnation of the project that minted the credential.
+    incarnation: String,
+    /// Hex SHA-256 of the sealed credential blob.
+    sha256: String,
+    /// Whether the provisioning that minted it has completed (a tenant's first provision writes
+    /// the marker before its DDL runs, so a retry after a failed DDL resumes rather than meeting
+    /// its own half-created objects as foreign).
+    provisioned: bool,
+}
+
+/// Where a credential stands relative to the project's current incarnation.
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CredState {
+    /// No credential under the key.
+    Absent,
+    /// Minted by the current incarnation (its marker is valid).
+    Owned {
+        /// Whether the provisioning that minted it completed.
+        provisioned: bool,
+    },
+    /// Written by an older version, unmarked, under a project that predates incarnations, and not
+    /// claimed by a soft-delete tombstone — adoptable.
+    LegacyUnbound,
+    /// Present but not this incarnation's: refuse. The reason is safe to show an operator (it
+    /// names keys and incarnations, never a secret).
+    Foreign(String),
+}
+
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+fn blob_sha256(blob: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(blob))
+}
+
+/// Serializes the mint (get-then-put) of a credential process-wide (two concurrent first-mints of
+/// one key would otherwise both generate + put).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+static MINT_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Per-tenant first-provision serialization: the adoption decision (state → probe → mint) for one
+/// credential key runs under its own lock, so two concurrent first provisions of the same tenant in
+/// this process cannot each meet the other's freshly created objects as foreign. Other tenants are
+/// not blocked (the probe is a network round trip).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+pub(crate) async fn provision_lock(key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let lock = {
+        let mut map = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bounded: drop entries no one holds before inserting.
+        if map.len() > 1024 {
+            map.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        map.entry(key.to_string()).or_default().clone()
+    };
+    lock.lock_owned().await
 }
 
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -88,11 +184,19 @@ impl ManagedSqlCredentials {
 
     /// The shared key prefix every sealed managed-SQL credential lives under. Also the
     /// scan prefix the orphan sweep enumerates (see [`list_cred_keys`](Self::list_cred_keys)).
-    pub(crate) const CRED_PREFIX: &'static str = "managed-sql-cred/";
+    pub(crate) const CRED_PREFIX: &'static str = boatramp_core::managed_sql_state::CRED_PREFIX;
 
     /// KV key holding a workload's sealed password.
-    fn key(project: &str, workload: &str) -> String {
+    pub(crate) fn key(project: &str, workload: &str) -> String {
         format!("{}{project}/{workload}", Self::CRED_PREFIX)
+    }
+
+    /// KV key holding the ownership marker of a workload's credential.
+    pub(crate) fn marker_key(project: &str, workload: &str) -> String {
+        format!(
+            "{}{project}/{workload}",
+            boatramp_core::managed_sql_state::OWNED_PREFIX
+        )
     }
 
     /// Borrow the underlying KV + envelope — so a caller holding only a
@@ -121,32 +225,192 @@ impl ManagedSqlCredentials {
             .map_err(|e| e.to_string())
     }
 
-    /// The stable password for managed DB `workload` in `project`: unsealed from the
-    /// store if present, else generated (32 random bytes → hex), sealed, and stored.
-    /// Idempotent + stable across restarts, so the DB (initialized with it on first
-    /// boot) keeps accepting the same credential.
-    ///
-    /// Idempotent + stable: a re-fetch always returns the first-minted value. The mint
-    /// (get-then-put) is serialized **process-wide** by a mint lock, so two concurrent
-    /// first-mints of the same key can't both generate + put (the in-process TOCTOU — two
-    /// callers would otherwise race to a mismatch). The common already-sealed read below
-    /// takes NO lock. A multi-NODE cluster still needs a KV put-if-absent/CAS to be
-    /// race-free across nodes (tracked as a follow-up — this closes the single-node race).
-    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
-    pub async fn password(&self, project: &str, workload: &str) -> Result<String, String> {
-        let key = Self::key(project, workload);
-        // Fast path: an already-sealed credential (the overwhelming common case) — no lock.
-        if let Some(sealed) = self.kv.get(&key).await.map_err(|e| e.to_string())? {
-            return self.unseal(&sealed, workload).await;
+    /// The project's current incarnation.
+    pub(crate) async fn incarnation(&self, project: &str) -> Result<String, String> {
+        boatramp_core::deploy::load_project_incarnation(self.kv.as_ref(), project)
+            .await
+            .map_err(|e| format!("project {project:?} incarnation: {e}"))
+    }
+
+    /// Whether a soft-delete tombstone written by an older version claims `workload`'s
+    /// credential in `project` (the tombstone kept it for recovery): such a credential belongs to
+    /// the soft-deleted tenant, not to whoever holds the name now, so it is never adopted.
+    async fn claimed_by_legacy_tombstone(
+        &self,
+        project: &str,
+        workload: &str,
+    ) -> Result<bool, String> {
+        let prefix = format!(
+            "{}{project}/",
+            boatramp_core::managed_sql_state::LEGACY_TOMBSTONE_PREFIX
+        );
+        for key in self
+            .kv
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let Some(bytes) = self.kv.get(&key).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            // An undecodable tombstone could claim anything: treat it as claiming (fail closed).
+            let Ok(ts) = serde_json::from_slice::<crate::tenant_tombstone::Tombstone>(&bytes)
+            else {
+                return Ok(true);
+            };
+            let cw = ts.cred_workload.as_str();
+            if !cw.is_empty() && (workload == cw || workload.starts_with(&format!("{cw}/"))) {
+                return Ok(true);
+            }
         }
-        // Mint path: serialize so concurrent first-mints don't double-generate. Held only
-        // across the re-check + mint below, never the common read above.
-        static MINT_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-            std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+        Ok(false)
+    }
+
+    /// Classify `workload`'s credential in `project` against the project's current incarnation —
+    /// read-only (never writes, never unseals the credential itself; it unseals the marker).
+    pub(crate) async fn state(&self, project: &str, workload: &str) -> Result<CredState, String> {
+        let key = Self::key(project, workload);
+        let Some(blob) = self.kv.get(&key).await.map_err(|e| e.to_string())? else {
+            return Ok(CredState::Absent);
+        };
+        let incarnation = self.incarnation(project).await?;
+        let marker_key = Self::marker_key(project, workload);
+        let Some(sealed_marker) = self.kv.get(&marker_key).await.map_err(|e| e.to_string())? else {
+            if boatramp_core::project::is_legacy_class_incarnation(&incarnation)
+                && !self.claimed_by_legacy_tombstone(project, workload).await?
+            {
+                return Ok(CredState::LegacyUnbound);
+            }
+            return Ok(CredState::Foreign(format!(
+                "credential {key} has no ownership marker, so project {project:?} (incarnation \
+                 {incarnation}) did not mint it"
+            )));
+        };
+        let marker = match self.envelope.unwrap(&sealed_marker).await {
+            Ok(plain) => serde_json::from_slice::<OwnershipMarker>(&plain).ok(),
+            Err(_) => None,
+        };
+        let Some(marker) = marker else {
+            return Ok(CredState::Foreign(format!(
+                "the ownership marker of {key} does not unseal or decode"
+            )));
+        };
+        if marker.v != 1 || marker.cred_key != key {
+            return Ok(CredState::Foreign(format!(
+                "the ownership marker at {marker_key} vouches for a different credential"
+            )));
+        }
+        if marker.incarnation != incarnation {
+            return Ok(CredState::Foreign(format!(
+                "credential {key} was minted by incarnation {} of project {project:?}, not the \
+                 current one ({incarnation}) — it belongs to an earlier project of the same name",
+                marker.incarnation
+            )));
+        }
+        if marker.sha256 != blob_sha256(&blob) {
+            return Ok(CredState::Foreign(format!(
+                "credential {key} does not match its ownership marker (replaced after it was minted)"
+            )));
+        }
+        Ok(CredState::Owned {
+            provisioned: marker.provisioned,
+        })
+    }
+
+    async fn seal_marker(
+        &self,
+        key: &str,
+        incarnation: &str,
+        blob: &[u8],
+        provisioned: bool,
+    ) -> Result<Vec<u8>, String> {
+        let marker = OwnershipMarker {
+            v: 1,
+            cred_key: key.to_string(),
+            incarnation: incarnation.to_string(),
+            sha256: blob_sha256(blob),
+            provisioned,
+        };
+        let plain = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
+        self.envelope.wrap(&plain).await.map_err(|e| e.to_string())
+    }
+
+    /// Write the ownership marker for the credential currently stored under `workload` (adopting
+    /// a legacy credential, or flipping `provisioned`).
+    async fn write_marker(
+        &self,
+        project: &str,
+        workload: &str,
+        provisioned: bool,
+    ) -> Result<(), String> {
+        let key = Self::key(project, workload);
+        let Some(blob) = self.kv.get(&key).await.map_err(|e| e.to_string())? else {
+            return Err(format!("credential {key} vanished"));
+        };
+        let incarnation = self.incarnation(project).await?;
+        let sealed = self
+            .seal_marker(&key, &incarnation, &blob, provisioned)
+            .await?;
+        self.kv
+            .put(&Self::marker_key(project, workload), sealed)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record that the provisioning which minted `workload`'s credential completed.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn mark_provisioned(
+        &self,
+        project: &str,
+        workload: &str,
+    ) -> Result<(), String> {
+        match self.state(project, workload).await? {
+            CredState::Owned { provisioned: true } => Ok(()),
+            CredState::Owned { provisioned: false } | CredState::LegacyUnbound => {
+                self.write_marker(project, workload, true).await
+            }
+            CredState::Absent => Err(format!(
+                "credential {} is absent",
+                Self::key(project, workload)
+            )),
+            CredState::Foreign(why) => Err(why),
+        }
+    }
+
+    /// **Provisioning only.** The stable password for managed DB `workload` in `project`: the
+    /// credential this incarnation already minted, else a fresh one (32 random bytes → hex) sealed
+    /// and stored together with its ownership marker. A legacy credential is adopted; a foreign
+    /// one is refused. `provisioned` is the marker's completion bit for a fresh mint.
+    ///
+    /// Idempotent + stable across restarts (the DB is initialized with the first-minted value).
+    /// The mint (get-then-put) is serialized process-wide; a multi-NODE cluster still needs a KV
+    /// put-if-absent to be race-free across nodes (a tracked follow-up).
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub async fn mint(
+        &self,
+        project: &str,
+        workload: &str,
+        provisioned: bool,
+    ) -> Result<String, String> {
+        match self.state(project, workload).await? {
+            CredState::Owned { .. } => return self.unseal_key(project, workload).await,
+            CredState::LegacyUnbound => {
+                self.write_marker(project, workload, true).await?;
+                return self.unseal_key(project, workload).await;
+            }
+            CredState::Foreign(why) => return Err(why),
+            CredState::Absent => {}
+        }
         let _guard = MINT_LOCK.lock().await;
         // Re-check under the lock — a concurrent mint may have sealed it meanwhile.
-        if let Some(sealed) = self.kv.get(&key).await.map_err(|e| e.to_string())? {
-            return self.unseal(&sealed, workload).await;
+        match self.state(project, workload).await? {
+            CredState::Owned { .. } => return self.unseal_key(project, workload).await,
+            CredState::LegacyUnbound => {
+                self.write_marker(project, workload, true).await?;
+                return self.unseal_key(project, workload).await;
+            }
+            CredState::Foreign(why) => return Err(why),
+            CredState::Absent => {}
         }
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(|e| format!("rng: {e}"))?;
@@ -156,8 +420,55 @@ impl ManagedSqlCredentials {
             .wrap(password.as_bytes())
             .await
             .map_err(|e| e.to_string())?;
-        self.kv.put(&key, sealed).await.map_err(|e| e.to_string())?;
+        let key = Self::key(project, workload);
+        let incarnation = self.incarnation(project).await?;
+        let marker = self
+            .seal_marker(&key, &incarnation, &sealed, provisioned)
+            .await?;
+        self.kv
+            .write_batch(vec![
+                boatramp_core::kv::WriteOp::Put(key, sealed),
+                boatramp_core::kv::WriteOp::Put(Self::marker_key(project, workload), marker),
+            ])
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(password)
+    }
+
+    /// The bootstrap superuser password of the install's own managed server `compute` (keyed under
+    /// the reserved `default` project, which can never be deleted or re-created). Minted on first
+    /// use — the server is initialized with it at its first launch.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub async fn superuser_password(&self, compute: &str) -> Result<String, String> {
+        self.mint(boatramp_core::project::DEFAULT_PROJECT, compute, true)
+            .await
+    }
+
+    /// **Serving.** The password for `workload` in `project`, only if this incarnation minted it
+    /// (a legacy credential is adopted on this first read). Never mints: an absent credential is
+    /// "not provisioned", a foreign one is refused.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub async fn read(&self, project: &str, workload: &str) -> Result<String, String> {
+        match self.state(project, workload).await? {
+            CredState::Owned { .. } => self.unseal_key(project, workload).await,
+            CredState::LegacyUnbound => {
+                self.write_marker(project, workload, true).await?;
+                self.unseal_key(project, workload).await
+            }
+            CredState::Absent => Err(format!(
+                "managed database credential {workload:?} of project {project:?} is not \
+                 provisioned yet"
+            )),
+            CredState::Foreign(why) => Err(format!("refusing a foreign credential: {why}")),
+        }
+    }
+
+    async fn unseal_key(&self, project: &str, workload: &str) -> Result<String, String> {
+        let key = Self::key(project, workload);
+        let Some(sealed) = self.kv.get(&key).await.map_err(|e| e.to_string())? else {
+            return Err(format!("credential {key} vanished"));
+        };
+        self.unseal(&sealed, workload).await
     }
 
     /// Unseal a stored credential blob to its UTF-8 password.
@@ -174,11 +485,7 @@ impl ManagedSqlCredentials {
     /// Whether a workload's sealed credential is already present in the store — a
     /// **read-only** probe (`kv.get` only, NEVER `put`/`wrap`), so it is safe to call
     /// from a provisioning drift-repair **dry-run** (which must be provably
-    /// side-effect-free). Unlike [`password`](Self::password) it does not create-if-absent
-    /// or seal anything; it just reports presence. The value is not unsealed (presence is
-    /// all a repair probe needs), so a corrupt/undecryptable blob still reads as "present"
-    /// — the apply path's [`password`](Self::password) is the one that would surface an
-    /// unseal error.
+    /// side-effect-free). It just reports presence; ownership is [`state`](Self::state)'s job.
     #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
     pub async fn is_sealed(&self, project: &str, workload: &str) -> Result<bool, String> {
         let key = Self::key(project, workload);
@@ -190,44 +497,132 @@ impl ManagedSqlCredentials {
             .is_some())
     }
 
-    /// The **read-only** unseal branch of [`password`](Self::password): return the plaintext
-    /// credential for `workload` in `project` if one is already sealed in the store, else
-    /// `Ok(None)`. Unlike [`password`](Self::password) it NEVER generates / `wrap`s / `put`s —
-    /// so it is safe to call from a provisioning drift-repair **dry-run** that must be provably
-    /// side-effect-free (a dry-run needs the plaintext to attempt a diagnostic connect, but must
-    /// never create-if-absent the credential the way `password` does). `Ok(None)` means the
-    /// credential has not been sealed yet (e.g. a pre-v0.4.25 tenant whose owner role — and thus
-    /// owner credential — never existed); the caller reports that role's connectivity as an
-    /// as-yet-unverifiable `skipped`, not an error or a KV write.
+    /// The **read-only** form of [`read`](Self::read): the plaintext credential if this
+    /// incarnation owns it (or it is an adoptable legacy one — NOT adopted here), `Ok(None)` when
+    /// absent, an error when foreign. It NEVER writes, so it is safe from a provisioning
+    /// drift-repair **dry-run** that must be provably side-effect-free.
     #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
     pub async fn get_sealed_password(
         &self,
         project: &str,
         workload: &str,
     ) -> Result<Option<String>, String> {
-        let key = Self::key(project, workload);
-        let Some(sealed) = self.kv.get(&key).await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let plain = self
-            .envelope
-            .unwrap(&sealed)
-            .await
-            .map_err(|e| e.to_string())?;
-        String::from_utf8(plain)
-            .map(Some)
-            .map_err(|_| format!("managed sql credential for {workload:?} is not valid UTF-8"))
+        match self.state(project, workload).await? {
+            CredState::Absent => Ok(None),
+            CredState::Owned { .. } | CredState::LegacyUnbound => {
+                self.unseal_key(project, workload).await.map(Some)
+            }
+            CredState::Foreign(why) => Err(format!("refusing a foreign credential: {why}")),
+        }
     }
 
-    /// Delete a workload's sealed credential (a tenant deprovision hook). Idempotent:
-    /// deleting an absent credential is a no-op (the underlying KV `delete` treats a
-    /// missing key as success), so re-running a teardown is harmless.
+    /// Delete a workload's sealed credential and its ownership marker (a tenant deprovision hook).
+    /// Idempotent: deleting an absent credential is a no-op.
     #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
     pub async fn delete(&self, project: &str, workload: &str) -> Result<(), String> {
         self.kv
-            .delete(&Self::key(project, workload))
+            .write_batch(vec![
+                boatramp_core::kv::WriteOp::Delete(Self::key(project, workload)),
+                boatramp_core::kv::WriteOp::Delete(Self::marker_key(project, workload)),
+            ])
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Every credential key (the `workload` segment) of a tenant UNIT — the exact `unit` key plus
+    /// everything under `unit/` (an owner, app-role or per-replica credential derived from it).
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn unit_keys(&self, project: &str, unit: &str) -> Result<Vec<String>, String> {
+        let base = Self::key(project, unit);
+        let mut out = Vec::new();
+        if self
+            .kv
+            .get(&base)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            out.push(unit.to_string());
+        }
+        let prefix = format!("{base}/");
+        let strip = format!("{}{project}/", Self::CRED_PREFIX);
+        for k in self
+            .kv
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(w) = k.strip_prefix(&strip) {
+                out.push(w.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// A tenant unit's sealed credential blobs (still sealed — recovery material), keyed by their
+    /// `workload` segment. Read-only; [`delete_unit`](Self::delete_unit) removes them once the
+    /// caller has stored them in a leftover record bound to the incarnation.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn unit_blobs(
+        &self,
+        project: &str,
+        unit: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+        let mut blobs = std::collections::BTreeMap::new();
+        for w in self.unit_keys(project, unit).await? {
+            if let Some(blob) = self
+                .kv
+                .get(&Self::key(project, &w))
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                blobs.insert(w, blob);
+            }
+        }
+        Ok(blobs)
+    }
+
+    /// Delete every credential of a tenant unit, each with its ownership marker.
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn delete_unit(&self, project: &str, unit: &str) -> Result<(), String> {
+        let mut ops = Vec::new();
+        for w in self.unit_keys(project, unit).await? {
+            ops.push(boatramp_core::kv::WriteOp::Delete(Self::key(project, &w)));
+            ops.push(boatramp_core::kv::WriteOp::Delete(Self::marker_key(
+                project, &w,
+            )));
+        }
+        // The unit's own marker even if its credential is already gone.
+        ops.push(boatramp_core::kv::WriteOp::Delete(Self::marker_key(
+            project, unit,
+        )));
+        self.kv.write_batch(ops).await.map_err(|e| e.to_string())
+    }
+
+    /// Put recovered credentials back into the live keyspace under `project`, each with a fresh
+    /// ownership marker bound to the project's CURRENT incarnation (recovery is only ever offered
+    /// to the incarnation that soft-deleted them).
+    #[cfg_attr(not(feature = "handlers"), allow(dead_code))]
+    pub(crate) async fn restore_unit(
+        &self,
+        project: &str,
+        creds: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), String> {
+        let incarnation = self.incarnation(project).await?;
+        let mut ops = Vec::new();
+        for (w, blob) in creds {
+            let key = Self::key(project, w);
+            let marker = self.seal_marker(&key, &incarnation, blob, true).await?;
+            ops.push(boatramp_core::kv::WriteOp::Put(key, blob.clone()));
+            ops.push(boatramp_core::kv::WriteOp::Put(
+                Self::marker_key(project, w),
+                marker,
+            ));
+        }
+        if !ops.is_empty() {
+            self.kv.write_batch(ops).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -320,6 +715,20 @@ fn managed_db_caps() -> Vec<String> {
 
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 impl ManagedDbEnv {
+    /// The password a managed DB server is initialized with at launch. The install's OWN servers
+    /// (the shared server, the single-tenant install — both under the reserved `default` project,
+    /// which can never be deleted or re-created) are bootstrapped here, so their credential is
+    /// minted on first launch. A per-tenant server under any other project was registered by
+    /// provisioning, which minted its credential first; here it is only read, so a launch can
+    /// never mint a credential for a tenant that provisioning did not create.
+    async fn server_init_password(&self, project: &str, workload: &str) -> Result<String, String> {
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            self.creds.mint(project, workload, true).await
+        } else {
+            self.creds.read(project, workload).await
+        }
+    }
+
     /// Build from the handler `sql` `databases` config + the credential store,
     /// selecting only the **managed** ones (compute-backed, no `password_env`).
     /// A database with an unparsable engine or missing parts is skipped (config
@@ -539,7 +948,7 @@ impl ManagedDbEnv {
         let app_cred_workload = crate::tenant_sql::rls_app_credential_workload_key(workload);
         let app_password = self
             .creds
-            .password(project, &app_cred_workload)
+            .mint(project, &app_cred_workload, true)
             .await
             .map_err(|e| format!("rls app-role credential ({app_role}): {e}"))?;
 
@@ -829,7 +1238,7 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
         // `<base>-<ident>` for a Single per-tenant container. So the init password and
         // the handler's connection password agree by construction (the resolver keys
         // it identically).
-        match self.creds.password(project, workload).await {
+        match self.server_init_password(project, workload).await {
             Ok(password) => managed_db_server_env(db.kind, &db.database, &db.user, &password),
             Err(e) => {
                 // Fail closed on the env: without the sealed credential we must not
@@ -871,7 +1280,7 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
         // Resolve the init superuser's sealed password (same key the server-init env used,
         // so this connects as exactly the user the image initialized). A credential we
         // can't yet resolve means "not ready" (don't claim service-ready blindly).
-        let Ok(password) = self.creds.password(project, workload).await else {
+        let Ok(password) = self.creds.read(project, workload).await else {
             return Some(false);
         };
         // Connect to the DB's OWN database as the superuser and run a real `SELECT 1`:
@@ -909,7 +1318,7 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
         // read branch here (it never mints a fresh, mismatched one on this path).
         let password = self
             .creds
-            .password(project, workload)
+            .read(project, workload)
             .await
             .map_err(|e| format!("credential ({workload}): {e}"))?;
         match db.tenant {
@@ -1030,7 +1439,7 @@ impl ManagedDbEnvResolver for ManagedDbEnv {
         }
         // The bootstrap superuser's sealed password (same key the server-init env + the
         // readiness probe use). Unresolvable yet ⇒ not ready to reconcile; retry next tick.
-        let Ok(password) = self.creds.password(project, workload).await else {
+        let Ok(password) = self.creds.read(project, workload).await else {
             return false;
         };
         // Read-only existence probe for the STABLE non-superuser app role, as the bootstrap
@@ -2042,7 +2451,7 @@ impl NodeOperatorSql {
                         ))
                     })?;
                     ManagedSqlCredentials::new(self.kv.clone(), envelope)
-                        .password(&target.cred_project, &target.cred_workload)
+                        .read(&target.cred_project, &target.cred_workload)
                         .await
                         .map_err(SqlError::other)?
                 }
@@ -3622,11 +4031,11 @@ mod tests {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
 
-        let pw = creds.password("default", "pg").await.unwrap();
+        let pw = creds.mint("default", "pg", true).await.unwrap();
         assert_eq!(pw.len(), 64, "32 random bytes, hex-encoded");
 
         // Stable: a second call unseals the stored value, it is not regenerated.
-        assert_eq!(creds.password("default", "pg").await.unwrap(), pw);
+        assert_eq!(creds.mint("default", "pg", true).await.unwrap(), pw);
 
         // Stored SEALED, never in cleartext.
         let raw = kv
@@ -3646,10 +4055,10 @@ mod tests {
 
         // A fresh store instance (a restart) unseals the SAME password.
         let after_restart = ManagedSqlCredentials::new(kv, Arc::new(ReverseEnvelope));
-        assert_eq!(after_restart.password("default", "pg").await.unwrap(), pw);
+        assert_eq!(after_restart.mint("default", "pg", true).await.unwrap(), pw);
 
         // A different workload gets a different password.
-        assert_ne!(creds.password("default", "other").await.unwrap(), pw);
+        assert_ne!(creds.mint("default", "other", true).await.unwrap(), pw);
     }
 
     /// `is_sealed` is a read-only presence probe: it NEVER creates/seals a credential (so it is
@@ -3670,10 +4079,178 @@ mod tests {
         );
 
         // Seal it via the (mutating) password path, then is_sealed reports true.
-        let _ = creds.password("acme", "pg/tenant/owner").await.unwrap();
+        let _ = creds.mint("acme", "pg/tenant/owner", true).await.unwrap();
         assert!(creds.is_sealed("acme", "pg/tenant/owner").await.unwrap());
         // A different workload is still absent.
         assert!(!creds.is_sealed("acme", "pg/tenant").await.unwrap());
+    }
+
+    /// Create project `name` through the store (a fresh, random incarnation), returning it.
+    async fn create_project(kv: &Arc<dyn KvStore>, name: &str) -> String {
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: name.into(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap();
+        deploy.project_incarnation(name).await.unwrap()
+    }
+
+    /// HIGH-1 (round 3): a credential is usable only when its sealed ownership marker names its
+    /// exact key, the project's CURRENT incarnation and the stored blob. A credential replaced
+    /// after minting, moved to another key, or left by an earlier incarnation of the same project
+    /// name is FOREIGN — `read` refuses it and `mint` never adopts it.
+    #[tokio::test]
+    async fn ownership_marker_binds_the_credential_to_key_incarnation_and_blob() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let inc = create_project(&kv, "acme").await;
+        assert!(!boatramp_core::project::is_legacy_class_incarnation(&inc));
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+
+        // Serving never mints.
+        let err = creds.read("acme", "pg/t").await.unwrap_err();
+        assert!(err.contains("not provisioned"), "{err}");
+        assert!(
+            kv.get("managed-sql-cred/acme/pg/t")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Provisioning mints credential + marker; serving reads it back.
+        let pw = creds.mint("acme", "pg/t", false).await.unwrap();
+        assert_eq!(
+            creds.state("acme", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: false }
+        );
+        creds.mark_provisioned("acme", "pg/t").await.unwrap();
+        assert_eq!(creds.read("acme", "pg/t").await.unwrap(), pw);
+
+        // REPLACED blob (a restore planting another sealed value under the key) → foreign.
+        let original = kv.get("managed-sql-cred/acme/pg/t").await.unwrap().unwrap();
+        kv.put("managed-sql-cred/acme/pg/t", b"tnalp".to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            creds.state("acme", "pg/t").await.unwrap(),
+            CredState::Foreign(_)
+        ));
+        assert!(creds.read("acme", "pg/t").await.is_err());
+        assert!(
+            creds.mint("acme", "pg/t", true).await.is_err(),
+            "never adopted"
+        );
+        kv.put("managed-sql-cred/acme/pg/t", original.clone())
+            .await
+            .unwrap();
+        assert_eq!(creds.read("acme", "pg/t").await.unwrap(), pw);
+
+        // MOVED to another key (credential + its marker copied under `pg/u`) → foreign.
+        let marker = kv
+            .get("managed-sql-owned/acme/pg/t")
+            .await
+            .unwrap()
+            .unwrap();
+        kv.put("managed-sql-cred/acme/pg/u", original.clone())
+            .await
+            .unwrap();
+        kv.put("managed-sql-owned/acme/pg/u", marker).await.unwrap();
+        assert!(matches!(
+            creds.state("acme", "pg/u").await.unwrap(),
+            CredState::Foreign(_)
+        ));
+
+        // ANOTHER INCARNATION of the same name (the project deleted and created again while the
+        // credential survived) → foreign.
+        kv.put(
+            &boatramp_core::project::incarnation_key("acme"),
+            b"ffffffffffffffffffffffffffffffff".to_vec(),
+        )
+        .await
+        .unwrap();
+        let state = creds.state("acme", "pg/t").await.unwrap();
+        let CredState::Foreign(why) = state else {
+            panic!("an earlier incarnation's credential must be foreign: {state:?}")
+        };
+        assert!(why.contains(&inc), "{why}");
+        assert!(creds.read("acme", "pg/t").await.is_err());
+        assert!(creds.mint("acme", "pg/t", true).await.is_err());
+    }
+
+    /// A credential an older version wrote has no marker: under a project created by THIS
+    /// version it is foreign; under a pre-incarnation project it is adopted on first use (the
+    /// marker written then) — unless a legacy soft-delete tombstone claims it.
+    #[tokio::test]
+    async fn unmarked_credentials_are_adopted_only_under_pre_incarnation_projects() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+        let sealed = |pw: &str| pw.bytes().rev().collect::<Vec<u8>>();
+
+        // Fresh incarnation: an unmarked credential is refused.
+        create_project(&kv, "fresh").await;
+        kv.put("managed-sql-cred/fresh/pg/t", sealed("old"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            creds.state("fresh", "pg/t").await.unwrap(),
+            CredState::Foreign(_)
+        ));
+        assert!(creds.read("fresh", "pg/t").await.is_err());
+
+        // Pre-incarnation (record-less here): adopted, marker written.
+        kv.put("managed-sql-cred/legacy/pg/t", sealed("kept"))
+            .await
+            .unwrap();
+        assert_eq!(
+            creds.state("legacy", "pg/t").await.unwrap(),
+            CredState::LegacyUnbound
+        );
+        assert_eq!(creds.read("legacy", "pg/t").await.unwrap(), "kept");
+        assert!(
+            kv.get("managed-sql-owned/legacy/pg/t")
+                .await
+                .unwrap()
+                .is_some(),
+            "the adoption writes the marker"
+        );
+        assert_eq!(
+            creds.state("legacy", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: true }
+        );
+
+        // A legacy tombstone kept this credential for its soft-deleted tenant → never adopted.
+        kv.put("managed-sql-cred/legacy/pg/gone", sealed("theirs"))
+            .await
+            .unwrap();
+        kv.put(
+            "managed-sql-cred/legacy/pg/gone/owner",
+            sealed("theirs-owner"),
+        )
+        .await
+        .unwrap();
+        let ts = crate::tenant_tombstone::Tombstone {
+            version: 1,
+            project: "legacy".into(),
+            renamed_db: "db__deleted_5".into(),
+            cred_workload: "pg/gone".into(),
+            ..Default::default()
+        };
+        crate::tenant_tombstone::put(&kv, &ts).await.unwrap();
+        for w in ["pg/gone", "pg/gone/owner"] {
+            assert!(
+                matches!(
+                    creds.state("legacy", w).await.unwrap(),
+                    CredState::Foreign(_)
+                ),
+                "{w}"
+            );
+        }
     }
 
     #[test]
@@ -3756,12 +4333,12 @@ mod tests {
         // replica -0 (its owning replica is GONE) and -1 (still live).
         let seed = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
         for inst in ["acme-web-0", "acme-web-1"] {
-            seed.password("acme", &dynamic_cred_workload_key("pg", "acme", inst))
+            seed.mint("acme", &dynamic_cred_workload_key("pg", "acme", inst), true)
                 .await
                 .unwrap();
         }
         // A non-dynamic persistent credential (the shared superuser) must be ignored entirely.
-        seed.password("default", "pg").await.unwrap();
+        seed.mint("default", "pg", true).await.unwrap();
 
         // A Shared, project-scoped managed binding on compute `pg`, so `resolve_spec` resolves
         // the owner-role model the sweep rebuilds the revoke target from.
@@ -3844,9 +4421,10 @@ mod tests {
         // An orphaned dynamic cred for project `acme`, replica id `acme-web-api-0`
         // (project `acme` + workload `web-api` + replica 0 — its owning replica is GONE).
         let seed = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
-        seed.password(
+        seed.mint(
             "acme",
             &dynamic_cred_workload_key("pg", "acme", "acme-web-api-0"),
+            true,
         )
         .await
         .unwrap();
@@ -3962,8 +4540,8 @@ mod tests {
         reg_workload(&deploy, "default", "pg").await;
         reg_workload(&deploy, "default", "bramp-db-ctrl").await;
         // Seal node-minted managed credentials for BOTH (the applied `control` has one too).
-        creds.password("default", "pg").await.unwrap();
-        creds.password("default", "bramp-db-ctrl").await.unwrap();
+        creds.mint("default", "pg", true).await.unwrap();
+        creds.mint("default", "bramp-db-ctrl", true).await.unwrap();
         // A co-located GENERIC (unsealed) workload under default must NOT be considered.
         reg_workload(&deploy, "default", "sidecar").await;
 
@@ -3977,7 +4555,7 @@ mod tests {
         // Mutation sense: a SECOND node-minted non-`bramp-db` default workload makes it ambiguous
         // (the node can no longer prove which owns the shared cluster) ⇒ fail closed.
         reg_workload(&deploy, "default", "pg2").await;
-        creds.password("default", "pg2").await.unwrap();
+        creds.mint("default", "pg2", true).await.unwrap();
         assert_eq!(
             legacy_data_volume_claimant(&BTreeMap::new(), &deploy, &creds).await,
             None,
@@ -3992,9 +4570,9 @@ mod tests {
         // the `default` project rows are excluded.
         let (deploy, creds) = deploy_and_creds();
         reg_workload(&deploy, "acme", "pg-acme_a").await;
-        creds.password("acme", "pg-acme_a").await.unwrap(); // node-minted Single ⇒ authorized
+        creds.mint("acme", "pg-acme_a", true).await.unwrap(); // node-minted Single ⇒ authorized
         reg_workload(&deploy, "beta", "pg-beta_b").await;
-        creds.password("beta", "pg-beta_b").await.unwrap(); // node-minted Single ⇒ authorized
+        creds.mint("beta", "pg-beta_b", true).await.unwrap(); // node-minted Single ⇒ authorized
         reg_workload(&deploy, "evil", "stolen").await; // UNSEALED (PUT) ⇒ NOT authorized
         reg_workload(&deploy, "default", "pg").await; // default row ⇒ excluded (the `data` case)
 
@@ -4165,7 +4743,7 @@ mod tests {
         // used. (`creds` moved into `env`; re-key over the shared kv with the same scheme.)
         let conn = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
         assert_eq!(
-            conn.password("default", &workload).await.unwrap(),
+            conn.mint("default", &workload, true).await.unwrap(),
             pw,
             "GATE: the init and handler-connection passwords are the SAME sealed credential"
         );
@@ -4179,6 +4757,14 @@ mod tests {
         let derived_acme = crate::managed_db_declare::derived_workload("acme", name);
         let ident = boatramp_storage::tenant_provision::sanitize_ident("acme");
         let per_tenant = format!("{derived_acme}-{ident}");
+        // A per-tenant server's credential is minted by provisioning (`provision_single`), never
+        // by the launch env: before it is, the env is EMPTY (fail closed) …
+        assert!(
+            env.managed_db_env("acme", &per_tenant).await.is_empty(),
+            "GATE: a launch never mints a per-tenant credential provisioning did not create"
+        );
+        conn.mint("acme", &per_tenant, true).await.unwrap();
+        // … and once it is, the env resolves.
         let e2 = env.managed_db_env("acme", &per_tenant).await;
         assert!(
             e2.contains(&("POSTGRES_DB".into(), name.into())),
@@ -4230,7 +4816,12 @@ mod tests {
         dbs.insert("metrics".to_string(), pg_metrics);
 
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
-        let creds = ManagedSqlCredentials::new(kv, Arc::new(ReverseEnvelope));
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+        // The per-tenant servers' credentials, as provisioning mints them.
+        let seed = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+        for w in ["pg-metrics-acme", "pg-acme"] {
+            seed.mint("acme", w, true).await.unwrap();
+        }
         let env = ManagedDbEnv::from_config(
             &dbs,
             creds,

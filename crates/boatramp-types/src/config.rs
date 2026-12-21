@@ -147,8 +147,7 @@ impl DeployConfig {
     pub fn from_ron(text: &str) -> Result<Self, ConfigError> {
         let options = ron::Options::default()
             .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
-        let config: Self = options
-            .from_str(text)
+        let config: Self = crate::tenancy::ron_from_str(&options, text)
             .map_err(|err| ConfigError::parse(err.to_string()))?;
         config.compile_check()?;
         Ok(config)

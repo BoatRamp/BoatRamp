@@ -386,7 +386,7 @@ async fn provision_and_launch_tenant(
     // `managed_db_server_env(Postgres, DATABASE, APP_USER, tenant_pw)` does — so the
     // container `initdb`s the APP user with EXACTLY the credential the resolver will present.
     let tenant_pw = creds
-        .password(tenant, &workload.name)
+        .mint(tenant, &workload.name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     PrivilegeDirective::Rootless { uid: 999, gid: 999 }.apply(&mut spec);
