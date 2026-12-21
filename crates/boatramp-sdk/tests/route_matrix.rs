@@ -43,6 +43,20 @@ const NORMALISATION_PATHS: &[&str] = &[
     "/orders/a}b",
 ];
 
+/// Patterns (beyond the matched ones) whose specificity the matrix pins — topic-shaped ones too, since
+/// the build-time consumer check compares topics with the host's predicate and the SDK routers
+/// dispatch them with their own.
+const EXTRA_SPECIFICITY_PATTERNS: &[&str] = &[
+    "/*",
+    "/:kind",
+    "/orders/*",
+    "/orders/:id",
+    "/orders/created",
+    "/orders/**",
+    "/**",
+    "/a*b/:c/**",
+];
+
 fn host_match(pattern: &str, path: &str) -> Value {
     match boatramp_types::matcher::Pattern::compile(pattern)
         .unwrap()
@@ -99,6 +113,20 @@ fn host_and_rust_sdk_agree_with_the_shared_route_matrix() {
             }
         }
         matrix["cases"] = Value::Array(new_cases);
+        matrix["specificity"] = Value::Array(
+            patterns
+                .iter()
+                .map(String::as_str)
+                .chain(EXTRA_SPECIFICITY_PATTERNS.iter().copied())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|p| {
+                    let (literals, no_splat, std::cmp::Reverse(vars)) =
+                        boatramp_types::route::route_specificity(p).expect("a valid pattern");
+                    json!({ "pattern": p, "specificity": [literals, no_splat, vars] })
+                })
+                .collect(),
+        );
         matrix["canonical"] = Value::Array(
             paths
                 .iter()
@@ -148,6 +176,31 @@ fn host_and_rust_sdk_agree_with_the_shared_route_matrix() {
             boatramp_sdk::path_is_canonical(path),
             want,
             "RUST SDK canonical: {path}"
+        );
+    }
+    // ONE specificity order: the host's `route_specificity` (the build-time check) and the Rust
+    // SDK's runtime `Pattern::specificity` agree on every pattern (the TS router is asserted against
+    // the same rows by vitest).
+    let spec = matrix["specificity"]
+        .as_array()
+        .expect("specificity (re-bless)");
+    assert!(spec.len() >= EXTRA_SPECIFICITY_PATTERNS.len());
+    for row in spec {
+        let p = row["pattern"].as_str().unwrap();
+        let want = &row["specificity"];
+        let (literals, no_splat, std::cmp::Reverse(vars)) =
+            boatramp_types::route::route_specificity(p).unwrap();
+        assert_eq!(
+            json!([literals, no_splat, vars]),
+            *want,
+            "HOST specificity: {p}"
+        );
+        let (literals, no_splat, std::cmp::Reverse(vars)) =
+            boatramp_sdk::Pattern::compile(p).unwrap().specificity();
+        assert_eq!(
+            json!([literals, no_splat, vars]),
+            *want,
+            "RUST SDK specificity: {p}"
         );
     }
     for b in matrix["bad"].as_array().unwrap() {

@@ -321,8 +321,10 @@ impl Pattern {
     }
 
     /// Specificity for choosing among several matching routes: more literal characters first,
-    /// then no `**`, then fewer variable tokens.
-    pub(crate) fn specificity(&self) -> Specificity {
+    /// then no `**`, then fewer variable tokens — the host's `route_specificity` order (pinned
+    /// against it by the shared route matrix).
+    #[must_use]
+    pub fn specificity(&self) -> (usize, bool, std::cmp::Reverse<usize>) {
         let literals = self
             .toks
             .iter()

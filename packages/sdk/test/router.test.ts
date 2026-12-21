@@ -12,7 +12,15 @@ const matrix = JSON.parse(
   canonical: { path: string; canonical: boolean }[];
   bad: { pattern: string; error: boolean }[];
   methods: { declared: string[]; method: string; matches: boolean }[];
+  specificity: { pattern: string; specificity: [number, boolean, number] }[];
 };
+
+test("ONE specificity order: the TS router ranks patterns exactly as the host does", () => {
+  expect(matrix.specificity.length).toBeGreaterThan(8);
+  for (const { pattern, specificity: [literals, noSplat, vars] } of matrix.specificity) {
+    expect(Pattern.compile(pattern).specificity(), pattern).toEqual([literals, noSplat, -vars]);
+  }
+});
 
 describe("route patterns match like the host", () => {
   test.each(matrix.cases)("$pattern vs $path", ({ pattern, path, match }) => {

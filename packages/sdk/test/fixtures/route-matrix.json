@@ -3303,5 +3303,175 @@
       "matches": false,
       "method": "GET"
     }
+  ],
+  "specificity": [
+    {
+      "pattern": "*",
+      "specificity": [
+        0,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "**",
+      "specificity": [
+        0,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "**.js",
+      "specificity": [
+        3,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "/",
+      "specificity": [
+        1,
+        true,
+        0
+      ]
+    },
+    {
+      "pattern": "/*",
+      "specificity": [
+        1,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/**",
+      "specificity": [
+        1,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "/:kind",
+      "specificity": [
+        1,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/a*b/:c/**",
+      "specificity": [
+        5,
+        false,
+        3
+      ]
+    },
+    {
+      "pattern": "/a/*/c",
+      "specificity": [
+        5,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/api/**",
+      "specificity": [
+        5,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "/assets/*",
+      "specificity": [
+        8,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/count",
+      "specificity": [
+        6,
+        true,
+        0
+      ]
+    },
+    {
+      "pattern": "/files/**/raw",
+      "specificity": [
+        11,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "/orders",
+      "specificity": [
+        7,
+        true,
+        0
+      ]
+    },
+    {
+      "pattern": "/orders/*",
+      "specificity": [
+        8,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/orders/**",
+      "specificity": [
+        8,
+        false,
+        1
+      ]
+    },
+    {
+      "pattern": "/orders/:id",
+      "specificity": [
+        8,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/orders/:id/lines/:line",
+      "specificity": [
+        15,
+        true,
+        2
+      ]
+    },
+    {
+      "pattern": "/orders/created",
+      "specificity": [
+        15,
+        true,
+        0
+      ]
+    },
+    {
+      "pattern": "/u/:id.json",
+      "specificity": [
+        8,
+        true,
+        1
+      ]
+    },
+    {
+      "pattern": "/x-:a-:b",
+      "specificity": [
+        4,
+        true,
+        2
+      ]
+    }
   ]
 }
