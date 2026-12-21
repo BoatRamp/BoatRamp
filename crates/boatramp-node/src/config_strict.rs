@@ -35,7 +35,9 @@ impl fmt::Display for UnknownKey {
         if self.section.is_empty() {
             f.write_str("at the top level")?;
         } else {
-            write!(f, "in [{}]", self.section)?;
+            // Escaped: a section path carries user-chosen map keys (e.g. a listener name), so it must
+            // not inject a newline or quote into a log line or an API error.
+            write!(f, "in [{}]", self.section.escape_debug())?;
         }
         if let Some(s) = &self.suggestion {
             write!(f, " (did you mean {s:?}?)")?;
@@ -57,13 +59,32 @@ pub(crate) enum StrictError<E> {
     Other(E),
 }
 
-/// Each decode round re-reads the whole document, so a key a lenient struct dropped is seen again
-/// on every round: keep the first sighting of each (section, key).
-fn dedup(keys: Vec<UnknownKey>) -> Vec<UnknownKey> {
-    let mut seen = std::collections::BTreeSet::new();
-    keys.into_iter()
-        .filter(|k| seen.insert((k.section.clone(), k.key.clone())))
-        .collect()
+/// The unknown keys found so far, deduplicated ON INSERT. Each decode round re-reads the whole
+/// document, so a key a lenient struct dropped is seen again every round: keeping only the first
+/// sighting of each (section, key) bounds memory by the number of distinct keys, not rounds × keys.
+#[derive(Default)]
+struct Unknowns {
+    seen: std::collections::BTreeSet<(String, String)>,
+    keys: Vec<UnknownKey>,
+}
+
+impl Unknowns {
+    fn push(&mut self, k: UnknownKey) {
+        if self.seen.insert((k.section.clone(), k.key.clone())) {
+            self.keys.push(k);
+        }
+    }
+    fn extend(&mut self, ks: impl IntoIterator<Item = UnknownKey>) {
+        for k in ks {
+            self.push(k);
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    fn into_vec(self) -> Vec<UnknownKey> {
+        self.keys
+    }
 }
 
 /// Upper bound on splice-and-retry rounds (one per `deny_unknown_fields` refusal). A config with
@@ -144,6 +165,121 @@ fn split_ignored(path: &serde_ignored::Path<'_>) -> (String, String) {
     (segs.join("."), key)
 }
 
+// --- duplicate keys ----------------------------------------------------------------------------
+
+/// A shape-free pass over the whole document that refuses a DUPLICATE key in any map or struct at
+/// any depth. The typed decode cannot be trusted for this: a `BTreeMap` field (listeners, blob
+/// backends, databases) keeps the LAST of two equal keys, and the JSON path decodes through a
+/// `serde_json::Value`, which does the same for every object — so `{"serve": {"control_listen":
+/// "127.0.0.1:9", "control_listen": null}}` would silently load as `None`. Run through the real
+/// RON / JSON deserializer, so the error carries its position.
+struct NoDup;
+
+impl<'de> serde::Deserialize<'de> for NoDup {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoDupVisitor)
+    }
+}
+
+/// A map key, rendered for the duplicate check (config keys are strings; numbers / bools / chars
+/// are rendered as text).
+struct KeyText(String);
+
+impl<'de> serde::Deserialize<'de> for KeyText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = KeyText;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a map key")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+            fn visit_char<E: serde::de::Error>(self, v: char) -> Result<KeyText, E> {
+                Ok(KeyText(v.to_string()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct NoDupVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+    type Value = NoDup;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a config value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_i128<E>(self, _: i128) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_u128<E>(self, _: u128) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_char<E>(self, _: char) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_bytes<E>(self, _: &[u8]) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_none<E>(self) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_unit<E>(self) -> Result<NoDup, E> {
+        Ok(NoDup)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<NoDup, D::Error> {
+        <NoDup as serde::Deserialize>::deserialize(d)
+    }
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, d: D) -> Result<NoDup, D::Error> {
+        <NoDup as serde::Deserialize>::deserialize(d)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<NoDup, A::Error> {
+        while seq.next_element::<NoDup>()?.is_some() {}
+        Ok(NoDup)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<NoDup, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(KeyText(key)) = map.next_key::<KeyText>()? {
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format_args!(
+                    "duplicate key {key:?} (a config key may appear only once)"
+                )));
+            }
+            map.next_value::<NoDup>()?;
+        }
+        Ok(NoDup)
+    }
+}
+
 // --- RON ---------------------------------------------------------------------------------------
 
 /// One decode pass over RON text.
@@ -194,23 +330,29 @@ fn ron_pass<T: DeserializeOwned>(text: &str, options: &ron::Options) -> RonPass<
     }
 }
 
-/// Skip whitespace and RON comments from `i`.
+/// Whether `b[i..]` starts with `pat` (false past the end — never panics).
+fn at(b: &[u8], i: usize, pat: &[u8]) -> bool {
+    b.get(i..).is_some_and(|rest| rest.starts_with(pat))
+}
+
+/// Skip whitespace and RON comments from `i`. Never indexes past the end (an unterminated block
+/// comment stops at the end of input).
 fn ron_skip_ws(b: &[u8], mut i: usize) -> usize {
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
-        if b[i..].starts_with(b"//") {
+        if at(b, i, b"//") {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if b[i..].starts_with(b"/*") {
+        } else if at(b, i, b"/*") {
             let mut depth = 0usize;
             while i < b.len() {
-                if b[i..].starts_with(b"/*") {
+                if at(b, i, b"/*") {
                     depth += 1;
                     i += 2;
-                } else if b[i..].starts_with(b"*/") {
+                } else if at(b, i, b"*/") {
                     depth -= 1;
                     i += 2;
                     if depth == 0 {
@@ -221,28 +363,35 @@ fn ron_skip_ws(b: &[u8], mut i: usize) -> usize {
                 }
             }
         } else {
-            return i;
+            return i.min(b.len());
         }
     }
 }
 
+/// Skip a quoted run starting at the opening `quote` at `i`; returns the index just past the
+/// closing quote, or `None` when it is unterminated (truncated input).
+fn skip_quoted(b: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == quote => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Skip one RON value starting at `i` (strings, raw strings, chars, comments and nested
-/// brackets aware); returns the index just past it, or `None` on anything unexpected.
+/// brackets aware); returns the index just past it, or `None` on anything unexpected —
+/// including truncated input (an unterminated string, char, raw string or bracket). Every index
+/// it returns is `<= b.len()`.
 fn ron_skip_value(b: &[u8], mut i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let start = i;
     while i < b.len() {
         match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
+            b'"' => i = skip_quoted(b, i, b'"')?,
             b'r' if b.get(i + 1).is_some_and(|c| *c == b'#' || *c == b'"')
                 && (i == start || !is_ident_byte(b[i - 1])) =>
             {
@@ -261,22 +410,16 @@ fn ron_skip_value(b: &[u8], mut i: usize) -> Option<usize> {
                 let close: Vec<u8> = std::iter::once(b'"')
                     .chain(std::iter::repeat_n(b'#', hashes))
                     .collect();
-                while j < b.len() && !b[j..].starts_with(&close) {
+                while j < b.len() && !at(b, j, &close) {
                     j += 1;
+                }
+                if j >= b.len() {
+                    return None; // unterminated raw string
                 }
                 i = j + close.len();
             }
-            b'\'' => {
-                i += 1;
-                while i < b.len() && b[i] != b'\'' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'/' if b[i..].starts_with(b"//") || b[i..].starts_with(b"/*") => {
+            b'\'' => i = skip_quoted(b, i, b'\'')?,
+            b'/' if at(b, i, b"//") || at(b, i, b"/*") => {
                 i = ron_skip_ws(b, i);
             }
             b'(' | b'[' | b'{' => {
@@ -294,7 +437,7 @@ fn ron_skip_value(b: &[u8], mut i: usize) -> Option<usize> {
             _ => i += 1,
         }
     }
-    (depth == 0 && i > start).then_some(i)
+    (depth == 0 && i > start && i <= b.len()).then_some(i)
 }
 
 fn is_ident_byte(c: u8) -> bool {
@@ -336,8 +479,12 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
     text: &str,
     options: &ron::Options,
 ) -> Result<T, StrictError<ron::error::SpannedError>> {
+    // Duplicate keys first, on the raw text (the typed decode would keep the last one).
+    if let Err(e) = options.from_str::<NoDup>(text) {
+        return Err(StrictError::Other(e));
+    }
     let mut doc = text.to_string();
-    let mut unknown: Vec<UnknownKey> = Vec::new();
+    let mut unknown = Unknowns::default();
     for _ in 0..MAX_ROUNDS {
         match ron_pass::<T>(&doc, options) {
             RonPass::Done(v, ignored) => {
@@ -346,7 +493,7 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
                     Ok(v)
                 } else {
                     Err(StrictError::Unknown {
-                        keys: dedup(unknown),
+                        keys: unknown.into_vec(),
                         other: None,
                     })
                 };
@@ -355,10 +502,12 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
                 unknown.extend(ignored);
                 unknown.push(key);
                 match span {
-                    Some((s, e)) => doc.replace_range(s..e, ""),
-                    None => {
+                    Some((s, e)) if doc.is_char_boundary(s) && doc.is_char_boundary(e) => {
+                        doc.replace_range(s..e, "");
+                    }
+                    _ => {
                         return Err(StrictError::Unknown {
-                            keys: dedup(unknown),
+                            keys: unknown.into_vec(),
                             other: None,
                         });
                     }
@@ -370,7 +519,7 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
                     StrictError::Other(e)
                 } else {
                     StrictError::Unknown {
-                        keys: dedup(unknown),
+                        keys: unknown.into_vec(),
                         other: Some(e),
                     }
                 });
@@ -378,7 +527,7 @@ pub(crate) fn decode_ron<T: DeserializeOwned>(
         }
     }
     Err(StrictError::Unknown {
-        keys: dedup(unknown),
+        keys: unknown.into_vec(),
         other: None,
     })
 }
@@ -435,8 +584,11 @@ fn json_remove(
 pub(crate) fn decode_json<T: DeserializeOwned>(
     text: &str,
 ) -> Result<T, StrictError<serde_json::Error>> {
+    // Duplicate keys first, on the raw text: the `serde_json::Value` below keeps the last of two
+    // equal keys in every object.
+    serde_json::from_str::<NoDup>(text).map_err(StrictError::Other)?;
     let mut doc: serde_json::Value = serde_json::from_str(text).map_err(StrictError::Other)?;
-    let mut unknown: Vec<UnknownKey> = Vec::new();
+    let mut unknown = Unknowns::default();
     for _ in 0..MAX_ROUNDS {
         let mut track = serde_path_to_error::Track::new();
         let mut ignored = Vec::new();
@@ -458,7 +610,7 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
                     Ok(v)
                 } else {
                     Err(StrictError::Unknown {
-                        keys: dedup(unknown),
+                        keys: unknown.into_vec(),
                         other: None,
                     })
                 };
@@ -470,7 +622,7 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
                         StrictError::Other(e)
                     } else {
                         StrictError::Unknown {
-                            keys: dedup(unknown),
+                            keys: unknown.into_vec(),
                             other: Some(e),
                         }
                     });
@@ -484,7 +636,7 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
                 });
                 if !json_remove(&mut doc, &section, &found) {
                     return Err(StrictError::Unknown {
-                        keys: dedup(unknown),
+                        keys: unknown.into_vec(),
                         other: None,
                     });
                 }
@@ -492,7 +644,7 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
         }
     }
     Err(StrictError::Unknown {
-        keys: dedup(unknown),
+        keys: unknown.into_vec(),
         other: None,
     })
 }
@@ -688,6 +840,136 @@ mod tests {
         ServerConfig::parse_with_format(ok, ConfigFormat::Ron).expect("valid");
         let bad = r#"(compute: (registry_auth: {"r.example": (secret: "s", repo: ["org/a-"])}))"#;
         ServerConfig::parse_with_format(bad, ConfigFormat::Ron).expect_err("typo refused");
+    }
+
+    /// A duplicate key is refused at every level, in JSON and RON — never last-wins (a
+    /// `serde_json::Value` / `BTreeMap` keeps the last one, so `control_listen` set then `null`
+    /// used to load as unset).
+    #[test]
+    fn a_duplicate_key_is_refused_at_every_level() {
+        for text in [
+            r#"{"serve": {"control_listen": {"Tcp": "127.0.0.1:9"}, "control_listen": null}}"#,
+            r#"{"serve": {}, "serve": {}}"#,
+            r#"{"serve": {"listeners": {"web": {"bind": "0.0.0.0:1", "component": "a.wasm"}, "web": {"bind": "0.0.0.0:2", "component": "b.wasm"}}}}"#,
+            r#"{"handlers": {"bindings": {"sql": {"databases": {"main": {"kind": "sqlite", "kind": "postgres"}}}}}}"#,
+        ] {
+            let err = ServerConfig::parse_with_format(text, ConfigFormat::Json)
+                .expect_err("duplicate refused");
+            assert!(err.to_string().contains("duplicate"), "{text}: {err}");
+        }
+        for text in [
+            r#"(serve: (addr: "0.0.0.0:1", addr: "0.0.0.0:2"))"#,
+            r#"(serve: (), serve: ())"#,
+            r#"(serve: (listeners: {"web": (bind: "0.0.0.0:1", component: "a.wasm"), "web": (bind: "0.0.0.0:2", component: "b.wasm")}))"#,
+            r#"(handlers: (bindings: (sql: (databases: {"main": (kind: "sqlite", kind: "postgres")}))))"#,
+        ] {
+            let err = ServerConfig::parse_with_format(text, ConfigFormat::Ron)
+                .expect_err("duplicate refused");
+            assert!(err.to_string().contains("duplicate"), "{text}: {err}");
+        }
+    }
+
+    /// The splice-and-retry recovery never panics on arbitrary or truncated input (an unterminated
+    /// string / char / raw string / comment / bracket after an unknown key used to index past the
+    /// end): every prefix and a deterministic set of byte mutations of real configs decode to an
+    /// `Ok` or a clean `Err`.
+    #[test]
+    fn strict_decode_never_panics_on_truncated_or_mutated_input() {
+        let seeds: &[&str] = &[
+            r#"(bogus: "abc"#,
+            r#"(bogus: 'a"#,
+            r#"(bogus: r#"abc"#,
+            r##"(bogus: r#"abc"##,
+            r#"(bogus: (1, [2, {"a": 3"#,
+            r#"(bogus: /* unterminated"#,
+            r#"(bogus: "a\"#,
+            r#"(serve: (addr: "0.0.0.0:80", zzz: "x\"y", kv: (slatedb: (gc_intervl: 3))), handlers: (zz: [1, (2), "]"]))"#,
+            r#"{"bogus": "abc", "serve": {"zzz": [1, {"a": "\"}"}]}}"#,
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in seeds {
+            let mut inputs: Vec<String> = Vec::new();
+            for cut in 0..=seed.len() {
+                if seed.is_char_boundary(cut) {
+                    inputs.push(seed[..cut].to_string());
+                }
+            }
+            for _ in 0..200 {
+                let mut b = seed.as_bytes().to_vec();
+                for _ in 0..3 {
+                    let i = (next() as usize) % b.len().max(1);
+                    let c = b"\"'#/*()[]{},:r\\ az0"[(next() as usize) % 19];
+                    if !b.is_empty() {
+                        b[i] = c;
+                    }
+                }
+                if let Ok(t) = String::from_utf8(b) {
+                    inputs.push(t);
+                }
+            }
+            for input in inputs {
+                let outcome = std::panic::catch_unwind(|| {
+                    let _ =
+                        super::decode_ron::<ServerConfig>(&input, &crate::config::ron_options());
+                    let _ = super::decode_json::<ServerConfig>(&input);
+                });
+                assert!(outcome.is_ok(), "decode panicked on {input:?}");
+                // The splice locator itself (the duplicate pre-pass rejects truncated documents
+                // before it runs today, so drive it directly at every offset): never panics, and any
+                // span it returns lies inside the text on char boundaries.
+                for off in 0..=input.len() + 2 {
+                    let outcome =
+                        std::panic::catch_unwind(|| super::ron_entry_span(&input, off, "bogus"));
+                    match outcome {
+                        Err(_) => panic!("ron_entry_span panicked on {input:?} at {off}"),
+                        Ok(Some((a, b))) => assert!(
+                            a <= b
+                                && b <= input.len()
+                                && input.is_char_boundary(a)
+                                && input.is_char_boundary(b),
+                            "out-of-bounds span {a}..{b} in {input:?}"
+                        ),
+                        Ok(None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unknown keys are deduplicated on insert (a lenient struct's key is seen again on every
+    /// splice round), and an attacker-chosen section path is escaped in the message.
+    #[test]
+    fn unknown_keys_dedupe_on_insert_and_sections_are_escaped() {
+        let mut u = super::Unknowns::default();
+        for _ in 0..1000 {
+            u.push(super::UnknownKey {
+                section: "serve".into(),
+                key: "zzz".into(),
+                suggestion: None,
+            });
+        }
+        assert_eq!(u.keys.len(), 1, "one entry per distinct (section, key)");
+        assert_eq!(u.seen.len(), 1);
+        let k = super::UnknownKey {
+            section: "serve.listeners.a\nb\"c".into(),
+            key: "x\ny".into(),
+            suggestion: None,
+        };
+        let msg = k.to_string();
+        assert!(!msg.contains('\n'), "{msg}");
+        // Through the real decoder too: a listener named with a newline.
+        let e = ServerConfig::parse_with_format(
+            "{\"serve\": {\"listeners\": {\"a\\nb\": {\"bind\": \"0.0.0.0:1\", \"component\": \"c.wasm\", \"zzz\": 1}}}}",
+            ConfigFormat::Json,
+        )
+        .expect_err("refused");
+        assert!(!e.to_string().contains('\n'), "{e}");
     }
 
     /// Every KNOWN key is still accepted: a config with every section present at its defaults
