@@ -259,6 +259,7 @@ mod tests {
 
     fn scope(target: S3Target) -> S3SessionScope {
         S3SessionScope {
+            incarnation: None,
             project: "default".into(),
             site: "blog".into(),
             container: "photos".into(),

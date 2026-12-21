@@ -531,6 +531,9 @@ axum.workspace = true
 # dependency above is off. A dev-dependency is feature-independent, so it's present
 # for the test harness regardless of which features the build enables.
 async-trait.workspace = true
+# The WAL quiesce tests drive a paused tokio clock (`start_paused`, `time::advance`), which needs
+# `test-util` in every test build — the lean `fs` lane included (richer builds get it transitively).
+tokio = { workspace = true, features = ["test-util"] }
 
 # ---------------------------------------------------------------------------
 # OS-native package metadata. Version / license / description /

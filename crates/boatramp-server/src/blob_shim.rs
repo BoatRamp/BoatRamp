@@ -141,6 +141,9 @@ struct BlobScope {
     container: Option<String>,
 }
 
+/// The token → (scope, incarnation binding it was minted under) registry.
+type Registry = HashMap<[u8; 32], (BlobScope, crate::shim_token::ShimBinding)>;
+
 /// The shim's token → resolved [`BlobScope`] registry, shared with the HTTP handlers.
 ///
 /// The registry is keyed on `SHA-256(salt ∥ token)`, never the raw bearer token, so token
@@ -149,7 +152,7 @@ struct BlobScope {
 /// Security review — defense-in-depth atop the already-unguessable HMAC token).
 #[derive(Clone)]
 pub struct BlobShim {
-    registry: Arc<RwLock<HashMap<[u8; 32], BlobScope>>>,
+    registry: Arc<RwLock<Registry>>,
     salt: [u8; 32],
     /// Per-object PUT ceiling in bytes (`0` = unlimited); a larger write is refused `413`.
     max_object_bytes: u64,
@@ -194,9 +197,14 @@ impl BlobShim {
 
     /// Register a bearer `token` for an already-resolved, site-scoped `scope`.
     /// Idempotent: re-registering the same token replaces the mapping.
-    async fn register(&self, token: &str, scope: BlobScope) {
+    async fn register(
+        &self,
+        token: &str,
+        scope: BlobScope,
+        binding: crate::shim_token::ShimBinding,
+    ) {
         let key = self.key(token);
-        self.registry.write().await.insert(key, scope);
+        self.registry.write().await.insert(key, (scope, binding));
     }
 
     /// Drop a token when its workload replica is torn down.
@@ -213,12 +221,15 @@ impl BlobShim {
     async fn authenticate(&self, token: Option<&str>) -> Option<BlobScope> {
         let reg = self.registry.read().await;
         if let Some(t) = token
-            && let Some(scope) = reg.get(&self.key(t)).cloned()
+            && let Some((scope, binding)) = reg.get(&self.key(t)).cloned()
         {
-            return Some(scope);
+            drop(reg);
+            // Admitted only while the token's project still has the incarnation it was minted
+            // under (see `crate::shim_token`).
+            return binding.still_current().await.then_some(scope);
         }
         if blob_mutation().as_deref() == Some("admit_unmatched") {
-            return reg.values().next().cloned();
+            return reg.values().next().map(|(scope, _)| scope.clone());
         }
         None
     }
@@ -407,8 +418,8 @@ impl ComputeBindingResolver for BlobShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.tokens.mint(project, workload, replica, binding).await;
-            self.shim.register(&token, scope).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
+            self.shim.register(&token, scope, shim_binding).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
             env.push((format!("{url_env}_AUTH_TOKEN"), token));
@@ -443,7 +454,7 @@ impl ComputeBindingResolver for BlobShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.tokens.mint(project, workload, replica, binding).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
             let url_env = binding.url_env();
             out.defaults.push((url_env.clone(), self.base_url.clone()));
             out.defaults
@@ -467,7 +478,7 @@ impl ComputeBindingResolver for BlobShimResolver {
                 .await;
             // Register the HMAC capability LAST: `register` consumes `scope`, which the STS path above
             // borrows. Order is immaterial to correctness (both populate maps before `out` returns).
-            self.shim.register(&token, scope).await;
+            self.shim.register(&token, scope, shim_binding).await;
         }
         out
     }

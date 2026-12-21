@@ -77,13 +77,18 @@ pub struct ServerBlobUploadMinter {
     pub secret: Arc<S3IngressSecret>,
     /// Endpoint + region/service config for shaping the returned credential.
     pub config: BlobUploadFaceConfig,
+    /// Where the minting project's incarnation is read, so the session is bound to it (the face
+    /// refuses it once the project is deleted, or re-created under the same name). `None` only in a
+    /// store-less unit test (the session then carries no binding).
+    pub incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
 }
 
 impl ServerBlobUploadMinter {
     /// Build the `S3SessionScope` for a host-forced [`MintScope`] (perms/target/constraints mapped from
     /// the host-native binding types). Project + site are already host-stamped by the binding.
-    fn session_scope(scope: &MintScope) -> S3SessionScope {
+    fn session_scope(scope: &MintScope, incarnation: Option<String>) -> S3SessionScope {
         S3SessionScope {
+            incarnation,
             project: scope.project.clone(),
             site: scope.site.clone(),
             container: scope.container.clone(),
@@ -141,7 +146,23 @@ impl ServerBlobUploadMinter {
 impl BlobUploadMinter for ServerBlobUploadMinter {
     async fn mint(&self, scope: &MintScope) -> Result<MintedCredentials, String> {
         let now = boatramp_core::time::now_unix();
-        let session_scope = Self::session_scope(scope);
+        let incarnation = match &self.incarnations {
+            Some(kv) => {
+                let inc =
+                    boatramp_core::deploy::load_project_incarnation(kv.as_ref(), &scope.project)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if !boatramp_core::project::is_live_incarnation(&inc) {
+                    return Err(format!(
+                        "project {:?} has no live incarnation; no upload credential is minted",
+                        scope.project
+                    ));
+                }
+                Some(inc)
+            }
+            None => None,
+        };
+        let session_scope = Self::session_scope(scope, incarnation);
         // Mint the fleet-signed KIND_S3_SESSION token carrying the host-stamped scope. The TTL was
         // already clamped by the binding.
         let session_token =
@@ -236,6 +257,7 @@ mod tests {
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
         let secret = Arc::new(S3IngressSecret::from_bytes(&ROOT).unwrap());
         let m = ServerBlobUploadMinter {
+            incarnations: None,
             signer: signer.clone(),
             secret: secret.clone(),
             config: BlobUploadFaceConfig {
@@ -377,7 +399,11 @@ mod tests {
         // One signer + one ingress secret shared between the minter and the face.
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
         let secret = Arc::new(S3IngressSecret::from_bytes(&ROOT).unwrap());
+        // The project the credential is minted for exists (its incarnation is bound into the session).
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(MemoryKv::new());
+        crate::test_support::create_projects(&kv, &["acme"]).await;
         let m = ServerBlobUploadMinter {
+            incarnations: Some(kv.clone()),
             signer: signer.clone(),
             secret: secret.clone(),
             config: BlobUploadFaceConfig {
@@ -403,7 +429,7 @@ mod tests {
         // Build the M2 face over an in-memory store, using the SAME signer public key + a clone of the
         // SAME ingress secret — so a credential this minter issued verifies here.
         let map = Arc::new(crate::s3_ingress::test_support::MapStorage::default());
-        let deploy = DeployStore::new(map.clone(), Arc::new(MemoryKv::new()));
+        let deploy = DeployStore::new(map.clone(), kv.clone());
         let guard = Arc::new(crate::limits::UploadGuard::new(Default::default()));
         let state = S3IngressState::new(
             signer.public_key(),
@@ -509,7 +535,11 @@ mod tests {
         let secret = Arc::new(S3IngressSecret::from_bytes(&ROOT).unwrap());
         // The minter's endpoint host MUST match the `host` the face signs/verifies over (the presigned
         // URL signs `host`), so use a fixed host and send that same host header on the request.
+        // The project the credential is minted for exists (its incarnation is bound into the session).
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(MemoryKv::new());
+        crate::test_support::create_projects(&kv, &["acme"]).await;
         let m = ServerBlobUploadMinter {
+            incarnations: Some(kv.clone()),
             signer: signer.clone(),
             secret: secret.clone(),
             config: BlobUploadFaceConfig {
@@ -542,7 +572,7 @@ mod tests {
         // Build the M2 face over an in-memory store, with the SAME signer public key + a clone of the
         // SAME ingress secret.
         let map = Arc::new(crate::s3_ingress::test_support::MapStorage::default());
-        let deploy = DeployStore::new(map.clone(), Arc::new(MemoryKv::new()));
+        let deploy = DeployStore::new(map.clone(), kv.clone());
         let guard = Arc::new(crate::limits::UploadGuard::new(Default::default()));
         let state = S3IngressState::new(
             signer.public_key(),

@@ -124,6 +124,10 @@ struct OwnershipMarker {
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 pub(crate) const MARKER_MASTER_KEY: &str = "managed-sql-mac/master";
 
+/// The held-records alert source raised while the marker master is missing but markers exist.
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+const MARKER_MASTER_ALERT: &str = "managed-sql-mac-master";
+
 /// The domain-separation label the marker MAC key is derived under.
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 const MARKER_KEY_LABEL: &[u8] = b"boatramp/managed-sql/ownership-marker/hmac-sha256/v2";
@@ -293,7 +297,7 @@ impl ManagedSqlCredentials {
     /// envelope, created once with a put-if-absent so every node of a cluster derives the same key).
     /// The master is used for nothing else, and the label separates this use from any future one.
     async fn marker_mac_key(&self) -> Result<[u8; 32], String> {
-        marker_mac_key(&self.kv, &self.envelope).await
+        marker_mac_key(&self.kv, &self.envelope, true).await
     }
 
     /// Whether a soft-delete tombstone written by an older version claims `workload`'s
@@ -345,18 +349,38 @@ impl ManagedSqlCredentials {
         project: &str,
         workload: &str,
     ) -> Result<(CredState, Option<Vec<u8>>), String> {
+        self.state_with_blob_read(project, workload, true).await
+    }
+
+    /// [`state_with_blob`](Self::state_with_blob) over FRESH reads (`fresh`, every decision) or the
+    /// store's ordinary invalidated reads (a poll — see [`await_winner`](Self::await_winner)).
+    async fn state_with_blob_read(
+        &self,
+        project: &str,
+        workload: &str,
+        fresh: bool,
+    ) -> Result<(CredState, Option<Vec<u8>>), String> {
+        let read = |key: String| async move {
+            if fresh {
+                self.kv.get_fresh(&key).await
+            } else {
+                self.kv.get(&key).await
+            }
+            .map_err(|e| e.to_string())
+        };
         let key = Self::key(project, workload);
-        let Some(blob) = self.kv.get_fresh(&key).await.map_err(|e| e.to_string())? else {
+        let Some(blob) = read(key.clone()).await? else {
             return Ok((CredState::Absent, None));
         };
-        let incarnation = self.incarnation(project).await?;
+        let incarnation = if fresh {
+            self.incarnation(project).await?
+        } else {
+            boatramp_core::deploy::cached_project_incarnation(self.kv.as_ref(), project)
+                .await
+                .map_err(|e| format!("project {project:?} incarnation: {e}"))?
+        };
         let marker_key = Self::marker_key(project, workload);
-        let Some(raw_marker) = self
-            .kv
-            .get_fresh(&marker_key)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(raw_marker) = read(marker_key.clone()).await? else {
             if boatramp_core::project::is_legacy_class_incarnation(&incarnation)
                 && !self.claimed_by_legacy_tombstone(project, workload).await?
             {
@@ -384,7 +408,7 @@ impl ManagedSqlCredentials {
                 Some(blob),
             ));
         }
-        let mac_key = self.marker_mac_key().await?;
+        let mac_key = marker_mac_key(&self.kv, &self.envelope, fresh).await?;
         let expected = marker_mac(&mac_key, &key, &incarnation, &blob, marker.provisioned);
         use subtle::ConstantTimeEq;
         if !bool::from(expected.as_bytes().ct_eq(marker.mac.as_bytes())) {
@@ -555,19 +579,29 @@ impl ManagedSqlCredentials {
     async fn await_winner(&self, project: &str, workload: &str) -> Result<String, String> {
         let deadline = std::time::Instant::now() + MINT_RACE_WAIT;
         loop {
-            match self.state_with_blob(project, workload).await? {
-                (CredState::Owned { .. }, Some(blob)) => return self.unseal(&blob, workload).await,
-                (CredState::Foreign(why), _) if std::time::Instant::now() >= deadline => {
-                    return Err(why);
+            // POLL on the store's ordinary reads (no replicated barrier per tick); DECIDE only on a
+            // fresh read — once the poll sees the winner's credential, or at the deadline.
+            let seen = matches!(
+                self.state_with_blob_read(project, workload, false).await?,
+                (CredState::Owned { .. }, Some(_))
+            );
+            let expired = std::time::Instant::now() >= deadline;
+            if seen || expired {
+                match self.state_with_blob(project, workload).await? {
+                    (CredState::Owned { .. }, Some(blob)) => {
+                        return self.unseal(&blob, workload).await;
+                    }
+                    (CredState::Foreign(why), _) if expired => return Err(why),
+                    _ if expired => {
+                        return Err(format!(
+                            "a concurrent first provision of {} did not finish in time; retry",
+                            Self::key(project, workload)
+                        ));
+                    }
+                    _ => {}
                 }
-                _ if std::time::Instant::now() >= deadline => {
-                    return Err(format!(
-                        "a concurrent first provision of {} did not finish in time; retry",
-                        Self::key(project, workload)
-                    ));
-                }
-                _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
@@ -727,6 +761,122 @@ impl ManagedSqlCredentials {
         self.kv.write_batch(ops).await.map_err(|e| e.to_string())
     }
 
+    /// OPERATOR RECOVERY after the ownership-marker master secret was lost while markers exist
+    /// (`boatramp db leftovers reap managed-sql-mac/master`, System·Admin, audited): mint a new
+    /// master and re-mark every credential that has a marker under its project's CURRENT
+    /// incarnation, keeping its `provisioned` state — the operator vouches that every live
+    /// credential belongs to the project that holds its name now. A name whose incarnation is not
+    /// live (no project, or stale) is skipped: its markers stay unverifiable and its credentials
+    /// refused until resolved. Refused while the master exists. Returns `(re-marked, skipped keys)`.
+    pub(crate) async fn remark_after_master_loss(&self) -> Result<(usize, Vec<String>), String> {
+        if self
+            .kv
+            .get_fresh(MARKER_MASTER_KEY)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(format!(
+                "the ownership-marker master ({MARKER_MASTER_KEY}) is present; nothing to re-mark"
+            ));
+        }
+        let mut master = [0u8; 32];
+        getrandom::getrandom(&mut master).map_err(|e| format!("rng: {e}"))?;
+        let sealed = self
+            .envelope
+            .wrap(&master)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !self
+            .kv
+            .compare_and_swap(MARKER_MASTER_KEY, None, sealed)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("another node minted the ownership-marker master meanwhile".to_string());
+        }
+        let owned = boatramp_core::managed_sql_state::OWNED_PREFIX;
+        let mut remarked = 0;
+        let mut skipped = Vec::new();
+        let mut ops = Vec::new();
+        for marker_key in self
+            .kv
+            .list_prefix(owned)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let Some((project, workload)) = marker_key
+                .strip_prefix(owned)
+                .and_then(|rest| rest.split_once('/'))
+            else {
+                skipped.push(marker_key);
+                continue;
+            };
+            let incarnation =
+                boatramp_core::deploy::load_project_incarnation(self.kv.as_ref(), project)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let marker = self
+                .kv
+                .get(&marker_key)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|b| serde_json::from_slice::<OwnershipMarker>(&b).ok());
+            let blob = self
+                .kv
+                .get(&Self::key(project, workload))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (Some(marker), Some(blob)) = (marker, blob) else {
+                skipped.push(marker_key);
+                continue;
+            };
+            if !boatramp_core::project::incarnation_admits_managed_db(&incarnation) {
+                skipped.push(marker_key);
+                continue;
+            }
+            let bytes = self
+                .marker_bytes(
+                    &Self::key(project, workload),
+                    &incarnation,
+                    &blob,
+                    marker.provisioned,
+                )
+                .await?;
+            ops.push(boatramp_core::kv::WriteOp::Put(marker_key, bytes));
+            remarked += 1;
+        }
+        if !ops.is_empty() {
+            self.kv.write_batch(ops).await.map_err(|e| e.to_string())?;
+        }
+        boatramp_core::health_alert::held_records::report(MARKER_MASTER_ALERT, std::iter::empty());
+        tracing::warn!(
+            target: "boatramp::audit",
+            remarked,
+            skipped = skipped.len(),
+            "operator re-marked every managed-database credential under a NEW ownership-marker \
+             master (the previous master was lost)"
+        );
+        Ok((remarked, skipped))
+    }
+
+    /// Whether the marker master is missing while ownership markers exist (the state
+    /// [`remark_after_master_loss`](Self::remark_after_master_loss) recovers).
+    pub(crate) async fn marker_master_lost(&self) -> Result<bool, String> {
+        Ok(self
+            .kv
+            .get_fresh(MARKER_MASTER_KEY)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none()
+            && !self
+                .kv
+                .list_from(boatramp_core::managed_sql_state::OWNED_PREFIX, "", 1)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_empty())
+    }
+
     /// Put recovered credentials back into the live keyspace under `project`, each with a fresh
     /// ownership marker bound to the project's CURRENT incarnation (recovery is only ever offered
     /// to the incarnation that soft-deleted them).
@@ -761,15 +911,50 @@ impl ManagedSqlCredentials {
 pub(crate) async fn marker_mac_key(
     kv: &Arc<dyn KvStore>,
     envelope: &Arc<dyn KeyEnvelope>,
+    fresh: bool,
 ) -> Result<[u8; 32], String> {
     static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, [u8; 32]>>> =
         std::sync::LazyLock::new(Default::default);
-    let sealed = match kv
-        .get_fresh(MARKER_MASTER_KEY)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    // A plain read serves a poll; an absent master is only ever decided on a fresh one.
+    let plain = if fresh {
+        None
+    } else {
+        kv.get(MARKER_MASTER_KEY).await.map_err(|e| e.to_string())?
+    };
+    let current = match plain {
+        Some(s) => Some(s),
+        None => kv
+            .get_fresh(MARKER_MASTER_KEY)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let sealed = match current {
         Some(s) => s,
+        // Markers exist, so a master DID: minting a new one now would silently make every marker
+        // unverifiable — and every credential behind one "foreign". Refuse, raise the alert, and
+        // leave the decision to the operator (`boatramp db leftovers reap managed-sql-mac/master`).
+        None if !kv
+            .list_from(boatramp_core::managed_sql_state::OWNED_PREFIX, "", 1)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_empty() =>
+        {
+            boatramp_core::health_alert::held_records::report(
+                MARKER_MASTER_ALERT,
+                std::iter::once(MARKER_MASTER_KEY.to_string()),
+            );
+            tracing::error!(
+                key = MARKER_MASTER_KEY,
+                "the managed-database ownership-marker master secret is MISSING while ownership \
+                 markers exist; managed databases are refused until an operator re-marks them \
+                 (`boatramp db leftovers reap {MARKER_MASTER_KEY}`)"
+            );
+            return Err(format!(
+                "the ownership-marker master secret ({MARKER_MASTER_KEY}) is missing while \
+                 ownership markers exist — no marker can be verified; an operator re-marks them \
+                 with `boatramp db leftovers reap {MARKER_MASTER_KEY}`"
+            ));
+        }
         None => {
             let mut master = [0u8; 32];
             getrandom::getrandom(&mut master).map_err(|e| format!("rng: {e}"))?;
@@ -848,9 +1033,10 @@ pub(crate) async fn create_test_projects(kv: &Arc<dyn KvStore>, names: &[&str]) 
         .await
         .unwrap();
         let inc = boatramp_core::deploy::IncarnationRecord {
-            v: 1,
+            v: 2,
             id: boatramp_core::project::mint_incarnation(),
-            record: hash,
+            name: (*name).to_string(),
+            created_at: rec.created_at,
         };
         kv.put(
             &boatramp_core::project::incarnation_key(name),
@@ -4466,6 +4652,65 @@ mod tests {
         let _ = &inc;
         assert!(creds.read("acme", "pg/t").await.is_err());
         assert!(creds.mint("acme", "pg/t", true).await.is_err());
+    }
+
+    /// LOW (round 5): once ownership markers exist, a lost marker master is NEVER silently
+    /// re-minted (every marker would become unverifiable and every credential "foreign"): mints and
+    /// reads are refused and the held-records alert is raised. The operator recovery re-marks every
+    /// credential under its project's CURRENT incarnation with a new master (skipping a name with no
+    /// live incarnation), clears the alert, and is refused while a master exists.
+    #[tokio::test]
+    async fn a_lost_marker_master_is_never_silently_reminted() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        create_test_projects(&kv, TEST_PROJECTS).await;
+        let env: Arc<dyn KeyEnvelope> = Arc::new(ReverseEnvelope);
+        let creds = ManagedSqlCredentials::new(kv.clone(), env.clone());
+        let password = creds.mint("acme", "pg/t", true).await.unwrap();
+        creds.mint("globex", "pg/t", false).await.unwrap();
+        assert!(!creds.marker_master_lost().await.unwrap());
+        assert!(
+            creds.remark_after_master_loss().await.is_err(),
+            "refused while the master exists"
+        );
+
+        kv.delete(MARKER_MASTER_KEY).await.unwrap();
+        assert!(creds.marker_master_lost().await.unwrap());
+        for attempt in [
+            creds.read("acme", "pg/t").await,
+            creds.mint("acme", "pg/new", true).await,
+        ] {
+            let err = attempt.unwrap_err();
+            assert!(err.contains("master secret"), "{err}");
+        }
+        assert!(
+            kv.get(MARKER_MASTER_KEY).await.unwrap().is_none(),
+            "not silently re-minted"
+        );
+        assert!(
+            boatramp_core::health_alert::held_records::snapshot()
+                .get(MARKER_MASTER_ALERT)
+                .is_some_and(|k| k.contains(MARKER_MASTER_KEY)),
+            "alert raised"
+        );
+
+        // A name whose incarnation is gone is skipped (still refused afterwards).
+        kv.delete(&boatramp_core::project::pointer_key("globex"))
+            .await
+            .unwrap();
+        let (remarked, skipped) = creds.remark_after_master_loss().await.unwrap();
+        assert_eq!(remarked, 1);
+        assert_eq!(skipped, vec!["managed-sql-owned/globex/pg/t".to_string()]);
+        assert!(kv.get(MARKER_MASTER_KEY).await.unwrap().is_some());
+        assert!(
+            !boatramp_core::health_alert::held_records::snapshot()
+                .contains_key(MARKER_MASTER_ALERT)
+        );
+        assert_eq!(
+            creds.state("acme", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: true },
+            "re-marked, provisioned state kept"
+        );
+        assert_eq!(creds.read("acme", "pg/t").await.unwrap(), password);
     }
 
     /// LOW-1 (round 4): the marker is an HMAC record under a DEDICATED key, never a sealed blob.

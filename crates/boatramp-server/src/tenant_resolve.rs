@@ -433,6 +433,7 @@ pub(crate) fn resolve_target_via(
     capability_anchor: Option<&boatramp_core::cose::TokenPublicKey>,
     handle_slug: Option<&str>,
     audience: &str,
+    audience_incarnation: &str,
     now_unix: u64,
 ) -> Option<ResolvedTarget> {
     // The target tenant is refused on a whitespace edge too (see `tenant_id_edges_are_clean`).
@@ -446,6 +447,7 @@ pub(crate) fn resolve_target_via(
         capability_anchor,
         handle_slug,
         audience,
+        audience_incarnation,
         now_unix,
     )
     .filter(|t| {
@@ -471,6 +473,7 @@ fn resolve_target_via_unchecked(
     capability_anchor: Option<&boatramp_core::cose::TokenPublicKey>,
     handle_slug: Option<&str>,
     audience: &str,
+    audience_incarnation: &str,
     now_unix: u64,
 ) -> Option<ResolvedTarget> {
     use boatramp_core::tenancy::TargetSource;
@@ -487,8 +490,13 @@ fn resolve_target_via_unchecked(
             }
             TargetSource::Capability => {
                 if let (Some(token), Some(anchor)) = (capability, capability_anchor)
-                    && let Ok(grant) =
-                        boatramp_core::cose::verify_capability(token, anchor, now_unix, audience)
+                    && let Ok(grant) = boatramp_core::cose::verify_capability(
+                        token,
+                        anchor,
+                        now_unix,
+                        audience,
+                        audience_incarnation,
+                    )
                 {
                     // The capability must grant EXACTLY this route's public subset (a capability
                     // for another subset can't be redeemed here).
@@ -1266,6 +1274,7 @@ mod tests {
                 None,
                 None,
                 "shop",
+                "i1",
                 1000,
             )
             .map(|t| t.value)
@@ -1849,6 +1858,7 @@ mod tests {
         let cap = mint_capability(
             "tenant_B",
             "shop",
+            Some("i1"),
             "products",
             &Default::default(),
             300,
@@ -1874,6 +1884,7 @@ mod tests {
                 Some(&anchor),
                 hnd,
                 aud,
+                "i1",
                 now,
             )
         };
@@ -3498,6 +3509,7 @@ mod tests {
         let cap = mint_capability(
             "tenant_B",
             "shop",
+            Some("i1"),
             "client-invoices",
             &app_context,
             300,
@@ -3525,6 +3537,7 @@ mod tests {
             Some(&anchor),
             None,
             "shop",
+            "i1",
             1000,
         )
         .expect("the capability resolves at its own project");
@@ -3547,6 +3560,7 @@ mod tests {
                 Some(&anchor),
                 None,
                 "other-project",
+                "i1",
                 1000,
             )
             .is_none(),

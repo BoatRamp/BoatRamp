@@ -1417,6 +1417,7 @@ async fn federation_gateway(
                 domain_context: domain_context.map(str::to_string),
                 target_handle: target_handle.map(str::to_string),
                 capability_anchor,
+                project_incarnation: current_incarnation(inner, project).await,
             }));
         }
     }
@@ -2581,6 +2582,14 @@ impl BindingsTiming {
     }
 }
 
+/// The current incarnation of `project` (a cached, invalidated read), for admitting a credential
+/// bound to it; an unreadable one is reported as no project at all (nothing bound admits).
+async fn current_incarnation(inner: &HandlerRuntimeInner, project: &str) -> String {
+    boatramp_core::deploy::cached_project_incarnation(inner.kv.as_ref(), project)
+        .await
+        .unwrap_or_else(|_| boatramp_core::project::IMPLICIT_INCARNATION.to_string())
+}
+
 #[allow(clippy::too_many_arguments)] // host-trusted inputs threaded from dispatch; a params struct would only obscure the plumbing
 pub(super) async fn build_bindings(
     inner: &HandlerRuntimeInner,
@@ -2894,6 +2903,8 @@ pub(super) async fn build_bindings(
                 // bearer verified as a signed capability envelope bound to THIS project + this route's
                 // `public` subset (both honor the route's `write` grant); `handle` = a guest-named
                 // public slug resolved against the operator's registry, read-only + world-public only.
+                // A capability source must have been minted by THIS project incarnation.
+                let project_incarnation = current_incarnation(inner, project.as_str()).await;
                 let resolved = schema.as_ref().and_then(|sc| {
                     crate::tenant_resolve::resolve_target_via(
                         via,
@@ -2907,6 +2918,7 @@ pub(super) async fn build_bindings(
                         session_anchor.as_ref(),
                         target_handle,
                         project.as_str(),
+                        &project_incarnation,
                         boatramp_core::time::now_unix(),
                     )
                 });
@@ -3447,6 +3459,7 @@ pub(super) async fn build_bindings(
         ) {
             let minter = std::sync::Arc::new(ServerCapabilityMinter {
                 signer: signer.clone(),
+                incarnations: inner.kv.clone(),
             });
             bindings = bindings.with_capability(project.as_str(), minter, max_ttl);
         }
@@ -3477,6 +3490,7 @@ pub(super) async fn build_bindings(
                         signer: signer.clone(),
                         secret: cfg.secret.clone(),
                         config: cfg.face.clone(),
+                        incarnations: Some(inner.kv.clone()),
                     })
                         as std::sync::Arc<dyn boatramp_handlers::BlobUploadMinter>
                 })
@@ -5364,6 +5378,8 @@ mod sql_grant_tests {
 #[cfg(feature = "capability")]
 struct ServerCapabilityMinter {
     signer: Arc<dyn boatramp_core::cose::Signer>,
+    /// Where the minting project's incarnation is read: the capability is bound to it.
+    incarnations: Arc<dyn boatramp_core::kv::KvStore>,
 }
 
 #[cfg(feature = "capability")]
@@ -5377,9 +5393,21 @@ impl boatramp_handlers::CapabilityMinter for ServerCapabilityMinter {
         app_context: &std::collections::BTreeMap<String, String>,
         ttl_secs: u64,
     ) -> Result<String, String> {
+        // Bound to the minting project's current INCARNATION: never redeemable at a later project
+        // created under the same name.
+        let incarnation =
+            boatramp_core::deploy::load_project_incarnation(self.incarnations.as_ref(), project)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !boatramp_core::project::is_live_incarnation(&incarnation) {
+            return Err(format!(
+                "project {project:?} has no live incarnation; no capability is minted"
+            ));
+        }
         boatramp_core::cose::mint_capability(
             target_tenant,
             project, // audience = the minting project (host-forced by the binding, R1)
+            Some(&incarnation),
             public_subset,
             app_context,
             ttl_secs,
@@ -5388,6 +5416,47 @@ impl boatramp_handlers::CapabilityMinter for ServerCapabilityMinter {
         )
         .await
         .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(all(test, feature = "capability"))]
+mod capability_minter_tests {
+    use super::*;
+
+    /// MEDIUM-1 (round 5): the host's capability minter binds every capability to the minting
+    /// project's CURRENT incarnation — refused for a name with no project, and never redeemable at a
+    /// project re-created under the same name.
+    #[tokio::test]
+    async fn a_minted_capability_is_bound_to_the_minting_incarnation() {
+        use boatramp_handlers::CapabilityMinter as _;
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let signer: Arc<dyn boatramp_core::cose::Signer> = Arc::new(
+            boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256),
+        );
+        let public = signer.public_key();
+        let minter = ServerCapabilityMinter {
+            signer,
+            incarnations: kv.clone(),
+        };
+        let no_context = std::collections::BTreeMap::new();
+        let mint = || minter.mint("shop", "tenant_B", "storefront", &no_context, 300);
+        assert!(mint().await.is_err(), "no such project: nothing minted");
+        let first = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
+        let cap = mint().await.unwrap();
+        let now = boatramp_core::time::now_unix();
+        assert!(boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &first).is_ok());
+
+        let deploy = DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        deploy.purge_project("shop").await.unwrap();
+        let second = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
+        assert_ne!(first, second);
+        assert!(
+            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &second).is_err(),
+            "the earlier incarnation's capability is never redeemed at the re-created project"
+        );
     }
 }
 

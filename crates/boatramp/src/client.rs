@@ -3397,13 +3397,22 @@ impl ControlPlane {
             base: server,
             ..
         } = self;
-        Ok(client
+        let resp = client
             .get(format!("{server}/api/projects/{name}"))
             .send()
             .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .error_for_status()?;
+        // The incarnation rides in a header (the body is the plain record); show it with it.
+        let incarnation = resp
+            .headers()
+            .get(boatramp_core::project::INCARNATION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut project: serde_json::Value = resp.json().await?;
+        if let (Some(inc), Some(obj)) = (incarnation, project.as_object_mut()) {
+            obj.insert("incarnation".to_string(), serde_json::Value::String(inc));
+        }
+        Ok(project)
     }
 
     /// Delete a project (`DELETE /api/projects/<name>`). The server refuses a
@@ -3639,6 +3648,7 @@ mod tests {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: now,
+            project_incarnations: Default::default(),
         };
         let token = cose::mint_delegatable(&claims, &holder.public_key(), &root)
             .await

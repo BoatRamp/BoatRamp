@@ -94,6 +94,7 @@ async fn signed_request(
     sig_tamper: bool,
 ) -> S3Request {
     let scope = S3SessionScope {
+        incarnation: None,
         project: "default".into(),
         site: "blog".into(),
         container: container.into(),
@@ -529,6 +530,7 @@ mod battery {
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
         let minter = Arc::new(crate::blob_upload_minter::ServerBlobUploadMinter {
+            incarnations: None,
             signer,
             secret: Arc::new(S3IngressSecret::from_bytes(&ROOT).unwrap()),
             config: crate::blob_upload_minter::BlobUploadFaceConfig {

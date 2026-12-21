@@ -302,9 +302,28 @@ async fn token_auth(roles: &[GrantedRole]) -> (Auth, String) {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations: Default::default(),
     };
     let token = cose::mint(&claims, &signer).await.expect("mint token");
     let auth = Auth::with_key(signer.public_key(), Arc::new(MemoryKv::new()));
+    (auth, token)
+}
+
+/// [`token_auth`] over `deploy`'s store, with the token's project-scoped grants bound to the
+/// projects' current incarnations (as `token create` mints them) — so a grant on an existing project
+/// authorizes, and one on a project that does not exist binds to nothing.
+async fn token_auth_bound(deploy: &DeployStore, roles: &[GrantedRole]) -> (Auth, String) {
+    let signer = LocalSigner::generate(TokenAlg::Es256);
+    let (project_incarnations, _) = deploy.role_incarnation_bindings(roles).await.unwrap();
+    let claims = Claims {
+        roles: roles.to_vec(),
+        kind: cose::KIND_ROLE.to_string(),
+        ttl_secs: None,
+        now_unix: 0,
+        project_incarnations,
+    };
+    let token = cose::mint(&claims, &signer).await.expect("mint token");
+    let auth = Auth::with_key(signer.public_key(), deploy.kv().clone());
     (auth, token)
 }
 
@@ -1558,6 +1577,7 @@ async fn delegated_credential_is_narrowed_at_the_http_layer() {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations: Default::default(),
     };
     let root_token = cose::mint_delegatable(&claims, &holder.public_key(), &root)
         .await
@@ -1657,6 +1677,7 @@ async fn whoami_rejects_expired_token() {
             kind: cose::KIND_ROLE.to_string(),
             ttl_secs: Some(1),
             now_unix: 0,
+            project_incarnations: Default::default(),
         },
         &signer,
     )
@@ -12906,7 +12927,8 @@ async fn project_admin_token_cannot_cross_projects() {
     // `acme` must exist for the authorized write to reach the handler (the missing-
     // project guard runs after authz).
     deploy.put_project(&test_project("acme")).await.unwrap();
-    let (auth, token) = token_auth(&[GrantedRole::scoped("project_admin", "acme")]).await;
+    let (auth, token) =
+        token_auth_bound(&deploy, &[GrantedRole::scoped("project_admin", "acme")]).await;
     let cfg = serde_json::to_value(SiteConfig::default()).unwrap();
 
     // Its own project: allowed (a 2xx, not a 401/403).
@@ -12936,13 +12958,28 @@ async fn project_admin_token_cannot_cross_projects() {
 
 /// An **authorized** write to a project that was never created is rejected with 404
 /// (not silently written as a ghost tenant invisible to `project ls`). The guard runs
-/// after authz, so a caller authorized for the target still gets the honest 404.
+/// after authz, so a caller authorized for the target (a global admin) still gets the honest 404.
+/// A token SCOPED to the uncreated name is not authorized for it at all (its grant binds to no
+/// incarnation): 403, and nothing written either.
 #[tokio::test]
 async fn writing_to_a_nonexistent_project_is_rejected_not_ghosted() {
     let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
-    // `project_admin:ghost` is authorized for `ghost`, but `ghost` is never created.
-    let (auth, token) = token_auth(&[GrantedRole::scoped("project_admin", "ghost")]).await;
     let cfg = serde_json::to_value(SiteConfig::default()).unwrap();
+    // `project_admin:ghost` names `ghost`, but `ghost` is never created: no incarnation to bind.
+    let (auth, token) =
+        token_auth_bound(&deploy, &[GrantedRole::scoped("project_admin", "ghost")]).await;
+    let req = with_bearer(
+        json_request("PUT", "/api/projects/ghost/sites/blog/config", &cfg),
+        &token,
+    );
+    let (status, _, _) = send_as(&deploy, auth, req, [127, 0, 0, 1]).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a grant on an uncreated project authorizes nothing"
+    );
+    // A global admin IS authorized for `ghost`: the existence guard answers.
+    let (auth, token) = token_auth_bound(&deploy, &[GrantedRole::global("admin")]).await;
     let req = with_bearer(
         json_request("PUT", "/api/projects/ghost/sites/blog/config", &cfg),
         &token,
@@ -13399,6 +13436,7 @@ async fn blob_upload_tenant_template_scoped() {
     let signer = Arc::new(LocalSigner::generate(TokenAlg::Es256));
     let public = signer.public_key();
     let minter = Arc::new(ServerBlobUploadMinter {
+        incarnations: None,
         signer: signer.clone(),
         secret: Arc::new(S3IngressSecret::from_bytes(&[0x5a; 32]).expect("32-byte ingress root")),
         config: BlobUploadFaceConfig {

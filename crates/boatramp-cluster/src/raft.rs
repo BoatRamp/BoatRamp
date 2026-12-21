@@ -1796,6 +1796,13 @@ pub async fn remove_voter(
     Ok(())
 }
 
+/// How long a fresh read waits for its replicated barrier to apply on this node.
+const FRESH_BARRIER_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
+};
+
 #[async_trait::async_trait]
 impl boatramp_core::kv::KvStore for RaftKv {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, boatramp_core::kv::KvError> {
@@ -1828,7 +1835,7 @@ impl boatramp_core::kv::KvStore for RaftKv {
                 value: Vec::new(),
             })
             .await?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + FRESH_BARRIER_WAIT;
             let mut metrics = self.forward.local_metrics();
             loop {
                 if let Some(rx) = metrics.as_mut() {
@@ -1838,6 +1845,8 @@ impl boatramp_core::kv::KvStore for RaftKv {
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
+                    // The barrier key is cleaned up on this path too (best-effort, like below).
+                    let _ = self.propose(WriteOp::Delete { key: barrier }).await;
                     return Err(boatramp_core::kv::KvError::Backend(
                         "fresh read: the replicated barrier did not apply on this node in time"
                             .to_string(),
@@ -2227,6 +2236,49 @@ mod tests {
         assert!(
             state.list_prefix("_cp/kvfresh/").await.is_empty(),
             "the barrier key is cleaned up"
+        );
+    }
+
+    /// LOW (round 5): a fresh read whose barrier never applies here times out with an error — and
+    /// still removes its barrier key (never left behind in `_cp/kvfresh/`).
+    #[tokio::test]
+    async fn get_fresh_cleans_up_its_barrier_on_timeout() {
+        use std::sync::Mutex as StdMutex;
+        #[derive(Default)]
+        struct Never {
+            deleted: StdMutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl AppliedState for Never {
+            async fn get(&self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+            async fn list_prefix(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+        }
+        struct Stuck(Arc<Never>);
+        #[async_trait::async_trait]
+        impl Forwarder for Stuck {
+            async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
+                // Committed, but never applied on this node.
+                if let WriteOp::Delete { key } = op {
+                    self.0.deleted.lock().unwrap().push(key);
+                }
+                Ok(WriteResponse::Kv)
+            }
+            async fn ensure_linearizable(&self) -> Result<LocalView, ForwardError> {
+                Ok(LocalView::NeedsBarrier)
+            }
+        }
+        let state = Arc::new(Never::default());
+        let kv = RaftKv::new(Arc::new(Stuck(state.clone())), state.clone());
+        use boatramp_core::kv::KvStore as _;
+        assert!(kv.get_fresh("projectinc/x").await.is_err());
+        let deleted = state.deleted.lock().unwrap().clone();
+        assert!(
+            deleted.len() == 1 && deleted[0].starts_with("_cp/kvfresh/"),
+            "the barrier is deleted on the timeout path: {deleted:?}"
         );
     }
 

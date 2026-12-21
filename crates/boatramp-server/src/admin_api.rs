@@ -6428,6 +6428,7 @@ struct ExchangeResponse {
 /// Needs both the OIDC verifier and the issuing key; otherwise `501`.
 #[cfg(feature = "oidc")]
 pub(super) async fn auth_exchange(
+    State(deploy): State<DeployStore>,
     Extension(issuer): Extension<Issuer>,
     Extension(oidc): Extension<OidcState>,
     headers: HeaderMap,
@@ -6473,11 +6474,19 @@ pub(super) async fn auth_exchange(
                 .into_response();
         }
     }
+    // Each project-scoped role is bound to the project's CURRENT incarnation; a role on a project
+    // that does not exist (now) is minted unbound and so grants nothing — the IdP's mapping names
+    // projects, and the exchange never extends it to a later project of the same name.
+    let project_incarnations = match deploy.role_incarnation_bindings(&roles).await {
+        Ok((bindings, _)) => bindings,
+        Err(err) => return deploy_error_response(err),
+    };
     let claims = Claims {
         roles,
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: Some(EXCHANGE_TTL_SECS),
         now_unix: now_unix(),
+        project_incarnations,
     };
     match cose::mint(&claims, &*signer).await {
         Ok(token) => Json(ExchangeResponse {
@@ -7228,7 +7237,7 @@ mod tests {
         use boatramp_core::kv::KvStore;
         let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
         let deploy = DeployStore::new(
-            std::sync::Arc::new(crate::tests::MemStorage::default()),
+            std::sync::Arc::new(crate::test_support::MemStorage::default()),
             kv.clone(),
         );
         let project = boatramp_core::project::ProjectRef::DEFAULT;
@@ -7333,7 +7342,7 @@ mod tests {
         use boatramp_core::kv::KvStore;
         let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
         let deploy = DeployStore::new(
-            std::sync::Arc::new(crate::tests::MemStorage::default()),
+            std::sync::Arc::new(crate::test_support::MemStorage::default()),
             kv.clone(),
         );
         kv.put(

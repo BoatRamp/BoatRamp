@@ -55,6 +55,14 @@ pub enum LeftoverKind {
     /// A teardown that failed: the database / roles / volume may all still exist. The reaper
     /// retries the teardown (`binding` + `site` + `grace_secs` re-run it).
     FailedTeardown,
+    /// The live credentials (and their ownership markers) of a name whose incarnation went STALE
+    /// (deleted, and maybe re-created, by a node that does not track incarnations), moved aside
+    /// when the operator resolved it: none of it can be attributed to the project that holds the
+    /// name now. Bound to the stale incarnation's id. NEVER acted on automatically — `recover`
+    /// restores the credentials into the current project (the operator vouches it is the same
+    /// owner, e.g. the project was only updated), `reap`/`forget` drop the record; the databases
+    /// they open are untouched either way (`boatramp db drop database --orphan` removes one).
+    Detached,
 }
 
 /// A leftover record — see the module docs. Serialized as JSON into the control-plane KV under
@@ -117,6 +125,11 @@ pub struct Tombstone {
     /// The last teardown error (operator-facing; never a secret).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// A [`Detached`](LeftoverKind::Detached) record's ownership markers, moved out with the
+    /// credentials (`workload` segment → the marker record, verbatim). Kept for the operator's
+    /// inspection; a recovery writes fresh markers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub markers: BTreeMap<String, String>,
 }
 
 /// serde default for [`Tombstone::version`].
@@ -258,6 +271,67 @@ pub async fn delete(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String>
     kv.delete(&ts.key())
         .await
         .map_err(|e| format!("delete tombstone {}: {e}", ts.key()))
+}
+
+/// MOVE the live managed-database credentials and ownership markers under `project` into one
+/// [`Detached`](LeftoverKind::Detached) leftover record bound to `stale_incarnation` (the id the
+/// stale incarnation record holds) — the first half of resolving a stale incarnation: nothing is
+/// deleted, only moved out of the live keyspace, atomically. Returns the record, or `None` when
+/// there was nothing to move.
+pub async fn detach_stale_state(
+    kv: &Arc<dyn KvStore>,
+    project: &str,
+    stale_incarnation: &str,
+    now: u64,
+) -> Result<Option<Tombstone>, String> {
+    use boatramp_core::managed_sql_state::{CRED_PREFIX, OWNED_PREFIX};
+    let mut creds = BTreeMap::new();
+    let mut markers = BTreeMap::new();
+    let mut ops = Vec::new();
+    for (prefix, into_creds) in [(CRED_PREFIX, true), (OWNED_PREFIX, false)] {
+        let base = format!("{prefix}{project}/");
+        for key in kv.list_prefix(&base).await.map_err(|e| e.to_string())? {
+            let Some(value) = kv.get(&key).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            let Some(w) = key.strip_prefix(&base) else {
+                continue;
+            };
+            if into_creds {
+                creds.insert(w.to_string(), value);
+            } else {
+                markers.insert(w.to_string(), String::from_utf8_lossy(&value).into_owned());
+            }
+            ops.push(WriteOp::Delete(key));
+        }
+    }
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    let mut ts = Tombstone {
+        version: 1,
+        project: project.to_string(),
+        renamed_db: format!("detached-{now}"),
+        deleted_at: now,
+        // Never due: a detached record is the operator's to recover or drop.
+        delete_after: u64::MAX,
+        incarnation: stale_incarnation.to_string(),
+        kind: LeftoverKind::Detached,
+        markers,
+        ..Default::default()
+    };
+    ts.set_sealed_blobs(creds);
+    let body = serde_json::to_vec(&ts).map_err(|e| e.to_string())?;
+    ops.push(WriteOp::Put(ts.key(), body));
+    kv.write_batch(ops).await.map_err(|e| e.to_string())?;
+    tracing::warn!(
+        target: "boatramp::audit",
+        project,
+        key = %ts.key(),
+        credentials = ts.sealed_creds.len(),
+        "moved the live managed-database credentials of a stale incarnation into a leftover record"
+    );
+    Ok(Some(ts))
 }
 
 /// Migrate the tombstones 0.77 and earlier wrote (`tenant-tombstone/<project>/<db>`, credential
@@ -433,6 +507,7 @@ mod tests {
             site: String::new(),
             grace_secs: 0,
             error: String::new(),
+            markers: BTreeMap::new(),
         }
     }
 
@@ -562,7 +637,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_inc = boatramp_core::project::legacy_incarnation(100, &live.id());
+        let live_inc = boatramp_core::project::legacy_incarnation(100);
         for (project, deleted_at) in [("gone", 10_000u64), ("live", 10_000)] {
             let ts = Tombstone {
                 project: project.into(),

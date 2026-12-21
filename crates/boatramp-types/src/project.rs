@@ -255,6 +255,11 @@ pub fn history_key(project: &str) -> String {
 /// fields) keep reading the record.
 pub const INCARNATION_PREFIX: &str = "projectinc/";
 
+/// The response header `GET /api/projects/{proj}` reports the project's incarnation in (the body
+/// stays the plain project record): what an offline-minted role token for the project binds to
+/// (`boatramp token mint --incarnation <project>=<id>`).
+pub const INCARNATION_HEADER: &str = "x-boatramp-project-incarnation";
+
 /// The incarnation of the reserved `default` project, which can never be deleted or re-created.
 pub const DEFAULT_INCARNATION: &str = "default";
 
@@ -275,18 +280,66 @@ pub fn incarnation_key(project: &str) -> String {
 }
 
 /// The incarnation of a project created before incarnations existed (0.77 and earlier): derived
-/// from its record's creation time AND content hash, so a project deleted and re-created on an
-/// older version gets a different one (even within the same second, unless the record is
-/// byte-identical).
-pub fn legacy_incarnation(created_at: u64, record_hash: &str) -> String {
-    let tag: String = record_hash.chars().take(12).collect();
-    format!("legacy-{created_at}-{tag}")
+/// from its record's creation time — what tells a RE-CREATED project apart from an updated one (an
+/// update keeps `created_at`; a re-create stamps a new one). A 0.77 node updating the project (a new
+/// record hash, the same `created_at`) therefore keeps the id. Two projects of the same name created
+/// within the same second by a 0.77 node are indistinguishable (see the upgrade guide).
+pub fn legacy_incarnation(created_at: u64) -> String {
+    format!("legacy-{created_at}")
 }
 
 /// Whether managed-database state may be minted or served under `incarnation`: never for a
 /// record-less name ([`IMPLICIT_INCARNATION`]) or a stale one ([`STALE_INCARNATION`]).
 pub fn incarnation_admits_managed_db(incarnation: &str) -> bool {
     incarnation != IMPLICIT_INCARNATION && incarnation != STALE_INCARNATION
+}
+
+/// Whether `incarnation` is a project's own (a created project, legacy or not, or the reserved
+/// `default`): not [`IMPLICIT_INCARNATION`] (no such project) nor [`STALE_INCARNATION`].
+pub fn is_live_incarnation(incarnation: &str) -> bool {
+    incarnation_admits_managed_db(incarnation)
+}
+
+/// Whether `incarnation` is a [`legacy_incarnation`] — a project created by 0.77 or earlier.
+pub fn is_legacy_incarnation(incarnation: &str) -> bool {
+    incarnation.starts_with("legacy-")
+}
+
+/// What a project-bound credential (a role grant, an S3 session, a run or target capability, …)
+/// says about the project incarnation it was minted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialIncarnation<'a> {
+    /// Minted for this incarnation.
+    Bound(&'a str),
+    /// Minted by this version but carrying no binding for the project (it did not exist then).
+    Missing,
+    /// Minted before incarnations existed (0.77 and earlier): no binding at all.
+    PreIncarnation,
+}
+
+/// THE rule every project-bound credential is admitted by: whether a credential minted for project
+/// `project` with binding `minted` still holds now that the project's incarnation is `current`.
+/// - the reserved `default` project can never be deleted or re-created: always;
+/// - no such project, or a stale incarnation: never;
+/// - a bound credential: only for the very incarnation it names;
+/// - a pre-incarnation credential: only while the project is itself pre-incarnation (`legacy-*`),
+///   so a project created — or re-created — by this version never honours one.
+pub fn credential_incarnation_holds(
+    project: &str,
+    current: &str,
+    minted: CredentialIncarnation<'_>,
+) -> bool {
+    if project == DEFAULT_PROJECT {
+        return true;
+    }
+    if !is_live_incarnation(current) {
+        return false;
+    }
+    match minted {
+        CredentialIncarnation::Bound(inc) => inc == current,
+        CredentialIncarnation::Missing => false,
+        CredentialIncarnation::PreIncarnation => is_legacy_incarnation(current),
+    }
 }
 
 /// Whether `incarnation` predates incarnation tracking (a `legacy-*` record, the reserved
@@ -296,7 +349,7 @@ pub fn incarnation_admits_managed_db(incarnation: &str) -> bool {
 pub fn is_legacy_class_incarnation(incarnation: &str) -> bool {
     incarnation == DEFAULT_INCARNATION
         || incarnation == IMPLICIT_INCARNATION
-        || incarnation.starts_with("legacy-")
+        || is_legacy_incarnation(incarnation)
 }
 
 /// Mint a fresh, never-reused incarnation id (128 random bits, hex).

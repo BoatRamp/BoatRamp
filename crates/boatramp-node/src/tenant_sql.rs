@@ -3247,6 +3247,8 @@ pub async fn reap_due_with(
             tenant_tombstone::LeftoverKind::FailedTeardown => {
                 retry_failed_teardown(deploy, kv, envelope, backends, &ts, now).await
             }
+            // Never acted on automatically (and never due): the operator's to recover or drop.
+            tenant_tombstone::LeftoverKind::Detached => continue,
         };
         match outcome {
             Ok(()) => {
@@ -3457,6 +3459,39 @@ impl NodeManagedDbLeftovers {
         }
     }
 
+    /// Recover a [`Detached`](tenant_tombstone::LeftoverKind::Detached) record: its credentials go
+    /// back into the live keyspace under the project that holds the name NOW, with fresh ownership
+    /// markers bound to its current incarnation — the operator vouches that it is the same owner.
+    /// Refused when the name has no live incarnation, or a credential already exists at any of
+    /// those keys (nothing is overwritten).
+    async fn recover_detached(&self, ts: &Tombstone) -> Result<(), String> {
+        let creds = ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone());
+        let blobs = ts.sealed_blobs();
+        for w in blobs.keys() {
+            if self
+                .kv
+                .get(&ManagedSqlCredentials::key(&ts.project, w))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err(format!(
+                    "project {:?} already has a live credential {w:?}; nothing was recovered",
+                    ts.project
+                ));
+            }
+        }
+        tracing::warn!(
+            target: "boatramp::audit",
+            key = %ts.key(),
+            project = %ts.project,
+            credentials = blobs.len(),
+            "operator recovered the credentials of a stale incarnation into the current project"
+        );
+        creds.restore_unit(&ts.project, &blobs).await?;
+        tenant_tombstone::delete(&self.kv, ts).await
+    }
+
     /// Load the record `key` — bound, or a legacy one (migrated first, so it is acted on bound).
     async fn load(&self, key: &str) -> Result<Tombstone, String> {
         use boatramp_core::managed_sql_state::{LEGACY_TOMBSTONE_PREFIX, ORPHAN_PREFIX};
@@ -3497,6 +3532,23 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
     async fn list(&self) -> Result<Vec<boatramp_core::sql::LeftoverInfo>, String> {
         use boatramp_core::sql::LeftoverInfo;
         let mut out = Vec::new();
+        // The ownership-marker master was lost while markers exist: every marker is unverifiable,
+        // so every managed database is refused until the operator re-marks them.
+        if ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone())
+            .marker_master_lost()
+            .await?
+        {
+            let mut info = LeftoverInfo::new(
+                crate::managed_sql::MARKER_MASTER_KEY.to_string(),
+                "marker-master-missing",
+            );
+            info.error = "the ownership-marker master secret is missing while ownership markers \
+                          exist; managed databases are refused. Reaping this re-marks every live \
+                          credential under its project's CURRENT incarnation with a new master — \
+                          only if you vouch they all belong to the projects holding those names now"
+                .to_string();
+            out.push(info);
+        }
         // Names whose incarnation is STALE (deleted, maybe re-created, by a node that does not
         // track incarnations): every managed database of the name is refused until resolved.
         for name in self
@@ -3529,6 +3581,7 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
                         match ts.kind {
                             tenant_tombstone::LeftoverKind::SoftDeleted => "soft-deleted",
                             tenant_tombstone::LeftoverKind::FailedTeardown => "failed-teardown",
+                            tenant_tombstone::LeftoverKind::Detached => "detached",
                         }
                     };
                     let current = self
@@ -3537,9 +3590,24 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut info = LeftoverInfo::new(ts.key(), kind);
-                    info.recoverable = ts.kind == tenant_tombstone::LeftoverKind::SoftDeleted
-                        && !ts.incarnation.is_empty()
-                        && ts.incarnation == current;
+                    info.recoverable = match ts.kind {
+                        tenant_tombstone::LeftoverKind::SoftDeleted => {
+                            !ts.incarnation.is_empty() && ts.incarnation == current
+                        }
+                        // Into whatever project holds the name now — the operator vouches for it.
+                        tenant_tombstone::LeftoverKind::Detached => {
+                            boatramp_core::project::incarnation_admits_managed_db(&current)
+                        }
+                        tenant_tombstone::LeftoverKind::FailedTeardown => false,
+                    };
+                    if ts.kind == tenant_tombstone::LeftoverKind::Detached {
+                        info.error = format!(
+                            "{} credential(s) of a stale incarnation, moved aside; recover them into \
+                             the current project only if it is the same owner, or reap/forget the \
+                             record (the databases are untouched either way)",
+                            ts.sealed_creds.len()
+                        );
+                    }
                     info.project = ts.project;
                     info.incarnation = ts.incarnation;
                     info.database = ts.original_db;
@@ -3559,12 +3627,49 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
     }
 
     async fn reap(&self, key: &str) -> Result<(), String> {
+        if key == crate::managed_sql::MARKER_MASTER_KEY {
+            let (remarked, skipped) =
+                ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone())
+                    .remark_after_master_loss()
+                    .await?;
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    target: "boatramp::audit",
+                    remarked,
+                    skipped = ?skipped,
+                    "re-mark skipped markers whose name has no live incarnation (still refused)"
+                );
+            }
+            return Ok(());
+        }
         if let Some(name) = key.strip_prefix(boatramp_core::project::INCARNATION_PREFIX) {
+            if self
+                .deploy
+                .project_incarnation(name)
+                .await
+                .map_err(|e| e.to_string())?
+                != boatramp_core::project::STALE_INCARNATION
+            {
+                return Err(format!(
+                    "project `{name}`'s incarnation is not stale; nothing to resolve"
+                ));
+            }
+            let stale = self
+                .deploy
+                .stored_project_incarnation(name)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("project `{name}` has no incarnation record"))?;
+            // MOVE (never delete) the name's live credentials + markers into a recoverable record
+            // bound to the stale incarnation, then bind a fresh one.
+            tenant_tombstone::detach_stale_state(&self.kv, name, &stale.id, now_unix_secs())
+                .await?;
             tracing::warn!(
                 target: "boatramp::audit",
                 project = name,
-                "operator resolved a stale project incarnation (live credentials under the name \
-                 dropped, fresh incarnation bound)"
+                stale_incarnation = %stale.id,
+                "operator resolved a stale project incarnation (live credentials moved into a \
+                 detached leftover record, fresh incarnation bound)"
             );
             return self
                 .deploy
@@ -3581,6 +3686,10 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
             "operator reap of a managed-database leftover (irreversible)"
         );
         match ts.kind {
+            // The credentials it holds are discarded with it; the databases they open are untouched.
+            tenant_tombstone::LeftoverKind::Detached => {
+                tenant_tombstone::delete(&self.kv, &ts).await
+            }
             tenant_tombstone::LeftoverKind::SoftDeleted => {
                 hard_drop_tombstone(&self.deploy, &self.kv, &self.envelope, &ts).await
             }
@@ -3605,6 +3714,9 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
 
     async fn recover(&self, key: &str) -> Result<(), String> {
         let ts = self.load(key).await?;
+        if ts.kind == tenant_tombstone::LeftoverKind::Detached {
+            return self.recover_detached(&ts).await;
+        }
         let current = self
             .deploy
             .project_incarnation(&ts.project)
@@ -5322,6 +5434,101 @@ mod tests {
     }
 
     /// Create project `name` through the store (fresh random incarnation) and return it.
+    /// MEDIUM-2 (round 5): resolving a STALE incarnation MOVES the name's live credentials and
+    /// markers into a recoverable `detached` leftover record bound to the stale id — never deletes
+    /// them — and binds a fresh incarnation; the record is never reaped automatically, and a
+    /// recovery puts the credentials back under the CURRENT incarnation (fresh markers).
+    #[tokio::test]
+    async fn resolving_a_stale_incarnation_moves_its_credentials_aside() {
+        use boatramp_core::sql::ManagedDbLeftovers as _;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let project = |at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: "x".into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        deploy.put_project(&project(10)).await.unwrap();
+        let first = deploy.project_incarnation("x").await.unwrap();
+        let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        let password = creds.mint("x", "pg/t", true).await.unwrap();
+
+        // A node that does not track incarnations deletes the name and re-creates it.
+        kv.delete(&boatramp_core::project::pointer_key("x"))
+            .await
+            .unwrap();
+        let other = project(20);
+        let hash = other.id();
+        kv.put(
+            &boatramp_core::project::spec_key(&hash),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(&boatramp_core::project::pointer_key("x"), hash.into_bytes())
+            .await
+            .unwrap();
+        assert_eq!(deploy.project_incarnation("x").await.unwrap(), "stale");
+
+        let leftovers =
+            NodeManagedDbLeftovers::new(deploy.clone(), kv.clone(), envelope.clone(), None);
+        assert!(
+            leftovers
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.key == "projectinc/x" && l.kind == "stale-incarnation")
+        );
+        leftovers.reap("projectinc/x").await.unwrap();
+        let fresh = deploy.project_incarnation("x").await.unwrap();
+        assert!(fresh != first && fresh != "stale", "{fresh}");
+        for prefix in ["managed-sql-cred/x/", "managed-sql-owned/x/"] {
+            assert!(kv.list_prefix(prefix).await.unwrap().is_empty(), "{prefix}");
+        }
+        // The credential and its marker were MOVED, not deleted.
+        let listed = leftovers.list().await.unwrap();
+        let detached = listed
+            .iter()
+            .find(|l| l.kind == "detached")
+            .expect("a detached leftover record");
+        assert!(
+            detached
+                .key
+                .starts_with(&format!("managed-sql-orphan/x/{first}/detached-")),
+            "{}",
+            detached.key
+        );
+        assert!(detached.recoverable, "into the live current project");
+        let ts: Tombstone =
+            serde_json::from_slice(&kv.get(&detached.key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(ts.sealed_creds.len(), 1);
+        assert_eq!(ts.markers.len(), 1);
+        assert_eq!(ts.delete_after, u64::MAX, "never due");
+        // The reaper leaves it alone (even at the end of time).
+        assert_eq!(reap_due(&deploy, &kv, &envelope, u64::MAX).await, 0);
+        assert!(kv.get(&detached.key).await.unwrap().is_some());
+        assert_eq!(
+            creds.state("x", "pg/t").await.unwrap(),
+            CredState::Absent,
+            "nothing live under the name"
+        );
+
+        // The operator vouches the current project is the same owner: recover.
+        leftovers.recover(&detached.key).await.unwrap();
+        assert!(kv.get(&detached.key).await.unwrap().is_none());
+        assert_eq!(
+            creds.state("x", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: true },
+            "re-marked for the current incarnation"
+        );
+        assert_eq!(creds.read("x", "pg/t").await.unwrap(), password);
+    }
+
     async fn create_project(deploy: &DeployStore, name: &str) -> String {
         deploy
             .put_project(&boatramp_core::project::Project {

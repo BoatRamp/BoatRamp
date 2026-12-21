@@ -516,12 +516,6 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             "could not materialize the `default` project record; readers use the synthesized default"
         ),
     }
-    if let Err(e) = deploy.ensure_project_epochs().await {
-        tracing::warn!(
-            error = %e,
-            "could not materialize the project revocation-epoch map (its read stays uncached)"
-        );
-    }
     // Wire the function-to-function invoke resolver now the deploy store exists,
     // so a function granted `invoke` can call a sibling in-process (FI).
     #[cfg(feature = "handlers")]
@@ -531,6 +525,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     #[cfg(feature = "handlers")]
     deploy.set_project_data_purger(Arc::new(crate::project_data::NodeProjectDataPurger::new(
         handlers.blob_backends(),
+        handlers.raw_default_blob_backend(),
         handlers.sql_backends(),
     )));
 

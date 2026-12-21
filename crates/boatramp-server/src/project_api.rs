@@ -117,7 +117,20 @@ pub(super) async fn get_project(
     Path(proj): Path<String>,
 ) -> Response {
     match deploy.get_project(&proj).await {
-        Ok(Some(project)) => Json(project).into_response(),
+        Ok(Some(project)) => {
+            // The project's incarnation rides in a header (the body stays the plain record every
+            // client version decodes): what an offline-minted token for the project binds to.
+            let incarnation = match deploy.project_incarnation(&proj).await {
+                Ok(i) => i,
+                Err(err) => return deploy_error_response(err),
+            };
+            let mut resp = Json(project).into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&incarnation) {
+                resp.headers_mut()
+                    .insert(boatramp_core::project::INCARNATION_HEADER, value);
+            }
+            resp
+        }
         Ok(None) => (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response(),
         Err(err) => deploy_error_response(err),
     }
@@ -236,6 +249,21 @@ async fn force_delete_project(
     proj: &str,
 ) -> Response {
     use boatramp_core::project::ProjectRef;
+
+    // 0. Nothing is torn down for a name whose name-keyed data the default project still shares
+    //    (its default-scope re-home unfinished): the final purge would refuse anyway, and a
+    //    half-deleted project would be the result.
+    match deploy.default_scope_name_collision(proj).await {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return (
+                StatusCode::CONFLICT,
+                format!("project `{proj}` cannot be deleted yet: {why}\n"),
+            )
+                .into_response();
+        }
+        Err(err) => return deploy_error_response(err),
+    }
 
     // 1. Snapshot the plan up front — volume names must be captured BEFORE the
     //    workloads (and thus their spec pointers) are deleted.

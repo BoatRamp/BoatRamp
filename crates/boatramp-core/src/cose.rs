@@ -23,6 +23,8 @@ pub use ciborium::value::Value as CborValue;
 pub use coset::cwt::ClaimsSet;
 use coset::cwt::{ClaimsSetBuilder, Timestamp};
 
+use std::collections::BTreeMap;
+
 use boatramp_types::authz::GrantedRole;
 
 // The generic COSE_Sign1/CWT engine lives in `boatramp-cwt`. These re-exports keep
@@ -42,6 +44,13 @@ use boatramp_cwt::{check_exp, claim_cti, random_cti, sign_claims, text_claim, ve
 const CLAIM_ROLES: &str = "br_roles";
 /// Text claim key for the token kind (`role` / `join` / `cluster-write` / …).
 const CLAIM_KIND: &str = "br_kind";
+/// Text claim key for a role token's **project incarnation bindings**: a CBOR map `project name →
+/// incarnation id` naming, for every project its scoped grants target, the incarnation the token was
+/// minted for (see [`crate::authz::retain_current_incarnation_grants`]). Every role token this
+/// version mints carries it (an empty map when it has no project-scoped grant), so its absence marks
+/// a token minted before incarnations existed. A separate claim — the role encoding is unchanged, so
+/// an older node still reads the roles during a rolling upgrade.
+const CLAIM_PROJECT_INCARNATIONS: &str = "br_pinc";
 /// Text claim key for a mesh join token's node id (a CBOR integer).
 const CLAIM_NODE: &str = "br_node";
 /// Text claim key for a mesh join token's bound mesh public key (SPKI hex).
@@ -87,6 +96,11 @@ const CLAIM_PUB: &str = "br_pub";
 /// the issuing guest so it can apply its own within-tenant filter (e.g. a per-client `sub`). The host
 /// treats every key/value as an opaque string.
 const CLAIM_APP: &str = "br_app";
+/// Text claim key for a target capability's **audience incarnation**: the incarnation of the
+/// redeeming project (`aud`) when the capability was minted. Redeemed only while the project still
+/// has it (see [`crate::project::credential_incarnation_holds`]); absent on a capability minted
+/// before incarnations existed.
+const CLAIM_AUD_INCARNATION: &str = "br_aud_inc";
 /// Text claim key for the **S3-ingress upload scope** ([`KIND_S3_SESSION`]) — a CBOR map holding the
 /// host-stamped `{project, site, container, key|prefix, perms, constraints}`. The full scope lives in
 /// the SIGNED payload so a client can never widen it (the URL/headers are never consulted for scope).
@@ -477,6 +491,9 @@ pub struct Claims {
     pub ttl_secs: Option<u64>,
     /// The issuing time (Unix seconds) — stamps `iat` and the `exp` base.
     pub now_unix: u64,
+    /// The incarnation of every project the scoped `roles` target (see
+    /// [`CLAIM_PROJECT_INCARNATIONS`]): a grant on a project missing here grants nothing.
+    pub project_incarnations: BTreeMap<String, String>,
 }
 
 /// A verified token's claims.
@@ -493,6 +510,9 @@ pub struct VerifiedToken {
     /// The holder key `"<alg>:<hex>"` (RFC 8747 `cnf`), when this token is
     /// *delegatable* — the key allowed to mint the next chain block.
     pub cnf: Option<String>,
+    /// The project incarnation bindings ([`CLAIM_PROJECT_INCARNATIONS`]); `None` for a token
+    /// minted before incarnations existed.
+    pub project_incarnations: Option<BTreeMap<String, String>>,
 }
 
 /// Mint a signed `COSE_Sign1` CWT for role `claims`, returning the base64url token.
@@ -521,7 +541,11 @@ async fn mint_inner(
         .issued_at(Timestamp::WholeSeconds(claims.now_unix as i64))
         .cwt_id(random_cti()?)
         .text_claim(CLAIM_ROLES.to_string(), roles_to_cbor(&claims.roles))
-        .text_claim(CLAIM_KIND.to_string(), CborValue::Text(claims.kind.clone()));
+        .text_claim(CLAIM_KIND.to_string(), CborValue::Text(claims.kind.clone()))
+        .text_claim(
+            CLAIM_PROJECT_INCARNATIONS.to_string(),
+            incarnations_to_cbor(&claims.project_incarnations),
+        );
     if let Some(holder) = holder {
         builder = builder.text_claim(CLAIM_CNF.to_string(), CborValue::Text(holder.to_hex()));
     }
@@ -765,6 +789,7 @@ fn role_token(claims: &ClaimsSet, exp: Option<u64>) -> Result<VerifiedToken, Tok
     let cti = claim_cti(claims)?;
     let mut roles = Vec::new();
     let mut kind = String::new();
+    let mut project_incarnations = None;
     for (name, value) in &claims.rest {
         if let coset::cwt::ClaimName::Text(t) = name {
             match t.as_str() {
@@ -773,6 +798,9 @@ fn role_token(claims: &ClaimsSet, exp: Option<u64>) -> Result<VerifiedToken, Tok
                     if let CborValue::Text(k) = value {
                         kind = k.clone();
                     }
+                }
+                CLAIM_PROJECT_INCARNATIONS => {
+                    project_incarnations = Some(cbor_to_incarnations(value));
                 }
                 _ => {}
             }
@@ -784,6 +812,7 @@ fn role_token(claims: &ClaimsSet, exp: Option<u64>) -> Result<VerifiedToken, Tok
         cti,
         exp,
         cnf: claim_cnf(claims),
+        project_incarnations,
     })
 }
 
@@ -1772,9 +1801,11 @@ fn app_context_bytes(context: &std::collections::BTreeMap<String, String>) -> us
 /// `iat = now`, `exp = now + ttl_secs`, a random `cti`, signed by the fleet `Signer`. Presented as a
 /// bearer, it authenticates target access to `B`'s public subset for the named audience only.
 /// Verified with [`verify_capability`]; a forged/expired/wrong-audience envelope never verifies.
+#[allow(clippy::too_many_arguments)]
 pub async fn mint_capability(
     target_tenant: &str,
     audience: &str,
+    audience_incarnation: Option<&str>,
     public_subset: &str,
     app_context: &std::collections::BTreeMap<String, String>,
     ttl_secs: u64,
@@ -1816,6 +1847,12 @@ pub async fn mint_capability(
     if !app_context.is_empty() {
         builder = builder.text_claim(CLAIM_APP.to_string(), app_context_to_cbor(app_context));
     }
+    if let Some(inc) = audience_incarnation {
+        builder = builder.text_claim(
+            CLAIM_AUD_INCARNATION.to_string(),
+            CborValue::Text(inc.to_string()),
+        );
+    }
     sign_claims(builder.build(), signer).await
 }
 
@@ -1830,6 +1867,7 @@ pub fn verify_capability(
     public: &TokenPublicKey,
     now_unix: u64,
     expected_audience: &str,
+    audience_incarnation: &str,
 ) -> Result<CapabilityGrant, TokenError> {
     let claims = verify_envelope(token, public)?;
     // A capability crosses the tenant boundary, so its expiry is a HARD verify-side invariant (R5):
@@ -1851,6 +1889,7 @@ pub fn verify_capability(
     let mut ctx = None;
     let mut pubname = None;
     let mut context = std::collections::BTreeMap::new();
+    let mut minted_incarnation = None;
     for (name, value) in &claims.rest {
         let coset::cwt::ClaimName::Text(t) = name else {
             continue;
@@ -1861,11 +1900,27 @@ pub fn verify_capability(
             (CLAIM_PUB, CborValue::Text(v)) => pubname = Some(v.clone()),
             // The opaque app-context — decoded verbatim, never interpreted by the host.
             (CLAIM_APP, m @ CborValue::Map(_)) => context = cbor_to_app_context(m),
+            (CLAIM_AUD_INCARNATION, CborValue::Text(v)) => minted_incarnation = Some(v.clone()),
             _ => {}
         }
     }
     if kind.as_deref() != Some(KIND_CAPABILITY) {
         return Err(TokenError::Claims("not a capability envelope".into()));
+    }
+    // Incarnation binding: redeemable only at the very project INCARNATION it was minted by — never
+    // at a later project created under the same name.
+    let minted = match &minted_incarnation {
+        Some(inc) => crate::project::CredentialIncarnation::Bound(inc),
+        None => crate::project::CredentialIncarnation::PreIncarnation,
+    };
+    if !crate::project::credential_incarnation_holds(
+        expected_audience,
+        audience_incarnation,
+        minted,
+    ) {
+        return Err(TokenError::Claims(
+            "capability was minted for another incarnation of this project".into(),
+        ));
     }
     Ok(CapabilityGrant {
         tenant: ctx.ok_or_else(|| TokenError::Claims("capability has no target tenant".into()))?,
@@ -1974,6 +2029,10 @@ pub struct S3SessionScope {
     pub perms: Vec<S3Perm>,
     /// The enforced upload constraints.
     pub constraints: S3Constraints,
+    /// The owning project's INCARNATION when the session was minted (host-stamped): the session
+    /// writes only while the project still has it, never into a later project created under the
+    /// same name. `None` only on a session minted before incarnations existed.
+    pub incarnation: Option<String>,
 }
 
 impl S3SessionScope {
@@ -2005,7 +2064,7 @@ impl S3SessionScope {
         if self.constraints.create_only {
             constraints.push((CborValue::Text("create_only".into()), CborValue::Bool(true)));
         }
-        CborValue::Map(vec![
+        let mut entries = vec![
             (
                 CborValue::Text("project".into()),
                 CborValue::Text(self.project.clone()),
@@ -2035,7 +2094,11 @@ impl S3SessionScope {
                 CborValue::Text("constraints".into()),
                 CborValue::Map(constraints),
             ),
-        ])
+        ];
+        if let Some(inc) = &self.incarnation {
+            entries.push((CborValue::Text("inc".into()), CborValue::Text(inc.clone())));
+        }
+        CborValue::Map(entries)
     }
 
     /// Decode from the CBOR produced by [`to_cbor`](Self::to_cbor). Fails closed (`None`) on a missing
@@ -2052,10 +2115,12 @@ impl S3SessionScope {
         let mut prefix = None;
         let mut perms: Vec<S3Perm> = Vec::new();
         let mut constraints = S3Constraints::default();
+        let mut incarnation = None;
         for (k, v) in entries {
             let CborValue::Text(name) = k else { continue };
             match (name.as_str(), v) {
                 ("project", CborValue::Text(s)) => project = Some(s.clone()),
+                ("inc", CborValue::Text(s)) => incarnation = Some(s.clone()),
                 ("site", CborValue::Text(s)) => site = Some(s.clone()),
                 ("container", CborValue::Text(s)) => container = Some(s.clone()),
                 ("key", CborValue::Text(s)) => key = Some(s.clone()),
@@ -2108,6 +2173,7 @@ impl S3SessionScope {
             target,
             perms,
             constraints,
+            incarnation,
         })
     }
 }
@@ -2123,10 +2189,6 @@ pub struct S3Session {
     pub cti: String,
     /// The (mandatory) expiry, Unix seconds.
     pub exp: u64,
-    /// The issue time (`iat`, Unix seconds) — compared with the project's revocation epoch
-    /// ([`crate::authz::PROJECT_EPOCHS_KEY`]): a session issued before its project was deleted
-    /// never writes into a later project of the same name.
-    pub iat: Option<u64>,
 }
 
 /// Mint an S3-ingress **session token** ([`KIND_S3_SESSION`]): a `COSE_Sign1` CWT carrying the full
@@ -2192,13 +2254,7 @@ pub fn verify_s3_session(
     }
     let scope =
         scope.ok_or_else(|| TokenError::Claims("s3-session scope is missing/malformed".into()))?;
-    let iat = claims_iat(&claims);
-    Ok(S3Session {
-        scope,
-        cti,
-        exp,
-        iat,
-    })
+    Ok(S3Session { scope, cti, exp })
 }
 
 // ---- run-scoped capability token (PLAN-run-streaming P2) -------------------------------------
@@ -2447,10 +2503,10 @@ pub struct VerifiedChain {
     /// non-holder-bound token. A per-request PoP proof must verify against *this*
     /// key (not the root's), so channel/replay binding follows delegation.
     pub leaf_cnf: Option<String>,
-    /// The ROOT token's issue time (`iat`, Unix seconds) — what a per-project revocation epoch
-    /// is compared with (a grant on a project issued before the project was deleted dies with
-    /// it). `None` for a token without one (never minted by this codebase).
-    pub iat: Option<u64>,
+    /// The ROOT token's project incarnation bindings ([`CLAIM_PROJECT_INCARNATIONS`]) — a scoped
+    /// grant holds only for the incarnation it names; `None` for a token minted before
+    /// incarnations existed (see [`crate::authz::retain_current_incarnation_grants`]).
+    pub project_incarnations: Option<BTreeMap<String, String>>,
 }
 
 impl VerifiedChain {
@@ -2493,7 +2549,6 @@ fn project_chain(
     if root.kind != KIND_ROLE {
         return Err(TokenError::Claims("not a role token".into()));
     }
-    let iat = claims_iat(&chain.root_claims);
     Ok(VerifiedChain {
         roles: root.roles,
         kind: root.kind,
@@ -2501,17 +2556,8 @@ fn project_chain(
         exp: chain.exp,
         caveats: chain.caveats,
         leaf_cnf: chain.leaf_cnf,
-        iat,
+        project_incarnations: root.project_incarnations,
     })
-}
-
-/// A verified claim set's issue time (`iat`), Unix seconds.
-fn claims_iat(claims: &ClaimsSet) -> Option<u64> {
-    match claims.issued_at {
-        Some(coset::cwt::Timestamp::WholeSeconds(t)) => u64::try_from(t).ok(),
-        Some(coset::cwt::Timestamp::FractionalSeconds(t)) if t >= 0.0 => Some(t as u64),
-        _ => None,
-    }
 }
 
 /// Append a **restrict-only** delegation block to a credential, signed by the
@@ -2727,6 +2773,31 @@ fn roles_to_cbor(roles: &[GrantedRole]) -> CborValue {
     )
 }
 
+/// Encode project incarnation bindings as a CBOR map of text → text (sorted: a `BTreeMap`).
+fn incarnations_to_cbor(bindings: &BTreeMap<String, String>) -> CborValue {
+    CborValue::Map(
+        bindings
+            .iter()
+            .map(|(p, i)| (CborValue::Text(p.clone()), CborValue::Text(i.clone())))
+            .collect(),
+    )
+}
+
+/// Decode project incarnation bindings; a malformed claim or entry binds nothing (its grants are
+/// then void), never a panic on a hostile token.
+fn cbor_to_incarnations(value: &CborValue) -> BTreeMap<String, String> {
+    let CborValue::Map(entries) = value else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| match (k, v) {
+            (CborValue::Text(p), CborValue::Text(i)) => Some((p.clone(), i.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Decode roles from the CBOR produced by [`roles_to_cbor`]; unparsable entries
 /// are dropped (never a panic on a hostile token).
 fn cbor_to_roles(value: &CborValue) -> Vec<GrantedRole> {
@@ -2769,6 +2840,7 @@ mod tests {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: NOW,
+            project_incarnations: Default::default(),
         }
     }
 
@@ -3033,6 +3105,7 @@ mod tests {
         let cap = mint_capability(
             "tenant_B",
             "shop",
+            Some("i1"),
             "storefront",
             &Default::default(),
             300,
@@ -3042,24 +3115,69 @@ mod tests {
         .await
         .unwrap();
         // Round-trip at the right audience returns B + the granted subset name; no app-context ⇒ empty.
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop").unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(grant.public, "storefront");
         assert!(grant.context.is_empty(), "no app-context was minted");
         // Audience binding: presented at a DIFFERENT project ⇒ refused (no cross-project replay).
-        assert!(verify_capability(&cap, &pubkey, 1000, "other-project").is_err());
+        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1").is_err());
         // Expired ⇒ refused.
-        assert!(verify_capability(&cap, &pubkey, 2000, "shop").is_err());
+        assert!(verify_capability(&cap, &pubkey, 2000, "shop", "i1").is_err());
         // A stranger's key can't verify (a forged target tenant fails the signature).
         let stranger = LocalSigner::generate(TokenAlg::Es256);
-        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop").is_err());
+        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1").is_err());
         // Cross-kind confusion: a signed context is NOT a capability, and a capability is NOT a
         // context (so a capability can never be redeemed as an own-tenant fact and vice-versa).
         let ctx = mint_context("tenant_B", None, 300, 1000, &signer)
             .await
             .unwrap();
-        assert!(verify_capability(&ctx, &pubkey, 1000, "shop").is_err());
+        assert!(verify_capability(&ctx, &pubkey, 1000, "shop", "i1").is_err());
         assert!(verify_context(&cap, &pubkey, 1000).is_err());
+    }
+
+    /// MEDIUM-1 (round 5): a target capability is redeemable only at the project INCARNATION that
+    /// minted it — never at a later project created under the same name, nor at a deleted or stale
+    /// one; a capability minted before incarnations existed is honoured only by a project of that
+    /// era (and the reserved `default` project, which is never re-created).
+    #[tokio::test]
+    async fn capability_is_bound_to_the_audience_incarnation() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let pubkey = signer.public_key();
+        let mint = |aud: &'static str, inc: Option<&'static str>| {
+            let signer = &signer;
+            async move {
+                mint_capability(
+                    "tenant_B",
+                    aud,
+                    inc,
+                    "storefront",
+                    &Default::default(),
+                    300,
+                    1000,
+                    signer,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let bound = mint("shop", Some("i1")).await;
+        assert!(verify_capability(&bound, &pubkey, 1000, "shop", "i1").is_ok());
+        for now in ["i2", "implicit", "stale", "legacy-5"] {
+            assert!(
+                verify_capability(&bound, &pubkey, 1000, "shop", now).is_err(),
+                "{now}"
+            );
+        }
+        let unbound = mint("shop", None).await;
+        assert!(verify_capability(&unbound, &pubkey, 1000, "shop", "legacy-5").is_ok());
+        for now in ["i1", "implicit", "stale"] {
+            assert!(
+                verify_capability(&unbound, &pubkey, 1000, "shop", now).is_err(),
+                "{now}"
+            );
+        }
+        let default = mint("default", None).await;
+        assert!(verify_capability(&default, &pubkey, 1000, "default", "default").is_ok());
     }
 
     #[tokio::test]
@@ -3072,11 +3190,20 @@ mod tests {
             ("sub".into(), "client-42".into()),
             ("plan".into(), "pro".into()),
         ]);
-        let cap = mint_capability("tenant_B", "shop", "storefront", &ctx, 300, 1000, &signer)
-            .await
-            .unwrap();
+        let cap = mint_capability(
+            "tenant_B",
+            "shop",
+            Some("i1"),
+            "storefront",
+            &ctx,
+            300,
+            1000,
+            &signer,
+        )
+        .await
+        .unwrap();
         // The verified grant surfaces the app-context verbatim (host never interprets it) alongside B.
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop").unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(
             grant.context.get("sub").map(String::as_str),
@@ -3085,7 +3212,7 @@ mod tests {
         assert_eq!(grant.context.get("plan").map(String::as_str), Some("pro"));
         // The context is integrity-protected: a stranger's key can't verify (so it can't be forged).
         let stranger = LocalSigner::generate(TokenAlg::Es256);
-        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop").is_err());
+        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1").is_err());
 
         // R6 bounds are enforced at mint: too many entries, or too many bytes, are refused.
         let too_many: BTreeMap<String, String> = (0..MAX_APP_CONTEXT_ENTRIES + 1)
@@ -3095,6 +3222,7 @@ mod tests {
             mint_capability(
                 "tenant_B",
                 "shop",
+                Some("i1"),
                 "storefront",
                 &too_many,
                 300,
@@ -3111,6 +3239,7 @@ mod tests {
             mint_capability(
                 "tenant_B",
                 "shop",
+                Some("i1"),
                 "storefront",
                 &too_big,
                 300,
@@ -3137,10 +3266,19 @@ mod tests {
             ("br_kind".into(), "role".into()),
             ("aud".into(), "other-project".into()),
         ]);
-        let cap = mint_capability("tenant_B", "shop", "storefront", &evil, 300, 1000, &signer)
-            .await
-            .unwrap();
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop").unwrap();
+        let cap = mint_capability(
+            "tenant_B",
+            "shop",
+            Some("i1"),
+            "storefront",
+            &evil,
+            300,
+            1000,
+            &signer,
+        )
+        .await
+        .unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
         // The real target facts win; the shadow keys did not leak into them.
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(grant.public, "storefront");
@@ -3154,7 +3292,7 @@ mod tests {
             Some("other-project")
         );
         // And the token still only redeems at its real audience.
-        assert!(verify_capability(&cap, &pubkey, 1000, "other-project").is_err());
+        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1").is_err());
     }
 
     #[tokio::test]
@@ -3183,7 +3321,7 @@ mod tests {
             .build();
         let token = sign_claims(claims, &signer).await.unwrap();
         assert!(
-            verify_capability(&token, &pubkey, 1000, "shop").is_err(),
+            verify_capability(&token, &pubkey, 1000, "shop", "i1").is_err(),
             "an exp-less capability must be refused (R5 enforced at verify)"
         );
     }
@@ -3532,6 +3670,7 @@ mod tests {
             kind: KIND_ROLE.into(),
             ttl_secs: Some(3600),
             now_unix: NOW,
+            project_incarnations: Default::default(),
         };
         mint_delegatable(&claims, holder, signer).await.unwrap()
     }
@@ -3897,6 +4036,78 @@ mod tests {
         }
     }
 
+    /// MEDIUM-1 (round 5): a role token carries its project incarnation bindings in the ROOT
+    /// claims (`br_pinc`), read back verbatim by every verifier; a token minted without the claim
+    /// (0.77 and earlier) verifies with `None`, and a malformed claim binds nothing (`Some(empty)`).
+    #[tokio::test]
+    async fn role_tokens_carry_their_project_incarnation_bindings() {
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let public = signer.public_key();
+        let mut c = claims();
+        c.project_incarnations = [("acme".to_string(), "a1".to_string())].into();
+        let token = mint(&c, &signer).await.unwrap();
+        assert_eq!(
+            verify(&token, &public, NOW).unwrap().project_incarnations,
+            Some(c.project_incarnations.clone())
+        );
+        assert_eq!(
+            verify_credential(&token, &public, NOW)
+                .unwrap()
+                .project_incarnations,
+            Some(c.project_incarnations.clone()),
+            "the chain verifier reads the root's bindings"
+        );
+        // An empty map is still a bound token (every grant needs a binding).
+        let unbound = mint(&claims(), &signer).await.unwrap();
+        assert_eq!(
+            verify(&unbound, &public, NOW).unwrap().project_incarnations,
+            Some(BTreeMap::new())
+        );
+        // As 0.77 minted it: no claim at all.
+        let legacy = sign_claims(
+            ClaimsSetBuilder::new()
+                .issued_at(Timestamp::WholeSeconds(NOW as i64))
+                .cwt_id(vec![1; 16])
+                .text_claim(
+                    CLAIM_ROLES.to_string(),
+                    roles_to_cbor(&[GrantedRole::scoped("publisher", "acme/web")]),
+                )
+                .text_claim(CLAIM_KIND.to_string(), CborValue::Text(KIND_ROLE.into()))
+                .build(),
+            &signer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify_credential(&legacy, &public, NOW)
+                .unwrap()
+                .project_incarnations,
+            None
+        );
+        // Malformed (not a text→text map): binds nothing, never `None`.
+        let malformed = sign_claims(
+            ClaimsSetBuilder::new()
+                .issued_at(Timestamp::WholeSeconds(NOW as i64))
+                .cwt_id(vec![2; 16])
+                .text_claim(CLAIM_ROLES.to_string(), roles_to_cbor(&claims().roles))
+                .text_claim(CLAIM_KIND.to_string(), CborValue::Text(KIND_ROLE.into()))
+                .text_claim(
+                    CLAIM_PROJECT_INCARNATIONS.to_string(),
+                    CborValue::Array(vec![CborValue::Text("acme".into())]),
+                )
+                .build(),
+            &signer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify(&malformed, &public, NOW)
+                .unwrap()
+                .project_incarnations,
+            Some(BTreeMap::new())
+        );
+    }
+
     // ---- S3-ingress session token (KIND_S3_SESSION) --------------------------------------------
 
     fn s3_scope_key() -> S3SessionScope {
@@ -3912,6 +4123,7 @@ mod tests {
                 require_sha256: false,
                 create_only: true,
             },
+            incarnation: Some("0123abcd".into()),
         }
     }
 
@@ -3928,6 +4140,8 @@ mod tests {
                 require_sha256: true,
                 create_only: false,
             },
+            // A session minted before incarnations existed carries none.
+            incarnation: None,
         }
     }
 
@@ -3965,7 +4179,7 @@ mod tests {
             matches!(verify(&s3, &public, NOW + 1), Err(TokenError::Claims(_))),
             "an s3-session must be refused by the role verifier (domain separation)"
         );
-        assert!(verify_capability(&s3, &public, NOW + 1, "acme").is_err());
+        assert!(verify_capability(&s3, &public, NOW + 1, "acme", "i1").is_err());
         assert!(verify_context(&s3, &public, NOW + 1).is_err());
         assert!(verify_session(&s3, &public, NOW + 1).is_err());
         assert!(verify_join(&s3, &public, NOW + 1).is_err());
@@ -3992,6 +4206,7 @@ mod tests {
         let cap = mint_capability(
             "tenant-b",
             "acme",
+            Some("i1"),
             "public",
             &std::collections::BTreeMap::new(),
             300,
@@ -4280,7 +4495,7 @@ mod tests {
             matches!(verify(&run, &public, NOW + 1), Err(TokenError::Claims(_))),
             "a run-cap must be refused by the role verifier (domain separation)"
         );
-        assert!(verify_capability(&run, &public, NOW + 1, "acme").is_err());
+        assert!(verify_capability(&run, &public, NOW + 1, "acme", "i1").is_err());
         assert!(verify_s3_session(&run, &public, NOW + 1).is_err());
         // And a role / s3 / capability token all fail the run-cap kind check.
         let role = mint(&claims(), &signer).await.unwrap();
@@ -5014,6 +5229,7 @@ mod tests {
                 kind: KIND_CLUSTER_WRITE.to_string(),
                 ttl_secs: Some(3600),
                 now_unix: NOW,
+                project_incarnations: Default::default(),
             },
             &signer,
         )
@@ -5056,6 +5272,7 @@ mod tests {
                 kind: KIND_CLUSTER_WRITE.to_string(),
                 ttl_secs: None,
                 now_unix: NOW,
+                project_incarnations: Default::default(),
             },
             &signer,
         )

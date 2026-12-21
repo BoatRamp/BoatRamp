@@ -1,9 +1,12 @@
 //! The node's [`ProjectDataPurger`]: a deleted project's data held OUTSIDE the control-plane KV —
-//! its blob objects (`hblob/<project>/…` in the project's blob backend) and its per-site SQL
-//! databases — so a later project created under the same name never inherits them.
+//! its blob objects (`hblob/<project>/…` in the project's blob backend), its messaging payloads
+//! (`mqp/<project>/…`, `mqgp/<project>/…` in the node's default blob backend, where the messaging
+//! substrate stores them) and its per-site SQL databases — so a later project created under the
+//! same name never inherits them.
 
 use std::sync::Arc;
 
+use boatramp_core::Storage;
 use boatramp_core::blob_backends::BlobBackends;
 use boatramp_core::deploy::ProjectDataPurger;
 use boatramp_core::project::ProjectRef;
@@ -12,20 +15,46 @@ use boatramp_core::sql::SqlBackends;
 /// See the module docs.
 pub struct NodeProjectDataPurger {
     blobs: Option<Arc<dyn BlobBackends>>,
+    payloads: Option<Arc<dyn Storage>>,
     sql: Option<Arc<dyn SqlBackends>>,
 }
 
 impl NodeProjectDataPurger {
-    /// Over the node's handler blob backends and SQL backends (either may be absent).
-    pub fn new(blobs: Option<Arc<dyn BlobBackends>>, sql: Option<Arc<dyn SqlBackends>>) -> Self {
-        Self { blobs, sql }
+    /// Over the node's handler blob backends, the blob store its messaging payloads live in (the
+    /// raw default backend), and its SQL backends (any may be absent).
+    pub fn new(
+        blobs: Option<Arc<dyn BlobBackends>>,
+        payloads: Option<Arc<dyn Storage>>,
+        sql: Option<Arc<dyn SqlBackends>>,
+    ) -> Self {
+        Self {
+            blobs,
+            payloads,
+            sql,
+        }
+    }
+
+    /// Every `(store, prefix)` that holds objects of `project`.
+    fn object_prefixes(&self, project: &str) -> Vec<(Arc<dyn Storage>, String)> {
+        let mut out = Vec::new();
+        if let Some(blobs) = &self.blobs {
+            out.push((
+                blobs.backend(ProjectRef::new(project)),
+                format!("hblob/{project}/"),
+            ));
+        }
+        if let Some(payloads) = &self.payloads {
+            for family in PAYLOAD_FAMILIES {
+                out.push((payloads.clone(), format!("{family}{project}/")));
+            }
+        }
+        out
     }
 }
 
-/// The blob prefix every object of `project` lives under.
-fn blob_prefix(project: &str) -> String {
-    format!("hblob/{project}/")
-}
+/// The messaging-payload object families, keyed `{family}{topic}/{id}` with a project-qualified
+/// topic (`<project>/…`): queue payloads and grouped-log payloads.
+const PAYLOAD_FAMILIES: [&str; 2] = ["mqp/", "mqgp/"];
 
 #[async_trait::async_trait]
 impl ProjectDataPurger for NodeProjectDataPurger {
@@ -34,12 +63,11 @@ impl ProjectDataPurger for NodeProjectDataPurger {
             return Err("the default project's data is never purged".to_string());
         }
         let mut removed = 0;
-        if let Some(blobs) = &self.blobs {
-            let store = blobs.backend(ProjectRef::new(project));
+        for (store, prefix) in self.object_prefixes(project) {
             for meta in store
-                .list(&blob_prefix(project))
+                .list(&prefix)
                 .await
-                .map_err(|e| format!("list {}: {e}", blob_prefix(project)))?
+                .map_err(|e| format!("list {prefix}: {e}"))?
             {
                 store
                     .delete(&meta.key)
@@ -59,12 +87,11 @@ impl ProjectDataPurger for NodeProjectDataPurger {
 
     async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
-        if let Some(blobs) = &self.blobs {
-            let store = blobs.backend(ProjectRef::new(project));
+        for (store, prefix) in self.object_prefixes(project) {
             if let Some(meta) = store
-                .list(&blob_prefix(project))
+                .list(&prefix)
                 .await
-                .map_err(|e| format!("list {}: {e}", blob_prefix(project)))?
+                .map_err(|e| format!("list {prefix}: {e}"))?
                 .into_iter()
                 .next()
             {
@@ -85,7 +112,6 @@ impl ProjectDataPurger for NodeProjectDataPurger {
 #[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::*;
-    use boatramp_core::Storage;
     use boatramp_core::kv::{KvStore, MemoryKv};
 
     async fn put(store: &dyn Storage, key: &str) {
@@ -120,6 +146,7 @@ mod tests {
         );
         deploy.set_project_data_purger(Arc::new(NodeProjectDataPurger::new(
             Some(blobs),
+            Some(blobs_store.clone()),
             Some(sql.clone()),
         )));
         let project = |name: &str, at: u64| boatramp_core::project::Project {
@@ -163,6 +190,10 @@ mod tests {
             .unwrap();
         put(blobs_store.as_ref(), "hblob/acme/web/c/x.bin").await;
         put(blobs_store.as_ref(), "hblob/acme2/web/c/x.bin").await;
+        // The messaging substrate's payload OBJECTS (queue + grouped log), in the blob store.
+        put(blobs_store.as_ref(), "mqp/acme/bus/orders/1").await;
+        put(blobs_store.as_ref(), "mqgp/acme/bus/orders/1").await;
+        put(blobs_store.as_ref(), "mqp/acme2/bus/orders/1").await;
         {
             let db = sql.database("acme", "web", "").await.unwrap();
             let mut tx = db.begin().await.unwrap();
@@ -182,10 +213,12 @@ mod tests {
         for k in old_keys {
             assert!(kv.get(k).await.unwrap().is_none(), "{k} inherited");
         }
-        assert!(
-            blobs_store.list("hblob/acme/").await.unwrap().is_empty(),
-            "blob objects inherited"
-        );
+        for prefix in ["hblob/acme/", "mqp/acme/", "mqgp/acme/"] {
+            assert!(
+                blobs_store.list(prefix).await.unwrap().is_empty(),
+                "{prefix} objects inherited"
+            );
+        }
         assert!(!sql_dir.join("acme").exists(), "the SQL files are gone");
         let db = sql.database("acme", "web", "").await.unwrap();
         let mut tx = db.begin().await.unwrap();
@@ -202,6 +235,7 @@ mod tests {
         // The sibling is untouched.
         assert!(kv.get("hkv/acme2/web/k").await.unwrap().is_some());
         assert_eq!(blobs_store.list("hblob/acme2/").await.unwrap().len(), 1);
+        assert_eq!(blobs_store.list("mqp/acme2/").await.unwrap().len(), 1);
 
         // Creation is refused while anything of an earlier project remains.
         deploy.purge_project("acme").await.unwrap();
@@ -214,5 +248,13 @@ mod tests {
         kv.delete("hkv/acme/web/late").await.unwrap();
         let err = deploy.put_project(&project("acme", 3)).await.unwrap_err();
         assert!(err.to_string().contains("hblob/acme/"), "{err}");
+        blobs_store
+            .delete("hblob/acme/web/c/late.bin")
+            .await
+            .unwrap();
+        // A late messaging payload object counts too.
+        put(blobs_store.as_ref(), "mqgp/acme/bus/orders/9").await;
+        let err = deploy.put_project(&project("acme", 3)).await.unwrap_err();
+        assert!(err.to_string().contains("mqgp/acme/"), "{err}");
     }
 }

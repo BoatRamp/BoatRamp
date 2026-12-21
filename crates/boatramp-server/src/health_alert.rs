@@ -829,7 +829,10 @@ mod tests {
     async fn the_desired_set_keeps_every_workload_when_one_record_is_undecodable() {
         use boatramp_core::kv::KvStore;
         let kv = Arc::new(boatramp_core::kv::MemoryKv::new());
-        let deploy = DeployStore::new(Arc::new(crate::tests::MemStorage::default()), kv.clone());
+        let deploy = DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
         let hash = "0".repeat(64);
         deploy
             .set_compute_workload(

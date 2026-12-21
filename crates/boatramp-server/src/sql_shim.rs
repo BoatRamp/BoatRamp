@@ -38,7 +38,7 @@ use tokio::sync::RwLock;
 /// preimage-resistant hash of a 256-bit secret token, never the token itself (LOW hardening,
 /// Security review — defense-in-depth atop the already-unguessable HMAC token).
 /// The sql-shim's registry map: token-key (`SHA-256(salt ∥ token)`) → resolved tenant backend.
-type SqlRegistry = HashMap<[u8; 32], Arc<dyn SqlBackend>>;
+type SqlRegistry = HashMap<[u8; 32], (Arc<dyn SqlBackend>, crate::shim_token::ShimBinding)>;
 
 #[derive(Clone)]
 pub struct SqlShim {
@@ -77,9 +77,14 @@ impl SqlShim {
 
     /// Register a bearer `token` for an already-resolved, tenant-scoped `backend`.
     /// Idempotent: re-registering the same token replaces the mapping.
-    pub async fn register(&self, token: &str, backend: Arc<dyn SqlBackend>) {
+    pub(crate) async fn register(
+        &self,
+        token: &str,
+        backend: Arc<dyn SqlBackend>,
+        binding: crate::shim_token::ShimBinding,
+    ) {
         let key = self.key(token);
-        self.registry.write().await.insert(key, backend);
+        self.registry.write().await.insert(key, (backend, binding));
     }
 
     /// Drop a token when its workload replica is torn down.
@@ -88,8 +93,11 @@ impl SqlShim {
         self.registry.write().await.remove(&key);
     }
 
+    /// The backend a presented token is registered for — admitted only while the token's project
+    /// still has the incarnation it was minted under (see `crate::shim_token`).
     async fn lookup(&self, token: &str) -> Option<Arc<dyn SqlBackend>> {
-        self.registry.read().await.get(&self.key(token)).cloned()
+        let (backend, binding) = self.registry.read().await.get(&self.key(token)).cloned()?;
+        binding.still_current().await.then_some(backend)
     }
 
     /// The axum router: `POST /v2/pipeline` (+ `/v3/pipeline`), the hrana-over-HTTP
@@ -169,8 +177,8 @@ impl ComputeBindingResolver for SqlShimResolver {
                     continue;
                 }
             };
-            let token = self.tokens.mint(project, workload, replica, binding).await;
-            self.shim.register(&token, backend).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
+            self.shim.register(&token, backend, shim_binding).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
             env.push((format!("{url_env}_AUTH_TOKEN"), token));
@@ -595,7 +603,12 @@ mod tests {
     async fn a_registered_token_runs_a_query_and_maps_values() {
         let shim = SqlShim::new();
         let backend = Arc::new(FakeBackend::default());
-        shim.register("tok", backend.clone()).await;
+        shim.register(
+            "tok",
+            backend.clone(),
+            crate::shim_token::ShimBinding::unchecked(),
+        )
+        .await;
 
         // want_rows: true → query → the fake's 1x1 row comes back hrana-encoded.
         let body = serde_json::json!({
@@ -624,7 +637,12 @@ mod tests {
     #[tokio::test]
     async fn want_rows_false_routes_to_execute_and_returns_affected() {
         let shim = SqlShim::new();
-        shim.register("tok", Arc::new(FakeBackend::default())).await;
+        shim.register(
+            "tok",
+            Arc::new(FakeBackend::default()),
+            crate::shim_token::ShimBinding::unchecked(),
+        )
+        .await;
         let body = serde_json::json!({
             "requests": [
                 { "type": "execute", "stmt": { "sql": "INSERT INTO t VALUES (1)", "want_rows": false }}
@@ -680,7 +698,12 @@ mod tests {
     #[tokio::test]
     async fn deregister_revokes_access() {
         let shim = SqlShim::new();
-        shim.register("tok", Arc::new(FakeBackend::default())).await;
+        shim.register(
+            "tok",
+            Arc::new(FakeBackend::default()),
+            crate::shim_token::ShimBinding::unchecked(),
+        )
+        .await;
         shim.deregister("tok").await;
         let body = serde_json::json!({ "requests": [{ "type": "close" }] });
         assert_eq!(

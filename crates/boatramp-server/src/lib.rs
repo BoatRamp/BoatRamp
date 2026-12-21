@@ -2092,6 +2092,7 @@ impl HandlerRuntime {
                 signer: signer.clone(),
                 secret: cfg.secret.clone(),
                 config: cfg.face.clone(),
+                incarnations: Some(inner.kv.clone()),
             });
         Some((minter, cfg.max_ttl_secs, cfg.max_bytes_ceiling))
     }
@@ -4537,6 +4538,117 @@ mod drain_tests {
     }
 }
 
+/// Test support shared by every test module of this crate, whatever its features.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::kv::KvStore;
+    use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, StorageError};
+    use futures::StreamExt as _;
+
+    /// Create a project record for each of `names` (each with a fresh incarnation) and return the
+    /// project incarnation bindings a role token minted now for them carries.
+    pub(crate) async fn create_projects(
+        kv: &Arc<dyn KvStore>,
+        names: &[&str],
+    ) -> std::collections::BTreeMap<String, String> {
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), kv.clone());
+        let mut out = std::collections::BTreeMap::new();
+        for name in names {
+            if deploy.get_project(name).await.unwrap().is_none() {
+                deploy
+                    .put_project(&boatramp_core::project::Project {
+                        version: 1,
+                        name: (*name).to_string(),
+                        created_at: 1,
+                        meta: Default::default(),
+                        config: Default::default(),
+                        secrets_ref: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            out.insert(
+                (*name).to_string(),
+                deploy.project_incarnation(name).await.unwrap(),
+            );
+        }
+        out
+    }
+
+    #[derive(Default)]
+    pub(crate) struct MemStorage {
+        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl boatramp_core::Storage for MemStorage {
+        async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
+            let bytes = self
+                .objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| StorageError::NotFound(key.to_string()))?;
+            let body: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+            Ok(GetObject {
+                meta: ObjectMeta {
+                    key: key.to_string(),
+                    ..Default::default()
+                },
+                body,
+            })
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<GetObject, StorageError> {
+            self.get(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            mut body: ByteStream,
+            _: PutMeta,
+        ) -> Result<ObjectMeta, StorageError> {
+            use futures::StreamExt;
+            let mut buf = Vec::new();
+            while let Some(chunk) = body.next().await {
+                buf.extend_from_slice(&chunk?);
+            }
+            self.objects.lock().unwrap().insert(key.to_string(), buf);
+            Ok(ObjectMeta {
+                key: key.to_string(),
+                ..Default::default()
+            })
+        }
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|_| ObjectMeta {
+                    key: key.to_string(),
+                    ..Default::default()
+                })
+                .ok_or_else(|| StorageError::NotFound(key.to_string()))
+        }
+        async fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+}
+
 #[cfg(all(test, feature = "handlers"))]
 mod tests {
     use super::*;
@@ -5762,80 +5874,12 @@ mod tests {
 
     use boatramp_core::kv::{KvStore, MemoryKv};
     use boatramp_core::messaging::{LogMessaging, Messaging};
-    use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, StorageError};
+    use boatramp_core::{ByteStream, StorageError};
 
     const EVENT_CONSUMER: &[u8] =
         include_bytes!("../../boatramp-handlers/tests/fixtures/event-consumer.wasm");
 
-    #[derive(Default)]
-    pub(crate) struct MemStorage {
-        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl boatramp_core::Storage for MemStorage {
-        async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
-            let bytes = self
-                .objects
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .ok_or_else(|| StorageError::NotFound(key.to_string()))?;
-            let body: ByteStream =
-                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
-            Ok(GetObject {
-                meta: ObjectMeta {
-                    key: key.to_string(),
-                    ..Default::default()
-                },
-                body,
-            })
-        }
-        async fn get_range(
-            &self,
-            key: &str,
-            _: u64,
-            _: Option<u64>,
-        ) -> Result<GetObject, StorageError> {
-            self.get(key).await
-        }
-        async fn put(
-            &self,
-            key: &str,
-            mut body: ByteStream,
-            _: PutMeta,
-        ) -> Result<ObjectMeta, StorageError> {
-            use futures::StreamExt;
-            let mut buf = Vec::new();
-            while let Some(chunk) = body.next().await {
-                buf.extend_from_slice(&chunk?);
-            }
-            self.objects.lock().unwrap().insert(key.to_string(), buf);
-            Ok(ObjectMeta {
-                key: key.to_string(),
-                ..Default::default()
-            })
-        }
-        async fn head(&self, key: &str) -> Result<ObjectMeta, StorageError> {
-            self.objects
-                .lock()
-                .unwrap()
-                .get(key)
-                .map(|_| ObjectMeta {
-                    key: key.to_string(),
-                    ..Default::default()
-                })
-                .ok_or_else(|| StorageError::NotFound(key.to_string()))
-        }
-        async fn delete(&self, key: &str) -> Result<(), StorageError> {
-            self.objects.lock().unwrap().remove(key);
-            Ok(())
-        }
-        async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
-            Ok(Vec::new())
-        }
-    }
+    pub(crate) use crate::test_support::{MemStorage, create_projects};
 
     /// Seed `storage` with `content` at the raw guest key `hblob/{site}/{container}/{object}` — the
     /// exact key `read_object_through_guest_binding` reads back, so a per-project isolation test can
@@ -8769,6 +8813,7 @@ mod tests {
                 domain_context: domain.map(str::to_string),
                 target_handle: None,
                 capability_anchor: None,
+                project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
             }))
         };
 
@@ -9106,6 +9151,7 @@ mod tests {
             domain_context: Some("tenant_B".into()),
             target_handle: None,
             capability_anchor: None,
+            project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
         }));
 
         let out = crate::graphql_gateway::execute(&plan, &router, &serde_json::json!({})).await;

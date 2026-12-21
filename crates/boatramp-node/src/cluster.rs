@@ -298,6 +298,7 @@ async fn build_mesh_write_gate(
         kind: cose::KIND_CLUSTER_WRITE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations: Default::default(),
     };
     let capability = cose::mint(&claims, &signer)
         .await
@@ -769,6 +770,7 @@ mod tests {
                 kind: cose::KIND_CLUSTER_WRITE.to_string(),
                 ttl_secs: None,
                 now_unix: 0,
+                project_incarnations: Default::default(),
             };
             cose::mint(&claims, signer).await.unwrap()
         }

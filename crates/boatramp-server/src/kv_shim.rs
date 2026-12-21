@@ -101,6 +101,9 @@ struct KvScope {
     bucket: Option<String>,
 }
 
+/// The token → (scope, incarnation binding it was minted under) registry.
+type Registry = HashMap<[u8; 32], (KvScope, crate::shim_token::ShimBinding)>;
+
 /// The shim's token → resolved [`KvScope`] registry, shared with the HTTP handlers.
 ///
 /// The registry is keyed on `SHA-256(salt ∥ token)`, never the raw bearer token, so token ADMISSION
@@ -108,7 +111,7 @@ struct KvScope {
 /// rationale.
 #[derive(Clone)]
 pub struct KvShim {
-    registry: Arc<RwLock<HashMap<[u8; 32], KvScope>>>,
+    registry: Arc<RwLock<Registry>>,
     salt: [u8; 32],
     /// Per-value PUT ceiling in bytes (`0` = unlimited); a larger write is refused `413`.
     max_value_bytes: u64,
@@ -153,9 +156,9 @@ impl KvShim {
 
     /// Register a bearer `token` for an already-resolved, site-scoped `scope`.
     /// Idempotent: re-registering the same token replaces the mapping.
-    async fn register(&self, token: &str, scope: KvScope) {
+    async fn register(&self, token: &str, scope: KvScope, binding: crate::shim_token::ShimBinding) {
         let key = self.key(token);
-        self.registry.write().await.insert(key, scope);
+        self.registry.write().await.insert(key, (scope, binding));
     }
 
     /// Drop a token when its workload replica is torn down.
@@ -171,12 +174,15 @@ impl KvShim {
     async fn authenticate(&self, token: Option<&str>) -> Option<KvScope> {
         let reg = self.registry.read().await;
         if let Some(t) = token
-            && let Some(scope) = reg.get(&self.key(t)).cloned()
+            && let Some((scope, binding)) = reg.get(&self.key(t)).cloned()
         {
-            return Some(scope);
+            drop(reg);
+            // Admitted only while the token's project still has the incarnation it was minted
+            // under (see `crate::shim_token`).
+            return binding.still_current().await.then_some(scope);
         }
         if kv_mutation().as_deref() == Some("admit_unmatched") {
-            return reg.values().next().cloned();
+            return reg.values().next().map(|(scope, _)| scope.clone());
         }
         None
     }
@@ -281,8 +287,8 @@ impl ComputeBindingResolver for KvShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.tokens.mint(project, workload, replica, binding).await;
-            self.shim.register(&token, scope).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
+            self.shim.register(&token, scope, shim_binding).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
             env.push((format!("{url_env}_AUTH_TOKEN"), token));
@@ -315,8 +321,8 @@ impl ComputeBindingResolver for KvShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.tokens.mint(project, workload, replica, binding).await;
-            self.shim.register(&token, scope).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
+            self.shim.register(&token, scope, shim_binding).await;
             let url_env = binding.url_env();
             out.defaults.push((url_env.clone(), self.base_url.clone()));
             out.defaults
@@ -980,6 +986,43 @@ mod tests {
             "a replica-leased token MUST be revoked after release (stop)"
         );
         println!("PHASE3 KV TOKEN REVOKED-ON-STOP OK");
+    }
+
+    /// MEDIUM-1 (round 5): a shim token is admitted only while its project still has the
+    /// incarnation the token was minted under — a replica of a deleted project whose token is still
+    /// registered (the reconcile has not torn it down yet) reaches nothing, not even after a project
+    /// of the same name is created again.
+    #[tokio::test]
+    async fn a_registered_token_dies_with_its_project_incarnation() {
+        let shim = KvShim::new();
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::test_support::create_projects(&store, &["acme"]).await;
+        let resolver =
+            KvShimResolver::new(store.clone(), shim.clone(), "http://shim".into(), [3; 32])
+                .with_incarnations(store.clone());
+        let env = resolver
+            .resolve("acme", "api", 0, &[kv_binding("cache")])
+            .await;
+        let token = env
+            .iter()
+            .find(|(k, _)| k == "BOATRAMP_KV_URL_AUTH_TOKEN")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(shim.authenticate(Some(&token)).await.is_some());
+        let deploy = boatramp_core::deploy::DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            store.clone(),
+        );
+        deploy.purge_project("acme").await.unwrap();
+        assert!(
+            shim.authenticate(Some(&token)).await.is_none(),
+            "the deleted project's token is not admitted"
+        );
+        crate::test_support::create_projects(&store, &["acme"]).await;
+        assert!(
+            shim.authenticate(Some(&token)).await.is_none(),
+            "nor once the name is created again"
+        );
     }
 
     /// **CI mutation gate** (PLAN-compute-bindings anti-hollow, marker `COMPUTE KV-SHIM SCOPED OK`).

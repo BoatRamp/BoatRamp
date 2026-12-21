@@ -1707,42 +1707,64 @@ pub const REVOKED_PREFIX: &str = "authz/revoked/";
 /// itself is never stored — only this metadata, for `token ls`.
 pub const TOKEN_META_PREFIX: &str = "authz/tokens/";
 
-/// KV key of the per-project **revocation epochs**: a JSON map `project name → epoch` (Unix
-/// seconds). A project delete records one; every role grant TARGETING that project (`X`, `X/…`)
-/// in a token issued (`iat`) at or before the epoch is void — the grant was for the deleted
-/// project, never for a later project created under the same name. Kept present (an empty map)
-/// from boot, so its read is always a cached positive.
-pub const PROJECT_EPOCHS_KEY: &str = "authz/project-epochs";
-
-/// How far into the future a deletion's epoch is set, absorbing clock skew between the node that
-/// minted a token and the node that deleted the project: a token minted within this window after
-/// the delete is void too (mint it again).
-pub const PROJECT_EPOCH_SKEW_SECS: u64 = 60;
-
 /// The project a role-grant target names (`X`, `X/<site>`, `X/*` → `X`).
 pub fn target_project(target: &str) -> &str {
     target.split('/').next().unwrap_or(target)
 }
 
-/// Drop every grant in `roles` that targets a project whose revocation epoch (in `epochs`) is at or
-/// after the token's issue time `iat` (a token without `iat` loses all of them). Global grants are
-/// kept. See [`PROJECT_EPOCHS_KEY`].
-pub fn drop_revoked_project_grants(
-    roles: &[GrantedRole],
-    iat: Option<u64>,
-    epochs: &std::collections::BTreeMap<String, u64>,
-) -> Vec<GrantedRole> {
-    if epochs.is_empty() {
-        return roles.to_vec();
-    }
+/// The projects the scoped grants in `roles` target — every one but the reserved `default` project
+/// (which can never be deleted or re-created, so its grants need no incarnation binding).
+pub fn bound_grant_projects(roles: &[GrantedRole]) -> std::collections::BTreeSet<String> {
     roles
         .iter()
-        .filter(|r| match &r.target {
-            None => true,
-            Some(t) => match epochs.get(target_project(t)) {
-                None => true,
-                Some(epoch) => iat.is_some_and(|i| i > *epoch),
-            },
+        .filter_map(|r| r.target.as_deref())
+        .map(target_project)
+        .filter(|p| *p != crate::project::DEFAULT_PROJECT)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Keep only the grants that are still for the project INCARNATION they were minted for — a
+/// project deleted and created again under the same name is a different project, and a token
+/// minted for the earlier one grants nothing on it:
+///
+/// - a global grant, or a grant on the reserved `default` project, is kept;
+/// - a token that carries incarnation bindings (`bindings` = `Some`, every token minted by this
+///   version): a grant on project `P` is kept only when `bindings[P]` equals `current[P]`, the
+///   project's current incarnation, and that is a live one (not
+///   [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION) — no such project — nor
+///   [`STALE_INCARNATION`](crate::project::STALE_INCARNATION));
+/// - a token minted before incarnations existed (`bindings` = `None`, 0.77 and earlier): a grant on
+///   `P` is kept only while `P` is itself a project of that era (its incarnation is a
+///   [`legacy_incarnation`](crate::project::legacy_incarnation)); a project created by this version
+///   — including a re-creation of the name — never honours it.
+///
+/// `current` maps each project in [`bound_grant_projects`] to its current incarnation; a project
+/// missing from it is treated as nonexistent.
+pub fn retain_current_incarnation_grants(
+    roles: &[GrantedRole],
+    bindings: Option<&std::collections::BTreeMap<String, String>>,
+    current: &std::collections::BTreeMap<String, String>,
+) -> Vec<GrantedRole> {
+    roles
+        .iter()
+        .filter(|r| {
+            let Some(target) = r.target.as_deref() else {
+                return true;
+            };
+            use crate::project::CredentialIncarnation;
+            let project = target_project(target);
+            let minted = match bindings {
+                None => CredentialIncarnation::PreIncarnation,
+                Some(b) => match b.get(project) {
+                    Some(inc) => CredentialIncarnation::Bound(inc),
+                    None => CredentialIncarnation::Missing,
+                },
+            };
+            let now = current
+                .get(project)
+                .map_or(crate::project::IMPLICIT_INCARNATION, String::as_str);
+            crate::project::credential_incarnation_holds(project, now, minted)
         })
         .cloned()
         .collect()
@@ -4461,6 +4483,116 @@ mod tests {
                 .rights_for(&[GrantedRole::global("admin")])
                 .allows(&probe),
             "admin must still reach Messaging·Read",
+        );
+    }
+
+    /// MEDIUM-1 (round 5): a project-scoped grant authorizes only the project INCARNATION it was
+    /// minted for. A bound token loses its grant when the name is re-created (a new incarnation) or
+    /// deleted; an unbound (pre-0.78) token keeps grants only on a pre-0.78 (`legacy-*`) project;
+    /// global and `default` grants are untouched.
+    #[test]
+    fn grants_follow_the_project_incarnation() {
+        use std::collections::BTreeMap;
+        let roles = vec![
+            GrantedRole::global("admin"),
+            GrantedRole::scoped("publisher", "default/blog"),
+            GrantedRole::scoped("publisher", "acme/web"),
+            GrantedRole::scoped("project_admin", "old/*"),
+        ];
+        assert_eq!(
+            bound_grant_projects(&roles).into_iter().collect::<Vec<_>>(),
+            vec!["acme".to_string(), "old".to_string()]
+        );
+        let names = |kept: Vec<GrantedRole>| -> Vec<String> {
+            kept.into_iter()
+                .map(|r| r.target.unwrap_or(r.name))
+                .collect()
+        };
+        let current: BTreeMap<String, String> = [
+            ("acme".to_string(), "a1".to_string()),
+            ("old".to_string(), crate::project::legacy_incarnation(7)),
+        ]
+        .into();
+        let bound: BTreeMap<String, String> = [
+            ("acme".to_string(), "a1".to_string()),
+            ("old".to_string(), crate::project::legacy_incarnation(7)),
+        ]
+        .into();
+        // Bound to the current incarnations: everything kept.
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles,
+                Some(&bound),
+                &current
+            )),
+            vec!["admin", "default/blog", "acme/web", "old/*"]
+        );
+        // `acme` re-created (a new incarnation): its grant is gone, nothing else.
+        let mut recreated = current.clone();
+        recreated.insert("acme".into(), "a2".into());
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles,
+                Some(&bound),
+                &recreated
+            )),
+            vec!["admin", "default/blog", "old/*"]
+        );
+        // `acme` deleted (no project) or stale: gone too.
+        for gone in [
+            crate::project::IMPLICIT_INCARNATION,
+            crate::project::STALE_INCARNATION,
+        ] {
+            let mut now = current.clone();
+            now.insert("acme".into(), gone.into());
+            assert_eq!(
+                names(retain_current_incarnation_grants(
+                    &roles,
+                    Some(&bound),
+                    &now
+                )),
+                vec!["admin", "default/blog", "old/*"],
+                "{gone}"
+            );
+            // Even a token claiming that very value.
+            let mut claims = bound.clone();
+            claims.insert("acme".into(), gone.into());
+            assert_eq!(
+                names(retain_current_incarnation_grants(
+                    &roles,
+                    Some(&claims),
+                    &now
+                )),
+                vec!["admin", "default/blog", "old/*"],
+                "{gone} claimed"
+            );
+        }
+        // A project missing from the lookup is treated as nonexistent.
+        let mut missing = current.clone();
+        missing.remove("acme");
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles,
+                Some(&bound),
+                &missing
+            )),
+            vec!["admin", "default/blog", "old/*"]
+        );
+        // A bound token without a binding for a targeted project: that grant is void.
+        let mut partial = bound.clone();
+        partial.remove("old");
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles,
+                Some(&partial),
+                &current
+            )),
+            vec!["admin", "default/blog", "acme/web"]
+        );
+        // An unbound (pre-0.78) token: honoured only on the pre-0.78 project.
+        assert_eq!(
+            names(retain_current_incarnation_grants(&roles, None, &current)),
+            vec!["admin", "default/blog", "old/*"]
         );
     }
 }

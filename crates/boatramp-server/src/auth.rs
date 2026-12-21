@@ -645,14 +645,29 @@ impl Auth {
         // project) so a site name minted before the project re-keying still authorizes
         // its now project-qualified route.
         let roles = policy.normalize_grants(&verified.roles);
-        // (h) Per-project revocation epochs: a grant on a project issued before that project was
-        // deleted is void — a later project created under the same name never inherits the
-        // earlier owner's tokens. Read through the SAME fenced, fail-closed store as the policy.
-        let epochs = match inner.project_epochs(is_write).await {
-            Ok(e) => e,
-            Err(_) => return Err(Reject::shed()),
-        };
-        let roles = authz::drop_revoked_project_grants(&roles, verified.iat, &epochs);
+        // (h) Project incarnation binding: a grant on a project holds only for the INCARNATION the
+        // token was minted for — a project deleted and created again under the same name is a
+        // different project, and the earlier owner's token grants nothing on it. The current
+        // incarnation is read through the SAME fenced store as the policy; one that cannot be read
+        // drops the grant (fail closed — never treated as current).
+        let mut current = std::collections::BTreeMap::new();
+        for project in authz::bound_grant_projects(&roles) {
+            match inner.project_incarnation(is_write, &project).await {
+                Ok(inc) => {
+                    current.insert(project, inc);
+                }
+                Err(err) => tracing::warn!(
+                    project = %project,
+                    %err,
+                    "could not read the project's incarnation; its grants are not honoured"
+                ),
+            }
+        }
+        let roles = authz::retain_current_incarnation_grants(
+            &roles,
+            verified.project_incarnations.as_ref(),
+            &current,
+        );
         if !compiled.authorize(&roles, &required) {
             return Err(Reject::forbidden(
                 overlay_deny_body(path).unwrap_or("token not authorized for this resource\n"),
@@ -899,27 +914,16 @@ impl AuthInner {
     /// unchanged; only the compile is cached. A policy write changes the stored bytes,
     /// misses the cache, and recompiles — so a stale authz decision is never served
     /// after a policy update.
-    /// The per-project revocation epochs ([`authz::PROJECT_EPOCHS_KEY`]), through the same fenced
-    /// store as the policy. An unreadable store fails CLOSED in shared mode (MF-4); a record that
-    /// does not decode fails closed everywhere (it may name a deleted project).
-    async fn project_epochs(
+    /// The current incarnation of `project` (see
+    /// [`cached_project_incarnation`](boatramp_core::deploy::cached_project_incarnation)), through
+    /// the same fenced store as the policy (a fence-forced read-through in shared mode).
+    async fn project_incarnation(
         &self,
         is_write: bool,
-    ) -> Result<std::collections::BTreeMap<String, u64>, KvError> {
+        project: &str,
+    ) -> Result<String, boatramp_core::error::DeployError> {
         let (store, _) = self.authz_read_store(is_write);
-        match store.get(authz::PROJECT_EPOCHS_KEY).await {
-            Ok(Some(b)) => serde_json::from_slice(&b).map_err(|e| {
-                KvError::Backend(format!("project revocation epochs do not decode: {e}"))
-            }),
-            Ok(None) => Ok(Default::default()),
-            Err(err) => {
-                if self.fail_closed() && !authz_fail_open_reverted() {
-                    return Err(err);
-                }
-                tracing::warn!(%err, "could not read the project revocation epochs");
-                Ok(Default::default())
-            }
-        }
+        boatramp_core::deploy::cached_project_incarnation(store.as_ref(), project).await
     }
 
     async fn policy(
@@ -1438,6 +1442,7 @@ mod tests {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: now,
+            project_incarnations: Default::default(),
         }
     }
 
@@ -1473,32 +1478,62 @@ mod tests {
         .unwrap()
     }
 
-    /// (h) A project-scoped grant dies with the project: after project `acme` is deleted (its
-    /// revocation epoch recorded), a token issued BEFORE the delete no longer authorizes anything
-    /// on `acme` — so a later project created under the name never inherits the earlier owner's
-    /// tokens — while a global grant in the same token, a grant on another project, and a token
-    /// issued after the epoch are unaffected.
+    /// (h) / MEDIUM-1 (round 5): a project-scoped grant holds only for the project INCARNATION the
+    /// token was minted for. After `acme` is deleted and created again (a new incarnation), the
+    /// earlier owner's token grants nothing on it — while its global grant, its grant on another
+    /// project, and the new owner's token (bound to the new incarnation) all work. A token minted
+    /// before incarnations existed (no bindings) is honoured only on a project of that era.
     #[tokio::test]
     async fn a_deleted_projects_grants_die_with_it() {
         let root = holder();
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let auth = Auth::with_key(root.public_key(), kv.clone());
         let deploy = boatramp_core::deploy::DeployStore::new(
-            Arc::new(crate::tests::MemStorage::default()),
+            Arc::new(crate::test_support::MemStorage::default()),
             kv.clone(),
         );
-        deploy.ensure_project_epochs().await.unwrap();
-        let claims = |roles: Vec<GrantedRole>, now: u64| Claims {
-            roles,
-            kind: "role".into(),
-            ttl_secs: Some(100_000),
-            now_unix: now,
+        let project = |name: &str, at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: name.into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
         };
+        deploy.put_project(&project("acme", 1)).await.unwrap();
+        deploy.put_project(&project("globex", 1)).await.unwrap();
+        let bindings = |names: &[&str]| {
+            let deploy = deploy.clone();
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            async move {
+                let mut out = std::collections::BTreeMap::new();
+                for n in names {
+                    let inc = deploy.project_incarnation(&n).await.unwrap();
+                    out.insert(n, inc);
+                }
+                out
+            }
+        };
+        let claims =
+            |roles: Vec<GrantedRole>,
+             project_incarnations: std::collections::BTreeMap<String, String>| Claims {
+                roles,
+                kind: "role".into(),
+                ttl_secs: Some(100_000),
+                now_unix: now_unix(),
+                project_incarnations,
+            };
         let acme_admin = GrantedRole::scoped("project_admin", "acme");
         let globex_admin = GrantedRole::scoped("project_admin", "globex");
-        let now = now_unix();
         let old = cose::mint(
-            &claims(vec![acme_admin.clone(), globex_admin.clone()], now),
+            &claims(
+                vec![
+                    GrantedRole::global("viewer"),
+                    acme_admin.clone(),
+                    globex_admin.clone(),
+                ],
+                bindings(&["acme", "globex"]).await,
+            ),
             &root,
         )
         .await
@@ -1515,34 +1550,96 @@ mod tests {
             ok(old.clone(), "/api/projects/acme/compute/status").await,
             "before the delete"
         );
-        let only_globex = cose::mint(&claims(vec![globex_admin.clone()], now), &root)
-            .await
-            .unwrap();
+        let only_globex = cose::mint(
+            &claims(vec![globex_admin.clone()], bindings(&["globex"]).await),
+            &root,
+        )
+        .await
+        .unwrap();
         assert!(
             !ok(only_globex, "/api/projects/acme/compute/status").await,
             "precondition: a grant on another project does not reach acme"
         );
+        // A bound token missing the binding for a project it targets grants nothing there.
+        let unbound_acme = cose::mint(
+            &claims(vec![acme_admin.clone()], bindings(&["globex"]).await),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(!ok(unbound_acme, "/api/projects/acme/compute/status").await);
 
-        deploy.record_project_deletion("acme").await.unwrap();
+        // Deleted: void. Re-created by someone else: still void (a new incarnation).
+        assert!(deploy.delete_project("acme").await.unwrap());
         assert!(
             !ok(old.clone(), "/api/projects/acme/compute/status").await,
-            "a grant issued before the delete is void for the name"
+            "no project, no grant"
+        );
+        deploy.put_project(&project("acme", 2)).await.unwrap();
+        assert!(
+            !ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "the earlier owner's grant never reaches the re-created project"
         );
         assert!(
             ok(old.clone(), "/api/projects/globex/compute/status").await,
             "another project's grant is unaffected"
         );
-        // A token issued after the epoch (the new owner's) works.
+        // The new owner's token (bound to the new incarnation) works.
         let later = cose::mint(
-            &claims(
-                vec![acme_admin],
-                now + boatramp_core::authz::PROJECT_EPOCH_SKEW_SECS + 5,
-            ),
+            &claims(vec![acme_admin.clone()], bindings(&["acme"]).await),
             &root,
         )
         .await
         .unwrap();
         assert!(ok(later, "/api/projects/acme/compute/status").await);
+
+        // A token minted before incarnations existed (no `br_pinc` claim): honoured on a project of
+        // that era only — never on a project this version created.
+        let legacy = mint_without_incarnations(&root, vec![acme_admin.clone(), globex_admin]).await;
+        assert!(
+            !ok(legacy.clone(), "/api/projects/acme/compute/status").await,
+            "a 0.78-created project never honours an unbound token"
+        );
+        kv.delete(&boatramp_core::project::incarnation_key("globex"))
+            .await
+            .unwrap();
+        assert!(
+            deploy
+                .project_incarnation("globex")
+                .await
+                .unwrap()
+                .starts_with("legacy-"),
+            "globex now reads as a pre-0.78 project"
+        );
+        assert!(
+            ok(legacy, "/api/projects/globex/compute/status").await,
+            "a pre-0.78 project keeps honouring its pre-0.78 tokens"
+        );
+    }
+
+    /// A role token as 0.77 minted it: no project incarnation bindings claim.
+    async fn mint_without_incarnations(root: &LocalSigner, roles: Vec<GrantedRole>) -> String {
+        let claims = coset::cwt::ClaimsSetBuilder::new()
+            .issued_at(coset::cwt::Timestamp::WholeSeconds(now_unix() as i64))
+            .cwt_id(vec![7; 16])
+            .text_claim(
+                "br_roles".to_string(),
+                cose::CborValue::Array(
+                    roles
+                        .iter()
+                        .map(|r| {
+                            let mut parts = vec![cose::CborValue::Text(r.name.clone())];
+                            if let Some(t) = &r.target {
+                                parts.push(cose::CborValue::Text(t.clone()));
+                            }
+                            cose::CborValue::Array(parts)
+                        })
+                        .collect(),
+                ),
+            )
+            .text_claim("br_kind".to_string(), cose::CborValue::Text("role".into()))
+            .build();
+        boatramp_cwt::sign_claims(claims, root).await.unwrap()
     }
 
     // ---- Stage 5: mutual-RPK / channel-bound tokens ---------------------------------
@@ -1927,6 +2024,7 @@ mod tests {
                 kind: "role".into(),
                 ttl_secs: Some(3600),
                 now_unix: now,
+                project_incarnations: Default::default(),
             },
             &root,
         )
@@ -1955,7 +2053,10 @@ mod tests {
     #[tokio::test]
     async fn project_export_import_authz_binds_to_the_query_target() {
         let root = holder();
-        let auth = auth_with(&root, false);
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let project_incarnations =
+            crate::test_support::create_projects(&kv, &["acme", "globex"]).await;
+        let auth = Auth::with_key(root.public_key(), kv).with_pop(Some(ORIGIN.to_string()), false);
         let now = now_unix();
         let acme_admin = cose::mint(
             &Claims {
@@ -1963,6 +2064,7 @@ mod tests {
                 kind: "role".into(),
                 ttl_secs: Some(3600),
                 now_unix: now,
+                project_incarnations,
             },
             &root,
         )
@@ -2298,6 +2400,7 @@ mod tests {
                 kind: cose::KIND_CLUSTER_WRITE.to_string(),
                 ttl_secs: None,
                 now_unix: now,
+                project_incarnations: Default::default(),
             },
             &root,
         )
@@ -2791,6 +2894,7 @@ mod pg_shared_authz_gates {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: now,
+            project_incarnations: Default::default(),
         };
         cose::mint(&claims, root).await.unwrap()
     }

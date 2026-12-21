@@ -89,6 +89,7 @@ async fn app_with_issuer() -> (axum::Router, String) {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: boatramp_core::time::now_unix(),
+        project_incarnations: Default::default(),
     };
     let admin = cose::mint(&claims, &signer).await.expect("mint admin");
     let app = router_with(

@@ -539,6 +539,10 @@ tempfile = "3"
 
 [dev-dependencies]
 boatramp-core = { workspace = true }
+# Craft a role token exactly as 0.77 minted it (no project-incarnation claim) for the incarnation
+# binding test. Both already in the tree via `boatramp-core[authz]`.
+boatramp-cwt = { workspace = true }
+coset = "0.3"
 # An h2 (prior-knowledge h2c) CLIENT for the request-trailer seal gate (a reserved x-boatramp-*
 # header sent as an h2 TRAILER must never reach a guest). Same version boatramp-http's tests use.
 h2 = "0.4"

@@ -1599,6 +1599,7 @@ pub(super) async fn build_function_bindings(
                         signer: signer.clone(),
                         secret: cfg.secret.clone(),
                         config: cfg.face.clone(),
+                        incarnations: Some(inner.kv.clone()),
                     })
                         as std::sync::Arc<dyn boatramp_handlers::BlobUploadMinter>
                 })
@@ -3870,7 +3871,11 @@ mod blob_upload_function_tests {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let deploy = DeployStore::new(storage.clone(), kv.clone());
 
-        // A deployed site = a written site-config pointer (`project/<proj>/site/<site>`).
+        // A deployed site = a written site-config pointer (`project/<proj>/site/<site>`), in a
+        // created project.
+        for (project, _) in sites {
+            crate::tests::create_projects(&kv, &[project]).await;
+        }
         for (project, site) in sites {
             deploy
                 .set_site_config(
