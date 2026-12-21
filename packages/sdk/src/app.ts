@@ -23,6 +23,7 @@ import {
   Caller,
   DefaultPolicy,
   decide,
+  hostTrigger,
   httpCaller,
   serveHostRequests,
   parseCriterion,
@@ -63,6 +64,71 @@ export interface HandlerOptions {
    * `Subgraph` from `@boatramp/sdk/subgraph`.
    */
   subgraph?: boolean;
+  /**
+   * Triggers this handler receives — `trigger.cron(…)`, `trigger.queue(…)`, `trigger.blob(…)`,
+   * `trigger.webhook(…)`. DECLARED in the manifest; a `boatramp function deploy` registers each
+   * only when its config grants it (`--grant-trigger`), else refuses the deploy. The host delivers
+   * them as `POST /`, so they belong on `route: "POST /"` (or `http(fn)`); pair them with
+   * `authorize: "trigger"` (only host-fired requests) or `"trigger(<kind>)"`.
+   */
+  triggers?: readonly DeclaredTrigger[];
+}
+
+/** A trigger a handler declares (see `HandlerOptions.triggers`). */
+export type DeclaredTrigger =
+  | { readonly on: "cron"; readonly schedule: string }
+  | { readonly on: "queue"; readonly channel: string; readonly group?: string }
+  | { readonly on: "blob"; readonly source: string }
+  | { readonly on: "webhook"; readonly secret_env: string };
+
+/** Constructors for `HandlerOptions.triggers` (validated when the handler registers). */
+export const trigger = Object.freeze({
+  /** A 5-field UTC cron schedule (`"*\/5 * * * *"`). */
+  cron: (schedule: string): DeclaredTrigger => ({ on: "cron", schedule }),
+  /** A topic the function drains (`"bus:<topic>"` for the shared project bus). */
+  queue: (topic: string, opts: { group?: string } = {}): DeclaredTrigger =>
+    opts.group ? { on: "queue", channel: topic, group: opts.group } : { on: "queue", channel: topic },
+  /** Object-storage changes under a prefix of the function's blob namespace. */
+  blob: (prefix: string): DeclaredTrigger => ({ on: "blob", source: prefix }),
+  /** A signed inbound webhook verified with the secret in this host env var. */
+  webhook: (secretEnv: string): DeclaredTrigger => ({ on: "webhook", secret_env: secretEnv }),
+});
+
+/** Why a declared trigger is malformed (`undefined` when it is fine). */
+function triggerError(t: DeclaredTrigger): string | undefined {
+  switch (t?.on) {
+    case "cron":
+      return typeof t.schedule === "string" && t.schedule.trim().split(/\s+/).length === 5
+        ? undefined
+        : `cron ${JSON.stringify(t.schedule)}: a schedule has 5 fields (min hour day-of-month month day-of-week, UTC)`;
+    case "queue":
+      return typeof t.channel === "string" && t.channel.replace(/^bus:/, "").length > 0
+        ? undefined
+        : "a queue trigger names a topic";
+    case "blob":
+      return typeof t.source === "string" ? undefined : "a blob trigger names a prefix";
+    case "webhook":
+      return typeof t.secret_env === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t.secret_env)
+        ? undefined
+        : "webhook(<ENV>) names the host env var holding the verifying secret";
+    default:
+      return `unknown trigger ${JSON.stringify(t)} (use trigger.cron / queue / blob / webhook)`;
+  }
+}
+
+/**
+ * `undefined` for an ordinary criterion; `null` for `"trigger"` (any host-fired trigger); the kind
+ * for `"trigger(<kind>)"`. Decided by the dispatch prologue from the host's sealed provenance —
+ * never by the Policy.
+ */
+/** The kinds the host fires for a declared trigger (what `"trigger"` admits). */
+const TRIGGER_KINDS: readonly string[] = ["cron", "queue", "blob", "webhook"];
+
+export function triggerCriterion(criterion: string): string | null | undefined {
+  const c = criterion.trim();
+  if (c === "trigger") return null;
+  const m = /^trigger\(\s*([^()\s]*)\s*\)$/.exec(c);
+  return m ? (m[1] as string) : undefined;
 }
 
 /** What a handler may return: a `Response`, or a body (`string` → text, bytes, else JSON). */
@@ -89,6 +155,8 @@ export interface HandlerDef {
   readonly name: string | undefined;
   /** The component is a federation subgraph (`subgraph: true`). */
   readonly subgraph: boolean;
+  /** The triggers it declares (granted at deploy). */
+  readonly triggers: readonly DeclaredTrigger[];
   /** `http(fn)`: a single-function component (receives every request). */
   readonly catchAll: boolean;
   /** @internal Where `handler(...)` was called (build-time probe only). */
@@ -170,6 +238,12 @@ export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
   const { path, methods } = parseRoute(opts);
   const pattern = Pattern.compile(path);
   checkAuthorize(`handler ${JSON.stringify(opts.route)}`, (opts as { authorize?: unknown }).authorize);
+  const triggers = checkTriggers(`handler ${JSON.stringify(opts.route)}`, opts.triggers);
+  if (triggers.length > 0 && (path !== "/" || (methods.length > 0 && !methods.some((m) => m === "*" || m.toUpperCase() === "POST")))) {
+    throw new Error(
+      `handler ${JSON.stringify(opts.route)}: the host delivers a declared trigger as POST / — put \`triggers\` on route: "POST /" (or http(fn))`,
+    );
+  }
   if (opts.caller !== undefined && opts.caller !== "required" && opts.caller !== "optional") {
     throw new Error(`handler ${JSON.stringify(opts.route)}: caller is "required" or "optional"`);
   }
@@ -181,6 +255,7 @@ export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
     stream: opts.stream === true,
     name: opts.name,
     subgraph: opts.subgraph === true,
+    triggers,
     catchAll: false,
     fn,
     pattern,
@@ -203,6 +278,21 @@ function checkAuthorize(what: string, authorize: unknown): void {
       `${what}: authorize ${JSON.stringify(authorize)} is not a criterion (\`name\` or \`name(arg, …)\`, e.g. "role(staff)")`,
     );
   }
+  const kind = triggerCriterion(authorize);
+  if (kind && !["cron", "queue", "blob", "webhook"].includes(kind)) {
+    throw new Error(`${what}: trigger(${kind}): the kind is cron, queue, blob or webhook (or "trigger" for any)`);
+  }
+}
+
+/** Validate a handler's declared triggers (a frozen copy). */
+function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | undefined): readonly DeclaredTrigger[] {
+  if (triggers === undefined) return Object.freeze([]);
+  if (!Array.isArray(triggers)) throw new Error(`${what}: triggers is an array of trigger.cron / queue / blob / webhook`);
+  for (const t of triggers) {
+    const why = triggerError(t);
+    if (why) throw new Error(`${what}: ${why}`);
+  }
+  return Object.freeze(triggers.map((t) => Object.freeze({ ...t })));
 }
 
 /**
@@ -211,6 +301,7 @@ function checkAuthorize(what: string, authorize: unknown): void {
  */
 export function http(fn: HandlerFn, opts: Omit<HandlerOptions, "route" | "methods">): HandlerDef {
   checkAuthorize("http()", (opts as { authorize?: unknown } | undefined)?.authorize);
+  const triggers = checkTriggers("http()", opts.triggers);
   return register({
     route: "",
     methods: [],
@@ -219,6 +310,7 @@ export function http(fn: HandlerFn, opts: Omit<HandlerOptions, "route" | "method
     stream: opts.stream === true,
     name: opts.name,
     subgraph: opts.subgraph === true,
+    triggers,
     catchAll: true,
     fn,
     pattern: undefined,
@@ -506,7 +598,13 @@ export async function dispatch(
   if (chosen.caller === "required" && caller === undefined) {
     return plain(401, "a verified caller is required");
   }
-  if (decide(policy, caller, chosen.authorize) !== "allow") {
+  const kind = triggerCriterion(chosen.authorize);
+  const allowed =
+    kind === undefined
+      ? decide(policy, caller, chosen.authorize) === "allow"
+      : // `trigger` / `trigger(<kind>)`: a host fact about THIS request (its sealed provenance).
+        ((t) => t !== undefined && TRIGGER_KINDS.includes(t) && (kind === null || t === kind))(hostTrigger(req));
+  if (!allowed) {
     return caller === undefined ? plain(401, "unauthorized") : plain(403, "forbidden");
   }
   const ctx = new Ctx(caller, policy, chosen.route, chosen.name);

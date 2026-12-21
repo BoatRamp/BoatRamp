@@ -8,6 +8,8 @@ import {
   registered,
   resetRegistry,
   setPolicy,
+  trigger,
+  triggerCriterion,
 } from "../src/app.js";
 import { Caller, VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER } from "../src/caller.js";
 import { HttpError } from "../src/error.js";
@@ -50,6 +52,63 @@ describe("authorize is required on every route", () => {
     expect((await dispatch(req("GET", "/staff", { sub: "u", roles: ["x"] }))).status).toBe(403);
     expect(ran).toBe(0);
     expect(await (await dispatch(req("GET", "/staff", { sub: "u", roles: ["staff"] }))).text()).toBe("staff");
+  });
+});
+
+// Handler-declared triggers (deploy-granted): declared on the host's POST /, and `trigger` /
+// `trigger(<kind>)` admit exactly the requests the HOST fired (its sealed provenance).
+describe("declared triggers", () => {
+  const fired = (kind: string | string[]) => {
+    const r = new Request("http://site/", {
+      method: "POST",
+      headers: Array.isArray(kind) ? kind.map((k) => ["x-boatramp-trigger", k] as [string, string]) : { "x-boatramp-trigger": kind },
+    });
+    return host(r);
+  };
+
+  test("triggers register on POST / with their declarations; elsewhere or malformed they throw", () => {
+    const d = handler(
+      {
+        route: "POST /",
+        authorize: "trigger",
+        triggers: [trigger.cron("*/5 * * * *"), trigger.queue("bus:events", { group: "billing" }), trigger.blob("uploads/"), trigger.webhook("STRIPE_SECRET")],
+      },
+      () => "ok",
+    );
+    expect(d.triggers).toEqual([
+      { on: "cron", schedule: "*/5 * * * *" },
+      { on: "queue", channel: "bus:events", group: "billing" },
+      { on: "blob", source: "uploads/" },
+      { on: "webhook", secret_env: "STRIPE_SECRET" },
+    ]);
+    resetRegistry();
+    expect(() => handler({ route: "GET /tick", authorize: "trigger", triggers: [trigger.cron("* * * * *")] }, () => "")).toThrow(/POST \//);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.cron("every minute")] }, () => "")).toThrow(/5 fields/);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("9x")] }, () => "")).toThrow(/env var/);
+    expect(() => handler({ route: "POST /", authorize: "trigger(ftp)" }, () => "")).toThrow(/cron, queue, blob or webhook/);
+    expect(() => http(() => "", { authorize: "trigger", triggers: [trigger.queue("jobs")] })).not.toThrow();
+  });
+
+  test("trigger / trigger(kind) admit only host-fired requests", async () => {
+    handler({ route: "POST /", authorize: "trigger(cron)", triggers: [trigger.cron("* * * * *")] }, () => "fired");
+    expect(await (await dispatch(fired("cron"))).text()).toBe("fired");
+    expect((await dispatch(fired("queue"))).status).toBe(401);
+    expect((await dispatch(fired(["cron", "cron"]))).status).toBe(401);
+    resetRegistry();
+    handler({ route: "POST /", authorize: "trigger" }, () => "any");
+    expect(await (await dispatch(fired("queue"))).text()).toBe("any");
+    expect((await dispatch(fired(["queue", "queue"]))).status).toBe(401);
+    // The host's other provenance (its subgraph introspection) is no declared trigger.
+    expect((await dispatch(fired("subgraph-introspection"))).status).toBe(401);
+    expect((await dispatch(req("POST", "/"))).status).toBe(401);
+    // An app-built request carrying the header is no host fact.
+    const forged = new Request("http://site/", { method: "POST", headers: { "x-boatramp-trigger": "cron" } });
+    expect((await dispatch(forged)).status).toBe(401);
+    // A verified caller does not stand in for a trigger.
+    expect((await dispatch(req("POST", "/", { sub: "u", roles: ["staff"] }))).status).toBe(403);
+    expect(triggerCriterion("trigger")).toBeNull();
+    expect(triggerCriterion("trigger(blob)")).toBe("blob");
+    expect(triggerCriterion("role(staff)")).toBeUndefined();
   });
 });
 

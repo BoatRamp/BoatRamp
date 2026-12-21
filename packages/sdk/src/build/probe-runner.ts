@@ -20,6 +20,7 @@ interface Def {
   stream: boolean;
   name: string | undefined;
   subgraph?: boolean;
+  triggers?: readonly Record<string, unknown>[];
   catchAll: boolean;
   site: string | undefined;
 }
@@ -40,6 +41,7 @@ try {
     stream: d.stream,
     name: d.name,
     subgraph: d.subgraph === true,
+    triggers: [...(d.triggers ?? [])],
     catchAll: d.catchAll,
     site: d.site,
   }));

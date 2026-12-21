@@ -27,6 +27,7 @@
 
 export {
   Ctx,
+  type DeclaredTrigger,
   dispatch,
   type EventSink,
   eventStream,
@@ -43,6 +44,7 @@ export {
   setPolicy,
   text,
   toResponse,
+  trigger,
 } from "./app.js";
 export {
   type Authenticator,
@@ -52,6 +54,7 @@ export {
   type Decision,
   DefaultPolicy,
   decide,
+  hostTrigger,
   isHostRequest,
   type IssuerTrust,
   type Lane,
@@ -59,6 +62,7 @@ export {
   type Policy,
   STREAM_PRINCIPAL_HEADER,
   streamPrincipal,
+  TRIGGER_HEADER,
   VERIFIED_CLAIMS_HEADER,
   VERIFIED_ISSUER_TRUST_HEADER,
 } from "./caller.js";

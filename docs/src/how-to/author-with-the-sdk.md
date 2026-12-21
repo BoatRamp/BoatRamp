@@ -544,6 +544,52 @@ secrets are write-only and SMTP passwords are sealed host-side — no call retur
 replaces this workload's own runtime egress list (validated as a whole, applied from the next
 invocation).
 
+## Receive scheduled and event triggers
+
+Declare the triggers a component expects on the handler that receives them — the
+host delivers each as `POST /`. The component registers nothing: a
+`boatramp function deploy` registers each declared trigger **only** when its config
+grants it (`--grant-trigger`), and refuses the deploy otherwise.
+
+```rust
+use boatramp_sdk::caller::host_trigger;
+
+#[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
+    cron("*/5 * * * *"),                   // a 5-field UTC schedule
+    queue("jobs"),                         // the function's own queue
+    queue("bus:orders", group = "billing"),// the shared project bus, a fan-out group
+    blob("uploads/"),                      // changes under a prefix of its blob namespace
+    webhook("STRIPE_SECRET"),              // POST /_webhooks/<function>, verified
+])]
+fn on_event(_ctx: Ctx, req: Request) -> Result<Response> {
+    match host_trigger(&req) {             // "cron" | "queue" | "blob" | "webhook"
+        Some("blob") => { /* the body is {"key": …, "kind": …} */ }
+        _ => {}
+    }
+    Ok(Response::new(204))
+}
+```
+
+```ts
+import { handler, hostTrigger, trigger } from "@boatramp/sdk";
+
+handler({
+  route: "POST /",
+  authorize: "trigger",
+  triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs"), trigger.blob("uploads/")],
+}, (_ctx, req) => { const kind = hostTrigger(req); /* … */ return new Response(null, { status: 204 }); });
+```
+
+`authorize = "trigger"` admits only a request the host fired for one of its
+triggers; `"trigger(cron)"` (or `queue` / `blob` / `webhook`) admits only that kind.
+The host marks each delivery in a host-only header no client, `invoke` caller or
+guest can set, so such a handler is never reachable any other way. A trigger on
+any route other than `POST /`, an unknown kind, or a malformed schedule / topic /
+env var name is a compile error (Rust) or a registration error (TypeScript).
+`function build` prints the declared triggers and the exact `--grant-trigger`
+arguments; see [Declared triggers](./functions.md#declared-triggers-deploy-granted)
+for the deploy side (removal, rollback, `function routes --function`).
+
 ## Serve Connect RPCs
 
 `connect` serves [Connect](https://connectrpc.com/) / gRPC-web RPCs — unary and server-streaming —

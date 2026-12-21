@@ -170,7 +170,7 @@ build-fixtures:
     }
     for name in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller \
       session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter \
-      graphql-accounts-sdk graphql-reviews-sdk graphql-guarded-sdk; do
+      graphql-accounts-sdk graphql-reviews-sdk graphql-guarded-sdk triggers-sdk; do
       sdk_build "$name" "$dest"
     done
     # The Connect services on the SDK (`connect`, the generated traits + `serve_*!` from

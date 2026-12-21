@@ -1,0 +1,25 @@
+# Handler-declared triggers, deploy-granted, on the boatramp SDK: one `POST /` handler declaring a
+# cron, a queue, a blob and a webhook trigger, admitting only host-fired requests
+# (`authorize = "trigger"`). Each delivery atomically increments `hits-<kind>` in `kv` (the kind is
+# the host's sealed provenance), so the boatramp-server declared-trigger live gates can see which
+# trigger fired. Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-triggers-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

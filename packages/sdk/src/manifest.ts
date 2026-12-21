@@ -10,9 +10,10 @@ export const SECTION = "boatramp:function-manifest";
 export type Trigger =
   | { on: "http"; route: string }
   | { on: "cron"; schedule: string }
-  | { on: "queue"; channel: string }
+  | { on: "queue"; channel: string; group?: string }
   | { on: "invoke"; name: string }
-  | { on: "blob"; source: string };
+  | { on: "blob"; source: string }
+  | { on: "webhook"; secret_env: string };
 
 /**
  * The SDK's record of a handler a manifest line declares (`handler(...)` / `http(...)` in JS,
@@ -114,11 +115,13 @@ function canonicalTrigger(t: Trigger): Trigger {
     case "cron":
       return { on: "cron", schedule: t.schedule };
     case "queue":
-      return { on: "queue", channel: t.channel };
+      return t.group ? { on: "queue", channel: t.channel, group: t.group } : { on: "queue", channel: t.channel };
     case "invoke":
       return { on: "invoke", name: t.name };
     case "blob":
       return { on: "blob", source: t.source };
+    case "webhook":
+      return { on: "webhook", secret_env: t.secret_env };
   }
 }
 

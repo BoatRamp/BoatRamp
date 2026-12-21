@@ -260,7 +260,7 @@ jobs:
           for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn \
             session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter \
             connect-greeter-sdk connect-ticker-sdk connect-greeter-build graphql-accounts-sdk graphql-reviews-sdk \
-            graphql-guarded-sdk; do
+            graphql-guarded-sdk triggers-sdk; do
             ( cd "examples/handlers/$ex" \
               && cargo build --locked --release --target wasm32-wasip2 \
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
@@ -1166,18 +1166,27 @@ jobs:
             'SDK REQUIRES ADMISSION LIVE OK: host orm-subquery=false; orders (derived orm-subquery) REFUSED' -- \
             -p boatramp --no-default-features --features fs,slatedb,handlers \
             --test sdk_requires_admission_live -- --include-ignored --nocapture
-          gate admission-no-subquery 6 \
+          gate admission-no-subquery 7 \
+            'SDK DECLARED TRIGGERS (site lane refused) OK' \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=false) OK' \
             'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' \
             'SDK REQUIRES ADMISSION (rollback + alias) OK' \
             'SDK REQUIRES ADMISSION (site alias) OK' \
             'SDK REQUIRES ADMISSION (bounded manifest read) OK' -- \
             -p boatramp-server --features handlers --test sdk_acceptance -- --nocapture
-          gate admission-subquery-and-orders 7 \
+          gate admission-subquery-and-orders 8 \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=true) OK' \
             'SDK REQUIRES ADMISSION (route lane, orm-subquery=true) OK' \
             'SDK ORDERS E2E OK' -- \
             -p boatramp-server --features handlers,orm-subquery,oidc --test sdk_acceptance -- --nocapture
+          # Handler-declared triggers, deploy-granted (owner decision 2026-12-21): per kind (cron,
+          # queue, blob, webhook) each fires the Rust-SDK guest with its sealed provenance, and the
+          # lifecycle (refused unless granted, removal unregisters, rollback re-applies, remove).
+          gate declared-triggers 5 \
+            'DECLARED TRIGGER LIVE OK [cron][rust-sdk]' 'DECLARED TRIGGER LIVE OK [queue][rust-sdk]' \
+            'DECLARED TRIGGER LIVE OK [blob][rust-sdk]' 'DECLARED TRIGGER LIVE OK [webhook][rust-sdk]' \
+            'DECLARED TRIGGER LIVE OK [lifecycle][rust-sdk]' -- \
+            -p boatramp-server --features handlers --test declared_triggers_live -- --nocapture --test-threads=2
           gate golden-no-subquery 3 \
             'MYSQL REFUSAL CLASSIFICATION PINNED OK' -- \
             -p boatramp-handlers --features sql --lib bindings::orm::golden -- --nocapture
@@ -1370,7 +1379,7 @@ jobs:
             bin="$CARGO_TARGET_DIR/'"$musl"'/debug/boatramp"
             (cd packages/sdk && npm ci && npm run stage-wit && npm run build)
             for n in kv-counter-js event-consumer-js migrate-fn-js session-echo-js run-emitter-js connect-js \
-              graphql-accounts-js graphql-reviews-js graphql-guarded-js; do
+              graphql-accounts-js graphql-reviews-js graphql-guarded-js triggers-js; do
               (cd "examples/handlers/$n" && npm ci)
               "$bin" function build --dir "$PWD/examples/handlers/$n"
               cp "examples/handlers/$n/$n.wasm" "$BOATRAMP_JS_SDK_FIXTURES/"
@@ -1449,6 +1458,12 @@ jobs:
           # host's marked introspection, while an anonymous (or marker-forging) introspection is refused.
           gate subgraph-guarded-js 1 'GUARDED SUBGRAPH AUTO-REGISTRATION OK [js-sdk]' -- \
             -p boatramp-server --features handlers,oidc --test conformance a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection_js_sdk
+          # Handler-declared triggers on the JS SDK guest (`triggers-js`): every kind + the lifecycle.
+          gate declared-triggers-js 5 \
+            'DECLARED TRIGGER LIVE OK [cron][js-sdk]' 'DECLARED TRIGGER LIVE OK [queue][js-sdk]' \
+            'DECLARED TRIGGER LIVE OK [blob][js-sdk]' 'DECLARED TRIGGER LIVE OK [webhook][js-sdk]' \
+            'DECLARED TRIGGER LIVE OK [lifecycle][js-sdk]' -- \
+            -p boatramp-server --features handlers --test declared_triggers_live js_sdk
           echo "js-sdk-data-plane live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

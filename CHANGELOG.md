@@ -78,6 +78,23 @@ existing deployment's config, data or guests.
 - **`function build` prints the deploy grants a component needs** (`imports:`; `function routes`:
   `imports to grant:`), from the same table `sync` enforces.
 
+- **Handler-declared triggers, deploy-granted.** An SDK handler declares the triggers it receives
+  — `#[handler(route = "POST /", authorize = "trigger", triggers = [cron("*/5 * * * *"),
+  queue("jobs"), blob("uploads/"), webhook("STRIPE_SECRET")])]` / `handler({ …, triggers:
+  [trigger.cron(…)] })` — and the component registers nothing itself: `boatramp function deploy`
+  registers each declared trigger only when its config grants it (`--grant-trigger
+  <kind>[:<target>]`, per kind and target with `*` wildcards; a webhook via
+  `--webhook-secret-env`) and refuses the deploy otherwise, naming the exact grants. The
+  function's deploy-managed (`decl-`) triggers always equal the active version's declarations: a
+  version that drops one unregisters it, a rollback re-applies the target version's set (refused
+  when the current config does not grant it), `function rm` unregisters everything, and an
+  operator's `function trigger add/rm` cannot touch them. Every trigger delivery (cron, queue,
+  blob, webhook) now carries the host-sealed `x-boatramp-trigger: <kind>` provenance, and the new
+  `authorize = "trigger"` / `"trigger(<kind>)"` criteria admit exactly those requests (never an
+  `invoke` call). A site route's component that declares triggers is refused at activation.
+  `function build` lists the declared triggers and grants; `function routes --function <name>`
+  compares them with what is registered. Live-gated per kind and for the lifecycle, Rust and JS.
+
 ### Changed
 
 - **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
@@ -190,6 +207,11 @@ existing deployment's config, data or guests.
   and the engine seals every guest-bound request whichever listener it came in on.
 
 ### Fixed
+
+- **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
+  function swept its trigger records without retracting the S3→SQS (or other provider) pipeline
+  a `blob` trigger had provisioned. Every trigger is now unregistered through the one removal path
+  (which retracts the pipeline) before the function is deleted.
 
 - **A consumer group could miss a message published right after it registered on another node
   (cluster).**

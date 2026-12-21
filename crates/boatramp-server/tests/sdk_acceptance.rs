@@ -256,6 +256,49 @@ async fn route_activation_admission_follows_the_derived_requires() {
     );
 }
 
+/// Handler-declared triggers are registered only by a top-level FUNCTION deploy (deploy-granted):
+/// a site route's activation refuses a component that declares any, rather than silently
+/// ignoring them (its triggers are the site config).
+#[tokio::test]
+async fn a_site_route_refuses_a_component_that_declares_triggers() {
+    const TRIGGERS_SDK: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/triggers-sdk.wasm");
+    let h = host("site-triggers", None);
+    let id = stage_site(
+        &h.deploy,
+        "events",
+        TRIGGERS_SDK,
+        vec![handler(serde_json::json!({
+            "route": "/**",
+            "component": "app.wasm",
+            "imports": ["sql"],
+        }))],
+        boatramp_core::tenancy::Tenancy::Disabled,
+    )
+    .await;
+    let (status, text) = send(
+        &h.app,
+        request(
+            "POST",
+            &format!("/api/sites/events/deployments/{id}/activate"),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(text.contains("declares triggers"), "{text}");
+    assert!(text.contains("boatramp function"), "{text}");
+    assert_eq!(
+        h.deploy
+            .current_id(ProjectRef::DEFAULT, "events")
+            .await
+            .unwrap(),
+        None,
+        "a refused deployment never activates"
+    );
+    println!("SDK DECLARED TRIGGERS (site lane refused) OK");
+}
+
 /// A minimal wasm binary (a core module) whose `boatramp:function-manifest` is `manifest` — all
 /// the `requires` admission reads (it runs before any compile).
 fn stamped(manifest: &[u8]) -> &'static [u8] {

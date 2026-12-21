@@ -10,13 +10,32 @@
 //! 2. the prologue: `caller = required` with no verified caller is `401`; the route's REQUIRED
 //!    `authorize = "…"` (`"public"` for an open route — a route is never public by omission) is
 //!    evaluated by the [`Policy`](crate::Policy) — denied is `401` (no caller) / `403` — all
-//!    **before** the handler body runs;
+//!    **before** the handler body runs. `"trigger"` / `"trigger(<kind>)"` instead admit only a
+//!    request the host fired for a declared trigger (its sealed provenance marker);
 //! 3. the handler; an `Err` becomes its [`Error::Http`](crate::Error::Http) status or a sanitized
 //!    `500`.
 
 use std::collections::BTreeMap;
 
 use crate::caller::{self, Decision};
+
+/// `Some(None)` for the `trigger` criterion (any host-fired trigger), `Some(Some(kind))` for
+/// `trigger(<kind>)` (`cron`, `queue`, `blob`, `webhook`), `None` for any other criterion. These
+/// admit exactly the requests the HOST fired for a trigger — its sealed `x-boatramp-trigger`
+/// provenance, which no client, `invoke` caller or guest can set — and are decided by the dispatch
+/// prologue, not the [`Policy`](crate::Policy).
+/// The trigger kinds the host fires for a declared trigger (what `"trigger"` admits — never its
+/// other provenance values, e.g. the deploy-time `subgraph-introspection` fetch).
+const TRIGGER_KINDS: [&str; 4] = ["cron", "queue", "blob", "webhook"];
+
+pub(crate) fn trigger_criterion(criterion: &str) -> Option<Option<&str>> {
+    let c = criterion.trim();
+    if c == "trigger" {
+        return Some(None);
+    }
+    let arg = c.strip_prefix("trigger(")?.strip_suffix(')')?.trim();
+    Some(Some(arg))
+}
 use crate::ctx::Ctx;
 use crate::web::{IntoResponse, Request, Response, ResponseStream};
 
@@ -78,6 +97,42 @@ pub enum Entry {
 /// ```compile_fail
 /// #[boatramp_sdk::http]
 /// fn all(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// A handler that receives DECLARED triggers is the host's `POST /` (a deploy registers each
+/// trigger only when its config grants it); `"trigger"` admits only host-fired requests:
+///
+/// ```
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
+///     cron("*/5 * * * *"), queue("jobs"), queue("bus:events", group = "billing"),
+///     blob("uploads/"), webhook("STRIPE_SECRET"),
+/// ])]
+/// fn on_event(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("ok")
+/// }
+/// ```
+///
+/// Triggers on any other route, an unknown kind or a malformed target do not compile:
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "GET /tick", authorize = "trigger", triggers = [cron("* * * * *")])]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [cron("every minute")])]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger(ftp)")]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
 ///     boatramp_sdk::Response::text("x")
 /// }
 /// ```
@@ -557,7 +612,14 @@ pub(crate) fn dispatch(
     if chosen.caller == CallerRule::Required && caller.is_none() {
         return Reply::Full(text(401, "a verified caller is required"));
     }
-    if caller::decide(policy, caller.as_ref(), chosen.authorize) != Decision::Allow {
+    let allowed = match trigger_criterion(chosen.authorize) {
+        // `trigger` / `trigger(<kind>)`: a host fact about THIS request, decided here (never by
+        // the Policy): the host-delivered request carries the host's sealed trigger provenance.
+        Some(kind) => caller::host_trigger(&req)
+            .is_some_and(|t| TRIGGER_KINDS.contains(&t) && kind.is_none_or(|k| k == t)),
+        None => caller::decide(policy, caller.as_ref(), chosen.authorize) == Decision::Allow,
+    };
+    if !allowed {
         return Reply::Full(if caller.is_none() {
             text(401, "unauthorized")
         } else {
@@ -848,6 +910,74 @@ mod tests {
         // Errors are sanitized.
         let r = run(Request::new("GET", "/boom"));
         assert_eq!((r.status(), body(&r)), (500, "internal error\n"));
+    }
+
+    /// Declared triggers: `authorize = "trigger"` / `"trigger(<kind>)"` admit exactly the requests
+    /// the HOST fired (its sealed provenance on a host-delivered request) — never an app-built
+    /// request carrying the header, another kind, or a plain call; and no caller can stand in.
+    #[test]
+    fn trigger_criteria_admit_only_host_fired_requests() {
+        static ANY: HandlerDef = HandlerDef::new(
+            "/any",
+            &[],
+            "t::any",
+            CallerRule::Optional,
+            "trigger",
+            Entry::Plain(list),
+            false,
+            "t.rs",
+            1,
+        );
+        static CRON: HandlerDef = HandlerDef::new(
+            "/cron",
+            &[],
+            "t::cron",
+            CallerRule::Optional,
+            "trigger(cron)",
+            Entry::Plain(list),
+            false,
+            "t.rs",
+            1,
+        );
+        let defs: Vec<&'static HandlerDef> = vec![&ANY, &CRON];
+        let go = |req: Request| match dispatch(&Table::new(&defs), req, || unreachable!()) {
+            Reply::Full(r) => r.status(),
+            Reply::Streamed => unreachable!(),
+        };
+        let fired = |path: &str, kind: &str| {
+            Request::new("POST", path)
+                .with_header(caller::TRIGGER_HEADER, kind)
+                .delivered_by_host()
+        };
+        assert_eq!(go(fired("/any", "queue")), 200);
+        assert_eq!(go(fired("/cron", "cron")), 200);
+        assert_eq!(go(fired("/cron", "queue")), 401, "another kind");
+        assert_eq!(
+            go(Request::new("POST", "/any").delivered_by_host()),
+            401,
+            "not fired"
+        );
+        let forged = Request::new("POST", "/any").with_header(caller::TRIGGER_HEADER, "cron");
+        assert_eq!(go(forged), 401, "an app-built request carrying the header");
+        let twice = Request::new("POST", "/any")
+            .with_header(caller::TRIGGER_HEADER, "cron")
+            .with_header(caller::TRIGGER_HEADER, "cron")
+            .delivered_by_host();
+        assert_eq!(go(twice), 401, "a repeated marker is no host fact");
+        // A verified caller does not satisfy a trigger criterion.
+        let staff = Request::new("POST", "/any")
+            .with_header(
+                caller::VERIFIED_CLAIMS_HEADER,
+                r#"{"sub":"u","role":"staff"}"#,
+            )
+            .with_header(caller::VERIFIED_ISSUER_TRUST_HEADER, "single")
+            .delivered_by_host();
+        assert_eq!(go(staff), 403);
+        // The host's other provenance (its subgraph introspection) is no declared trigger.
+        assert_eq!(go(fired("/any", "subgraph-introspection")), 401);
+        assert_eq!(trigger_criterion("trigger"), Some(None));
+        assert_eq!(trigger_criterion("trigger(blob)"), Some(Some("blob")));
+        assert_eq!(trigger_criterion("role(staff)"), None);
     }
 
     #[test]

@@ -229,7 +229,10 @@ limit ⇒ `429`):
 ## Scheduled & event triggers
 
 A top-level function can also be reached by a **trigger** the server dispatches on
-its own — no caller. Add one with `function trigger add`:
+its own — no caller. A component written on the SDK **declares** the triggers it
+expects on the handler that receives them, and the deploy **grants** them (see
+[Declared triggers](#declared-triggers-deploy-granted) below). Or add one by hand
+with `function trigger add`:
 
 ```console
 # Run the function on a schedule (a durable async invocation each fire).
@@ -264,6 +267,51 @@ $ boatramp function trigger rm greeter tick
   cluster-wide. A change that arrives while the previous run for the same key is still
   in flight **coalesces** into that run (a debounce) rather than queuing a second run;
   a change after the previous run has settled re-fires normally.
+
+### Declared triggers (deploy-granted)
+
+An SDK component declares its triggers on the handler that receives them — the
+host delivers every trigger as `POST /`:
+
+```rust
+#[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
+    cron("*/5 * * * *"), queue("jobs"), blob("uploads/"), webhook("STRIPE_SECRET"),
+])]
+fn on_event(ctx: Ctx, req: Request) -> Result<Response> { … }
+```
+
+```ts
+handler({ route: "POST /", authorize: "trigger",
+          triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs")] }, (ctx, req) => …);
+```
+
+The component registers nothing itself. `boatramp function build` lists what it
+declares and the exact grants, and `function deploy` registers **only** what you
+grant — per kind and per target, with `*` wildcards — and refuses the deploy
+otherwise:
+
+```console
+$ boatramp function deploy events --component ./events.wasm \
+    --grant-trigger 'cron:*/5 * * * *' --grant-trigger queue:jobs \
+    --grant-trigger 'blob:uploads/*' --webhook-secret-env STRIPE_SECRET
+```
+
+(`--grant-trigger cron` grants any schedule; a webhook is granted by
+`--webhook-secret-env`, and for an SDK component a configured webhook must be
+declared too.) The deploy keeps the function's registered triggers equal to the
+active version's declarations: a version that drops one unregisters it, a
+**rollback** re-applies the target version's set (refused when the current config
+does not grant it), and `function rm` unregisters everything. These deploy-managed
+triggers carry a `decl-` id: `function trigger add`/`rm` cannot touch them.
+`boatramp function routes --function events` compares a built component's
+declarations with what the deployed function has registered.
+
+`authorize = "trigger"` (or `"trigger(cron)"`, `"trigger(queue)"`, …) admits only
+a request the host fired for a trigger: the host marks each delivery with its kind
+in a host-only header that no client, `invoke` caller or guest can set, so the
+handler cannot be called through `/api/functions/<name>/invoke` or the site. A site
+route's component cannot declare triggers (its triggers are the site config):
+activating one that does is refused.
 
 ### Cloud blob triggers (auto-provisioning)
 

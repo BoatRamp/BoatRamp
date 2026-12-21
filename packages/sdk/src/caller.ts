@@ -249,7 +249,9 @@ export function enableTestDelivery(): (req: HasHeaders) => void {
  * delivered. (A repeated header reads as `"a, b"`, never one of the host's values.)
  */
 export function hostTrigger(req: object): string | undefined {
-  return HOST_FACTS.get(req)?.trigger ?? undefined;
+  const t = HOST_FACTS.get(req)?.trigger ?? undefined;
+  // The host writes exactly one value; a repeated header (joined with ", ") is no host fact.
+  return t === undefined || t.includes(",") ? undefined : t;
 }
 
 /** Whether the host delivered `req` (only then are its identity headers host-verified facts). */

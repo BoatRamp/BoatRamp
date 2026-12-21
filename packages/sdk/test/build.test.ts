@@ -120,6 +120,20 @@ describe("the completeness check", () => {
     expect(err.message).toContain("boatramp:handlers/sql-query.open was called while loading");
   });
 
+  test("declared triggers reach the route table (what the manifest line carries)", async () => {
+    const dir = project({
+      "src/index.ts":
+        'import { handler, trigger } from "@boatramp/sdk";\nexport const on = handler({ route: "POST /", authorize: "trigger", triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs")] }, () => "");\n',
+    });
+    const r = await build({ projectDir: dir, checkOnly: true, ...quiet });
+    expect(r.handlers.map((h) => h.triggers)).toEqual([
+      [
+        { on: "cron", schedule: "*/5 * * * *" },
+        { on: "queue", channel: "jobs" },
+      ],
+    ]);
+  });
+
   test("an entry with no handler and no raw export is refused", async () => {
     const dir = project({ "src/index.ts": "export const x = 1;\n" });
     await expect(build({ projectDir: dir, checkOnly: true, ...quiet })).rejects.toThrow(/registers no handler/);

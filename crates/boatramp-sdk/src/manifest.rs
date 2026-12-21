@@ -101,14 +101,22 @@ pub struct HandlerInfo {
 pub enum Trigger {
     /// An HTTP route: `"METHOD /path"` or `"/path"`.
     Http { route: String },
-    /// A cron schedule.
+    /// A cron schedule (a declared trigger: a function deploy registers it when granted).
     Cron { schedule: String },
-    /// A message topic.
-    Queue { channel: String },
+    /// A message topic, `bus:<topic>` for the shared project bus; a non-empty `group` is a durable
+    /// fan-out subscriber (a declared trigger).
+    Queue {
+        channel: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        group: String,
+    },
     /// A stable invoke name.
     Invoke { name: String },
-    /// An object-storage change source.
+    /// An object-storage change under a prefix (a declared trigger).
     Blob { source: String },
+    /// A signed inbound webhook verified with the secret in the named host env var (a declared
+    /// trigger: granted by the function's `--webhook-secret-env`).
+    Webhook { secret_env: String },
 }
 
 impl Trigger {
@@ -292,12 +300,20 @@ mod tests {
             })
             .with_trigger(Trigger::Queue {
                 channel: "orders".into(),
+                group: String::new(),
+            })
+            .with_trigger(Trigger::Queue {
+                channel: "bus:events".into(),
+                group: "billing".into(),
             })
             .with_trigger(Trigger::Invoke {
                 name: "resize".into(),
             })
             .with_trigger(Trigger::Blob {
                 source: "uploads/".into(),
+            })
+            .with_trigger(Trigger::Webhook {
+                secret_env: "STRIPE_SECRET".into(),
             });
         let v: serde_json::Value = serde_json::from_str(&line.to_line()).unwrap();
         assert_eq!(
@@ -305,8 +321,10 @@ mod tests {
             serde_json::json!([
                 {"on": "cron", "schedule": "0 * * * *"},
                 {"on": "queue", "channel": "orders"},
+                {"on": "queue", "channel": "bus:events", "group": "billing"},
                 {"on": "invoke", "name": "resize"},
                 {"on": "blob", "source": "uploads/"},
+                {"on": "webhook", "secret_env": "STRIPE_SECRET"},
             ])
         );
     }

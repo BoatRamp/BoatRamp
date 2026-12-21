@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-triggers-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Handler-declared triggers on @boatramp/sdk (TypeScript): one POST / handler declaring cron, queue, blob and webhook triggers (deploy-granted), admitting only host-fired requests.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

@@ -78,6 +78,8 @@ export interface RouteRow {
   http: boolean;
   /** A federation subgraph route (`subgraph: true`). */
   subgraph?: boolean;
+  /** The triggers the handler declares (granted at deploy). */
+  triggers?: Trigger[];
 }
 
 /** What a build produced. */
@@ -255,6 +257,7 @@ interface ProbeHandler {
   authorize: string | undefined;
   stream: boolean;
   subgraph?: boolean;
+  triggers?: Trigger[];
   name: string | undefined;
   catchAll: boolean;
   site: string | undefined;
@@ -571,6 +574,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       stream: h.stream,
       http: h.catchAll,
       ...(h.subgraph ? { subgraph: true } : {}),
+      ...(h.triggers && h.triggers.length > 0 ? { triggers: h.triggers } : {}),
     };
   });
   consumers.forEach((c, i) => {
@@ -748,9 +752,12 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       ...(h.http ? { http: true } : { route: h.route, methods: h.methods }),
       caller: h.caller,
     };
+    // The declared triggers ride on the same line (a function deploy registers each only when
+    // its config grants it).
+    const all = [...(triggers ?? []), ...(h.triggers ?? [])];
     return {
       name: h.fn,
-      ...(triggers ? { triggers } : {}),
+      ...(all.length > 0 ? { triggers: all } : {}),
       ...(h.stream ? { streaming: true } : {}),
       ...(h.subgraph ? { subgraph: true } : {}),
       ...(h.authorize ? { authorize: h.authorize } : {}),

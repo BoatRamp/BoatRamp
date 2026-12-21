@@ -89,6 +89,8 @@ struct HandlerArgs {
     authorize: Option<(String, Span)>,
     stream: bool,
     subgraph: bool,
+    /// Declared triggers (manifest JSON objects), each granted at deploy.
+    triggers: Vec<serde_json::Value>,
 }
 
 enum Arg {
@@ -98,6 +100,84 @@ enum Arg {
     Authorize(LitStr),
     Stream,
     Subgraph,
+    Triggers(Vec<serde_json::Value>),
+}
+
+/// One `triggers = [...]` entry: `cron("<schedule>")`, `queue("<topic>")`,
+/// `queue("<topic>", group = "<group>")`, `blob("<prefix>")`, `webhook("<SECRET_ENV>")` — the
+/// manifest's declared-trigger object (`{"on": "<kind>", …}`).
+fn parse_trigger(input: ParseStream<'_>) -> syn::Result<serde_json::Value> {
+    let kind: Ident = input.parse()?;
+    let content;
+    syn::parenthesized!(content in input);
+    let target: LitStr = content.parse()?;
+    let value = target.value();
+    let mut group = String::new();
+    if content.peek(Token![,]) {
+        content.parse::<Token![,]>()?;
+        if !content.is_empty() {
+            let key: Ident = content.parse()?;
+            if key != "group" || kind != "queue" {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "only `queue(\"<topic>\", group = \"<group>\")` takes a second argument",
+                ));
+            }
+            content.parse::<Token![=]>()?;
+            let g: LitStr = content.parse()?;
+            group = g.value();
+            if content.peek(Token![,]) {
+                content.parse::<Token![,]>()?;
+            }
+        }
+    }
+    if !content.is_empty() {
+        return Err(content.error("unexpected trigger argument"));
+    }
+    let span = target.span();
+    let obj = match kind.to_string().as_str() {
+        "cron" => {
+            if value.split_whitespace().count() != 5 {
+                return Err(syn::Error::new(
+                    span,
+                    "a cron schedule has 5 fields (`min hour day-of-month month day-of-week`, UTC)",
+                ));
+            }
+            serde_json::json!({"on": "cron", "schedule": value})
+        }
+        "queue" => {
+            if value.strip_prefix("bus:").unwrap_or(&value).is_empty() {
+                return Err(syn::Error::new(span, "a queue trigger names a topic"));
+            }
+            let mut o = serde_json::json!({"on": "queue", "channel": value});
+            if !group.is_empty() {
+                o["group"] = group.into();
+            }
+            o
+        }
+        "blob" => serde_json::json!({"on": "blob", "source": value}),
+        "webhook" => {
+            let mut cs = value.chars();
+            let ok = cs
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                && cs.all(|c| c == '_' || c.is_ascii_alphanumeric());
+            if !ok {
+                return Err(syn::Error::new(
+                    span,
+                    "`webhook(\"<ENV>\")` names the host env var holding the verifying secret",
+                ));
+            }
+            serde_json::json!({"on": "webhook", "secret_env": value})
+        }
+        other => {
+            return Err(syn::Error::new(
+                kind.span(),
+                format!("unknown trigger `{other}` (expected cron, queue, blob, webhook)"),
+            ));
+        }
+    };
+    Ok(obj)
 }
 
 impl Parse for Arg {
@@ -106,6 +186,16 @@ impl Parse for Arg {
         match key.to_string().as_str() {
             "stream" => Ok(Self::Stream),
             "subgraph" => Ok(Self::Subgraph),
+            "triggers" => {
+                input.parse::<Token![=]>()?;
+                let content;
+                syn::bracketed!(content in input);
+                let list = Punctuated::<serde_json::Value, Token![,]>::parse_terminated_with(
+                    &content,
+                    parse_trigger,
+                )?;
+                Ok(Self::Triggers(list.into_iter().collect()))
+            }
             "route" => {
                 input.parse::<Token![=]>()?;
                 Ok(Self::Route(input.parse()?))
@@ -137,7 +227,7 @@ impl Parse for Arg {
                 key.span(),
                 format!(
                     "unknown #[handler] argument `{other}` (expected route, methods, caller, \
-                     authorize, stream, subgraph)"
+                     authorize, stream, subgraph, triggers)"
                 ),
             )),
         }
@@ -146,6 +236,21 @@ impl Parse for Arg {
 
 fn method_ok(m: &str) -> bool {
     m == "*" || (!m.is_empty() && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// A malformed `trigger` / `trigger(<kind>)` criterion (the host-fired-trigger criteria the dispatch
+/// prologue decides): the kind must be one the host fires.
+fn trigger_criterion_error(s: &str) -> Option<String> {
+    let s = s.trim();
+    let arg = match s.split_once('(') {
+        None if s == "trigger" => return None,
+        None => return None,
+        Some((name, rest)) if name.trim() == "trigger" => rest.strip_suffix(')')?.trim(),
+        Some(_) => return None,
+    };
+    (!matches!(arg, "cron" | "queue" | "blob" | "webhook")).then(|| {
+        format!("`trigger({arg})`: the kind is cron, queue, blob or webhook (or `trigger` for any)")
+    })
 }
 
 /// The SDK's criterion grammar (`boatramp_sdk::Criterion::parse`): `name` or `name(arg, …)`.
@@ -185,6 +290,7 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
             Arg::Authorize(_) => "authorize",
             Arg::Stream => "stream",
             Arg::Subgraph => "subgraph",
+            Arg::Triggers(_) => "triggers",
         };
         if !seen.insert(key) {
             return Err(syn::Error::new(
@@ -195,6 +301,7 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
         match arg {
             Arg::Stream => out.stream = true,
             Arg::Subgraph => out.subgraph = true,
+            Arg::Triggers(t) => out.triggers = t,
             Arg::Route(l) => {
                 let v = l.value();
                 let (method, path) = match v.split_once(char::is_whitespace) {
@@ -231,6 +338,9 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
                         l.span(),
                         "an `authorize` criterion is `name` or `name(arg, …)` (e.g. `role(staff)`)",
                     ));
+                }
+                if let Some(why) = trigger_criterion_error(&l.value()) {
+                    return Err(syn::Error::new(l.span(), why));
                 }
                 out.authorize = Some((l.value(), l.span()));
             }
@@ -320,6 +430,22 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
     if !catch_all {
         validate_pattern(&path).map_err(|e| syn::Error::new(route_span, e))?;
     }
+    // Declared triggers reach the component as the host's `POST /` (cron fires, queue messages,
+    // blob changes, verified webhooks): they belong on the handler that receives that request.
+    if !args.triggers.is_empty() && !catch_all {
+        let posts = args.methods.is_empty()
+            || args
+                .methods
+                .iter()
+                .any(|m| m == "*" || m.eq_ignore_ascii_case("POST"));
+        if path != "/" || !posts {
+            return Err(syn::Error::new(
+                route_span,
+                "the host delivers a declared trigger as `POST /`: put `triggers = [...]` on a \
+                 `#[handler(route = \"POST /\", …)]` (or `#[http]`)",
+            ));
+        }
+    }
     // Every route declares who may call it: a route is never public by omission (consistent with
     // the Connect `serve_*!` macros). `"public"` is the explicit open route.
     let Some((authorize, _)) = args.authorize.clone() else {
@@ -344,15 +470,21 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
     // record (what `boatramp function build` checks and `boatramp function routes` prints).
     let mut obj = serde_json::Map::new();
     obj.insert("name".into(), qualified.clone().into());
+    let mut triggers: Vec<serde_json::Value> = Vec::new();
     if !catch_all {
-        let triggers: Vec<serde_json::Value> = if args.methods.is_empty() {
-            vec![serde_json::json!({"on": "http", "route": path})]
+        if args.methods.is_empty() {
+            triggers.push(serde_json::json!({"on": "http", "route": path}));
         } else {
-            args.methods
-                .iter()
-                .map(|m| serde_json::json!({"on": "http", "route": format!("{m} {path}")}))
-                .collect()
-        };
+            triggers.extend(
+                args.methods
+                    .iter()
+                    .map(|m| serde_json::json!({"on": "http", "route": format!("{m} {path}")})),
+            );
+        }
+    }
+    // The declared triggers (a function deploy registers each only when its config grants it).
+    triggers.extend(args.triggers.iter().cloned());
+    if !triggers.is_empty() {
         obj.insert("triggers".into(), triggers.into());
     }
     if stream {
