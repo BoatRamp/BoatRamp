@@ -266,20 +266,45 @@ credential format is unchanged, so 0.77 nodes keep serving every tenant during t
 
 - A credential it mints for a project **created on 0.78** has no ownership marker, so the 0.78 nodes
   refuse it (that project has no pre-incarnation fallback).
+- A project it **updates** keeps its incarnation: the incarnation is bound to the project record's
+  name and `created_at`, which an update keeps.
 - A project it **deletes** keeps its incarnation record, and a project it then **creates** under the
   same name runs no leftover check. The 0.78 nodes detect this: the stored incarnation was bound to a
-  different project record, so the name's incarnation reads **stale**. Every managed database of the
-  name is then refused, and an `undecodable_records` alert (`stale-incarnation/<name>`) fires.
-- It also does not purge the name's data plane, and does not revoke the name's tokens (both below).
+  different `created_at`, so the name's incarnation reads **stale**. Every managed database of the
+  name, and every credential bound to the name's incarnation (role grants, S3 sessions, target
+  capabilities, shim tokens), is then refused, and an `undecodable_records` alert
+  (`stale-incarnation/<name>`) fires. (A delete and re-create by a 0.77 node within the same second
+  keeps `created_at` and is not detected.)
+- It also does not purge the name's data plane (below).
 
 So, until every node runs 0.78 (and after any rollback to 0.77), route every project create and
 delete through a 0.78 node, or make none. A stale name shows in `boatramp db leftovers ls` as
-`projectinc/<name>`. Resolve it with `boatramp db leftovers reap projectinc/<name> -y`. This drops
-every managed-database credential under the name, because none can be attributed to the project
-that holds it now, and binds a fresh incarnation to the current record. The next provision then
-probes for the old database and roles and refuses to adopt them. Clear those with
-`boatramp db drop database <binding> -y --orphan`, or keep them, before the project provisions
-afresh.
+`projectinc/<name>`. Resolve it with `boatramp db leftovers reap projectinc/<name> -y`. This MOVES
+every live managed-database credential under the name, with its ownership marker, into a `detached`
+leftover record bound to the stale incarnation (none of it can be attributed to the project that
+holds the name now, but nothing is deleted), and binds a fresh incarnation to the current record.
+Then decide what the detached record stands for:
+
+- **The current project is the same owner** (for example, the name was only re-created by
+  mistake): `boatramp db leftovers recover <key>` puts the credentials back under the current
+  incarnation with fresh markers.
+- **It is not:** `boatramp db leftovers reap <key>` (or `forget`) drops the record. The databases
+  and roles are untouched either way. The next provision probes for them and refuses to adopt
+  them; clear them with `boatramp db drop database <binding> -y --orphan`, or keep them, before the
+  project provisions afresh.
+
+Tokens and other credentials minted for the project after the resolution are bound to the fresh
+incarnation; mint them again.
+
+**The ownership-marker master is never re-minted silently.** Markers are MACs under a key derived
+from one master secret (`managed-sql-mac/master`, sealed with the `[secrets]` envelope). If that
+record is lost while markers exist — a store restored without it, an operator delete — every managed
+database is refused and an `undecodable_records` alert (`managed-sql-mac-master`) fires, rather
+than a new master quietly turning every credential "foreign". `boatramp db leftovers ls` lists it
+as `managed-sql-mac/master`. Once you have checked that every live credential belongs to the
+project that holds its name, `boatramp db leftovers reap managed-sql-mac/master -y`
+(System·Admin, audited) mints a new master and re-marks each credential under its project's
+current incarnation. A name with no live incarnation is skipped and stays refused.
 
 A project's first credential is minted with a put-if-absent. Two nodes provisioning the same new
 tenant at once therefore converge on one password: the loser waits for the winner and uses its
@@ -342,12 +367,24 @@ inherited a lot from the earlier one:
 0.78 changes this in four ways:
 
 - **Everything under the name goes with the delete.** A project delete, plain or `--force`, now
-  purges all of it.
-- **Earlier tokens are revoked by epoch.** The delete records a revocation epoch for the name: every
-  role grant on the project, and every S3-ingress session for it, issued before the delete (plus a
-  60-second clock-skew margin) is void. A token you mint for the new project within that minute is
-  void too, so mint it again.
-- **Shim tokens include the incarnation.** Compute-shim tokens mix in the project's incarnation.
+  purges all of it, including the messaging payload objects in the blob store.
+- **Every project-bound credential is bound to the project's incarnation.** A credential minted for
+  one incarnation never works for another, so a project created again under the name honours none
+  of the earlier one's. No clock is involved.
+  - **Role tokens** carry, for every project their scoped grants target, the incarnation they were
+    minted for (the `br_pinc` claim). A grant holds only while its project still has that
+    incarnation; delegated, PoP/DPoP-bound and MCP tokens inherit it from their root, and an OIDC
+    exchange binds to the incarnation current at the exchange.
+  - **S3-ingress sessions and target capabilities** carry the incarnation they were minted under.
+  - **Compute shims** admit a token only while its project still has the incarnation the token was
+    minted under, so a replica of the deleted project that is still running reaches nothing of a
+    project re-created meanwhile.
+- **Re-mint project tokens after upgrading, where needed.** A project-scoped credential minted by
+  0.77 or earlier carries no incarnation. It keeps working on a project created before 0.78, and
+  works on no project created (or re-created) by 0.78. A role on a project that does not exist is
+  refused by `token create` (`409`): create the project first. For an offline `token mint`, pass
+  `--incarnation <project>=<id>` for each project a scoped role targets; `boatramp project show
+  <project>` prints the id.
 - **Re-creating the name is refused while leftovers remain.** This covers data written by an
   in-flight request after the delete, or data a 0.77 node did not purge. The refusal names what
   remains; purge it with `boatramp project rm --force <name>`, which also works on a name with no
@@ -358,7 +395,26 @@ Known limits:
 - **Remote sqld per-site databases** (the cluster `sqld` libsql mode) are not dropped
   automatically. Each site's namespace is derived from its name, and a project's namespaces cannot
   be listed from the name alone, so drop them per site.
-- **Target-capability tokens** (`aud` = the project) stay valid until their own short expiry.
+- **Cloud-native blob-upload credentials** (AWS, GCS, Azure) are enforced by the cloud provider on
+  the `hblob/<project>/…` prefix, so they stay valid until their own short, clamped expiry.
+- **Run attach tokens** name one server-minted run; the run's state is purged with the project, so
+  they reach nothing of a re-created one.
+
+### Finish the default-scope migration before naming a project like a default-project site
+
+Until the default-scope migration is finished — the store is un-migrated, or migration 2 is in its
+dual soak — the default project's guest data (KV, messaging, blobs, per-site SQL files) lives at
+the bare `<family>/<site>/…` spelling. That is exactly the name-keyed scope of a project named like
+the site. So, while the migration is unfinished:
+
+- a project named like a `default`-project site or compute workload is not created, deleted, purged
+  or counted for leftovers (`409`, naming the site), since anything under the name may be the
+  default project's data;
+- the `default` project gets no new site or compute workload named like an existing project.
+
+Finish the migration first — `boatramp migrate`, `boatramp blob rehome --finalize`, then
+`boatramp migrate --finalize` — or rename the default-project resource. A fresh store, or one
+already finalized, is unaffected.
 
 ### New config keys and rolling upgrades
 

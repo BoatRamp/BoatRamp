@@ -48,6 +48,14 @@ denies it any access to a sibling project `shop`. The built-in
 tiers; a legacy site-only target (`publisher:blog`) is read as the `default`
 project (`publisher:default/blog`), so pre-0.2.0 tokens keep working.
 
+A project-scoped grant is also bound to the project's **incarnation**: the random id the project
+got when it was created. A token carries, for every project its scoped grants target, the
+incarnation it was minted for, and a grant holds only while the project still has it. Delete
+`acme` and create it again, and every token minted for the earlier `acme` grants nothing on the new
+one — the name is the same, the project is not. (Grants on the reserved `default` project, which is
+never re-created, need no binding.) An offline `token mint` names the incarnation of each targeted
+project with `--incarnation <project>=<id>`; `boatramp project show <project>` prints it.
+
 The same project identity is what a **managed handler's row-level scope resolves
 to**. The tenant is asserted by the platform from the verified token and the
 routed host — never supplied by guest code — so a handler cannot read across into

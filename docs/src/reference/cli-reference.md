@@ -1428,6 +1428,7 @@ Mint a token **offline** — sign locally via the configured signer (local key o
 | `--role <ROLES>` | — | — | — | Role (repeatable): `<role>` (global) or `<role>:<site>` (scoped) |
 | `--ttl-secs <TTL_SECS>` | — | — | — | Optional time-to-live in seconds (omit for no expiry) |
 | `--holder-pub <HOLDER_PUB>` | — | — | — | Make it delegatable: embed this holder public key (`"<alg>:<hex>"`) as the `cnf` so it can be narrowed with `token attenuate` |
+| `--incarnation <PROJECT=ID>` | — | — | — | The incarnation of a project a scoped role targets (repeatable, `<project>=<incarnation>`; `boatramp project show <project>` prints it). Required for every project but `default` a role targets: a project-scoped grant holds only for the project incarnation it was minted for, never for a later project created under the same name |
 | `--config <CONFIG>` | — | `boatramp.cfg` | — | `boatramp.cfg` supplying the signer (`[serve.signer]` / `auth_root_private_key`). Ignored when `BOATRAMP_AUTH_ROOT_PRIVATE_KEY` is set in the environment |
 
 ### `boatramp token attenuate`

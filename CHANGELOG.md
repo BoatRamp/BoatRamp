@@ -55,14 +55,24 @@ rolling back.
     That section also covers what 0.78 cannot detect (a 0.77-era failed teardown under a name
     re-created on 0.77) and the rolling-upgrade caveat.
 - **Round 4 hardening of the ownership binding.**
-  - **Stale incarnations:** an incarnation is bound to the exact project RECORD it was minted for. A
-    name deleted and re-created by a 0.77 node (a rolling upgrade, or a rollback) reads **stale**,
-    never the old id. Its managed databases are refused, an alert fires, and the operator resolves
-    it with `boatramp db leftovers reap projectinc/<name>`.
+  - **Stale incarnations:** an incarnation is bound to what tells a re-created project from an
+    updated one: the project record's name and `created_at`. A 0.77 node UPDATING the project keeps
+    it. A name deleted and re-created by a 0.77 node (a rolling upgrade, or a rollback) reads
+    **stale**, never the old id. Its managed databases and project-bound credentials are refused, an
+    alert fires, and the operator resolves it with `boatramp db leftovers reap projectinc/<name>`.
+    That MOVES the name's live credentials and their markers into a `detached` leftover record bound
+    to the stale id (never deleted): `db leftovers recover` puts them back into the current project
+    if it is the same owner, `reap`/`forget` drops the record.
   - **Implicit names:** a name with no project record is refused outright.
   - **Markers are MACs:** ownership markers are now an HMAC under a dedicated, domain-separated key,
-    not an envelope-sealed blob that a generic wrap could produce.
-  - **Fresh reads:** ownership reads are fresh, through the cache and linearizable on Raft.
+    not an envelope-sealed blob that a generic wrap could produce. The key's master secret
+    (`managed-sql-mac/master`) is never silently re-minted once markers exist: a lost master refuses
+    every managed database and raises the `undecodable_records` alert until the operator re-marks
+    the live credentials under their projects' current incarnations
+    (`boatramp db leftovers reap managed-sql-mac/master`, System·Admin, audited).
+  - **Fresh reads:** ownership reads are fresh, through the cache and linearizable on Raft (a
+    fresh-read barrier is removed on the timeout path too). A node waiting out a concurrent first
+    mint polls the ordinary read and decides on a fresh one.
   - **One first credential:** a first credential is minted with a put-if-absent, so two nodes
     converge on one.
   - **Clock-independent tombstone binding:** a 0.77 tombstone binds to the current project only
@@ -77,14 +87,32 @@ rolling back.
     - its GraphQL registry, after a plain delete;
     - byte-identical compute-shim tokens.
   - **The fix:**
-    - A project delete, plain or forced, purges everything keyed by the name.
-    - The delete records a revocation epoch that voids every grant on the project, and every
-      S3-ingress session for it, issued before it (plus 60 s of skew).
-    - Shim tokens include the project's incarnation.
+    - A project delete, plain or forced, purges everything keyed by the name, including the
+      messaging payload objects in the blob store (`mqp/<p>/`, `mqgp/<p>/`).
+    - **Every project-bound credential is bound to the project's incarnation**, so a project
+      re-created under the name never honours the earlier one's — no clock involved:
+      - role tokens carry the incarnation of every project their scoped grants target (a new
+        `br_pinc` claim, so the role encoding is unchanged for older nodes); a grant holds only
+        while its project still has that incarnation. This covers PoP/DPoP-bound and delegated
+        tokens, OIDC-exchange re-mints and MCP;
+      - S3-ingress sessions and target capabilities carry the incarnation they were minted under;
+      - a compute shim admits a token only while its project still has the incarnation the token
+        was minted under (a replica of the deleted project still running cannot reach the new one);
+      - a credential minted before 0.78 (no binding) is honoured only by a project created before
+        0.78, so a project created — or re-created — by 0.78 never honours one.
     - Creating a name is refused while anything of an earlier project remains;
       `project rm --force <name>` purges it.
-  - **Residuals:** remote sqld per-site namespaces are dropped by hand, and target-capability tokens
-    run to their short expiry. See the upgrade guide.
+  - **Residuals:** remote sqld per-site namespaces are dropped by hand. Cloud-native blob-upload
+    credentials (AWS/GCS/Azure, enforced by the cloud provider on the `hblob/<p>/…` prefix) run to
+    their short, clamped expiry. See the upgrade guide.
+- **A project named like a default-project site could reach, or purge, the default project's data
+  (store not yet re-homed).** Until the default-scope migration is finished (an un-migrated store,
+  or migration 2's dual soak), the default project's data plane lives at the bare `{family}{site}/…`
+  spelling, which is exactly a project's name-keyed scope. Now, while the re-home is unfinished:
+  - a project named like a default-project site or compute workload is not created, deleted,
+    purged or counted for leftovers (`409`, "finish `boatramp migrate` first");
+  - the `default` project gets no new site or compute workload named like an existing project.
+  Once the re-home is finalized the namespaces are disjoint and both are allowed.
 - **`project import` / `project sync` no longer trust the records in a bundle.**
   - **Dropped, never written:** managed-database credentials, ownership markers and leftover
     records, the system-principal marker, domain-ownership proofs (the target re-earns them), and
@@ -100,10 +128,24 @@ rolling back.
   to 0.77.** A name a 0.77 node deletes and re-creates reads as a **stale** incarnation, and its
   managed databases are refused until an operator resolves it.
 - **A project delete purges everything keyed by the project's name.** That covers handler KV,
-  blobs, per-site SQL files, messages and offsets, sessions, run state and caches, as well as the
-  GraphQL registry and safelist. It also voids the project's tokens issued before the delete,
-  including any minted within the next 60 s. Re-creating the name is refused while any of it
-  remains.
+  blobs, per-site SQL files, messages (index and payload objects) and offsets, sessions, run state
+  and caches, as well as the GraphQL registry and safelist. Re-creating the name is refused while
+  any of it remains.
+- **Project-scoped credentials are bound to the project's incarnation.**
+  - A role token minted by 0.78 grants on a project only while the project still has the
+    incarnation the token was minted for: deleting the project (or re-creating its name) voids it.
+  - A project-scoped token minted BEFORE 0.78 keeps working only on a project created before 0.78;
+    on a project created by 0.78 it grants nothing. Re-mint such tokens after creating a project on
+    0.78 (`boatramp token create`).
+  - `token create`/`token bootstrap` refuse a role on a project that does not exist (`409`): create
+    the project first. An OIDC exchange mints a role on a nonexistent project unbound (it grants
+    nothing).
+  - `token mint` (offline) needs `--incarnation <project>=<id>` for every project a scoped role
+    targets; `boatramp project show <project>` prints the id (the `x-boatramp-project-incarnation`
+    response header of `GET /api/projects/<project>`).
+- **Finish the default-scope migration before naming a project like a default-project site.** While
+  the store is un-migrated or in migration 2's dual soak, such a project is refused (`409`), and so
+  is a new default-project site or compute workload named like an existing project.
 - **Re-creating a project name with leftover managed databases is refused** (`409`, naming the
   records and `boatramp db leftovers`). A project delete now also deprovisions the project's
   site-scoped managed databases, and drops the live managed-database credentials left under the
@@ -278,22 +320,37 @@ rolling back.
   - **`boatramp-core`:**
     - `kv::KvStore` gains `get_fresh` (default = `get`; overridden by `CachedKv`, `CheckpointKv`,
       the default-scope wrapper and Raft).
-    - `cose::VerifiedChain` and `cose::S3Session` gain `iat` (a struct literal needs it).
     - `deploy` gains `IncarnationRecord`, `ProjectDataPurger`, `project_data_plane_prefixes`.
-    - `DeployStore` gains `stale_incarnations`, `reset_stale_incarnation`, `ensure_project_epochs`,
-      `project_epochs`, `record_project_deletion`, `project_data_plane_leftovers`,
-      `project_name_data_leftovers`, `purge_project_data_plane` and `set_project_data_purger`.
+    - `DeployStore` gains `stale_incarnations`, `reset_stale_incarnation`,
+      `project_data_plane_leftovers`, `project_name_data_leftovers`, `purge_project_data_plane` and
+      `set_project_data_purger`.
     - `sql::SqlBackends` gains `purge_project` and `project_databases` (both with defaults).
   - **`boatramp-types`:**
-    - `authz` gains `PROJECT_EPOCHS_KEY`, `PROJECT_EPOCH_SKEW_SECS`, `target_project` and
-      `drop_revoked_project_grants`.
+    - `authz` gains `target_project`.
     - `project` gains `STALE_INCARNATION` and `incarnation_admits_managed_db`.
-    - `legacy_incarnation` now takes the record hash.
   - **`boatramp-server`:** `spawn_sql_shim`, `spawn_blob_shim` and `spawn_messaging_shim` take the
     control-plane store the incarnations are read from. Each shim resolver gains `with_incarnations`.
   - **`boatramp-node`:**
     - `tenant_tombstone::migrate_legacy` takes the envelope.
     - New `project_data::NodeProjectDataPurger`.
+- **Round 5 (incarnation-bound credentials, default-scope guard):**
+  - **`boatramp-core`:**
+    - `cose::Claims` gains `project_incarnations` (every role token carries the `br_pinc` claim);
+      `cose::VerifiedToken` and `cose::VerifiedChain` gain `project_incarnations: Option<…>`.
+    - `cose::S3SessionScope` gains `incarnation`; `cose::mint_capability` takes the audience's
+      incarnation and `cose::verify_capability` the redeeming project's current one.
+    - `deploy::IncarnationRecord` is `{v: 2, id, name, created_at}`. New
+      `deploy::cached_project_incarnation`, and `DeployStore::{role_incarnation_bindings,
+      stored_project_incarnation, default_scope_rehome_unfinished, default_scope_name_collision}`.
+    - `DeployStore::reset_stale_incarnation` refuses while live credentials remain under the name
+      (the node moves them first).
+  - **`boatramp-types`:** `authz` gains `bound_grant_projects` and
+    `retain_current_incarnation_grants`; `project` gains `CredentialIncarnation`,
+    `credential_incarnation_holds`, `is_live_incarnation`, `is_legacy_incarnation` and
+    `INCARNATION_HEADER`; `legacy_incarnation` takes only the creation time.
+  - **`boatramp-node`:** `project_data::NodeProjectDataPurger::new` takes the messaging payload
+    store; `tenant_tombstone` gains `LeftoverKind::Detached`, `Tombstone::markers` and
+    `detach_stale_state`.
 - **Managed-database ownership (round 3):**
   - **`boatramp-types`:** `project::{INCARNATION_PREFIX, DEFAULT_INCARNATION,
     IMPLICIT_INCARNATION, incarnation_key, legacy_incarnation, is_legacy_class_incarnation,
