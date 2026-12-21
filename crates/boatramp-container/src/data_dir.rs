@@ -15,6 +15,11 @@
 //! backend) so the detection logic is unit-tested on every unix host; the backend's `ComputeBackend`
 //! implementation wires it to a workload's volumes and the expected guest owner.
 
+// The scans' only callers are the `target_os = "linux"` container backend; the module is
+// compiled (and unit-tested) on every unix host by design, so on any other target its items
+// are expectedly unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::path::Path;
 
 /// The owner `(uid, gid)` of a filesystem entry. On unix this is the real posix owner; on a

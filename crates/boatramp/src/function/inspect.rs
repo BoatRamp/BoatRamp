@@ -514,6 +514,32 @@ mod tests {
             "{}",
             consumer.completeness().message()
         );
+        // P3: a session / TCP-connection component exposes only that entry point (and declares
+        // exactly one handler, which is not an HTTP route); a run emitter is an HTTP component.
+        for (component, export, session) in [
+            (SESSION_ECHO_SDK, "boatramp:handlers/session-handler", true),
+            (
+                TCP_ECHO_SDK,
+                "boatramp:handlers/tcp-connection-handler",
+                false,
+            ),
+        ] {
+            let insp = inspect(component).unwrap();
+            assert_eq!(insp.exports, BTreeSet::from([export.to_string()]));
+            let declared = insp.declared();
+            assert_eq!(declared.len(), 1);
+            assert_eq!(declared[0].0.session, session);
+            assert_eq!(declared[0].0.tcp, !session);
+            assert!(
+                insp.completeness().ok(),
+                "{}",
+                insp.completeness().message()
+            );
+        }
+        assert_eq!(
+            inspect(RUN_EMITTER).unwrap().exports,
+            BTreeSet::from(["wasi:http/incoming-handler".to_string()])
+        );
     }
 
     /// Two topic-less consumers, or two equally specific patterns that can claim one topic (a
