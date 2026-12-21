@@ -186,7 +186,7 @@ describe("a full build", () => {
     const lines = readTopLevelSections(bytes, SECTION).flatMap((s) => parseLines(new TextDecoder().decode(s)));
     expect(lines.filter((l) => l.handler).map((l) => [l.name, l.triggers, l.handler?.consumer])).toEqual([
       ["src/index::onOrder", [{ on: "queue", channel: "orders/*" }], "orders/*"],
-      ["src/index::consumer@4", undefined, "*"],
+      ["src/index::consumer@4", undefined, ""],
     ]);
     // An HTTP-only component exports only the HTTP entry point; both kinds export both.
     const both = await build({

@@ -920,7 +920,8 @@ pub struct RouteRow {
     pub route: Option<String>,
     /// Allowed methods (empty = any).
     pub methods: Vec<String>,
-    /// A `#[consumer]`'s topic pattern (`*` = what no pattern claims); `None` for an HTTP handler.
+    /// A `#[consumer]`'s topic pattern (`""` = the topic-less one, which takes what no pattern
+    /// claims); `None` for an HTTP handler.
     pub consumer: Option<String>,
     /// `required` / `optional`.
     pub caller: String,
@@ -1006,7 +1007,7 @@ impl RoutesView {
                 .map(|r| {
                     [
                         match (&r.consumer, &r.route) {
-                            (Some(t), _) if t == "*" => "consume (any topic)".to_string(),
+                            (Some(t), _) if t.is_empty() => "consume (any topic)".to_string(),
                             (Some(t), _) => format!("consume {t}"),
                             (None, Some(route)) => route.clone(),
                             (None, None) => "(every request)".to_string(),

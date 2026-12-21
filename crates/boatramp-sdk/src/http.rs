@@ -77,9 +77,23 @@ pub(crate) struct Target {
     pub(crate) path_with_query: String,
 }
 
+/// `url` for an error message: scheme, host and path only — userinfo, query and fragment may carry
+/// credentials and never reach a log line.
+fn redact(url: &str) -> String {
+    let no_frag = url.split(['?', '#']).next().unwrap_or("");
+    match no_frag.split_once("://") {
+        Some((scheme, rest)) => {
+            let (auth, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = auth.rsplit('@').next().unwrap_or(auth);
+            format!("{scheme}://{host}{path}")
+        }
+        None => no_frag.chars().take(64).collect(),
+    }
+}
+
 /// Split `http(s)://authority/path?query` (a fragment is dropped; no userinfo).
 pub(crate) fn parse_url(url: &str) -> Result<Target, FetchError> {
-    let bad = || FetchError::InvalidUrl(url.to_string());
+    let bad = || FetchError::InvalidUrl(redact(url));
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let https = match scheme.to_ascii_lowercase().as_str() {
         "https" => true,
@@ -241,15 +255,16 @@ impl ClientResponse {
     }
 
     /// `Ok(self)` for a 2xx status, else an internal error (a sanitized `500` if a handler returns
-    /// it) naming the upstream status and body.
+    /// it) naming the upstream status and the first 512 bytes of its body.
     pub fn error_for_status(self) -> Result<Self> {
         if self.ok() {
             Ok(self)
         } else {
+            // Bounded: an upstream body may echo tokens and must not flood a log line.
+            let body = String::from_utf8_lossy(&self.body[..self.body.len().min(512)]).into_owned();
             Err(Error::internal(format!(
-                "upstream answered {}: {}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
+                "upstream answered {}: {body}",
+                self.status
             )))
         }
     }
@@ -438,8 +453,13 @@ pub mod dynamic {
             self.send_to(host, 443)
         }
 
-        /// Send it to `host` on `port` (443 when `0`).
+        /// Send it to `host` on `port` (443 when `0`). The path must be origin-form (`/…`).
         pub fn send_to(self, host: &str, port: u16) -> Result<DynamicResponse, EgressError> {
+            if !(self.path.is_empty() || self.path.starts_with('/')) {
+                return Err(EgressError::InvalidRequest(
+                    "the path is origin-form: it starts with `/`".into(),
+                ));
+            }
             super::host::dynamic(host, port, self)
         }
     }

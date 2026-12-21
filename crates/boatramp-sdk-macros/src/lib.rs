@@ -680,7 +680,8 @@ fn expand_consumer(topic: Option<(String, Span)>, func: ItemFn) -> syn::Result<T
     info.insert("line".into(), line.into());
     info.insert(
         "consumer".into(),
-        topic.as_ref().map_or("*", |(t, _)| t.as_str()).into(),
+        // `""` (not a valid pattern) marks the topic-less consumer; a `topic = "*"` stays `*`.
+        topic.as_ref().map_or("", |(t, _)| t.as_str()).into(),
     );
     obj.insert("handler".into(), serde_json::Value::Object(info));
     let mut line_json = serde_json::Value::Object(obj).to_string();

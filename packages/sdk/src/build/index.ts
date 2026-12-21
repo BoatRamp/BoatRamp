@@ -63,7 +63,7 @@ export interface RouteRow {
   file: string;
   line: number;
   route: string | undefined;
-  /** A consumer's topic pattern (`*` = every delivery no pattern claims); absent for HTTP. */
+  /** A consumer's topic pattern (`""` = the topic-less one, which takes what no pattern claims); absent for HTTP. */
   consumer?: string;
   methods: string[];
   caller: string;
@@ -545,7 +545,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       file,
       line,
       route: undefined,
-      consumer: c.topic ?? "*",
+      consumer: c.topic ?? "",
       methods: [],
       caller: "optional",
       authorize: undefined,
@@ -560,7 +560,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   );
   for (const h of handlers) {
     if (h.consumer !== undefined) {
-      log(`  ${"consume".padEnd(8)} ${(h.consumer === "*" ? "(any topic)" : h.consumer).padEnd(24)} ${h.fn}  ${h.file}:${h.line}`);
+      log(`  ${"consume".padEnd(8)} ${(h.consumer === "" ? "(any topic)" : h.consumer).padEnd(24)} ${h.fn}  ${h.file}:${h.line}`);
       continue;
     }
     log(
@@ -654,7 +654,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
     if (h.consumer !== undefined) {
       return {
         name: h.fn,
-        ...(h.consumer === "*" ? {} : { triggers: [{ on: "queue", channel: h.consumer } as Trigger] }),
+        ...(h.consumer === "" ? {} : { triggers: [{ on: "queue", channel: h.consumer } as Trigger] }),
         handler: { fn: h.fn, file: h.file, line: h.line, consumer: h.consumer },
       };
     }

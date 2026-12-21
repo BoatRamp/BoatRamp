@@ -187,8 +187,12 @@ test("http.dynamic: request shape, redirects surfaced, every refusal kept", () =
   }
 });
 
-test("http.fetch refuses a relative URL before calling the runtime", async () => {
+test("http.fetch refuses a relative / credential-bearing URL, never echoing the secret", async () => {
   await expect(http.fetch("/relative")).rejects.toThrow(http.FetchError);
+  const e = await http.fetch("https://user:secret@h.example/p?key=abc").catch((x: unknown) => x);
+  expect(e).toBeInstanceOf(http.FetchError);
+  expect(String((e as Error).message)).toBe("http: invalid-url: https://h.example/p");
+  expect(() => http.dynamic.request("h", { path: "http://other/" })).toThrow("origin-form");
 });
 
 test("email, invoke and graphql map their requests and keep every refusal", () => {

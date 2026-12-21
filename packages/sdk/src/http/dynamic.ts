@@ -83,6 +83,9 @@ export class DynamicResponse {
 
 /** Send `req` to `host` (port 443 unless `port` is given). */
 export function request(host: string, req: DynamicRequest = {}, port = 443): DynamicResponse {
+  if (req.path !== undefined && req.path !== "" && !req.path.startsWith("/")) {
+    throw new EgressError("invalid-request", "the path is origin-form: it starts with `/`");
+  }
   const headers: [string, string][] = Array.isArray(req.headers)
     ? req.headers.map(([k, v]) => [k, v] as [string, string])
     : Object.entries((req.headers ?? {}) as Record<string, string>);

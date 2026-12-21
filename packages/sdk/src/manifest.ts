@@ -35,8 +35,8 @@ export interface HandlerInfo {
   /** A single-function handler (receives every request). */
   http?: boolean;
   /**
-   * A messaging consumer (`consumer(...)` / `#[consumer]`): its topic pattern, `*` when it receives
-   * every delivery no pattern claims. Absent for an HTTP handler.
+   * A messaging consumer (`consumer(...)` / `#[consumer]`): its topic pattern, or `""` for the
+   * topic-less consumer that receives every delivery no pattern claims. Absent for an HTTP handler.
    */
   consumer?: string;
 }

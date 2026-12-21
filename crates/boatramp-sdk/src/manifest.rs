@@ -81,8 +81,9 @@ pub struct HandlerInfo {
     /// An `#[http]` single-function handler (receives every request).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
-    /// A `#[consumer]` (messaging-handler entry point): its topic pattern, `*` when it receives
-    /// every delivery no pattern claims. `None` for an HTTP handler.
+    /// A `#[consumer]` (messaging-handler entry point): its topic pattern, or `""` for the
+    /// topic-less consumer that receives every delivery no pattern claims. `None` for an HTTP
+    /// handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<String>,
 }

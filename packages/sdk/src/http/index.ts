@@ -37,9 +37,30 @@ export interface FetchInit extends RequestInit {
   json?: unknown;
 }
 
-/** Fetch `url` (absolute `http://` / `https://`). */
+/** `url` for an error message: origin + path only (userinfo and query may carry credentials). */
+function redact(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return url.split(/[?#]/)[0]?.replace(/\/\/[^/@]*@/, "//").slice(0, 64) ?? "";
+  }
+}
+
+/**
+ * Fetch `url` (absolute `http://` / `https://`, no userinfo). Redirects follow the runtime's web
+ * `fetch` default; every hop is a new outbound request, re-gated by the host's egress policy.
+ */
 export async function fetch(url: string, init: FetchInit = {}): Promise<Response> {
-  if (!/^https?:\/\/[^/?#\s@]+/i.test(url)) throw new FetchError("invalid-url", url);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new FetchError("invalid-url", redact(url));
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || !parsed.host) {
+    throw new FetchError("invalid-url", redact(url));
+  }
   const { json, ...rest } = init;
   const req: RequestInit = { ...rest };
   if (json !== undefined) {
@@ -51,7 +72,7 @@ export async function fetch(url: string, init: FetchInit = {}): Promise<Response
   try {
     return await globalThis.fetch(url, req);
   } catch (e) {
-    throw new FetchError("failed", e instanceof Error ? e.message : String(e), `${req.method ?? "GET"} ${url}`);
+    throw new FetchError("failed", e instanceof Error ? e.message : String(e), `${req.method ?? "GET"} ${redact(url)}`);
   }
 }
 

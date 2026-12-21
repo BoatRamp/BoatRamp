@@ -250,7 +250,7 @@ impl Inspection {
             .collect();
         let catch_all: Vec<&str> = consumers
             .iter()
-            .filter(|h| h.consumer.as_deref() == Some("*"))
+            .filter(|h| h.consumer.as_deref() == Some(""))
             .map(|h| h.function.as_str())
             .collect();
         if catch_all.len() > 1 {
@@ -262,13 +262,20 @@ impl Inspection {
         }
         let patterns: Vec<(&HandlerInfo, &str)> = consumers
             .iter()
-            .filter_map(|h| h.consumer.as_deref().filter(|t| *t != "*").map(|t| (*h, t)))
+            .filter_map(|h| {
+                h.consumer
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (*h, t))
+            })
             .collect();
         for (i, (a, ta)) in patterns.iter().enumerate() {
             for (b, tb) in &patterns[i + 1..] {
-                if boatramp_core::route::route_specificity(ta)
-                    == boatramp_core::route::route_specificity(tb)
-                    && boatramp_core::route::route_patterns_overlap(ta, tb)
+                // The host's route-glob predicates take a path: a topic is compared as `/<topic>`.
+                let (pa, pb) = (format!("/{ta}"), format!("/{tb}"));
+                if boatramp_core::route::route_specificity(&pa)
+                    == boatramp_core::route::route_specificity(&pb)
+                    && boatramp_core::route::route_patterns_overlap(&pa, &pb)
                 {
                     problems.push(format!(
                         "ambiguous consumers: {} ({ta}) and {} ({tb}) claim the same topics — \
@@ -447,6 +454,80 @@ mod tests {
     const ORDERS: &[u8] = include_bytes!("../../../boatramp-handlers/tests/fixtures/orders.wasm");
     const SQL_COUNTER: &[u8] =
         include_bytes!("../../../boatramp-handlers/tests/fixtures/sql-counter.wasm");
+    const EVENT_CONSUMER: &[u8] =
+        include_bytes!("../../../boatramp-handlers/tests/fixtures/event-consumer.wasm");
+
+    /// Entry points follow use (SPIKES.md (h)): the SDK defines every entry point's core
+    /// functions, but an HTTP-only component exposes ONLY the HTTP handler and a consumer-only
+    /// component ONLY the messaging handler — a toolchain change that re-exposed an undeclared entry
+    /// point fails here.
+    #[test]
+    fn components_expose_only_the_entry_points_they_declare() {
+        for http in [ORDERS, SQL_COUNTER] {
+            assert_eq!(
+                inspect(http).unwrap().exports,
+                BTreeSet::from(["wasi:http/incoming-handler".to_string()])
+            );
+        }
+        let consumer = inspect(EVENT_CONSUMER).unwrap();
+        assert_eq!(
+            consumer.exports,
+            BTreeSet::from(["boatramp:handlers/messaging-handler".to_string()])
+        );
+        let declared = consumer.declared();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(
+            declared[0].0.consumer.as_deref(),
+            Some(""),
+            "the topic-less consumer"
+        );
+        assert!(
+            consumer.completeness().ok(),
+            "{}",
+            consumer.completeness().message()
+        );
+    }
+
+    /// Two topic-less consumers, or two equally specific patterns that can claim one topic (a
+    /// `*` pattern included), fail the check.
+    #[test]
+    fn ambiguous_consumers_are_flagged() {
+        let with = |topics: &[&str]| {
+            let mut insp = inspect(EVENT_CONSUMER).unwrap();
+            let base = insp
+                .lines
+                .iter()
+                .find(|l| l.handler.is_some())
+                .cloned()
+                .unwrap();
+            for (i, t) in topics.iter().enumerate() {
+                let mut line = base.clone();
+                let mut h = line.handler.take().unwrap();
+                h.function = format!("app::c{i}");
+                h.consumer = Some((*t).to_string());
+                line.handler = Some(h);
+                insp.lines.push(line);
+                insp.registered.insert(format!("app::c{i}"));
+            }
+            insp.completeness().problems
+        };
+        assert!(with(&["orders/*"]).is_empty());
+        assert!(with(&[""]).iter().any(|p| p.contains("without a topic")));
+        assert!(
+            with(&["*", ":kind"])
+                .iter()
+                .any(|p| p.contains("ambiguous consumers"))
+        );
+        assert!(
+            with(&["orders/*", "orders/:id"])
+                .iter()
+                .any(|p| p.contains("ambiguous consumers"))
+        );
+        assert!(
+            with(&["orders/*", "orders/created"]).is_empty(),
+            "more specific wins"
+        );
+    }
 
     /// Replace every occurrence of `from` with `to` (same length) — a surgical mutation of a
     /// built component that keeps it decodable.
