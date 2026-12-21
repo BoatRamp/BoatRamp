@@ -923,6 +923,10 @@ pub struct RouteRow {
     /// A `#[consumer]`'s topic pattern (`""` = the topic-less one, which takes what no pattern
     /// claims); `None` for an HTTP handler.
     pub consumer: Option<String>,
+    /// A `#[session]` handler.
+    pub session: bool,
+    /// A `#[tcp_connection]` handler.
+    pub tcp: bool,
     /// `required` / `optional`.
     pub caller: String,
     pub authorize: Option<String>,
@@ -965,6 +969,8 @@ impl RoutesView {
                 route: h.route.clone(),
                 methods: h.methods.clone(),
                 consumer: h.consumer.clone(),
+                session: h.session,
+                tcp: h.tcp,
                 caller: h.caller.clone(),
                 authorize: line.authorize.clone(),
                 streaming: line.streaming,
@@ -1007,12 +1013,14 @@ impl RoutesView {
                 .map(|r| {
                     [
                         match (&r.consumer, &r.route) {
+                            _ if r.session => "(session)".to_string(),
+                            _ if r.tcp => "(tcp connection)".to_string(),
                             (Some(t), _) if t.is_empty() => "consume (any topic)".to_string(),
                             (Some(t), _) => format!("consume {t}"),
                             (None, Some(route)) => route.clone(),
                             (None, None) => "(every request)".to_string(),
                         },
-                        if r.consumer.is_some() {
+                        if r.consumer.is_some() || r.session || r.tcp {
                             "-".to_string()
                         } else {
                             inspect::method_list(&r.methods)

@@ -1,3 +1,6 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` WIT by hand with
+# wit-bindgen against an older WASI (0.2.x), so the gates keep proving that a non-SDK, older-WASI guest
+# still links and serves. Its boatramp-sdk twin is `examples/handlers/tcp-echo-sdk`; both run the same gates.
 # Example WebAssembly *inbound-TCP connection* guest (PLAN-handler-tcp-inbound): exports the boatramp
 # `tcp-connection-handler` (the host binds + listens + accepts and re-enters this export ONCE per
 # already-accepted connection, handing it the peer address + the connection's `wasi:io` byte streams)

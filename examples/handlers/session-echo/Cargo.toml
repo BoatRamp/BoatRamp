@@ -1,3 +1,6 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` WIT by hand with
+# wit-bindgen against an older WASI (0.2.x), so the gates keep proving that a non-SDK, older-WASI guest
+# still links and serves. Its boatramp-sdk twin is `examples/handlers/session-echo-sdk`; both run the same gates.
 # Example WebAssembly *session* guest: exports the boatramp `session-handler`
 # (the engine re-enters it once per inbound frame batch — mechanism B) and imports
 # the `session` host half (send/checkpoint/close). It echoes each inbound frame back

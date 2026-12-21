@@ -1100,14 +1100,20 @@ jobs:
           set -o pipefail
           # Drives router() → the session routes → the engine re-entering the compiled guest, and
           # asserts the whole contract against an in-memory control plane.
+          # The raw ABI fixture and its Rust-SDK twin (`session-echo-sdk`); the JS twin runs in
+          # ci.yml's `live gate (js-sdk-data-plane)`, which builds the JS component.
           cargo test -p boatramp-server --features session --test session_live \
-            -- --ignored --nocapture 2>&1 | tee session.log
+            -- --ignored --nocapture --skip js_sdk 2>&1 | tee session.log
           # A silent skip still prints `test result: ok`; gate on the success marker that prints
           # ONLY after every property held against the real guest (the anti-silent-skip rule).
           grep -qE 'test result: ok' session.log \
             || { echo "::error::session capability test did not pass" >&2; exit 1; }
-          grep -q 'SESSION CAPABILITY GATE OK' session.log \
-            || { echo "::error::session capability never reached the success marker (silent skip or broken duplex/resume?)" >&2; exit 1; }
+          grep -qE 'test result: ok\. 2 passed' session.log \
+            || { echo "::error::session capability gate did not run both the raw and the SDK guest" >&2; exit 1; }
+          for m in 'SESSION CAPABILITY GATE OK [raw]' 'SESSION CAPABILITY GATE OK [rust-sdk]'; do
+            grep -qF "$m" session.log \
+              || { echo "::error::session capability never reached the success marker: $m (silent skip or broken duplex/resume?)" >&2; exit 1; }
+          done
 
   # Tier J — the ACME DNS-01 `dns-persist-01` regression gate. Drives the REAL issuance path
   # (boatramp-acme `obtain_certificate` → `order.authorizations()` → `finalize_csr` → cert) against a

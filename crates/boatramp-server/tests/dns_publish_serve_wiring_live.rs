@@ -60,6 +60,9 @@ use tower::ServiceExt;
 /// A REAL compiled `wasi:http` guest that imports `boatramp:handlers/dns-publish` and, at `/publish`,
 /// upserts an in-zone A, an in-zone (apex) MX, an out-of-zone A, and an apex NS — reporting the host
 /// gate's outcome per op as `key=token`. Shared with the capability-level gate in `boatramp-handlers`.
+/// The same guest on the Rust SDK (`examples/handlers/dns-publish-writer-sdk`).
+const DNS_PUBLISH_WRITER_SDK: &[u8] =
+    include_bytes!("../../boatramp-handlers/tests/fixtures/dns-publish-writer-sdk.wasm");
 const DNS_PUBLISH_WRITER: &[u8] =
     include_bytes!("../../boatramp-handlers/tests/fixtures/dns-publish-writer.wasm");
 
@@ -91,16 +94,15 @@ impl DnsPublishProviderSource for ManualProviderSource {
 /// Build the live app: a real engine (posture `allow_guest_dns_publish` ON) + runtime serving a
 /// deployment whose `/publish` route is the `dns-publish-writer` component, GRANTED `dns-publish` with
 /// a `dns_publish_zones` own-name allowlist, on a handlers-enabled site that allows the import.
-async fn live_app() -> App {
+async fn live_app(component: &'static [u8]) -> App {
     let kv = Arc::new(MemoryKv::new());
     let dir = std::env::temp_dir().join(format!("br-dns-publish-wiring-{}", std::process::id()));
     let storage = Arc::new(FsStorage::new(dir));
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
-    let hash = sha256_hex(DNS_PUBLISH_WRITER);
+    let hash = sha256_hex(component);
     let stream: ByteStream =
-        futures::stream::once(async move { Ok(bytes::Bytes::from_static(DNS_PUBLISH_WRITER)) })
-            .boxed();
+        futures::stream::once(async move { Ok(bytes::Bytes::from_static(component)) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
 
     let mut files = BTreeMap::new();
@@ -108,7 +110,7 @@ async fn live_app() -> App {
         "dns/writer.wasm".to_string(),
         FileEntry {
             hash,
-            size: DNS_PUBLISH_WRITER.len() as u64,
+            size: component.len() as u64,
             content_type: None,
             variants: BTreeMap::new(),
         },
@@ -200,7 +202,21 @@ fn assert_op(report: &BTreeMap<String, String>, key: &str, token: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "capability gate: run via ci.yml live-gate-dns-publish-serve-wiring or with --ignored"]
 async fn dns_publish_serve_wiring_gate() {
-    let app = live_app().await;
+    serve_wiring_gate(DNS_PUBLISH_WRITER, "raw").await;
+}
+
+/// The SAME gate against the Rust-SDK build of the guest (PLAN-first-party-ergonomic-sdk P3).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "capability gate: run via ci.yml live-gate-dns-publish-serve-wiring or with --ignored"]
+async fn dns_publish_serve_wiring_gate_rust_sdk() {
+    serve_wiring_gate(DNS_PUBLISH_WRITER_SDK, "rust-sdk").await;
+}
+
+/// The gate's WIRED arm installs the PROCESS-GLOBAL provider source (once per process, like
+/// `boatramp serve`), so each run needs its own process: run the raw and the SDK twin with
+/// `--exact` one at a time (CI's `live-gate-dns-publish-serve-wiring` does).
+async fn serve_wiring_gate(component: &'static [u8], label: &str) {
+    let app = live_app(component).await;
     // The credential-free Manual writer + capture sink the `--dns-publish-provider manual` boot path
     // installs. Held here so the WIRED arm can read back exactly what reached the provider.
     let provider = Arc::new(ManualDnsProvider::new());
@@ -270,7 +286,7 @@ async fn dns_publish_serve_wiring_gate() {
     );
 
     println!(
-        "DNS-PUBLISH SERVE-WIRING OK: through the real router() serve pipeline, a guest's in-zone \
+        "DNS-PUBLISH SERVE-WIRING OK [{label}]: through the real router() serve pipeline, a guest's in-zone \
          A + apex MX were access-denied with NO provider source installed (the v0.51.0 inert shape), \
          then APPLIED + captured once the provider source was installed (the #25 serve-wiring fix); \
          out-of-zone / apex-NS refused in both arms"

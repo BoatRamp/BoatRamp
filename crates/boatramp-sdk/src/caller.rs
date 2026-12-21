@@ -164,6 +164,16 @@ impl Caller {
             .and_then(Value::as_str)
     }
 
+    /// The caller's tenant as a host-verified [`Tenant`](crate::tenancy::Tenant) — `None` when the
+    /// caller has no tenant, or when an in-guest [`Authenticator`] (not the host) verified it.
+    #[must_use]
+    pub fn verified_tenant(&self) -> Option<crate::tenancy::Tenant> {
+        if self.lane == Lane::Guest {
+            return None;
+        }
+        self.tenant().map(crate::tenancy::Tenant::verified)
+    }
+
     /// Any claim.
     #[must_use]
     pub fn claim(&self, name: &str) -> Option<&Value> {
@@ -786,5 +796,30 @@ mod tests {
         let spoof = Request::new("GET", "/").with_header(STREAM_PRINCIPAL_HEADER, r#"{"sub":"x"}"#);
         assert!(http_caller(&spoof).is_none());
         assert_eq!(stream_principal(&spoof).unwrap().sub(), Some("x"));
+    }
+}
+
+#[cfg(test)]
+mod verified_tenant_tests {
+    use super::*;
+
+    /// Only a host-verified lane yields a verified tenant; an in-guest authenticator's does not.
+    #[test]
+    fn only_host_lanes_verify_a_tenant() {
+        let claims = |t: &str| {
+            let mut m = Map::new();
+            m.insert("tenant".into(), Value::String(t.into()));
+            m
+        };
+        let t = Caller::new(claims("acme"), Lane::Http)
+            .verified_tenant()
+            .unwrap();
+        assert_eq!((t.id(), t.is_host_verified()), ("acme", true));
+        assert!(
+            Caller::new(claims("acme"), Lane::Guest)
+                .verified_tenant()
+                .is_none()
+        );
+        assert!(!crate::tenancy::Tenant::chosen_by_app("x").is_host_verified());
     }
 }

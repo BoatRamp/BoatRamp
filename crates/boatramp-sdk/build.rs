@@ -63,6 +63,8 @@ fn main() {
 const ENTRY_WORLDS: &[(&str, &str)] = &[
     ("http-entry", "entry-http.bin"),
     ("consumer-entry", "entry-consumer.bin"),
+    ("session-entry", "entry-session.bin"),
+    ("tcp-listener-entry", "entry-tcp.bin"),
 ];
 
 /// Encode each `boatramp:sdk/<kind>-entry` world as a `component-type` custom-section payload (the

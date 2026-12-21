@@ -195,3 +195,60 @@ impl StreamSink for WasiSink {
         }
     }
 }
+
+struct SdkSession;
+
+crate::raw::exports::boatramp::handlers::session_handler::__export_boatramp_handlers_session_handler_cabi!(
+    SdkSession with_types_in crate::raw::exports::boatramp::handlers::session_handler
+);
+
+impl crate::raw::exports::boatramp::handlers::session_handler::Guest for SdkSession {
+    fn handle(
+        input: crate::raw::boatramp::handlers::session_types::SessionInput,
+    ) -> Result<(), crate::raw::boatramp::handlers::session_types::SessionError> {
+        use crate::raw::boatramp::handlers::session_types::SessionError as W;
+        let input = crate::session::SessionInput::new(input.id, input.resumed, input.frames);
+        crate::session::dispatch(input).map_err(|e| match e {
+            // A session error the handler propagated keeps its case.
+            crate::Error::Session(s) => match s {
+                crate::session::SessionError::AccessDenied => W::AccessDenied,
+                crate::session::SessionError::FrameTooLarge => W::FrameTooLarge,
+                crate::session::SessionError::BufferFull => W::BufferFull,
+                crate::session::SessionError::Closed => W::Closed,
+                crate::session::SessionError::Other(m) => W::Other(m),
+            },
+            other => {
+                let detail = other.to_string();
+                crate::log::error(&format!("boatramp-sdk: session handler failed: {detail}"));
+                W::Other(detail)
+            }
+        })
+    }
+}
+
+struct SdkTcp;
+
+crate::raw::exports::boatramp::handlers::tcp_connection_handler::__export_boatramp_handlers_tcp_connection_handler_cabi!(
+    SdkTcp with_types_in crate::raw::exports::boatramp::handlers::tcp_connection_handler
+);
+
+impl crate::raw::exports::boatramp::handlers::tcp_connection_handler::Guest for SdkTcp {
+    fn handle(
+        peer: String,
+        input: crate::raw::wasi::io::streams::InputStream,
+        output: crate::raw::wasi::io::streams::OutputStream,
+    ) -> Result<(), crate::raw::boatramp::handlers::tcp_connection_types::ConnectionError> {
+        let conn = crate::tcp::TcpConnection::new(
+            peer,
+            crate::io::InputStream::from_raw(input),
+            crate::io::OutputStream::from_raw(output),
+        );
+        crate::tcp::dispatch(conn).map_err(|e| {
+            let message = e.to_string();
+            crate::log::error(&format!(
+                "boatramp-sdk: connection handler failed: {message}"
+            ));
+            crate::raw::boatramp::handlers::tcp_connection_types::ConnectionError { message }
+        })
+    }
+}

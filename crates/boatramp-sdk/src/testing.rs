@@ -65,3 +65,9 @@ pub fn call(req: Request) -> Response {
 pub fn deliver(topic: &str, data: impl Into<Vec<u8>>) -> crate::Result<()> {
     crate::messaging::dispatch(crate::messaging::Delivered::new(topic, data))
 }
+
+/// Re-enter the registered `#[session]` handler with `input`, as the host would (`Ok` commits;
+/// off-host the session calls inside it return their off-host errors).
+pub fn reenter(input: crate::session::SessionInput) -> crate::Result<()> {
+    crate::session::dispatch(input)
+}

@@ -1,0 +1,25 @@
+# The session-imap-bridge guest written on the boatramp SDK: greets, echoes `GOT:<frame>`, and on
+# `BRIDGE <host> <port>` promotes the listener connection to a persistent splice (`session::promote`).
+# The raw `examples/handlers/session-imap-bridge` stays as the ABI fixture; both run the same gate.
+# Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-session-imap-bridge-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

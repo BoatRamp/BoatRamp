@@ -257,7 +257,8 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdk-examples
         run: |
-          for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn; do
+          for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn \
+            session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter; do
             ( cd "examples/handlers/$ex" \
               && cargo build --locked --release --target wasm32-wasip2 \
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
@@ -552,10 +553,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::tcp-listener live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 5 passed' "$log" \
+          # 7 = the 5 gates + the Rust-SDK twins of the echo and session-listener gates (P3).
+          grep -qE 'test result: ok\. 7 passed' "$log" \
             || { echo "::error::tcp-listener live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'TCP-LISTENER LIVE OK' "$log" \
-            || { echo "::error::tcp-listener live gate never reached its marker: TCP-LISTENER LIVE OK" >&2; exit 1; }
+          for m in 'TCP-LISTENER LIVE OK [raw]' 'TCP-LISTENER LIVE OK [rust-sdk]' 'SESSION-LISTENER LIVE OK [raw]' 'SESSION-LISTENER LIVE OK [rust-sdk]'; do
+            grep -qF "$m" "$log" || { echo "::error::tcp-listener live gate never reached its marker: $m" >&2; exit 1; }
+          done
           grep -qF 'TCP-LISTENER-TLS LIVE OK' "$log" \
             || { echo "::error::tcp-listener live gate never reached its marker: TCP-LISTENER-TLS LIVE OK" >&2; exit 1; }
           grep -qF 'TCP-LISTENER-STARTTLS LIVE OK' "$log" \
@@ -642,9 +645,11 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::dns-publish live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::dns-publish live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'DNS-PUBLISH LIVE OK' "$log" \
+          grep -qF 'DNS-PUBLISH LIVE OK [rust-sdk]' "$log" \
+            || { echo "::error::dns-publish live gate never reached the Rust-SDK twin's marker" >&2; exit 1; }
+          grep -qF 'DNS-PUBLISH LIVE OK [raw]' "$log" \
             || { echo "::error::dns-publish live gate never reached its marker: DNS-PUBLISH LIVE OK" >&2; exit 1; }
           echo "dns-publish live gate: GREEN"
 
@@ -877,7 +882,7 @@ jobs:
           echo "::group::measurement (dns-publish-serve-wiring)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live -- --ignored --nocapture' \
+            'for t in dns_publish_serve_wiring_gate dns_publish_serve_wiring_gate_rust_sdk; do cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features dns-publish --test dns_publish_serve_wiring_live -- --ignored --nocapture --exact "$t" || exit 1; done' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -886,9 +891,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::dns-publish-serve-wiring live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          # Two processes (the wired arm installs a process-global provider source), one pass each.
+          [ "$(grep -cE 'test result: ok\. 1 passed' "$log")" -eq 2 ] \
             || { echo "::error::dns-publish-serve-wiring live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'DNS-PUBLISH SERVE-WIRING OK' "$log" \
+          grep -qF 'DNS-PUBLISH SERVE-WIRING OK [rust-sdk]' "$log" \
+            || { echo "::error::dns-publish-serve-wiring live gate never reached the Rust-SDK twin's marker" >&2; exit 1; }
+          grep -qF 'DNS-PUBLISH SERVE-WIRING OK [raw]' "$log" \
             || { echo "::error::dns-publish-serve-wiring live gate never reached its marker: DNS-PUBLISH SERVE-WIRING OK" >&2; exit 1; }
           echo "dns-publish-serve-wiring live gate: GREEN"
 

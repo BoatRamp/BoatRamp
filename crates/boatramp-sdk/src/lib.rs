@@ -24,22 +24,33 @@
 //!
 //! Modules: [`orm`] (typed query builder), [`sql`] (raw SQL), [`migrate`] (in-app migration
 //! steps), [`kv`], [`blob`], [`messaging`] (publish, [`macro@consumer`], stats), [`http`] (outbound,
-//! plus [`http::dynamic`]), [`email`], [`invoke`], [`graphql`], [`env`], [`id`], [`log`], the
-//! caller/policy layer ([`caller`]), and the foundations: [`manifest`] (the
+//! plus [`http::dynamic`]), [`email`], [`invoke`], [`graphql`], [`run`] (durable event streams),
+//! [`session`] ([`macro@session`]), [`tcp`] ([`macro@tcp_connection`], dialing, [`io`] streams),
+//! [`dns`] (resolve + [`dns::publish`]), [`secrets`] (per-tenant), [`sealed_state`], [`capability`],
+//! [`blob_upload`], [`admin`], [`egress`], [`tenancy`], [`target_context`], [`env`], [`id`],
+//! [`log`], [`secret`] (redacted, zeroed values), the caller/policy layer ([`caller`]), and the
+//! foundations: [`manifest`] (the
 //! `boatramp:function-manifest` format) and [`requires`] (deriving a component's `requires` from
 //! what it actually uses). [`raw`] (wasm32 only) is the generated bindings for the whole host
 //! surface — the escape hatch.
 //!
 //! **Entry points follow use too.** A component exposes `wasi:http/incoming-handler` only when it
-//! declares a `#[handler]`/`#[http]`, and `boatramp:handlers/messaging-handler` only when it
-//! declares a `#[consumer]` — never an entry point its code does not implement.
+//! declares a `#[handler]`/`#[http]`, `boatramp:handlers/messaging-handler` only for a
+//! `#[consumer]`, `boatramp:handlers/session-handler` only for a `#[session]`, and
+//! `boatramp:handlers/tcp-connection-handler` only for a `#[tcp_connection]` — never an entry point
+//! its code does not implement.
 //!
 //! The wasm-only half is gated on `cfg(target_arch = "wasm32")`; on a native target the crate
 //! builds (for unit tests and tooling) and host calls return [`Error::OffHost`].
 
+pub mod admin;
 pub mod blob;
+pub mod blob_upload;
 pub mod caller;
+pub mod capability;
 mod ctx;
+pub mod dns;
+pub mod egress;
 pub mod email;
 pub mod env;
 mod error;
@@ -47,6 +58,7 @@ pub mod graphql;
 pub mod http;
 pub mod id;
 pub mod invoke;
+pub mod io;
 pub mod kv;
 pub mod log;
 pub mod manifest;
@@ -57,7 +69,15 @@ mod redact;
 pub mod requires;
 mod router;
 pub mod row;
+pub mod run;
+pub mod sealed_state;
+pub mod secret;
+pub mod secrets;
+pub mod session;
 pub mod sql;
+pub mod target_context;
+pub mod tcp;
+pub mod tenancy;
 pub mod testing;
 pub mod value;
 mod web;
@@ -67,7 +87,9 @@ mod export;
 #[cfg(target_arch = "wasm32")]
 mod hostconv;
 
-pub use boatramp_sdk_macros::{FromRow, Table, consumer, handler, http, manifest};
+pub use boatramp_sdk_macros::{
+    FromRow, Table, consumer, handler, http, manifest, session, tcp_connection,
+};
 pub use caller::{Authenticator, Caller, Criterion, Decision, DefaultPolicy, IssuerTrust, Policy};
 pub use ctx::Ctx;
 pub use error::{Error, Result, SqlError};
@@ -164,6 +186,33 @@ pub mod __private {
     /// The encoded `boatramp:sdk/http-entry` world (`component-type` metadata): `#[handler]` /
     /// `#[http]` embed it in the guest crate so the component exposes `wasi:http/incoming-handler`.
     pub const ENTRY_HTTP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entry-http.bin"));
+
+    /// The encoded `boatramp:sdk/session-entry` world: `#[session]` embeds it so the component
+    /// exposes `boatramp:handlers/session-handler`.
+    pub const ENTRY_SESSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entry-session.bin"));
+
+    /// The encoded `boatramp:sdk/tcp-listener-entry` world: `#[tcp_connection]` embeds it so the
+    /// component exposes `boatramp:handlers/tcp-connection-handler`.
+    pub const ENTRY_TCP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entry-tcp.bin"));
+
+    /// The one constructor of a [`SessionDef`](crate::session::SessionDef) — for `#[session]` only.
+    #[must_use]
+    pub const fn session_def(
+        name: &'static str,
+        entry: crate::session::SessionFn,
+    ) -> crate::session::SessionDef {
+        crate::session::SessionDef::new(name, entry)
+    }
+
+    /// The one constructor of a [`TcpConnectionDef`](crate::tcp::TcpConnectionDef) — for
+    /// `#[tcp_connection]` only.
+    #[must_use]
+    pub const fn tcp_def(
+        name: &'static str,
+        entry: crate::tcp::TcpConnectionFn,
+    ) -> crate::tcp::TcpConnectionDef {
+        crate::tcp::TcpConnectionDef::new(name, entry)
+    }
 
     /// The encoded `boatramp:sdk/consumer-entry` world: `#[consumer]` embeds it so the component
     /// exposes `boatramp:handlers/messaging-handler`.

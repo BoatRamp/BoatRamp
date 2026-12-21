@@ -1,3 +1,6 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` WIT by hand with
+# wit-bindgen against an older WASI (0.2.x), so the gates keep proving that a non-SDK, older-WASI guest
+# still links and serves. Its boatramp-sdk twin is `examples/handlers/session-imap-bridge-sdk`; both run the same gates.
 # Example WebAssembly *session* guest (mailroom cap-req #22 — session→connection escalation): a
 # transparent imap-proxy-style bridge. It greets the client (server-speaks-first), and on a `BRIDGE
 # <host> <port>` command it calls `session::promote-connection` to escalate the connection into a

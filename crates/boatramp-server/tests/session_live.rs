@@ -47,6 +47,12 @@ use tower::ServiceExt;
 
 const SESSION_ECHO: &[u8] =
     include_bytes!("../../boatramp-handlers/tests/fixtures/session-echo.wasm");
+/// The same guest written on the Rust SDK (`examples/handlers/session-echo-sdk`, `#[session]`).
+const SESSION_ECHO_SDK: &[u8] =
+    include_bytes!("../../boatramp-handlers/tests/fixtures/session-echo-sdk.wasm");
+
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
 
 const SITE: &str = "agentsite";
 const ROUTE: &str = "/agent";
@@ -55,16 +61,16 @@ type App = axum::Router;
 
 /// Build the live app: a real engine + runtime serving a deployment whose `/agent` route is a
 /// session backed by the compiled `session-echo` component, on a handlers-enabled site.
-async fn live_app() -> (App, Arc<MemoryKv>) {
+async fn live_app(component: &[u8], label: &str) -> (App, Arc<MemoryKv>) {
     let kv = Arc::new(MemoryKv::new());
     // A unique temp dir per run so parallel/local runs don't collide on blobs.
-    let dir = std::env::temp_dir().join(format!("br-session-live-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("br-session-live-{label}-{}", std::process::id()));
     let storage = Arc::new(FsStorage::new(dir));
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
-    let hash = sha256_hex(SESSION_ECHO);
-    let stream: ByteStream =
-        futures::stream::once(async move { Ok(bytes::Bytes::from_static(SESSION_ECHO)) }).boxed();
+    let hash = sha256_hex(component);
+    let owned = bytes::Bytes::copy_from_slice(component);
+    let stream: ByteStream = futures::stream::once(async move { Ok(owned) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
 
     let mut files = BTreeMap::new();
@@ -72,7 +78,7 @@ async fn live_app() -> (App, Arc<MemoryKv>) {
         "session/echo.wasm".to_string(),
         FileEntry {
             hash,
-            size: SESSION_ECHO.len() as u64,
+            size: component.len() as u64,
             content_type: None,
             variants: BTreeMap::new(),
         },
@@ -177,7 +183,28 @@ async fn record(kv: &MemoryKv, id: &str) -> Option<serde_json::Value> {
 #[tokio::test]
 #[ignore = "capability gate: run via capability.yml or with --ignored"]
 async fn session_capability_duplex_resume_dedup_and_close() {
-    let (app, kv) = live_app().await;
+    session_gate(SESSION_ECHO, "raw").await;
+}
+
+/// The SAME gate against the Rust SDK build of the guest (PLAN-first-party-ergonomic-sdk P3).
+#[tokio::test]
+#[ignore = "capability gate: run via capability.yml or with --ignored"]
+async fn session_capability_duplex_resume_dedup_and_close_rust_sdk() {
+    session_gate(SESSION_ECHO_SDK, "rust-sdk").await;
+}
+
+/// The SAME gate against the JavaScript build (`examples/handlers/session-echo-js`, `session(...)` on
+/// `@boatramp/sdk`; BOATRAMP_JS_SDK_FIXTURES — CI's `live gate (js-sdk-data-plane)`).
+#[tokio::test]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+async fn session_capability_duplex_resume_dedup_and_close_js_sdk() {
+    let component = js_fixture::js_sdk_fixture("session-echo-js");
+    session_gate(&component, "js-sdk").await;
+}
+
+/// Duplex send/recv, checkpoint-resume, cursor-resume, dedup and close for `component`.
+async fn session_gate(component: &[u8], label: &str) {
+    let (app, kv) = live_app(component, label).await;
     let base = format!("/_sites/{SITE}{ROUTE}");
 
     // ---- 1. Duplex: POST re-enters the guest, which echoes an outbound frame ----
@@ -289,7 +316,7 @@ async fn session_capability_duplex_resume_dedup_and_close() {
     // The single success marker the capability job greps for — printed ONLY after every
     // assertion above passed against the real compiled guest + serving pipeline.
     println!(
-        "SESSION CAPABILITY GATE OK: duplex send/recv, checkpoint-resume, cursor-resume, \
+        "SESSION CAPABILITY GATE OK [{label}]: duplex send/recv, checkpoint-resume, cursor-resume, \
          idempotent redelivery, guest close, and id hardening all held end to end."
     );
 }

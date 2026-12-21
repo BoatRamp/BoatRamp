@@ -1,3 +1,6 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` WIT by hand with
+# wit-bindgen against an older WASI (0.2.x), so the gates keep proving that a non-SDK, older-WASI guest
+# still links and serves. Its boatramp-sdk twin is `examples/handlers/dns-publish-writer-sdk`; both run the same gates.
 # Example WebAssembly handler guest: a wasi:http handler that WRITES DNS records
 # through the boatramp `dns-publish` capability (cap-req #24 WS3), returning a
 # line-per-op outcome report. Exercises the engine's dns-publish host binding end

@@ -4,6 +4,7 @@
 //!
 //! - [`macro@handler`] / [`macro@http`] — declare HTTP handlers (they register themselves);
 //! - [`macro@consumer`] — declare a messaging consumer (it registers itself);
+//! - [`macro@session`] / [`macro@tcp_connection`] — declare the component's session / TCP handler;
 //! - [`derive@Table`] / [`derive@FromRow`] — the typed query layer;
 //! - [`manifest!`] — embed one raw `boatramp:function-manifest` line.
 
@@ -489,6 +490,8 @@ fn entry_world(kind: &str, ident: &Ident) -> TokenStream2 {
     );
     let konst = match kind {
         "consumer" => format_ident!("ENTRY_CONSUMER"),
+        "session" => format_ident!("ENTRY_SESSION"),
+        "tcp" => format_ident!("ENTRY_TCP"),
         _ => format_ident!("ENTRY_HTTP"),
     };
     quote! {
@@ -760,6 +763,165 @@ pub fn consumer(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
     let func = parse_macro_input!(item as ItemFn);
     expand_consumer(topic, func)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+// ---- #[session] / #[tcp_connection] -----------------------------------------------------------
+
+/// One single-instance entry kind (a component has at most one handler of the kind).
+struct Singleton {
+    /// The entry-world kind (`session`, `tcp`).
+    kind: &'static str,
+    /// The attribute's name, for messages.
+    attr: &'static str,
+    /// The `HandlerInfo` flag the manifest line carries.
+    flag: &'static str,
+    /// The argument type, as written in the signature message.
+    arg: &'static str,
+    /// The SDK type path the entry takes.
+    ty: TokenStream2,
+    /// The `__private` constructor.
+    ctor: TokenStream2,
+}
+
+fn expand_singleton(k: &Singleton, attr: TokenStream, func: ItemFn) -> syn::Result<TokenStream2> {
+    if !attr.is_empty() {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            format!("#[{}] takes no arguments", k.attr),
+        ));
+    }
+    let sig = &func.sig;
+    if sig.asyncness.is_some() {
+        return Err(syn::Error::new_spanned(
+            sig.asyncness,
+            format!(
+                "#[{}] handlers are synchronous (`fn`, not `async fn`)",
+                k.attr
+            ),
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            format!("a #[{}] handler cannot be generic", k.attr),
+        ));
+    }
+    if sig.inputs.len() != 1 || sig.inputs.iter().any(|a| matches!(a, FnArg::Receiver(_))) {
+        return Err(syn::Error::new_spanned(
+            &sig.inputs,
+            format!(
+                "a #[{}] handler is `fn(x: {}) -> Result<()>`",
+                k.attr, k.arg
+            ),
+        ));
+    }
+    let ident = &sig.ident;
+    let site = ident.span().unwrap();
+    let file = site.file();
+    let line = u32::try_from(site.line()).unwrap_or(0);
+    let fn_name = ident.to_string();
+    let qualified = format!("{MODULE}::{fn_name}");
+    let mut info = serde_json::Map::new();
+    info.insert("fn".into(), qualified.clone().into());
+    info.insert("file".into(), file.clone().into());
+    info.insert("line".into(), line.into());
+    info.insert(k.flag.into(), true.into());
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), qualified.into());
+    obj.insert("handler".into(), serde_json::Value::Object(info));
+    let mut line_json = serde_json::Value::Object(obj).to_string();
+    line_json.push('\n');
+    let manifest_concat = concat_with_module(&line_json);
+    let marker_concat = concat_with_module(&format!("{HANDLER_MARKER}{MODULE}::{fn_name}\0"));
+    let name_concat = concat_with_module(&format!("{MODULE}::{fn_name}"));
+    let entry_ident = format_ident!("__boatramp_{}_entry_{}", k.kind, ident);
+    let marker_ident = format_ident!(
+        "__BOATRAMP_{}_MARKER_{}",
+        k.kind.to_ascii_uppercase(),
+        ident
+    );
+    let entry_world = entry_world(k.kind, ident);
+    let ty = &k.ty;
+    let ctor = &k.ctor;
+    Ok(quote! {
+        #func
+
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        static #marker_ident: &str = #marker_concat;
+
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        fn #entry_ident(x: #ty) -> ::boatramp_sdk::Result<()> {
+            ::boatramp_sdk::__private::mark_handler(#marker_ident);
+            ::core::result::Result::map_err(#ident(x), ::core::convert::Into::into)
+        }
+
+        #entry_world
+
+        ::boatramp_sdk::__private::inventory::submit! {
+            #ctor(#name_concat, #entry_ident)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            const __LINE: &str = #manifest_concat;
+            #[unsafe(link_section = #SECTION)]
+            #[used]
+            static __BOATRAMP_ENTRY_MANIFEST: [u8; __LINE.len()] =
+                ::boatramp_sdk::__private::bytes::<{ __LINE.len() }>(__LINE);
+        };
+    })
+}
+
+/// Declare the component's session handler: the host re-enters it with each batch of inbound
+/// frames of a duplex session (`fn(input: SessionInput) -> Result<()>`; `Ok` commits the
+/// re-entry's sends + checkpoint, `Err` redelivers the batch). It registers itself; a component has
+/// at most one, and declaring it exposes the `boatramp:handlers/session-handler` entry point.
+///
+/// ```ignore
+/// #[boatramp_sdk::session]
+/// fn echo(input: SessionInput) -> Result<()> { … }
+/// ```
+#[proc_macro_attribute]
+pub fn session(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let func = parse_macro_input!(item as ItemFn);
+    let k = Singleton {
+        kind: "session",
+        attr: "session",
+        flag: "session",
+        arg: "SessionInput",
+        ty: quote!(::boatramp_sdk::session::SessionInput),
+        ctor: quote!(::boatramp_sdk::__private::session_def),
+    };
+    expand_singleton(&k, attr, func)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Declare the component's TCP connection handler: the host calls it once per connection accepted
+/// on an operator-declared listener (`fn(conn: TcpConnection) -> Result<()>`). It registers itself;
+/// a component has at most one, and declaring it exposes the
+/// `boatramp:handlers/tcp-connection-handler` entry point.
+///
+/// ```ignore
+/// #[boatramp_sdk::tcp_connection]
+/// fn echo(mut conn: TcpConnection) -> Result<()> { … }
+/// ```
+#[proc_macro_attribute]
+pub fn tcp_connection(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let func = parse_macro_input!(item as ItemFn);
+    let k = Singleton {
+        kind: "tcp",
+        attr: "tcp_connection",
+        flag: "tcp",
+        arg: "TcpConnection",
+        ty: quote!(::boatramp_sdk::tcp::TcpConnection),
+        ctor: quote!(::boatramp_sdk::__private::tcp_def),
+    };
+    expand_singleton(&k, attr, func)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -86,6 +86,12 @@ pub struct HandlerInfo {
     /// handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<String>,
+    /// A `#[session]` handler (the session-handler entry point).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
+    /// A `#[tcp_connection]` handler (the tcp-connection-handler entry point).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp: bool,
 }
 
 /// What fires a manifest entry. Serialized as `{"on": "<kind>", ...}`.

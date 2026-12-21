@@ -1,0 +1,25 @@
+# A durable-run emitter AND attacher on the boatramp SDK (`run`): `POST /runs` creates a run and emits
+# progress + a result; `GET /runs/:id` attaches and returns the events (resuming after `?after=`); `POST
+# /runs/:id/cancel` cancels. The run-streaming gate (boatramp-server run_sdk_live) serves it with the run
+# posture enabled. Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-run-emitter"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

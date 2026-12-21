@@ -191,11 +191,25 @@ impl Inspection {
             .cloned()
             .collect();
         let http = declared.values().filter(|h| h.http).count();
-        let routed = declared
-            .values()
-            .filter(|h| !h.http && h.consumer.is_none())
-            .count();
         let mut problems = Vec::new();
+        let is_route = |h: &&&HandlerInfo| !h.http && h.consumer.is_none() && !h.session && !h.tcp;
+        let routed = declared.values().filter(is_route).count();
+        for (what, n) in [
+            (
+                "#[session]",
+                declared.values().filter(|h| h.session).count(),
+            ),
+            (
+                "#[tcp_connection]",
+                declared.values().filter(|h| h.tcp).count(),
+            ),
+        ] {
+            if n > 1 {
+                problems.push(format!(
+                    "{n} {what} handlers: a component has at most one (which would serve is undecidable)"
+                ));
+            }
+        }
         if http > 1 {
             problems.push(format!(
                 "{http} #[http] handlers: a single-function component has exactly one"
@@ -211,11 +225,7 @@ impl Inspection {
         // Two equally specific routes that can both answer one request (some path matches both,
         // and their methods overlap): which one serves it is decided by nothing the author wrote —
         // the SDK routers refuse it at runtime (`500`), so the build refuses it first.
-        let routes: Vec<&HandlerInfo> = declared
-            .values()
-            .filter(|h| !h.http && h.consumer.is_none())
-            .copied()
-            .collect();
+        let routes: Vec<&HandlerInfo> = declared.values().filter(is_route).copied().collect();
         for (i, a) in routes.iter().enumerate() {
             for b in &routes[i + 1..] {
                 let (Some(ra), Some(rb)) = (&a.route, &b.route) else {
@@ -456,6 +466,12 @@ mod tests {
         include_bytes!("../../../boatramp-handlers/tests/fixtures/sql-counter.wasm");
     const EVENT_CONSUMER: &[u8] =
         include_bytes!("../../../boatramp-handlers/tests/fixtures/event-consumer.wasm");
+    const SESSION_ECHO_SDK: &[u8] =
+        include_bytes!("../../../boatramp-handlers/tests/fixtures/session-echo-sdk.wasm");
+    const TCP_ECHO_SDK: &[u8] =
+        include_bytes!("../../../boatramp-handlers/tests/fixtures/tcp-echo-sdk.wasm");
+    const RUN_EMITTER: &[u8] =
+        include_bytes!("../../../boatramp-handlers/tests/fixtures/run-emitter.wasm");
 
     /// Entry points follow use (SPIKES.md (h)): the SDK defines every entry point's core
     /// functions, but an HTTP-only component exposes ONLY the HTTP handler and a consumer-only

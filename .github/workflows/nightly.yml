@@ -46,7 +46,10 @@ jobs:
           set -eo pipefail
           cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server \
             --features tcp-listener,session,tcp-egress --test tcp_listener_live -- --ignored --nocapture 2>&1 | tee promote-live.log
-          grep -qE 'test result: ok\. 1 passed' promote-live.log \
+          # 2 = the raw ABI guest + its Rust-SDK twin (`session-imap-bridge-sdk`, P3).
+          grep -qE 'test result: ok\. 2 passed' promote-live.log \
             || { echo "::error::promote-splice live gate did not run (silent skip or a failure)" >&2; exit 1; }
+          grep -qF 'SESSION PROMOTE LIVE OK [rust-sdk]' promote-live.log \
+            || { echo "::error::the Rust-SDK promote twin never reached its marker" >&2; exit 1; }
           grep -q 'SESSION PROMOTE LIVE OK' promote-live.log \
             || { echo "::error::session promote live gate never reached its marker (cap-req 22: the session->connection escalation / persistent duplex splice regressed)" >&2; exit 1; }

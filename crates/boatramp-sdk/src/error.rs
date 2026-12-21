@@ -102,6 +102,32 @@ pub enum Error {
     Invoke(crate::invoke::InvokeError),
     /// A `graphql` run was refused.
     Graphql(crate::graphql::GraphqlError),
+    /// A `session` call failed.
+    Session(crate::session::SessionError),
+    /// A `session::promote` was refused.
+    Promote(crate::session::PromoteError),
+    /// A `tcp` dial or TLS upgrade failed.
+    Tcp(crate::tcp::EgressError),
+    /// A `run` call failed.
+    Run(crate::run::RunError),
+    /// A `dns` lookup failed.
+    Resolve(crate::dns::ResolveError),
+    /// A `dns::publish` write was refused.
+    Publish(crate::dns::publish::PublishError),
+    /// A `secrets` call was refused.
+    Secret(crate::secrets::SecretError),
+    /// A `sealed_state::mint` was refused.
+    SealedState(crate::sealed_state::StateError),
+    /// A `tenancy::present_token` was refused.
+    Tenancy(crate::tenancy::TenancyError),
+    /// A `capability::mint` was refused.
+    Capability(crate::capability::CapabilityError),
+    /// A `blob_upload::mint` was refused.
+    Upload(crate::blob_upload::UploadError),
+    /// An `admin` call was refused.
+    Admin(crate::admin::AdminError),
+    /// An `egress::set` was refused.
+    EgressRegister(crate::egress::RegisterError),
 }
 
 impl Error {
@@ -162,6 +188,19 @@ impl std::fmt::Display for Error {
             Self::Email(e) => write!(f, "email: {e}"),
             Self::Invoke(e) => write!(f, "invoke: {e}"),
             Self::Graphql(e) => write!(f, "graphql: {e}"),
+            Self::Session(e) => write!(f, "session: {e}"),
+            Self::Promote(e) => write!(f, "promote: {e}"),
+            Self::Tcp(e) => write!(f, "tcp: {e}"),
+            Self::Run(e) => write!(f, "run: {e}"),
+            Self::Resolve(e) => write!(f, "resolve: {e}"),
+            Self::Publish(e) => write!(f, "publish: {e}"),
+            Self::Secret(e) => write!(f, "secret: {e}"),
+            Self::SealedState(e) => write!(f, "sealedstate: {e}"),
+            Self::Tenancy(e) => write!(f, "tenancy: {e}"),
+            Self::Capability(e) => write!(f, "capability: {e}"),
+            Self::Upload(e) => write!(f, "upload: {e}"),
+            Self::Admin(e) => write!(f, "admin: {e}"),
+            Self::EgressRegister(e) => write!(f, "egressregister: {e}"),
         }
     }
 }

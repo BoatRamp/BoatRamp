@@ -168,7 +168,8 @@ build-fixtures:
       cp "$out" "$2/$1.wasm"
       echo "   -> $2/$1.wasm"
     }
-    for name in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller; do
+    for name in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller \
+      session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter; do
       sdk_build "$name" "$dest"
     done
     # The compose edge/plugin components the `boatramp compose` test loads.

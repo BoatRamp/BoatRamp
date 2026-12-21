@@ -1,0 +1,25 @@
+# The dns-publish-writer guest written on the boatramp SDK (`dns::publish`): attempts in-zone, out-of-zone
+# and apex-NS writes and reports each outcome. The raw `examples/handlers/dns-publish-writer` stays as
+# the ABI fixture; both run the same gates (dns_publish_live, dns_publish_serve_wiring_live). Built with
+# `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-dns-publish-writer-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

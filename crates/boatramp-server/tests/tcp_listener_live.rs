@@ -65,6 +65,17 @@ const SESSION_GREET: &[u8] =
 /// refused promote it replies `REFUSED` and stays in the session model. See
 /// `examples/handlers/session-imap-bridge`.
 #[cfg(all(feature = "session", feature = "tcp-egress"))]
+/// The Rust-SDK twins of the guests above (PLAN-first-party-ergonomic-sdk P3): the same gates run
+/// against them unchanged (`tcp-echo-sdk`, `session-echo-sdk`, `session-imap-bridge-sdk`).
+const TCP_ECHO_SDK: &[u8] =
+    include_bytes!("../../boatramp-handlers/tests/fixtures/tcp-echo-sdk.wasm");
+#[cfg(feature = "session")]
+const SESSION_ECHO_SDK: &[u8] =
+    include_bytes!("../../boatramp-handlers/tests/fixtures/session-echo-sdk.wasm");
+#[cfg(all(feature = "session", feature = "tcp-egress"))]
+const SESSION_IMAP_BRIDGE_SDK: &[u8] =
+    include_bytes!("../../boatramp-handlers/tests/fixtures/session-imap-bridge-sdk.wasm");
+
 const SESSION_IMAP_BRIDGE: &[u8] =
     include_bytes!("../../boatramp-handlers/tests/fixtures/session-imap-bridge.wasm");
 
@@ -195,9 +206,23 @@ async fn await_dispatch(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_listener_live_echo_idle_spin_peerdrop() {
+    tcp_listener_live_echo_idle_spin_peerdrop_gate(TCP_ECHO, 0, "raw").await;
+}
+
+/// The SAME gate against the Rust-SDK build of the guest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_listener_live_echo_idle_spin_peerdrop_rust_sdk() {
+    tcp_listener_live_echo_idle_spin_peerdrop_gate(TCP_ECHO_SDK, 1000, "rust-sdk").await;
+}
+
+async fn tcp_listener_live_echo_idle_spin_peerdrop_gate(
+    echo: &'static [u8],
+    off: u32,
+    label: &str,
+) {
     // ---- a. ECHO round-trip ----------------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 1).await;
+        let (runtime, deploy) = live_runtime(echo, 1 + off).await;
         let (handle, addr) = bind_and_serve(
             runtime,
             deploy,
@@ -223,7 +248,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop() {
 
     // ---- b. IDLE-timeout teardown ----------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 2).await;
+        let (runtime, deploy) = live_runtime(echo, 2 + off).await;
         // Short idle (500ms); long max so idle is unambiguously the cause.
         let (handle, addr) = bind_and_serve(
             runtime,
@@ -255,7 +280,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop() {
 
     // ---- c. MAX-DURATION teardown of the SPIN guest (THE HIGH-FIX PROOF) --------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_SPIN, 3).await;
+        let (runtime, deploy) = live_runtime(TCP_SPIN, 3 + off).await;
         // Long idle (won't fire); short max-duration (1s). The spin guest never yields on its own —
         // only the conn-lane epoch-yield lets the watchdog preempt it at ~max_conn_duration.
         let (handle, addr) = bind_and_serve(
@@ -283,7 +308,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop() {
 
     // ---- d. PEER-DROP mid-stream -----------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 4).await;
+        let (runtime, deploy) = live_runtime(echo, 4 + off).await;
         let (handle, addr) = bind_and_serve(
             runtime,
             deploy,
@@ -318,7 +343,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop() {
     // The single success marker the CI gate greps for — printed ONLY after all four scenarios held
     // against the real compiled guests + the real dispatch path.
     println!(
-        "TCP-LISTENER LIVE OK: echo round-trip, idle teardown, spin max-duration preemption (HIGH \
+        "TCP-LISTENER LIVE OK [{label}]: echo round-trip, idle teardown, spin max-duration preemption (HIGH \
          proof), and peer-drop cleanup all held end to end over real loopback sockets."
     );
 }
@@ -791,6 +816,28 @@ async fn bind_and_serve_session(
 #[cfg(feature = "session")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_listener_live_reentry_checkpoint_and_instance_release() {
+    session_listener_live_reentry_checkpoint_and_instance_release_gate(SESSION_ECHO, 0, "raw")
+        .await;
+}
+
+/// The SAME gate against the Rust-SDK build of the guest.
+#[cfg(feature = "session")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_listener_live_reentry_checkpoint_and_instance_release_rust_sdk() {
+    session_listener_live_reentry_checkpoint_and_instance_release_gate(
+        SESSION_ECHO_SDK,
+        1000,
+        "rust-sdk",
+    )
+    .await;
+}
+
+#[cfg(feature = "session")]
+async fn session_listener_live_reentry_checkpoint_and_instance_release_gate(
+    component: &'static [u8],
+    off: u32,
+    label: &str,
+) {
     async fn read_exact_timed(client: &mut TcpStream, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut buf))
@@ -800,7 +847,7 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release() {
         buf
     }
 
-    let (runtime, deploy) = live_runtime(SESSION_ECHO, 40).await;
+    let (runtime, deploy) = live_runtime(component, 40 + off).await;
     let base_insts = runtime
         .instance_stats()
         .expect("engine present")
@@ -862,7 +909,7 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release() {
     // closed — the guest never runs, so an inbound frame is NOT echoed (belt-and-suspenders behind the
     // bind-site posture gate, matching the connection path).
     {
-        let (runtime_off, deploy_off) = live_runtime_with_posture(SESSION_ECHO, 41, false).await;
+        let (runtime_off, deploy_off) = live_runtime_with_posture(component, 41 + off, false).await;
         let base_off = runtime_off
             .instance_stats()
             .expect("engine present")
@@ -903,7 +950,7 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release() {
     }
 
     println!(
-        "SESSION-LISTENER LIVE OK: re-entry + checkpoint-resume across the instance drop, two frames \
+        "SESSION-LISTENER LIVE OK [{label}]: re-entry + checkpoint-resume across the instance drop, two frames \
          drove two instantiations (no pinned instance), survived an idle gap, clean EOF teardown, \
          and posture-OFF refuses the re-entry (guest never instantiated)."
     );
@@ -1182,6 +1229,33 @@ async fn spawn_one_shot_upstream() -> (
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "promote-splice e2e: a full wasm-guest session->connection gate, timing-fragile under per-push CI load (the second-promote block's upstream dial exceeds budget on a slow runner — flaked 2026-10-30/31). MOVED OFF the per-push merge gate 2026-10-31 (owner decision): runs in the scheduled Nightly `promote-live-gate` job (pre-cut precondition) via `--ignored`, and on lighthouse (unloaded, reliable). NOT in the per-push live-gate-tcp-listener job, NOT in the release preflight (so it can't flake the cut)."]
 async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
+    session_listener_live_promote_splice_fail_closed_and_lane_isolation_gate(
+        SESSION_IMAP_BRIDGE,
+        0,
+        "raw",
+    )
+    .await;
+}
+
+/// The SAME gate against the Rust-SDK build of the guest.
+#[cfg(all(feature = "session", feature = "tcp-egress"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "promote-splice e2e: a full wasm-guest session->connection gate, timing-fragile under per-push CI load (the second-promote block's upstream dial exceeds budget on a slow runner — flaked 2026-10-30/31). MOVED OFF the per-push merge gate 2026-10-31 (owner decision): runs in the scheduled Nightly `promote-live-gate` job (pre-cut precondition) via `--ignored`, and on lighthouse (unloaded, reliable). NOT in the per-push live-gate-tcp-listener job, NOT in the release preflight (so it can't flake the cut)."]
+async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation_rust_sdk() {
+    session_listener_live_promote_splice_fail_closed_and_lane_isolation_gate(
+        SESSION_IMAP_BRIDGE_SDK,
+        1000,
+        "rust-sdk",
+    )
+    .await;
+}
+
+#[cfg(all(feature = "session", feature = "tcp-egress"))]
+async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation_gate(
+    component: &'static [u8],
+    off: u32,
+    label: &str,
+) {
     const GREETING: &[u8] = b"* OK session-imap-bridge ready\r\n";
     const PREAMBLE: &[u8] = b"PREAMBLE\r\n";
 
@@ -1211,7 +1285,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
 
     // ---- 1. DUPLEX + PERSISTENCE + CLOSE TEARDOWN ------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime_egress(SESSION_IMAP_BRIDGE, 60, 4).await;
+        let (runtime, deploy) = live_runtime_egress(component, 60 + off, 4).await;
         let (up_rx, up_addr) = spawn_one_shot_upstream().await;
         let (handle, addr) = bind_and_serve_session_egress(
             runtime.clone(),
@@ -1311,7 +1385,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
 
     // ---- 2. MAX-DURATION TEARDOWN of a live splice -----------------------------------------------
     {
-        let (runtime, deploy) = live_runtime_egress(SESSION_IMAP_BRIDGE, 61, 4).await;
+        let (runtime, deploy) = live_runtime_egress(component, 61 + off, 4).await;
         let (up_rx, up_addr) = spawn_one_shot_upstream().await;
         let (handle, addr) = bind_and_serve_session_egress(
             runtime,
@@ -1364,7 +1438,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
     // 3a — allowlist refusal WITH the egress grant present: `wasi:sockets` granted, but the (reachable)
     // target is NOT in the allowlist ⇒ RefusedByGate ⇒ `not-authorized`, and NO bytes reach it.
     {
-        let (runtime, deploy) = live_runtime_egress(SESSION_IMAP_BRIDGE, 62, 4).await;
+        let (runtime, deploy) = live_runtime_egress(component, 62 + off, 4).await;
         let (fb_got, fb_addr) = spawn_byte_detector_upstream().await;
         let (handle, addr) = bind_and_serve_session_egress(
             runtime,
@@ -1415,7 +1489,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
     // allowlist ⇒ RefusedByGate ⇒ `not-authorized`, and NO bytes reach the upstream. Proves promote
     // requires the egress GRANT, not merely the `session` grant + a populated allowlist.
     {
-        let (runtime, deploy) = live_runtime_egress(SESSION_IMAP_BRIDGE, 64, 4).await;
+        let (runtime, deploy) = live_runtime_egress(component, 64 + off, 4).await;
         let (fb_got, fb_addr) = spawn_byte_detector_upstream().await;
         let (handle, addr) = bind_and_serve_session_egress(
             runtime,
@@ -1463,7 +1537,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
     {
         // Session-socket re-entry pool = 1. If a promoted splice wrongly held a re-entry permit, a
         // SECOND connection's re-entry would block until the splice ended. It must not.
-        let (runtime, deploy) = live_runtime_egress(SESSION_IMAP_BRIDGE, 63, 1).await;
+        let (runtime, deploy) = live_runtime_egress(component, 63 + off, 1).await;
         let (up_rx, up_addr) = spawn_one_shot_upstream().await;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1543,7 +1617,7 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation() {
     }
 
     println!(
-        "SESSION PROMOTE LIVE OK: promote-connection escalated a session connection to a persistent \
+        "SESSION PROMOTE LIVE OK [{label}]: promote-connection escalated a session connection to a persistent \
          duplex splice (preamble written to the gate-authorized upstream, bidirectional relay across \
          20 exchanges with ZERO further re-entry), tore down on client close + on max_conn_duration, \
          and FAIL-CLOSED as a TRUE guard — a refused promote (un-allowlisted upstream, AND a listener \

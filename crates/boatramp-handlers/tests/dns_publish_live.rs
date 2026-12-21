@@ -55,6 +55,8 @@ const ZONE_ROOT: &str = "app.example.com";
 type ReqBody = http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>;
 
 const DNS_PUBLISH_WRITER: &[u8] = include_bytes!("fixtures/dns-publish-writer.wasm");
+/// The same guest on the Rust SDK (`examples/handlers/dns-publish-writer-sdk`, `dns::publish`).
+const DNS_PUBLISH_WRITER_SDK: &[u8] = include_bytes!("fixtures/dns-publish-writer-sdk.wasm");
 
 fn request_path(path: &str) -> http::Request<ReqBody> {
     http::Request::builder()
@@ -69,11 +71,20 @@ fn audit() -> Arc<dyn DnsPublishAuditSink> {
 }
 
 /// Serve the writer guest once and return (http status, the `key=token` report map it wrote).
-async fn serve_report(engine: &HandlerEngine, path: &str, bindings: Bindings) -> (u16, Report) {
+async fn serve_report(
+    engine: &HandlerEngine,
+    component: &'static [u8],
+    path: &str,
+    bindings: Bindings,
+) -> (u16, Report) {
     let response = engine
         .serve(
-            "dns-publish-writer",
-            DNS_PUBLISH_WRITER,
+            if component.as_ptr() == DNS_PUBLISH_WRITER.as_ptr() {
+                "dns-publish-writer"
+            } else {
+                "dns-publish-writer-sdk"
+            },
+            component,
             request_path(path),
             bindings,
         )
@@ -114,6 +125,16 @@ impl Report {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dns_publish_live_gate() {
+    dns_publish_gate(DNS_PUBLISH_WRITER, "raw").await;
+}
+
+/// The SAME gate against the Rust-SDK build of the guest (PLAN-first-party-ergonomic-sdk P3).
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_publish_live_gate_rust_sdk() {
+    dns_publish_gate(DNS_PUBLISH_WRITER_SDK, "rust-sdk").await;
+}
+
+async fn dns_publish_gate(component: &'static [u8], label: &str) {
     // ---- 1 + 2 + 3: posture ON — legit lands, out-of-zone + apex-NS refused -----------------------
     {
         // The Manual provider is the host-held writer + the capture sink. Keep a clone to inspect.
@@ -129,7 +150,7 @@ async fn dns_publish_live_gate() {
             audit(),
         );
 
-        let (status, report) = serve_report(&engine, "/publish", bindings).await;
+        let (status, report) = serve_report(&engine, component, "/publish", bindings).await;
         assert_eq!(status, 200, "the writer guest serves a 200 report");
 
         // The guest-visible outcomes (what the host gate told the guest).
@@ -188,7 +209,7 @@ async fn dns_publish_live_gate() {
             audit(),
         );
 
-        let (status, report) = serve_report(&engine, "/publish", bindings).await;
+        let (status, report) = serve_report(&engine, component, "/publish", bindings).await;
         assert_eq!(status, 200);
         // Every op is denied before the allowlist/guardrail is even consulted.
         report.assert("a-in-zone", "access-denied");
@@ -217,7 +238,7 @@ async fn dns_publish_live_gate() {
             audit(),
         );
 
-        let (status, report) = serve_report(&engine, "/ns", bindings).await;
+        let (status, report) = serve_report(&engine, component, "/ns", bindings).await;
         assert_eq!(status, 200);
         report.assert("ns-in-list", "ok");
         report.assert("ns-out-of-list", "not-authorized");
@@ -236,7 +257,7 @@ async fn dns_publish_live_gate() {
     }
 
     println!(
-        "DNS-PUBLISH LIVE OK: guest published 2 in-zone records (A + apex MX) through the gate; \
+        "DNS-PUBLISH LIVE OK [{label}]: guest published 2 in-zone records (A + apex MX) through the gate; \
          out-of-zone / apex-NS / posture-off / out-of-allowlist-NS-delegation all refused"
     );
 }
