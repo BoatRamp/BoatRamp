@@ -1,21 +1,25 @@
-# A boatramp function — a `wasi:http` WebAssembly component.
+# A boatramp function on the boatramp SDK — a WebAssembly component (wasm32-wasip2).
 #
-# Build it:   cargo build --release --target wasm32-wasip2
-#   (or:      boatramp function build)
-# Deploy it:  boatramp function deploy NAME --component \
-#               target/wasm32-wasip2/release/NAME.wasm
+# Build it:   boatramp function build      (checks the handlers + stamps what it requires)
+# Test it:    cargo test                   (the routes, off-host, through the real router)
+# Deploy it:  boatramp function deploy BOATRAMP_FUNCTION_NAME --component <the built .wasm>
 [package]
 name = "BOATRAMP_FUNCTION_NAME"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 publish = false
+
+# Its own workspace root, so it builds the same wherever it lives.
+[workspace]
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0.46"
+boatramp-sdk = BOATRAMP_SDK_DEP
+serde_json = "1"
 
 [profile.release]
 opt-level = "s"
 strip = true
+lto = true

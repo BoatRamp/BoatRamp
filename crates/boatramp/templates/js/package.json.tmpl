@@ -3,12 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "A boatramp function (wasi:http component) in JavaScript.",
+  "description": "A boatramp function on @boatramp/sdk (TypeScript).",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
   "scripts": {
-    "build": "jco componentize handler.js --wit wit -n wasi:http/proxy -d stdio -o BOATRAMP_FUNCTION_NAME.wasm"
+    "build": "boatramp function build",
+    "check": "tsc -p ."
+  },
+  "dependencies": {
+    "@boatramp/sdk": "BOATRAMP_SDK_NPM_DEP"
   },
   "devDependencies": {
-    "@bytecodealliance/componentize-js": "0.23.0",
-    "@bytecodealliance/jco": "1.43.0"
+    "typescript": "7.0.2"
   }
 }

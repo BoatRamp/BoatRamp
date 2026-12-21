@@ -18,12 +18,59 @@ static JS_TEMPLATE: include_dir::Dir<'_> =
 static PYTHON_TEMPLATE: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/templates/python");
 
+/// Where a scaffolded SDK project gets the boatramp SDK from.
+#[derive(Debug, Clone)]
+pub(super) enum SdkSource {
+    /// The published SDK at this CLI's version (`boatramp-sdk = "X"`, `"@boatramp/sdk": "X"`;
+    /// the SDK is released in lockstep with the CLI).
+    Published,
+    /// A boatramp checkout at this path: path / `file:` dependencies on its in-repo SDK.
+    Checkout(std::path::PathBuf),
+}
+
+impl SdkSource {
+    fn validate(&self) -> Result<()> {
+        if let Self::Checkout(root) = self {
+            for need in [
+                "crates/boatramp-sdk/Cargo.toml",
+                "packages/sdk/package.json",
+            ] {
+                if !root.join(need).is_file() {
+                    return Err(FunctionError::SdkPath(root.join(need)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `boatramp-sdk` dependency value for `Cargo.toml`.
+    fn cargo_dep(&self) -> String {
+        match self {
+            Self::Published => format!("\"{}\"", env!("CARGO_PKG_VERSION")),
+            Self::Checkout(root) => format!(
+                "{{ path = {:?} }}",
+                root.join("crates/boatramp-sdk").display().to_string()
+            ),
+        }
+    }
+
+    /// The `@boatramp/sdk` dependency value for `package.json` (inside the string quotes).
+    fn npm_dep(&self) -> String {
+        match self {
+            Self::Published => env!("CARGO_PKG_VERSION").to_string(),
+            Self::Checkout(root) => format!("file:{}", root.join("packages/sdk").display()),
+        }
+    }
+}
+
 /// Scaffold a new function project from a language template.
 pub(super) fn init_project(
     name: &str,
     lang: &str,
     dir: Option<std::path::PathBuf>,
+    sdk: &SdkSource,
 ) -> Result<Scaffolded> {
+    sdk.validate()?;
     let template = match lang {
         "rust" => &RUST_TEMPLATE,
         "js" | "javascript" => &JS_TEMPLATE,
@@ -37,7 +84,7 @@ pub(super) fn init_project(
     if target.exists() {
         return Err(FunctionError::AlreadyExists(target));
     }
-    write_template(template, &target, &crate_name)?;
+    write_template(template, &target, &crate_name, sdk)?;
     Ok(Scaffolded {
         crate_name,
         dir: target,
@@ -45,12 +92,14 @@ pub(super) fn init_project(
 }
 
 /// Write every embedded template file to `dest_root`. Any `*.tmpl` file is written
-/// without the `.tmpl` suffix with `BOATRAMP_FUNCTION_NAME` substituted (so
-/// `Cargo.toml.tmpl` / `package.json.tmpl` become the real manifests).
+/// without the `.tmpl` suffix with `BOATRAMP_FUNCTION_NAME` and the SDK dependency
+/// (`BOATRAMP_SDK_DEP`, `BOATRAMP_SDK_NPM_DEP`) substituted (so `Cargo.toml.tmpl` /
+/// `package.json.tmpl` become the real manifests).
 fn write_template(
     dir: &include_dir::Dir,
     dest_root: &std::path::Path,
     crate_name: &str,
+    sdk: &SdkSource,
 ) -> Result<()> {
     let mut files: Vec<&include_dir::File> = Vec::new();
     collect_files(dir, &mut files);
@@ -63,7 +112,9 @@ fn write_template(
         let (rel, contents) = if is_tmpl {
             let text = std::str::from_utf8(file.contents())
                 .unwrap_or_default()
-                .replace("BOATRAMP_FUNCTION_NAME", crate_name);
+                .replace("BOATRAMP_FUNCTION_NAME", crate_name)
+                .replace("BOATRAMP_SDK_NPM_DEP", &sdk.npm_dep())
+                .replace("BOATRAMP_SDK_DEP", &sdk.cargo_dep());
             (rel.with_extension(""), text.into_bytes())
         } else {
             (rel.to_path_buf(), file.contents().to_vec())

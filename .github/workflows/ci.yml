@@ -951,16 +951,18 @@ jobs:
       - name: Clean the disk-backed cargo base
         if: always()
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
-  # The JS execution gate (PLAN-first-party-ergonomic-sdk P0, closing the gap that nothing proved a
-  # StarlingMonkey component runs on boatramp's engine): through the REAL `boatramp` binary, scaffold
-  # the shipped JS template (`function init --lang js`), componentize it (`function build`, jco via
-  # npx — needs Node from `nix develop` + network), boot a throwaway node (`serve`), `function
-  # deploy` it, and assert a 200 + the template body from `POST /api/functions/jsgate/invoke`.
+  # The template round-trip gate (PLAN-first-party-ergonomic-sdk P0 → P5): through the REAL
+  # `boatramp` binary, `function init` BOTH shipped SDK templates (Rust `boatramp-sdk`, TypeScript
+  # `@boatramp/sdk`, against this checkout's SDK via `--sdk-path`), `function build` them (the Rust
+  # one for wasm32-wasip2; the JS one through the package's pinned jco after `npm install`), boot a
+  # throwaway node, `function deploy` + invoke each, and serve each as a site route
+  # (`GET /hello/ada` through the SDK router). Same job id + name as the P0 JS execution gate it
+  # replaces (`js_template_serve_live`), so required-check settings keep working.
   # The pool runners are NixOS, which cannot exec npm's generic-Linux `wizer` prebuilt (stub-ld);
   # the dev shell exports `BOATRAMP_JCO_WIZER_BIN` = the autoPatchelf'd copy of that SAME pinned
   # wizer (flake.nix `jcoWizer`), which `function build` hands to jco as `--wizer-bin`.
   # `#[ignore]`d in-tree (network + a real node); run here with `--include-ignored` and the pass
-  # count + marker grepped, so a silent skip fails the merge (ignore-gated tests are not evidence).
+  # count + markers grepped, so a silent skip fails the merge (ignore-gated tests are not evidence).
   live-gate-js-component-serve:
     name: live gate (js-component-serve)
     runs-on: [self-hosted, boatramp-ci, crane]
@@ -1017,7 +1019,7 @@ jobs:
           echo "::group::build (js-component-serve)"
           build_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test js_template_serve_live --no-run' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test function_roundtrip_live --no-run' \
             2>&1 | tee "$log.build"
           build_rc=$?
           build_end=$(date +%s)
@@ -1029,7 +1031,7 @@ jobs:
           echo "::group::measurement (js-component-serve)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test js_template_serve_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp --no-default-features --features fs,slatedb,handlers --test function_roundtrip_live -- --include-ignored --nocapture --test-threads=1' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1038,10 +1040,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::js-component-serve live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::js-component-serve live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'JS COMPONENT SERVE LIVE OK' "$log" \
-            || { echo "::error::js-component-serve live gate never reached its marker: JS COMPONENT SERVE LIVE OK" >&2; exit 1; }
+          for m in 'FUNCTION ROUNDTRIP LIVE OK [rust]' 'FUNCTION ROUNDTRIP LIVE OK [js]'; do
+            grep -qF "$m" "$log" \
+              || { echo "::error::js-component-serve live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "js-component-serve live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

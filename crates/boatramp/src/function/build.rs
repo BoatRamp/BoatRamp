@@ -9,8 +9,8 @@ mod js;
 /// The pinned `componentize-py` version `function build` runs via `uvx` for Python.
 const COMPONENTIZE_PY_VERSION: &str = "0.25.0";
 
-/// The jco version `function build` pins for JS components (validated round-trip:
-/// `js_template_serve_live` deploys + serves the built template on a real node).
+/// The jco version `function build` pins for a raw (non-SDK) JS project — the same one the
+/// `@boatramp/sdk` pipeline pins (`raw_js_pins_match_the_sdk_package`).
 const JCO_VERSION: &str = "1.43.0";
 
 /// The ComponentizeJS (StarlingMonkey) version `function build` pins alongside jco, so the
@@ -913,32 +913,31 @@ not json
         assert!(rust_artifact(b"{}\n", None).is_none());
     }
 
-    /// The scaffolded JS template's own `npm run build` must use the SAME pinned toolchain and the
-    /// SAME `-d stdio` as `function build`, so a user building with npm gets the component the
-    /// served-on-a-node gate (`js_template_serve_live`) validated — not a drifted jco/engine.
+    /// A raw (non-SDK) JS project's build pins the SAME toolchain the SDK package's pipeline runs
+    /// (the scaffolded template builds through `@boatramp/sdk`, whose `package.json` pins jco and
+    /// componentize-js): one JS toolchain, whichever path a project takes.
     #[test]
-    fn js_template_pins_match_function_build() {
-        let pkg = include_str!("../../templates/js/package.json.tmpl");
-        assert!(
-            pkg.contains(&format!("\"@bytecodealliance/jco\": \"{JCO_VERSION}\"")),
-            "templates/js/package.json.tmpl must pin jco {JCO_VERSION}"
+    fn raw_js_pins_match_the_sdk_package() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let pkg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("packages/sdk/package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pkg["dependencies"]["@bytecodealliance/jco"], JCO_VERSION);
+        assert_eq!(
+            pkg["dependencies"]["@bytecodealliance/componentize-js"],
+            COMPONENTIZE_JS_VERSION
         );
-        assert!(
-            pkg.contains(&format!(
-                "\"@bytecodealliance/componentize-js\": \"{COMPONENTIZE_JS_VERSION}\""
-            )),
-            "templates/js/package.json.tmpl must pin componentize-js {COMPONENTIZE_JS_VERSION}"
-        );
-        assert!(
-            pkg.contains("-n wasi:http/proxy -d stdio -o"),
-            "templates/js/package.json.tmpl's build script must pass `-d stdio`"
-        );
+        // The template builds through the SDK (no toolchain of its own to drift).
+        let tmpl = include_str!("../../templates/js/package.json.tmpl");
+        assert!(tmpl.contains("\"@boatramp/sdk\""));
+        assert!(!tmpl.contains("@bytecodealliance/jco"));
     }
 
     /// The flake's patched wizer (handed to jco via [`WIZER_BIN_ENV`] on Linux) must be the SAME
     /// version the pinned componentize-js resolves (packages/sdk/package-lock.json), and the dev
     /// shell must export it under the name `build_js` reads — so the NixOS build (the CI pool's
-    /// `live gate (js-component-serve)`) runs the wizer every other host gets from npm.
+    /// JS live gates) runs the wizer every other host gets from npm.
     #[test]
     fn jco_wizer_pin_matches_the_sdk_lockfile() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

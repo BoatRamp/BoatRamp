@@ -1,35 +1,38 @@
-//! A boatramp function: a `wasi:http` component. It answers every request with a
-//! greeting — edit `handle` to do the real work. The same component runs behind a
-//! route (a handler), invoked by name, on a schedule, or from a queue/webhook.
+//! A boatramp function on the boatramp SDK. Each `#[handler]` is a route; the SDK routes the
+//! request, checks the caller and `authorize` rules, and turns an `Err` into a sanitized `500`.
+//! Add capabilities from the SDK's modules (`sql`, `kv`, `messaging`, …) as you need them:
+//! `boatramp function build` works out what the component requires from what it uses.
 
-wit_bindgen::generate!({
-    world: "wasi:http/proxy",
-    path: "wit",
-    generate_all,
-});
+use boatramp_sdk::{Ctx, Request, Response, Result};
 
-use exports::wasi::http::incoming_handler::Guest;
-use wasi::http::types::{
-    Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam,
-};
-
-struct Component;
-
-impl Guest for Component {
-    fn handle(request: IncomingRequest, outparam: ResponseOutparam) {
-        let path = request.path_with_query().unwrap_or_else(|| "/".to_string());
-        let message = format!("hello from your boatramp function ({path})\n");
-
-        let response = OutgoingResponse::new(Fields::new());
-        response.set_status_code(200).unwrap();
-        let body = response.body().unwrap();
-        ResponseOutparam::set(outparam, Ok(response));
-
-        let stream = body.write().unwrap();
-        stream.blocking_write_and_flush(message.as_bytes()).unwrap();
-        drop(stream);
-        OutgoingBody::finish(body, None).unwrap();
-    }
+/// `/` — a greeting (any method).
+#[boatramp_sdk::handler(route = "/")]
+fn index(_ctx: Ctx, req: Request) -> Result<Response> {
+    Ok(Response::text(format!(
+        "hello from your boatramp function ({})\n",
+        req.path()
+    )))
 }
 
-export!(Component);
+/// `GET /hello/:name` — a JSON greeting for `name`.
+#[boatramp_sdk::handler(route = "GET /hello/:name")]
+fn hello(_ctx: Ctx, req: Request) -> Result<Response> {
+    let name = req.param("name").unwrap_or("world");
+    Ok(Response::json(
+        &serde_json::json!({ "greeting": format!("hello, {name}!") }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use boatramp_sdk::Request;
+    use boatramp_sdk::testing::call;
+
+    #[test]
+    fn routes() {
+        let r = call(Request::new("GET", "/hello/ada"));
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.body(), br#"{"greeting":"hello, ada!"}"#);
+        assert_eq!(call(Request::new("GET", "/nope")).status(), 404);
+    }
+}

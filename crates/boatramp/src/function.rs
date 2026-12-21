@@ -42,6 +42,9 @@ pub enum FunctionError {
     /// `function init` target directory already exists.
     #[error("{0} already exists")]
     AlreadyExists(std::path::PathBuf),
+    /// `function init --sdk-path` does not point at a boatramp checkout.
+    #[error("--sdk-path is not a boatramp checkout: {0} is missing")]
+    SdkPath(std::path::PathBuf),
     /// The `@boatramp/sdk` JS/TS build (bundle → completeness check → derived world →
     /// componentize → `requires` stamp) refused the project; the message says why.
     #[error("{0}")]
@@ -209,6 +212,10 @@ enum FunctionCommand {
         /// Parent directory to create the project under (default: cwd).
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+        /// Build against the SDK of a boatramp checkout at this path (path / `file:`
+        /// dependencies) instead of the published SDK at this CLI's version.
+        #[arg(long, value_name = "CHECKOUT")]
+        sdk_path: Option<std::path::PathBuf>,
     },
     /// Build a function project to a `wasi:http` component (`cargo build
     /// --release --target wasm32-wasip2`), check that every SDK `#[handler]` is
@@ -530,7 +537,15 @@ impl crate::output::Rendered for FunctionOutput {
             }
             Self::Scaffolded { crate_name, dir } => {
                 writeln!(w, "scaffolded {crate_name} in {}", dir.display())?;
-                writeln!(w, "  next: cd {crate_name} && boatramp function build")
+                if dir.join("package.json").is_file() {
+                    writeln!(
+                        w,
+                        "  next: cd {} && npm install && boatramp function build",
+                        dir.display()
+                    )
+                } else {
+                    writeln!(w, "  next: cd {} && boatramp function build", dir.display())
+                }
             }
             Self::Built {
                 component,
@@ -848,8 +863,17 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             FunctionOutput::Usage { usage }
         }
         FunctionCommand::Trigger(args) => run_trigger(args, config).await?,
-        FunctionCommand::Init { name, lang, dir } => {
-            let scaffolded = init_project(&name, &lang, dir)?;
+        FunctionCommand::Init {
+            name,
+            lang,
+            dir,
+            sdk_path,
+        } => {
+            let sdk = match sdk_path {
+                Some(p) => scaffold::SdkSource::Checkout(std::fs::canonicalize(&p).unwrap_or(p)),
+                None => scaffold::SdkSource::Published,
+            };
+            let scaffolded = init_project(&name, &lang, dir, &sdk)?;
             FunctionOutput::Scaffolded {
                 crate_name: scaffolded.crate_name,
                 dir: scaffolded.dir,
@@ -1476,7 +1500,13 @@ mod tests {
     fn init_scaffolds_a_buildable_tree() {
         let root = std::env::temp_dir().join(format!("boatramp-init-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        init_project("My Cool Fn", "rust", Some(root.clone())).unwrap();
+        init_project(
+            "My Cool Fn",
+            "rust",
+            Some(root.clone()),
+            &scaffold::SdkSource::Published,
+        )
+        .unwrap();
         let proj = root.join("my-cool-fn");
 
         // The manifest is written (not the `.tmpl`), with the name substituted.
@@ -1484,17 +1514,63 @@ mod tests {
         assert!(cargo.contains("name = \"my-cool-fn\""));
         assert!(!cargo.contains("BOATRAMP_FUNCTION_NAME"));
         assert!(!proj.join("Cargo.toml.tmpl").exists());
-        // Source + the WIT closure came along, so `cargo build` would have them.
-        assert!(proj.join("src/lib.rs").exists());
-        assert!(proj.join("wit/handler.wit").exists());
+        // An SDK project: the published SDK at this CLI's version, no hand-copied WIT.
+        assert!(
+            cargo.contains(&format!("boatramp-sdk = \"{}\"", env!("CARGO_PKG_VERSION"))),
+            "{cargo}"
+        );
+        assert!(
+            std::fs::read_to_string(proj.join("src/lib.rs"))
+                .unwrap()
+                .contains("#[boatramp_sdk::handler")
+        );
+        assert!(!proj.join("wit").exists());
+        assert!(proj.join(".gitignore").exists());
+        // `--sdk-path` points the dependency at a checkout's SDK (and must be one).
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = std::fs::canonicalize(repo).unwrap();
+        init_project(
+            "local",
+            "rust",
+            Some(root.clone()),
+            &scaffold::SdkSource::Checkout(repo.clone()),
+        )
+        .unwrap();
+        let local = std::fs::read_to_string(root.join("local/Cargo.toml")).unwrap();
+        assert!(
+            local.contains(&format!(
+                "boatramp-sdk = {{ path = {:?} }}",
+                repo.join("crates/boatramp-sdk").display().to_string()
+            )),
+            "{local}"
+        );
+        assert!(matches!(
+            init_project(
+                "nope",
+                "rust",
+                Some(root.clone()),
+                &scaffold::SdkSource::Checkout(root.clone())
+            ),
+            Err(FunctionError::SdkPath(_))
+        ));
 
         // Refuses an unknown language and an existing directory.
         assert!(matches!(
-            init_project("x", "cobol", Some(root.clone())),
+            init_project(
+                "x",
+                "cobol",
+                Some(root.clone()),
+                &scaffold::SdkSource::Published
+            ),
             Err(FunctionError::UnknownLang(_))
         ));
         assert!(matches!(
-            init_project("My Cool Fn", "rust", Some(root.clone())),
+            init_project(
+                "My Cool Fn",
+                "rust",
+                Some(root.clone()),
+                &scaffold::SdkSource::Published
+            ),
             Err(FunctionError::AlreadyExists(_))
         ));
 
@@ -1505,7 +1581,13 @@ mod tests {
     fn init_scaffolds_a_js_tree() {
         let root = std::env::temp_dir().join(format!("boatramp-initjs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        init_project("My JS Fn", "js", Some(root.clone())).unwrap();
+        init_project(
+            "My JS Fn",
+            "js",
+            Some(root.clone()),
+            &scaffold::SdkSource::Published,
+        )
+        .unwrap();
         let proj = root.join("my-js-fn");
 
         // The manifest is written (not the `.tmpl`), name substituted.
@@ -1513,11 +1595,32 @@ mod tests {
         assert!(pkg.contains("\"name\": \"my-js-fn\""));
         assert!(!pkg.contains("BOATRAMP_FUNCTION_NAME"));
         assert!(!proj.join("package.json.tmpl").exists());
-        // Handler source + the WIT closure came along.
-        assert!(proj.join("handler.js").exists());
-        assert!(proj.join("wit/handler.wit").exists());
+        // An SDK project: `@boatramp/sdk` at this CLI's version, the TS entry, no WIT copies.
+        assert!(
+            pkg.contains(&format!(
+                "\"@boatramp/sdk\": \"{}\"",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{pkg}"
+        );
+        assert!(pkg.contains("\"entry\": \"src/index.ts\""));
+        assert!(
+            std::fs::read_to_string(proj.join("src/index.ts"))
+                .unwrap()
+                .contains("handler(")
+        );
+        assert!(!proj.join("wit").exists());
+        assert!(proj.join(".gitignore").exists());
         // `javascript` is an accepted alias for `js`.
-        assert!(init_project("Other", "javascript", Some(root.clone())).is_ok());
+        assert!(
+            init_project(
+                "Other",
+                "javascript",
+                Some(root.clone()),
+                &scaffold::SdkSource::Published
+            )
+            .is_ok()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1526,7 +1629,13 @@ mod tests {
     fn init_scaffolds_a_python_tree() {
         let root = std::env::temp_dir().join(format!("boatramp-initpy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        init_project("My Py Fn", "python", Some(root.clone())).unwrap();
+        init_project(
+            "My Py Fn",
+            "python",
+            Some(root.clone()),
+            &scaffold::SdkSource::Published,
+        )
+        .unwrap();
         let proj = root.join("my-py-fn");
 
         let pyproject = std::fs::read_to_string(proj.join("pyproject.toml")).unwrap();
@@ -1536,10 +1645,23 @@ mod tests {
         assert!(proj.join("app.py").exists());
         assert!(proj.join("wit/handler.wit").exists());
         // `py` is an accepted alias.
-        assert!(init_project("Other", "py", Some(root.clone())).is_ok());
+        assert!(
+            init_project(
+                "Other",
+                "py",
+                Some(root.clone()),
+                &scaffold::SdkSource::Published
+            )
+            .is_ok()
+        );
         // An unknown language is still rejected.
         assert!(matches!(
-            init_project("x", "ruby", Some(root.clone())),
+            init_project(
+                "x",
+                "ruby",
+                Some(root.clone()),
+                &scaffold::SdkSource::Published
+            ),
             Err(FunctionError::UnknownLang(_))
         ));
 
@@ -1580,44 +1702,9 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    /// The scaffolded Rust template compiles to a real `wasi:http` component.
-    /// `#[ignore]`d because it invokes `cargo build --target wasm32-wasip2` (slow +
-    /// needs the wasm toolchain); run with `--ignored`, and wired into the flake
-    /// check. Validates FA-7's init → build round-trip end to end.
-    #[tokio::test]
-    #[ignore = "compiles a wasm component; run with --ignored / in the flake check"]
-    async fn init_then_build_produces_a_component() {
-        let root = std::env::temp_dir().join(format!("boatramp-roundtrip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        init_project("roundtrip demo", "rust", Some(root.clone())).unwrap();
-        let proj = root.join("roundtrip-demo");
-        build_project(Some(proj.clone())).await.unwrap();
-        let wasm = proj.join("target/wasm32-wasip2/release/roundtrip_demo.wasm");
-        assert!(wasm.exists(), "expected a built component at {wasm:?}");
-        // A component starts with the wasm preamble + the component-model layer.
-        let bytes = std::fs::read(&wasm).unwrap();
-        assert_eq!(&bytes[..4], b"\0asm");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The scaffolded JS template compiles to a component via `jco componentize`.
-    /// `#[ignore]`d because it fetches `jco` through `npx` (network) and runs
-    /// StarlingMonkey (slow). Run with `--ignored` / `just function-roundtrip`.
-    #[tokio::test]
-    #[ignore = "runs jco via npx (network + slow); run with --ignored / in the flake check"]
-    async fn init_then_build_js_produces_a_component() {
-        let root =
-            std::env::temp_dir().join(format!("boatramp-jsroundtrip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        init_project("js roundtrip", "js", Some(root.clone())).unwrap();
-        let proj = root.join("js-roundtrip");
-        build_project(Some(proj.clone())).await.unwrap();
-        let wasm = proj.join("js-roundtrip.wasm");
-        assert!(wasm.exists(), "expected a built component at {wasm:?}");
-        let bytes = std::fs::read(&wasm).unwrap();
-        assert_eq!(&bytes[..4], b"\0asm");
-        let _ = std::fs::remove_dir_all(&root);
-    }
+    // The scaffolded Rust and JS templates are built, deployed and SERVED by the live gate
+    // `crates/boatramp/tests/function_roundtrip_live.rs` (`just function-roundtrip` /
+    // `-js`, wired into CI).
 
     /// The scaffolded Python template compiles to a component via `componentize-py`
     /// (run through `uvx`). `#[ignore]`d — fetches `componentize-py` (network) and
@@ -1629,7 +1716,13 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("boatramp-pyroundtrip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        init_project("py roundtrip", "python", Some(root.clone())).unwrap();
+        init_project(
+            "py roundtrip",
+            "python",
+            Some(root.clone()),
+            &scaffold::SdkSource::Published,
+        )
+        .unwrap();
         let proj = root.join("py-roundtrip");
         build_project(Some(proj.clone())).await.unwrap();
         let wasm = proj.join("py-roundtrip.wasm");

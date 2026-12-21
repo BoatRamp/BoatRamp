@@ -214,21 +214,19 @@ build-fixtures:
 acme-dns-e2e:
     cargo test -p boatramp-acme --features acme --test pebble_dns01 -- --nocapture
 
-# FA-7 `function init` → `function build` → local-harness round-trip: scaffold the
-# Rust template, compile it to a `wasi:http` component, and run it through the
-# in-process harness (needs the `wasm32-wasip2` target + `wasm-tools`, both in
-# `nix develop`). The "each template builds to a component and round-trips through
-# the local harness" gate; run it in CI / the dev shell (it fetches the template's
-# crates, so it is not a hermetic flake check).
+# The Rust template round-trip (PLAN-first-party-ergonomic-sdk P5): `function init` (the SDK
+# template, against this checkout's SDK) → `function build` → deploy + invoke + serve a site route
+# on a real node (crates/boatramp/tests/function_roundtrip_live.rs; the wasm32-wasip2 target is in
+# `nix develop`). CI runs it in `live gate (function-roundtrip)`.
 function-roundtrip:
     cargo test -p boatramp --features handlers function::tests::harness_runs_a_component_and_asserts
-    cargo test -p boatramp function::tests::init_then_build -- --ignored --nocapture
+    cargo test -p boatramp --no-default-features --features fs,slatedb,handlers --test function_roundtrip_live rust_template -- --include-ignored --nocapture
 
-# FA-7 JS round-trip: scaffold the JS template + componentize it with `jco` (via
-# `npx`, needs `nodejs` from `nix develop` + network). Separate from the Rust
-# recipe since it fetches jco + runs StarlingMonkey (slow).
+# The JS/TS template round-trip: `function init --lang js` → `npm install` → `function build` (the
+# @boatramp/sdk pipeline: StarlingMonkey via the package's pinned jco) → deploy + serve on a real
+# node. Needs `node` (nix develop) + network for npm.
 function-roundtrip-js:
-    cargo test -p boatramp function::tests::init_then_build_js -- --ignored --nocapture
+    cargo test -p boatramp --no-default-features --features fs,slatedb,handlers --test function_roundtrip_live js_template -- --include-ignored --nocapture
 
 # FA-7 Python round-trip: scaffold the Python template + componentize it with
 # `componentize-py` (via `uvx`, needs `uv` from `nix develop` + network).

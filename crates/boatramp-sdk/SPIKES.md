@@ -258,9 +258,10 @@ componentize-js 0.23.0), builds a 12 MB component whose only export is
 
 ## JS execution gate (not a spike, recorded for completeness)
 
-`crates/boatramp/tests/js_template_serve_live.rs` runs these steps against the real `boatramp`
-binary: `function init --lang js`, `function build` (jco 1.25.2), `serve`, `function deploy`, then
-`POST /api/functions/jsgate/invoke`.
+`crates/boatramp/tests/js_template_serve_live.rs` (since P5:
+`crates/boatramp/tests/function_roundtrip_live.rs`, on the SDK templates) runs these steps against
+the real `boatramp` binary: `function init --lang js`, `function build` (jco 1.25.2), `serve`,
+`function deploy`, then `POST /api/functions/jsgate/invoke`.
 
 Result: **200** with `hello from your boatramp function (js)`. The component is 12,320,498 bytes.
 On a debug host build, the cold compile took ≈40 s (`compile_ms=39701`), instantiation 4 ms, and a

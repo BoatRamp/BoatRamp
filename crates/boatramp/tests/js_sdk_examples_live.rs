@@ -35,46 +35,15 @@
 #[path = "common/npm_ci.rs"]
 mod npm_ci;
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+#[path = "common/live_node.rs"]
+mod live_node;
+use live_node::{Node, boatramp, repo, run, run_ok};
 
-fn boatramp() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_boatramp"));
-    c.env_remove("BOATRAMP_TOKEN")
-        .env_remove("BOATRAMP_SERVER")
-        .env_remove("BOATRAMP_PROJECT")
-        .env_remove("BOATRAMP_SITE")
-        .env_remove("BOATRAMP_LOG_FORMAT")
-        .env("NO_COLOR", "1");
-    c
-}
-
-fn run(cmd: &mut Command, what: &str) -> (bool, String) {
-    let out = cmd.output().unwrap_or_else(|e| panic!("spawn {what}: {e}"));
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.success(), text)
-}
-
-fn run_ok(cmd: &mut Command, what: &str) -> String {
-    let (ok, text) = run(cmd, what);
-    assert!(ok, "{what} failed:\n{text}");
-    text
-}
-
-/// `npm ci` + stage + build the SDK once, then `npm ci` + `boatramp function build` each example.
-/// Returns the built components `(sql-counter-js, orders-js)` and the build outputs.
 fn built() -> &'static (PathBuf, PathBuf, String, String) {
     static BUILT: OnceLock<(PathBuf, PathBuf, String, String)> = OnceLock::new();
     BUILT.get_or_init(|| {
@@ -128,182 +97,6 @@ fn built() -> &'static (PathBuf, PathBuf, String, String) {
     })
 }
 
-/// Kills the node on drop, so a failing assertion never leaks a server process.
-struct Node {
-    child: Child,
-    log: PathBuf,
-    addr: String,
-    root: PathBuf,
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-impl Node {
-    fn start(tag: &str, env: &[(&str, &str)]) -> Self {
-        let root = std::env::temp_dir().join(format!("br-js-sdk-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = format!("127.0.0.1:{port}");
-        let log = root.join("serve.log");
-        let mut cmd = boatramp();
-        cmd.args(["serve", "--tls", "off", "--addr", &addr, "--data-dir"])
-            .arg(root.join("data"))
-            .env(
-                "RUST_LOG",
-                "boatramp=info,boatramp_handlers=info,boatramp_server=info",
-            )
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap());
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let child = cmd.spawn().expect("spawn `boatramp serve`");
-        let mut node = Self {
-            child,
-            log,
-            addr,
-            root,
-        };
-        node.wait_healthy(Duration::from_secs(300));
-        node
-    }
-
-    fn server(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    fn log_text(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
-    }
-
-    fn log_tail(&self) -> String {
-        let s = self.log_text();
-        let lines: Vec<&str> = s.lines().collect();
-        lines[lines.len().saturating_sub(40)..].join("\n")
-    }
-
-    fn wait_healthy(&mut self, deadline: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < deadline {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                panic!(
-                    "`boatramp serve` exited early ({status}):\n{}",
-                    self.log_tail()
-                );
-            }
-            if TcpStream::connect(&self.addr).is_ok()
-                && self
-                    .http("GET", "/healthz", &[], b"", Duration::from_secs(30))
-                    .0
-                    == 200
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        panic!("node never became healthy:\n{}", self.log_tail());
-    }
-
-    /// One HTTP/1.1 request (`Connection: close`); (status, headers, body). Reads to EOF.
-    fn http(
-        &self,
-        method: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-        timeout: Duration,
-    ) -> (u16, String) {
-        let mut s = TcpStream::connect(&self.addr).unwrap();
-        s.set_read_timeout(Some(timeout)).unwrap();
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.addr,
-            body.len()
-        );
-        for (k, v) in headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        head.push_str("\r\n");
-        s.write_all(head.as_bytes()).unwrap();
-        s.write_all(body).unwrap();
-        let mut raw = Vec::new();
-        s.read_to_end(&mut raw)
-            .unwrap_or_else(|e| panic!("read response to {method} {path}: {e}"));
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or_else(|| panic!("unparseable response to {method} {path}: {text:?}"));
-        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-        let body = if head
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-        {
-            dechunk(body)
-        } else {
-            body.to_string()
-        };
-        (status, body)
-    }
-
-    /// Write a site project (`project.cfg` + the component), enable handlers with the `sql`
-    /// grant, and `sync` it. Returns (sync succeeded, its output).
-    fn deploy_site(&self, site: &str, component: &Path, handlers_ron: &str) -> (bool, String) {
-        let proj = self.root.join(format!("site-{site}"));
-        std::fs::create_dir_all(proj.join("site")).unwrap();
-        std::fs::copy(component, proj.join("site/app.wasm")).unwrap();
-        std::fs::write(
-            proj.join("project.cfg"),
-            format!(
-                "(\n    publish: ( server: \"{}\", site: \"{site}\" ),\n    routing: ( handlers: [\n{handlers_ron}\n    ] ),\n)\n",
-                self.server()
-            ),
-        )
-        .unwrap();
-        run_ok(
-            boatramp()
-                .args([
-                    "handlers", "enable", "--site", site, "--allow", "sql", "--server",
-                ])
-                .arg(self.server())
-                .current_dir(&proj),
-            "handlers enable",
-        );
-        run(
-            boatramp().args(["sync", "./site"]).current_dir(&proj),
-            &format!("sync {site}"),
-        )
-    }
-}
-
-fn dechunk(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size, tail)) = rest.split_once("\r\n") {
-        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        out.push_str(&tail[..n.min(tail.len())]);
-        rest = tail.get(n + 2..).unwrap_or("");
-    }
-    out
-}
-
 /// A handler route entry for `project.cfg`.
 fn route(route: &str, methods: &[&str], extra: &str) -> String {
     let methods: Vec<String> = methods.iter().map(|m| format!("\"{m}\"")).collect();
@@ -325,7 +118,7 @@ fn js_sdk_sql_counter_serves_and_orders_admission_follows_derived_requires() {
     let node = Node::start("admission", &[]);
 
     // sql-counter-js: no optional feature ⇒ accepted on any host; SQL through the SDK, committed.
-    let (ok, out) = node.deploy_site("counter", counter, &route("/count", &["GET"], ""));
+    let (ok, out) = node.deploy_site("counter", counter, "sql", &route("/count", &["GET"], ""));
     assert!(ok, "sync counter:\n{out}\nnode log:\n{}", node.log_tail());
     let (s, body) = node.http("GET", "/_sites/counter/count", &[], b"", COLD);
     assert_eq!(
@@ -343,7 +136,7 @@ fn js_sdk_sql_counter_serves_and_orders_admission_follows_derived_requires() {
         route("/orders/*", &["GET"], ""),
     ]
     .join("\n");
-    let (ok, out) = node.deploy_site("shop", orders, &routes);
+    let (ok, out) = node.deploy_site("shop", orders, "sql", &routes);
     let refused = "requires capabilities this host does not implement: orm-subquery";
     if cfg!(feature = "orm-subquery") {
         assert!(
@@ -453,7 +246,7 @@ fn js_sdk_orders_example_serves_end_to_end() {
         route("/orders/*/events", &["GET"], ", streaming: true"),
     ]
     .join("\n");
-    let (ok, out) = node.deploy_site("shop", orders, &routes);
+    let (ok, out) = node.deploy_site("shop", orders, "sql", &routes);
     assert!(ok, "sync shop:\n{out}\nnode log:\n{}", node.log_tail());
 
     let bearer = |t: &str| format!("Bearer {t}");
