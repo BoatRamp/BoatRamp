@@ -159,6 +159,10 @@ fn build_app_routers(
     // posture forward). Enforced in `Auth::authorize` against the presented channel
     // key the serving stack surfaces.
     let auth = auth.with_channel_binding(posture.require_channel_bound_tokens);
+    // Whether a pre-0.78 role token (no project incarnation bindings) keeps its grants on a project
+    // created before 0.78 (`honour_unbound_tokens`; on by default — turn it off once every such
+    // token has been re-minted, see `boatramp_unbound_token_uses_total`).
+    let auth = auth.with_unbound_tokens(posture.honour_unbound_tokens);
     // The listener's own scheme, for deriving the request scheme when
     // `X-Forwarded-Proto` isn't from a trusted proxy.
     let served_over_tls = ServedOverTls(options.served_over_tls);

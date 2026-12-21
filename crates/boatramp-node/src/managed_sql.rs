@@ -118,6 +118,10 @@ struct OwnershipMarker {
     provisioned: bool,
     /// Hex HMAC-SHA256 (see [`marker_mac`]).
     mac: String,
+    /// The incarnation that minted the credential, in the clear (the MAC covers it too). Lets the
+    /// operator re-mark after a lost master tell a marker of the CURRENT incarnation from one of
+    /// an earlier project of the name — without the master — and never bless the latter.
+    incarnation: String,
 }
 
 /// The KV key of the sealed master secret the ownership-marker MAC key is derived from.
@@ -408,6 +412,16 @@ impl ManagedSqlCredentials {
                 Some(blob),
             ));
         }
+        if marker.incarnation != incarnation {
+            return Ok((
+                CredState::Foreign(format!(
+                    "credential {key} was minted by incarnation {} of project {project:?}, not \
+                     the current one ({incarnation})",
+                    marker.incarnation
+                )),
+                Some(blob),
+            ));
+        }
         let mac_key = marker_mac_key(&self.kv, &self.envelope, fresh).await?;
         let expected = marker_mac(&mac_key, &key, &incarnation, &blob, marker.provisioned);
         use subtle::ConstantTimeEq;
@@ -443,6 +457,7 @@ impl ManagedSqlCredentials {
             v: 2,
             provisioned,
             mac: marker_mac(&mac_key, key, incarnation, blob, provisioned),
+            incarnation: incarnation.to_string(),
         };
         serde_json::to_vec(&marker).map_err(|e| e.to_string())
     }
@@ -841,7 +856,11 @@ impl ManagedSqlCredentials {
                 skipped.push(marker_key);
                 continue;
             };
-            if !boatramp_core::project::incarnation_admits_managed_db(&incarnation) {
+            // Never bless a marker another incarnation recorded (an earlier project of the name):
+            // only a marker of the CURRENT incarnation is re-made.
+            if !boatramp_core::project::incarnation_admits_managed_db(&incarnation)
+                || marker.incarnation != incarnation
+            {
                 skipped.push(marker_key);
                 continue;
             }
@@ -4694,6 +4713,9 @@ mod tests {
         let creds = ManagedSqlCredentials::new(kv.clone(), env.clone());
         let password = creds.mint("acme", "pg/t", true).await.unwrap();
         creds.mint("globex", "pg/t", false).await.unwrap();
+        // A credential an EARLIER incarnation of `shop` minted (the name since re-created).
+        creds.mint("shop", "pg/old", true).await.unwrap();
+        rebind_test_incarnation(&kv, "shop", "0123456789abcdef0123456789abcdef").await;
         assert!(!creds.marker_master_lost().await.unwrap());
         assert!(
             creds.remark_after_master_loss().await.is_err(),
@@ -4726,7 +4748,22 @@ mod tests {
             .unwrap();
         let (remarked, skipped) = creds.remark_after_master_loss().await.unwrap();
         assert_eq!(remarked, 1);
-        assert_eq!(skipped, vec!["managed-sql-owned/globex/pg/t".to_string()]);
+        assert_eq!(
+            skipped,
+            vec![
+                "managed-sql-owned/globex/pg/t".to_string(),
+                "managed-sql-owned/shop/pg/old".to_string()
+            ],
+            "a name with no live incarnation, and a marker another incarnation recorded, are \
+             skipped — never blessed"
+        );
+        assert!(
+            matches!(
+                creds.state("shop", "pg/old").await.unwrap(),
+                CredState::Foreign(_)
+            ),
+            "still refused"
+        );
         assert!(kv.get(MARKER_MASTER_KEY).await.unwrap().is_some());
         assert!(
             !boatramp_core::health_alert::held_records::snapshot()
@@ -4818,7 +4855,7 @@ mod tests {
         let creds = ManagedSqlCredentials::new(kv.clone(), env.clone());
         creds.mint("acme", "pg/t", true).await.unwrap();
 
-        // Format: clear JSON {v: 2, provisioned, mac: <64 hex>}.
+        // Format: clear JSON {v: 2, provisioned, mac: <64 hex>, incarnation}.
         let raw = kv
             .get("managed-sql-owned/acme/pg/t")
             .await
@@ -4832,7 +4869,8 @@ mod tests {
             mac.len() == 64 && mac.bytes().all(|b| b.is_ascii_hexdigit()),
             "{mac}"
         );
-        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert_eq!(v.as_object().unwrap().len(), 4);
+        assert_eq!(v["incarnation"], creds.incarnation("acme").await.unwrap());
         // The master is sealed (never stored in clear) and stable.
         let master = kv.get(MARKER_MASTER_KEY).await.unwrap().unwrap();
         assert_eq!(

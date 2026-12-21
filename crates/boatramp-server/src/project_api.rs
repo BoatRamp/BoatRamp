@@ -417,8 +417,9 @@ async fn force_delete_project(
     }
 
     // 8. Purge any residual KV (incl. the graphql registry/safelist) + the project
-    //    pointer/history/reverse-index.
-    if let Err(err) = deploy.purge_project(proj).await {
+    //    pointer/history/reverse-index. The default-scope collision was checked at step 0, while
+    //    the project's sites still attributed its data to it.
+    if let Err(err) = deploy.purge_project_prechecked(proj).await {
         return deploy_error_response(err);
     }
 

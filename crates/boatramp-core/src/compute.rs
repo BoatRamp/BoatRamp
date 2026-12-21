@@ -7148,7 +7148,7 @@ async fn launch_with_artifact(
         applied.insert(k.as_str(), v.as_str());
         match spec.env.get(k) {
             // Operator templated this var — take the rendered (secret-sourced) value.
-            Some(existing) if existing.contains("{{") => {
+            Some(existing) if crate::compute::is_env_template(existing) => {
                 spec.env.insert(k.clone(), v.clone());
                 redaction.push(v.clone());
             }

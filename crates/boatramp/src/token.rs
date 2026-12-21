@@ -483,7 +483,11 @@ fn offline_incarnation_bindings(
         };
         bindings.insert(project.to_string(), id.to_string());
     }
-    let targeted = boatramp_core::authz::bound_grant_projects(roles);
+    // The projects the server's authorizer will see the grants target: normalized (a legacy bare
+    // site target `publisher:blog` is the `default` project's `default/blog`, which needs no
+    // binding). Offline there is no stored policy to read, so the built-in one decides.
+    let normalized = boatramp_core::authz::AuthzPolicy::default_policy().normalize_grants(roles);
+    let targeted = boatramp_core::authz::bound_grant_projects(&normalized);
     for project in &targeted {
         if !bindings.contains_key(project) {
             return Err(Error::InvalidRoleTarget(format!(
@@ -671,6 +675,12 @@ mod tests {
         }
         assert!(
             offline_incarnation_bindings(&roles[..2], &[])
+                .unwrap()
+                .is_empty()
+        );
+        // Round 6 LOW-2: a legacy bare site target is the `default` project's — no binding needed.
+        assert!(
+            offline_incarnation_bindings(&[GrantedRole::scoped("publisher", "blog")], &[])
                 .unwrap()
                 .is_empty()
         );

@@ -1734,8 +1734,9 @@ pub fn bound_grant_projects(roles: &[GrantedRole]) -> std::collections::BTreeSet
 ///   project's current incarnation, and that is a live one (not
 ///   [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION) — no such project — nor
 ///   [`STALE_INCARNATION`](crate::project::STALE_INCARNATION));
-/// - a token minted before incarnations existed (`bindings` = `None`, 0.77 and earlier): a grant on
-///   `P` is kept only while `P` is itself a project of that era (its incarnation is a
+/// - a token minted before incarnations existed (`bindings` = `None`, 0.77 and earlier), while
+///   `honour_unbound` (the `honour_unbound_tokens` posture knob): a grant on `P` is kept only while
+///   `P` is itself a project of that era (its incarnation is a
 ///   [`legacy_incarnation`](crate::project::legacy_incarnation)); a project created by this version
 ///   — including a re-creation of the name — never honours it.
 ///
@@ -1745,6 +1746,7 @@ pub fn retain_current_incarnation_grants(
     roles: &[GrantedRole],
     bindings: Option<&std::collections::BTreeMap<String, String>>,
     current: &std::collections::BTreeMap<String, String>,
+    honour_unbound: bool,
 ) -> Vec<GrantedRole> {
     roles
         .iter()
@@ -1755,6 +1757,9 @@ pub fn retain_current_incarnation_grants(
             use crate::project::CredentialIncarnation;
             let project = target_project(target);
             let minted = match bindings {
+                // `honour_unbound` off: an unbound token binds nothing (void on every project but
+                // `default`).
+                None if !honour_unbound => CredentialIncarnation::Missing,
                 None => CredentialIncarnation::PreIncarnation,
                 Some(b) => match b.get(project) {
                     Some(inc) => CredentialIncarnation::Bound(inc),
@@ -4523,7 +4528,8 @@ mod tests {
             names(retain_current_incarnation_grants(
                 &roles,
                 Some(&bound),
-                &current
+                &current,
+                true
             )),
             vec!["admin", "default/blog", "acme/web", "old/*"]
         );
@@ -4534,7 +4540,8 @@ mod tests {
             names(retain_current_incarnation_grants(
                 &roles,
                 Some(&bound),
-                &recreated
+                &recreated,
+                true
             )),
             vec!["admin", "default/blog", "old/*"]
         );
@@ -4549,7 +4556,8 @@ mod tests {
                 names(retain_current_incarnation_grants(
                     &roles,
                     Some(&bound),
-                    &now
+                    &now,
+                    true
                 )),
                 vec!["admin", "default/blog", "old/*"],
                 "{gone}"
@@ -4561,7 +4569,8 @@ mod tests {
                 names(retain_current_incarnation_grants(
                     &roles,
                     Some(&claims),
-                    &now
+                    &now,
+                    true
                 )),
                 vec!["admin", "default/blog", "old/*"],
                 "{gone} claimed"
@@ -4574,7 +4583,8 @@ mod tests {
             names(retain_current_incarnation_grants(
                 &roles,
                 Some(&bound),
-                &missing
+                &missing,
+                true
             )),
             vec!["admin", "default/blog", "old/*"]
         );
@@ -4585,14 +4595,34 @@ mod tests {
             names(retain_current_incarnation_grants(
                 &roles,
                 Some(&partial),
-                &current
+                &current,
+                true
             )),
             vec!["admin", "default/blog", "acme/web"]
         );
-        // An unbound (pre-0.78) token: honoured only on the pre-0.78 project.
+        // An unbound (pre-0.78) token: honoured only on the pre-0.78 project…
         assert_eq!(
-            names(retain_current_incarnation_grants(&roles, None, &current)),
+            names(retain_current_incarnation_grants(
+                &roles, None, &current, true
+            )),
             vec!["admin", "default/blog", "old/*"]
+        );
+        // …and nowhere once `honour_unbound_tokens` is off (global + `default` grants stay).
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles, None, &current, false
+            )),
+            vec!["admin", "default/blog"]
+        );
+        // The switch never touches a bound token.
+        assert_eq!(
+            names(retain_current_incarnation_grants(
+                &roles,
+                Some(&bound),
+                &current,
+                false
+            )),
+            vec!["admin", "default/blog", "acme/web", "old/*"]
         );
     }
 }

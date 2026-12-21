@@ -85,6 +85,40 @@ impl ProjectDataPurger for NodeProjectDataPurger {
         Ok(removed)
     }
 
+    async fn scope_segments(
+        &self,
+        name: &str,
+    ) -> Result<boatramp_core::deploy::ScopeSegments, String> {
+        let mut out = boatramp_core::deploy::ScopeSegments::default();
+        // The RAW default store: an un-re-homed default project's bare objects live there.
+        if let Some(store) = &self.payloads {
+            for family in ["hblob/", "mqp/", "mqgp/"] {
+                let bare = format!("{family}{name}");
+                let prefix = format!("{bare}/");
+                for meta in store
+                    .list(&bare)
+                    .await
+                    .map_err(|e| format!("list {bare}: {e}"))?
+                {
+                    if meta.key == bare {
+                        out.bare_marker = true;
+                    } else if let Some(rest) = meta.key.strip_prefix(&prefix) {
+                        out.segments
+                            .insert(rest.split('/').next().unwrap_or("").to_string());
+                    }
+                }
+            }
+        }
+        if let Some(sql) = &self.sql {
+            out.merge(
+                sql.scope_segments(name)
+                    .await
+                    .map_err(|e| format!("per-site SQL under {name:?}: {e}"))?,
+            );
+        }
+        Ok(out)
+    }
+
     async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for (store, prefix) in self.object_prefixes(project) {
@@ -122,6 +156,50 @@ mod tests {
             .put(key, body, boatramp_core::PutMeta { content_type: None })
             .await
             .unwrap();
+    }
+
+    /// Round 6 MEDIUM-1: the purger reports what the RAW object store and the per-site SQL files
+    /// hold under a scope — the bare default-scope items (`{dir}/<name>.db`) and every second
+    /// segment (`hblob/<name>/<seg>/…`, `mqgp/<name>/<seg>/…`, `{dir}/<name>/<seg>[.db]`) — and
+    /// nothing of a sibling name.
+    #[tokio::test]
+    async fn scope_segments_read_the_raw_stores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
+            tmp.path().join("blobs"),
+        ));
+        let sql_dir = tmp.path().join("handlers-sql");
+        std::fs::create_dir_all(sql_dir.join("blog").join("named")).unwrap();
+        std::fs::write(sql_dir.join("blog.db"), b"").unwrap();
+        std::fs::write(sql_dir.join("blog").join("analytics.db"), b"").unwrap();
+        std::fs::write(sql_dir.join("blog").join("analytics.db-wal"), b"").unwrap();
+        let sql: Arc<dyn SqlBackends> = Arc::new(
+            boatramp_storage::sql_libsql::LibsqlSqlBackends::local(&sql_dir),
+        );
+        put(store.as_ref(), "hblob/blog/c/x.bin").await;
+        put(store.as_ref(), "mqgp/blog/bus/t/1").await;
+        put(store.as_ref(), "hblob/blog2/c/x.bin").await;
+        let purger = NodeProjectDataPurger::new(None, Some(store), Some(sql));
+        let found = purger.scope_segments("blog").await.unwrap();
+        assert!(found.bare_marker, "the default site's bare database");
+        assert_eq!(
+            found.segments,
+            ["analytics", "bus", "c", "named"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert_eq!(
+            purger.scope_segments("acme").await.unwrap(),
+            Default::default()
+        );
+        // A bare single-segment object (`mqp/<name>`) is a default resource's own marker.
+        let objects: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
+            tmp.path().join("objects"),
+        ));
+        put(objects.as_ref(), "mqp/solo").await;
+        let purger = NodeProjectDataPurger::new(None, Some(objects), None);
+        assert!(purger.scope_segments("solo").await.unwrap().bare_marker);
     }
 
     /// (h): an OLD owner's project data — control-plane KV data plane (handler KV, messages,

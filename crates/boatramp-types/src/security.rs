@@ -135,6 +135,7 @@ impl SecurityProfile {
                 allow_implicit_routing: false,
                 require_pop: false,
                 require_channel_bound_tokens: false,
+                honour_unbound_tokens: true,
                 require_domain_verification: true,
                 allow_env_secret_refs: false,
                 allow_guest_email: false,
@@ -186,6 +187,7 @@ impl SecurityProfile {
                 allow_implicit_routing: true,
                 require_pop: false,
                 require_channel_bound_tokens: false,
+                honour_unbound_tokens: true,
                 require_domain_verification: true,
                 allow_env_secret_refs: true,
                 allow_guest_email: true,
@@ -235,6 +237,7 @@ impl SecurityProfile {
                 allow_implicit_routing: true,
                 require_pop: false,
                 require_channel_bound_tokens: false,
+                honour_unbound_tokens: true,
                 // Dev serves arbitrary test hosts locally; the gate is off.
                 require_domain_verification: false,
                 allow_env_secret_refs: true,
@@ -423,6 +426,13 @@ pub struct PostureOverrides {
     /// Requires `--tls rpk` with channel binding on the listener (RFC 7250 client
     /// auth); see the bootstrap-TLS how-to.
     pub require_channel_bound_tokens: Option<bool>,
+    /// Keep honouring a role token minted before 0.78 — one with no project incarnation bindings —
+    /// on a project created before 0.78 (`true` in every profile for 0.78; a later release will
+    /// default it off). Such a token cannot tell a project from a later one re-created under the
+    /// same name by a 0.77 node, so turn this off once every pre-0.78 project-scoped token has been
+    /// re-minted (`boatramp_unbound_token_uses_total{outcome="honoured"}` stays at zero). Off ⇒ its
+    /// project-scoped grants are void everywhere (global and `default`-project grants are kept).
+    pub honour_unbound_tokens: Option<bool>,
     /// Refuse to serve a non-local `Host` that isn't a verified, attached
     /// virtualhost (serve the pending page instead). On under multi-/single-tenant.
     /// Setting `false` here (file + restart) disables the gate fleet-wide; a single
@@ -693,6 +703,11 @@ impl SecurityConfig {
             o.require_channel_bound_tokens.is_some(),
         );
         row(
+            "honour_unbound_tokens",
+            p.honour_unbound_tokens.to_string(),
+            o.honour_unbound_tokens.is_some(),
+        );
+        row(
             "allow_env_secret_refs",
             p.allow_env_secret_refs.to_string(),
             o.allow_env_secret_refs.is_some(),
@@ -917,6 +932,9 @@ pub struct SecurityPosture {
     /// missing/mismatched channel key is refused (no downgrade). Needs `--tls rpk`
     /// with channel binding enabled on the listener.
     pub require_channel_bound_tokens: bool,
+    /// Keep honouring a pre-0.78 role token (no project incarnation bindings) on a project created
+    /// before 0.78. On in every profile for 0.78; see the override's docs.
+    pub honour_unbound_tokens: bool,
     /// Refuse to serve a **non-local** `Host` that is not a verified, attached
     /// virtualhost — the request gets the "verification pending" holding page
     /// instead of any `default_site`/implicit fallback. On under multi-/single-
@@ -1111,6 +1129,9 @@ fn apply(mut base: SecurityPosture, o: &PostureOverrides) -> SecurityPosture {
     }
     if let Some(v) = o.require_channel_bound_tokens {
         base.require_channel_bound_tokens = v;
+    }
+    if let Some(v) = o.honour_unbound_tokens {
+        base.honour_unbound_tokens = v;
     }
     if let Some(v) = o.require_domain_verification {
         base.require_domain_verification = v;
@@ -1431,6 +1452,34 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("require_pop") && l.contains("true") && l.contains("override"))
         );
+    }
+
+    /// Round 6 LOW-3: `honour_unbound_tokens` is ON in every 0.78 profile, and an override turns it
+    /// off (shown as an override in `explain`).
+    #[test]
+    fn honour_unbound_tokens_defaults_on_everywhere_and_overrides() {
+        for profile in [
+            SecurityProfile::MultiTenant,
+            SecurityProfile::SingleTenant,
+            SecurityProfile::Dev,
+        ] {
+            assert!(
+                profile.preset().honour_unbound_tokens,
+                "{}",
+                profile.as_str()
+            );
+        }
+        let cfg = SecurityConfig {
+            overrides: PostureOverrides {
+                honour_unbound_tokens: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!cfg.resolve().unwrap().honour_unbound_tokens);
+        assert!(cfg.explain().unwrap().lines().any(|l| {
+            l.contains("honour_unbound_tokens") && l.contains("false") && l.contains("override")
+        }));
     }
 
     #[test]

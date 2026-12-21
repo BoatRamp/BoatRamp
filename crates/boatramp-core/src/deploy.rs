@@ -4391,33 +4391,106 @@ impl DeployStore {
         Ok(names)
     }
 
-    /// Why `name` cannot be used as a name-keyed project scope right now, if it cannot: the
-    /// default-scope re-home is unfinished ([`default_scope_rehome_unfinished`](Self::default_scope_rehome_unfinished))
-    /// and the default project has a site or compute workload of that name, so `{family}{name}/…`
-    /// (guest KV, messaging, blobs, per-site SQL files) holds — or may hold — the DEFAULT project's
-    /// data. A project of the name is then neither created, nor purged, nor counted for leftovers:
-    /// purging would delete the default project's data, and creating would hand it over.
+    /// Why `name` cannot be used as a name-keyed project scope right now, if it cannot. While the
+    /// default-scope re-home is unfinished ([`default_scope_rehome_unfinished`](Self::default_scope_rehome_unfinished)),
+    /// the default project's data plane lives at the bare `{family}{scope}/…` spelling — a site's at
+    /// `{site}/…`, a function's at `fn/<function>/…`, a compute workload's blobs at `_compute/…` —
+    /// which is exactly project `name`'s keyspace. The name collides when:
+    /// - it is a reserved scope segment (`fn`, `bus`, or one starting with `_`, like `_compute`);
+    /// - the default project has a site (configured or deployed) or compute workload of that name; or
+    /// - the data actually stored under `{name}/…` — every [`DEFAULT_SCOPE_FAMILIES`](crate::migrate::DEFAULT_SCOPE_FAMILIES)
+    ///   KV family, plus the blob objects and per-site SQL files the node's [`ProjectDataPurger`]
+    ///   reports — has a bare marker, or a second segment that is not one of project `name`'s own
+    ///   (its sites, compute workloads, and the reserved segments). For a name with no project that
+    ///   is everything under it. Derived from the keys themselves, never from a config list alone.
+    ///
+    /// A project of the name is then neither created, nor deleted, nor purged, nor counted for
+    /// leftovers: purging would delete the default project's data, and creating would hand it over.
     pub async fn default_scope_name_collision(
         &self,
         name: &str,
     ) -> Result<Option<String>, DeployError> {
-        if name == crate::project::DEFAULT_PROJECT {
+        if name == crate::project::DEFAULT_PROJECT
+            || !self.default_scope_rehome_unfinished().await?
+        {
             return Ok(None);
         }
-        // The cheap check first: the migration-state probe may scan the data-plane families.
-        if !self.default_project_scope_names().await?.contains(name) {
-            return Ok(None);
+        let finish = "Finish the migration first — `boatramp migrate`, `boatramp blob rehome \
+                      --finalize`, then `boatramp migrate --finalize`.";
+        if crate::project::RESERVED_SCOPE_PREFIXES.contains(&name) || name.starts_with('_') {
+            return Ok(Some(format!(
+                "`{name}` is a reserved data-plane scope segment, and until the default-scope \
+                 migration is finished the default project's own `{name}/…` data (its functions, \
+                 bus or compute namespaces) shares that keyspace. {finish}"
+            )));
         }
-        if !self.default_scope_rehome_unfinished().await? {
-            return Ok(None);
+        if self.default_project_scope_names().await?.contains(name) {
+            return Ok(Some(format!(
+                "the `default` project has a site or compute workload named `{name}`, and until \
+                 the default-scope migration is finished its data shares the `{name}/` data-plane \
+                 keyspace (guest KV, messaging, blobs, SQL databases) a project of that name uses. \
+                 {finish} Or rename the default-project resource."
+            )));
         }
-        Ok(Some(format!(
-            "the `default` project has a site or compute workload named `{name}`, and until the \
-             default-scope migration is finished its data shares the `{name}/` data-plane keyspace \
-             (guest KV, messaging, blobs, SQL databases) a project of that name uses. Finish the \
-             migration first — `boatramp migrate`, `boatramp blob rehome --finalize`, then \
-             `boatramp migrate --finalize` — or rename the default-project resource."
-        )))
+        if let Some(what) = self.unattributable_scope_data(name).await? {
+            return Ok(Some(format!(
+                "data under the `{name}/` data-plane keyspace ({what}) is not attributable to a \
+                 project `{name}`, and until the default-scope migration is finished it may be the \
+                 `default` project's. {finish}"
+            )));
+        }
+        Ok(None)
+    }
+
+    /// The first stored item under scope `name` that project `name` does not own (see
+    /// [`default_scope_name_collision`](Self::default_scope_name_collision)), if any.
+    async fn unattributable_scope_data(&self, name: &str) -> Result<Option<String>, DeployError> {
+        let mut own: std::collections::BTreeSet<String> = crate::project::RESERVED_SCOPE_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        own.insert(COMPUTE_SCOPE_SEGMENT.to_string());
+        for kind in ["site", "current", "compute"] {
+            let prefix = format!("project/{name}/{kind}/");
+            for key in self.kv.list_prefix(&prefix).await? {
+                if let Some(seg) = key
+                    .strip_prefix(&prefix)
+                    .and_then(|r| r.split('/').next())
+                    .filter(|s| !s.is_empty())
+                {
+                    own.insert(seg.to_string());
+                }
+            }
+        }
+        for family in crate::migrate::DEFAULT_SCOPE_FAMILIES {
+            let marker = format!("{family}{name}");
+            if self.kv.get(&marker).await?.is_some() {
+                return Ok(Some(marker));
+            }
+            let prefix = format!("{family}{name}/");
+            for key in self.kv.list_prefix(&prefix).await? {
+                let seg = key
+                    .strip_prefix(&prefix)
+                    .and_then(|r| r.split('/').next())
+                    .unwrap_or("");
+                if !own.contains(seg) {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        if let Some(purger) = self.data_purger() {
+            let found = purger
+                .scope_segments(name)
+                .await
+                .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)))?;
+            if found.bare_marker {
+                return Ok(Some(format!("a bare `{name}` object or database")));
+            }
+            if let Some(seg) = found.segments.iter().find(|s| !own.contains(*s)) {
+                return Ok(Some(format!("`{name}/{seg}/` objects or databases")));
+            }
+        }
+        Ok(None)
     }
 
     /// The other direction of [`default_scope_name_collision`](Self::default_scope_name_collision):
@@ -4629,6 +4702,13 @@ impl DeployStore {
                 "project `{project}`'s data cannot be purged yet: {why}"
             )));
         }
+        self.purge_project_data_plane_unchecked(project).await
+    }
+
+    async fn purge_project_data_plane_unchecked(
+        &self,
+        project: &str,
+    ) -> Result<usize, DeployError> {
         let mut purged = 0;
         for prefix in project_data_plane_prefixes(project) {
             loop {
@@ -4737,9 +4817,20 @@ impl DeployStore {
         &self,
         roles: &[crate::authz::GrantedRole],
     ) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), DeployError> {
+        // Bind what the authorizer will SEE: grants normalized with the policy in effect (a legacy
+        // bare site target `publisher:blog` is the `default` project's `default/blog`, which needs
+        // no binding — not a project `blog`). A stored policy that does not decode is replaced by
+        // the built-in default, exactly as the authorizer does.
+        let policy = self
+            .get_authz_policy()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let normalized = policy.normalize_grants(roles);
         let mut bindings = std::collections::BTreeMap::new();
         let mut missing = Vec::new();
-        for project in crate::authz::bound_grant_projects(roles) {
+        for project in crate::authz::bound_grant_projects(&normalized) {
             let inc = load_project_incarnation(self.kv.as_ref(), &project).await?;
             if crate::project::is_live_incarnation(&inc) {
                 bindings.insert(project, inc);
@@ -5125,6 +5216,20 @@ impl DeployStore {
                 "project `{project}` cannot be purged yet: {why}"
             )));
         }
+        self.purge_project_prechecked(project).await
+    }
+
+    /// [`purge_project`](Self::purge_project) for a caller that ran
+    /// [`default_scope_name_collision`](Self::default_scope_name_collision) itself BEFORE tearing
+    /// the project down (the force-delete cascade: once its sites are gone, what they left under
+    /// the name no longer attributes to the project, so a re-check would refuse the very purge the
+    /// up-front check cleared). Never call it without that check.
+    pub async fn purge_project_prechecked(&self, project: &str) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Err(DeployError::Conflict(
+                "the `default` project cannot be deleted".to_string(),
+            ));
+        }
         // Hold the domain-claim lock: delete_site already ran per-site under it, but a
         // residual `project/<proj>/…` routing key (if any) is swept here, so serialize
         // against concurrent domain claims for consistency.
@@ -5187,7 +5292,7 @@ impl DeployStore {
         }
         // The project's data plane outside `project/<p>/` (KV, messaging, sessions, caches, …),
         // and the node's blob objects + per-site SQL databases of it.
-        self.purge_project_data_plane(project).await?;
+        self.purge_project_data_plane_unchecked(project).await?;
         if let Some(purger) = self.data_purger() {
             purger
                 .purge_project_data(project)
@@ -6473,7 +6578,37 @@ pub trait ProjectDataPurger: Send + Sync {
     async fn purge_project_data(&self, project: &str) -> Result<usize, String>;
     /// Whether anything of `project` remains (a sample of what, for an operator message).
     async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String>;
+    /// What the node's object store and per-site SQL files hold under scope `name` — read RAW,
+    /// before any default-scope translation — so a name whose keyspace the default project still
+    /// shares is told apart (see [`DeployStore::default_scope_name_collision`]). The default
+    /// reports nothing: a node with no such store has nothing there to purge either.
+    async fn scope_segments(&self, _name: &str) -> Result<ScopeSegments, String> {
+        Ok(ScopeSegments::default())
+    }
 }
+
+/// What is stored under one data-plane scope `name`: the second-level segments present
+/// (`{family}{name}/{seg}/…`, `{dir}/{name}/{seg}[.db]`), and whether a bare single-segment item
+/// (`{family}{name}`, `{dir}/{name}.db`) exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeSegments {
+    /// A bare item named exactly `name` exists (a default site's own database or marker).
+    pub bare_marker: bool,
+    /// The distinct second-level segments present.
+    pub segments: std::collections::BTreeSet<String>,
+}
+
+impl ScopeSegments {
+    /// Fold `other` in.
+    pub fn merge(&mut self, other: Self) {
+        self.bare_marker |= other.bare_marker;
+        self.segments.extend(other.segments);
+    }
+}
+
+/// The reserved scope segment a compute workload's private blob namespace lives under
+/// (`hblob/{project}/_compute/{workload}/…`).
+pub const COMPUTE_SCOPE_SEGMENT: &str = "_compute";
 
 /// The stored incarnation of a project: the random id, bound to what distinguishes a RE-CREATE of
 /// the name from an update of the same project — the record's `name` and `created_at`. An update
@@ -8011,6 +8146,46 @@ mod tests {
         assert!(y2 != y1 && y2 != "stale", "{y2}");
     }
 
+    /// Round 6 LOW-2: a token binds what the authorizer will see — grants normalized with the
+    /// policy. A legacy bare site target (`publisher:blog`) is the `default` project's
+    /// `default/blog`: no binding, and no "no such project" refusal; a project role on `blog`
+    /// binds project `blog`.
+    #[tokio::test]
+    async fn mint_bindings_follow_the_normalized_grants() {
+        use crate::authz::GrantedRole;
+        use crate::kv::MemoryKv;
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let legacy = [GrantedRole::scoped("publisher", "blog")];
+        let (b, missing) = store.role_incarnation_bindings(&legacy).await.unwrap();
+        assert!(b.is_empty() && missing.is_empty(), "{b:?} {missing:?}");
+        store.put_project(&project_named("blog", 1)).await.unwrap();
+        let (b, _) = store.role_incarnation_bindings(&legacy).await.unwrap();
+        assert!(b.is_empty(), "still the default project's: {b:?}");
+        let (b, _) = store
+            .role_incarnation_bindings(&[GrantedRole::scoped("project_admin", "blog")])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.get("blog"),
+            Some(&store.project_incarnation("blog").await.unwrap())
+        );
+    }
+
+    /// A purger that only reports fixed scope segments.
+    struct Segments(ScopeSegments);
+    #[async_trait::async_trait]
+    impl ProjectDataPurger for Segments {
+        async fn purge_project_data(&self, _: &str) -> Result<usize, String> {
+            Ok(0)
+        }
+        async fn project_data_remains(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        async fn scope_segments(&self, _: &str) -> Result<ScopeSegments, String> {
+            Ok(self.0.clone())
+        }
+    }
+
     /// HIGH (round 5): while the default-scope re-home is unfinished — the store un-migrated (the
     /// default project's data at the bare `{family}{site}/…` spelling) or in migration 2's dual
     /// soak (the bare copies still there) — a name equal to a default-project site shares that
@@ -8102,6 +8277,109 @@ mod tests {
                 .set_site_config(ProjectRef::DEFAULT, "acme", &SiteConfig::default())
                 .await
                 .unwrap();
+
+            // Round 6 MEDIUM-1: the default project's FUNCTIONS live at the bare `fn/<function>`
+            // scope — project `fn`'s keyspace (a project that predates the `fn` reservation).
+            kv.put("hkv/fn/mailer/k", b"default function's data".to_vec())
+                .await
+                .unwrap();
+            kv.put("mq/fn/mailer/1", b"queued".to_vec()).await.unwrap();
+            let fn_project = project_named("fn", 1);
+            let fn_hash = fn_project.id();
+            kv.put(
+                &crate::project::spec_key(&fn_hash),
+                serde_json::to_vec(&fn_project).unwrap(),
+            )
+            .await
+            .unwrap();
+            kv.put(&crate::project::pointer_key("fn"), fn_hash.into_bytes())
+                .await
+                .unwrap();
+            let reserved = |r: Result<(), DeployError>, what: &str| match r {
+                Err(DeployError::Conflict(m)) => {
+                    assert!(m.contains("boatramp migrate"), "{what} ({dual}): {m}");
+                }
+                other => panic!("{what} ({dual}) must be refused: {other:?}"),
+            };
+            reserved(store.purge_project("fn").await.map(|_| ()), "purge fn");
+            reserved(store.delete_project("fn").await.map(|_| ()), "delete fn");
+            reserved(
+                store.project_name_data_leftovers("fn", 8).await.map(|_| ()),
+                "leftovers fn",
+            );
+            reserved(
+                store
+                    .default_scope_name_collision("_compute")
+                    .await
+                    .unwrap()
+                    .map_or(Ok(()), |m| {
+                        Err(DeployError::Conflict(format!("{m} boatramp migrate")))
+                    }),
+                "_compute",
+            );
+            assert!(kv.get("hkv/fn/mailer/k").await.unwrap().is_some());
+            assert!(kv.get("mq/fn/mailer/1").await.unwrap().is_some());
+
+            // Derived from the KEYS: a name no config lists, whose stored data no project owns
+            // (a default site deleted earlier, say), is refused too…
+            kv.put("hkv/ghost/k", b"default's".to_vec()).await.unwrap();
+            let err = store
+                .put_project(&project_named("ghost", 1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeployError::Conflict(m) if m.contains("not attributable")),
+                "{err}"
+            );
+            // …while a live project's own site data attributes to it, and a stray second segment
+            // under it does not.
+            store.put_project(&project_named("shop", 1)).await.unwrap();
+            store
+                .set_site_config(ProjectRef::new("shop"), "web", &SiteConfig::default())
+                .await
+                .unwrap();
+            kv.put("hkv/shop/web/k", b"shop's".to_vec()).await.unwrap();
+            kv.put("hkv/shop/fn/f/k", b"shop's function".to_vec())
+                .await
+                .unwrap();
+            assert_eq!(
+                store.default_scope_name_collision("shop").await.unwrap(),
+                None
+            );
+            kv.put("mqgstate/shop/zzz/g", b"default's?".to_vec())
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some_and(|m| m.contains("mqgstate/shop/zzz/g"))
+            );
+            kv.delete("mqgstate/shop/zzz/g").await.unwrap();
+            // The node's object store / SQL files count the same way.
+            store.set_project_data_purger(Arc::new(Segments(ScopeSegments {
+                bare_marker: false,
+                segments: ["web".to_string(), "stray".to_string()].into(),
+            })));
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some_and(|m| m.contains("shop/stray/"))
+            );
+            store.set_project_data_purger(Arc::new(Segments(ScopeSegments {
+                bare_marker: true,
+                segments: Default::default(),
+            })));
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
 
         // Finalized: the bare copies are gone, the name is free, and the project's purge never

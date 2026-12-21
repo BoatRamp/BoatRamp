@@ -706,6 +706,35 @@ impl SqlBackends for LibsqlSqlBackends {
         }
     }
 
+    async fn scope_segments(
+        &self,
+        name: &str,
+    ) -> Result<boatramp_core::deploy::ScopeSegments, SqlError> {
+        let mut out = boatramp_core::deploy::ScopeSegments::default();
+        let Mode::Local { dir } = &self.mode else {
+            return Ok(out);
+        };
+        if boatramp_core::project::validate_resource_name("project", name).is_err() {
+            return Ok(out);
+        }
+        out.bare_marker = dir.join(format!("{name}.db")).exists();
+        if let Ok(entries) = std::fs::read_dir(dir.join(name)) {
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let seg = if entry.path().is_dir() {
+                    file
+                } else if let Some(stem) = file.strip_suffix(".db") {
+                    stem.to_string()
+                } else {
+                    // `-wal` / `-shm` sidecars of a `.db` already counted.
+                    continue;
+                };
+                out.segments.insert(seg);
+            }
+        }
+        Ok(out)
+    }
+
     async fn database(
         &self,
         project: &str,

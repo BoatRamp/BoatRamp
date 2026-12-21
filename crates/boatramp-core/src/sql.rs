@@ -1811,6 +1811,13 @@ pub trait SqlBackends: Send + Sync {
     async fn project_databases(&self, _project: &str) -> Result<Vec<String>, SqlError> {
         Ok(Vec::new())
     }
+
+    /// What the per-site SQL store holds under scope `name`, read on disk (see
+    /// [`crate::deploy::ScopeSegments`]): a bare `{name}` database, and the segments under
+    /// `{name}/`. The default (nothing) is for a backend with no enumerable local layout.
+    async fn scope_segments(&self, _name: &str) -> Result<crate::deploy::ScopeSegments, SqlError> {
+        Ok(crate::deploy::ScopeSegments::default())
+    }
 }
 
 /// The outcome of a [`SqlBackends::move_database`] relocation — the resolved

@@ -755,6 +755,24 @@ impl BindingKind {
     }
 }
 
+/// Whether an operator `env` value is a TEMPLATE the launch renders from the bindings: it holds at
+/// least one complete `{{ name }}` placeholder (an opening `{{`, a non-empty name, a closing `}}`).
+/// A value that merely contains `{{` (an unclosed or empty placeholder) is a literal.
+pub fn is_env_template(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return false;
+        };
+        if !after[..close].trim().is_empty() {
+            return true;
+        }
+        rest = &after[close + 2..];
+    }
+    false
+}
+
 impl ComputeSpec {
     /// Refuse a spec whose [`bindings`](Self::bindings) would inject the SAME env var twice — two
     /// bindings of any kinds with the same (default or explicit) `url_env`, e.g. several named
@@ -780,7 +798,7 @@ impl ComputeSpec {
                     ));
                 }
                 if let Some(value) = self.env.get(&var)
-                    && !value.contains("{{")
+                    && !is_env_template(value)
                 {
                     return Err(format!(
                         "binding `{}` injects `{var}`, which `env` also sets to a literal: the \
@@ -2249,6 +2267,14 @@ mod tests {
             .env
             .insert("BOATRAMP_BLOB_URL".into(), "{{blob.a.url}}".into());
         assert!(templated.validate_binding_env().is_ok());
+        // Only a COMPLETE placeholder makes a template; `{{` alone (or `{{}}`) is a literal.
+        for literal in ["a{{b", "{{}}", "x {{ }} y", "}}{{"] {
+            let mut spec = with(vec![blob("")]);
+            spec.env.insert("BOATRAMP_BLOB_URL".into(), literal.into());
+            assert!(spec.validate_binding_env().is_err(), "{literal:?}");
+        }
+        assert!(is_env_template("pre {{ blob.url }} post"));
+        assert!(is_env_template("{{}} then {{x}}"));
         // `invoke` injects nothing.
         assert!(
             with(vec![
