@@ -373,6 +373,7 @@ pub(super) enum DomainGuard {
 /// site-config path so **neither** can attach an unverified domain — the routing-hijack guard.
 /// Diffs on the *canonical* host form (case/trailing-dot folded, wildcard `*.` preserved) so it
 /// agrees with the normalizing verification lookup and a case-variant can't launder a host in.
+#[cfg(feature = "admin")]
 pub(super) async fn check_added_domains_verified(
     deploy: &DeployStore,
     project: boatramp_core::project::ProjectRef<'_>,
