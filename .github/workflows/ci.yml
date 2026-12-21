@@ -1347,10 +1347,15 @@ jobs:
           # (2) A throwaway Postgres for the migration gate.
           pgbin="$(nix build --inputs-from . nixpkgs#postgresql_16 --no-link --print-out-paths | grep -v -- '-man$' | head -n1)/bin"
           rm -rf "$PGDATA_BASE" && mkdir -p "$PGDATA_BASE"
-          "$pgbin/initdb" -D "$PGDATA_BASE/data" -U postgres --auth=trust >/dev/null
+          # Password auth with a random, per-run password (never `trust`): the pool runner is shared,
+          # so another process on 127.0.0.1 must not be able to reach this database.
+          pgpass="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          printf '%s\n' "$pgpass" > "$PGDATA_BASE/pwfile" && chmod 600 "$PGDATA_BASE/pwfile"
+          "$pgbin/initdb" -D "$PGDATA_BASE/data" -U postgres --auth=scram-sha-256 --pwfile="$PGDATA_BASE/pwfile" >/dev/null
+          rm -f "$PGDATA_BASE/pwfile"
           "$pgbin/pg_ctl" -D "$PGDATA_BASE/data" -o "-p 55433 -k '' -c listen_addresses=127.0.0.1" -l "$PGDATA_BASE/log" -w start
           trap '"$pgbin/pg_ctl" -D "$PGDATA_BASE/data" -m fast stop || true' EXIT
-          export BOATRAMP_TEST_PG_URL=postgres://postgres@127.0.0.1:55433/postgres
+          export BOATRAMP_TEST_PG_URL="postgres://postgres:${pgpass}@127.0.0.1:55433/postgres"
           gate() { # <label> <expected passes> <markers...> -- <cargo test args...>
             local label="$1" passes="$2"; shift 2
             local markers=()
