@@ -1868,6 +1868,7 @@ pub fn verify_capability(
     now_unix: u64,
     expected_audience: &str,
     audience_incarnation: &str,
+    honour_unbound: bool,
 ) -> Result<CapabilityGrant, TokenError> {
     let claims = verify_envelope(token, public)?;
     // A capability crosses the tenant boundary, so its expiry is a HARD verify-side invariant (R5):
@@ -1911,6 +1912,8 @@ pub fn verify_capability(
     // at a later project created under the same name.
     let minted = match &minted_incarnation {
         Some(inc) => crate::project::CredentialIncarnation::Bound(inc),
+        // `honour_unbound_tokens` off: an unbound capability binds nothing.
+        None if !honour_unbound => crate::project::CredentialIncarnation::Missing,
         None => crate::project::CredentialIncarnation::PreIncarnation,
     };
     if !crate::project::credential_incarnation_holds(
@@ -3115,23 +3118,23 @@ mod tests {
         .await
         .unwrap();
         // Round-trip at the right audience returns B + the granted subset name; no app-context ⇒ empty.
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1", true).unwrap();
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(grant.public, "storefront");
         assert!(grant.context.is_empty(), "no app-context was minted");
         // Audience binding: presented at a DIFFERENT project ⇒ refused (no cross-project replay).
-        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1").is_err());
+        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1", true).is_err());
         // Expired ⇒ refused.
-        assert!(verify_capability(&cap, &pubkey, 2000, "shop", "i1").is_err());
+        assert!(verify_capability(&cap, &pubkey, 2000, "shop", "i1", true).is_err());
         // A stranger's key can't verify (a forged target tenant fails the signature).
         let stranger = LocalSigner::generate(TokenAlg::Es256);
-        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1").is_err());
+        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1", true).is_err());
         // Cross-kind confusion: a signed context is NOT a capability, and a capability is NOT a
         // context (so a capability can never be redeemed as an own-tenant fact and vice-versa).
         let ctx = mint_context("tenant_B", None, 300, 1000, &signer)
             .await
             .unwrap();
-        assert!(verify_capability(&ctx, &pubkey, 1000, "shop", "i1").is_err());
+        assert!(verify_capability(&ctx, &pubkey, 1000, "shop", "i1", true).is_err());
         assert!(verify_context(&cap, &pubkey, 1000).is_err());
     }
 
@@ -3161,23 +3164,26 @@ mod tests {
             }
         };
         let bound = mint("shop", Some("i1")).await;
-        assert!(verify_capability(&bound, &pubkey, 1000, "shop", "i1").is_ok());
+        assert!(verify_capability(&bound, &pubkey, 1000, "shop", "i1", true).is_ok());
         for now in ["i2", "implicit", "stale", "legacy-5"] {
             assert!(
-                verify_capability(&bound, &pubkey, 1000, "shop", now).is_err(),
+                verify_capability(&bound, &pubkey, 1000, "shop", now, true).is_err(),
                 "{now}"
             );
         }
         let unbound = mint("shop", None).await;
-        assert!(verify_capability(&unbound, &pubkey, 1000, "shop", "legacy-5").is_ok());
+        assert!(verify_capability(&unbound, &pubkey, 1000, "shop", "legacy-5", true).is_ok());
+        // Round 7 (d): with `honour_unbound_tokens` off, never.
+        assert!(verify_capability(&unbound, &pubkey, 1000, "shop", "legacy-5", false).is_err());
+        assert!(verify_capability(&bound, &pubkey, 1000, "shop", "i1", false).is_ok());
         for now in ["i1", "implicit", "stale"] {
             assert!(
-                verify_capability(&unbound, &pubkey, 1000, "shop", now).is_err(),
+                verify_capability(&unbound, &pubkey, 1000, "shop", now, true).is_err(),
                 "{now}"
             );
         }
         let default = mint("default", None).await;
-        assert!(verify_capability(&default, &pubkey, 1000, "default", "default").is_ok());
+        assert!(verify_capability(&default, &pubkey, 1000, "default", "default", true).is_ok());
     }
 
     #[tokio::test]
@@ -3203,7 +3209,7 @@ mod tests {
         .await
         .unwrap();
         // The verified grant surfaces the app-context verbatim (host never interprets it) alongside B.
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1", true).unwrap();
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(
             grant.context.get("sub").map(String::as_str),
@@ -3212,7 +3218,7 @@ mod tests {
         assert_eq!(grant.context.get("plan").map(String::as_str), Some("pro"));
         // The context is integrity-protected: a stranger's key can't verify (so it can't be forged).
         let stranger = LocalSigner::generate(TokenAlg::Es256);
-        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1").is_err());
+        assert!(verify_capability(&cap, &stranger.public_key(), 1000, "shop", "i1", true).is_err());
 
         // R6 bounds are enforced at mint: too many entries, or too many bytes, are refused.
         let too_many: BTreeMap<String, String> = (0..MAX_APP_CONTEXT_ENTRIES + 1)
@@ -3278,7 +3284,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1").unwrap();
+        let grant = verify_capability(&cap, &pubkey, 1000, "shop", "i1", true).unwrap();
         // The real target facts win; the shadow keys did not leak into them.
         assert_eq!(grant.tenant, "tenant_B");
         assert_eq!(grant.public, "storefront");
@@ -3292,7 +3298,7 @@ mod tests {
             Some("other-project")
         );
         // And the token still only redeems at its real audience.
-        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1").is_err());
+        assert!(verify_capability(&cap, &pubkey, 1000, "other-project", "i1", true).is_err());
     }
 
     #[tokio::test]
@@ -3321,7 +3327,7 @@ mod tests {
             .build();
         let token = sign_claims(claims, &signer).await.unwrap();
         assert!(
-            verify_capability(&token, &pubkey, 1000, "shop", "i1").is_err(),
+            verify_capability(&token, &pubkey, 1000, "shop", "i1", true).is_err(),
             "an exp-less capability must be refused (R5 enforced at verify)"
         );
     }
@@ -4179,7 +4185,7 @@ mod tests {
             matches!(verify(&s3, &public, NOW + 1), Err(TokenError::Claims(_))),
             "an s3-session must be refused by the role verifier (domain separation)"
         );
-        assert!(verify_capability(&s3, &public, NOW + 1, "acme", "i1").is_err());
+        assert!(verify_capability(&s3, &public, NOW + 1, "acme", "i1", true).is_err());
         assert!(verify_context(&s3, &public, NOW + 1).is_err());
         assert!(verify_session(&s3, &public, NOW + 1).is_err());
         assert!(verify_join(&s3, &public, NOW + 1).is_err());
@@ -4495,7 +4501,7 @@ mod tests {
             matches!(verify(&run, &public, NOW + 1), Err(TokenError::Claims(_))),
             "a run-cap must be refused by the role verifier (domain separation)"
         );
-        assert!(verify_capability(&run, &public, NOW + 1, "acme", "i1").is_err());
+        assert!(verify_capability(&run, &public, NOW + 1, "acme", "i1", true).is_err());
         assert!(verify_s3_session(&run, &public, NOW + 1).is_err());
         // And a role / s3 / capability token all fail the run-cap kind check.
         let role = mint(&claims(), &signer).await.unwrap();

@@ -703,6 +703,10 @@ struct HandlerRuntimeInner {
     /// at each in-project enforcement point via [`HandlerRuntimeInner::project_tenancy_knobs`];
     /// **unset / a project not listed ⇒ the node base** (today's behavior). Set once at startup.
     #[cfg(feature = "handlers")]
+    /// Whether a credential minted before project incarnations existed (a target capability with no
+    /// audience incarnation) is still honoured on a pre-0.78 project — the `honour_unbound_tokens`
+    /// posture knob. Unset ⇒ the 0.78 default (on).
+    honour_unbound_credentials: std::sync::OnceLock<bool>,
     tenancy_posture_overrides: std::sync::OnceLock<
         Arc<std::collections::BTreeMap<String, boatramp_core::security::ResolvedProjectTenancy>>,
     >,
@@ -1149,6 +1153,7 @@ impl HandlerRuntime {
                 blob_upload_cloud_minter: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 tenancy_posture_overrides: std::sync::OnceLock::new(),
+                honour_unbound_credentials: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 delivery_config: std::sync::OnceLock::new(),
                 #[cfg(feature = "run-streaming")]
@@ -1976,6 +1981,16 @@ impl HandlerRuntime {
         if let Some(inner) = self.inner.as_ref() {
             let _ = inner.require_tenancy_declaration.set(require_declaration);
             let _ = inner.allow_cross_tenant_db.set(allow_cross_tenant);
+        }
+    }
+
+    /// Wire the `honour_unbound_tokens` posture knob: whether a target capability minted before
+    /// project incarnations existed is still redeemed on a pre-0.78 project. Set once at startup;
+    /// unset ⇒ the 0.78 default (on).
+    #[cfg(feature = "handlers")]
+    pub fn set_honour_unbound_credentials(&self, honour: bool) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.honour_unbound_credentials.set(honour);
         }
     }
 
@@ -8814,6 +8829,7 @@ mod tests {
                 target_handle: None,
                 capability_anchor: None,
                 project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
+                honour_unbound: true,
             }))
         };
 
@@ -9152,6 +9168,7 @@ mod tests {
             target_handle: None,
             capability_anchor: None,
             project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
+            honour_unbound: true,
         }));
 
         let out = crate::graphql_gateway::execute(&plan, &router, &serde_json::json!({})).await;

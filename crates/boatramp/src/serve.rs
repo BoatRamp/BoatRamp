@@ -4278,7 +4278,8 @@ fn spawn_s3_ingress(
     // Fold each operator-configured per-container policy onto the face state BEFORE it is `Arc`'d +
     // served. Empty slice ⇒ no policies registered ⇒ same-origin-only CORS + global default caps
     // (byte-for-byte current behaviour).
-    let state = listener::build_state(public_key, secret, deploy, guard);
+    let state = listener::build_state(public_key, secret, deploy, guard)
+        .with_unbound_sessions(options.posture.honour_unbound_tokens);
     let state = Arc::new(apply_s3_container_policies(state, container_policies));
     tokio::spawn(async move {
         tracing::info!(%addr, "serving local S3-ingress face (dedicated listener)");

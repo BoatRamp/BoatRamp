@@ -1799,11 +1799,17 @@ pub trait SqlBackends: Send + Sync {
         ))
     }
 
-    /// Delete every per-site database of `project` (its sites' default + named databases,
-    /// previews included) — the project was deleted, and a later project created under the
-    /// same name must not open them. Returns how many were removed. The default (`Ok(0)`) is for
+    /// Delete the per-site databases of `project` (its sites' default + named databases, previews
+    /// included) — the project was deleted, and a later project created under the same name must
+    /// not open them. `only` narrows the purge to those second-level segments (sites) under the
+    /// project — a purge while the default-scope re-home is unfinished (see
+    /// [`crate::deploy::PurgeScope`]). Returns how many were removed. The default (`Ok(0)`) is for
     /// a backend with nothing project-owned to remove.
-    async fn purge_project(&self, _project: &str) -> Result<usize, SqlError> {
+    async fn purge_project(
+        &self,
+        _project: &str,
+        _only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<usize, SqlError> {
         Ok(0)
     }
 
@@ -1812,11 +1818,16 @@ pub trait SqlBackends: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// What the per-site SQL store holds under scope `name`, read on disk (see
-    /// [`crate::deploy::ScopeSegments`]): a bare `{name}` database, and the segments under
-    /// `{name}/`. The default (nothing) is for a backend with no enumerable local layout.
-    async fn scope_segments(&self, _name: &str) -> Result<crate::deploy::ScopeSegments, SqlError> {
-        Ok(crate::deploy::ScopeSegments::default())
+    /// The first per-site database (or database directory) stored under scope `name` that is not
+    /// under one of the `own` second segments — or a bare `{name}` database — read on disk (see
+    /// [`crate::deploy::ProjectDataPurger::first_unowned`]). The default (nothing) is for a
+    /// backend with no enumerable local layout.
+    async fn first_unowned_scope_item(
+        &self,
+        _name: &str,
+        _own: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, SqlError> {
+        Ok(None)
     }
 }
 

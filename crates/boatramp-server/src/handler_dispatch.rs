@@ -1418,6 +1418,7 @@ async fn federation_gateway(
                 target_handle: target_handle.map(str::to_string),
                 capability_anchor,
                 project_incarnation: current_incarnation(inner, project).await,
+                honour_unbound: honour_unbound_credentials(inner),
             }));
         }
     }
@@ -2582,6 +2583,15 @@ impl BindingsTiming {
     }
 }
 
+/// The `honour_unbound_tokens` posture knob as wired on the runtime (unset ⇒ the 0.78 default, on).
+fn honour_unbound_credentials(inner: &HandlerRuntimeInner) -> bool {
+    inner
+        .honour_unbound_credentials
+        .get()
+        .copied()
+        .unwrap_or(true)
+}
+
 /// The current incarnation of `project` (a cached, invalidated read), for admitting a credential
 /// bound to it; an unreadable one is reported as no project at all (nothing bound admits).
 async fn current_incarnation(inner: &HandlerRuntimeInner, project: &str) -> String {
@@ -2919,6 +2929,7 @@ pub(super) async fn build_bindings(
                         target_handle,
                         project.as_str(),
                         &project_incarnation,
+                        honour_unbound_credentials(inner),
                         boatramp_core::time::now_unix(),
                     )
                 });
@@ -5444,7 +5455,10 @@ mod capability_minter_tests {
         let first = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
         let cap = mint().await.unwrap();
         let now = boatramp_core::time::now_unix();
-        assert!(boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &first).is_ok());
+        assert!(
+            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &first, true)
+                .is_ok()
+        );
 
         let deploy = DeployStore::new(
             Arc::new(crate::test_support::MemStorage::default()),
@@ -5454,7 +5468,8 @@ mod capability_minter_tests {
         let second = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
         assert_ne!(first, second);
         assert!(
-            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &second).is_err(),
+            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &second, true)
+                .is_err(),
             "the earlier incarnation's capability is never redeemed at the re-created project"
         );
     }

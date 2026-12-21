@@ -430,6 +430,10 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // when the operator posture allows it. A minted capability is verified against the same fleet
     // signer as the session cookie (wired just above), so this only enables the mint path + the TTL
     // ceiling; posture-off (or a zero ceiling) ⇒ not offered (a guest `mint` is access-denied).
+    // Whether a target capability minted before project incarnations existed is still redeemed on
+    // a pre-0.78 project (`honour_unbound_tokens`).
+    #[cfg(feature = "handlers")]
+    handlers.set_honour_unbound_credentials(options.posture.honour_unbound_tokens);
     #[cfg(feature = "capability")]
     if options.posture.allow_guest_mint_capability {
         handlers.set_capability_minting(options.posture.max_guest_capability_ttl_secs);

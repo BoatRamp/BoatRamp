@@ -56,80 +56,134 @@ impl NodeProjectDataPurger {
 /// topic (`<project>/…`): queue payloads and grouped-log payloads.
 const PAYLOAD_FAMILIES: [&str; 2] = ["mqp/", "mqgp/"];
 
+/// One page of a paged object listing.
+const PAGE: u32 = 256;
+
+/// Visit every object under `prefix` page by page (never the whole keyspace in memory), stopping as
+/// soon as `visit` returns `Some`.
+async fn scan_pages<T>(
+    store: &dyn Storage,
+    prefix: &str,
+    mut visit: impl FnMut(&str) -> Option<T>,
+) -> Result<Option<T>, String> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .list_page(prefix, cursor.as_deref(), PAGE)
+            .await
+            .map_err(|e| format!("list {prefix}: {e}"))?;
+        for meta in &page.metas {
+            if let Some(hit) = visit(&meta.key) {
+                return Ok(Some(hit));
+            }
+        }
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Delete every object under `prefix`, page by page. Returns how many were removed.
+async fn delete_pages(store: &dyn Storage, prefix: &str) -> Result<usize, String> {
+    let mut removed = 0;
+    loop {
+        // Always the FIRST page: what was deleted is gone, so the next page starts there.
+        let page = store
+            .list_page(prefix, None, PAGE)
+            .await
+            .map_err(|e| format!("list {prefix}: {e}"))?;
+        if page.metas.is_empty() {
+            return Ok(removed);
+        }
+        for meta in &page.metas {
+            store
+                .delete(&meta.key)
+                .await
+                .map_err(|e| format!("delete {}: {e}", meta.key))?;
+            removed += 1;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ProjectDataPurger for NodeProjectDataPurger {
-    async fn purge_project_data(&self, project: &str) -> Result<usize, String> {
+    async fn purge_project_data(
+        &self,
+        project: &str,
+        scope: &boatramp_core::deploy::PurgeScope,
+    ) -> Result<usize, String> {
         if project == boatramp_core::project::DEFAULT_PROJECT {
             return Err("the default project's data is never purged".to_string());
         }
         let mut removed = 0;
-        for (store, prefix) in self.object_prefixes(project) {
-            for meta in store
-                .list(&prefix)
-                .await
-                .map_err(|e| format!("list {prefix}: {e}"))?
-            {
-                store
-                    .delete(&meta.key)
-                    .await
-                    .map_err(|e| format!("delete {}: {e}", meta.key))?;
-                removed += 1;
+        for (store, base) in self.object_prefixes(project) {
+            for prefix in scope.prefixes(&base) {
+                removed += delete_pages(store.as_ref(), &prefix).await?;
             }
         }
         if let Some(sql) = &self.sql {
+            let only = match scope {
+                boatramp_core::deploy::PurgeScope::Whole => None,
+                boatramp_core::deploy::PurgeScope::Segments(segs) => Some(segs),
+            };
             removed += sql
-                .purge_project(project)
+                .purge_project(project, only)
                 .await
                 .map_err(|e| format!("purge the project's SQL databases: {e}"))?;
         }
         Ok(removed)
     }
 
-    async fn scope_segments(
+    async fn first_unowned(
         &self,
         name: &str,
-    ) -> Result<boatramp_core::deploy::ScopeSegments, String> {
-        let mut out = boatramp_core::deploy::ScopeSegments::default();
+        own: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, String> {
         // The RAW default store: an un-re-homed default project's bare objects live there.
         if let Some(store) = &self.payloads {
             for family in ["hblob/", "mqp/", "mqgp/"] {
                 let bare = format!("{family}{name}");
-                let prefix = format!("{bare}/");
-                for meta in store
-                    .list(&bare)
+                // The bare object sorts FIRST among the keys it prefixes (a directory-backed store's
+                // `head` would also answer for the `{bare}/` directory, so it is not asked).
+                if store
+                    .list_page(&bare, None, 1)
                     .await
                     .map_err(|e| format!("list {bare}: {e}"))?
+                    .metas
+                    .first()
+                    .is_some_and(|m| m.key == bare)
                 {
-                    if meta.key == bare {
-                        out.bare_marker = true;
-                    } else if let Some(rest) = meta.key.strip_prefix(&prefix) {
-                        out.segments
-                            .insert(rest.split('/').next().unwrap_or("").to_string());
-                    }
+                    return Ok(Some(bare));
+                }
+                let prefix = format!("{bare}/");
+                let hit = scan_pages(store.as_ref(), &prefix, |key| {
+                    let seg = key
+                        .strip_prefix(&prefix)
+                        .and_then(|r| r.split('/').next())
+                        .unwrap_or("");
+                    (!own.contains(seg)).then(|| key.to_string())
+                })
+                .await?;
+                if hit.is_some() {
+                    return Ok(hit);
                 }
             }
         }
         if let Some(sql) = &self.sql {
-            out.merge(
-                sql.scope_segments(name)
-                    .await
-                    .map_err(|e| format!("per-site SQL under {name:?}: {e}"))?,
-            );
+            return sql
+                .first_unowned_scope_item(name, own)
+                .await
+                .map_err(|e| format!("per-site SQL under {name:?}: {e}"));
         }
-        Ok(out)
+        Ok(None)
     }
 
     async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for (store, prefix) in self.object_prefixes(project) {
-            if let Some(meta) = store
-                .list(&prefix)
-                .await
-                .map_err(|e| format!("list {prefix}: {e}"))?
-                .into_iter()
-                .next()
-            {
-                out.push(meta.key);
+            if let Some(key) = scan_pages(store.as_ref(), &prefix, |k| Some(k.to_string())).await? {
+                out.push(key);
             }
         }
         if let Some(sql) = &self.sql {
@@ -158,48 +212,97 @@ mod tests {
             .unwrap();
     }
 
-    /// Round 6 MEDIUM-1: the purger reports what the RAW object store and the per-site SQL files
-    /// hold under a scope — the bare default-scope items (`{dir}/<name>.db`) and every second
-    /// segment (`hblob/<name>/<seg>/…`, `mqgp/<name>/<seg>/…`, `{dir}/<name>/<seg>[.db]`) — and
-    /// nothing of a sibling name.
+    /// Round 6 MEDIUM-1 / round 7 (b): the purger finds the first item the RAW object store and the
+    /// per-site SQL files hold under a scope that the project does not own — a bare default-scope
+    /// item (`{dir}/<name>.db`, `mqp/<name>`), or a second segment outside `own`
+    /// (`hblob/<name>/<seg>/…`, `mqgp/<name>/<seg>/…`, `{dir}/<name>/<seg>[.db]`) — paged, and never
+    /// anything of a sibling name. Round 7 (a): a scoped purge deletes only the owned segments.
     #[tokio::test]
-    async fn scope_segments_read_the_raw_stores() {
+    async fn the_purger_attributes_and_purges_by_segment() {
+        use boatramp_core::deploy::PurgeScope;
+        use std::collections::BTreeSet;
+        let own =
+            |segs: &[&str]| -> BTreeSet<String> { segs.iter().map(|s| s.to_string()).collect() };
         let tmp = tempfile::tempdir().unwrap();
         let store: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
             tmp.path().join("blobs"),
         ));
         let sql_dir = tmp.path().join("handlers-sql");
         std::fs::create_dir_all(sql_dir.join("blog").join("named")).unwrap();
-        std::fs::write(sql_dir.join("blog.db"), b"").unwrap();
         std::fs::write(sql_dir.join("blog").join("analytics.db"), b"").unwrap();
         std::fs::write(sql_dir.join("blog").join("analytics.db-wal"), b"").unwrap();
         let sql: Arc<dyn SqlBackends> = Arc::new(
             boatramp_storage::sql_libsql::LibsqlSqlBackends::local(&sql_dir),
         );
-        put(store.as_ref(), "hblob/blog/c/x.bin").await;
+        // More objects than one page, all owned, then one stranger.
+        for i in 0..300 {
+            put(store.as_ref(), &format!("hblob/blog/c/{i:04}.bin")).await;
+        }
         put(store.as_ref(), "mqgp/blog/bus/t/1").await;
-        put(store.as_ref(), "hblob/blog2/c/x.bin").await;
-        let purger = NodeProjectDataPurger::new(None, Some(store), Some(sql));
-        let found = purger.scope_segments("blog").await.unwrap();
-        assert!(found.bare_marker, "the default site's bare database");
-        assert_eq!(
-            found.segments,
-            ["analytics", "bus", "c", "named"]
-                .into_iter()
-                .map(String::from)
-                .collect()
+        put(store.as_ref(), "hblob/blog2/zzz/x.bin").await;
+        let blobs: Arc<dyn BlobBackends> = Arc::new(
+            boatramp_core::blob_backends::GlobalBlobBackend::new(store.clone()),
         );
-        assert_eq!(
-            purger.scope_segments("acme").await.unwrap(),
-            Default::default()
+        let purger =
+            NodeProjectDataPurger::new(Some(blobs), Some(store.clone()), Some(sql.clone()));
+        let all = own(&["c", "bus", "analytics", "named"]);
+        assert_eq!(purger.first_unowned("blog", &all).await.unwrap(), None);
+        for missing in ["c", "bus", "analytics", "named"] {
+            let mut fewer = all.clone();
+            fewer.remove(missing);
+            assert!(
+                purger
+                    .first_unowned("blog", &fewer)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{missing}"
+            );
+        }
+        put(store.as_ref(), "hblob/blog/d/late.bin").await;
+        assert!(
+            purger
+                .first_unowned("blog", &all)
+                .await
+                .unwrap()
+                .is_some_and(|k| k.contains("hblob/blog/d/")),
+            "found past the first page"
         );
-        // A bare single-segment object (`mqp/<name>`) is a default resource's own marker.
-        let objects: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
-            tmp.path().join("objects"),
-        ));
-        put(objects.as_ref(), "mqp/solo").await;
-        let purger = NodeProjectDataPurger::new(None, Some(objects), None);
-        assert!(purger.scope_segments("solo").await.unwrap().bare_marker);
+        // Bare single-segment items are a default resource's own.
+        std::fs::write(sql_dir.join("solo.db"), b"").unwrap();
+        assert!(purger.first_unowned("solo", &all).await.unwrap().is_some());
+        put(store.as_ref(), "mqp/alone").await;
+        assert!(purger.first_unowned("alone", &all).await.unwrap().is_some());
+
+        // A purge scoped to the owned segments leaves every other segment (and the sibling) alone.
+        purger
+            .purge_project_data(
+                "blog",
+                &PurgeScope::Segments(own(&["c", "bus", "analytics"])),
+            )
+            .await
+            .unwrap();
+        assert!(store.list("hblob/blog/c/").await.unwrap().is_empty());
+        assert!(store.list("mqgp/blog/bus/").await.unwrap().is_empty());
+        assert_eq!(
+            store.list("hblob/blog/d/").await.unwrap().len(),
+            1,
+            "not owned: kept"
+        );
+        assert_eq!(store.list("hblob/blog2/").await.unwrap().len(), 1);
+        assert!(!sql_dir.join("blog").join("analytics.db").exists());
+        assert!(!sql_dir.join("blog").join("analytics.db-wal").exists());
+        assert!(
+            sql_dir.join("blog").join("named").exists(),
+            "not owned: kept"
+        );
+        // Whole: everything under the name.
+        purger
+            .purge_project_data("blog", &PurgeScope::Whole)
+            .await
+            .unwrap();
+        assert!(store.list("hblob/blog/").await.unwrap().is_empty());
+        assert!(!sql_dir.join("blog").exists());
     }
 
     /// (h): an OLD owner's project data — control-plane KV data plane (handler KV, messages,

@@ -4906,13 +4906,12 @@ mod tests {
         rebind_test_incarnation(&kv, "acme", "0123456789abcdef0123456789abcdef").await;
         let err = creds.reissue("acme", "pg/t").await.unwrap_err();
         assert!(err.contains("foreign"), "{err}");
-        assert_eq!(
+        assert!(
             creds
                 .read("acme", "pg/t")
                 .await
                 .unwrap_err()
-                .contains("foreign"),
-            true
+                .contains("foreign")
         );
     }
 

@@ -102,8 +102,9 @@ rolling back.
         0.78, so a project created — or re-created — by 0.78 never honours one. It cannot tell a
         pre-0.78 project from one re-created by a 0.77 node, so the new posture knob
         `[security] honour_unbound_tokens` (on for 0.78) turns that off once every such token has
-        been re-minted; `boatramp_unbound_token_uses_total` (and a `boatramp::audit` line naming
-        each token id) shows when that is safe;
+        been re-minted — for role tokens, S3-ingress sessions and target capabilities alike;
+        `boatramp_unbound_token_uses_total` (and a `boatramp::audit` line naming each token id)
+        shows when that is safe;
       - a write is authorized on a fresh (linearizable) read of the incarnation, so a lagging
         node never lets an earlier owner's token mutate a just re-created project; a read may lag
         by the same coherence window as the policy.
@@ -135,9 +136,10 @@ rolling back.
 
 ### Breaking changes (behaviour)
 
-- **Create and delete projects only through 0.78 nodes during a rolling upgrade, and after a rollback
-  to 0.77.** A name a 0.77 node deletes and re-creates reads as a **stale** incarnation, and its
-  managed databases are refused until an operator resolves it.
+- **Project create and delete through a 0.77 node are unsupported during a rolling upgrade, and
+  after a rollback to 0.77.** Route them through 0.78 nodes (or make none). A name a 0.77 node
+  deletes and re-creates reads as a **stale** incarnation, and its managed databases and
+  project-bound credentials are refused until an operator resolves it.
 - **A project delete purges everything keyed by the project's name.** That covers handler KV,
   blobs, per-site SQL files, messages (index and payload objects) and offsets, sessions, run state
   and caches, as well as the GraphQL registry and safelist. Re-creating the name is refused while
@@ -162,9 +164,14 @@ rolling back.
   or give the binding its own `url_env`. Only a complete `{{ name }}` placeholder makes a value a
   template; a stray `{{` is a literal. A spec stored before keeps running (the literal still
   wins) and raises the `compute_env_collision` alert.
-- **Finish the default-scope migration before naming a project like a default-project site.** While
-  the store is un-migrated or in migration 2's dual soak, such a project is refused (`409`), and so
-  is a new default-project site or compute workload named like an existing project.
+- **Until the default-scope migration is finished, project create AND delete are refused for a
+  colliding name** (`409`, "finish `boatramp migrate` first"). While the store is un-migrated or in
+  migration 2's dual soak, a project named like a default-project site or compute workload, like a
+  reserved scope (`fn`, `bus`, `_compute`), or whose stored data has an item it does not own, is
+  neither created, deleted, purged nor counted for leftovers; a new default-project site or compute
+  workload named like an existing project is refused too. A project that may be deleted then is
+  purged only within the segments it owns (never the whole name prefix), and its record is removed
+  only after its data purge succeeded (a failed purge keeps the project; retry the delete).
 - **Re-creating a project name with leftover managed databases is refused** (`409`, naming the
   records and `boatramp db leftovers`). A project delete now also deprovisions the project's
   site-scoped managed databases, and drops the live managed-database credentials left under the
@@ -363,8 +370,11 @@ rolling back.
       stored_project_incarnation, default_scope_rehome_unfinished, default_scope_name_collision}`.
     - `DeployStore::reset_stale_incarnation` refuses while live credentials remain under the name
       (the node moves them first).
-    - `deploy::{ScopeSegments, COMPUTE_SCOPE_SEGMENT}`; `ProjectDataPurger::scope_segments` and
-      `sql::SqlBackends::scope_segments` (both defaulted); `DeployStore::purge_project_prechecked`.
+    - `deploy::{PurgeScope, COMPUTE_SCOPE_SEGMENT}`; `ProjectDataPurger::first_unowned`
+      (defaulted) and `ProjectDataPurger::purge_project_data` takes the `PurgeScope`;
+      `sql::SqlBackends::first_unowned_scope_item` (defaulted) and `SqlBackends::purge_project`
+      takes the segments to narrow to; `DeployStore::{project_purge_scope, purge_project_scoped,
+      check_project_deletable}`; `cose::verify_capability` takes `honour_unbound`.
     - `authz::retain_current_incarnation_grants` takes `honour_unbound`;
       `security::{SecurityPosture, PostureOverrides}` gain `honour_unbound_tokens` (a struct
       literal of `SecurityPosture` needs it).

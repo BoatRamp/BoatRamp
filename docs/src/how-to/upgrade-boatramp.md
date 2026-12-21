@@ -379,36 +379,57 @@ inherited a lot from the earlier one:
   - **Compute shims** admit a token only while its project still has the incarnation the token was
     minted under, so a replica of the deleted project that is still running reaches nothing of a
     project re-created meanwhile.
-- **Re-mint project tokens after upgrading, where needed.** A project-scoped credential minted by
-  0.77 or earlier carries no incarnation. It keeps working on a project created before 0.78, and
-  works on no project created (or re-created) by 0.78. It cannot tell a pre-0.78 project from one
-  a 0.77 node re-created under the same name during the rollout, so once every pre-0.78
-  project-scoped token has been re-minted, turn `[security] honour_unbound_tokens` off (on by
-  default in 0.78; a later release defaults it off). Each use of such a token is counted in
-  `boatramp_unbound_token_uses_total{outcome="honoured"|"refused"}` and logged under
-  `boatramp::audit` with the token id; when `honoured` stays at zero, it is safe.
 - **Writes are decided on a fresh read.** A control-plane WRITE reads the project's incarnation
   linearizably, so a node whose view still lags a delete + re-create never lets the earlier
-  owner's token mutate the new project. A READ may see the old incarnation for the same short
-  coherence window (a Raft follower's apply lag, the shared-mode cache fence) that already applies
-  to the RBAC policy. A role on a project that does not exist is
-  refused by `token create` (`409`): create the project first. For an offline `token mint`, pass
-  `--incarnation <project>=<id>` for each project a scoped role targets; `boatramp project show
-  <project>` prints the id.
+  owner's token mutate the new project.
 - **Re-creating the name is refused while leftovers remain.** This covers data written by an
   in-flight request after the delete, or data a 0.77 node did not purge. The refusal names what
   remains; purge it with `boatramp project rm --force <name>`, which also works on a name with no
-  project record.
+  project record. The data goes first and the project record last, so a delete whose data purge
+  fails keeps the project (an error, never a silent success) and can simply be retried.
 
-Known limits:
+#### Retire pre-0.78 tokens (after the upgrade)
+
+A project-scoped credential minted by 0.77 or earlier — a role token, an S3-ingress session, a
+target capability — carries no incarnation. With `[security] honour_unbound_tokens = true` (the
+0.78 default) it keeps working on a project created before 0.78, and on no project created (or
+re-created) by 0.78. It cannot tell a pre-0.78 project from one a 0.77 node re-created under the
+same name during the rollout, so retire them:
+
+1. **Re-mint** every project-scoped token that is still in use with the 0.78 CLI or API
+   (`boatramp token create`, or the OIDC exchange). A role on a project that does not exist is
+   refused (`409`): create the project first. For an offline `boatramp token mint`, pass
+   `--incarnation <project>=<id>` for each project a scoped role targets; `boatramp project show
+   <project>` prints the id.
+2. **Watch** `boatramp_unbound_token_uses_total{outcome="honoured"}` on `/api/metrics` (every node).
+   Each use of a pre-0.78 token is also logged under `boatramp::audit` with the token id, so you can
+   find who still presents one.
+3. **When it stays at zero**, set `honour_unbound_tokens = false` in the `[security]` overrides of
+   every node's `boatramp.cfg` (or `BOATRAMP_SECURITY_HONOUR_UNBOUND_TOKENS=false`) and restart.
+   From then on a pre-0.78 credential's project-scoped grants are void everywhere; its global and
+   `default`-project grants are kept. A later release defaults the switch off.
+
+#### Known limits
 
 - **Remote sqld per-site databases** (the cluster `sqld` libsql mode) are not dropped
   automatically. Each site's namespace is derived from its name, and a project's namespaces cannot
   be listed from the name alone, so drop them per site.
-- **Cloud-native blob-upload credentials** (AWS, GCS, Azure) are enforced by the cloud provider on
-  the `hblob/<project>/…` prefix, so they stay valid until their own short, clamped expiry.
-- **Run attach tokens** name one server-minted run; the run's state is purged with the project, so
-  they reach nothing of a re-created one.
+- **Credential expiry:** cloud-native blob-upload credentials (AWS, GCS, Azure) are enforced by the
+  cloud provider on the `hblob/<project>/…` prefix, so they stay valid until their own short,
+  clamped expiry. Run attach tokens name one server-minted run whose state is purged with the
+  project, so they reach nothing of a re-created one.
+- **OIDC mappings name projects:** an OIDC exchange binds a role to the incarnation the project has
+  AT the exchange. An identity provider whose claim mapping still grants `…:<name>` after the
+  project was deleted and the name re-created by someone else hands that role to the new project —
+  update the mapping when you delete a project.
+- **Coherence window:** a READ authorization may see a project's previous incarnation for the same
+  short window (a Raft follower's apply lag, the shared-mode cache fence) that already applies to
+  the RBAC policy itself; writes never do (above).
+- **First-mint race:** two nodes provisioning the same new tenant at once converge on one
+  credential — the loser waits (up to 15 s) for the winner's. A 0.77 node in the mix writes no
+  ownership marker, so a credential it minted for a project created on 0.78 is refused (see the
+  rolling-upgrade caveat above) rather than shared.
+- **A same-second re-create by a 0.77 node** keeps `created_at`, so it is not detected as stale.
 
 ### Finish the default-scope migration before naming a project like a default-project site
 
@@ -425,7 +446,11 @@ the site. So, while the migration is unfinished:
   workloads): the check reads the data itself, not only the configuration. So, for instance, a
   project whose sites were deleted but left data behind cannot be deleted until the migration is
   finished;
-- the `default` project gets no new site or compute workload named like an existing project.
+- the `default` project gets no new site or compute workload named like an existing project;
+- a project that may be deleted is purged NARROWLY: only the second-level segments it owned when the
+  delete was checked (its sites, compute workloads, `fn`/`bus`/`_compute`), never the whole
+  `<family>/<name>/` prefix — so data written under any other segment in the meantime (it may be the
+  default project's) is never wiped.
 
 Finish the migration first — `boatramp migrate`, `boatramp blob rehome --finalize`, then
 `boatramp migrate --finalize` — or rename the default-project resource. A fresh store, or one

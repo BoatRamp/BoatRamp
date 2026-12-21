@@ -159,6 +159,10 @@ async fn handle_inner(state: &S3IngressState, req: S3Request, now_unix: i64) -> 
     };
     let minted = match &authed.session.scope.incarnation {
         Some(inc) => boatramp_core::project::CredentialIncarnation::Bound(inc),
+        // `honour_unbound_tokens` off: an unbound session binds nothing.
+        None if !state.honour_unbound_sessions => {
+            boatramp_core::project::CredentialIncarnation::Missing
+        }
         None => boatramp_core::project::CredentialIncarnation::PreIncarnation,
     };
     if !boatramp_core::project::credential_incarnation_holds(project, &current, minted) {
@@ -1315,6 +1319,18 @@ mod e2e {
             StatusCode::OK,
             "legacy project, legacy session"
         );
+        // Round 7 (d): with `honour_unbound_tokens` off, the unbound session writes nowhere.
+        let strict = harness_with(|s| s.with_unbound_sessions(false));
+        strict.state.deploy.put_project(&project(1)).await.unwrap();
+        strict
+            .state
+            .deploy
+            .kv()
+            .delete(&boatramp_core::project::incarnation_key("acme"))
+            .await
+            .unwrap();
+        let resp = handle(&strict.state, mk(&strict, None).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "switch off: refused");
     }
 
     #[tokio::test]
