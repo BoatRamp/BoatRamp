@@ -2,9 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_PROVENANCE,
   decideCrate,
   decideNpm,
+  integrityHex,
   npmIntegrity,
+  provenanceProblem,
   preflightCrate,
   preflightNpm,
   scopePackages,
@@ -40,15 +43,21 @@ test("our identical version is skipped (idempotent re-run)", () => {
 test("a squatted crate name FAILS, never skips (dependency confusion)", () => {
   const d = crate({ ownersStatus: 200, ownersJson: theirs, versionStatus: 200, versionJson: published("squatter", sum) });
   assert.equal(d.action, "fail");
-  assert.match(d.reason, /foreign crate/);
+  assert.match(d.reason, /foreign owner/);
   // Even when the squatter has not published this version yet: the name is not ours.
   assert.equal(crate({ ownersStatus: 200, ownersJson: theirs, versionStatus: 404 }).action, "fail");
 });
 
-test("an existing version published by someone else FAILS even if we co-own the crate", () => {
+test("a crate with ANY owner outside the release set FAILS, even co-owned and identical", () => {
+  // The review's L5: a foreign co-owner could have published the very version we would skip.
   const coOwned = { users: [{ login: "giacomocariello" }, { login: "other" }] };
-  const d = crate({ ownersStatus: 200, ownersJson: coOwned, versionStatus: 200, versionJson: published("other", sum) });
-  assert.equal(d.action, "fail");
+  for (const versionJson of [published("other", sum), published("giacomocariello", sum)]) {
+    const d = crate({ ownersStatus: 200, ownersJson: coOwned, versionStatus: 200, versionJson });
+    assert.equal(d.action, "fail");
+    assert.match(d.reason, /outside the release set/);
+  }
+  assert.equal(crate({ ownersStatus: 200, ownersJson: coOwned, versionStatus: 404 }).action, "fail");
+  assert.equal(crate({ ownersStatus: 200, ownersJson: { users: [] }, versionStatus: 404 }).action, "fail");
   assert.equal(crate({ ownersStatus: 200, ownersJson: ours, versionStatus: 200, versionJson: published(null, sum) }).action, "fail");
 });
 
@@ -74,26 +83,74 @@ test("crate preflight: free or ours is ok, foreign or erroring fails", () => {
   assert.equal(preflightCrate({ name: "boatramp-sdk", ownersStatus: 500, expected }).action, "fail");
 });
 
-const npmExpected = ["giacomocariello", "GitHub Actions"];
+const npmExpected = ["giacomocariello"];
 const tgz = Buffer.from("the packed tarball");
 const integrity = npmIntegrity(tgz);
 const packument = (by, integ, maint = ["giacomocariello"]) => ({
   maintainers: maint.map((name) => ({ name, email: `${name}@example.test` })),
   versions: { "0.78.0": { _npmUser: { name: by }, dist: { integrity: integ } } },
 });
-const npm = (o) => decideNpm({ name: "@boatramp/sdk", version: "0.78.0", expected: npmExpected, localIntegrity: integrity, ...o });
+/** An npm attestations response carrying a SLSA v1 provenance with these facts. */
+const attestations = ({
+  name = "pkg:npm/@boatramp/sdk@0.78.0",
+  digest = integrityHex(integrity),
+  repository = "https://github.com/BoatRamp/BoatRamp",
+  path = ".github/workflows/release.yml",
+  ref = "refs/tags/v0.78.0",
+  predicateType = "https://slsa.dev/provenance/v1",
+} = {}) => ({
+  attestations: [
+    {
+      predicateType,
+      bundle: {
+        dsseEnvelope: {
+          payload: Buffer.from(
+            JSON.stringify({
+              subject: [{ name, digest: { sha512: digest } }],
+              predicate: { buildDefinition: { externalParameters: { workflow: { repository, path, ref } } } },
+            }),
+          ).toString("base64"),
+        },
+      },
+    },
+  ],
+});
+const npm = (o) =>
+  decideNpm({ name: "@boatramp/sdk", version: "0.78.0", expected: npmExpected, localIntegrity: integrity, attestationsJson: attestations(), ...o });
 
-test("npm: unclaimed or a new version publishes; our identical tarball skips", () => {
+test("npm: unclaimed or a new version publishes; our identical, release-provenanced tarball skips", () => {
   assert.equal(npm({ status: 404 }).action, "publish");
   assert.equal(npm({ status: 200, packument: { maintainers: [{ name: "giacomocariello" }], versions: {} } }).action, "publish");
   assert.equal(npm({ status: 200, packument: packument("giacomocariello", integrity) }).action, "skip");
-  // Trusted Publishing publishes as "GitHub Actions".
+  // The publisher NAME is irrelevant (Trusted Publishing publishes as "GitHub Actions"): the
+  // provenance is what proves the build.
   assert.equal(npm({ status: 200, packument: packument("GitHub Actions", integrity) }).action, "skip");
+  // The URL-encoded purl form is the same package.
+  assert.equal(npm({ status: 200, packument: packument("x", integrity), attestationsJson: attestations({ name: "pkg:npm/%40boatramp/sdk@0.78.0" }) }).action, "skip");
+});
+
+test("npm: the provenance must be this repo's release workflow, on a tag, for these bytes (L5)", () => {
+  const ourPackument = packument("giacomocariello", integrity);
+  for (const [why, att] of [
+    ["no attestation", { attestations: [] }],
+    ["only the publish attestation", attestations({ predicateType: "https://github.com/npm/attestation/tree/main/specs/publish/v0.1" })],
+    ["another repository", attestations({ repository: "https://github.com/squatter/BoatRamp" })],
+    ["another workflow", attestations({ path: ".github/workflows/evil.yml" })],
+    ["a branch, not a tag", attestations({ ref: "refs/heads/main" })],
+    ["other bytes", attestations({ digest: "00" })],
+    ["another package", attestations({ name: "pkg:npm/@boatramp/evil@0.78.0" })],
+  ]) {
+    const d = npm({ status: 200, packument: ourPackument, attestationsJson: att });
+    assert.equal(d.action, "fail", why);
+  }
+  assert.equal(
+    provenanceProblem({ attestationsJson: attestations(), name: "@boatramp/sdk", version: "0.78.0", sha512Hex: integrityHex(integrity), expected: DEFAULT_PROVENANCE }),
+    undefined,
+  );
 });
 
 test("npm: a squatted package or a foreign/different version FAILS", () => {
   assert.equal(npm({ status: 200, packument: packument("squatter", integrity, ["squatter"]) }).action, "fail");
-  assert.equal(npm({ status: 200, packument: packument("squatter", integrity) }).action, "fail");
   assert.equal(npm({ status: 200, packument: packument("giacomocariello", integrity, ["giacomocariello", "squatter"]) }).action, "fail");
   const d = npm({ status: 200, packument: packument("giacomocariello", npmIntegrity(Buffer.from("x"))) });
   assert.equal(d.action, "fail");

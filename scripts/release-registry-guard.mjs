@@ -8,8 +8,10 @@
 // claimed only at the SDK release, so a squatter who pre-published the next version would have been
 // silently skipped — and `boatramp` would then link THEIR crate (dependency confusion). A version
 // already on the registry is skipped only when BOTH hold:
-//   - it was published by the expected release identity (crates.io: the crate's owners include it
-//     and the version's `published_by` is it; npm: the version's `_npmUser` and every maintainer),
+//   - it is provably the release's (crates.io: EVERY owner of the crate is a release identity and
+//     the version's `published_by` is one; npm: every maintainer is a release identity AND the
+//     version's SLSA provenance names this repository's release workflow on a `v*` tag, for exactly
+//     these bytes — npm verifies the sigstore bundle when it accepts a `--provenance` publish),
 //   - its bytes equal the locally packaged artifact (crates.io `checksum` = sha256 of the local
 //     `.crate`; npm `dist.integrity` = sha512 of the local tarball) — packaging is reproducible
 //     from the tag (verified: `cargo package` of v0.77.3 reproduces the published checksums).
@@ -28,13 +30,12 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-/** The release identities. crates.io: the owner of every published boatramp crate (login, as
- * `GET /api/v1/crates/boatramp/owners` reports it). npm: the accounts allowed to have published
- * `@boatramp/*` — the owner's account, and npm's Trusted Publishing identity once that replaces
- * the bootstrap token. Override (comma-separated) with BOATRAMP_CRATES_OWNERS /
- * BOATRAMP_NPM_PUBLISHERS. */
+/** The release identities. crates.io: the accounts allowed to OWN a boatramp crate (every owner
+ * must be one). npm: the accounts allowed to MAINTAIN `@boatramp/*` (every maintainer must be one);
+ * who built a version is proven by its provenance, not an account name. Override
+ * (comma-separated) with BOATRAMP_CRATES_OWNERS / BOATRAMP_NPM_PUBLISHERS. */
 export const DEFAULT_CRATES_OWNERS = ["giacomocariello"];
-export const DEFAULT_NPM_PUBLISHERS = ["giacomocariello", "GitHub Actions"];
+export const DEFAULT_NPM_PUBLISHERS = ["giacomocariello"];
 
 const ok = (action, reason) => ({ action, reason });
 const fail = (reason) => ({ action: "fail", reason });
@@ -49,8 +50,11 @@ export function preflightCrate({ name, ownersStatus, ownersJson, expected }) {
   if (ownersStatus === 404) return ok("ok", `${name}: not on crates.io yet (claimed by this publish)`);
   if (ownersStatus !== 200) return fail(`${name}: crates.io owners lookup returned HTTP ${ownersStatus}`);
   const logins = ownerLogins(ownersJson);
-  if (!logins.some((l) => expected.includes(l))) {
-    return fail(`${name}: crates.io owners [${logins.join(", ")}] do not include the release owner [${expected.join(", ")}] — a foreign crate holds this name`);
+  // EVERY owner must be a release identity: a co-owner outside the set could publish the version
+  // this release would then skip.
+  const foreign = logins.filter((l) => !expected.includes(l));
+  if (logins.length === 0 || foreign.length > 0) {
+    return fail(`${name}: crates.io owners [${logins.join(", ")}] include accounts outside the release set [${expected.join(", ")}] — refusing (a foreign owner can publish this name)`);
   }
   return ok("ok", `${name}: owned by ${logins.join(", ")}`);
 }
@@ -81,7 +85,9 @@ function maintainerNames(m) {
   return (m?.maintainers ?? []).map((x) => (typeof x === "string" ? x.split(" <")[0] : x?.name)).filter(Boolean);
 }
 
-/** Is the npm package ours (or free)? `packument` is `GET /<pkg>` (status `status`). */
+/** Is the npm package ours (or free)? `packument` is `GET /<pkg>` (status `status`): every
+ * maintainer is a release identity (account-level control of the name). Who BUILT each version is
+ * proven by its provenance ([`provenanceOk`]), not by the `_npmUser` name. */
 export function preflightNpm({ name, status, packument, expected }) {
   if (status === 404) return ok("ok", `${name}: not on npm yet (claimed by this publish)`);
   if (status !== 200) return fail(`${name}: npm lookup returned HTTP ${status}`);
@@ -90,18 +96,52 @@ export function preflightNpm({ name, status, packument, expected }) {
   if (maint.length === 0 || foreignMaint.length > 0) {
     return fail(`${name}: npm maintainers [${maint.join(", ")}] include accounts outside the release identities [${expected.join(", ")}]`);
   }
-  for (const [ver, m] of Object.entries(packument?.versions ?? {})) {
-    const by = m?._npmUser?.name;
-    if (!by || !expected.includes(by)) {
-      return fail(`${name}@${ver}: published by '${by ?? "unknown"}', outside the release identities [${expected.join(", ")}]`);
-    }
-  }
   return ok("ok", `${name}: maintained by ${maint.join(", ")}`);
 }
 
-/** The npm decision for `name@version` given the packument and the local tarball's integrity
- * (`sha512-<base64>`). */
-export function decideNpm({ name, version, status, packument, localIntegrity, expected }) {
+/** The release provenance a published `@boatramp/*` version must carry: built by THIS repository's
+ * release workflow on a `vX.Y.Z` tag (the SLSA v1 attestation npm stores — and verifies — when a
+ * version is published with `--provenance`). Override with BOATRAMP_PROVENANCE_REPO / _WORKFLOW. */
+export const DEFAULT_PROVENANCE = {
+  repository: "https://github.com/BoatRamp/BoatRamp",
+  workflow: ".github/workflows/release.yml",
+};
+
+/** sha512 hex of an npm `sha512-<base64>` integrity string (`undefined` if it is not one). */
+export function integrityHex(integrity) {
+  if (typeof integrity !== "string" || !integrity.startsWith("sha512-")) return undefined;
+  return Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
+}
+
+/** Whether `attestationsJson` (`GET /-/npm/v1/attestations/<pkg>@<version>`) carries a SLSA v1
+ * provenance for exactly `name@version` with tarball digest `sha512Hex`, built by `expected`'s
+ * repository + workflow from a `refs/tags/v*` ref. `undefined` when it does; else why not. */
+export function provenanceProblem({ attestationsJson, name, version, sha512Hex, expected }) {
+  const slsa = (attestationsJson?.attestations ?? []).find((a) => a?.predicateType === "https://slsa.dev/provenance/v1");
+  if (!slsa) return "no SLSA provenance attestation";
+  let statement;
+  try {
+    statement = JSON.parse(Buffer.from(slsa.bundle?.dsseEnvelope?.payload ?? "", "base64").toString("utf8"));
+  } catch {
+    return "an unreadable provenance statement";
+  }
+  const purls = [`pkg:npm/${name}@${version}`, `pkg:npm/${name.replace("@", "%40")}@${version}`];
+  const subject = (statement?.subject ?? []).find((s) => purls.includes(s?.name));
+  if (!subject) return `the provenance is for another package (${(statement?.subject ?? []).map((s) => s?.name).join(", ")})`;
+  if (!sha512Hex || subject.digest?.sha512 !== sha512Hex) return "the provenance attests different tarball bytes";
+  const wf = statement?.predicate?.buildDefinition?.externalParameters?.workflow ?? {};
+  if (String(wf.repository ?? "").toLowerCase() !== expected.repository.toLowerCase()) {
+    return `built by ${wf.repository ?? "an unknown repository"}, not ${expected.repository}`;
+  }
+  if (wf.path !== expected.workflow) return `built by workflow ${wf.path ?? "unknown"}, not ${expected.workflow}`;
+  if (!/^refs\/tags\/v\d+\.\d+\.\d+/.test(String(wf.ref ?? ""))) return `built from ${wf.ref ?? "an unknown ref"}, not a release tag`;
+  return undefined;
+}
+
+/** The npm decision for `name@version` given the packument, the version's attestations and the
+ * local tarball's integrity (`sha512-<base64>`): skip only OUR identical version (same bytes AND a
+ * release provenance from this repo's release workflow); anything else that exists fails. */
+export function decideNpm({ name, version, status, packument, attestationsJson, localIntegrity, expected, provenance = DEFAULT_PROVENANCE }) {
   const pre = preflightNpm({ name, status, packument, expected });
   if (pre.action === "fail") return pre;
   const m = packument?.versions?.[version];
@@ -110,7 +150,9 @@ export function decideNpm({ name, version, status, packument, localIntegrity, ex
   if (!localIntegrity || integrity !== localIntegrity) {
     return fail(`${name}@${version}: already on npm with integrity ${integrity ?? "none"}, but the local tarball is ${localIntegrity ?? "missing"} — refusing to skip`);
   }
-  return ok("skip", `${name}@${version}: already published by ${m._npmUser?.name} with the identical tarball`);
+  const why = provenanceProblem({ attestationsJson, name, version, sha512Hex: integrityHex(localIntegrity), expected: provenance });
+  if (why) return fail(`${name}@${version}: already on npm, but ${why} — refusing to skip`);
+  return ok("skip", `${name}@${version}: already published from ${provenance.repository} (${provenance.workflow}) with the identical tarball`);
 }
 
 /** The scope packages to check in `preflight-npm`: the release's packages plus every package the
@@ -135,6 +177,13 @@ function identities(envName, defaults) {
 }
 
 const UA = "boatramp-release-guard (info@giacomocariello.com)";
+
+function provenanceIdentity() {
+  return {
+    repository: process.env.BOATRAMP_PROVENANCE_REPO || DEFAULT_PROVENANCE.repository,
+    workflow: process.env.BOATRAMP_PROVENANCE_WORKFLOW || DEFAULT_PROVENANCE.workflow,
+  };
+}
 
 async function getJson(url) {
   const res = await fetch(url, { headers: { "user-agent": UA, accept: "application/json" } });
@@ -177,9 +226,13 @@ async function main(argv) {
       const [name, version, file] = args;
       if (!name || !version || !file) throw new Error("usage: npm <package> <version> <local .tgz>");
       const p = await getJson(`https://registry.npmjs.org/${name.replace("/", "%2f")}`);
+      const att = p.json?.versions?.[version]
+        ? await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${version}`)
+        : { json: null };
       const d = decideNpm({
         name, version, expected: npmPublishers, status: p.status, packument: p.json,
-        localIntegrity: npmIntegrity(readFileSync(file)),
+        attestationsJson: att.json, localIntegrity: npmIntegrity(readFileSync(file)),
+        provenance: provenanceIdentity(),
       });
       if (!report(d)) return 1;
       console.log(d.action);
@@ -206,7 +259,17 @@ async function main(argv) {
       let good = true;
       for (const name of scopePackages(scope, pkgs, search.json)) {
         const p = await getJson(`https://registry.npmjs.org/${name.replace("/", "%2f")}`);
-        good = report(preflightNpm({ name, status: p.status, packument: p.json, expected: npmPublishers })) && good;
+        const pre = preflightNpm({ name, status: p.status, packument: p.json, expected: npmPublishers });
+        good = report(pre) && good;
+        if (pre.action === "fail" || p.status !== 200) continue;
+        // Every published version must carry this repo's release provenance.
+        for (const [ver, m] of Object.entries(p.json?.versions ?? {})) {
+          const att = await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${ver}`);
+          const why = provenanceProblem({
+            attestationsJson: att.json, name, version: ver, sha512Hex: integrityHex(m?.dist?.integrity), expected: provenanceIdentity(),
+          });
+          if (why) good = report(fail(`${name}@${ver}: ${why}`)) && good;
+        }
       }
       if (!good) return 1;
       console.log("ok");
