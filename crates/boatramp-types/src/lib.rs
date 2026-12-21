@@ -16,6 +16,7 @@ pub mod compute;
 pub mod config;
 pub mod cron;
 pub mod daemon_config;
+pub mod declared_trigger;
 pub mod deploy;
 pub mod dns_managed;
 pub mod domain_verify;

@@ -124,9 +124,9 @@ pub mod webhook_sink;
 // unchanged. (`compute` is its own module above — it re-exports the types layer.)
 pub use boatramp_types::{SCHEMA_VERSION, schema_version};
 pub use boatramp_types::{
-    access, authz, blob_notify, config, cron, daemon_config, dns_managed, domain_verify, function,
-    gateway, geo, host, logs, matcher, predicate, record_verify, route, security, site, tenancy,
-    waf, workflow,
+    access, authz, blob_notify, config, cron, daemon_config, declared_trigger, dns_managed,
+    domain_verify, function, gateway, geo, host, logs, matcher, predicate, record_verify, route,
+    security, site, tenancy, waf, workflow,
 };
 
 pub use error::{ConfigError, DeployError, KvError, StorageError};

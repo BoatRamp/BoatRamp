@@ -2719,9 +2719,13 @@ fn build_stored_request(inv: &boatramp_core::function::Invocation) -> Request {
     {
         builder = builder.header(header::CONTENT_TYPE, value);
     }
-    builder
+    let mut request = builder
         .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| Request::new(axum::body::Body::empty()))
+        .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
+    if let Some(trigger) = stored_invocation_trigger(inv) {
+        assert_trigger(&mut request, trigger);
+    }
+    request
 }
 
 // ---- function metering + quotas (FA-4) ---------------------------------------
@@ -2853,49 +2857,37 @@ pub(super) async fn get_function_usage(
 
 // ---- function triggers: scheduled + event sources ----------------------------
 
-/// `PUT /api/functions/:name/triggers/:id` — add/replace a stored trigger on a
-/// function (the body is a [`TriggerKind`], e.g. `{"type":"cron","schedule":…}`).
-/// The scheduler dispatches `cron` (→ a scheduled async invocation) and `queue`
-/// (→ claim + invoke) triggers. `system·admin`.
+/// Register (create or replace) a stored trigger on a function — the ONE registration path for
+/// an operator's `PUT /api/functions/:name/triggers/:id` and a deploy's declared triggers. A
+/// `blob` trigger is refused (fail closed, never a silent no-op) on a backend that cannot watch,
+/// and provisions its cloud notification pipeline first where the backend needs one. `Err` is the
+/// status + message to return.
 #[cfg(feature = "handlers")]
-pub(super) async fn put_trigger_handler(
-    State(deploy): State<DeployStore>,
-    Extension(handlers): Extension<Arc<HandlerRuntime>>,
-    Extension(project): axum::extract::Extension<ProjectContext>,
-    Path((name, id)): Path<(String, String)>,
-    Json(kind): Json<boatramp_core::function::TriggerKind>,
-) -> Response {
-    match deploy.get_function(project.as_ref(), &name).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return (StatusCode::NOT_FOUND, format!("no function {name:?}\n")).into_response();
-        }
-        Err(err) => return deploy_error_response(err),
-    }
+pub(super) async fn register_trigger(
+    inner: Option<&HandlerRuntimeInner>,
+    deploy: &DeployStore,
+    project: ProjectRef<'_>,
+    name: &str,
+    trigger: &boatramp_core::function::FunctionTrigger,
+) -> Result<(), (StatusCode, String)> {
     // Fail closed: a blob-change trigger is only meaningful on a backend that can
     // natively watch — refuse (never silently no-op) so the semantics stay uniform.
-    if let boatramp_core::function::TriggerKind::Blob { prefix } = &kind {
-        let Some(inner) = handlers.inner.as_ref() else {
-            return (
+    if let boatramp_core::function::TriggerKind::Blob { prefix } = &trigger.kind {
+        let Some(inner) = inner else {
+            return Err((
                 StatusCode::BAD_REQUEST,
-                "this storage backend does not support blob-change triggers\n",
-            )
-                .into_response();
+                "this storage backend does not support blob-change triggers\n".to_string(),
+            ));
         };
         // Check the PROJECT's backend (PLAN-per-project-blob-backend) — a blob trigger is registered
         // against the backend the function's blobs actually live on (host-resolved project, never guest
         // input); an unconfigured project resolves the global default (byte-identical). A per-project S3
         // backend with no native watch (no provisioned pipeline) correctly fails this gate.
-        if !inner
-            .blob_backends
-            .backend(project.as_ref())
-            .supports_watch()
-        {
-            return (
+        if !inner.blob_backends.backend(project).supports_watch() {
+            return Err((
                 StatusCode::BAD_REQUEST,
-                "this storage backend does not support blob-change triggers\n",
-            )
-                .into_response();
+                "this storage backend does not support blob-change triggers\n".to_string(),
+            ));
         }
         // On a cloud object store a native pipeline (S3→SQS, …) must be
         // provisioned per the operator tier before the watch can fire. A
@@ -2907,14 +2899,14 @@ pub(super) async fn put_trigger_handler(
         // above fail-closes it with a clear 400 (a per-project self-watching `fs` backend still works).
         // A per-project cloud trigger provider is a follow-up.
         if let Some(provider) = inner.watch_provider.get() {
-            let storage_prefix = blob_storage_prefix(project.as_ref(), &name, prefix);
+            let storage_prefix = blob_storage_prefix(project, name, prefix);
             let tier = inner.provision_tier.get().copied().unwrap_or_default();
             match boatramp_core::blob_provision::ensure_watch(
                 provider.as_ref(),
                 tier,
-                &name,
+                name,
                 &storage_prefix,
-                &deploy,
+                deploy,
                 now_unix(),
             )
             .await
@@ -2922,27 +2914,102 @@ pub(super) async fn put_trigger_handler(
                 Ok(boatramp_core::blob_provision::ProvisionOutcome::Ready) => {}
                 // Dry-run: print the exact pipeline to apply; don't activate.
                 Ok(boatramp_core::blob_provision::ProvisionOutcome::Recipe(recipe)) => {
-                    return (StatusCode::BAD_REQUEST, format!("{recipe}\n")).into_response();
+                    return Err((StatusCode::BAD_REQUEST, format!("{recipe}\n")));
                 }
                 // Fail-closed refuse (no creds / nothing configured).
                 Ok(boatramp_core::blob_provision::ProvisionOutcome::Refused(msg)) => {
-                    return (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response();
+                    return Err((StatusCode::BAD_REQUEST, format!("{msg}\n")));
                 }
                 Err(err) => {
-                    return (StatusCode::BAD_GATEWAY, format!("{err}\n")).into_response();
+                    return Err((StatusCode::BAD_GATEWAY, format!("{err}\n")));
                 }
             }
         }
+    }
+    deploy
+        .put_trigger(project, name, trigger)
+        .await
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")))
+}
+
+/// Unregister a stored trigger — the ONE removal path (operator `DELETE`, a deploy dropping a
+/// declared trigger, a function removal): a `Blob` trigger first **retracts** the cloud
+/// notification pipeline provisioned for it (so no leaked queues), then the record goes.
+/// Idempotent.
+#[cfg(feature = "handlers")]
+pub(super) async fn unregister_trigger(
+    inner: Option<&HandlerRuntimeInner>,
+    deploy: &DeployStore,
+    project: ProjectRef<'_>,
+    name: &str,
+    id: &str,
+) -> Result<bool, boatramp_core::DeployError> {
+    if let (Some(inner), Ok(Some(trigger))) = (inner, deploy.get_trigger(project, name, id).await)
+        && let (boatramp_core::function::TriggerKind::Blob { prefix }, Some(provider)) =
+            (&trigger.kind, inner.watch_provider.get())
+    {
+        let storage_prefix = blob_storage_prefix(project, name, prefix);
+        if let Ok(Some(record)) = deploy
+            .get_managed_notification(project, name, &storage_prefix)
+            .await
+            && let Err(err) =
+                boatramp_core::blob_provision::retract_watch(provider.as_ref(), &record, deploy)
+                    .await
+        {
+            tracing::warn!(function = %name, %err, "retracting blob notification failed");
+        }
+    }
+    deploy.delete_trigger(project, name, id).await
+}
+
+/// `PUT /api/functions/:name/triggers/:id` — add/replace a stored trigger on a
+/// function (the body is a [`TriggerKind`], e.g. `{"type":"cron","schedule":…}`).
+/// The scheduler dispatches `cron` (→ a scheduled async invocation) and `queue`
+/// (→ claim + invoke) triggers. `system·admin`. The `decl-` id prefix is reserved for the
+/// triggers a deploy registers from the component's declarations.
+#[cfg(feature = "handlers")]
+pub(super) async fn put_trigger_handler(
+    State(deploy): State<DeployStore>,
+    Extension(handlers): Extension<Arc<HandlerRuntime>>,
+    Extension(project): axum::extract::Extension<ProjectContext>,
+    Path((name, id)): Path<(String, String)>,
+    Json(kind): Json<boatramp_core::function::TriggerKind>,
+) -> Response {
+    if id.starts_with(boatramp_core::declared_trigger::DECLARED_ID_PREFIX) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "trigger ids starting with {:?} are managed by deploys (the component's declared \
+                 triggers)\n",
+                boatramp_core::declared_trigger::DECLARED_ID_PREFIX
+            ),
+        )
+            .into_response();
+    }
+    match deploy.get_function(project.as_ref(), &name).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, format!("no function {name:?}\n")).into_response();
+        }
+        Err(err) => return deploy_error_response(err),
     }
     let trigger = boatramp_core::function::FunctionTrigger {
         id: id.clone(),
         kind,
         last_fired_minute: None,
     };
-    if let Err(err) = deploy.put_trigger(project.as_ref(), &name, &trigger).await {
-        return deploy_error_response(err);
+    match register_trigger(
+        handlers.inner.as_deref(),
+        &deploy,
+        project.as_ref(),
+        &name,
+        &trigger,
+    )
+    .await
+    {
+        Ok(()) => Json(trigger).into_response(),
+        Err((status, msg)) => (status, msg).into_response(),
     }
-    Json(trigger).into_response()
 }
 
 /// `GET /api/functions/:name/triggers` — list a function's stored triggers.
@@ -2965,7 +3032,8 @@ pub(super) async fn list_triggers_handler(
 /// `DELETE /api/functions/:name/triggers/:id` — remove a stored trigger.
 /// `system·admin`. Idempotent. Removing a `Blob` trigger also **retracts** any
 /// cloud notification pipeline provisioned for it (so no leaked queues), mirroring
-/// auto-DNS retraction.
+/// auto-DNS retraction. A deploy-managed (`decl-`) trigger is removed by deploying a version
+/// that no longer declares it, not here.
 #[cfg(feature = "handlers")]
 pub(super) async fn delete_trigger_handler(
     State(deploy): State<DeployStore>,
@@ -2973,26 +3041,22 @@ pub(super) async fn delete_trigger_handler(
     Extension(project): axum::extract::Extension<ProjectContext>,
     Path((name, id)): Path<(String, String)>,
 ) -> Response {
-    // Look the trigger up first: a `Blob` trigger may own a provisioned pipeline
-    // to retract before the trigger record is gone.
-    if let (Some(inner), Ok(Some(trigger))) = (
-        handlers.inner.as_ref(),
-        deploy.get_trigger(project.as_ref(), &name, &id).await,
-    ) && let (boatramp_core::function::TriggerKind::Blob { prefix }, Some(provider)) =
-        (&trigger.kind, inner.watch_provider.get())
-    {
-        let storage_prefix = blob_storage_prefix(project.as_ref(), &name, prefix);
-        if let Ok(Some(record)) = deploy
-            .get_managed_notification(project.as_ref(), &name, &storage_prefix)
-            .await
-            && let Err(err) =
-                boatramp_core::blob_provision::retract_watch(provider.as_ref(), &record, &deploy)
-                    .await
-        {
-            tracing::warn!(function = %name, %err, "retracting blob notification failed");
-        }
+    if id.starts_with(boatramp_core::declared_trigger::DECLARED_ID_PREFIX) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a deploy-managed trigger is removed by deploying a version that no longer declares it\n",
+        )
+            .into_response();
     }
-    match deploy.delete_trigger(project.as_ref(), &name, &id).await {
+    match unregister_trigger(
+        handlers.inner.as_deref(),
+        &deploy,
+        project.as_ref(),
+        &name,
+        &id,
+    )
+    .await
+    {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => deploy_error_response(err),
     }
@@ -3189,7 +3253,7 @@ async fn dispatch_function_queue(
     };
     for msg in batch {
         let bytes_in = msg.payload.len() as u64;
-        let request = build_webhook_request(None, msg.payload.clone());
+        let request = build_webhook_request(None, msg.payload.clone(), "queue");
         // Queue-drained messages are durable background work → async lane. The producer's own-tenant
         // rides on the message as a host-minted signed-context envelope (R1); the consumer resolves
         // it iff it declares `sources: [signed_context]`, else an "own" op fails closed.
@@ -3337,7 +3401,7 @@ pub(super) async fn webhook_ingress(
         return handler_unavailable();
     };
     let bytes_in = body.len() as u64;
-    let request = build_webhook_request(content_type, body.to_vec());
+    let request = build_webhook_request(content_type, body.to_vec(), "webhook");
     // An inbound webhook is connection-bearing (the sender awaits the response)
     // → sync lane.
     let (response, duration_ms) = execute_function(
@@ -3396,7 +3460,11 @@ fn verify_webhook_signature(
 /// Build the engine request for a verified webhook: a `POST` carrying the raw body
 /// (+ content type). `execute_function` rewrites the URI to the invoke authority.
 #[cfg(feature = "handlers")]
-fn build_webhook_request(content_type: Option<String>, body: Vec<u8>) -> Request {
+fn build_webhook_request(
+    content_type: Option<String>,
+    body: Vec<u8>,
+    trigger: &'static str,
+) -> Request {
     let mut builder = axum::http::Request::builder()
         .method(axum::http::Method::POST)
         .uri("/");
@@ -3405,9 +3473,37 @@ fn build_webhook_request(content_type: Option<String>, body: Vec<u8>) -> Request
     {
         builder = builder.header(header::CONTENT_TYPE, value);
     }
-    builder
+    let mut request = builder
         .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| Request::new(axum::body::Body::empty()))
+        .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
+    assert_trigger(&mut request, trigger);
+    request
+}
+
+/// Assert the host provenance `x-boatramp-trigger: <kind>` on a trigger-delivered request, over
+/// the trusted `HostAssertions` channel (never a raw header: the guest-boundary seal strips a
+/// client/guest-forged copy on every lane). An SDK route declaring `authorize = "trigger"` /
+/// `"trigger(<kind>)"` admits exactly these host-fired requests — never an `invoke` call.
+fn assert_trigger<B>(request: &mut axum::http::Request<B>, trigger: &'static str) {
+    boatramp_handlers::host_headers::HostAssertions::new()
+        .with(
+            boatramp_handlers::host_headers::HostHeader::Trigger,
+            HeaderValue::from_static(trigger),
+        )
+        .attach_to(request);
+}
+
+/// The host-fired trigger kind of a stored (durable) invocation, from its HOST-minted id: a
+/// scheduled cron fire is `cron-<sha256>`, a blob change `blob-<sha256>` (an API invocation's id
+/// is random hex, never prefixed — clients cannot choose ids).
+fn stored_invocation_trigger(inv: &boatramp_core::function::Invocation) -> Option<&'static str> {
+    if inv.id.starts_with("cron-") {
+        Some("cron")
+    } else if inv.id.starts_with("blob-") {
+        Some("blob")
+    } else {
+        None
+    }
 }
 
 /// Gap 3 live gate (v0.4.7): the host-verified guest-presented producer stamp, end to end. Proves

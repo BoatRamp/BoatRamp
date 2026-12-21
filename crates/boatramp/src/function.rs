@@ -45,6 +45,9 @@ pub enum FunctionError {
     /// `function init --sdk-path` does not point at a boatramp checkout.
     #[error("--sdk-path is not a boatramp checkout: {0} is missing")]
     SdkPath(std::path::PathBuf),
+    /// A `function deploy --grant-trigger` value is malformed.
+    #[error("{0}")]
+    GrantTrigger(String),
     /// The `@boatramp/sdk` JS/TS build (bundle → completeness check → derived world →
     /// componentize → `requires` stamp) refused the project; the message says why.
     #[error("{0}")]
@@ -120,6 +123,13 @@ enum FunctionCommand {
         /// `--webhook-secret-env`.
         #[arg(long)]
         webhook_publish: Option<String>,
+        /// Grant a trigger the component DECLARES (`triggers = […]` on an SDK handler), so the
+        /// deploy registers it: `<kind>` for any target or `<kind>:<target>` with `*` wildcards —
+        /// `cron`, `queue:orders`, `queue:bus:*`, `blob:uploads/*`. Repeatable. A declared trigger
+        /// the deploy does not grant refuses the deploy (`function build` lists the grants needed);
+        /// a webhook is granted by `--webhook-secret-env`.
+        #[arg(long = "grant-trigger", value_name = "KIND[:TARGET]")]
+        grant_triggers: Vec<String>,
         /// Server base URL.
         #[arg(long)]
         server: Option<String>,
@@ -238,6 +248,13 @@ enum FunctionCommand {
         /// The project directory (default: cwd), when no component is given.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
+        /// Compare the component's declared triggers with what the deployed function of this
+        /// name has registered (its deploy-managed triggers).
+        #[arg(long)]
+        function: Option<String>,
+        /// Server base URL (with `--function`).
+        #[arg(long)]
+        server: Option<String>,
     },
     /// Run a component locally against one request and assert on the response
     /// (the local single-function harness).
@@ -452,6 +469,8 @@ pub enum FunctionOutput {
         handlers: usize,
         /// The deploy `imports` its imports need granted (what its project-config entry lists).
         imports: Vec<String>,
+        /// The triggers it declares (a `function deploy` must grant each).
+        triggers: Vec<boatramp_core::declared_trigger::DeclaredTrigger>,
     },
     /// `function routes` — the handlers a component registers.
     Routes(RoutesView),
@@ -555,6 +574,7 @@ impl crate::output::Rendered for FunctionOutput {
                 requires,
                 handlers,
                 imports,
+                triggers,
             } => {
                 writeln!(w, "built {}", component.display())?;
                 if *handlers > 0 {
@@ -584,10 +604,25 @@ impl crate::output::Rendered for FunctionOutput {
                         )
                     }
                 )?;
+                if !triggers.is_empty() {
+                    writeln!(
+                        w,
+                        "  triggers: {} — granted at deploy, or the deploy is refused",
+                        triggers
+                            .iter()
+                            .map(boatramp_core::declared_trigger::DeclaredTrigger::label)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )?;
+                }
                 writeln!(
                     w,
-                    "  deploy: boatramp function deploy <name> --component {}",
-                    component.display()
+                    "  deploy: boatramp function deploy <name> --component {}{}",
+                    component.display(),
+                    triggers
+                        .iter()
+                        .map(|t| format!(" {}", t.grant_hint()))
+                        .collect::<String>()
                 )
             }
             Self::Routes(view) => view.render(w),
@@ -668,8 +703,13 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             runtime,
             webhook_secret_env,
             webhook_publish,
+            grant_triggers,
             server,
         } => {
+            let mut grants = boatramp_core::declared_trigger::TriggerGrants::default();
+            for g in &grant_triggers {
+                grants.add(g).map_err(FunctionError::GrantTrigger)?;
+            }
             let (server, http) = client::connect(server, config)?;
             let cp = client::ControlPlane::new(
                 server.clone(),
@@ -711,6 +751,12 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                     webhook.insert("publish".to_string(), serde_json::json!(topic));
                 }
                 cfg.insert("webhook".to_string(), serde_json::Value::Object(webhook));
+            }
+            if !grants.is_empty() {
+                cfg.insert(
+                    "trigger_grants".to_string(),
+                    serde_json::to_value(&grants).unwrap_or_default(),
+                );
             }
             // Top-level functions carry their own version line (decision 3).
             let body = serde_json::json!({
@@ -886,9 +932,9 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             let component = build_project(dir).await?;
             let bytes = tokio::fs::read(&component).await?;
             let (stamped, requires, handlers) = check_and_stamp(&bytes)?;
-            let imports = inspect::inspect(&stamped)
-                .map(|i| i.grant_tokens())
-                .unwrap_or_default();
+            let insp = inspect::inspect(&stamped).map_err(FunctionError::Inspect)?;
+            let imports = insp.grant_tokens();
+            let triggers = insp.declared_triggers;
             // Replace atomically (a new inode: never write through a hard link into cargo's deps/).
             let tmp = component.with_extension("wasm.stamping");
             tokio::fs::write(&tmp, &stamped).await?;
@@ -898,9 +944,15 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 requires,
                 handlers,
                 imports,
+                triggers,
             }
         }
-        FunctionCommand::Routes { component, dir } => {
+        FunctionCommand::Routes {
+            component,
+            dir,
+            function,
+            server,
+        } => {
             let component = match component {
                 Some(c) => c,
                 None => {
@@ -909,7 +961,19 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 }
             };
             let bytes = tokio::fs::read(&component).await?;
-            FunctionOutput::Routes(RoutesView::of(component, &bytes)?)
+            let mut view = RoutesView::of(component, &bytes)?;
+            if let Some(name) = function {
+                let (server, http) = client::connect(server, config)?;
+                let stored: Vec<StoredTrigger> = http
+                    .get(format!("{server}/api/{seg}/{name}/triggers"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                view.mark_registered(&stored);
+            }
+            FunctionOutput::Routes(view)
         }
         #[cfg(feature = "handlers")]
         FunctionCommand::Test {
@@ -1001,9 +1065,40 @@ pub struct RoutesView {
     pub stamped_requires: Option<Vec<String>>,
     /// The deploy `imports` its imports need granted.
     pub imports: Vec<String>,
+    /// The triggers the component declares, each with the grant a deploy needs.
+    pub triggers: Vec<TriggerRow>,
+}
+
+/// One declared trigger of `function routes`.
+#[derive(Debug, Serialize)]
+pub struct TriggerRow {
+    /// `cron */5 * * * *`, `queue bus:orders`, …
+    pub trigger: String,
+    /// The `function deploy` argument that grants it.
+    pub grant: String,
+    /// With `--function`: whether the deployed function has it registered (`None`: not checked,
+    /// or a webhook — granted by the function's webhook config, not a stored trigger).
+    pub registered: Option<bool>,
+    #[serde(skip)]
+    stored_id: Option<String>,
+}
+
+/// A stored trigger as `GET /api/functions/:name/triggers` lists it (the id is all we compare).
+#[derive(Debug, Deserialize)]
+struct StoredTrigger {
+    id: String,
 }
 
 impl RoutesView {
+    /// Mark each declared trigger registered (or not) on the deployed function.
+    fn mark_registered(&mut self, stored: &[StoredTrigger]) {
+        for row in &mut self.triggers {
+            if let Some(id) = &row.stored_id {
+                row.registered = Some(stored.iter().any(|s| &s.id == id));
+            }
+        }
+    }
+
     fn of(component: std::path::PathBuf, bytes: &[u8]) -> Result<Self> {
         let insp = inspect::inspect(bytes).map_err(FunctionError::Inspect)?;
         let check = insp.completeness();
@@ -1036,6 +1131,16 @@ impl RoutesView {
             derived_requires: insp.derived_requires(),
             stamped_requires: insp.stamped_requires(),
             imports: insp.grant_tokens(),
+            triggers: insp
+                .declared_triggers
+                .iter()
+                .map(|t| TriggerRow {
+                    trigger: t.label(),
+                    grant: t.grant_hint(),
+                    registered: None,
+                    stored_id: t.to_kind().map(|_| t.stored_id()),
+                })
+                .collect(),
         })
     }
 
@@ -1155,6 +1260,22 @@ impl RoutesView {
             }
         };
         writeln!(w, "imports to grant: {}", list(&self.imports))?;
+        if self.triggers.is_empty() {
+            writeln!(w, "triggers declared: (none)")?;
+        } else {
+            writeln!(
+                w,
+                "triggers declared (granted at deploy, or the deploy is refused):"
+            )?;
+            for t in &self.triggers {
+                let state = match t.registered {
+                    Some(true) => "  ✓ registered",
+                    Some(false) => "  ✗ not registered",
+                    None => "",
+                };
+                writeln!(w, "  {}  grant: {}{state}", t.trigger, t.grant)?;
+            }
+        }
         writeln!(w, "requires (derived): {}", list(&self.derived_requires))?;
         match &self.stamped_requires {
             Some(s) if *s == self.derived_requires => {

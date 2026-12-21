@@ -236,6 +236,15 @@ pub struct FunctionConfig {
     /// resolves no value (fail-closed); the domain/none sources don't need it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_claims: Option<crate::config::HandlerGraphqlTokenClaims>,
+    /// Which of the component's DECLARED triggers (cron / queue / blob — a webhook is granted by
+    /// [`webhook`](Self::webhook)) a deploy may register, per kind and target. Empty ⇒ none: a
+    /// component that declares a trigger is refused until the deploy grants it
+    /// ([`crate::declared_trigger`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::declared_trigger::TriggerGrants::is_empty"
+    )]
+    pub trigger_grants: crate::declared_trigger::TriggerGrants,
 }
 
 /// The signature scheme a webhook is verified under (FA-5).
@@ -333,6 +342,10 @@ impl FunctionConfig {
             // absent ⇒ inherit the site config (the dispatch path applies the site decision).
             tenancy: h.tenancy.clone(),
             token_claims: h.token_claims.clone(),
+            // A site handler's triggers are its site config (`crons` / consumers): a desugared
+            // handler-function registers none from declarations (only the top-level function
+            // deploy lane does, deploy-granted).
+            trigger_grants: crate::declared_trigger::TriggerGrants::default(),
         }
     }
     fn from_consumer(c: &ConsumerConfig) -> Self {

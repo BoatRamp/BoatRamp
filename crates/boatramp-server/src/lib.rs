@@ -205,6 +205,9 @@ pub(crate) use handler_dispatch::{
 };
 #[cfg(all(feature = "handlers", test))]
 use handler_dispatch::{resolve_env, set_forwarded_headers};
+/// Handler-declared triggers, deploy-granted: the function deploy lane's admission + reconcile.
+#[cfg(feature = "handlers")]
+mod declared_triggers;
 mod function_api;
 #[cfg(feature = "handlers")]
 mod manifest_scan;
@@ -4782,6 +4785,7 @@ mod tests {
             rollback_function(
                 State(deploy.clone()),
                 axum::extract::Extension(crate::ProjectContext::default()),
+                axum::extract::Extension(Arc::new(crate::HandlerRuntime::disabled())),
                 Path("greeter".to_string()),
                 Json(RollbackBody { to: v1.clone() }),
             )
@@ -4795,6 +4799,7 @@ mod tests {
         let resp = rollback_function(
             State(deploy.clone()),
             axum::extract::Extension(crate::ProjectContext::default()),
+            axum::extract::Extension(Arc::new(crate::HandlerRuntime::disabled())),
             Path("greeter".to_string()),
             Json(RollbackBody { to: "c".repeat(64) }),
         )
@@ -4822,6 +4827,7 @@ mod tests {
             remove_function(
                 State(deploy.clone()),
                 axum::extract::Extension(crate::ProjectContext::default()),
+                axum::extract::Extension(Arc::new(crate::HandlerRuntime::disabled())),
                 Path("greeter".to_string()),
             )
             .await,

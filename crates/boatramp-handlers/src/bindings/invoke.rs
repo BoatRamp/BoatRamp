@@ -330,35 +330,10 @@ impl invoke_iface::HostIncomingResponse for InvokeHost<'_> {
     }
 }
 
-/// Match a target `name` against one allowlist `pattern`, where `*` in the
-/// pattern matches any (possibly empty) run of characters. `*` alone matches
-/// everything; a literal pattern matches only its exact name. Matching is
-/// anchored (the whole name must be consumed) and greedy-with-backtracking, so
-/// multiple `*`s work (`img-*-v*`).
+/// Match a target `name` against one allowlist `pattern` (`*` = any run of characters; one
+/// definition for every name allowlist: [`boatramp_core::declared_trigger::wildcard_match`]).
 fn target_matches(pattern: &str, name: &str) -> bool {
-    // Split on '*'; the pieces between stars must appear in order, the first
-    // anchored at the start and the last at the end.
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or("");
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    // `last` is what remains after the final '*'; the middle parts float.
-    let mut middles: Vec<&str> = parts.collect();
-    let last = middles.pop();
-    for mid in middles {
-        // Empty middle (from "**") matches nothing to consume.
-        match rest.find(mid) {
-            Some(idx) => rest = &rest[idx + mid.len()..],
-            None => return false,
-        }
-    }
-    match last {
-        // No '*' in the pattern: it was a literal, so `rest` must be empty.
-        None => rest.is_empty(),
-        // Trailing text after the last '*' must end the name.
-        Some(tail) => rest.ends_with(tail),
-    }
+    boatramp_core::declared_trigger::wildcard_match(pattern, name)
 }
 
 /// Add the `invoke` interface to `linker`, resolving the per-invocation

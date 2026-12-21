@@ -39,6 +39,8 @@ pub(crate) struct Inspection {
     pub policies: BTreeSet<String>,
     /// Every manifest line (from every section, component- and module-level).
     pub lines: Vec<ManifestLine>,
+    /// The (non-HTTP) triggers the component declares — what a deploy must grant.
+    pub declared_triggers: Vec<boatramp_core::declared_trigger::DeclaredTrigger>,
 }
 
 fn unversioned(id: &str) -> String {
@@ -122,10 +124,9 @@ pub(crate) fn inspect(bytes: &[u8]) -> Result<Inspection, String> {
     out.markers = scan_markers(bytes, MARKER_PREFIX);
     out.registered = scan_markers(bytes, HANDLER_MARKER_PREFIX);
     out.policies = scan_markers(bytes, POLICY_MARKER_PREFIX);
-    out.lines = manifest_payloads(bytes)
-        .iter()
-        .flat_map(|p| parse_tolerant(p))
-        .collect();
+    let payloads = manifest_payloads(bytes);
+    out.lines = payloads.iter().flat_map(|p| parse_tolerant(p)).collect();
+    out.declared_triggers = boatramp_core::declared_trigger::parse_declared(&payloads)?.0;
     Ok(out)
 }
 

@@ -635,6 +635,24 @@ pub(crate) async fn site_component_requires(
         .await
         .map_err(|err| format!("{label}: {err}"))?;
     let unmet = unmet_of_sections(&sections);
+    // Handler-declared triggers are registered only by a top-level FUNCTION deploy (deploy-granted);
+    // a site route's triggers are its site config. Refuse rather than silently ignore them.
+    match boatramp_core::declared_trigger::parse_declared(&sections) {
+        Ok((declared, _)) if !declared.is_empty() => {
+            return Err(format!(
+                "{label} declares triggers ({}): a site route's triggers are its site config \
+                 ([[handlers]] crons, [[consumers]]); deploy the component with `boatramp function \
+                 deploy … --grant-trigger …` to have its declared triggers registered",
+                declared
+                    .iter()
+                    .map(boatramp_core::declared_trigger::DeclaredTrigger::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => return Err(format!("{label}: {err}")),
+    }
     if unmet.is_empty() {
         Ok(sections)
     } else {
@@ -918,6 +936,23 @@ pub(super) async fn deploy_function(
     {
         return refused;
     }
+    // Handler-declared triggers, deploy-granted: refuse unless the config grants every trigger the
+    // component declares (per kind + target). Before the `?wait=false` branch, so an async deploy
+    // is refused up front too (its background promotion re-checks).
+    #[cfg(feature = "handlers")]
+    let declared = match crate::declared_triggers::admit_declared(
+        &handlers,
+        &deploy,
+        project.as_ref(),
+        &name,
+        &body.config,
+        &body.component,
+    )
+    .await
+    {
+        Ok(declared) => declared,
+        Err(refused) => return refused,
+    };
     let now = now_unix();
     // #1b: `?wait=false` accepts the deploy and validates it in the background, flipping `active`
     // only on success — so a slow-but-valid compile/compose never 502s and an invalid one never
@@ -1016,6 +1051,14 @@ pub(super) async fn deploy_function(
     if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
         return deploy_error_response(err);
     }
+    // The version is active: make the deploy-managed triggers exactly its declarations.
+    #[cfg(feature = "handlers")]
+    if let Err(err) =
+        crate::declared_triggers::reconcile(&handlers, &deploy, project.as_ref(), &name, &declared)
+            .await
+    {
+        return crate::declared_triggers::reconcile_failed(&name, &err);
+    }
     Json(f).into_response()
 }
 
@@ -1077,6 +1120,21 @@ pub(crate) async fn run_async_deploy(
             };
         }
     }
+    // 1b) The declared-trigger admission (the request path checked it before the 202; re-checked
+    //     here against the exact config this promotion persists).
+    let declared = match crate::declared_triggers::admit_declared(
+        &handlers, &deploy, project, name, &config, component,
+    )
+    .await
+    {
+        Ok(declared) => declared,
+        Err(_) => {
+            tracing::warn!(%project_id, %name, %component, "async deploy: declared triggers not admitted");
+            return DeployStatus::Failed {
+                reason: "declared triggers not admitted".to_string(),
+            };
+        }
+    };
     // 2) The target function (live + the new pending version, or brand-new) — needed both to
     //    introspect its subgraph SDL and to activate on success. `active` is NOT flipped here.
     let mut f = match deploy.get_function(project, name).await {
@@ -1122,6 +1180,16 @@ pub(crate) async fn run_async_deploy(
             reason: "could not persist activation".to_string(),
         };
     }
+    // 5) Active: make the deploy-managed triggers exactly its declarations.
+    if let Err(err) =
+        crate::declared_triggers::reconcile(&handlers, &deploy, project, name, &declared).await
+    {
+        tracing::warn!(%project_id, %name, %component, error = %err, "async deploy: declared-trigger reconcile failed after activation");
+        return DeployStatus::Failed {
+            reason: "activated, but reconciling its declared triggers failed (re-deploy to retry)"
+                .to_string(),
+        };
+    }
     DeployStatus::Active
 }
 
@@ -1158,6 +1226,7 @@ pub(super) struct RollbackBody {
 pub(super) async fn rollback_function(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
+    Extension(handlers): Extension<Arc<HandlerRuntime>>,
     Path(name): Path<String>,
     Json(body): Json<RollbackBody>,
 ) -> Response {
@@ -1167,10 +1236,43 @@ pub(super) async fn rollback_function(
             if let Some(refused) = refuse_version_requires(&deploy, &f, &body.to).await {
                 return refused;
             }
+            // The target version's declared triggers must be granted by the function's CURRENT
+            // config (a rollback re-applies that version's declarations, never a stale grant).
+            #[cfg(feature = "handlers")]
+            let declared = match f.versions.iter().find(|v| v.id == body.to) {
+                Some(v) => match crate::declared_triggers::admit_declared(
+                    &handlers,
+                    &deploy,
+                    project.as_ref(),
+                    &name,
+                    &f.config,
+                    &v.component,
+                )
+                .await
+                {
+                    Ok(declared) => declared,
+                    Err(refused) => return refused,
+                },
+                None => Vec::new(), // unknown version: `rollback` below reports it
+            };
+            #[cfg(not(feature = "handlers"))]
+            let _ = &handlers;
             match f.rollback(&body.to) {
                 Ok(()) => {
                     if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
                         return deploy_error_response(err);
+                    }
+                    #[cfg(feature = "handlers")]
+                    if let Err(err) = crate::declared_triggers::reconcile(
+                        &handlers,
+                        &deploy,
+                        project.as_ref(),
+                        &name,
+                        &declared,
+                    )
+                    .await
+                    {
+                        return crate::declared_triggers::reconcile_failed(&name, &err);
                     }
                     Json(f).into_response()
                 }
@@ -1239,8 +1341,19 @@ pub(super) async fn alias_function(
 pub(super) async fn remove_function(
     State(deploy): State<DeployStore>,
     Extension(project): axum::extract::Extension<ProjectContext>,
+    Extension(handlers): Extension<Arc<HandlerRuntime>>,
     Path(name): Path<String>,
 ) -> Response {
+    // Unregister every trigger first, so a blob trigger's provisioned pipeline is retracted
+    // rather than leaked by the subtree sweep below.
+    #[cfg(feature = "handlers")]
+    if let Err(err) =
+        crate::declared_triggers::unregister_all(&handlers, &deploy, project.as_ref(), &name).await
+    {
+        tracing::warn!(function = %name, error = %err, "unregistering triggers before removal failed");
+    }
+    #[cfg(not(feature = "handlers"))]
+    let _ = &handlers;
     match deploy.delete_function(project.as_ref(), &name).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => deploy_error_response(err),
