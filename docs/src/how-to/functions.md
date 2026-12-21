@@ -47,7 +47,9 @@ component needs:
   wasm32-wasip2`. Needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`, or the
   project's `nix develop` shell).
 - **`--lang js`** — an `@boatramp/sdk` TypeScript project (`handler(...)` calls in
-  `src/index.ts`). Run `npm install` first: `function build` runs the SDK package's own build
+  `src/index.ts`). Run `npm install` first — it writes `package-lock.json`; commit it, and install
+  with `npm ci` in CI so every build resolves the same toolchain (the template does not ship a
+  lockfile: it would have to pin an `@boatramp/sdk` release before it exists). `function build` runs the SDK package's own build
   pipeline (bundle, handler check, the component's world derived from what it imports, `jco
   componentize` with the jco and ComponentizeJS versions the SDK package pins). Needs Node
   (`nix develop` provides it). On NixOS, npm's prebuilt `wizer` (which jco runs) cannot start;

@@ -542,7 +542,8 @@ impl crate::output::Rendered for FunctionOutput {
                 if dir.join("package.json").is_file() {
                     writeln!(
                         w,
-                        "  next: cd {} && npm install && boatramp function build",
+                        "  next: cd {} && npm install && boatramp function build\n  \
+                         (commit the package-lock.json npm install writes; use `npm ci` in CI)",
                         dir.display()
                     )
                 } else {

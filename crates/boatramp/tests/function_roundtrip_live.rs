@@ -6,7 +6,8 @@
 //! End to end, every step through the REAL `boatramp` binary (no in-process shortcut):
 //!   1. `boatramp function init <name> --lang rust|js --sdk-path <this checkout>` — the shipped
 //!      template, depending on the in-repo SDK (a release scaffolds against the published one);
-//!   2. (JS) `npm install`; `boatramp function build` — the SDK build: the handler-registration
+//!   2. (JS) `npm install --package-lock-only` then `npm ci` from that lock (the committed-lockfile
+//!      workflow the template documents); `boatramp function build` — the SDK build: the handler-registration
 //!      check, the derived `requires` and the grant line;
 //!   3. `boatramp serve` — a throwaway node; `boatramp function deploy` — then
 //!      `POST /api/functions/<name>/invoke` must answer the template's greeting;
@@ -58,11 +59,25 @@ fn scaffold_and_build(lang: &str, name: &str, root: &std::path::Path) -> PathBuf
             &checkout.join("packages/sdk"),
             &[&["run", "stage-wit"], &["run", "build"]],
         );
+        // The workflow the template documents: the first install writes `package-lock.json`
+        // (the template cannot ship one — it would pin the integrity of an `@boatramp/sdk`
+        // version that is published only with the release, or a local `--sdk-path` link), the
+        // project commits it, and every later install (CI) is `npm ci` from that lock.
         run_ok(
             Command::new("npm")
-                .args(["install", "--no-audit", "--no-fund"])
+                .args(["install", "--package-lock-only", "--no-audit", "--no-fund"])
                 .current_dir(&proj),
-            "npm install (template)",
+            "npm install --package-lock-only (template)",
+        );
+        assert!(
+            proj.join("package-lock.json").is_file(),
+            "the first install writes the lockfile the project commits"
+        );
+        run_ok(
+            Command::new("npm")
+                .args(["ci", "--no-audit", "--no-fund"])
+                .current_dir(&proj),
+            "npm ci (template, from its lockfile)",
         );
     }
     let started = Instant::now();
