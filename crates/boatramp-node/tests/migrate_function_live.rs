@@ -65,9 +65,10 @@ fn sql_step(id: &str, script: &str) -> MigrationStep {
     }
 }
 
-/// Build the shared DeployStore over a temp FsStorage + MemoryKv.
-fn deploy_store() -> DeployStore {
-    let dir = std::env::temp_dir().join(format!("boatramp-migrate-fn-{}", std::process::id()));
+/// Build the shared DeployStore over a temp FsStorage + MemoryKv (one directory per gate run).
+fn deploy_store(tag: &str) -> DeployStore {
+    let dir =
+        std::env::temp_dir().join(format!("boatramp-migrate-fn-{tag}-{}", std::process::id()));
     DeployStore::new(Arc::new(FsStorage::new(dir)), Arc::new(MemoryKv::new()))
 }
 
@@ -95,10 +96,9 @@ fn databases() -> BTreeMap<String, ExternalDatabaseConfig> {
 
 /// Deploy the compiled migrate-fn fixture as a top-level project function importing `migrate-ddl`
 /// (+ `sql`, so the binding-split has something to be split away).
-async fn deploy_fixture(deploy: &DeployStore) {
+async fn deploy_fixture(deploy: &DeployStore, wasm: Vec<u8>) {
     use boatramp_core::deploy::sha256_hex;
     use boatramp_core::function::{Function, FunctionConfig, Lifecycle, Owner};
-    let wasm = include_bytes!("fixtures/migrate-fn.wasm").to_vec();
     let hash = sha256_hex(&wasm);
     let stream = futures::stream::once(async move { Ok(Bytes::from(wasm)) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
@@ -137,12 +137,47 @@ async fn table_exists(c: &Arc<dyn boatramp_core::sql::SqlBackend>, table: &str) 
     )
 }
 
+/// The two gate runs share one Postgres (and its tables): never at the same time.
+static PG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn migrate_function_step_end_to_end_on_a_real_engine() {
     let Some(url) = std::env::var("BOATRAMP_TEST_PG_URL").ok() else {
         eprintln!("skip migrate_function: BOATRAMP_TEST_PG_URL unset");
         return;
     };
+    let _gate = PG_GATE.lock().await;
+    migrate_function_gate(
+        url,
+        include_bytes!("fixtures/migrate-fn.wasm").to_vec(),
+        "rust",
+    )
+    .await;
+    println!("MIGRATE FUNCTION-STEP OK [postgres]");
+}
+
+/// The SAME gate against the JavaScript build of the guest (`examples/handlers/migrate-fn-js` on
+/// `@boatramp/sdk`, built by `boatramp function build`): PLAN-first-party-ergonomic-sdk P2 JS
+/// acceptance. `#[ignore]`d — it needs the ~12 MB component built first (see
+/// `boatramp-handlers/tests/common/js_fixture.rs`) and, unlike the Rust run, FAILS without
+/// `BOATRAMP_TEST_PG_URL`; CI's `live gate (js-sdk-data-plane)` runs it with `--include-ignored`
+/// against a throwaway Postgres and greps the marker.
+#[tokio::test]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES) and BOATRAMP_TEST_PG_URL"]
+async fn js_sdk_migrate_function_step_end_to_end_on_a_real_engine() {
+    let url = std::env::var("BOATRAMP_TEST_PG_URL")
+        .expect("BOATRAMP_TEST_PG_URL must name a Postgres for the JS migrate gate");
+    let component = js_fixture::js_sdk_fixture("migrate-fn-js");
+    let _gate = PG_GATE.lock().await;
+    migrate_function_gate(url, component, "js").await;
+    println!("JS SDK MIGRATE FUNCTION-STEP OK [postgres]");
+}
+
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
+
+/// The whole function-step gate for the migration guest `wasm`.
+async fn migrate_function_gate(url: String, wasm: Vec<u8>, tag: &str) {
     // The node operator reads its connection URL from `url_env`; inject it via a MapEnv (never
     // mutate the process environment) pointed at the same PG.
     let env = boatramp_core::env::MapEnv::new().with(URL_ENV, url);
@@ -161,8 +196,8 @@ async fn migrate_function_step_end_to_end_on_a_real_engine() {
         let _ = c.run_script(stmt).await;
     }
 
-    let deploy = deploy_store();
-    deploy_fixture(&deploy).await;
+    let deploy = deploy_store(tag);
+    deploy_fixture(&deploy, wasm).await;
 
     let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
     let runtime = HandlerRuntime::new(
@@ -423,6 +458,4 @@ async fn migrate_function_step_end_to_end_on_a_real_engine() {
     ] {
         let _ = c.run_script(stmt).await;
     }
-
-    println!("MIGRATE FUNCTION-STEP OK [postgres]");
 }

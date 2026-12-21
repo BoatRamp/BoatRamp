@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-event-consumer-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The event-consumer example on @boatramp/sdk (TypeScript): a messaging consumer that counts deliveries per topic in kv and fails a 'fail' payload.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

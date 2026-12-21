@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-kv-counter-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The kv-counter example on @boatramp/sdk (TypeScript): each request atomically increments a 'hits' counter in kv and returns it.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

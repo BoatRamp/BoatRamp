@@ -4515,6 +4515,11 @@ mod drain_tests {
     }
 }
 
+/// The JS-SDK component loader shared by the JS twins of the gates (P2 JS acceptance).
+#[cfg(all(test, feature = "handlers"))]
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
+
 #[cfg(all(test, feature = "handlers"))]
 mod tests {
     use super::*;
@@ -6081,12 +6086,31 @@ mod tests {
     /// redelivered and then dead-lettered after `max_attempts`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dispatcher_delivers_at_least_once_then_dead_letters() {
+        delivery_gate(EVENT_CONSUMER).await;
+    }
+
+    /// The SAME delivery gate against the JavaScript build of the consumer
+    /// (`examples/handlers/event-consumer-js`, `consumer(...)` on `@boatramp/sdk`, built by
+    /// `boatramp function build`): PLAN-first-party-ergonomic-sdk P2 JS acceptance. `#[ignore]`d
+    /// (it needs the ~12 MB component built first — see
+    /// `boatramp-handlers/tests/common/js_fixture.rs`); CI's `live gate (js-sdk-data-plane)` runs it
+    /// with `--include-ignored` and greps the marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+    async fn dispatcher_delivers_at_least_once_then_dead_letters_js_sdk_consumer() {
+        let component = crate::js_fixture::js_sdk_fixture("event-consumer-js");
+        delivery_gate(&component).await;
+        println!("JS SDK EVENT-CONSUMER DELIVERY GATE OK");
+    }
+
+    /// At-least-once delivery + dead-lettering through the real dispatcher, for `component`.
+    async fn delivery_gate(component: &[u8]) {
         use boatramp_handlers::{Bindings, HandlerEngine, Limits};
         let storage = Arc::new(MemStorage::default());
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let mq = LogMessaging::new(storage, kv.clone());
         let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
-        let hash = boatramp_core::deploy::sha256_hex(EVENT_CONSUMER);
+        let hash = boatramp_core::deploy::sha256_hex(component);
         let bindings = Bindings::new("blog").with_keyvalue("blog", kv.clone());
         let topic = "blog/orders/created";
 
@@ -6105,7 +6129,7 @@ mod tests {
                 "",
                 boatramp_core::messaging::StartPosition::Latest,
                 &hash,
-                EVENT_CONSUMER,
+                component,
                 &bindings,
                 // No signed_context consumer in this test — reuse the built-once binding.
                 None,
@@ -6144,7 +6168,7 @@ mod tests {
                 "",
                 boatramp_core::messaging::StartPosition::Latest,
                 &hash,
-                EVENT_CONSUMER,
+                component,
                 &bindings,
                 // No signed_context consumer in this test — reuse the built-once binding.
                 None,

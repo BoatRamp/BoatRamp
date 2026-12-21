@@ -82,10 +82,13 @@ pub(super) async fn build_sdk(dir: &Path) -> Result<PathBuf> {
     if let Some(wizer) = super::wizer_bin_for(dir, &[sdk_root, dir]) {
         cmd.env(super::WIZER_BIN_ENV, wizer);
     }
+    // The CLI runs with `dir` as its working directory, so the project is passed ABSOLUTE (a
+    // relative `--dir` would otherwise resolve against itself).
+    let project = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let output = cmd
         .arg(&cli)
         .arg("--project")
-        .arg(dir)
+        .arg(&project)
         .arg("--json")
         .current_dir(dir)
         .stdin(std::process::Stdio::null())

@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-migrate-fn-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The migrate-fn example on @boatramp/sdk (TypeScript): an in-app migration step (owner-role DDL through migrate) that also probes the tenant sql binding split.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

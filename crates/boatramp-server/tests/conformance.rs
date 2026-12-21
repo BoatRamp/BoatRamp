@@ -1914,20 +1914,44 @@ fn base64_encode(s: &str) -> String {
 #[cfg(feature = "handlers")]
 #[tokio::test]
 async fn handler_route_dispatches_through_engine() {
+    handler_route_gate(include_bytes!(
+        "../../boatramp-handlers/tests/fixtures/kv-counter.wasm"
+    ))
+    .await;
+}
+
+/// The SAME gate against the JavaScript build of the guest (`examples/handlers/kv-counter-js` on
+/// `@boatramp/sdk`, built by `boatramp function build`): PLAN-first-party-ergonomic-sdk P2 JS
+/// acceptance. `#[ignore]`d (it needs the ~12 MB component built first — see
+/// `boatramp-handlers/tests/common/js_fixture.rs`); CI's `live gate (js-sdk-data-plane)` runs it
+/// with `--include-ignored` and greps the marker.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+async fn js_sdk_kv_counter_route_dispatches_through_engine() {
+    let component = js_fixture::js_sdk_fixture("kv-counter-js");
+    handler_route_gate(&component).await;
+    println!("JS SDK KV-COUNTER ROUTE GATE OK");
+}
+
+#[cfg(feature = "handlers")]
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
+
+/// Routing → dispatch → engine → kv binding for `component` (a `hits=N` counter guest).
+#[cfg(feature = "handlers")]
+async fn handler_route_gate(component: &[u8]) {
     use boatramp_core::config::{HandlerConfig, HandlersSiteConfig};
     use boatramp_handlers::{HandlerEngine, Limits};
-
-    const KV_COUNTER: &[u8] =
-        include_bytes!("../../boatramp-handlers/tests/fixtures/kv-counter.wasm");
 
     let storage = Arc::new(MemStorage::default());
     let kv = Arc::new(MemoryKv::new());
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
     // Store the component as a content-addressed blob.
-    let hash = sha256_hex(KV_COUNTER);
-    let stream: ByteStream =
-        futures::stream::once(async move { Ok(bytes::Bytes::from_static(KV_COUNTER)) }).boxed();
+    let hash = sha256_hex(component);
+    let owned = bytes::Bytes::copy_from_slice(component);
+    let stream: ByteStream = futures::stream::once(async move { Ok(owned) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
 
     // A deployment whose `/count` route is served by the component.
@@ -1936,7 +1960,7 @@ async fn handler_route_dispatches_through_engine() {
         "handlers/counter.wasm".to_string(),
         FileEntry {
             hash: hash.clone(),
-            size: KV_COUNTER.len() as u64,
+            size: component.len() as u64,
             content_type: None,
             variants: BTreeMap::new(),
         },

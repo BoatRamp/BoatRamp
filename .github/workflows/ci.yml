@@ -1259,6 +1259,132 @@ jobs:
       - name: Clean the disk-backed cargo base
         if: always()
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
+  # The JavaScript handler SDK's P2 data plane (PLAN-first-party-ergonomic-sdk P2, the JS
+  # acceptance): the JS twins of three guests — examples/handlers/{kv-counter-js,event-consumer-js,
+  # migrate-fn-js} on @boatramp/sdk (`kv`, `consumer(...)`, `migrate` + `sql`) — are built by the REAL
+  # `boatramp function build` (derived world whose exports are ONLY the registered kinds' entry
+  # points, `-d stdio`, `requires` stamp) and run through the EXISTING gates of their Rust twins,
+  # unchanged: the handler-route conformance gate (routing → dispatch → engine → kv, hits=1/2),
+  # the consumer delivery gate (at-least-once + dead-letter through the real dispatcher), and the
+  # migration function-step gate against a throwaway Postgres (owner DDL, binding split, ledger
+  # guard, idempotent re-run, context gate, baseline). Each JS twin is `#[ignore]`d in-tree (it
+  # needs the ~12 MB components built first, BOATRAMP_JS_SDK_FIXTURES) and run here with
+  # `--include-ignored`; pass counts + markers grepped per gate, so a silent skip fails the merge.
+  live-gate-js-sdk-data-plane:
+    name: live gate (js-sdk-data-plane)
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 150
+    steps:
+      - name: Free the shared /run tmpfs (best-effort — orphaned builds from earlier runs)
+        run: |
+          rm -rf /run/github-runner/*/BoatRamp/BoatRamp/target 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/cache 2>/dev/null || true
+          rm -rf /run/github-runner/*/.cargo/registry/src 2>/dev/null || true
+          df -h /run | cat
+
+      - uses: actions/checkout@v5
+
+      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
+          #     build from source (correct either way) instead of failing the job here.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+
+      - name: Pick a disk-backed cargo base (off the small /run tmpfs)
+        id: disk
+        run: |
+          for base in /var/lib/github-runner/boatramp-cargo /var/lib/nix-build/boatramp-cargo "$HOME/boatramp-cargo" /tmp/boatramp-cargo; do
+            if mkdir -p "$base/${GITHUB_RUN_ID}" 2>/dev/null && [ -w "$base/${GITHUB_RUN_ID}" ]; then
+              echo "base=$base/${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+
+      - name: "live gate: js-sdk-data-plane"
+        env:
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target-js-sdk-data-plane
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home-js-sdk-data-plane
+          npm_config_cache: ${{ steps.disk.outputs.base }}/npm-cache-js-sdk-data-plane
+          BOATRAMP_JS_SDK_FIXTURES: ${{ steps.disk.outputs.base }}/js-sdk-fixtures
+          PGDATA_BASE: ${{ steps.disk.outputs.base }}/pg
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg-cache
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          mkdir -p "$XDG_CACHE_HOME" "$BOATRAMP_JS_SDK_FIXTURES"
+          musl=x86_64-unknown-linux-musl
+          # (1) The CLI, then the three JS components through `boatramp function build`.
+          echo "::group::build the JS SDK components"
+          t0=$(date +%s)
+          nix develop -c bash -c '
+            set -euo pipefail
+            cargo-zigbuild build --target '"$musl"' -p boatramp --no-default-features --features fs
+            bin="$CARGO_TARGET_DIR/'"$musl"'/debug/boatramp"
+            (cd packages/sdk && npm ci && npm run stage-wit && npm run build)
+            for n in kv-counter-js event-consumer-js migrate-fn-js; do
+              (cd "examples/handlers/$n" && npm ci)
+              "$bin" function build --dir "$PWD/examples/handlers/$n"
+              cp "examples/handlers/$n/$n.wasm" "$BOATRAMP_JS_SDK_FIXTURES/"
+            done
+          ' 2>&1 | tee js-sdk-data-plane-build.log
+          rc=$?
+          echo "::endgroup::"
+          echo "GATE_TIMING gate=js-sdk-data-plane phase=components seconds=$(( $(date +%s) - t0 ))"
+          [ "$rc" -eq 0 ] || { echo "::error::js-sdk-data-plane: building the JS SDK components failed (exit $rc)" >&2; exit 1; }
+          if grep -qF 'Falling back to componentize-js' js-sdk-data-plane-build.log; then
+            echo "::error::jco fell back to an old componentize-js" >&2; exit 1
+          fi
+          # The consumer exposes ONLY the messaging-handler entry point (entry points follow use).
+          grep -qF 'world: wasi:keyvalue/atomics@0.2.0-draft, wasi:keyvalue/store@0.2.0-draft + export boatramp:handlers/messaging-handler' js-sdk-data-plane-build.log \
+            || { echo "::error::event-consumer-js was not built with a messaging-handler-only world" >&2; exit 1; }
+          # (2) A throwaway Postgres for the migration gate.
+          pgbin="$(nix build --inputs-from . nixpkgs#postgresql_16 --no-link --print-out-paths | grep -v -- '-man$' | head -n1)/bin"
+          rm -rf "$PGDATA_BASE" && mkdir -p "$PGDATA_BASE"
+          "$pgbin/initdb" -D "$PGDATA_BASE/data" -U postgres --auth=trust >/dev/null
+          "$pgbin/pg_ctl" -D "$PGDATA_BASE/data" -o "-p 55433 -k '' -c listen_addresses=127.0.0.1" -l "$PGDATA_BASE/log" -w start
+          trap '"$pgbin/pg_ctl" -D "$PGDATA_BASE/data" -m fast stop || true' EXIT
+          export BOATRAMP_TEST_PG_URL=postgres://postgres@127.0.0.1:55433/postgres
+          gate() { # <label> <expected passes> <markers...> -- <cargo test args...>
+            local label="$1" passes="$2"; shift 2
+            local markers=()
+            while [ "$1" != "--" ]; do markers+=("$1"); shift; done
+            shift
+            local log="js-sdk-data-plane-$label.log"
+            echo "::group::$label"
+            local t0=$(date +%s)
+            nix develop -c cargo-zigbuild test --target "$musl" "$@" -- --include-ignored --nocapture --test-threads=1 2>&1 | tee "$log"
+            local rc=$?
+            echo "::endgroup::"
+            echo "GATE_TIMING gate=js-sdk-data-plane-$label phase=measurement seconds=$(( $(date +%s) - t0 ))"
+            [ "$rc" -eq 0 ] || { echo "::error::js-sdk-data-plane ($label) failed (exit $rc)" >&2; exit 1; }
+            grep -qE "test result: ok\. $passes passed" "$log" \
+              || { echo "::error::js-sdk-data-plane ($label) did not run the expected $passes case(s) (silent skip or a failure)" >&2; exit 1; }
+            for m in "${markers[@]}"; do
+              grep -qF "$m" "$log" || { echo "::error::js-sdk-data-plane ($label) never reached its marker: $m" >&2; exit 1; }
+            done
+          }
+          gate kv-counter 2 'JS SDK KV-COUNTER ROUTE GATE OK' -- \
+            -p boatramp-server --features handlers,oidc --test conformance route_dispatches_through_engine
+          gate event-consumer 2 'JS SDK EVENT-CONSUMER DELIVERY GATE OK' -- \
+            -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib dispatcher_delivers_at_least_once_then_dead_letters
+          gate migrate-fn 2 'MIGRATE FUNCTION-STEP OK [postgres]' 'JS SDK MIGRATE FUNCTION-STEP OK [postgres]' -- \
+            -p boatramp-node --features sql-postgres,migrate --test migrate_function_live
+          echo "js-sdk-data-plane live gate: GREEN"
+
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+      - name: Clean the disk-backed cargo base
+        if: always()
+        run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true
   live-gate-kv-stratum-sync:
     name: live gate (project-sync KV strata)
     runs-on: [self-hosted, boatramp-ci, crane]
