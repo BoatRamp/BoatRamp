@@ -1352,7 +1352,7 @@ jobs:
             bin="$CARGO_TARGET_DIR/'"$musl"'/debug/boatramp"
             (cd packages/sdk && npm ci && npm run stage-wit && npm run build)
             for n in kv-counter-js event-consumer-js migrate-fn-js session-echo-js run-emitter-js connect-js \
-              graphql-accounts-js graphql-reviews-js; do
+              graphql-accounts-js graphql-reviews-js graphql-guarded-js; do
               (cd "examples/handlers/$n" && npm ci)
               "$bin" function build --dir "$PWD/examples/handlers/$n"
               cp "examples/handlers/$n/$n.wasm" "$BOATRAMP_JS_SDK_FIXTURES/"
@@ -1427,6 +1427,10 @@ jobs:
             -p boatramp-server --features handlers,oidc --test conformance federation_gateway_stitches_real_subgraph_functions_js_sdk
           gate subgraph-auto-registration-js 1 'SUBGRAPH AUTO-REGISTRATION OK [js-sdk]' -- \
             -p boatramp-server --features handlers,oidc --test conformance a_self_declared_subgraph_auto_registers_on_deploy_js_sdk
+          # The review's L1: a guarded JS subgraph (requireCaller + a Query rule) auto-registers through the
+          # host's marked introspection, while an anonymous (or marker-forging) introspection is refused.
+          gate subgraph-guarded-js 1 'GUARDED SUBGRAPH AUTO-REGISTRATION OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,oidc --test conformance a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection_js_sdk
           echo "js-sdk-data-plane live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

@@ -9861,6 +9861,106 @@ async fn a_self_declared_subgraph_auto_registers_on_deploy_js_sdk() {
     subgraph_auto_registration_gate(&accounts, "js-sdk").await;
 }
 
+/// The review's L1 gate: a GUARDED SDK subgraph (`require_caller` + a `Query` type rule — no
+/// anonymous request reads anything, `_service` included) still AUTO-REGISTERS on deploy, because
+/// the host's own `{ _service { sdl } }` fetch carries the host-only `x-boatramp-trigger:
+/// subgraph-introspection` marker (over the trusted `HostAssertions` channel) — while a direct
+/// anonymous introspection through the invoke API is refused, with or without a client-forged copy
+/// of the marker (the guest-boundary seal strips it).
+#[cfg(feature = "handlers")]
+async fn guarded_subgraph_gate(component: &[u8], label: &str) {
+    use boatramp_core::kv::KvStore;
+    use boatramp_handlers::{HandlerEngine, Limits};
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let engine = HandlerEngine::new(Limits::default(), 4).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    runtime.set_invoker(deploy.clone());
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+
+    let hash = sha256_hex(component);
+    let bytes = component.to_vec();
+    let stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+    deploy.put_blob(&hash, stream).await.unwrap();
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/functions/guarded")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({ "component": hash })).unwrap(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let sdl = kv
+        .get("graphql/default/subgraph/guarded")
+        .await
+        .unwrap()
+        .expect("the guarded subgraph was auto-registered: the host's marked introspection reads _service");
+    let sdl = String::from_utf8(sdl).unwrap();
+    assert!(sdl.contains("type Secret @key(fields: \"id\")"), "{sdl}");
+
+    for forged in [false, true] {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/functions/guarded/invoke")
+            .header("content-type", "application/json");
+        if forged {
+            builder = builder.header("x-boatramp-trigger", "subgraph-introspection");
+        }
+        let mut req = builder
+            .body(Body::from(r#"{"query":"{ _service { sdl } }"}"#))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40100))));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            status.is_success(),
+            "invoke (forged={forged}) {status}: {text}"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert!(
+            v["data"]["_service"].is_null() && v["errors"].is_array(),
+            "an anonymous introspection (forged marker: {forged}) must be refused: {text}"
+        );
+        assert!(
+            !text.contains("type Secret"),
+            "the SDL leaked (forged={forged}): {text}"
+        );
+    }
+    println!("GUARDED SUBGRAPH AUTO-REGISTRATION OK [{label}]");
+}
+
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection_rust_sdk() {
+    guarded_subgraph_gate(
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-guarded-sdk.wasm"),
+        "rust-sdk",
+    )
+    .await;
+}
+
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+async fn a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection_js_sdk() {
+    let guarded = js_fixture::js_sdk_fixture("graphql-guarded-js");
+    guarded_subgraph_gate(&guarded, "js-sdk").await;
+}
+
 #[cfg(feature = "handlers")]
 async fn federation_gate(accounts: &[u8], reviews: &[u8], label: &str) {
     use boatramp_core::config::{

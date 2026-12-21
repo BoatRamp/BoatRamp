@@ -15,7 +15,8 @@ pub const VERIFIED_CLAIMS: &str = "x-boatramp-verified-claims";
 pub const VERIFIED_ISSUER_TRUST: &str = "x-boatramp-verified-issuer-trust";
 /// The host-verified principal handed to a `guest_mediated` stream authorizer (compact JSON claims).
 pub const STREAM_PRINCIPAL: &str = "x-boatramp-stream-principal";
-/// The provenance of a host-originated invocation (`cron` for a scheduler-fired cron route).
+/// The provenance of a host-originated invocation (`cron` for a scheduler-fired cron route,
+/// `subgraph-introspection` for the deploy-time `{ _service { sdl } }` fetch of a subgraph).
 pub const TRIGGER: &str = "x-boatramp-trigger";
 /// The nonce-stamped guest self-egress recursion depth (`<nonce>:<depth>`), consumed by the host.
 pub const EGRESS_DEPTH: &str = "x-boatramp-egress-depth";

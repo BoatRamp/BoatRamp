@@ -58,7 +58,10 @@ existing deployment's config, data or guests.
     protobuf-es descriptors. `authorize` is required — a service is never public by omission.
   - `subgraph`: serve a GraphQL federation subgraph (`_service`, `_entities`, field- and type-level
     `authorize` through the Policy, `require_caller`); `#[handler(…, subgraph)]` /
-    `subgraph: true` writes the manifest marker, so a deploy auto-registers it.
+    `subgraph: true` writes the manifest marker, so a deploy auto-registers it. `_service` is
+    authorized like any `Query` field; a guarded subgraph still auto-registers because the host's
+    own deploy-time SDL fetch carries a host-only marker (`x-boatramp-trigger:
+    subgraph-introspection`, sealed like every host-authority header) that alone may read it.
   - Only the request the host delivered carries a verified caller: an identity header on a request
     the app built verifies nothing (`testing::host` / `@boatramp/sdk/testing` simulate the host off
     host; `function build` refuses a component that bundles the JS test harness).

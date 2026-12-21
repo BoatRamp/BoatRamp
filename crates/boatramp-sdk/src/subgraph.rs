@@ -77,6 +77,9 @@ const MAX_DEPTH: usize = 64;
 const MAX_FIELDS: usize = 10_000;
 /// How many representations one `_entities` fetch may carry.
 const MAX_REPRESENTATIONS: usize = 1_000;
+/// The value of the host's provenance marker on its deploy-time `{ _service { sdl } }` fetch.
+const HOST_INTROSPECTION_TRIGGER: &str = "subgraph-introspection";
+
 /// How deeply the query TEXT may nest brackets (checked before parsing).
 const MAX_TEXT_NESTING: usize = 256;
 
@@ -89,7 +92,8 @@ pub struct Subgraph {
     fields: BTreeMap<(String, String), FieldFn>,
     /// `(type, Some(field))` field rules, `(type, None)` type rules.
     authorize: BTreeMap<(String, Option<String>), String>,
-    /// Every field (but `_service`) needs a host-verified caller.
+    /// Every field needs a host-verified caller (`_service` also answers the host's own
+    /// introspection, see [`Subgraph::serve`]).
     require_caller: bool,
 }
 
@@ -272,10 +276,11 @@ impl Subgraph {
         }
     }
 
-    /// Require a host-verified caller for every field — root fields, `_entities` and every nested
-    /// field — except `_service` (the host introspects the SDL anonymously to register the
-    /// subgraph). A request without one gets `null` + `UNAUTHENTICATED` everywhere. Use it when the
-    /// subgraph has no anonymous data: its route is also reachable without the gateway.
+    /// Require a host-verified caller for every field — root fields, `_entities`, `_service` and
+    /// every nested field. A request without one gets `null` + `UNAUTHENTICATED` everywhere. Use it
+    /// when the subgraph has no anonymous data: its route is also reachable without the gateway.
+    /// Auto-registration keeps working: the host's own deploy-time `{ _service { sdl } }` fetch
+    /// carries a host-only provenance marker that [`serve`](Self::serve) recognises.
     #[must_use]
     pub fn require_caller(mut self) -> Self {
         self.require_caller = true;
@@ -405,6 +410,11 @@ impl Subgraph {
 
     /// Execute the gateway's GraphQL request (`POST`, `Content-Type: application/json`,
     /// `{query, variables?, operationName?}`) and answer `{data, errors?}`.
+    ///
+    /// `_service { sdl }` is authorized like any `Query` field (`require_caller`, the `Query` type
+    /// rule, a `Query._service` rule) — except for the HOST's deploy-time introspection: a request
+    /// the host delivered carrying its `x-boatramp-trigger: subgraph-introspection` marker (a
+    /// host-authority header no client or guest can set) may read `_service`, and only `_service`.
     #[must_use]
     pub fn serve(&self, ctx: &Ctx, req: &Request) -> Response {
         let json_body = req
@@ -428,7 +438,8 @@ impl Subgraph {
             .cloned()
             .unwrap_or_default();
         let op = body.get("operationName").and_then(Value::as_str);
-        Response::json(&self.execute(ctx, query, &variables, op))
+        let introspection = crate::caller::host_trigger(req) == Some(HOST_INTROSPECTION_TRIGGER);
+        Response::json(&self.run(ctx, query, &variables, op, introspection))
     }
 
     /// Execute `query` and return the GraphQL response object (`{data, errors?}`).
@@ -439,6 +450,18 @@ impl Subgraph {
         query: &str,
         variables: &Map<String, Value>,
         operation_name: Option<&str>,
+    ) -> Value {
+        self.run(ctx, query, variables, operation_name, false)
+    }
+
+    /// [`execute`](Self::execute), with whether this is the host's own SDL introspection.
+    fn run(
+        &self,
+        ctx: &Ctx,
+        query: &str,
+        variables: &Map<String, Value>,
+        operation_name: Option<&str>,
+        host_introspection: bool,
     ) -> Value {
         let only = |m: &str| json!({ "errors": [{ "message": m }] });
         let schema = match &self.schema {
@@ -493,6 +516,7 @@ impl Subgraph {
             errors: Vec::new(),
             fields_seen: 0,
             too_large: false,
+            host_introspection,
         };
         let data = x.root(root_type, kind, &op.selection_set.node);
         if x.too_large {
@@ -606,6 +630,8 @@ struct Exec<'a> {
     errors: Vec<Value>,
     fields_seen: usize,
     too_large: bool,
+    /// The host's deploy-time `{ _service { sdl } }` fetch (see [`Subgraph::serve`]).
+    host_introspection: bool,
 }
 
 /// A response path: field keys and list indexes.
@@ -741,22 +767,13 @@ impl<'a> Exec<'a> {
         None
     }
 
-    /// `_service`'s check: only an explicit `Query._service` rule (never the `Query` type rule or
-    /// `require_caller`): the host introspects the SDL ANONYMOUSLY on deploy to register the
-    /// subgraph, so a rule here also stops auto-registration (publish the SDL yourself then).
+    /// `_service`'s check: the host's own introspection reads it; anyone else passes the same
+    /// rules as every `Query` field.
     fn check_service(&self, root_type: &str) -> Option<&'static str> {
-        match self
-            .sg
-            .authorize
-            .get(&(root_type.to_string(), Some("_service".to_string())))
-        {
-            Some(c) if !self.ctx.can(c) => Some(if self.ctx.caller().is_none() {
-                "UNAUTHENTICATED"
-            } else {
-                "FORBIDDEN"
-            }),
-            _ => None,
+        if self.host_introspection {
+            return None;
         }
+        self.check(root_type, Some("_service"))
     }
 
     /// Whether a fragment on `condition` applies to an object of `type_name`: the same type, or an
@@ -1537,6 +1554,7 @@ mod tests {
                     ("{ secretCount }", "/data/secretCount"),
                     ("{ users { id } }", "/data/users"),
                     (ents, "/data/_entities"),
+                    ("{ _service { sdl } }", "/data/_service"),
                 ],
             ),
             ("Mutation", &[("mutation { wipe }", "/data/wipe")]),
@@ -1569,23 +1587,80 @@ mod tests {
                 );
             }
         }
-        // `require_caller` guards everything but `_service` (the host introspects anonymously).
+        // `require_caller` guards everything, `_service` included.
         let sg = base().require_caller();
         for (q, ptr) in [
             ("{ secretCount }", "/data/secretCount"),
             ("mutation { wipe }", "/data/wipe"),
             (ents, "/data/_entities"),
+            ("{ _service { sdl } }", "/data/_service"),
         ] {
             let anon = sg.execute(&Ctx::for_test(None), q, vars.as_object().unwrap(), None);
             assert_eq!(anon.pointer(ptr), Some(&Value::Null), "{q}: {anon}");
         }
-        let svc = sg.execute(
-            &Ctx::for_test(None),
-            "{ _service { sdl } }",
-            &Map::new(),
-            None,
-        );
-        assert_eq!(svc["data"]["_service"]["sdl"], SDL2);
+    }
+
+    /// The review's L1: the host's own deploy-time SDL fetch (a host-delivered request carrying
+    /// the host-only `x-boatramp-trigger: subgraph-introspection`) reads `_service` under
+    /// `require_caller` and `Query` rules — and only `_service`; nothing else gets that pass.
+    #[test]
+    fn only_the_hosts_introspection_reads_a_guarded_service() {
+        let sg = Subgraph::new(SDL)
+            .query("users", |_, _| Ok(json!([{ "id": "1", "name": "n" }])))
+            .authorize("Query", "role(staff)")
+            .require_caller();
+        let post = |q: &str| {
+            Request::new("POST", "/")
+                .with_header("content-type", "application/json")
+                .with_body(json!({ "query": q }).to_string().into_bytes())
+        };
+        let anon = Ctx::for_test(None);
+        let body = |r: Response| -> Value { serde_json::from_slice(r.body()).unwrap() };
+        let marked = |q: &str, value: &str| {
+            post(q)
+                .with_header(crate::caller::TRIGGER_HEADER, value)
+                .delivered_by_host()
+        };
+        // The host's introspection: served.
+        let r = body(sg.serve(
+            &anon,
+            &marked("{ _service { sdl } }", "subgraph-introspection"),
+        ));
+        assert_eq!(r["data"]["_service"]["sdl"], SDL, "{r}");
+        // ...but it opens `_service` only.
+        let r = body(sg.serve(
+            &anon,
+            &marked(
+                "{ _service { sdl } users { id } }",
+                "subgraph-introspection",
+            ),
+        ));
+        assert_eq!(r["data"]["_service"]["sdl"], SDL, "{r}");
+        assert_eq!(r["data"]["users"], Value::Null, "{r}");
+        // Not the host's introspection: denied.
+        let not_host = post("{ _service { sdl } }")
+            .with_header(crate::caller::TRIGGER_HEADER, "subgraph-introspection");
+        for (what, req) in [
+            ("an app-built request carrying the marker", not_host),
+            (
+                "a host request without the marker",
+                post("{ _service { sdl } }").delivered_by_host(),
+            ),
+            ("another trigger", marked("{ _service { sdl } }", "cron")),
+            (
+                "a repeated marker",
+                post("{ _service { sdl } }")
+                    .with_header(crate::caller::TRIGGER_HEADER, "subgraph-introspection")
+                    .with_header(crate::caller::TRIGGER_HEADER, "subgraph-introspection")
+                    .delivered_by_host(),
+            ),
+        ] {
+            let r = body(sg.serve(&anon, &req));
+            assert_eq!(r["data"]["_service"], Value::Null, "{what}: {r}");
+        }
+        // `execute` (no request) is never the host's introspection.
+        let r = sg.execute(&anon, "{ _service { sdl } }", &Map::new(), None);
+        assert_eq!(r["data"]["_service"], Value::Null, "{r}");
     }
 
     /// The review's L2: a fragment on an interface or union applies to its members.

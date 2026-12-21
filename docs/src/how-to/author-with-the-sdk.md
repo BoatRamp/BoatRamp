@@ -634,10 +634,12 @@ not declare never reach the client. An interface or union value picks its concre
 **Who can reach it.** A subgraph's route is an ordinary handler route: besides the gateway, anyone
 who can reach the site (or `invoke` the function) can POST a query to it directly, and a field with
 no rule is public. Guard what is not public: `authorize(..)` rules, or `require_caller()` /
-`requireCaller()` to require a host-verified caller for everything except `_service` (the host
-introspects the SDL anonymously to register the subgraph, so `_service` is governed only by an
-explicit `Query._service` rule — which also stops auto-registration). A subgraph that lets anyone
-resolve an entity type through `_entities` logs a warning once.
+`requireCaller()` to require a host-verified caller for everything, `_service` included.
+Auto-registration still works for a guarded subgraph: the host's own deploy-time
+`{ _service { sdl } }` fetch carries a host-only provenance marker (`x-boatramp-trigger:
+subgraph-introspection`, which no client or guest can set), and the SDK lets exactly that request
+read `_service` — nothing else. A subgraph that lets anyone resolve an entity type through
+`_entities` logs a warning once.
 
 **Authorization:** `authorize(target, criterion)` is decided by your component's Policy against the
 caller the host verified — declare `verify_caller` on the subgraph's function (the gateway forwards

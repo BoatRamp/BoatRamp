@@ -75,6 +75,21 @@ pub const STREAM_PRINCIPAL_HEADER: &str = "x-boatramp-stream-principal";
 /// exactly one issuer, `multi` when it trusts several (see [`IssuerTrust`]).
 pub const VERIFIED_ISSUER_TRUST_HEADER: &str = "x-boatramp-verified-issuer-trust";
 
+/// The host-set provenance of a host-originated invocation (`cron` for a scheduler-fired cron route,
+/// `subgraph-introspection` for the deploy-time `{ _service { sdl } }` fetch). Host-authority like
+/// the identity headers: stripped from every client/guest/upstream request, set only by the host.
+pub const TRIGGER_HEADER: &str = "x-boatramp-trigger";
+
+/// The host's provenance marker for `req` ([`TRIGGER_HEADER`]) — only on the request the host
+/// delivered, and only when it carries exactly one value.
+#[must_use]
+pub fn host_trigger(req: &Request) -> Option<&str> {
+    if !req.is_from_host() {
+        return None;
+    }
+    single_header(req, TRIGGER_HEADER).and_then(|v| std::str::from_utf8(v).ok())
+}
+
 /// How many issuers could have minted a [`Caller`]'s token — what decides whether a bare
 /// `role(x)` is meaningful (see the [module docs](self#roles-are-issuer-bound)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

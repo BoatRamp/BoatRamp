@@ -1,7 +1,7 @@
 // `@boatramp/sdk/subgraph` — the same cases as the Rust SDK's `subgraph::tests`.
 import { expect, test } from "vitest";
 import { Ctx } from "../src/app.js";
-import { DefaultPolicy, hostCaller } from "../src/caller.js";
+import { DefaultPolicy, enableTestDelivery, hostCaller } from "../src/caller.js";
 import { HttpError } from "../src/error.js";
 import { Subgraph } from "../src/subgraph.js";
 
@@ -168,7 +168,7 @@ test("every accepted rule target guards every path", async () => {
     ["Node", [["{ users { id } }", ["users", 0]], [ents, ["_entities", 0]], ["{ node { ... on Node { id } } }", ["node"]]]],
     ["User.email", [["{ users { email } }", ["users", 0, "email"]], [ents, ["_entities", 0, "email"]], ["{ node { ... on User { email } } }", ["node", "email"]]]],
     ["Node.secret", [["{ users { secret } }", ["users", 0, "secret"]], [ents, ["_entities", 0, "secret"]], ["{ node { ... on Node { secret } } }", ["node", "secret"]]]],
-    ["Query", [["{ secretCount }", ["secretCount"]], ["{ users { id } }", ["users"]], [ents, ["_entities"]]]],
+    ["Query", [["{ secretCount }", ["secretCount"]], ["{ users { id } }", ["users"]], [ents, ["_entities"]], ["{ _service { sdl } }", ["_service"]]]],
     ["Mutation", [["mutation { wipe }", ["wipe"]]]],
     ["Query.secretCount", [["{ secretCount }", ["secretCount"]]]],
     ["Mutation.wipe", [["mutation { wipe }", ["wipe"]]]],
@@ -194,10 +194,52 @@ test("every accepted rule target guards every path", async () => {
     ["{ secretCount }", ["secretCount"]],
     ["mutation { wipe }", ["wipe"]],
     [ents, ["_entities"]],
+    ["{ _service { sdl } }", ["_service"]],
   ] as [string, string[]][]) {
     expect(at(await g.execute(anon(), q, vars), path)).toBeNull();
   }
-  expect(((await g.execute(anon(), "{ _service { sdl } }")).data as { _service: { sdl: string } })._service.sdl).toBe(SDL2);
+});
+
+// The review's L1: the host's own deploy-time SDL fetch (a host-delivered request carrying the
+// host-only `x-boatramp-trigger: subgraph-introspection`) reads `_service` under `requireCaller` and
+// `Query` rules — and only `_service`; nothing else gets that pass.
+test("only the host's introspection reads a guarded _service", async () => {
+  const mark = enableTestDelivery();
+  const g = new Subgraph(SDL)
+    .query("users", () => [{ id: "1", name: "n" }])
+    .authorize("Query", "role(staff)")
+    .requireCaller();
+  const post = (q: string, trigger?: string) =>
+    new Request("http://x/", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(trigger ? { "x-boatramp-trigger": trigger } : {}) },
+      body: JSON.stringify({ query: q }),
+    });
+  const hostReq = (q: string, trigger?: string) => {
+    const r = post(q, trigger);
+    mark(r);
+    return r;
+  };
+  const data = async (r: Response) => ((await r.json()) as { data: Record<string, unknown> | null }).data;
+  expect(((await data(await g.serve(anon(), hostReq("{ _service { sdl } }", "subgraph-introspection")))) as { _service: { sdl: string } })._service.sdl).toBe(SDL);
+  const both = await data(await g.serve(anon(), hostReq("{ _service { sdl } users { id } }", "subgraph-introspection")));
+  expect((both as { _service: { sdl: string } })._service.sdl).toBe(SDL);
+  expect((both as { users: unknown }).users).toBeNull();
+  const repeated = new Request("http://x/", {
+    method: "POST",
+    headers: [["content-type", "application/json"], ["x-boatramp-trigger", "subgraph-introspection"], ["x-boatramp-trigger", "subgraph-introspection"]],
+    body: JSON.stringify({ query: "{ _service { sdl } }" }),
+  });
+  mark(repeated);
+  for (const [what, req] of [
+    ["an app-built request carrying the marker", post("{ _service { sdl } }", "subgraph-introspection")],
+    ["a host request without the marker", hostReq("{ _service { sdl } }")],
+    ["another trigger", hostReq("{ _service { sdl } }", "cron")],
+    ["a repeated marker", repeated],
+  ] as [string, Request][]) {
+    expect((await data(await g.serve(anon(), req)))?._service, what).toBeNull();
+  }
+  expect((await g.execute(anon(), "{ _service { sdl } }")).data).toEqual({ _service: null });
 });
 
 test("fragments on abstract types apply to their members; open entities are reported once", async () => {

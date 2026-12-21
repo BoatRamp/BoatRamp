@@ -1,0 +1,26 @@
+# A GUARDED GraphQL federation subgraph on the boatramp SDK: `require_caller()` + a `Query` type rule,
+# so no anonymous request reads anything — `_service` included — yet the deploy still auto-registers
+# it (the host's own SDL fetch carries a host-only provenance marker). The federation conformance
+# gate `a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection` (boatramp-server) loads
+# it. Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-graphql-guarded-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

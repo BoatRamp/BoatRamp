@@ -62,6 +62,13 @@ export const STREAM_PRINCIPAL_HEADER = "x-boatramp-stream-principal";
  */
 export const VERIFIED_ISSUER_TRUST_HEADER = "x-boatramp-verified-issuer-trust";
 
+/**
+ * The host-set provenance of a host-originated invocation (`cron` for a scheduler-fired cron route,
+ * `subgraph-introspection` for the deploy-time `{ _service { sdl } }` fetch). Host-authority like the
+ * identity headers: stripped from every client/guest/upstream request, set only by the host.
+ */
+export const TRIGGER_HEADER = "x-boatramp-trigger";
+
 /** Where a `Caller` came from. */
 export type Lane = "http" | "stream" | "async" | "guest";
 
@@ -183,13 +190,17 @@ export interface HasHeaders {
  * (`new Request(req, …)`) or relays is never a host-verified identity — and changing a host
  * request's headers afterwards changes nothing, because the values were captured.
  */
-const HOST_FACTS = new WeakMap<object, { claims: string | null; trust: string | null; stream: string | null }>();
+const HOST_FACTS = new WeakMap<
+  object,
+  { claims: string | null; trust: string | null; stream: string | null; trigger: string | null }
+>();
 
 function markHostRequest(req: HasHeaders): void {
   HOST_FACTS.set(req, {
     claims: req.headers.get(VERIFIED_CLAIMS_HEADER),
     trust: req.headers.get(VERIFIED_ISSUER_TRUST_HEADER),
     stream: req.headers.get(STREAM_PRINCIPAL_HEADER),
+    trigger: req.headers.get(TRIGGER_HEADER),
   });
 }
 
@@ -231,6 +242,14 @@ export function serveHostRequests(dispatch: (req: Request) => Promise<Response>)
 export function enableTestDelivery(): (req: HasHeaders) => void {
   testDelivery = true;
   return markHostRequest;
+}
+
+/**
+ * The host's provenance marker for `req` (`x-boatramp-trigger`) — only for the request the host
+ * delivered. (A repeated header reads as `"a, b"`, never one of the host's values.)
+ */
+export function hostTrigger(req: object): string | undefined {
+  return HOST_FACTS.get(req)?.trigger ?? undefined;
 }
 
 /** Whether the host delivered `req` (only then are its identity headers host-verified facts). */

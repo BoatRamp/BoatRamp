@@ -46,6 +46,7 @@ import {
 } from "graphql/language";
 import { valueFromASTUntyped } from "graphql/utilities";
 import type { Ctx } from "./app.js";
+import { hostTrigger } from "./caller.js";
 import { HttpError } from "./error.js";
 
 /** A field's arguments, as JSON (variables substituted). */
@@ -232,6 +233,9 @@ function fragmentCycle(doc: DocumentNode): string | undefined {
 }
 
 /** A federation subgraph: its SDL and resolvers. Build it once, then `serve` each request. */
+/** The value of the host's provenance marker on its deploy-time `{ _service { sdl } }` fetch. */
+const HOST_INTROSPECTION_TRIGGER = "subgraph-introspection";
+
 export class Subgraph {
   readonly #sdl: string;
   readonly #schema: Schema | Error;
@@ -277,9 +281,10 @@ export class Subgraph {
   }
 
   /**
-   * Require a host-verified caller for every field — root fields, `_entities` and every nested
-   * field — except `_service` (the host introspects the SDL anonymously to register the subgraph).
-   * Use it when the subgraph has no anonymous data: its route is also reachable without the gateway.
+   * Require a host-verified caller for every field — root fields, `_entities`, `_service` and every
+   * nested field. Use it when the subgraph has no anonymous data: its route is also reachable without
+   * the gateway. Auto-registration keeps working: the host's own deploy-time `{ _service { sdl } }`
+   * fetch carries a host-only provenance marker that `serve` recognises.
    */
   requireCaller(): this {
     this.#requireCaller = true;
@@ -334,7 +339,13 @@ export class Subgraph {
     return bad;
   }
 
-  /** Execute the gateway's request (`POST`, `Content-Type: application/json`, `{query, variables?, operationName?}`). */
+  /**
+   * Execute the gateway's request (`POST`, `Content-Type: application/json`, `{query, variables?,
+   * operationName?}`). `_service { sdl }` is authorized like any `Query` field (`requireCaller`, the
+   * `Query` type rule, a `Query._service` rule) — except for the HOST's deploy-time introspection: a
+   * request the host delivered carrying its `x-boatramp-trigger: subgraph-introspection` marker (a
+   * host-authority header no client or guest can set) may read `_service`, and only `_service`.
+   */
   async serve(ctx: Ctx, req: Request): Promise<Response> {
     const ct = (req.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
     if (ct !== "application/json") {
@@ -350,7 +361,8 @@ export class Subgraph {
     if (typeof b.query !== "string") return errorResponse(400, "a GraphQL request has a `query` string");
     const vars = b.variables && typeof b.variables === "object" ? (b.variables as Record<string, unknown>) : {};
     const op = typeof b.operationName === "string" ? b.operationName : undefined;
-    return new Response(JSON.stringify(await this.execute(ctx, b.query, vars, op)), {
+    const introspection = hostTrigger(req) === HOST_INTROSPECTION_TRIGGER;
+    return new Response(JSON.stringify(await this.#run(ctx, b.query, vars, op, introspection)), {
       headers: { "content-type": "application/json" },
     });
   }
@@ -361,6 +373,17 @@ export class Subgraph {
     query: string,
     variables: Record<string, unknown> = {},
     operationName?: string,
+  ): Promise<Record<string, unknown>> {
+    return this.#run(ctx, query, variables, operationName, false);
+  }
+
+  /** `execute`, with whether this is the host's own SDL introspection. */
+  async #run(
+    ctx: Ctx,
+    query: string,
+    variables: Record<string, unknown>,
+    operationName: string | undefined,
+    hostIntrospection: boolean,
   ): Promise<Record<string, unknown>> {
     const only = (message: string) => ({ errors: [{ message }] });
     const schema = this.#schema;
@@ -405,6 +428,7 @@ export class Subgraph {
         fields: this.#fields,
         authorize: this.#authorize,
         requireCaller: this.#requireCaller,
+        hostIntrospection,
       },
       schema,
       ctx,
@@ -441,6 +465,8 @@ interface Parts {
   fields: ReadonlyMap<string, FieldFn>;
   authorize: ReadonlyMap<string, string>;
   requireCaller: boolean;
+  /** The host's deploy-time `{ _service { sdl } }` fetch (see `Subgraph.serve`). */
+  hostIntrospection: boolean;
 }
 
 class Exec {
@@ -513,10 +539,9 @@ class Exec {
     return undefined;
   }
 
-  /** `_service`: only an explicit `Query._service` rule (the host introspects anonymously). */
+  /** `_service`: the host's own introspection reads it; anyone else passes the `Query` field rules. */
   checkService(rootType: string): string | undefined {
-    const c = this.sg.authorize.get(`${rootType}._service`);
-    return c !== undefined && !this.ctx.can(c) ? this.#code() : undefined;
+    return this.sg.hostIntrospection ? undefined : this.check(rootType, "_service");
   }
 
   /** Whether a fragment on `condition` applies to an object of `typeName`. */

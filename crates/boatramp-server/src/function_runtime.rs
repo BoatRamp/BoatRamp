@@ -2308,11 +2308,18 @@ pub(super) enum SubgraphSdlError {
     NotASubgraph,
 }
 
+/// The `x-boatramp-trigger` value the host asserts on its own `{ _service { sdl } }` fetch (the SDK
+/// subgraph serves `_service` to exactly this host-delivered request under `require_caller` /
+/// `Query` rules). Mirrored by `HOST_INTROSPECTION_TRIGGER` in both handler SDKs.
+#[cfg(feature = "handlers")]
+pub(crate) const SUBGRAPH_INTROSPECTION_TRIGGER: &str = "subgraph-introspection";
+
 /// Run `{ _service { sdl } }` against a **specific component blob** (by hash) and return its
 /// federation SDL. Unlike the [`Invoker`] path — which resolves the function's *active* version
 /// — this targets an arbitrary component, so a **pending** (about-to-be-activated) subgraph
 /// version can be composed-checked *before* its activation flips. Anonymous (a schema read needs
-/// no caller identity), with a timeout so a hung guest can't wedge the deploy.
+/// no caller identity) but host-marked ([`SUBGRAPH_INTROSPECTION_TRIGGER`]), with a timeout so a
+/// hung guest can't wedge the deploy.
 #[cfg(feature = "handlers")]
 pub(super) async fn introspect_service_sdl(
     inner: &HandlerRuntimeInner,
@@ -2330,7 +2337,17 @@ pub(super) async fn introspect_service_sdl(
         headers: vec![("content-type".to_string(), b"application/json".to_vec())],
         body,
     };
-    let request = build_internal_request(invoke).map_err(SubgraphSdlError::InvokeFailed)?;
+    let mut request = build_internal_request(invoke).map_err(SubgraphSdlError::InvokeFailed)?;
+    // The HOST's provenance marker over the trusted `HostAssertions` channel (never a raw header —
+    // the guest-boundary seal strips a client/guest-forged `x-boatramp-trigger` on every lane): the
+    // SDK subgraph lets exactly this request read `_service` under `require_caller` / `Query`
+    // rules, so a guarded subgraph still auto-registers.
+    boatramp_handlers::host_headers::HostAssertions::new()
+        .with(
+            boatramp_handlers::host_headers::HostHeader::Trigger,
+            axum::http::HeaderValue::from_static(SUBGRAPH_INTROSPECTION_TRIGGER),
+        )
+        .attach_to(&mut request);
     // Bug #499: warm the compile cache OFF the async worker before serving. The subgraph SDL
     // introspection runs on the deploy request's critical path. Left to `execute_function` →
     // `serve_lane` → `proxy_pre`, the several-hundred-ms Cranelift compile runs INLINE on the
