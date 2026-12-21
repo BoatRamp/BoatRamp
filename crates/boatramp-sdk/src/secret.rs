@@ -22,8 +22,19 @@ fn wipe(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Secret bytes: redacted in `Debug`, zeroed on drop.
-#[derive(Clone, PartialEq, Eq)]
+/// Compare in time independent of where the inputs differ (only the lengths are not hidden).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    // Keep the optimizer from short-circuiting the fold.
+    std::hint::black_box(diff) == 0
+}
+
+/// Secret bytes: redacted in `Debug`, zeroed on drop. No `==`: compare with
+/// [`ct_eq`](Self::ct_eq), which does not leak where a guess first differs.
+#[derive(Clone)]
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
@@ -42,6 +53,13 @@ impl SecretBytes {
     /// The secret as UTF-8 text.
     pub fn expose_str(&self) -> Result<&str> {
         std::str::from_utf8(&self.0).map_err(|_| Error::internal("the secret is not UTF-8"))
+    }
+
+    /// Whether the secret equals `other`, compared in constant time (for checking a presented
+    /// credential against a stored one).
+    #[must_use]
+    pub fn ct_eq(&self, other: impl AsRef<[u8]>) -> bool {
+        ct_eq(&self.0, other.as_ref())
     }
 
     /// The length in bytes.
@@ -75,8 +93,9 @@ impl From<Vec<u8>> for SecretBytes {
     }
 }
 
-/// Secret text: redacted in `Debug`, zeroed on drop.
-#[derive(Clone, PartialEq, Eq)]
+/// Secret text: redacted in `Debug`, zeroed on drop. No `==`: compare with
+/// [`ct_eq`](Self::ct_eq).
+#[derive(Clone)]
 pub struct SecretString(String);
 
 impl SecretString {
@@ -90,6 +109,12 @@ impl SecretString {
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
+    }
+
+    /// Whether the secret equals `other`, compared in constant time.
+    #[must_use]
+    pub fn ct_eq(&self, other: impl AsRef<[u8]>) -> bool {
+        ct_eq(self.0.as_bytes(), other.as_ref())
     }
 }
 
@@ -120,6 +145,15 @@ impl From<&str> for SecretString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ct_eq_compares_values_without_eq() {
+        let s = super::SecretString::new("hunter2");
+        assert!(s.ct_eq("hunter2"));
+        assert!(!s.ct_eq("hunter3"));
+        assert!(!s.ct_eq("hunter"));
+        assert!(super::SecretBytes::new(vec![1, 2]).ct_eq([1u8, 2]));
+    }
+
     use super::*;
 
     #[test]

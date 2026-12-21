@@ -42,6 +42,14 @@
 
 import { type Tenant, verifiedTenant } from "./tenant.js";
 
+/** Module-private: only code holding it can build a host-lane `Caller`. */
+const HOST = Symbol("boatramp.caller.host");
+
+/** @internal A caller the HOST verified on `lane` (the SDK's lane readers only; not exported from the package). */
+export function hostCaller(claims: Record<string, unknown>, lane: Exclude<Lane, "guest">, trust?: IssuerTrust): Caller {
+  return new Caller(claims, lane, trust, HOST);
+}
+
 /** The header the host writes the verified caller claims into. */
 export const VERIFIED_CLAIMS_HEADER = "x-boatramp-verified-claims";
 
@@ -73,11 +81,30 @@ export class Caller {
   readonly lane: Lane;
   /** Defaults by lane: `guest` is `single`; `http` / `stream` / `async` are `multi` unless the host said `single`. */
   readonly issuerTrust: IssuerTrust;
+  /** Set only when the SDK built this caller from a host lane (never by app code). */
+  readonly #host: boolean;
 
-  constructor(claims: Record<string, unknown>, lane: Lane, issuerTrust?: IssuerTrust) {
+  /**
+   * A caller verified IN-GUEST (lane `guest`) — what an `Authenticator` returns; prefer
+   * `Caller.fromAuthenticator(claims)`. Only the SDK builds a host-lane caller: any other `lane`
+   * throws here.
+   */
+  constructor(claims: Record<string, unknown>, lane: Lane = "guest", issuerTrust?: IssuerTrust, key?: symbol) {
+    if (lane !== "guest" && key !== HOST) {
+      throw new TypeError(
+        "only the SDK builds a host-lane Caller: an Authenticator returns Caller.fromAuthenticator(claims)",
+      );
+    }
     this.claims = Object.freeze({ ...claims });
     this.lane = lane;
     this.issuerTrust = issuerTrust ?? (lane === "guest" ? "single" : "multi");
+    this.#host = lane !== "guest";
+    Object.freeze(this);
+  }
+
+  /** The caller an in-guest `Authenticator` verified (lane `guest`, single-issuer trust). */
+  static fromAuthenticator(claims: Record<string, unknown>): Caller {
+    return new Caller(claims, "guest");
   }
 
   /** The verified `iss` claim. */
@@ -106,7 +133,7 @@ export class Caller {
    * caller came from an in-guest `Authenticator` (lane `guest`): only a host lane verifies a tenant.
    */
   verifiedTenant(): Tenant | undefined {
-    if (this.lane === "guest") return undefined;
+    if (!(#host in this) || !this.#host) return undefined;
     const t = this.tenant;
     return t === undefined ? undefined : verifiedTenant(t);
   }
@@ -154,7 +181,7 @@ export function httpCaller(req: HasHeaders): Caller | undefined {
   const claims = claimsFrom(req.headers.get(VERIFIED_CLAIMS_HEADER));
   // A repeated header reads as "single, single" — never the host's one value — so it is `multi`.
   const trust: IssuerTrust = req.headers.get(VERIFIED_ISSUER_TRUST_HEADER) === "single" ? "single" : "multi";
-  return claims && new Caller(claims, "http", trust);
+  return claims && hostCaller(claims, "http", trust);
 }
 
 /**
@@ -165,7 +192,7 @@ export function httpCaller(req: HasHeaders): Caller | undefined {
  */
 export function streamPrincipal(req: HasHeaders): Caller | undefined {
   const claims = claimsFrom(req.headers.get(STREAM_PRINCIPAL_HEADER));
-  return claims && new Caller(claims, "stream");
+  return claims && hostCaller(claims, "stream");
 }
 
 /** An authorization criterion, as written in `authorize: "…"` / `ctx.can(…)`. */

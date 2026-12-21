@@ -161,7 +161,7 @@ impl Upload {
 }
 
 /// A one-shot presigned PUT. The URL embeds the signature: it is a bearer, redacted in `Debug`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PresignedPut {
     /// The presigned URL.
@@ -178,7 +178,7 @@ pub struct PresignedPut {
 
 /// S3 STS-style temporary credentials (prefix / multipart / bulk). The secret and session token are
 /// redacted in `Debug`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Temporary {
     /// The access-key id.
@@ -206,7 +206,7 @@ pub struct Temporary {
 }
 
 /// A minted credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Credentials {
     /// A one-shot presigned PUT.

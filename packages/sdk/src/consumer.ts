@@ -9,6 +9,7 @@
 // consumers is an error, so the delivery is redelivered (and eventually dead-lettered) — never
 // silently acked. A consumer is SYNCHRONOUS: returning normally acks, throwing redelivers.
 
+import { isAsyncFunction, refusePromise } from "./entry.js";
 import { compareSpecificity, Pattern } from "./router.js";
 
 /** One delivered message, as a consumer receives it. */
@@ -84,7 +85,7 @@ export function consumer(a: ConsumerOptions | ConsumerFn, b?: ConsumerFn): Consu
   // An async consumer would ack (or fail) when the call returns, not when its work settles — and
   // its side effects before the first `await` would re-run on every redelivery. Refused here, so
   // the build (whose probe evaluates every registration) fails too.
-  if ((fn as { constructor?: { name?: string } }).constructor?.name === "AsyncFunction") {
+  if (isAsyncFunction(fn)) {
     throw new Error(
       "consumer(...): a consumer is synchronous — an async function would be acked before its work settles; use the synchronous host APIs",
     );
@@ -145,12 +146,7 @@ export function deliver(msg: Delivered, defs: readonly ConsumerDef[] = registry)
   if (tied) throw new Error(`two consumer(...) topic patterns match \`${msg.topic}\` equally: make one more specific`);
   const chosen = best?.[0] ?? fallback;
   if (!chosen) throw new Error(`no consumer(...) matches topic \`${msg.topic}\``);
-  const r = chosen.fn(msg) as unknown;
-  if (r && typeof (r as { then?: unknown }).then === "function") {
-    throw new Error(
-      "a consumer is synchronous: it returned a Promise (the host acks when the call returns, so it cannot wait for it)",
-    );
-  }
+  refusePromise("consumer", chosen.fn(msg) as unknown);
 }
 
 /** The error value the messaging-handler export returns (`messaging-types.error.other`). */

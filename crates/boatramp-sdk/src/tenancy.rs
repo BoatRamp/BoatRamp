@@ -96,17 +96,27 @@ impl From<TenancyError> for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Principal {
-    /// The producer's host-sealed own tenant.
-    pub tenant: String,
-    /// The host-verified persona/role, when one was sealed.
-    pub persona: Option<String>,
+    tenant: String,
+    persona: Option<String>,
 }
 
 impl Principal {
-    /// The tenant, as a host-verified [`Tenant`].
+    /// The producer's host-sealed own tenant, as a host-verified [`Tenant`].
     #[must_use]
     pub fn tenant(&self) -> Tenant {
         Tenant::verified(self.tenant.clone())
+    }
+
+    /// The tenant id.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant
+    }
+
+    /// The host-verified persona/role, when one was sealed.
+    #[must_use]
+    pub fn persona(&self) -> Option<&str> {
+        self.persona.as_deref()
     }
 }
 
@@ -131,9 +141,10 @@ pub struct Issuer {
 }
 
 /// Hand a tenant credential (a bearer the guest received) to the host to RE-verify; on success the
-/// host stamps the tenant onto every message this invocation publishes afterwards.
-pub fn present_token(token: &str) -> Result<(), TenancyError> {
-    host::present_token(token)
+/// host stamps the tenant onto every message this invocation publishes afterwards. The token is
+/// held as a [`SecretString`](crate::secret::SecretString) (a `&str` or `String` converts).
+pub fn present_token(token: impl Into<crate::secret::SecretString>) -> Result<(), TenancyError> {
+    host::present_token(token.into().expose())
 }
 
 /// The host-verified principal of this invocation, on the async lane (`None` on the HTTP lane, or

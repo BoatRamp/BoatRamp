@@ -113,12 +113,20 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// A caller from verified claims. Its [`IssuerTrust`] defaults by lane: [`Lane::Guest`] (the
-    /// app's own [`Authenticator`]) is [`IssuerTrust::Single`]; [`Lane::Http`], [`Lane::Stream`]
-    /// and [`Lane::Async`] are [`IssuerTrust::Multi`] until the host says otherwise
-    /// ([`with_issuer_trust`](Self::with_issuer_trust)).
+    /// The caller an in-guest [`Authenticator`] verified: lane [`Lane::Guest`], single-issuer trust
+    /// (the app checked its own key). Only the SDK builds a host-lane caller, so a caller an app
+    /// constructs never claims the host verified it (and never yields a
+    /// [`verified_tenant`](Self::verified_tenant)).
     #[must_use]
-    pub fn new(claims: Map<String, Value>, lane: Lane) -> Self {
+    pub fn from_authenticator(claims: Map<String, Value>) -> Self {
+        Self::new(claims, Lane::Guest)
+    }
+
+    /// A caller from verified claims on `lane`. Its [`IssuerTrust`] defaults by lane: [`Lane::Guest`]
+    /// is [`IssuerTrust::Single`]; [`Lane::Http`], [`Lane::Stream`] and [`Lane::Async`] are
+    /// [`IssuerTrust::Multi`] until the host says otherwise.
+    #[must_use]
+    pub(crate) fn new(claims: Map<String, Value>, lane: Lane) -> Self {
         let trust = match lane {
             Lane::Guest => IssuerTrust::Single,
             Lane::Http | Lane::Stream | Lane::Async => IssuerTrust::Multi,
@@ -130,9 +138,9 @@ impl Caller {
         }
     }
 
-    /// The same caller with `trust` as its issuer trust.
+    /// The same caller with `trust` as its issuer trust (set only from what the host stamped).
     #[must_use]
-    pub fn with_issuer_trust(mut self, trust: IssuerTrust) -> Self {
+    pub(crate) fn with_issuer_trust(mut self, trust: IssuerTrust) -> Self {
         self.trust = trust;
         self
     }
@@ -162,6 +170,13 @@ impl Caller {
             .get("tid")
             .or_else(|| self.claims.get("tenant"))
             .and_then(Value::as_str)
+    }
+
+    /// The same caller, re-labelled as verified in-guest (what [`Ctx::authenticate`](crate::Ctx::authenticate)
+    /// installs, whatever an [`Authenticator`] returned).
+    pub(crate) fn into_guest(mut self) -> Self {
+        self.lane = Lane::Guest;
+        self
     }
 
     /// The caller's tenant as a host-verified [`Tenant`](crate::tenancy::Tenant) — `None` when the

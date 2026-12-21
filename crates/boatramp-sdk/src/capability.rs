@@ -74,10 +74,15 @@ impl Grant {
         }
     }
 
-    /// Attach an app-context entry.
+    /// Attach an app-context entry; a key set twice keeps the LAST value (one entry per key, so a
+    /// later entry can never be shadowed by — or shadow — a duplicate the host would collapse).
     #[must_use]
     pub fn context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.context.push((key.into(), value.into()));
+        let (key, value) = (key.into(), value.into());
+        match self.context.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = value,
+            None => self.context.push((key, value)),
+        }
         self
     }
 
@@ -126,5 +131,28 @@ mod host {
         Err(CapabilityError::Failed(
             "boatramp:handlers/capability-minter is only available inside a boatramp host".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grant;
+    use crate::tenancy::Tenant;
+
+    /// A key set twice is one entry carrying the last value (the host would otherwise collapse
+    /// duplicates, so a later user-supplied key could replace a scoping one unseen).
+    #[test]
+    fn a_context_key_is_one_entry() {
+        let g = Grant::new(&Tenant::chosen_by_app("t"), "s")
+            .context("sub", "client-7")
+            .context("other", "x")
+            .context("sub", "client-8");
+        assert_eq!(
+            g.context,
+            vec![
+                ("sub".into(), "client-8".into()),
+                ("other".into(), "x".into())
+            ]
+        );
     }
 }

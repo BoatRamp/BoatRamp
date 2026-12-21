@@ -20,7 +20,7 @@
 
 import {
   type Authenticator,
-  type Caller,
+  Caller,
   DefaultPolicy,
   decide,
   httpCaller,
@@ -253,7 +253,8 @@ export class Ctx {
     } catch {
       throw HttpError.unauthorized("invalid credential");
     }
-    if (c !== undefined) this.#caller = c;
+    // Whatever the authenticator returned, the guest verified it: never a host lane.
+    if (c !== undefined) this.#caller = new Caller(c.claims, "guest", c.issuerTrust === "multi" ? "multi" : "single");
     return this.#caller;
   }
 }

@@ -4,7 +4,7 @@
 
 import { currentPrincipal, currentPrincipalIssuer } from "boatramp:handlers/tenancy";
 import { get as targetGet } from "boatramp:handlers/target-context";
-import { Caller, type IssuerTrust } from "./caller.js";
+import { type Caller, hostCaller, type IssuerTrust } from "./caller.js";
 
 /**
  * The async lane's host-sealed principal (`tenancy.current-principal()`): `tenant`, `role` when the
@@ -36,7 +36,7 @@ export function sealedCaller(
   const claims: Record<string, unknown> = { tenant };
   if (persona !== undefined) claims.role = persona;
   if (issuer !== undefined) claims.iss = issuer.issuer;
-  return new Caller(claims, "async", issuer?.trust === "single" ? "single" : "multi");
+  return hostCaller(claims, "async", issuer?.trust === "single" ? "single" : "multi");
 }
 
 /**

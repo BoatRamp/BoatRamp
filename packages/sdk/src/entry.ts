@@ -26,7 +26,7 @@ export class EntryRegistry<F extends (...args: never[]) => unknown> {
 
   register(fn: F, name: string | undefined, caller: Function): EntryDef<F> {
     if (typeof fn !== "function") throw new Error(`${this.kind}(fn): fn is the handler body`);
-    if ((fn as { constructor?: { name?: string } }).constructor?.name === "AsyncFunction") {
+    if (isAsyncFunction(fn)) {
       throw new Error(
         `${this.kind}(...): the handler is synchronous — an async function would be acknowledged before its work settles; use the synchronous host APIs`,
       );
@@ -66,9 +66,19 @@ export class EntryRegistry<F extends (...args: never[]) => unknown> {
 }
 
 /** @internal The value a returned Promise would carry — refused (the host acks on return). */
+/** @internal Whether `fn` is an `async function` or an `async function*` (refused: the host acks on return). */
+export function isAsyncFunction(fn: unknown): boolean {
+  const name = (fn as { constructor?: { name?: string } } | undefined)?.constructor?.name;
+  return name === "AsyncFunction" || name === "AsyncGeneratorFunction";
+}
+
 export function refusePromise(kind: string, r: unknown): void {
-  if (r && typeof (r as { then?: unknown }).then === "function") {
-    throw new Error(`a ${kind} handler is synchronous: it returned a Promise (the host proceeds when the call returns)`);
+  if (
+    (typeof r === "object" || typeof r === "function") &&
+    r !== null &&
+    (typeof (r as { then?: unknown }).then === "function" || Symbol.asyncIterator in r)
+  ) {
+    throw new Error(`a ${kind} is synchronous: it returned a Promise or an async iterator (the host proceeds when the call returns)`);
   }
 }
 

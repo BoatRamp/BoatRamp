@@ -1,6 +1,7 @@
 // The P3 capability modules against the in-memory host stubs: entry points, typed errors that keep
 // every host case, secrets that never print, and the tenant-provenance type.
 import { beforeEach, expect, test } from "vitest";
+import { hostCaller } from "../src/caller.js";
 import * as admin from "../src/admin.js";
 import * as blobUpload from "../src/blob-upload.js";
 import * as capability from "../src/capability.js";
@@ -15,6 +16,7 @@ import * as s from "../src/session.js";
 import { reenter, resetSessions, session, sessionHandler } from "../src/session-entry.js";
 import * as tcp from "../src/tcp/index.js";
 import { resetTcpConnections, tcpConnection, tcpConnectionHandler } from "../src/tcp-entry.js";
+import { Tenant } from "../src/tenant.js";
 import * as tenancy from "../src/tenancy.js";
 import { host, HostError } from "./stubs/host.js";
 import { MemInput, MemOutput } from "./stubs/tcp.js";
@@ -173,15 +175,73 @@ test("secrets never print; every module keeps its host cases", () => {
 });
 
 test("Tenant records provenance; capability.mint names it", () => {
-  expect(new Caller({ tenant: "acme" }, "http").verifiedTenant()?.hostVerified).toBe(true);
+  expect(hostCaller({ tenant: "acme" }, "http").verifiedTenant()?.hostVerified).toBe(true);
   expect(new Caller({ tenant: "acme" }, "guest").verifiedTenant()).toBeUndefined();
   host.answer("del.delete", true);
   expect(secrets.delete("k")).toBe(true);
-  const t = tenancy.Tenant.chosenByApp("tag-7");
+  const t = Tenant.chosenByApp("tag-7");
   expect(t.hostVerified).toBe(false);
   const tok = capability.mint({ tenant: t, publicSubset: "orders", context: { sub: "c1" } });
   expect(String(tok)).toBe("[redacted]");
   expect(host.calls.at(-1)?.args[0]).toEqual({ targetTenant: "tag-7", publicSubset: "orders", appContext: [["sub", "c1"]], ttlSeconds: 3600n });
   host.principal = { tenant: "acme", persona: undefined };
   expect(tenancy.currentPrincipal()?.tenant.hostVerified).toBe(true);
+});
+
+test("a host-verified Tenant or Caller cannot be forged by app code", () => {
+  // A host-lane Caller is the SDK's alone.
+  expect(() => new Caller({ tid: "victim" }, "http")).toThrow("only the SDK builds a host-lane Caller");
+  expect(Caller.fromAuthenticator({ tid: "victim" }).verifiedTenant()).toBeUndefined();
+  // Imitations and mutation.
+  const lookalike = Object.create(Caller.prototype, {
+    lane: { value: "http" },
+    claims: { value: { tid: "victim" } },
+  }) as Caller;
+  expect(lookalike.verifiedTenant()).toBeUndefined();
+  const c = Caller.fromAuthenticator({ tid: "victim" });
+  expect(() => {
+    (c as { lane: string }).lane = "http";
+  }).toThrow();
+  expect(c.verifiedTenant()).toBeUndefined();
+
+  expect(() => new Tenant("victim", true)).toThrow("only the SDK builds a host-verified Tenant");
+  expect(Object.getOwnPropertySymbols(Tenant)).toEqual([]);
+  const fakeTenant = Object.create(Tenant.prototype, { id: { value: "victim" }, hostVerified: { value: true } });
+  expect(Tenant.is(fakeTenant)).toBe(false);
+  const t = Tenant.chosenByApp("tag");
+  expect(() => {
+    (t as { hostVerified: boolean }).hostVerified = true;
+  }).toThrow();
+  expect(t.hostVerified).toBe(false);
+  // capability.mint refuses anything but a real Tenant at run time.
+  for (const tenant of [{ id: "victim", hostVerified: true }, fakeTenant]) {
+    expect(() => capability.mint({ tenant: tenant as Tenant, publicSubset: "x" })).toThrow("is a Tenant");
+  }
+});
+
+test("an authenticator's caller is installed as the guest's, whatever it claims", async () => {
+  const { Ctx } = await import("../src/app.js");
+  const { DefaultPolicy } = await import("../src/caller.js");
+  const ctx = new Ctx(hostCaller({ sub: "host" }, "http"), new DefaultPolicy(), "/");
+  const forged = hostCaller({ tid: "victim" }, "http"); // stands in for any host-looking caller
+  const got = await ctx.authenticate({ authenticate: () => forged }, new Request("http://x/"));
+  expect(got?.lane).toBe("guest");
+  expect(got?.verifiedTenant()).toBeUndefined();
+});
+
+test("async generators are refused as entry points; read(max) tolerates a bad max", () => {
+  expect(() => session(async function* () {})).toThrow("synchronous");
+  const input = new (class {
+    calls: bigint[] = [];
+    blockingRead(n: bigint): Uint8Array {
+      this.calls.push(n);
+      return new Uint8Array([1]);
+    }
+  })();
+  tcpConnection((conn) => {
+    expect(conn.input.read(Number.NaN)).toEqual(new Uint8Array([1]));
+    expect(conn.input.read(10.7)).toEqual(new Uint8Array([1]));
+  });
+  tcpConnectionHandler.handle("p", input, new MemOutput());
+  expect(input.calls).toEqual([65536n, 10n]);
 });

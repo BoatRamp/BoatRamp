@@ -5,6 +5,7 @@
 
 import { currentPrincipal as hostPrincipal, currentPrincipalIssuer as hostIssuer, presentToken as hostPresent } from "boatramp:handlers/tenancy";
 import { CapabilityError, rethrowHost } from "./error.js";
+import { Secret } from "./secret.js";
 import { Tenant, verifiedTenant } from "./tenant.js";
 
 export { Tenant };
@@ -29,9 +30,9 @@ export interface Principal {
 }
 
 /** Hand a tenant credential to the host to RE-verify; it then stamps the tenant on this invocation's publishes. */
-export function presentToken(token: string): void {
+export function presentToken(token: Secret | string): void {
   try {
-    hostPresent(token);
+    hostPresent(token instanceof Secret ? token.exposeText() : token);
   } catch (e) {
     rethrowHost(e, (kind, detail) => new TenancyError(kind as TenancyErrorKind, detail, "present-token"), "failed");
   }

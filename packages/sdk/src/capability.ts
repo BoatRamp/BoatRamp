@@ -6,7 +6,7 @@
 import { mint as hostMint } from "boatramp:handlers/capability-minter";
 import { CapabilityError as BaseError, rethrowHost } from "./error.js";
 import { Secret } from "./secret.js";
-import type { Tenant } from "./tenancy.js";
+import { Tenant } from "./tenant.js";
 
 /** Why a mint failed — the host's `mint-error`, every case kept. */
 export type CapabilityErrorKind = "access-denied" | "invalid-request" | "failed";
@@ -33,6 +33,9 @@ export interface Grant {
 
 /** Mint the capability; the bearer token (a `Secret`) to hand to the client. */
 export function mint(g: Grant): Secret {
+  if (!Tenant.is(g.tenant)) {
+    throw new TypeError("capability.mint: `tenant` is a Tenant (Caller.verifiedTenant() or Tenant.chosenByApp)");
+  }
   try {
     return new Secret(
       hostMint({

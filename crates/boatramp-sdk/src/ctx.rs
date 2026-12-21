@@ -88,7 +88,8 @@ impl Ctx {
             .authenticate(req)
             .map_err(|_| Error::http(401, "invalid credential"))?
         {
-            self.caller = Some(c);
+            // Whatever the authenticator built, the guest verified it: never a host lane.
+            self.caller = Some(c.into_guest());
         }
         Ok(self.caller.as_ref())
     }
@@ -118,12 +119,33 @@ mod tests {
                 Ok(Some(sub)) => {
                     let mut m = serde_json::Map::new();
                     m.insert("sub".into(), serde_json::Value::String(sub.into()));
-                    Ok(Some(Caller::new(m, Lane::Guest)))
+                    Ok(Some(Caller::from_authenticator(m)))
                 }
                 Ok(None) => Ok(None),
                 Err(()) => Err(Error::http(418, "bad token")),
             }
         }
+    }
+
+    /// Whatever lane an authenticator's caller claims, the installed caller is the guest's: it
+    /// never yields a host-verified tenant.
+    #[test]
+    fn an_authenticated_caller_is_never_host_verified() {
+        struct Claims;
+        impl Authenticator for Claims {
+            fn authenticate(&self, _: &Request) -> Result<Option<Caller>> {
+                let mut m = serde_json::Map::new();
+                m.insert("tid".into(), serde_json::Value::String("victim".into()));
+                // A caller built as if a host lane had verified it.
+                Ok(Some(Caller::new(m, Lane::Http)))
+            }
+        }
+        let req = Request::new("GET", "/");
+        let mut ctx = Ctx::for_test(Some(host_caller()));
+        let c = ctx.authenticate(&Claims, &req).unwrap().unwrap();
+        assert_eq!(c.lane(), Lane::Guest);
+        assert_eq!(c.tenant(), Some("victim"));
+        assert!(c.verified_tenant().is_none());
     }
 
     fn host_caller() -> Caller {

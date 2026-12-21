@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { hostCaller } from "../src/caller.js";
 import {
   Caller,
   DefaultPolicy,
@@ -14,7 +15,7 @@ import { host } from "./stubs/host.js";
 import { asyncPrincipal, sealedCaller, targetContext } from "../src/lanes.js";
 
 // An HTTP caller under single-issuer trust (what the host stamps for a one-issuer verifier).
-const caller = (claims: Record<string, unknown>) => new Caller(claims, "http", "single");
+const caller = (claims: Record<string, unknown>) => hostCaller(claims, "http", "single");
 
 test("criteria parse, and anything malformed is undefined (a denial)", () => {
   expect(parseCriterion("public")).toEqual({ kind: "public" });
@@ -47,23 +48,23 @@ test("the default policy denies what it does not know (fail closed)", () => {
 
 test("roles are honoured only from an unambiguous issuer (parity with the Rust SDK)", () => {
   const claims = (iss: string) => ({ sub: "u", iss, role: "admin" });
-  const ours = new Caller(claims("https://idp.acme.test"), "http");
-  const theirs = new Caller(claims("https://evil.my.vendor.test"), "http");
+  const ours = hostCaller(claims("https://idp.acme.test"), "http");
+  const theirs = hostCaller(claims("https://evil.my.vendor.test"), "http");
   expect(ours.issuerTrust, "unknown => multi").toBe("multi");
   const p = new DefaultPolicy();
   expect(decide(p, ours, "role(admin)")).toBe("deny");
   expect(decide(p, theirs, "role(admin)")).toBe("deny");
   expect(decide(p, theirs, "authenticated")).toBe("allow");
-  expect(decide(p, new Caller(claims("https://idp.acme.test"), "http", "single"), "role(admin)")).toBe("allow");
+  expect(decide(p, hostCaller(claims("https://idp.acme.test"), "http", "single"), "role(admin)")).toBe("allow");
 
   const pinned = new DefaultPolicy({ roleIssuers: ["https://idp.acme.test"] });
   expect(decide(pinned, ours, "role(admin)")).toBe("allow");
   expect(decide(pinned, theirs, "role(admin)")).toBe("deny");
   // Pinned issuers apply even under single trust, and a principal with no `iss` never matches.
-  expect(decide(pinned, new Caller(claims("https://evil.my.vendor.test"), "http", "single"), "role(admin)")).toBe("deny");
-  const unknown = new Caller({ role: "admin" }, "async");
+  expect(decide(pinned, hostCaller(claims("https://evil.my.vendor.test"), "http", "single"), "role(admin)")).toBe("deny");
+  const unknown = hostCaller({ role: "admin" }, "async");
   expect(decide(p, unknown, "role(admin)")).toBe("deny");
-  expect(decide(pinned, new Caller({ role: "admin" }, "async", "single"), "role(admin)")).toBe("deny");
+  expect(decide(pinned, hostCaller({ role: "admin" }, "async", "single"), "role(admin)")).toBe("deny");
   expect(decide(pinned, ours, "role(staff)")).toBe("deny");
 });
 

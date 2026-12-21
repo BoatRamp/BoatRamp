@@ -33,11 +33,12 @@ export class InputStream {
 
   /** The next chunk of at most `max` bytes, blocking until one is available; `undefined` at EOF. */
   read(max = 64 * 1024): Uint8Array | undefined {
+    const n = Number.isFinite(max) ? Math.max(1, Math.min(Math.trunc(max), 64 * 1024)) : 64 * 1024;
     for (;;) {
       const s = this.#s;
       if (!s) return undefined;
       try {
-        const chunk = s.blockingRead(BigInt(Math.max(1, Math.min(max, 64 * 1024))));
+        const chunk = s.blockingRead(BigInt(n));
         if (chunk.length === 0) continue; // a spurious wake-up, not EOF
         return chunk;
       } catch (e) {

@@ -133,9 +133,13 @@ rules, implement `Policy` and register it once with
 `boatramp_sdk::register_policy!` in the component's own crate; it must deny what it
 does not understand. `function build` fails if a registered policy did not make it
 into the build (authorization would otherwise fall back to the default policy). If your
-app verifies its own tokens, implement `Authenticator` and call
+app verifies its own tokens, implement `Authenticator` (returning
+`Caller::from_authenticator(claims)` / `Caller.fromAuthenticator(claims)`) and call
 `ctx.authenticate(..)`: a credential it verifies replaces the caller for that
-request, no credential keeps the host-verified caller, and an invalid one is `401`.
+request, no credential keeps the host-verified caller, and an invalid one is `401`. A caller
+your authenticator verified is always on the `guest` lane: only the host's lanes yield a
+host-verified tenant (`verified_tenant()` is `None` for it), and app code cannot build a
+host-lane caller.
 
 ## Query the database
 
@@ -464,7 +468,8 @@ the invocation's own project and tenant and never returns it.
 These modules handle credentials and tenant identity, so their API shapes are deliberately narrow:
 
 - **Secret values never print.** A secret comes back as `SecretBytes` / `SecretString` in Rust
-  (redacted `Debug`, no `Display`, zeroed on drop; `.expose()` to read it) and as a `Secret` in
+  (redacted `Debug`, no `Display`, no `==` — compare with the constant-time `.ct_eq(..)` —
+  zeroed on drop; `.expose()` to read it) and as a `Secret` in
   TypeScript (prints as `[redacted]` through `String`, `JSON.stringify` and `console.log`;
   `.expose()` / `.exposeText()` to read it, `.wipe()` to zero it). Error messages never carry one.
 - **The tenant is the host's, not a parameter.** `secrets` (per-tenant sealed secrets) and
@@ -474,7 +479,8 @@ These modules handle credentials and tenant identity, so their API shapes are de
   records where the id came from: `caller.verified_tenant()` / `caller.verifiedTenant()` (verified
   by a host lane — never by an in-guest authenticator), `tenancy::current_principal()` on the async
   lane, or an explicit `Tenant::chosen_by_app(..)` / `Tenant.chosenByApp(..)` when the application
-  itself decided. A plain string is not accepted.
+  itself decided. A plain string is not accepted, and in TypeScript a look-alike object is
+  refused at run time too.
 
 ```rust
 use boatramp_sdk::{capability::{self, Grant}, secrets, sealed_state::{self, StateRequest}};
