@@ -1,0 +1,17 @@
+{
+  "name": "boatramp-example-connect-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The Connect greeter and ticker services on @boatramp/sdk/connect (TypeScript): connect.greeter.v1.Greeter/SayHello (unary) and connect.ticker.v1.Ticker/Subscribe (server-streaming), typed from the protobuf-es descriptors `just codegen` generates into src/gen.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk",
+    "@bufbuild/protobuf": "2.11.0"
+  }
+}

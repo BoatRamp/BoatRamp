@@ -2131,6 +2131,7 @@ dependencies = [
 name = "boatramp-sdk"
 version = "0.77.3"
 dependencies = [
+ "boatramp-connect-frame",
  "boatramp-sdk-macros",
  "boatramp-types",
  "getrandom 0.2.17",

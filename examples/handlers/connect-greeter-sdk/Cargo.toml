@@ -1,0 +1,25 @@
+# The Connect `connect.greeter.v1.Greeter` service on the boatramp SDK (`connect`): one unary RPC,
+# `SayHello`, implemented against the generated trait and declared with `serve_greeter!`. The
+# Connect live gates (boatramp-server connect_unary_live / connect_client_unary_live) serve it next
+# to the raw ABI fixture. Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-connect-greeter-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+boatramp-connect-services = { path = "../../connect-services" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

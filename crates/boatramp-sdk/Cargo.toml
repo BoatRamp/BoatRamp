@@ -46,6 +46,8 @@ serde_json = { workspace = true }
 # `#[handler]` self-registration (ratified D4 amendment: handlers auto-collect). Proven on
 # wasm32-wasip2 (SPIKES.md (g)); natively it backs the router's unit tests.
 inventory = { workspace = true }
+# `connect`: the Connect / gRPC-web wire codec the host's own Connect paths use (std only).
+boatramp-connect-frame = { workspace = true }
 # `Timestamp` / `civil::Date` cells in typed rows (crate policy: jiff, never chrono).
 jiff = { workspace = true }
 

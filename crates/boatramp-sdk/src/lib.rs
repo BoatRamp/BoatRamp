@@ -48,6 +48,7 @@ pub mod blob;
 pub mod blob_upload;
 pub mod caller;
 pub mod capability;
+pub mod connect;
 mod ctx;
 pub mod dns;
 pub mod egress;

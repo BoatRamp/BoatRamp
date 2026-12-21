@@ -1,14 +1,11 @@
-// The Connect / gRPC-web SERVER-STREAM example service (PLAN-connect-grpc §9 / IU-5 client codegen).
+// The Connect / gRPC-web SERVER-STREAM example service (PLAN-connect-grpc §9 / IU-5).
 //
-// The client-side counterpart of the identically-defined service the boatramp-uchron-shim repo
-// serves (`examples/connect-ticker`): the SAME `connect.ticker.v1.Ticker/Subscribe` the host
-// Connect-server-stream GUEST live gate stands up. Vendored here so the host repo's Nix-pinned
-// client codegen (`just codegen`) compiles it into the VENDORED/committed Rust client
-// (`examples/connect-clients/src/generated/`) and the Web/TypeScript connect-es client — with no
-// cross-repo path dependency. The codegen derives the `Subscribe` method's server-streaming kind
-// from the proto `stream` keyword.
-//
-// Keep the message + service definitions byte-for-byte in step with the shim repo's copy.
+// `connect.ticker.v1.Ticker/Subscribe`, served by the boatramp handler SDK guests
+// (`examples/handlers/connect-ticker-sdk` in Rust, `examples/handlers/connect-js` in TypeScript)
+// and by the raw ABI fixture `connect-ticker.wasm`, all under the host's Connect server-stream live
+// gates. `just codegen` compiles it (Nix-pinned) into the committed generated code — the Rust and
+// Web/TypeScript clients and the SDK services — deriving `Subscribe`'s server-streaming kind from the
+// `stream` keyword. Rerun `just codegen` after any change and commit the result.
 syntax = "proto3";
 
 package connect.ticker.v1;

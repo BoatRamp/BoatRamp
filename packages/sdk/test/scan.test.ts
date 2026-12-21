@@ -42,3 +42,18 @@ test("TypeScript lines are the author's lines (mapped back through the transform
 test("a file that does not import the SDK declares nothing", () => {
   expect(scanSource("/p/x.js", 'function handler() {}\nhandler({ route: "/a" });')).toEqual([]);
 });
+
+test("connect.service(...) is a declaration (namespace or named import of @boatramp/sdk/connect)", () => {
+  const src = [
+    'import * as connect from "@boatramp/sdk/connect";',
+    'import { service } from "@boatramp/sdk/connect";',
+    "connect.service(Greeter, impl);",
+    "service(Ticker, impl2);",
+    'import { handler } from "@boatramp/sdk";',
+    "other.service(X, y);",
+  ].join("\n");
+  expect(scanSource("/p/src/c.ts", src).map((d) => [d.kind, d.line])).toEqual([
+    ["service", 3],
+    ["service", 4],
+  ]);
+});

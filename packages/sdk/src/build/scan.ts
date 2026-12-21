@@ -18,7 +18,7 @@ export interface Declaration {
   file: string;
   /** 1-based line of the call. */
   line: number;
-  /** `handler`, `http`, `consumer`, `session` or `tcpConnection`. */
+  /** `handler`, `http`, `consumer`, `session`, `tcpConnection` or `service` (`connect.service`). */
   kind: Kind;
   /** The route literal, when the first argument is `{ route: "<literal>" }`. */
   route: string | undefined;
@@ -29,8 +29,11 @@ export interface Declaration {
 }
 
 const SDK = "@boatramp/sdk";
-type Kind = "handler" | "http" | "consumer" | "session" | "tcpConnection";
+/** `connect.service(svc, impl)` declares one handler per RPC of the service. */
+const SDK_CONNECT = "@boatramp/sdk/connect";
+type Kind = "handler" | "http" | "consumer" | "session" | "tcpConnection" | "service";
 const KINDS = new Set<string>(["handler", "http", "consumer", "session", "tcpConnection"]);
+const CONNECT_KINDS = new Set<string>(["service"]);
 
 /** Whether a path is a source file the scan reads. */
 export function isSourceFile(path: string): boolean {
@@ -79,20 +82,22 @@ export function scanSource(file: string, source: string): Declaration[] {
 
   // Local names bound to the SDK's `handler`/`http`, and namespace imports of the SDK.
   const locals = new Map<string, Kind>();
-  const namespaces = new Set<string>();
+  // Namespace imports, each with the kinds its module declares.
+  const namespaces = new Map<string, ReadonlySet<string>>();
   for (const stmt of (ast as unknown as { body: Node[] }).body) {
     if (stmt.type !== "ImportDeclaration") continue;
     const src = (stmt.source as { value: string }).value;
-    if (src !== SDK) continue;
+    const kinds = src === SDK ? KINDS : src === SDK_CONNECT ? CONNECT_KINDS : undefined;
+    if (!kinds) continue;
     for (const spec of stmt.specifiers as Node[]) {
       if (spec.type === "ImportSpecifier") {
         const imported = spec.imported as { name?: string; value?: string };
         const name = imported.name ?? imported.value;
-        if (name && KINDS.has(name)) {
+        if (name && kinds.has(name)) {
           locals.set((spec.local as { name: string }).name, name as Kind);
         }
       } else if (spec.type === "ImportNamespaceSpecifier") {
-        namespaces.add((spec.local as { name: string }).name);
+        namespaces.set((spec.local as { name: string }).name, kinds);
       }
     }
   }
@@ -113,7 +118,7 @@ export function scanSource(file: string, source: string): Declaration[] {
         namespaces.has((callee.object as Node).name as string)
       ) {
         const prop = (callee.property as Node).name as string;
-        if (KINDS.has(prop)) kind = prop as Kind;
+        if (namespaces.get((callee.object as Node).name as string)?.has(prop)) kind = prop as Kind;
       }
       if (!kind) return;
       const loc = (call as acorn.Node).loc as acorn.SourceLocation;

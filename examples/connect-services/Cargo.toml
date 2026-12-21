@@ -1,0 +1,22 @@
+# Generated Connect / gRPC-web SERVICES for the boatramp handler SDK — the vendored output of
+# `just codegen` (tools/connect-codegen) for the `.proto` files under `proto/`: the `prost` messages
+# with their proto3-JSON serde impls (`pbjson`), a `boatramp_sdk::connect::Message` impl per message,
+# and per service a trait + a `serve_<service>!` macro. The SDK guests `connect-greeter-sdk` and
+# `connect-ticker-sdk` implement them. Excluded from the workspace (like every guest example).
+[package]
+name = "boatramp-connect-services"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace root, so it builds the same from any checkout location.
+[workspace]
+
+[lib]
+
+[dependencies]
+boatramp-sdk = { path = "../../crates/boatramp-sdk" }
+prost = "0.14"
+pbjson = "0.9"
+serde = "1"
+serde_json = "1"

@@ -18,3 +18,11 @@ plugins:
     opt:
       - target=ts
       - import_extension=js
+  # The SAME message types + service descriptors for the JavaScript SDK's Connect example guest
+  # (`examples/handlers/connect-js`, served with `@boatramp/sdk/connect`'s `service(...)`): generated
+  # into the example so its imports resolve from the example's own `@bufbuild/protobuf`.
+  - local: protoc-gen-es
+    out: examples/handlers/connect-js/src/gen
+    opt:
+      - target=ts
+      - import_extension=js

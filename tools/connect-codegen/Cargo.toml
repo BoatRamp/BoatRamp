@@ -28,3 +28,9 @@ path = "src/main.rs"
 # shim's server codegen pin, so the generated message bytes are reproducible across both repos
 # (PLAN §11.3). `prost-build` shells out to `protoc`; the Nix devshell pins that.
 prost-build = "=0.14.1"
+# The SERVER side (boatramp-sdk `connect`): the proto3-JSON serde impls for every message, and the
+# descriptor set the `Message` impls are emitted from (pbjson-build pinned exact; prost / prost-types
+# resolve to the lockfile's, which prost-build already pins).
+pbjson-build = "=0.9.0"
+prost-types = "0.14"
+prost = "0.14"

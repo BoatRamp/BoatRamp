@@ -62,6 +62,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const CONNECT_GREETER: &[u8] = include_bytes!("fixtures/connect-greeter.wasm");
+/// The same service on the boatramp handler SDK (`examples/handlers/connect-greeter-sdk`, the
+/// generated `connect.greeter.v1` trait + `serve_*!`); the JS twin (`connect-js`, both services) is loaded at
+/// run time (`BOATRAMP_JS_SDK_FIXTURES`).
+const CONNECT_GREETER_SDK: &[u8] = include_bytes!("fixtures/connect-greeter-sdk.wasm");
+
+/// How long one exchange may take. Generous on purpose: the first request compiles the component
+/// (a ~15 MB StarlingMonkey build for the JS twin, seconds on a contended runner) — a slow host is
+/// fine, a timed-out gate is not.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
 
 const SITE: &str = "greetersite";
 /// The Connect RPC path — `/{package}.{Service}/{Method}` — both the deploy handler route and the
@@ -70,17 +82,16 @@ const RPC_PATH: &str = "/connect.greeter.v1.Greeter/SayHello";
 
 /// Build the live app: a real engine + runtime serving a deployment whose RPC route is the
 /// compiled `connect-greeter` component, on a handlers-enabled site with on-the-fly compression ON.
-async fn live_app() -> axum::Router {
+async fn live_app(component: &[u8], label: &str) -> axum::Router {
     let kv = Arc::new(MemoryKv::new());
     // A unique temp dir per run so parallel/local runs don't collide on blobs.
-    let dir = std::env::temp_dir().join(format!("br-connect-live-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("br-connect-live-{label}-{}", std::process::id()));
     let storage = Arc::new(FsStorage::new(dir));
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
-    let hash = sha256_hex(CONNECT_GREETER);
-    let stream: ByteStream =
-        futures::stream::once(async move { Ok(bytes::Bytes::from_static(CONNECT_GREETER)) })
-            .boxed();
+    let hash = sha256_hex(component);
+    let owned = bytes::Bytes::copy_from_slice(component);
+    let stream: ByteStream = futures::stream::once(async move { Ok(owned) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
 
     let mut files = BTreeMap::new();
@@ -88,7 +99,7 @@ async fn live_app() -> axum::Router {
         "connect/greeter.wasm".to_string(),
         FileEntry {
             hash,
-            size: CONNECT_GREETER.len() as u64,
+            size: component.len() as u64,
             content_type: None,
             variants: BTreeMap::new(),
         },
@@ -279,7 +290,7 @@ async fn connect_unary_call(
     stream.flush().await.ok();
 
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+    tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut raw))
         .await
         .expect("response within 15s")
         .expect("read response");
@@ -357,11 +368,8 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "live: serves a real Connect-unary round trip over the hand-rolled HTTP stack on a \
-            loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
-async fn connect_unary_round_trips_over_the_http_stack() {
-    let app = live_app().await;
+async fn connect_unary_round_trips_over_the_http_stack_gate(component: &[u8], label: &str) {
+    let app = live_app(component, label).await;
     let addr = spawn_server(app).await;
 
     // ---- 1. Bare Connect-unary (application/proto): one message in, one bare message out --------
@@ -440,7 +448,49 @@ async fn connect_unary_round_trips_over_the_http_stack() {
         "the gRPC-web trailers frame carries grpc-status: 0 (a successful unary call); got: {trailers:?}"
     );
 
+    // ---- 3. (the SDK builds) Connect-unary JSON: the proto3-JSON codec over the real stack ---------
+    if label != "raw" {
+        let (status, headers, body) = connect_unary_call(
+            addr,
+            "application/json",
+            &[],
+            br#"{"name":"json"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, 200, "JSON unary (headers: {headers:?})");
+        let reply: serde_json::Value = serde_json::from_slice(&body).expect("a JSON reply");
+        assert_eq!(reply["greeting"], "hello, json!", "{reply}");
+        // A malformed request is the client's error, answered in the Connect error shape.
+        let (status, _, body) =
+            connect_unary_call(addr, "application/json", &[], b"{not json".to_vec()).await;
+        assert_eq!(status, 400);
+        let err: serde_json::Value = serde_json::from_slice(&body).expect("a Connect error body");
+        assert_eq!(err["code"], "invalid_argument", "{err}");
+    }
+
     // The marker the CI gate greps — reached only after BOTH unary shapes round-tripped over the
     // real hand-rolled HTTP stack and the framing survived the compression-negotiation path.
-    println!("CONNECT UNARY LIVE OK");
+    println!("CONNECT UNARY LIVE OK [{label}]");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: serves a real Connect-unary round trip over the hand-rolled HTTP stack on a \
+            loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
+async fn connect_unary_round_trips_over_the_http_stack() {
+    connect_unary_round_trips_over_the_http_stack_gate(CONNECT_GREETER, "raw").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: serves a real Connect-unary round trip over the hand-rolled HTTP stack on a \
+            loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
+async fn connect_unary_round_trips_over_the_http_stack_rust_sdk() {
+    connect_unary_round_trips_over_the_http_stack_gate(CONNECT_GREETER_SDK, "rust-sdk").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: serves a real Connect-unary round trip over the hand-rolled HTTP stack on a \
+            loopback socket; run via --include-ignored in the `live gate (connect-unary)` job"]
+async fn connect_unary_round_trips_over_the_http_stack_js_sdk() {
+    let component = js_fixture::js_sdk_fixture("connect-js");
+    connect_unary_round_trips_over_the_http_stack_gate(&component, "js-sdk").await;
 }

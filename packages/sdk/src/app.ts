@@ -98,15 +98,29 @@ let sealed = false;
 const PROBE = Symbol.for("boatramp.sdk.probe");
 
 /** The build probe records each registration's call site (never set on a host). */
-function callSite(): string | undefined {
+function callSite(declaredBy?: Function): string | undefined {
   if (!(globalThis as Record<symbol, unknown>)[PROBE]) return undefined;
   const holder: { stack?: string } = {};
   (Error as unknown as { captureStackTrace?: (o: object, f: Function) => void })
-    .captureStackTrace?.(holder, register);
-  // The first frame below `register` is `handler`/`http`; the next one is the caller.
+    .captureStackTrace?.(holder, declaredBy ?? register);
   const frames = (holder.stack ?? "").split("\n").slice(1);
-  return frames[1]?.trim();
+  // With `declaredBy` (an SDK function declaring handlers for its caller, like `connect.service`)
+  // the first frame is that caller; otherwise the first frame below `register` is
+  // `handler`/`http`, and the next one is the caller.
+  return (declaredBy ? frames[0] : frames[1])?.trim();
 }
+
+/** @internal `handler(...)` on behalf of `declaredBy` (its caller is the registration site). */
+export function handlerFor(declaredBy: Function, opts: HandlerOptions, fn: HandlerFn): HandlerDef {
+  declaring = declaredBy;
+  try {
+    return handler(opts, fn);
+  } finally {
+    declaring = undefined;
+  }
+}
+
+let declaring: Function | undefined;
 
 function register(def: Omit<HandlerDef, "site">): HandlerDef {
   if (sealed) {
@@ -114,7 +128,7 @@ function register(def: Omit<HandlerDef, "site">): HandlerDef {
       "handler(...) / http(...) after the component started serving: declare every handler at module top level",
     );
   }
-  const full: HandlerDef = Object.freeze({ ...def, methods: Object.freeze([...def.methods]), site: callSite() });
+  const full: HandlerDef = Object.freeze({ ...def, methods: Object.freeze([...def.methods]), site: callSite(declaring) });
   registry.push(full);
   return full;
 }

@@ -40,6 +40,18 @@ use futures::StreamExt;
 use tokio::net::TcpListener;
 
 const CONNECT_GREETER: &[u8] = include_bytes!("fixtures/connect-greeter.wasm");
+/// The same service on the boatramp handler SDK (`examples/handlers/connect-greeter-sdk`, the
+/// generated `connect.greeter.v1` trait + `serve_*!`); the JS twin (`connect-js`, both services) is loaded at
+/// run time (`BOATRAMP_JS_SDK_FIXTURES`).
+const CONNECT_GREETER_SDK: &[u8] = include_bytes!("fixtures/connect-greeter-sdk.wasm");
+
+/// How long one exchange may take. Generous on purpose: the first request compiles the component
+/// (a ~15 MB StarlingMonkey build for the JS twin, seconds on a contended runner) — a slow host is
+/// fine, a timed-out gate is not.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
+mod js_fixture;
 
 const SITE: &str = "greetersite";
 /// The Connect RPC path the deploy handler routes on (the generated client derives the same path
@@ -49,16 +61,18 @@ const RPC_PATH: &str = "/connect.greeter.v1.Greeter/SayHello";
 /// Build the live app: a real engine + runtime serving the compiled `connect-greeter` component on
 /// a handlers-enabled site with on-the-fly compression ON (so the gRPC-web wire actively exercises
 /// the never-compress-framed-bodies residual, as on the serving-side gate).
-async fn live_app() -> axum::Router {
+async fn live_app(component: &[u8], label: &str) -> axum::Router {
     let kv = Arc::new(MemoryKv::new());
-    let dir = std::env::temp_dir().join(format!("br-connect-client-unary-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "br-connect-client-unary-{label}-{}",
+        std::process::id()
+    ));
     let storage = Arc::new(FsStorage::new(dir));
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
-    let hash = sha256_hex(CONNECT_GREETER);
-    let stream: ByteStream =
-        futures::stream::once(async move { Ok(bytes::Bytes::from_static(CONNECT_GREETER)) })
-            .boxed();
+    let hash = sha256_hex(component);
+    let owned = bytes::Bytes::copy_from_slice(component);
+    let stream: ByteStream = futures::stream::once(async move { Ok(owned) }).boxed();
     deploy.put_blob(&hash, stream).await.unwrap();
 
     let mut files = BTreeMap::new();
@@ -66,7 +80,7 @@ async fn live_app() -> axum::Router {
         "connect/greeter.wasm".to_string(),
         FileEntry {
             hash,
-            size: CONNECT_GREETER.len() as u64,
+            size: component.len() as u64,
             content_type: None,
             variants: BTreeMap::new(),
         },
@@ -151,7 +165,7 @@ async fn spawn_server(app: axum::Router) -> SocketAddr {
 async fn say_hello(base_url: String, protocol: ClientProtocol, name: &str) -> String {
     let name = name.to_string();
     tokio::task::spawn_blocking(move || {
-        let transport = PlaintextHttpTransport::with_read_timeout(Duration::from_secs(15));
+        let transport = PlaintextHttpTransport::with_read_timeout(IO_TIMEOUT);
         let endpoint = Endpoint::new(base_url).with_protocol(protocol);
         GreeterClient::say_hello(&transport, &endpoint, SayHelloRequest { name })
             .expect("unary RPC round-trip")
@@ -161,11 +175,8 @@ async fn say_hello(base_url: String, protocol: ClientProtocol, name: &str) -> St
     .expect("spawn_blocking join")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "live: drives a GENERATED Connect client against a real guest over the hand-rolled HTTP \
-            stack on a loopback socket; run via --include-ignored in the `live gate (connect-client)` job"]
-async fn connect_generated_client_unary_round_trips() {
-    let app = live_app().await;
+async fn connect_generated_client_unary_round_trips_gate(component: &[u8], label: &str) {
+    let app = live_app(component, label).await;
     let addr = spawn_server(app).await;
     let base = format!("http://{addr}/_sites/{SITE}");
 
@@ -185,5 +196,27 @@ async fn connect_generated_client_unary_round_trips() {
 
     // The marker the CI gate greps — reached only after BOTH wires round-tripped through the
     // generated client + the client shim + the shared frame codec against the live serving path.
-    println!("CONNECT CLIENT UNARY LIVE OK");
+    println!("CONNECT CLIENT UNARY LIVE OK [{label}]");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: drives a GENERATED Connect client against a real guest over the hand-rolled HTTP \
+            stack on a loopback socket; run via --include-ignored in the `live gate (connect-client)` job"]
+async fn connect_generated_client_unary_round_trips() {
+    connect_generated_client_unary_round_trips_gate(CONNECT_GREETER, "raw").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: drives a GENERATED Connect client against a real guest over the hand-rolled HTTP \
+            stack on a loopback socket; run via --include-ignored in the `live gate (connect-client)` job"]
+async fn connect_generated_client_unary_round_trips_rust_sdk() {
+    connect_generated_client_unary_round_trips_gate(CONNECT_GREETER_SDK, "rust-sdk").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: drives a GENERATED Connect client against a real guest over the hand-rolled HTTP \
+            stack on a loopback socket; run via --include-ignored in the `live gate (connect-client)` job"]
+async fn connect_generated_client_unary_round_trips_js_sdk() {
+    let component = js_fixture::js_sdk_fixture("connect-js");
+    connect_generated_client_unary_round_trips_gate(&component, "js-sdk").await;
 }

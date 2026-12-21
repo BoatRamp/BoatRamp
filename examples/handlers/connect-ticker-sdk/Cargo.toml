@@ -1,0 +1,25 @@
+# The Connect `connect.ticker.v1.Ticker` service on the boatramp SDK (`connect`): one server-streaming
+# RPC, `Subscribe`, implemented against the generated trait and declared with `serve_ticker!`. The
+# Connect live gates (boatramp-server connect_server_stream_guest_live / connect_client_server_stream_live) serve it next
+# to the raw ABI fixture. Built with `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-connect-ticker-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+boatramp-connect-services = { path = "../../connect-services" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

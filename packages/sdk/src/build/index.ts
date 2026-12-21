@@ -344,6 +344,8 @@ function describe(d: Declaration, projectDir: string): string {
         ? `consumer(${d.topic === undefined ? "" : `{ topic: ${JSON.stringify(d.topic)} }, `}…)`
         : d.kind === "session" || d.kind === "tcpConnection"
           ? `${d.kind}(…)`
+        : d.kind === "service"
+          ? "connect.service(…)"
         : `handler({ route: ${d.route === undefined ? "…" : JSON.stringify(d.route)} })`;
   return `${where}  ${d.binding ? `${d.binding} = ` : ""}${what}`;
 }

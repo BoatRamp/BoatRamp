@@ -172,6 +172,12 @@ build-fixtures:
       session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter; do
       sdk_build "$name" "$dest"
     done
+    # The Connect services on the SDK (`connect`, the generated traits + `serve_*!` from
+    # examples/connect-services) the boatramp-server Connect live gates serve beside the raw ABI
+    # fixtures. Copied into the SERVER fixtures dir.
+    for name in connect-greeter-sdk connect-ticker-sdk; do
+      sdk_build "$name" "crates/boatramp-server/tests/fixtures"
+    done
     # The compose edge/plugin components the `boatramp compose` test loads.
     cdest="crates/boatramp/tests/fixtures"
     for name in edge plugin; do

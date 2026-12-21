@@ -60,6 +60,10 @@
       "types": "./dist/graphql.d.ts",
       "default": "./dist/graphql.js"
     },
+    "./connect": {
+      "types": "./dist/connect/index.d.ts",
+      "default": "./dist/connect/index.js"
+    },
     "./run": {
       "types": "./dist/run.d.ts",
       "default": "./dist/run.js"
@@ -163,6 +167,7 @@
     "node": ">=20"
   },
   "devDependencies": {
+    "@bufbuild/protobuf": "2.11.0",
     "@types/node": "24.19.5",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
@@ -176,5 +181,13 @@
     "acorn": "8.17.0",
     "acorn-walk": "8.3.5",
     "esbuild": "0.28.2"
+  },
+  "peerDependencies": {
+    "@bufbuild/protobuf": "^2.11.0"
+  },
+  "peerDependenciesMeta": {
+    "@bufbuild/protobuf": {
+      "optional": true
+    }
   }
 }
