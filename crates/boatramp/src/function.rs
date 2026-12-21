@@ -95,10 +95,17 @@ enum FunctionCommand {
         /// Execution substrate: `wasm` (default), `microvm`, or `container`.
         #[arg(long)]
         runtime: Option<String>,
-        /// Enable a signed webhook: the host env var holding the HMAC-SHA256
-        /// verifying secret (never the secret itself).
+        /// Enable a signed webhook: a REFERENCE to the HMAC-SHA256 verifying secret (never the
+        /// secret itself) — `boatramp:NAME` (a project secret, `boatramp secret set`; the
+        /// multi-tenant-safe form), or a host env var (bare / `env:VAR`), which is refused under the
+        /// multi-tenant posture because it reads the operator's environment.
         #[arg(long)]
         webhook_secret_env: Option<String>,
+        /// Opt-in replay protection: require an `x-boatramp-timestamp` header (Unix seconds) within
+        /// this many seconds of the server's clock, and verify the signature over
+        /// `"<timestamp>.<body>"` instead of the body alone. Needs `--webhook-secret-env`.
+        #[arg(long)]
+        webhook_timestamp_tolerance_secs: Option<u64>,
         /// Make the webhook an **ingress**: a verified request publishes its body
         /// onto the project bus at this topic (a consumer subscribes with
         /// `bus:<topic>`) and returns 202 — no component runs. Needs
@@ -582,6 +589,7 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             runtime,
             webhook_secret_env,
             webhook_publish,
+            webhook_timestamp_tolerance_secs,
             server,
         } => {
             let (server, http) = client::connect(server, config)?;
@@ -602,6 +610,12 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 webhook.insert("secret_env".to_string(), serde_json::json!(secret_env));
                 if let Some(topic) = &webhook_publish {
                     webhook.insert("publish".to_string(), serde_json::json!(topic));
+                }
+                if let Some(tolerance) = webhook_timestamp_tolerance_secs {
+                    webhook.insert(
+                        "timestamp_tolerance_secs".to_string(),
+                        serde_json::json!(tolerance),
+                    );
                 }
                 cfg.insert("webhook".to_string(), serde_json::Value::Object(webhook));
             }

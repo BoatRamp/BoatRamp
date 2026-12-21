@@ -876,6 +876,24 @@ pub(super) async fn deploy_function(
     // Handlers-gated: without a wasm engine a function can't run, so there is no
     // resolution-time path to guard at deploy.
     #[cfg(feature = "handlers")]
+    if let Some(webhook) = &body.config.webhook
+        && let Err(err) = crate::handler_dispatch::admit_secret_refs(
+            &std::collections::BTreeMap::from([(
+                "webhook.secret_env".to_string(),
+                webhook.secret_env.clone(),
+            )]),
+            handlers.allow_env_secret_refs(),
+        )
+    {
+        // The webhook's secret is a tenant-authored ref like any other: a host-env ref reads the
+        // OPERATOR's environment, refused under the multi-tenant posture (delivery refuses it too).
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("function webhook: {err}\n"),
+        )
+            .into_response();
+    }
+    #[cfg(feature = "handlers")]
     if let Err(err) = crate::handler_dispatch::admit_secret_refs(
         &body.config.secrets,
         handlers.allow_env_secret_refs(),

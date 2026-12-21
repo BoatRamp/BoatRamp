@@ -194,6 +194,14 @@ because 0.77 was already ignoring it. Repeat until the check prints `OK`.
   The host removes them before any guest runs and before any proxied upstream sees
   the request. An integration that set one of these headers on purpose, for
   example to test a guest, must go through the real host path instead.
+- **A function webhook's host-env secret is refused under the multi-tenant posture.** A webhook's
+  `secret_env` is now a secret reference with the same rules as a function's `secrets`: a host env
+  var (bare / `env:VAR`) reads the operator's environment and is honoured only when
+  `allow_env_secret_refs` allows it. Under the multi-tenant posture the deploy gets `400` (and a
+  stored one is refused at delivery). Before upgrading such a node, move each webhook secret into
+  the project: `printf '%s' "$SECRET" | boatramp secrets set <name> --stdin`, then redeploy the
+  function with `--webhook-secret-env boatramp:<name>`. A webhook whose secret is unset now
+  answers `401` (it was `503`).
 
 ### MySQL tenancy is byte-exact
 

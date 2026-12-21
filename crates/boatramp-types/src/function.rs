@@ -248,13 +248,17 @@ pub enum WebhookAlgorithm {
 }
 
 /// Signed inbound-webhook config for a function (FA-5). The verifying secret is a
-/// **reference to a host env var** (never stored plaintext — mirrors site
-/// secrets); the endpoint verifies the request signature over the raw body,
-/// constant-time, **before** the guest runs.
+/// **secret reference** (never stored plaintext — the same refs as a function's `secrets`): a
+/// project-scoped `boatramp:NAME` (the multi-tenant-safe form), or a host env var (bare or
+/// `env:VAR`), which reads the OPERATOR's environment and is therefore refused under the
+/// multi-tenant posture (`allow_env_secret_refs = false`). The endpoint verifies the request
+/// signature over the raw body — or, with [`timestamp_tolerance_secs`](Self::timestamp_tolerance_secs),
+/// over `"<timestamp>.<body>"` — constant-time, **before** the guest runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
-    /// The host env var holding the shared secret.
+    /// The shared secret's reference: `boatramp:NAME` (the project's secret store) or a host env
+    /// var (bare / `env:VAR`, refused under the multi-tenant posture).
     pub secret_env: String,
     /// Signature scheme (default HMAC-SHA256).
     #[serde(default)]
@@ -273,9 +277,26 @@ pub struct WebhookConfig {
     /// ⇒ the verified webhook invokes the function as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<String>,
+    /// Opt-in REPLAY protection: when set, a request must carry a Unix-seconds timestamp header
+    /// ([`timestamp_header`](Self::timestamp_header), default `x-boatramp-timestamp`) within this
+    /// many seconds of the server's clock, and the signature covers `"<timestamp>.<body>"`
+    /// (not the body alone), so a captured request cannot be replayed outside the window. Unset ⇒
+    /// the body-only signature existing senders use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_tolerance_secs: Option<u64>,
+    /// The header carrying the signed timestamp (default `x-boatramp-timestamp`); only read with
+    /// [`timestamp_tolerance_secs`](Self::timestamp_tolerance_secs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_header: Option<String>,
 }
 
 impl WebhookConfig {
+    /// The timestamp header name (defaulted).
+    pub fn timestamp_header(&self) -> &str {
+        self.timestamp_header
+            .as_deref()
+            .unwrap_or("x-boatramp-timestamp")
+    }
     /// The signature header name (defaulted).
     pub fn header(&self) -> &str {
         self.signature_header
@@ -1545,6 +1566,8 @@ mod tests {
             signature_header: None,
             max_body_bytes: None,
             publish: None,
+            timestamp_tolerance_secs: None,
+            timestamp_header: None,
         };
         assert_eq!(w.header(), "x-boatramp-signature");
         assert_eq!(w.body_cap(), 1024 * 1024);
@@ -1567,6 +1590,8 @@ mod tests {
             signature_header: Some("x-hub-signature-256".into()),
             max_body_bytes: Some(4096),
             publish: None,
+            timestamp_tolerance_secs: None,
+            timestamp_header: None,
         };
         assert_eq!(custom.header(), "x-hub-signature-256");
         assert_eq!(custom.body_cap(), 4096);

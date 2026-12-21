@@ -113,6 +113,20 @@ rolling back.
   - **Residuals:** remote sqld per-site namespaces are dropped by hand. Cloud-native blob-upload
     credentials (AWS/GCS/Azure, enforced by the cloud provider on the `hblob/<p>/…` prefix) run to
     their short, clamped expiry. See the upgrade guide.
+- **A function webhook's secret could be read from the operator's environment (0.77 and
+  earlier).** A webhook's `secret_env` named a host env var and was read with NO posture check, so
+  a `Project·Deploy` principal could point it at any operator variable (`AWS_SECRET_ACCESS_KEY`, …):
+  `503 not configured` versus `401 invalid signature` told which variables exist, and a low-entropy
+  value could be guessed through the HMAC. Now:
+  - `secret_env` is a secret REFERENCE like a function's `secrets`: `boatramp:NAME` reads the
+    project's sealed store (the multi-tenant-safe form); a host env var (bare / `env:VAR`) is
+    honoured only when `allow_env_secret_refs` allows it — refused at deploy (`400`) under the
+    multi-tenant posture, and at delivery too (defence in depth).
+  - An unset, refused or unreadable secret answers the same `401 invalid webhook signature` as a
+    bad or missing signature.
+  - Opt-in replay protection: `timestamp_tolerance_secs` (CLI `--webhook-timestamp-tolerance-secs`)
+    requires an `x-boatramp-timestamp` header within the window and a signature over
+    `"<timestamp>.<body>"`; the body-only signature keeps working without it.
 - **A project named like a default-project site could reach, or purge, the default project's data
   (store not yet re-homed).** Until the default-scope migration is finished (an un-migrated store,
   or migration 2's dual soak), the default project's data plane lives at the bare `{family}{site}/…`
@@ -157,6 +171,10 @@ rolling back.
     targets; `boatramp project show <project>` prints the id (the `x-boatramp-project-incarnation`
     response header of `GET /api/projects/<project>`).
 - **A compute spec whose bindings inject the same env var is refused** (`400`); see **Fixed**.
+- **A function webhook's host-env secret is refused under the multi-tenant posture** (`400` at
+  deploy; refused at delivery). Move it to a project secret: `boatramp secrets set <name> --stdin`,
+  then `--webhook-secret-env boatramp:<name>`. A webhook whose secret is unset now answers `401`
+  (was `503`).
 - **A literal `env` value for a variable a binding injects is refused** (`400`). Before, the
   literal silently won and the binding's value (say the `BOATRAMP_BLOB_URL_AUTH_TOKEN` token) never
   reached the workload. To keep a variable under your control, TEMPLATE it from the binding
@@ -384,6 +402,8 @@ rolling back.
     `INCARNATION_HEADER`; `legacy_incarnation` takes only the creation time.
   - **`boatramp-types`, compute:** `ComputeBinding::{injected_env, label}` and
     `ComputeSpec::validate_binding_env`; `compute::is_env_template`.
+  - **`boatramp-types`, functions:** `function::WebhookConfig` gains `timestamp_tolerance_secs` and
+    `timestamp_header` (a struct literal needs them).
   - **`boatramp-core`:** `health_alert::signal::COMPUTE_ENV_COLLISION` and
     `health_alert::COMPUTE_ENV_COLLISION_SOURCE`.
   - **`boatramp-node`:** `project_data::NodeProjectDataPurger::new` takes the messaging payload

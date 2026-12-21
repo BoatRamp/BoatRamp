@@ -486,7 +486,8 @@ Deploy a version of a top-level function from a component `.wasm`
 | `<NAME>` | — | — | — | Function name |
 | `--component <COMPONENT>` | — | — | — | Path to the component `.wasm` (uploaded as a content-addressed blob) |
 | `--runtime <RUNTIME>` | — | — | — | Execution substrate: `wasm` (default), `microvm`, or `container` |
-| `--webhook-secret-env <WEBHOOK_SECRET_ENV>` | — | — | — | Enable a signed webhook: the host env var holding the HMAC-SHA256 verifying secret (never the secret itself) |
+| `--webhook-secret-env <WEBHOOK_SECRET_ENV>` | — | — | — | Enable a signed webhook: a REFERENCE to the HMAC-SHA256 verifying secret (never the secret itself) — `boatramp:NAME` (a project secret, `boatramp secret set`; the multi-tenant-safe form), or a host env var (bare / `env:VAR`), which is refused under the multi-tenant posture because it reads the operator's environment |
+| `--webhook-timestamp-tolerance-secs <WEBHOOK_TIMESTAMP_TOLERANCE_SECS>` | — | — | — | Opt-in replay protection: require an `x-boatramp-timestamp` header (Unix seconds) within this many seconds of the server's clock, and verify the signature over `"<timestamp>.<body>"` instead of the body alone. Needs `--webhook-secret-env` |
 | `--webhook-publish <WEBHOOK_PUBLISH>` | — | — | — | Make the webhook an **ingress**: a verified request publishes its body onto the project bus at this topic (a consumer subscribes with `bus:<topic>`) and returns 202 — no component runs. Needs `--webhook-secret-env` |
 | `--server <SERVER>` | — | — | — | Server base URL |
 

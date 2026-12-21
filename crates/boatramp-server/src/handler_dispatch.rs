@@ -4001,6 +4001,48 @@ pub(super) fn admit_unscoped_writes(
     Ok(warnings)
 }
 
+/// Resolve ONE secret reference for `project` under the same rules as [`resolve_secret_env`]:
+/// `boatramp:NAME` from the project's sealed store; a host env var (bare / `env:VAR`) only when
+/// `allow_env_secret_refs`; any other scheme refused. `Ok(None)` when the referent is unset.
+#[cfg(feature = "handlers")]
+pub(crate) async fn resolve_one_secret_ref(
+    project: boatramp_core::project::ProjectRef<'_>,
+    secret_ref: &str,
+    allow_env_secret_refs: bool,
+    secret_store: Option<&boatramp_core::secret_store::SecretStore>,
+    env_source: &dyn boatramp_core::env::EnvSource,
+) -> Result<Option<String>, String> {
+    match parse_secret_ref(secret_ref) {
+        SecretRef::Env(host_var) => {
+            if !allow_env_secret_refs {
+                return Err(format!(
+                    "host-env secret ref {host_var:?} is not permitted under the multi-tenant \
+                     posture (it would read the operator's environment); use a project-scoped \
+                     `boatramp:` secret instead"
+                ));
+            }
+            Ok(env_source.get(host_var))
+        }
+        SecretRef::Boatramp(name) => {
+            let Some(store) = secret_store else {
+                return Err(format!(
+                    "boatramp:{name} cannot be resolved: no internal secret store is configured"
+                ));
+            };
+            match store.get(project, name).await {
+                Ok(Some(bytes)) => String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| format!("boatramp:{name} is not valid UTF-8")),
+                Ok(None) => Ok(None),
+                Err(e) => Err(format!("boatramp:{name}: {e}")),
+            }
+        }
+        SecretRef::Unsupported(scheme) => {
+            Err(format!("the {scheme:?} secret scheme is not yet supported"))
+        }
+    }
+}
+
 /// A parsed secret reference from a `secrets` map value.
 #[cfg(feature = "handlers")]
 enum SecretRef<'a> {

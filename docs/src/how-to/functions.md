@@ -290,18 +290,42 @@ serve: (
 ## Signed webhooks
 
 To let an external system trigger a function over a *public, signature-verified*
-endpoint, deploy it with a webhook secret reference:
+endpoint, deploy it with a webhook secret **reference** — a project secret is the safe default:
 
 ```console
-$ BOATRAMP_HOOK_SECRET=… boatramp function deploy ingest \
-    --component ./ingest.wasm --webhook-secret-env BOATRAMP_HOOK_SECRET
+$ printf '%s' "$HOOK_SECRET" | boatramp secrets set hook-key --stdin   # sealed in the project
+$ boatramp function deploy ingest \
+    --component ./ingest.wasm --webhook-secret-env boatramp:hook-key
 ```
+
+The reference takes the same forms as a function's `secrets`:
+
+- **`boatramp:NAME`** — the project's sealed secret store. Works under every security posture.
+- **A host env var** (bare `VAR` or `env:VAR`) — the serve process's environment, i.e. the
+  OPERATOR's. Honoured only when the posture allows host-env refs (`allow_env_secret_refs`,
+  single-tenant / dev); under the multi-tenant posture the deploy is refused (`400`), and a stored
+  one is refused at delivery too.
 
 Callers then `POST /_webhooks/ingest` with an `X-Boatramp-Signature` header holding
 the `HMAC-SHA256(body, secret)` hex (a leading `sha256=` is accepted). boatramp
-verifies the signature **constant-time, before the function runs** — a missing or
-wrong signature is `401`, and the secret lives only in the host env var you named,
-never in the stored config.
+verifies the signature **constant-time, before the function runs**. A missing or wrong
+signature, AND a secret that is unset or not permitted, all answer the same
+`401 invalid webhook signature` — the response never tells a caller whether a secret exists.
+The secret never lands in the stored config.
+
+**Replay protection (opt-in).** Add `--webhook-timestamp-tolerance-secs <N>` (the webhook's
+`timestamp_tolerance_secs`). The sender then adds an `X-Boatramp-Timestamp` header (Unix
+seconds; rename it with `timestamp_header`) and signs `"<timestamp>.<body>"` — the timestamp, a
+literal `.`, then the raw body — instead of the body alone:
+
+```text
+X-Boatramp-Timestamp: 1767225600
+X-Boatramp-Signature: sha256=<hex HMAC-SHA256("1767225600." + body, secret)>
+```
+
+A request whose timestamp is more than `N` seconds from the server's clock, or that carries no
+timestamp, is refused (`401`), so a captured request cannot be replayed outside the window.
+Without the option, the body-only signature existing senders use keeps working.
 
 Add `--webhook-publish <topic>` to make the webhook an **ingress** instead: a
 verified request publishes its body onto the project bus at that topic (and returns

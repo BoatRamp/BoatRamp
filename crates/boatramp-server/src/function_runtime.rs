@@ -3223,14 +3223,17 @@ async fn dispatch_function_queue(
 // ---- signed webhook ingress (FA-5) -------------------------------------------
 
 /// `POST /_webhooks/:name` — signed inbound-webhook ingress. **Public** but
-/// signature-gated: the request signature is verified over the raw body,
-/// constant-time, **before** anything runs (the SSRF/abuse guard). Requires the
-/// function to declare a `webhook` config whose `secret_env` names a set host env
-/// var. On a valid signature: if the webhook declares a `publish` topic, the body
-/// is dropped onto the project bus and `202` returned (the fabric ingress — no
-/// component runs); otherwise the function is invoked (sync, active version) and
-/// its response returned. A missing/invalid signature is `401`, an oversize body
-/// `413`, a missing secret `503`.
+/// signature-gated: the request signature is verified over the raw body (or, with the opt-in
+/// replay protection, over `"<timestamp>.<body>"` with the timestamp inside the tolerance window),
+/// constant-time, **before** anything runs (the SSRF/abuse guard). The webhook's `secret_env` is a
+/// secret REFERENCE: `boatramp:NAME` (the project's sealed store) or a host env var (bare /
+/// `env:VAR`), the latter honoured only when the posture allows host-env refs
+/// (`allow_env_secret_refs`; refused under multi-tenant — the operator's environment is not the
+/// tenant's). On a valid signature: if the webhook declares a `publish` topic, the body is dropped
+/// onto the project bus and `202` returned (the fabric ingress — no component runs); otherwise the
+/// function is invoked (sync, active version) and its response returned. An oversize body is `413`;
+/// EVERY other refusal — a missing / invalid signature, a stale timestamp, AND an unset, refused or
+/// unreadable secret — is the SAME `401`, so the response is no oracle over the secret's existence.
 #[cfg(feature = "handlers")]
 pub(super) async fn webhook_ingress(
     State(deploy): State<DeployStore>,
@@ -3256,19 +3259,26 @@ pub(super) async fn webhook_ingress(
         )
             .into_response();
     };
-    // The verifying secret is a host env-var *reference*, never stored plaintext.
-    let Some(secret) = inner.env_source().get(&webhook.secret_env) else {
-        tracing::warn!(
-            function = %name,
-            env = %webhook.secret_env,
-            "webhook secret env var is not set; refusing",
-        );
-        return (StatusCode::SERVICE_UNAVAILABLE, "webhook not configured\n").into_response();
+    // The verifying secret is a *reference*, never stored plaintext. Resolved under the SAME
+    // posture gate as every other tenant-authored secret ref; an unresolvable one answers exactly
+    // like a bad signature (the reason is logged, never returned).
+    let unauthorized = || (StatusCode::UNAUTHORIZED, "invalid webhook signature\n").into_response();
+    let secret = match resolve_webhook_secret(inner, project.as_ref(), &webhook.secret_env).await {
+        Ok(secret) => secret,
+        Err(why) => {
+            tracing::warn!(function = %name, "webhook secret unavailable ({why}); refusing");
+            return unauthorized();
+        }
     };
-    // Capture the signature + content type *before* consuming the body.
+    // Capture the signature, timestamp + content type *before* consuming the body.
     let provided = request
         .headers()
         .get(webhook.header())
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let timestamp = request
+        .headers()
+        .get(webhook.timestamp_header())
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let content_type = request
@@ -3287,10 +3297,29 @@ pub(super) async fn webhook_ingress(
         }
     };
     let Some(provided) = provided else {
-        return (StatusCode::UNAUTHORIZED, "missing webhook signature\n").into_response();
+        return unauthorized();
     };
-    if !verify_webhook_signature(webhook.algorithm, secret.as_bytes(), &body, &provided) {
-        return (StatusCode::UNAUTHORIZED, "invalid webhook signature\n").into_response();
+    // Opt-in replay protection: the signature covers `"<timestamp>.<body>"` and the timestamp must
+    // be within the tolerance of this node's clock.
+    let signed: std::borrow::Cow<'_, [u8]> = match webhook.timestamp_tolerance_secs {
+        None => std::borrow::Cow::Borrowed(&body[..]),
+        Some(tolerance) => {
+            let Some(ts) = timestamp
+                .as_deref()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+            else {
+                return unauthorized();
+            };
+            if boatramp_core::time::now_unix().abs_diff(ts) > tolerance {
+                return unauthorized();
+            }
+            let mut msg = format!("{ts}.").into_bytes();
+            msg.extend_from_slice(&body);
+            std::borrow::Cow::Owned(msg)
+        }
+    };
+    if !verify_webhook_signature(webhook.algorithm, secret.as_bytes(), &signed, &provided) {
+        return unauthorized();
     }
     // Rate-limit quota (fail-closed) applies to a verified webhook like any invoke.
     if let Err(response) = admit_by_quota(inner, &deploy, project.as_ref(), &function).await {
@@ -3350,6 +3379,28 @@ pub(super) async fn webhook_ingress(
 /// Verify a webhook signature over `body`, constant-time. HMAC-SHA256 accepts the
 /// raw hex or a `sha256=`-prefixed hex (GitHub style).
 #[cfg(feature = "handlers")]
+/// Resolve a webhook's secret reference (`secret_env`) for `project`: `boatramp:NAME` from the
+/// project's sealed secret store; a host env var (bare / `env:VAR`) only when the posture allows
+/// host-env refs. `Err` names why it is unavailable (for the log only).
+#[cfg(feature = "handlers")]
+async fn resolve_webhook_secret(
+    inner: &HandlerRuntimeInner,
+    project: boatramp_core::project::ProjectRef<'_>,
+    secret_ref: &str,
+) -> Result<String, String> {
+    let allow_env = inner.allow_env_secret_refs.get().copied().unwrap_or(false);
+    let store = inner.secret_store.get().map(std::convert::AsRef::as_ref);
+    crate::handler_dispatch::resolve_one_secret_ref(
+        project,
+        secret_ref,
+        allow_env,
+        store,
+        inner.env_source(),
+    )
+    .await?
+    .ok_or_else(|| format!("{secret_ref:?} is not set"))
+}
+
 fn verify_webhook_signature(
     algorithm: boatramp_core::function::WebhookAlgorithm,
     secret: &[u8],
