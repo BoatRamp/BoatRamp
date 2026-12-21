@@ -147,14 +147,6 @@ pub fn is_blob_key(key: &str) -> bool {
     }
 }
 
-/// Ties a blob [`Storage`] to a metadata [`KvStore`] to provide
-/// content-addressed deployments and atomic activation.
-/// A cheaply-cloneable handle to the deploy store. Held per Axum request as
-/// `State<DeployStore>`, so it is **cloned on every request** — a single `Arc`
-/// makes that one atomic bump rather than one per field (the multi-`Arc` clone/drop
-/// was a measurable per-request cost under proxy load). All state lives in
-/// [`DeployStoreInner`]; `Deref` exposes its fields, so methods read `self.kv`
-
 /// A compute workload whose stored record this build cannot decode (e.g. written by a newer
 /// version). Its desired state is unknown, so it is HELD: its replicas are left running (never
 /// stopped, never reaped), its IPs and volumes kept, and it is never (re)scheduled — while every
@@ -196,6 +188,13 @@ impl ComputeWorkloadsAll {
     }
 }
 
+/// Ties a blob [`Storage`] to a metadata [`KvStore`] to provide
+/// content-addressed deployments and atomic activation.
+/// A cheaply-cloneable handle to the deploy store. Held per Axum request as
+/// `State<DeployStore>`, so it is **cloned on every request** — a single `Arc`
+/// makes that one atomic bump rather than one per field (the multi-`Arc` clone/drop
+/// was a measurable per-request cost under proxy load). All state lives in
+/// [`DeployStoreInner`]; `Deref` exposes its fields, so methods read `self.kv`
 /// etc. unchanged.
 #[derive(Clone)]
 pub struct DeployStore(Arc<DeployStoreInner>);
