@@ -86,7 +86,6 @@ use boatramp_core::compute::{
 };
 use boatramp_core::messaging::{ClaimedMessage, Messaging};
 use boatramp_core::project::{ProjectRef, validate_object_key};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -209,7 +208,7 @@ pub struct MessagingShimResolver {
     messaging: Arc<dyn Messaging>,
     shim: MessagingShim,
     base_url: String,
-    secret: [u8; 32],
+    tokens: crate::shim_token::ShimTokens,
 }
 
 impl MessagingShimResolver {
@@ -225,36 +224,17 @@ impl MessagingShimResolver {
             messaging,
             shim,
             base_url,
-            secret,
+            tokens: crate::shim_token::ShimTokens::new(secret),
         }
     }
 
-    /// A deterministic, unguessable bearer token for one `(project, workload, replica,
-    /// binding)` — `HMAC-SHA256(secret, project ∥ workload ∥ name ∥ replica ∥ kind)`.
-    /// Identical derivation to the blob/sql shims', so a messaging binding and a blob/sql
-    /// binding on the same replica mint DISTINCT tokens (the `kind` byte differs).
-    fn token(
-        &self,
-        project: &str,
-        workload: &str,
-        replica: u32,
-        binding: &ComputeBinding,
-    ) -> String {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("hmac accepts any key len");
-        for part in [
-            project.as_bytes(),
-            workload.as_bytes(),
-            binding.name.as_bytes(),
-        ] {
-            mac.update(part);
-            mac.update(&[0]);
-        }
-        mac.update(&replica.to_le_bytes());
-        // A STABLE discriminant byte — never `format!("{:?}", kind)`, which would silently rotate
-        // every live token if the enum were reordered/renamed.
-        mac.update(&[binding.kind.stable_tag()]);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
+    /// project deleted and created again never re-issues the earlier project's token (see
+    /// [`crate::shim_token`]).
+    #[must_use]
+    pub fn with_incarnations(mut self, kv: Arc<dyn boatramp_core::kv::KvStore>) -> Self {
+        self.tokens.set_incarnations(kv);
+        self
     }
 
     /// The [`MessagingScope`] for a `messaging` binding on this `project`: the SAME substrate
@@ -310,7 +290,7 @@ impl ComputeBindingResolver for MessagingShimResolver {
             let Some(scope) = self.scope(project, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
+            let token = self.tokens.mint(project, workload, replica, binding).await;
             self.shim.register(&token, scope).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
@@ -343,7 +323,7 @@ impl ComputeBindingResolver for MessagingShimResolver {
             let Some(scope) = self.scope(project, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
+            let token = self.tokens.mint(project, workload, replica, binding).await;
             self.shim.register(&token, scope).await;
             let url_env = binding.url_env();
             out.defaults.push((url_env.clone(), self.base_url.clone()));
@@ -379,7 +359,12 @@ impl ComputeBindingResolver for MessagingShimResolver {
         for binding in bindings {
             if binding.kind == BindingKind::Messaging {
                 self.shim
-                    .deregister(&self.token(project, workload, replica, binding))
+                    .deregister(
+                        &self
+                            .tokens
+                            .release(project, workload, replica, binding)
+                            .await,
+                    )
                     .await;
             }
         }
@@ -396,6 +381,7 @@ impl ComputeBindingResolver for MessagingShimResolver {
 pub async fn spawn_messaging_shim(
     messaging: Option<Arc<dyn Messaging>>,
     shim_url: Option<String>,
+    incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let messaging = messaging?;
     let base_url = shim_url?;
@@ -429,9 +415,11 @@ pub async fn spawn_messaging_shim(
             return None;
         }
     }
-    Some(Arc::new(MessagingShimResolver::new(
-        messaging, shim, base_url, secret,
-    )))
+    let mut resolver = MessagingShimResolver::new(messaging, shim, base_url, secret);
+    if let Some(kv) = incarnations {
+        resolver = resolver.with_incarnations(kv);
+    }
+    Some(Arc::new(resolver))
 }
 
 // ---- the enforced authorization + key-composition decision -------------------

@@ -11062,7 +11062,8 @@ mod tests {
     /// I/O (no network connection), so this is provable without a live Postgres.
     #[tokio::test]
     async fn ensure_target_db_provisioned_registers_a_fresh_single_tenant_workload() {
-        let (drv, deploy, _kv) = provision_fixture();
+        let (drv, deploy, kv) = provision_fixture();
+        crate::managed_sql::create_test_projects(&kv, &["acme-fresh"]).await;
         let cfg = ExternalDatabaseConfig {
             kind: "postgres".into(),
             compute: Some("pg".into()),

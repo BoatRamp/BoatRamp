@@ -2773,7 +2773,7 @@ pub async fn recover_tenant(
 ) -> Result<bool, String> {
     // Bind any tombstone an older version wrote for this project first, so it is found below
     // only if it belongs to this incarnation.
-    tenant_tombstone::migrate_legacy(kv, Some(project)).await?;
+    tenant_tombstone::migrate_legacy(kv, envelope, Some(project)).await?;
     let incarnation = deploy
         .project_incarnation(project)
         .await
@@ -3067,7 +3067,9 @@ impl boatramp_core::sql::TenantDeprovisioner for NodeTenantDeprovisioner {
     async fn deprovision_project(&self, project: &str, incarnation: &str) {
         // Bind any tombstone an older version wrote for this project BEFORE the purge that follows
         // deletes the legacy keyspace (its credentials move into the bound record).
-        if let Err(e) = tenant_tombstone::migrate_legacy(&self.kv, Some(project)).await {
+        if let Err(e) =
+            tenant_tombstone::migrate_legacy(&self.kv, &self.envelope, Some(project)).await
+        {
             tracing::error!(project, error = %e, "could not migrate the project's legacy tombstones");
         }
         // A project tenant carries no site; the empty site is inert for Project scope.
@@ -3226,7 +3228,7 @@ pub async fn reap_due_with(
     backends: Option<&BackendRegistry>,
     now: u64,
 ) -> usize {
-    if let Err(e) = tenant_tombstone::migrate_legacy(kv, None).await {
+    if let Err(e) = tenant_tombstone::migrate_legacy(kv, envelope, None).await {
         tracing::warn!(error = %e, "tenant tombstone reaper: could not migrate legacy tombstones");
     }
     let tombstones = match tenant_tombstone::list(kv).await {
@@ -3462,7 +3464,7 @@ impl NodeManagedDbLeftovers {
             let (project, renamed) = rest
                 .split_once('/')
                 .ok_or_else(|| format!("{key:?} is not a leftover key"))?;
-            tenant_tombstone::migrate_legacy(&self.kv, Some(project)).await?;
+            tenant_tombstone::migrate_legacy(&self.kv, &self.envelope, Some(project)).await?;
             return tenant_tombstone::list(&self.kv)
                 .await?
                 .into_iter()
@@ -3495,6 +3497,26 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
     async fn list(&self) -> Result<Vec<boatramp_core::sql::LeftoverInfo>, String> {
         use boatramp_core::sql::LeftoverInfo;
         let mut out = Vec::new();
+        // Names whose incarnation is STALE (deleted, maybe re-created, by a node that does not
+        // track incarnations): every managed database of the name is refused until resolved.
+        for name in self
+            .deploy
+            .stale_incarnations()
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let mut info = LeftoverInfo::new(
+                boatramp_core::project::incarnation_key(&name),
+                "stale-incarnation",
+            );
+            info.project = name;
+            info.error = "the project name was deleted (and maybe created again) by a node that \
+                          does not track incarnations; its managed databases are refused until \
+                          this is reaped (which drops the name's live credentials and binds a \
+                          fresh incarnation to the current project record)"
+                .to_string();
+            out.push(info);
+        }
         for item in tenant_tombstone::list_all(&self.kv).await? {
             match item {
                 tenant_tombstone::Listed::Undecodable(key) => {
@@ -3537,6 +3559,19 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
     }
 
     async fn reap(&self, key: &str) -> Result<(), String> {
+        if let Some(name) = key.strip_prefix(boatramp_core::project::INCARNATION_PREFIX) {
+            tracing::warn!(
+                target: "boatramp::audit",
+                project = name,
+                "operator resolved a stale project incarnation (live credentials under the name \
+                 dropped, fresh incarnation bound)"
+            );
+            return self
+                .deploy
+                .reset_stale_incarnation(name)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let ts = self.load(key).await?;
         tracing::warn!(
             target: "boatramp::audit",
@@ -5012,6 +5047,7 @@ mod tests {
         binding: &ExternalDatabaseConfig,
     ) -> (Arc<dyn KvStore>, NodeTenantSqlResolver) {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let resolver = NodeTenantSqlResolver::new(deploy, kv.clone(), envelope, binding)
@@ -5312,6 +5348,7 @@ mod tests {
             ..shared_binding()
         };
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let inc = create_project(&deploy, "acme").await;
@@ -5343,12 +5380,12 @@ mod tests {
             .unwrap();
 
         // The name now belongs to ANOTHER incarnation while the credential survived.
-        kv.put(
-            &boatramp_core::project::incarnation_key("acme"),
-            b"0123456789abcdef0123456789abcdef".to_vec(),
+        crate::managed_sql::rebind_test_incarnation(
+            &kv,
+            "acme",
+            "0123456789abcdef0123456789abcdef",
         )
-        .await
-        .unwrap();
+        .await;
         let err = provision_tenant(&deploy, &kv, &envelope, &binding, "acme", "")
             .await
             .unwrap_err();
@@ -5363,6 +5400,7 @@ mod tests {
         use boatramp_core::sql::TenantDeprovisioner as _;
         let binding = shared_binding(); // Shared Postgres: no server here, so the teardown fails.
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let inc = create_project(&deploy, "acme").await;
@@ -5446,6 +5484,7 @@ mod tests {
             ..shared_binding()
         };
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -5505,7 +5544,8 @@ mod tests {
         );
 
         // Deleting `acme` tears down EXACTLY acme's workload + credential.
-        deprovisioner.deprovision_project("acme", "implicit").await;
+        let acme_inc = deploy.project_incarnation("acme").await.unwrap();
+        deprovisioner.deprovision_project("acme", &acme_inc).await;
         assert!(
             deploy
                 .get_compute_workload(ProjectRef::new("acme"), &acme_wl)
@@ -5530,10 +5570,12 @@ mod tests {
         // ANY backend. MUTATION: drop either reclaim call in `deprovision_tenant`'s
         // `SingleDrop` arm and the corresponding assertion is empty → fail.
         let scope = boatramp_core::compute::compute_volume_scope("acme", &acme_wl);
+        // acme was created on this version: its data volume carries its incarnation.
+        let acme_vol = managed_volume_name(&acme_wl, false, &acme_inc);
         assert_eq!(
             &*log.flat.lock().unwrap(),
-            std::slice::from_ref(&acme_wl),
-            "the Single drop must reclaim exactly acme's own FLAT data volume ({acme_wl})"
+            std::slice::from_ref(&acme_vol),
+            "the Single drop must reclaim exactly acme's own FLAT data volume ({acme_vol})"
         );
         assert_eq!(
             &*log.scoped.lock().unwrap(),
@@ -5562,6 +5604,7 @@ mod tests {
         }))
         .expect("minimal ApplyDatabase");
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -5603,7 +5646,8 @@ mod tests {
         );
         // Precondition for the Finding-2 epoch gate: the binding starts at epoch 0.
         let epoch_before = boatramp_core::sql::sql_binding_epochs().epoch("acme", "orphanapp");
-        deprovisioner.deprovision_project("acme", "implicit").await;
+        let acme_inc = deploy.project_incarnation("acme").await.unwrap();
+        deprovisioner.deprovision_project("acme", &acme_inc).await;
 
         assert!(
             deploy
@@ -5621,9 +5665,10 @@ mod tests {
         // (FLAT docker name + SCOPED native-container/k8s), the same stale-volume class
         // covered for the static path (Finding 1).
         let scope = boatramp_core::compute::compute_volume_scope("acme", &wl);
+        let vol = managed_volume_name(&wl, false, &acme_inc);
         assert_eq!(
             &*log.flat.lock().unwrap(),
-            std::slice::from_ref(&wl),
+            std::slice::from_ref(&vol),
             "the declared Single tenant's FLAT data volume must be reclaimed on project delete"
         );
         assert_eq!(
@@ -5655,6 +5700,7 @@ mod tests {
             ..shared_binding()
         };
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -5923,6 +5969,7 @@ mod tests {
     #[tokio::test]
     async fn recover_absent_tombstone_is_a_noop() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let recovered = recover_tenant(&deploy, &kv, &envelope, "acme", "nope__deleted_1")

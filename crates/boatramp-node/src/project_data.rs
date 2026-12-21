@@ -1,0 +1,218 @@
+//! The node's [`ProjectDataPurger`]: a deleted project's data held OUTSIDE the control-plane KV —
+//! its blob objects (`hblob/<project>/…` in the project's blob backend) and its per-site SQL
+//! databases — so a later project created under the same name never inherits them.
+
+use std::sync::Arc;
+
+use boatramp_core::blob_backends::BlobBackends;
+use boatramp_core::deploy::ProjectDataPurger;
+use boatramp_core::project::ProjectRef;
+use boatramp_core::sql::SqlBackends;
+
+/// See the module docs.
+pub struct NodeProjectDataPurger {
+    blobs: Option<Arc<dyn BlobBackends>>,
+    sql: Option<Arc<dyn SqlBackends>>,
+}
+
+impl NodeProjectDataPurger {
+    /// Over the node's handler blob backends and SQL backends (either may be absent).
+    pub fn new(blobs: Option<Arc<dyn BlobBackends>>, sql: Option<Arc<dyn SqlBackends>>) -> Self {
+        Self { blobs, sql }
+    }
+}
+
+/// The blob prefix every object of `project` lives under.
+fn blob_prefix(project: &str) -> String {
+    format!("hblob/{project}/")
+}
+
+#[async_trait::async_trait]
+impl ProjectDataPurger for NodeProjectDataPurger {
+    async fn purge_project_data(&self, project: &str) -> Result<usize, String> {
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            return Err("the default project's data is never purged".to_string());
+        }
+        let mut removed = 0;
+        if let Some(blobs) = &self.blobs {
+            let store = blobs.backend(ProjectRef::new(project));
+            for meta in store
+                .list(&blob_prefix(project))
+                .await
+                .map_err(|e| format!("list {}: {e}", blob_prefix(project)))?
+            {
+                store
+                    .delete(&meta.key)
+                    .await
+                    .map_err(|e| format!("delete {}: {e}", meta.key))?;
+                removed += 1;
+            }
+        }
+        if let Some(sql) = &self.sql {
+            removed += sql
+                .purge_project(project)
+                .await
+                .map_err(|e| format!("purge the project's SQL databases: {e}"))?;
+        }
+        Ok(removed)
+    }
+
+    async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if let Some(blobs) = &self.blobs {
+            let store = blobs.backend(ProjectRef::new(project));
+            if let Some(meta) = store
+                .list(&blob_prefix(project))
+                .await
+                .map_err(|e| format!("list {}: {e}", blob_prefix(project)))?
+                .into_iter()
+                .next()
+            {
+                out.push(meta.key);
+            }
+        }
+        if let Some(sql) = &self.sql {
+            out.extend(
+                sql.project_databases(project)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(test, feature = "sql"))]
+mod tests {
+    use super::*;
+    use boatramp_core::Storage;
+    use boatramp_core::kv::{KvStore, MemoryKv};
+
+    async fn put(store: &dyn Storage, key: &str) {
+        let body: boatramp_core::ByteStream = Box::pin(futures::stream::once(async {
+            Ok(bytes::Bytes::from_static(b"old owner"))
+        }));
+        store
+            .put(key, body, boatramp_core::PutMeta { content_type: None })
+            .await
+            .unwrap();
+    }
+
+    /// (h): an OLD owner's project data — control-plane KV data plane (handler KV, messages,
+    /// consumer offsets, sessions, run state, caches, GraphQL registry), blob objects, per-site SQL
+    /// files — is gone after the project is deleted, and a NEW owner re-creating the name inherits
+    /// ZERO of it; a sibling project (`acme2`) is untouched. Creation is refused while anything
+    /// remains.
+    #[tokio::test]
+    async fn a_recreated_project_inherits_nothing_of_the_deleted_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let blobs_store: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
+            tmp.path().join("blobs"),
+        ));
+        let deploy = boatramp_core::deploy::DeployStore::new(blobs_store.clone(), kv.clone());
+        let sql_dir = tmp.path().join("handlers-sql");
+        let sql: Arc<dyn SqlBackends> = Arc::new(
+            boatramp_storage::sql_libsql::LibsqlSqlBackends::local(&sql_dir),
+        );
+        let blobs: Arc<dyn BlobBackends> = Arc::new(
+            boatramp_core::blob_backends::GlobalBlobBackend::new(blobs_store.clone()),
+        );
+        deploy.set_project_data_purger(Arc::new(NodeProjectDataPurger::new(
+            Some(blobs),
+            Some(sql.clone()),
+        )));
+        let project = |name: &str, at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: name.into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        deploy.put_project(&project("acme", 1)).await.unwrap();
+        deploy.put_project(&project("acme2", 1)).await.unwrap();
+
+        // The OLD owner's data, everywhere a name-keyed store holds it.
+        let old_keys = [
+            "hkv/acme/web/k",
+            "hkv/acme/fn/f/k",
+            "hcache/acme/web/0123",
+            "session/acme/s1",
+            "runstate/acme/.boatramp-run/x/r1",
+            "mq/acme/bus/orders/1",
+            "mqp/acme/bus/orders/1",
+            "mqdead/acme/bus/orders/2",
+            "mqgstate/acme/bus/orders/g",
+            "mqpause/acme/bus/orders",
+            "mqready/acme/bus/orders",
+            "mqglog/acme/bus/orders/1",
+            "mqgp/acme/bus/orders/1",
+            "mqgd/acme/bus/orders/g/1",
+            "mqlogmax/acme/bus/orders",
+            "mqpolicy/acme/bus/orders",
+            "graphql/acme/subgraph/users",
+            "hapq/acme/abc",
+            "functions/acme/f/deploys/v1",
+        ];
+        for k in old_keys {
+            kv.put(k, b"old owner".to_vec()).await.unwrap();
+        }
+        kv.put("hkv/acme2/web/k", b"sibling".to_vec())
+            .await
+            .unwrap();
+        put(blobs_store.as_ref(), "hblob/acme/web/c/x.bin").await;
+        put(blobs_store.as_ref(), "hblob/acme2/web/c/x.bin").await;
+        {
+            let db = sql.database("acme", "web", "").await.unwrap();
+            let mut tx = db.begin().await.unwrap();
+            tx.execute("CREATE TABLE t(v TEXT)", &[]).await.unwrap();
+            tx.execute("INSERT INTO t VALUES ('old owner')", &[])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert!(sql_dir.join("acme").exists());
+
+        // Delete (the cascade's final purge).
+        deploy.purge_project("acme").await.unwrap();
+
+        // Re-created by a NEW owner: nothing inherited.
+        deploy.put_project(&project("acme", 2)).await.unwrap();
+        for k in old_keys {
+            assert!(kv.get(k).await.unwrap().is_none(), "{k} inherited");
+        }
+        assert!(
+            blobs_store.list("hblob/acme/").await.unwrap().is_empty(),
+            "blob objects inherited"
+        );
+        assert!(!sql_dir.join("acme").exists(), "the SQL files are gone");
+        let db = sql.database("acme", "web", "").await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let rows = tx
+            .query("SELECT count(*) FROM sqlite_master WHERE name = 't'", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.rows[0][0],
+            boatramp_core::sql::SqlValue::Integer(0),
+            "the new owner's database is fresh"
+        );
+        drop(tx);
+        // The sibling is untouched.
+        assert!(kv.get("hkv/acme2/web/k").await.unwrap().is_some());
+        assert_eq!(blobs_store.list("hblob/acme2/").await.unwrap().len(), 1);
+
+        // Creation is refused while anything of an earlier project remains.
+        deploy.purge_project("acme").await.unwrap();
+        kv.put("hkv/acme/web/late", b"in-flight write".to_vec())
+            .await
+            .unwrap();
+        let err = deploy.put_project(&project("acme", 3)).await.unwrap_err();
+        assert!(err.to_string().contains("hkv/acme/web/late"), "{err}");
+        put(blobs_store.as_ref(), "hblob/acme/web/c/late.bin").await;
+        kv.delete("hkv/acme/web/late").await.unwrap();
+        let err = deploy.put_project(&project("acme", 3)).await.unwrap_err();
+        assert!(err.to_string().contains("hblob/acme/"), "{err}");
+    }
+}

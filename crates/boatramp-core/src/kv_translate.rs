@@ -116,6 +116,10 @@ impl KvStore for DefaultScopeCompatKv {
         self.inner.get(&self.down(key)).await
     }
 
+    async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+        self.inner.get_fresh(&self.down(key)).await
+    }
+
     async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
         self.inner.put(&self.down(key), value).await
     }

@@ -292,6 +292,7 @@ enum RonPass<T> {
 }
 
 fn ron_pass<T: DeserializeOwned>(text: &str, options: &ron::Options) -> RonPass<T> {
+    // RON-ENTRY: runs inside `decode_ron`'s `decoding_ron` scope.
     let mut de = match ron::Deserializer::from_str_with_options(text, options) {
         Ok(de) => de,
         Err(e) => return RonPass::Failed(e, Vec::new()),
@@ -488,6 +489,7 @@ fn decode_ron_inner<T: DeserializeOwned>(
     options: &ron::Options,
 ) -> Result<T, StrictError<ron::error::SpannedError>> {
     // Duplicate keys first, on the raw text (the typed decode would keep the last one).
+    // RON-ENTRY: runs inside `decode_ron`'s `decoding_ron` scope.
     if let Err(e) = options.from_str::<NoDup>(text) {
         return Err(StrictError::Other(e));
     }

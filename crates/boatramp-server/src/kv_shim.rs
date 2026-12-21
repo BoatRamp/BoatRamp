@@ -73,13 +73,11 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use base64::Engine as _;
 use boatramp_core::compute::{
     BindingKind, ComputeBinding, ComputeBindingResolver, SurfaceContribution,
 };
 use boatramp_core::kv::{KvError, KvStore};
 use boatramp_core::project::{ProjectRef, validate_key_segment};
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
@@ -211,7 +209,7 @@ pub struct KvShimResolver {
     store: Arc<dyn KvStore>,
     shim: KvShim,
     base_url: String,
-    secret: [u8; 32],
+    tokens: crate::shim_token::ShimTokens,
 }
 
 impl KvShimResolver {
@@ -222,36 +220,17 @@ impl KvShimResolver {
             store,
             shim,
             base_url,
-            secret,
+            tokens: crate::shim_token::ShimTokens::new(secret),
         }
     }
 
-    /// A deterministic, unguessable bearer token for one `(project, workload, replica, binding)` —
-    /// `HMAC-SHA256(secret, project ∥ workload ∥ name ∥ replica ∥ kind)`. Identical derivation to the
-    /// sql/blob-shims', so a kv binding on the same replica mints a DISTINCT token from a
-    /// sql/blob/messaging one (the `kind` byte differs).
-    fn token(
-        &self,
-        project: &str,
-        workload: &str,
-        replica: u32,
-        binding: &ComputeBinding,
-    ) -> String {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("hmac accepts any key len");
-        for part in [
-            project.as_bytes(),
-            workload.as_bytes(),
-            binding.name.as_bytes(),
-        ] {
-            mac.update(part);
-            mac.update(&[0]);
-        }
-        mac.update(&replica.to_le_bytes());
-        // A STABLE discriminant byte — never `format!("{:?}", kind)`, which would silently rotate
-        // every live token if the enum were reordered/renamed.
-        mac.update(&[binding.kind.stable_tag()]);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
+    /// project deleted and created again never re-issues the earlier project's token (see
+    /// [`crate::shim_token`]).
+    #[must_use]
+    pub fn with_incarnations(mut self, kv: Arc<dyn boatramp_core::kv::KvStore>) -> Self {
+        self.tokens.set_incarnations(kv);
+        self
     }
 
     /// The [`KvScope`] for a `kv` binding on this `(project, workload)`: the SAME store +
@@ -302,7 +281,7 @@ impl ComputeBindingResolver for KvShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
+            let token = self.tokens.mint(project, workload, replica, binding).await;
             self.shim.register(&token, scope).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
@@ -336,7 +315,7 @@ impl ComputeBindingResolver for KvShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
+            let token = self.tokens.mint(project, workload, replica, binding).await;
             self.shim.register(&token, scope).await;
             let url_env = binding.url_env();
             out.defaults.push((url_env.clone(), self.base_url.clone()));
@@ -368,7 +347,12 @@ impl ComputeBindingResolver for KvShimResolver {
         for binding in bindings {
             if binding.kind == BindingKind::Kv {
                 self.shim
-                    .deregister(&self.token(project, workload, replica, binding))
+                    .deregister(
+                        &self
+                            .tokens
+                            .release(project, workload, replica, binding)
+                            .await,
+                    )
                     .await;
             }
         }
@@ -420,7 +404,10 @@ pub async fn spawn_kv_shim(
             return None;
         }
     }
-    Some(Arc::new(KvShimResolver::new(kv, shim, base_url, secret)))
+    // The store is the control plane's: each project's incarnation is mixed into its tokens.
+    Some(Arc::new(
+        KvShimResolver::new(kv.clone(), shim, base_url, secret).with_incarnations(kv),
+    ))
 }
 
 // ---- the enforced authorization + key-composition decision -------------------

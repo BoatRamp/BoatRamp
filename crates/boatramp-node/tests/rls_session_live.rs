@@ -227,6 +227,18 @@ async fn rls_session_guard_holds_live_postgres() {
     let deploy = DeployStore::new(storage, kv.clone());
     let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    // Managed databases are only provisioned for a CREATED project: record the tenant first.
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: TENANT_PROJECT.into(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .expect("create the tenant's project record");
 
     // The superuser credential is sealed under the SAME key the server-init env injector
     // + the Shared provisioning path read: `(DEFAULT_PROJECT, COMPUTE)`. Materialise it

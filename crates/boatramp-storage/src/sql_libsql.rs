@@ -637,8 +637,75 @@ impl LibsqlSqlBackends {
     }
 }
 
+/// How many `.db` files are under `root` (recursively).
+fn walk_count_db_files(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                walk_count_db_files(&p)
+            } else {
+                usize::from(p.extension().is_some_and(|x| x == "db"))
+            }
+        })
+        .sum()
+}
+
 #[async_trait]
 impl SqlBackends for LibsqlSqlBackends {
+    async fn purge_project(&self, project: &str) -> Result<usize, SqlError> {
+        boatramp_core::project::validate_resource_name("project", project)
+            .map_err(|e| SqlError::Other(e.to_string()))?;
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            return Err(SqlError::Other(
+                "the default project's databases are never purged".to_string(),
+            ));
+        }
+        // Drop the cached handles first, so nothing keeps the files open (or re-creates them).
+        let prefix = format!("{project}/");
+        self.cache
+            .lock()
+            .await
+            .retain(|(site, _), _| !site.starts_with(&prefix));
+        match &self.mode {
+            // Every database of the project lives under `{dir}/{project}/` (the identity is
+            // `"<project>/<site>"`), so the directory IS the project's SQL data.
+            Mode::Local { dir } => {
+                let root = dir.join(project);
+                let count = walk_count_db_files(&root);
+                match std::fs::remove_dir_all(&root) {
+                    Ok(()) => Ok(count),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(e) => Err(SqlError::other(e)),
+                }
+            }
+            // A sqld namespace is derived from the site identity through a DNS-safe token, so a
+            // project's namespaces cannot be enumerated from the name alone; they are dropped
+            // per site by the operator (documented residual).
+            Mode::Remote { .. } => Ok(0),
+        }
+    }
+
+    async fn project_databases(&self, project: &str) -> Result<Vec<String>, SqlError> {
+        match &self.mode {
+            Mode::Local { dir }
+                if boatramp_core::project::validate_resource_name("project", project).is_ok() =>
+            {
+                let root = dir.join(project);
+                Ok(if root.exists() {
+                    vec![root.display().to_string()]
+                } else {
+                    Vec::new()
+                })
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     async fn database(
         &self,
         project: &str,

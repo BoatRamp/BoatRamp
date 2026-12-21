@@ -1707,6 +1707,47 @@ pub const REVOKED_PREFIX: &str = "authz/revoked/";
 /// itself is never stored — only this metadata, for `token ls`.
 pub const TOKEN_META_PREFIX: &str = "authz/tokens/";
 
+/// KV key of the per-project **revocation epochs**: a JSON map `project name → epoch` (Unix
+/// seconds). A project delete records one; every role grant TARGETING that project (`X`, `X/…`)
+/// in a token issued (`iat`) at or before the epoch is void — the grant was for the deleted
+/// project, never for a later project created under the same name. Kept present (an empty map)
+/// from boot, so its read is always a cached positive.
+pub const PROJECT_EPOCHS_KEY: &str = "authz/project-epochs";
+
+/// How far into the future a deletion's epoch is set, absorbing clock skew between the node that
+/// minted a token and the node that deleted the project: a token minted within this window after
+/// the delete is void too (mint it again).
+pub const PROJECT_EPOCH_SKEW_SECS: u64 = 60;
+
+/// The project a role-grant target names (`X`, `X/<site>`, `X/*` → `X`).
+pub fn target_project(target: &str) -> &str {
+    target.split('/').next().unwrap_or(target)
+}
+
+/// Drop every grant in `roles` that targets a project whose revocation epoch (in `epochs`) is at or
+/// after the token's issue time `iat` (a token without `iat` loses all of them). Global grants are
+/// kept. See [`PROJECT_EPOCHS_KEY`].
+pub fn drop_revoked_project_grants(
+    roles: &[GrantedRole],
+    iat: Option<u64>,
+    epochs: &std::collections::BTreeMap<String, u64>,
+) -> Vec<GrantedRole> {
+    if epochs.is_empty() {
+        return roles.to_vec();
+    }
+    roles
+        .iter()
+        .filter(|r| match &r.target {
+            None => true,
+            Some(t) => match epochs.get(target_project(t)) {
+                None => true,
+                Some(epoch) => iat.is_some_and(|i| i > *epoch),
+            },
+        })
+        .cloned()
+        .collect()
+}
+
 /// The revocation-marker key for an authority revocation id.
 pub fn revoked_key(revocation_id: &str) -> String {
     format!("{REVOKED_PREFIX}{revocation_id}")

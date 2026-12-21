@@ -260,6 +260,18 @@ async fn drive(
     handles: &mut Vec<InstanceHandle>,
 ) -> Result<(), String> {
     let workload_name = tenant_workload_name();
+    // Managed databases are only provisioned for a CREATED project: record it first.
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: PROJECT.into(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .map_err(|e| format!("create project {PROJECT}: {e}"))?;
     let operator = |db: &ApplyDatabase| {
         let cfg = lower(PROJECT, db);
         NodeOperatorSql::new(

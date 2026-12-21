@@ -111,6 +111,9 @@ async-trait.workspace = true
 tar.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# The managed-DB ownership marker is an HMAC (a dedicated, domain-separated key).
+hmac.workspace = true
+subtle.workspace = true
 # `Bytes` for the streaming `ByteStream` chunks the compute-snapshot store (U14 cross-node
 # scale-to-zero) pushes to / pulls from tenant-scoped Storage. Tiny, always-present dep.
 bytes.workspace = true

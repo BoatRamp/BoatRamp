@@ -262,16 +262,31 @@ pub const DEFAULT_INCARNATION: &str = "default";
 /// resource keys, or a name whose record was deleted). Never matches a created project's id.
 pub const IMPLICIT_INCARNATION: &str = "implicit";
 
+/// The incarnation reported for a project whose stored incarnation was minted for a DIFFERENT
+/// project record than the live one — the name was deleted and created again by a node that does
+/// not maintain incarnations (0.77 and earlier, during a rolling upgrade or after a rollback). It
+/// never equals a minted id, and every managed-database path REFUSES it until an operator
+/// resolves the name's leftovers (`boatramp db leftovers`).
+pub const STALE_INCARNATION: &str = "stale";
+
 /// The incarnation key for a project.
 pub fn incarnation_key(project: &str) -> String {
     format!("{INCARNATION_PREFIX}{project}")
 }
 
 /// The incarnation of a project created before incarnations existed (0.77 and earlier): derived
-/// from its record's creation time, so a project deleted and re-created on an older version still
-/// gets a different one.
-pub fn legacy_incarnation(created_at: u64) -> String {
-    format!("legacy-{created_at}")
+/// from its record's creation time AND content hash, so a project deleted and re-created on an
+/// older version gets a different one (even within the same second, unless the record is
+/// byte-identical).
+pub fn legacy_incarnation(created_at: u64, record_hash: &str) -> String {
+    let tag: String = record_hash.chars().take(12).collect();
+    format!("legacy-{created_at}-{tag}")
+}
+
+/// Whether managed-database state may be minted or served under `incarnation`: never for a
+/// record-less name ([`IMPLICIT_INCARNATION`]) or a stale one ([`STALE_INCARNATION`]).
+pub fn incarnation_admits_managed_db(incarnation: &str) -> bool {
+    incarnation != IMPLICIT_INCARNATION && incarnation != STALE_INCARNATION
 }
 
 /// Whether `incarnation` predates incarnation tracking (a `legacy-*` record, the reserved

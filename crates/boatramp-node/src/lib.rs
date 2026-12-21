@@ -120,6 +120,9 @@ pub mod pg_client;
 /// SHA-256). Dependency-light + testable in every build; the driver that fills it is
 /// feature-gated.
 pub mod project_bundle;
+/// The node's purge of a deleted project's blob objects and per-site SQL databases.
+#[cfg(feature = "handlers")]
+pub mod project_data;
 /// The project export/import DRIVER (env-clone orchestration) — `boatramp-node`'s impl
 /// of `boatramp_core::project_export::ProjectExport`, behind the `project-export` feature.
 #[cfg(feature = "project-export")]

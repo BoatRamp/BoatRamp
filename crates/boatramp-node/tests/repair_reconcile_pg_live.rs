@@ -366,6 +366,20 @@ async fn provision_repair_reconciles_pre_v0425_shared_postgres_tenant() {
     drop_tenant(&maint, &c).await;
 
     // === 1. Provision two tenants normally through the SHIPPED path. ===
+    // Managed databases are only provisioned for a CREATED project: record each tenant first.
+    for tenant in [TENANT_A, TENANT_B, TENANT_C] {
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: tenant.into(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .expect("create tenant project record");
+    }
     provision_tenant(&deploy, &kv, &envelope, &binding, TENANT_A, "")
         .await
         .expect("provision tenant A");
@@ -510,6 +524,10 @@ async fn provision_repair_reconciles_pre_v0425_shared_postgres_tenant() {
     kv.delete(&cred_key(TENANT_A, &owner_cred))
         .await
         .expect("clear owner cred to test dry-run purity");
+    // …and its ownership marker, so the tenant carries NO owner credential state at all.
+    kv.delete(&format!("managed-sql-owned/{TENANT_A}/{owner_cred}"))
+        .await
+        .expect("clear owner cred marker");
     let owner_cred_key = cred_key(TENANT_A, &owner_cred);
     assert!(
         kv.get(&owner_cred_key).await.unwrap().is_none(),

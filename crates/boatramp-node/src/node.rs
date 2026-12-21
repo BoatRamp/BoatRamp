@@ -516,10 +516,23 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             "could not materialize the `default` project record; readers use the synthesized default"
         ),
     }
+    if let Err(e) = deploy.ensure_project_epochs().await {
+        tracing::warn!(
+            error = %e,
+            "could not materialize the project revocation-epoch map (its read stays uncached)"
+        );
+    }
     // Wire the function-to-function invoke resolver now the deploy store exists,
     // so a function granted `invoke` can call a sibling in-process (FI).
     #[cfg(feature = "handlers")]
     handlers.set_invoker(deploy.clone());
+    // A project delete purges the project's blob objects + per-site SQL databases too, and a
+    // project cannot be created over what an earlier project of the name left there.
+    #[cfg(feature = "handlers")]
+    deploy.set_project_data_purger(Arc::new(crate::project_data::NodeProjectDataPurger::new(
+        handlers.blob_backends(),
+        handlers.sql_backends(),
+    )));
 
     // Compute reconcile loop. Single-node is always the "leader". Backends are
     // built from the `[compute]` config + capability detection; a no-op when none
@@ -625,6 +638,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(
             handlers.sql_backends(),
             config.compute.as_ref().and_then(|c| c.sql_shim_url.clone()),
+            Some(kv.clone()),
         )
         .await;
         #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -682,6 +696,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 .as_ref()
                 .and_then(|c| c.blob_shim_max_object_bytes),
             mint_slot,
+            Some(kv.clone()),
         )
         .await
     };
@@ -700,6 +715,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             .compute
             .as_ref()
             .and_then(|c| c.messaging_shim_url.clone()),
+        Some(kv.clone()),
     )
     .await;
     #[cfg(not(feature = "handlers"))]

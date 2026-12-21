@@ -195,15 +195,24 @@ pub(super) async fn delete_project(
             if let Some(deprovisioner) = deprovisioner {
                 deprovisioner.deprovision_project(&proj, &incarnation).await;
             }
-            // Whatever live managed-database state is still under the name is bound to the
-            // deleted incarnation: drop it, so it neither lingers nor blocks a later project of
-            // the same name (leftover records for databases that still exist are kept).
-            if let Err(err) = deploy.purge_managed_sql_live_state(&proj).await {
+            // Everything else under the NAME goes too — the live managed-database credentials
+            // (bound to the deleted incarnation), the data plane outside `project/<p>/` (KV,
+            // messaging, sessions, caches, GraphQL registry), the node's blob objects + per-site
+            // SQL files, parked snapshots — and the project's tokens are revoked by epoch, so a
+            // later project of the same name inherits nothing. (Leftover records for databases that
+            // still exist are kept.)
+            if let Some(snapshot_store) = &snapshot_store
+                && let Err(err) = snapshot_store.remove_project(&proj).await
+            {
+                tracing::warn!(project = %proj, error = %err, "project delete: parked snapshots not swept");
+            }
+            if let Err(err) = deploy.purge_project(&proj).await {
                 tracing::error!(
                     project = %proj,
                     error = %err,
-                    "project delete: could not purge the deleted project's managed-database \
-                     credentials (they stay bound to the deleted incarnation, unusable)"
+                    "project delete: could not purge everything the project left under its name \
+                     (re-run `boatramp project rm --force {proj}`; a project of the same name \
+                     cannot be created until it is gone)"
                 );
             }
             StatusCode::NO_CONTENT.into_response()
@@ -241,7 +250,15 @@ async fn force_delete_project(
         Err(err) => return deploy_error_response(err),
     };
     if !exists && plan.is_empty() {
-        return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
+        // Nothing of a live project — but an earlier project of the name may have left data
+        // behind (that is what blocks re-creating the name): purge it.
+        let leftover = match deploy.project_name_data_leftovers(proj, 1).await {
+            Ok(l) => !l.is_empty(),
+            Err(err) => return deploy_error_response(err),
+        };
+        if !leftover {
+            return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
+        }
     }
 
     // An INCOMPLETE plan (a record this build cannot decode — a managed-database declaration whose

@@ -144,6 +144,19 @@ async fn handle_inner(state: &S3IngressState, req: S3Request, now_unix: i64) -> 
         Err(reason) => return refuse(&reason),
     };
 
+    // (h) A session issued before its project was deleted never writes into a later project of the
+    // same name: the project's revocation epoch (always checked — a cached read of one map).
+    match state.deploy.project_epochs().await {
+        Ok(epochs) => {
+            if let Some(epoch) = epochs.get(&authed.session.scope.project)
+                && !authed.session.iat.is_some_and(|i| i > *epoch)
+            {
+                return refuse("the session's project was deleted after it was issued");
+            }
+        }
+        Err(_) => return refuse("project revocation epochs unreadable"),
+    }
+
     // Opt-in revocation (async KV lookup) — fail-closed.
     if state.revocation_enabled
         && let Err(reason) =
@@ -1193,6 +1206,54 @@ mod e2e {
             headers,
             body: Body::from(body.to_vec()),
         }
+    }
+
+    /// (h): an S3 session issued before its project was deleted (the project's revocation epoch is
+    /// at or after the session's `iat`) is refused — it never writes into a later project created
+    /// under the same name — while one issued after the epoch works.
+    #[tokio::test]
+    async fn a_session_issued_before_its_project_was_deleted_is_refused() {
+        let h = harness();
+        async fn mk(h: &Harness) -> S3Request {
+            signed_request(
+                h,
+                "PUT",
+                "photos",
+                S3Target::Key("a.jpg".into()),
+                vec![S3Perm::Put],
+                S3Constraints::default(),
+                "/photos/a.jpg",
+                "",
+                b"bytes",
+                None,
+            )
+            .await
+        }
+        let kv = h.state.deploy.kv().clone();
+        kv.put(
+            boatramp_core::authz::PROJECT_EPOCHS_KEY,
+            format!(r#"{{"default":{}}}"#, NOW).into_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp = handle(&h.state, mk(&h).await, NOW).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "issued at the epoch: void"
+        );
+        kv.put(
+            boatramp_core::authz::PROJECT_EPOCHS_KEY,
+            format!(r#"{{"default":{}}}"#, NOW - 1).into_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp = handle(&h.state, mk(&h).await, NOW).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "issued after the epoch: valid"
+        );
     }
 
     #[tokio::test]

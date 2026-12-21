@@ -272,6 +272,10 @@ pub struct DeployStoreInner {
     ///
     /// [`with_kv_degraded`]: DeployStore::with_kv_degraded
     kv_degraded: Option<crate::kv::DegradedMarker>,
+    /// The node's purge of a project's data held outside the control-plane KV (blob objects,
+    /// per-site SQL files) — set once the node has built its handler backends
+    /// ([`DeployStore::set_project_data_purger`]); shared by every clone of the store.
+    data_purger: Arc<std::sync::RwLock<Option<Arc<dyn ProjectDataPurger>>>>,
 }
 
 /// Backing store for [`DeployStore::domain_cache`]: the generation the map was built
@@ -975,6 +979,7 @@ impl DeployStore {
             domain_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Healthy by default; the node boot sets the real breadcrumb via `with_kv_degraded`.
             kv_degraded: None,
+            data_purger: Arc::new(std::sync::RwLock::new(None)),
         }))
     }
 
@@ -995,7 +1000,25 @@ impl DeployStore {
             domain_cache: inner.domain_cache.clone(),
             domain_epoch: inner.domain_epoch.clone(),
             kv_degraded: marker,
+            data_purger: inner.data_purger.clone(),
         }))
+    }
+
+    /// Install the node's [`ProjectDataPurger`] (every clone of this store sees it): a project
+    /// delete then also purges the project's blob objects and per-site SQL databases, and a project
+    /// cannot be created over what an earlier project of the name left there.
+    pub fn set_project_data_purger(&self, purger: Arc<dyn ProjectDataPurger>) {
+        *self
+            .data_purger
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(purger);
+    }
+
+    fn data_purger(&self) -> Option<Arc<dyn ProjectDataPurger>> {
+        self.data_purger
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The underlying metadata store, for control-plane features that keep their own
@@ -4213,17 +4236,52 @@ impl DeployStore {
         let hash = p.id();
         let body = serde_json::to_vec(p).map_err(|e| DeployError::Serde(e.to_string()))?;
         let pointer = crate::project::pointer_key(&p.name);
-        let creating = self.kv.get(&pointer).await?.is_none();
+        let current_pointer = self.kv.get_fresh(&pointer).await?;
+        let creating = current_pointer.is_none();
         let mut incarnation_op = None;
-        if creating && p.name != crate::project::DEFAULT_PROJECT {
-            let leftovers = self.managed_sql_leftovers(&p.name).await?;
-            if !leftovers.is_empty() {
-                return Err(DeployError::Conflict(leftover_refusal(&p.name, &leftovers)));
+        if p.name != crate::project::DEFAULT_PROJECT {
+            if creating {
+                // The leftover check runs BEFORE any (re-)mint — including over a stale incarnation
+                // a non-incarnation-aware node left behind when it deleted the name.
+                let leftovers = self.managed_sql_leftovers(&p.name).await?;
+                if !leftovers.is_empty() {
+                    return Err(DeployError::Conflict(leftover_refusal(&p.name, &leftovers)));
+                }
+                // An earlier project's data plane under the name (left by a node that does not
+                // purge it on delete, or written by an in-flight request after the purge): refuse
+                // rather than hand it to the new project.
+                let data = self.project_name_data_leftovers(&p.name, 8).await?;
+                if !data.is_empty() {
+                    return Err(DeployError::Conflict(format!(
+                        "project `{}` cannot be created yet: an earlier project of the same name left \
+                         data behind ({}{}). It is not this project's — purge it with `boatramp \
+                         project rm --force {}` and create the project again.",
+                        p.name,
+                        data.join(", "),
+                        if data.len() >= 8 { ", …" } else { "" },
+                        p.name
+                    )));
+                }
+                incarnation_op = Some(incarnation_record_op(
+                    &p.name,
+                    &crate::project::mint_incarnation(),
+                    &hash,
+                )?);
+            } else {
+                // An UPDATE keeps the incarnation and re-binds it to the new record. A
+                // pre-incarnation record freezes its derived id first; a STALE incarnation (the name
+                // was re-created behind our back) is refused — the operator resolves it first.
+                let id = load_project_incarnation(self.kv.as_ref(), &p.name).await?;
+                if id == crate::project::STALE_INCARNATION {
+                    return Err(DeployError::Conflict(format!(
+                        "project `{}` has a stale incarnation (it was deleted and created again by \
+                         a node that does not track incarnations); resolve it with `boatramp db \
+                         leftovers` before updating the project",
+                        p.name
+                    )));
+                }
+                incarnation_op = Some(incarnation_record_op(&p.name, &id, &hash)?);
             }
-            incarnation_op = Some(WriteOp::Put(
-                crate::project::incarnation_key(&p.name),
-                crate::project::mint_incarnation().into_bytes(),
-            ));
         }
         // Record the currently-active version in history (most-recent first, capped),
         // so a `rollback_project` can restore it.
@@ -4232,7 +4290,7 @@ impl DeployStore {
                 Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
                 None => Vec::new(),
             };
-        if let Some(current) = self.kv.get(&pointer).await? {
+        if let Some(current) = current_pointer {
             let current = String::from_utf8_lossy(&current).into_owned();
             if current != hash {
                 history.retain(|h| h != &current);
@@ -4368,6 +4426,209 @@ impl DeployStore {
             _ if key.starts_with("manifests/") => Manifest::from_bytes(bytes).is_ok(),
             _ => true,
         }
+    }
+
+    /// Up to `limit` keys of `project`'s data plane still in the control-plane KV (see
+    /// [`project_data_plane_prefixes`]).
+    pub async fn project_data_plane_leftovers(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for prefix in project_data_plane_prefixes(project) {
+            for key in self.kv.list_from(&prefix, "", limit).await? {
+                out.push(key);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What an earlier project of the name left of its data: up to `limit` control-plane keys
+    /// ([`project_data_plane_leftovers`](Self::project_data_plane_leftovers)) plus what the node's
+    /// [`ProjectDataPurger`] reports (blob objects, per-site SQL databases).
+    pub async fn project_name_data_leftovers(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DeployError> {
+        let mut data = self.project_data_plane_leftovers(project, limit).await?;
+        if let Some(purger) = self.data_purger() {
+            data.extend(
+                purger
+                    .project_data_remains(project)
+                    .await
+                    .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)))?,
+            );
+        }
+        Ok(data)
+    }
+
+    /// Delete `project`'s whole data plane in the control-plane KV (see
+    /// [`project_data_plane_prefixes`]), plus the routing challenge index entries that name it.
+    /// Batched, so a project with millions of messages is purged in bounded writes. Returns how
+    /// many keys were deleted.
+    pub async fn purge_project_data_plane(&self, project: &str) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Err(DeployError::Conflict(
+                "the `default` project's data cannot be purged".to_string(),
+            ));
+        }
+        let mut purged = 0;
+        for prefix in project_data_plane_prefixes(project) {
+            loop {
+                let keys = self.kv.list_from(&prefix, "", 512).await?;
+                if keys.is_empty() {
+                    break;
+                }
+                purged += keys.len();
+                let ops = keys.into_iter().map(WriteOp::Delete).collect();
+                self.kv.write_batch(ops).await?;
+            }
+        }
+        // `httpchallenge/<host>/<token>` → `{project, site}`: the entries pointing at this project.
+        let mut ops = Vec::new();
+        for key in self.kv.list_prefix("httpchallenge/").await? {
+            if let Some(bytes) = self.kv.get(&key).await?
+                && DomainOwner::from_bytes(&bytes).project == project
+            {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
+        purged += ops.len();
+        if !ops.is_empty() {
+            self.kv.write_batch(ops).await?;
+        }
+        self.kv.checkpoint().await?;
+        Ok(purged)
+    }
+
+    /// Make sure the per-project revocation-epoch map ([`crate::authz::PROJECT_EPOCHS_KEY`]) exists
+    /// (empty), so the authorizer's read of it is always a cached POSITIVE (an absent key is never
+    /// negative-cached: absence means "permit"). Idempotent; called at boot.
+    pub async fn ensure_project_epochs(&self) -> Result<(), DeployError> {
+        if self
+            .kv
+            .get(crate::authz::PROJECT_EPOCHS_KEY)
+            .await?
+            .is_none()
+        {
+            let _ = self
+                .kv
+                .compare_and_swap(crate::authz::PROJECT_EPOCHS_KEY, None, b"{}".to_vec())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The per-project revocation epochs (empty when none recorded).
+    pub async fn project_epochs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, u64>, DeployError> {
+        match self.kv.get(crate::authz::PROJECT_EPOCHS_KEY).await? {
+            Some(b) => serde_json::from_slice(&b).map_err(|_| DeployError::UndecodableRecords {
+                what: "project revocation epochs".to_string(),
+                keys: vec![crate::authz::PROJECT_EPOCHS_KEY.to_string()],
+            }),
+            None => Ok(Default::default()),
+        }
+    }
+
+    /// Record that project `name` was deleted: every role grant targeting it in a token issued up
+    /// to now (+ [`crate::authz::PROJECT_EPOCH_SKEW_SECS`]) is void from here on — a later project
+    /// created under the name never inherits the earlier owner's tokens. Compare-and-swap, so a
+    /// concurrent delete of another project is never lost; an epoch only ever moves forward.
+    pub async fn record_project_deletion(&self, name: &str) -> Result<(), DeployError> {
+        let epoch = now_unix().saturating_add(crate::authz::PROJECT_EPOCH_SKEW_SECS);
+        for _ in 0..64 {
+            let current = self.kv.get_fresh(crate::authz::PROJECT_EPOCHS_KEY).await?;
+            let mut map: std::collections::BTreeMap<String, u64> = match &current {
+                Some(b) => serde_json::from_slice(b).unwrap_or_default(),
+                None => Default::default(),
+            };
+            let slot = map.entry(name.to_string()).or_insert(0);
+            *slot = (*slot).max(epoch);
+            let next = serde_json::to_vec(&map).map_err(|e| DeployError::Serde(e.to_string()))?;
+            if self
+                .kv
+                .compare_and_swap(crate::authz::PROJECT_EPOCHS_KEY, current.as_deref(), next)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(DeployError::Conflict(
+            "could not record the project's revocation epoch (contention); retry".to_string(),
+        ))
+    }
+
+    /// Every project name whose stored incarnation is STALE (see [`load_project_incarnation`]) —
+    /// a name deleted and possibly re-created by a node that does not track incarnations.
+    pub async fn stale_incarnations(&self) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for key in self
+            .kv
+            .list_prefix(crate::project::INCARNATION_PREFIX)
+            .await?
+        {
+            let Some(name) = key.strip_prefix(crate::project::INCARNATION_PREFIX) else {
+                continue;
+            };
+            if load_project_incarnation(self.kv.as_ref(), name).await?
+                == crate::project::STALE_INCARNATION
+            {
+                out.push(name.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// RESOLVE a stale incarnation (operator, `boatramp db leftovers reap projectinc/<name>`):
+    /// every live managed-database credential and ownership marker under the name is dropped —
+    /// none can be attributed to the project that holds the name now — and, when a project record
+    /// exists, a FRESH incarnation is minted bound to it (else the stale record is just removed).
+    /// The databases themselves are untouched: the next provision probes for them and refuses to
+    /// adopt what it finds, so the operator decides (drop, or keep) with `db drop database
+    /// --orphan`. Leftover records bound to the earlier incarnation are kept (reap them on their
+    /// own). Refused unless the incarnation really is stale.
+    pub async fn reset_stale_incarnation(&self, name: &str) -> Result<(), DeployError> {
+        if load_project_incarnation(self.kv.as_ref(), name).await?
+            != crate::project::STALE_INCARNATION
+        {
+            return Err(DeployError::Conflict(format!(
+                "project `{name}`'s incarnation is not stale; nothing to resolve"
+            )));
+        }
+        let mut ops = Vec::new();
+        for prefix in [
+            format!("{}{name}/", crate::managed_sql_state::CRED_PREFIX),
+            format!("{}{name}/", crate::managed_sql_state::OWNED_PREFIX),
+        ] {
+            for key in self.kv.list_prefix(&prefix).await? {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
+        match self
+            .kv
+            .get_fresh(&crate::project::pointer_key(name))
+            .await?
+        {
+            Some(hash) => ops.push(incarnation_record_op(
+                name,
+                &crate::project::mint_incarnation(),
+                &String::from_utf8_lossy(&hash),
+            )?),
+            None => ops.push(WriteOp::Delete(crate::project::incarnation_key(name))),
+        }
+        self.kv.write_batch_checkpointed(ops).await?;
+        crate::health_alert::held_records::report(
+            &format!("stale-incarnation/{name}"),
+            std::iter::empty(),
+        );
+        Ok(())
     }
 
     /// The project's current incarnation — see [`load_project_incarnation`].
@@ -4523,6 +4784,8 @@ impl DeployStore {
                 WriteOp::Delete(crate::project::incarnation_key(name)),
             ])
             .await?;
+        // The earlier project's tokens die with it (a later project of the name never inherits them).
+        self.record_project_deletion(name).await?;
         Ok(existed)
     }
 
@@ -4791,6 +5054,17 @@ impl DeployStore {
             // subtree, incl. sealed secrets + reverse-index) must be durable-past-frontier.
             self.kv.write_batch_checkpointed(ops).await?;
         }
+        // The project's data plane outside `project/<p>/` (KV, messaging, sessions, caches, …),
+        // and the node's blob objects + per-site SQL databases of it.
+        self.purge_project_data_plane(project).await?;
+        if let Some(purger) = self.data_purger() {
+            purger
+                .purge_project_data(project)
+                .await
+                .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)))?;
+        }
+        // The earlier project's tokens die with it (a later project of the name never inherits them).
+        self.record_project_deletion(project).await?;
         // Any freed hosts must stop resolving — invalidate the resolve cache.
         self.bump_domain_epoch();
         Ok(purged)
@@ -6013,14 +6287,99 @@ pub fn possible_references(bytes: &[u8]) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
+/// The control-plane KV prefixes of a project's **data plane** that live OUTSIDE `project/<p>/` and
+/// are keyed by the project NAME — so they would otherwise outlive the project and be read by a
+/// later project created under the same name: handler KV (`hkv/`), the response cache (`hcache/`),
+/// persisted sessions (`session/`), run state (`runstate/`), every messaging family keyed by a
+/// `<p>/…` topic (messages, payloads, dead letters, consumer-group offsets, policies, pauses,
+/// ready marks, logs), async-deploy status (`functions/<p>/`), and the GraphQL registry and
+/// persisted-query safelist. Each ends in `<p>/` so a sibling name (`acme2`) is never matched.
+/// (Blob objects and per-site SQL files live in other stores: see [`ProjectDataPurger`].)
+#[must_use]
+pub fn project_data_plane_prefixes(project: &str) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "hkv",
+        "hcache",
+        "session",
+        "runstate",
+        "functions",
+        "graphql",
+        "hapq",
+        "mq",
+        "mqp",
+        "mqdead",
+        "mqpause",
+        "mqpolicy",
+        "mqready",
+        "mqglog",
+        "mqgp",
+        "mqgstate",
+        "mqlogmax",
+        "mqgd",
+    ]
+    .iter()
+    .map(|f| format!("{f}/{project}/"))
+    .collect();
+    // An operator's acknowledgements of this project's undecodable records are about records that
+    // are now gone.
+    out.push(format!("{ACK_UNDECODABLE_PREFIX}project/{project}/"));
+    out
+}
+
+/// The node's purge of a project's data held OUTSIDE the control-plane KV — blob objects
+/// (`hblob/<p>/…`, in the project's blob backend) and per-site SQL databases (the libsql files) —
+/// run when the project is deleted, and consulted before a project is created under a name, so a
+/// later project of the same name never inherits them.
+#[async_trait::async_trait]
+pub trait ProjectDataPurger: Send + Sync {
+    /// Delete every object / database of `project`. Returns how many were removed.
+    async fn purge_project_data(&self, project: &str) -> Result<usize, String>;
+    /// Whether anything of `project` remains (a sample of what, for an operator message).
+    async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String>;
+}
+
+/// The stored incarnation of a project: the random id, bound to the exact project RECORD it was
+/// minted for (its content hash, which covers the name and creation time). A node that does not
+/// track incarnations (0.77 and earlier) can delete the name — leaving this record behind — and
+/// create a different project under it; the binding is what tells the two apart.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncarnationRecord {
+    /// Format version (1).
+    pub v: u32,
+    /// The incarnation id.
+    pub id: String,
+    /// The content hash of the project record (`projectver/<hash>`) the id is bound to.
+    pub record: String,
+}
+
+/// The write that binds incarnation `id` to project `name`'s record `record_hash`.
+fn incarnation_record_op(name: &str, id: &str, record_hash: &str) -> Result<WriteOp, DeployError> {
+    let rec = IncarnationRecord {
+        v: 1,
+        id: id.to_string(),
+        record: record_hash.to_string(),
+    };
+    Ok(WriteOp::Put(
+        crate::project::incarnation_key(name),
+        serde_json::to_vec(&rec).map_err(|e| DeployError::Serde(e.to_string()))?,
+    ))
+}
+
 /// A project's current **incarnation** (see [`crate::project::INCARNATION_PREFIX`]):
 /// - the reserved `default` project → [`DEFAULT_INCARNATION`](crate::project::DEFAULT_INCARNATION);
-/// - a project created by this version → the random id minted at creation;
+/// - a project created by this version → the random id minted at creation, ONLY while its stored
+///   binding names the live project record;
+/// - a stored incarnation bound to a DIFFERENT record than the live one, or with no live record
+///   (the name was deleted — and maybe re-created — by a node that does not track incarnations) →
+///   [`STALE_INCARNATION`](crate::project::STALE_INCARNATION), never the old id; it raises the
+///   `undecodable_records` / held-records alert and refuses every managed-database path;
 /// - a project created by 0.77 or earlier → [`legacy_incarnation`](crate::project::legacy_incarnation)
-///   of its record's creation time;
-/// - no project record → [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION).
+///   of its record's creation time and hash;
+/// - no record and no stored incarnation → [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION).
 ///
-/// A free function over the KV so node code that holds only the store handle can resolve it.
+/// Every read is FRESH ([`KvStore::get_fresh`](crate::kv::KvStore::get_fresh)): an ownership
+/// decision is never made on a cached or lagging view of the binding.
 pub async fn load_project_incarnation(
     kv: &dyn crate::kv::KvStore,
     name: &str,
@@ -6028,18 +6387,37 @@ pub async fn load_project_incarnation(
     if name == crate::project::DEFAULT_PROJECT {
         return Ok(crate::project::DEFAULT_INCARNATION.to_string());
     }
-    if let Some(bytes) = kv.get(&crate::project::incarnation_key(name)).await? {
-        let id = String::from_utf8(bytes).map_err(|_| DeployError::UndecodableRecords {
-            what: "project incarnation".to_string(),
-            keys: vec![crate::project::incarnation_key(name)],
-        })?;
-        return Ok(id);
+    let inc_key = crate::project::incarnation_key(name);
+    let stored = kv.get_fresh(&inc_key).await?;
+    let pointer = kv
+        .get_fresh(&crate::project::pointer_key(name))
+        .await?
+        .map(|h| String::from_utf8_lossy(&h).into_owned());
+    let stale_source = format!("stale-incarnation/{name}");
+    if let Some(bytes) = stored {
+        let rec: IncarnationRecord =
+            serde_json::from_slice(&bytes).map_err(|_| DeployError::UndecodableRecords {
+                what: "project incarnation".to_string(),
+                keys: vec![inc_key.clone()],
+            })?;
+        if pointer.as_deref() == Some(rec.record.as_str()) && rec.v == 1 {
+            crate::health_alert::held_records::report(&stale_source, std::iter::empty());
+            return Ok(rec.id);
+        }
+        tracing::error!(
+            project = name,
+            "project incarnation is STALE: it was minted for a different project record (the \
+             name was deleted and re-created by a node that does not track incarnations) — \
+             managed databases are refused for this project until `boatramp db leftovers` \
+             resolves it"
+        );
+        crate::health_alert::held_records::report(&stale_source, std::iter::once(inc_key));
+        return Ok(crate::project::STALE_INCARNATION.to_string());
     }
-    let Some(hash) = kv.get(&crate::project::pointer_key(name)).await? else {
+    let Some(hash) = pointer else {
         return Ok(crate::project::IMPLICIT_INCARNATION.to_string());
     };
-    let hash = String::from_utf8_lossy(&hash).into_owned();
-    let Some(body) = kv.get(&crate::project::spec_key(&hash)).await? else {
+    let Some(body) = kv.get_fresh(&crate::project::spec_key(&hash)).await? else {
         return Ok(crate::project::IMPLICIT_INCARNATION.to_string());
     };
     let record: crate::project::Project =
@@ -6047,7 +6425,7 @@ pub async fn load_project_incarnation(
             what: "project".to_string(),
             keys: vec![crate::project::spec_key(&hash)],
         })?;
-    Ok(crate::project::legacy_incarnation(record.created_at))
+    Ok(crate::project::legacy_incarnation(record.created_at, &hash))
 }
 
 /// The refusal for creating a project whose name still has managed-database state left by an
@@ -7278,6 +7656,139 @@ mod tests {
         assert!(possible_references(b"\xff not json").is_none());
     }
 
+    /// MEDIUM-1 (round 4): the 0.77-writer sequence. A node that does not track incarnations
+    /// deletes a project created on 0.78 (keeping `projectinc/`, an unknown key to it) and a
+    /// DIFFERENT owner re-creates the name on it. The stored incarnation is bound to the record it
+    /// was minted for, so it reads STALE (never the old id), alerts, refuses a 0.78 update, and is
+    /// resolved only by the operator — after which the name has a FRESH incarnation and no live
+    /// credential state.
+    #[tokio::test]
+    async fn a_name_recreated_by_a_non_incarnation_node_reads_stale() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        store.put_project(&project_named("x", 10)).await.unwrap();
+        let first = store.project_incarnation("x").await.unwrap();
+        kv.put("managed-sql-cred/x/pg/t", b"old".to_vec())
+            .await
+            .unwrap();
+        kv.put("managed-sql-owned/x/pg/t", b"marker".to_vec())
+            .await
+            .unwrap();
+
+        // 0.77 delete: pointer + history only.
+        kv.delete(&crate::project::pointer_key("x")).await.unwrap();
+        kv.delete(&crate::project::history_key("x")).await.unwrap();
+        assert_eq!(store.project_incarnation("x").await.unwrap(), "stale");
+        // 0.77 re-create by another owner (no leftover check, no incarnation write).
+        let other = project_named("x", 20);
+        let hash = other.id();
+        kv.put(
+            &crate::project::spec_key(&hash),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(&crate::project::pointer_key("x"), hash.into_bytes())
+            .await
+            .unwrap();
+        let now = store.project_incarnation("x").await.unwrap();
+        assert_eq!(now, "stale", "never the old id ({first})");
+        assert!(
+            crate::health_alert::held_records::snapshot()
+                .get("stale-incarnation/x")
+                .is_some_and(|k| k.contains("projectinc/x")),
+            "a stale incarnation raises the held-records alert"
+        );
+        assert_eq!(
+            store.stale_incarnations().await.unwrap(),
+            vec!["x".to_string()]
+        );
+        // A 0.78 update is refused until it is resolved.
+        assert!(matches!(
+            store.put_project(&project_named("x", 20)).await,
+            Err(DeployError::Conflict(_))
+        ));
+
+        // Operator resolution: live credential state under the name dropped, fresh id bound to
+        // the live record.
+        store.reset_stale_incarnation("x").await.unwrap();
+        let fresh = store.project_incarnation("x").await.unwrap();
+        assert!(
+            fresh != first && fresh != "stale" && fresh.len() == 32,
+            "{fresh}"
+        );
+        assert!(
+            kv.list_prefix("managed-sql-cred/x/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("managed-sql-owned/x/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!crate::health_alert::held_records::snapshot().contains_key("stale-incarnation/x"));
+        assert!(
+            store.reset_stale_incarnation("x").await.is_err(),
+            "not stale any more"
+        );
+        store.put_project(&project_named("x", 20)).await.unwrap();
+        assert_eq!(
+            store.project_incarnation("x").await.unwrap(),
+            fresh,
+            "kept on update"
+        );
+
+        // A 0.77 delete WITHOUT a re-create, then a 0.78 create: the leftover check runs first,
+        // then the stale record is replaced by a fresh mint.
+        store.put_project(&project_named("y", 1)).await.unwrap();
+        let y1 = store.project_incarnation("y").await.unwrap();
+        kv.delete(&crate::project::pointer_key("y")).await.unwrap();
+        kv.put("managed-sql-cred/y/pg/t", b"old".to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.put_project(&project_named("y", 2)).await,
+            Err(DeployError::Conflict(_))
+        ));
+        kv.delete("managed-sql-cred/y/pg/t").await.unwrap();
+        store.put_project(&project_named("y", 2)).await.unwrap();
+        let y2 = store.project_incarnation("y").await.unwrap();
+        assert!(y2 != y1 && y2 != "stale", "{y2}");
+    }
+
+    /// LOW-3 (round 4): a FRESH read bypasses the read cache — an ownership decision never acts on
+    /// a value another writer has since changed behind the cache.
+    #[tokio::test]
+    async fn get_fresh_reads_through_the_cache() {
+        use crate::kv::{CachedKv, KvStore, MemoryKv};
+        let backing: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let cached = CachedKv::new(backing.clone(), 16);
+        backing.put("k", b"v1".to_vec()).await.unwrap();
+        assert_eq!(cached.get("k").await.unwrap().as_deref(), Some(&b"v1"[..]));
+        // Another writer (bypassing this cache) changes it.
+        backing.put("k", b"v2".to_vec()).await.unwrap();
+        assert_eq!(
+            cached.get("k").await.unwrap().as_deref(),
+            Some(&b"v1"[..]),
+            "cached"
+        );
+        assert_eq!(
+            cached.get_fresh("k").await.unwrap().as_deref(),
+            Some(&b"v2"[..])
+        );
+        backing.delete("k").await.unwrap();
+        assert_eq!(cached.get_fresh("k").await.unwrap(), None);
+        assert_eq!(
+            cached.get("k").await.unwrap(),
+            None,
+            "the cache was refreshed too"
+        );
+    }
+
     #[tokio::test]
     async fn every_project_creation_gets_a_fresh_incarnation() {
         use crate::kv::{KvStore, MemoryKv};
@@ -7301,6 +7812,10 @@ mod tests {
         assert_eq!(store.project_incarnation("acme").await.unwrap(), first);
 
         assert!(store.delete_project("acme").await.unwrap());
+        assert!(
+            store.project_epochs().await.unwrap().contains_key("acme"),
+            "(h) a delete records the project's token revocation epoch"
+        );
         assert_eq!(store.project_incarnation("acme").await.unwrap(), "implicit");
         store.put_project(&project_named("acme", 20)).await.unwrap();
         let second = store.project_incarnation("acme").await.unwrap();
@@ -7312,7 +7827,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.project_incarnation("acme").await.unwrap(),
-            "legacy-20"
+            crate::project::legacy_incarnation(20, &project_named("acme", 20).id())
         );
     }
 
@@ -7365,6 +7880,10 @@ mod tests {
             kv.put(key, b"v".to_vec()).await.unwrap();
         }
         store.purge_project("acme").await.unwrap();
+        assert!(
+            store.project_epochs().await.unwrap().contains_key("acme"),
+            "(h) a purge records the project's token revocation epoch"
+        );
         assert!(
             kv.list_prefix("managed-sql-cred/acme/")
                 .await

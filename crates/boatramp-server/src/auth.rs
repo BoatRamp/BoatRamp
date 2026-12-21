@@ -645,6 +645,14 @@ impl Auth {
         // project) so a site name minted before the project re-keying still authorizes
         // its now project-qualified route.
         let roles = policy.normalize_grants(&verified.roles);
+        // (h) Per-project revocation epochs: a grant on a project issued before that project was
+        // deleted is void — a later project created under the same name never inherits the
+        // earlier owner's tokens. Read through the SAME fenced, fail-closed store as the policy.
+        let epochs = match inner.project_epochs(is_write).await {
+            Ok(e) => e,
+            Err(_) => return Err(Reject::shed()),
+        };
+        let roles = authz::drop_revoked_project_grants(&roles, verified.iat, &epochs);
         if !compiled.authorize(&roles, &required) {
             return Err(Reject::forbidden(
                 overlay_deny_body(path).unwrap_or("token not authorized for this resource\n"),
@@ -891,6 +899,29 @@ impl AuthInner {
     /// unchanged; only the compile is cached. A policy write changes the stored bytes,
     /// misses the cache, and recompiles — so a stale authz decision is never served
     /// after a policy update.
+    /// The per-project revocation epochs ([`authz::PROJECT_EPOCHS_KEY`]), through the same fenced
+    /// store as the policy. An unreadable store fails CLOSED in shared mode (MF-4); a record that
+    /// does not decode fails closed everywhere (it may name a deleted project).
+    async fn project_epochs(
+        &self,
+        is_write: bool,
+    ) -> Result<std::collections::BTreeMap<String, u64>, KvError> {
+        let (store, _) = self.authz_read_store(is_write);
+        match store.get(authz::PROJECT_EPOCHS_KEY).await {
+            Ok(Some(b)) => serde_json::from_slice(&b).map_err(|e| {
+                KvError::Backend(format!("project revocation epochs do not decode: {e}"))
+            }),
+            Ok(None) => Ok(Default::default()),
+            Err(err) => {
+                if self.fail_closed() && !authz_fail_open_reverted() {
+                    return Err(err);
+                }
+                tracing::warn!(%err, "could not read the project revocation epochs");
+                Ok(Default::default())
+            }
+        }
+    }
+
     async fn policy(
         &self,
         is_write: bool,
@@ -1440,6 +1471,78 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// (h) A project-scoped grant dies with the project: after project `acme` is deleted (its
+    /// revocation epoch recorded), a token issued BEFORE the delete no longer authorizes anything
+    /// on `acme` — so a later project created under the name never inherits the earlier owner's
+    /// tokens — while a global grant in the same token, a grant on another project, and a token
+    /// issued after the epoch are unaffected.
+    #[tokio::test]
+    async fn a_deleted_projects_grants_die_with_it() {
+        let root = holder();
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let auth = Auth::with_key(root.public_key(), kv.clone());
+        let deploy = boatramp_core::deploy::DeployStore::new(
+            Arc::new(crate::tests::MemStorage::default()),
+            kv.clone(),
+        );
+        deploy.ensure_project_epochs().await.unwrap();
+        let claims = |roles: Vec<GrantedRole>, now: u64| Claims {
+            roles,
+            kind: "role".into(),
+            ttl_secs: Some(100_000),
+            now_unix: now,
+        };
+        let acme_admin = GrantedRole::scoped("project_admin", "acme");
+        let globex_admin = GrantedRole::scoped("project_admin", "globex");
+        let now = now_unix();
+        let old = cose::mint(
+            &claims(vec![acme_admin.clone(), globex_admin.clone()], now),
+            &root,
+        )
+        .await
+        .unwrap();
+        let ok = |t: String, path: &'static str| {
+            let auth = auth.clone();
+            async move {
+                auth.authorize_with_query(&t, "GET", path, None, None, None, None)
+                    .await
+                    .is_ok()
+            }
+        };
+        assert!(
+            ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "before the delete"
+        );
+        let only_globex = cose::mint(&claims(vec![globex_admin.clone()], now), &root)
+            .await
+            .unwrap();
+        assert!(
+            !ok(only_globex, "/api/projects/acme/compute/status").await,
+            "precondition: a grant on another project does not reach acme"
+        );
+
+        deploy.record_project_deletion("acme").await.unwrap();
+        assert!(
+            !ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "a grant issued before the delete is void for the name"
+        );
+        assert!(
+            ok(old.clone(), "/api/projects/globex/compute/status").await,
+            "another project's grant is unaffected"
+        );
+        // A token issued after the epoch (the new owner's) works.
+        let later = cose::mint(
+            &claims(
+                vec![acme_admin],
+                now + boatramp_core::authz::PROJECT_EPOCH_SKEW_SECS + 5,
+            ),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(ok(later, "/api/projects/acme/compute/status").await);
     }
 
     // ---- Stage 5: mutual-RPK / channel-bound tokens ---------------------------------

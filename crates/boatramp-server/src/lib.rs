@@ -53,6 +53,7 @@ mod blob_ref;
 pub mod blob_shim;
 pub mod kv_shim;
 pub mod messaging_shim;
+mod shim_token;
 pub mod sql_shim;
 #[cfg(feature = "oidc")]
 pub(crate) use admin_api::auth_exchange;

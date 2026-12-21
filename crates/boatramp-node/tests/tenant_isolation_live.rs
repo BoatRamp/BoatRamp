@@ -354,6 +354,10 @@ async fn run_assertions(
     // --- Provision two tenants through the SHIPPED provisioning path. `site` is unused
     // under Project scope; pass a stable placeholder. Idempotent + fails closed.
     let binding = shared_project_binding();
+    // Managed databases are only provisioned for a CREATED project: record each tenant first.
+    for name in ["acme", "globex", "ghost"] {
+        create_project(deploy, name).await?;
+    }
     provision_tenant(deploy, kv, envelope, &binding, "acme", "-")
         .await
         .map_err(|e| format!("provision tenant acme: {e}"))?;
@@ -498,8 +502,10 @@ async fn create_project(deploy: &DeployStore, name: &str) -> Result<String, Stri
         .map_err(|e| e.to_string())
 }
 
-/// Re-create `name` the way an OLDER node (no leftover check) would during a rolling upgrade:
-/// write the record + a fresh incarnation directly. The provisioning guard must hold even then.
+/// Re-create `name` the way a 0.77 node (no leftover check, no incarnation tracking) would during
+/// a rolling upgrade: write ONLY the project record (`projectver/<hash>`) and its pointer
+/// (`projectmeta/<name>`) — a 0.77 node writes NO `projectinc/` key. The provisioning guard must
+/// hold even then. Returns the record's content hash.
 async fn force_recreate(kv: &Arc<dyn KvStore>, name: &str) -> Result<String, String> {
     let record = boatramp_core::project::Project {
         version: 1,
@@ -510,21 +516,19 @@ async fn force_recreate(kv: &Arc<dyn KvStore>, name: &str) -> Result<String, Str
         secrets_ref: None,
     };
     let hash = record.id();
-    let inc = boatramp_core::project::mint_incarnation();
     for (k, v) in [
         (
             boatramp_core::project::spec_key(&hash),
             serde_json::to_vec(&record).unwrap(),
         ),
-        (boatramp_core::project::pointer_key(name), hash.into_bytes()),
         (
-            boatramp_core::project::incarnation_key(name),
-            inc.clone().into_bytes(),
+            boatramp_core::project::pointer_key(name),
+            hash.clone().into_bytes(),
         ),
     ] {
         kv.put(&k, v).await.map_err(|e| e.to_string())?;
     }
-    Ok(inc)
+    Ok(hash)
 }
 
 /// What a sibling container's `{{sql.dsn}}` gets for project `project`'s binding `app`: the
@@ -787,6 +791,110 @@ async fn incarnation_sequences(
         }
     }
     eprintln!("(C) planted credential (with/without marker): dropped on import, refused live  OK");
+
+    // ---- (D) a 0.77-writer delete + re-create ⇒ STALE. A 0.77 node deletes only the record
+    // pointer + history (it knows nothing of `projectinc/`, credentials or markers), and a
+    // different owner then re-creates the name on a 0.77 node (a different record). The
+    // incarnation left behind is bound to the EARLIER record, so it must read STALE and refuse
+    // every managed-database path — never hand the new owner the earlier project's database. ----
+    let _ = create_project(deploy, "lazarus").await?;
+    provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-")
+        .await
+        .map_err(|e| format!("provision lazarus: {e}"))?;
+    let lazarus = tenant_names_for(&binding, "lazarus");
+    let lazarus_old_pw = tenant_password(creds, COMPUTE, "lazarus").await;
+    // The 0.77 DELETE: only the pointer + history go; `projectinc/`, creds and markers stay.
+    for k in [
+        boatramp_core::project::pointer_key("lazarus"),
+        boatramp_core::project::history_key("lazarus"),
+    ] {
+        kv.delete(&k).await.map_err(|e| e.to_string())?;
+    }
+    // The 0.77 re-create by a different owner (a different record ⇒ a different hash).
+    force_recreate(kv, "lazarus").await?;
+    let inc = deploy
+        .project_incarnation("lazarus")
+        .await
+        .map_err(|e| e.to_string())?;
+    if inc != boatramp_core::project::STALE_INCARNATION {
+        return Err(format!(
+            "a name re-created by a 0.77 node must read a STALE incarnation, got {inc:?}"
+        ));
+    }
+    if let Some(dsn) = container_dsn(deploy, kv, envelope, &binding, "lazarus").await {
+        return Err(format!(
+            "a stale-incarnation `lazarus` must get no DSN over the earlier project's roles: {dsn}"
+        ));
+    }
+    match provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-").await {
+        Err(e) if e.contains("STALE") => {}
+        other => {
+            return Err(format!(
+                "provisioning a stale-incarnation `lazarus` must be refused as STALE: {other:?}"
+            ));
+        }
+    }
+    let lazarus_still_old = || {
+        let conn = format!(
+            "postgresql://{}:{}@{}:{}/{}",
+            lazarus.role, lazarus_old_pw, host, port, lazarus.database
+        );
+        psql(&conn, "select 1")
+    };
+    let (ok, out) = lazarus_still_old();
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "the stale refusal must leave the earlier project's roles untouched: {out:?}"
+        ));
+    }
+    let stale_key = boatramp_core::project::incarnation_key("lazarus");
+    let listed = leftover_ops.list().await?;
+    if !listed
+        .iter()
+        .any(|l| l.key == stale_key && l.kind == "stale-incarnation")
+    {
+        return Err(format!(
+            "`db leftovers ls` must list {stale_key} as a stale-incarnation: {listed:?}"
+        ));
+    }
+    leftover_ops
+        .reap(&stale_key)
+        .await
+        .map_err(|e| format!("reap {stale_key}: {e}"))?;
+    let fresh = deploy
+        .project_incarnation("lazarus")
+        .await
+        .map_err(|e| e.to_string())?;
+    if fresh.len() != 32
+        || !fresh.chars().all(|c| c.is_ascii_hexdigit())
+        || fresh == boatramp_core::project::STALE_INCARNATION
+    {
+        return Err(format!(
+            "resolving the stale incarnation must bind a fresh 32-hex id, got {fresh:?}"
+        ));
+    }
+    // Resolved WITHOUT adoption: the earlier project's database + roles still exist, so the
+    // (now fresh) incarnation is still refused them.
+    match provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-").await {
+        Err(e) if e.contains("refusing to provision") => {}
+        other => {
+            return Err(format!(
+                "after resolving, `lazarus` must still be refused the earlier roles: {other:?}"
+            ));
+        }
+    }
+    let (ok, out) = lazarus_still_old();
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "resolving the stale incarnation must not touch the earlier roles: {out:?}"
+        ));
+    }
+    eprintln!(
+        "(D) 0.77-writer delete + re-create: STALE, refused, listed, reaped, not adopted  OK"
+    );
+    println!(
+        "STALE INCARNATION OK: a name re-created by a 0.77 node is refused and resolved without adoption"
+    );
     println!(
         "INCARNATION GUARD OK: soft-delete re-create, DSN mint and planted credential all refused"
     );

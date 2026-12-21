@@ -81,6 +81,25 @@ fn conn(user: &str, password: &str, host: &str, port: u16, db: &str) -> PgConnec
     }
 }
 
+/// Create each named project's record on `deploy` — managed databases are only provisioned (and a
+/// clone only self-provisions its target) for a CREATED project, so every non-default tenant a gate
+/// provisions or imports into is created first, exactly as `boatramp project create` would.
+async fn create_projects<S: AsRef<str>>(deploy: &boatramp_core::deploy::DeployStore, names: &[S]) {
+    for name in names {
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: name.as_ref().to_string(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("create project {}: {e}", name.as_ref()));
+    }
+}
+
 /// Run `psql -v ON_ERROR_STOP=1 -tA -f -` (SQL fed on stdin) in an ephemeral container,
 /// returning `(exit_code, output_trimmed)`. Wrapped in `sh -c '… 2>&1'` so a failed
 /// statement's stderr merges into the sink — like `mysql_run`, because `run_ephemeral`
@@ -2648,6 +2667,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     }
 
     // === Provision the SOURCE + the pre-existing sibling tenant through the SHIPPED path. ===
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -3112,6 +3132,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&a_src, &a_fresh]).await;
     provision_tenant(&deploy, &kv, &envelope, &a_binding, &a_src, "")
         .await
         .expect("provision ARM-A (non-owner) source tenant");
@@ -3281,6 +3302,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
     }
     // Owner posture ⇒ provisioning installs the FORCE trigger (the retroactive sweep + zero-assert run
     // on the empty db — a no-op there).
+    create_projects(&deploy, &[&b_src, &b_fresh]).await;
     provision_tenant(&deploy, &kv, &envelope, &b_binding, &b_src, "")
         .await
         .expect("provision ARM-B (owner) source tenant");
@@ -3735,6 +3757,7 @@ async fn project_sync_idempotency_orphan_recovery_live() {
     }
 
     // === Provision the three static-binding tenants (shared keyspace: ≥2 tenants). ===
+    create_projects(&deploy, &[&src, &dest, &sibling, &decl]).await;
     for p in [&src, &dest, &sibling] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -4277,6 +4300,7 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
     }
 
     // === Provision the three tenants (shared keyspace: ≥2 tenants, each a SEPARATE physical db). ===
+    create_projects(&deploy, &[&src, &dest, &sibling]).await;
     for p in [&src, &dest, &sibling] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -4493,6 +4517,7 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
         connect_timeout_secs: Some(10),
         ..Default::default()
     };
+    create_projects(&deploy, &[&orphanp]).await;
     provision_tenant(&deploy, &kv, &envelope, &orphan_binding, &orphanp, "")
         .await
         .expect("provision the (to-be-orphaned) tenant");
@@ -4787,6 +4812,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src, &orphan]).await;
     for p in [&src, &orphan] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -5024,6 +5050,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&shar]).await;
     provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
         .await
         .unwrap_or_else(|e| panic!("provision B1: {e}"));
@@ -5212,6 +5239,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&shar_c]).await;
     provision_tenant(&deploy, &kv, &envelope, &c1, &shar_c, "")
         .await
         .unwrap_or_else(|e| panic!("provision C1 (orphan): {e}"));
@@ -5539,6 +5567,7 @@ async fn project_sync_colliding_orphan_reconcile_roles_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src, &dest]).await;
     for p in [&src, &dest] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -5766,6 +5795,7 @@ async fn project_sync_colliding_orphan_reconcile_roles_live() {
         .await;
     }
     // Provision the two bindings on `shar` (shared roles own both dbs) + the source's B1.
+    create_projects(&deploy, &[&shar, &shar_src]).await;
     provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
         .await
         .unwrap_or_else(|e| panic!("provision B1: {e}"));
@@ -6267,6 +6297,7 @@ async fn project_sync_self_heal_tangle_live() {
         let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
         let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6449,6 +6480,7 @@ async fn project_sync_self_heal_tangle_live() {
         let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
         let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6558,6 +6590,7 @@ async fn project_sync_self_heal_tangle_live() {
         let owner_role = tenant_owner_role_name(COMPUTE, &ident);
         let login_role = tenant_role_name(COMPUTE, &ident);
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6675,6 +6708,7 @@ async fn project_sync_self_heal_tangle_live() {
         );
         let d1_src_db = tenant_db_name(DB1, &sanitize_ident(&shar_src));
 
+        create_projects(&deploy, &[&shar, &shar_src]).await;
         provision_tenant(&deploy, &kv, &envelope, &d1, &shar, "")
             .await
             .unwrap_or_else(|e| panic!("provision D1: {e}"));
@@ -6916,6 +6950,7 @@ async fn project_sync_self_heal_restore_failure_recoverable_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision dest: {e}"));
@@ -7222,6 +7257,7 @@ async fn project_sync_self_heal_absent_primary_recoverable_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -7484,6 +7520,7 @@ async fn project_sync_self_heal_drop_soft_deleted_keeps_orphan_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -7707,6 +7744,7 @@ async fn project_sync_startup_sweep_preserves_populated_old_live() {
         .expect("seed replica");
 
     let proj = format!("shswp-hhhhhhhhhhhhhhhhhhhh-{s}");
+    create_projects(&deploy, &[&proj]).await;
     let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
     let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
     let dest_db = tenant_db_name(BASE, &sanitize_ident(&proj));
@@ -7985,6 +8023,7 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
                 )
                 .await;
             }
+            create_projects(&deploy, &[&dest]).await;
             provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
                 .await
                 .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
@@ -8353,6 +8392,7 @@ async fn project_sync_self_heal_tombstone_configured_grace_live() {
                     )
                     .await;
                 }
+                create_projects(&deploy, &[&dest]).await;
                 provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
                     .await
                     .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
@@ -8576,6 +8616,7 @@ async fn project_sync_self_heal_recover_occupied_clear_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -8797,6 +8838,7 @@ async fn project_sync_boot_preserved_old_tracked_next_sync_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -9120,6 +9162,7 @@ async fn project_sync_tenancy_mismatch_fail_closed_live() {
 
     // Provision the TARGET Shared tenant + seed a POPULATED occupant (the data a mismatch must NOT
     // clobber).
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared tenant");
@@ -9415,6 +9458,7 @@ async fn project_sync_delta_tenancy_mismatch_fail_closed_live() {
     assert_eq!(c, 0, "seed src dedicated: {o}");
 
     // Provision the TARGET Shared tenant + seed a POPULATED occupant (what a mismatch must NOT clobber).
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared tenant");
@@ -9741,6 +9785,7 @@ async fn project_sync_mysql_delta_tenancy_mismatch_refused_live() {
     assert_eq!(c, 0, "seed src mysql: {o}");
 
     // Provision the TARGET Shared mysql tenant + seed a POPULATED occupant.
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared mysql tenant");
@@ -10018,6 +10063,7 @@ async fn project_export_mysql_routines_triggers_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src_project, &fresh_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -10420,6 +10466,7 @@ async fn project_export_mysql_view_name_injection_refused_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -14552,6 +14599,7 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
 
     // === Provision + seed the SOURCE and the OTHER (pre-existing sibling) tenant through the
     // SHIPPED path — exactly as a normal first managed-sql access would. ===
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");

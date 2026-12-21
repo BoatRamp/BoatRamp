@@ -496,6 +496,7 @@ mod tests {
     /// `FakeShim`.
     fn resolver() -> (Arc<FakeShim>, ManagedDbDsnResolver) {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let shim = Arc::new(FakeShim::default());
@@ -516,6 +517,7 @@ mod tests {
     #[tokio::test]
     async fn the_dsn_path_provisions_first_and_never_adopts_a_foreign_credential() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         for name in ["fresh", "reborn"] {
@@ -600,6 +602,7 @@ mod tests {
     /// envelope so a test can seal a dynamic credential the resolver then reads back.
     fn shared_resolver() -> (ManagedDbDsnResolver, Arc<dyn KvStore>, Arc<dyn KeyEnvelope>) {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let shim = Arc::new(FakeShim::default());

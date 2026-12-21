@@ -976,6 +976,7 @@ pub fn ron_from_str<T: serde::de::DeserializeOwned>(
     options: &ron::Options,
     text: &str,
 ) -> Result<T, ron::error::SpannedError> {
+    // RON-ENTRY: the scoped entry point itself.
     decoding_ron(|| options.from_str(text))
 }
 

@@ -1202,6 +1202,7 @@ mod tests {
         std::sync::Arc<dyn KvStore>,
     ) {
         let kv: std::sync::Arc<dyn KvStore> = std::sync::Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(std::sync::Arc::new(NullStorage), kv.clone());
         let cap = NodeManagedDbDeclare::new(
             static_dbs,

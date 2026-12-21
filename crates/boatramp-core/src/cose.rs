@@ -2123,6 +2123,10 @@ pub struct S3Session {
     pub cti: String,
     /// The (mandatory) expiry, Unix seconds.
     pub exp: u64,
+    /// The issue time (`iat`, Unix seconds) — compared with the project's revocation epoch
+    /// ([`crate::authz::PROJECT_EPOCHS_KEY`]): a session issued before its project was deleted
+    /// never writes into a later project of the same name.
+    pub iat: Option<u64>,
 }
 
 /// Mint an S3-ingress **session token** ([`KIND_S3_SESSION`]): a `COSE_Sign1` CWT carrying the full
@@ -2188,7 +2192,13 @@ pub fn verify_s3_session(
     }
     let scope =
         scope.ok_or_else(|| TokenError::Claims("s3-session scope is missing/malformed".into()))?;
-    Ok(S3Session { scope, cti, exp })
+    let iat = claims_iat(&claims);
+    Ok(S3Session {
+        scope,
+        cti,
+        exp,
+        iat,
+    })
 }
 
 // ---- run-scoped capability token (PLAN-run-streaming P2) -------------------------------------
@@ -2437,6 +2447,10 @@ pub struct VerifiedChain {
     /// non-holder-bound token. A per-request PoP proof must verify against *this*
     /// key (not the root's), so channel/replay binding follows delegation.
     pub leaf_cnf: Option<String>,
+    /// The ROOT token's issue time (`iat`, Unix seconds) — what a per-project revocation epoch
+    /// is compared with (a grant on a project issued before the project was deleted dies with
+    /// it). `None` for a token without one (never minted by this codebase).
+    pub iat: Option<u64>,
 }
 
 impl VerifiedChain {
@@ -2479,6 +2493,7 @@ fn project_chain(
     if root.kind != KIND_ROLE {
         return Err(TokenError::Claims("not a role token".into()));
     }
+    let iat = claims_iat(&chain.root_claims);
     Ok(VerifiedChain {
         roles: root.roles,
         kind: root.kind,
@@ -2486,7 +2501,17 @@ fn project_chain(
         exp: chain.exp,
         caveats: chain.caveats,
         leaf_cnf: chain.leaf_cnf,
+        iat,
     })
+}
+
+/// A verified claim set's issue time (`iat`), Unix seconds.
+fn claims_iat(claims: &ClaimsSet) -> Option<u64> {
+    match claims.issued_at {
+        Some(coset::cwt::Timestamp::WholeSeconds(t)) => u64::try_from(t).ok(),
+        Some(coset::cwt::Timestamp::FractionalSeconds(t)) if t >= 0.0 => Some(t as u64),
+        _ => None,
+    }
 }
 
 /// Append a **restrict-only** delegation block to a credential, signed by the

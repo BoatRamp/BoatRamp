@@ -269,7 +269,11 @@ pub async fn delete(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String>
 /// incarnation no project ever has, so nobody can recover it and only the reaper (or an operator)
 /// drops it. The credentials it kept are moved into the record. Idempotent; returns how many
 /// were migrated.
-pub async fn migrate_legacy(kv: &Arc<dyn KvStore>, project: Option<&str>) -> Result<usize, String> {
+pub async fn migrate_legacy(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn boatramp_core::envelope::KeyEnvelope>,
+    project: Option<&str>,
+) -> Result<usize, String> {
     let prefix = match project {
         Some(p) => format!("{LEGACY_TOMBSTONE_PREFIX}{p}/"),
         None => LEGACY_TOMBSTONE_PREFIX.to_string(),
@@ -284,7 +288,7 @@ pub async fn migrate_legacy(kv: &Arc<dyn KvStore>, project: Option<&str>) -> Res
             // Left in place (and surfaced by `list_all`); never guessed at.
             continue;
         };
-        ts.incarnation = legacy_binding(kv, &ts).await?;
+        ts.incarnation = legacy_binding(kv, envelope, &ts).await?;
         // Move the credentials the old soft delete kept (the tenant unit: the login credential
         // and everything under it, e.g. the owner credential).
         let mut ops = Vec::new();
@@ -329,24 +333,50 @@ pub async fn migrate_legacy(kv: &Arc<dyn KvStore>, project: Option<&str>) -> Res
 }
 
 /// The incarnation a legacy (unbound) tombstone belongs to — see [`migrate_legacy`].
-async fn legacy_binding(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<String, String> {
+async fn legacy_binding(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn boatramp_core::envelope::KeyEnvelope>,
+    ts: &Tombstone,
+) -> Result<String, String> {
     let current = boatramp_core::deploy::load_project_incarnation(kv.as_ref(), &ts.project)
         .await
         .map_err(|e| e.to_string())?;
     if current == boatramp_core::project::DEFAULT_INCARNATION {
         return Ok(current);
     }
-    if current == boatramp_core::project::IMPLICIT_INCARNATION {
+    if !boatramp_core::project::incarnation_admits_managed_db(&current) {
+        // No record, or a stale one: nobody may recover it.
         return Ok(orphaned_incarnation(ts.deleted_at));
     }
-    // A live record: the tombstone is this project's own only if the project existed when the
-    // soft delete ran.
-    let created_at = project_created_at(kv, &ts.project).await?;
-    match created_at {
-        Some(c) if c <= ts.deleted_at => Ok(current),
-        _ => Ok(orphaned_incarnation(ts.deleted_at)),
+    // PROOF, not clocks: the soft delete KEPT the tenant's credential. If that credential carries
+    // an ownership marker that verifies for the CURRENT incarnation, the current project minted
+    // it — the tombstone is its own (a soft delete a 0.77 node ran during a rolling upgrade).
+    if !ts.cred_workload.is_empty() {
+        let creds = crate::managed_sql::ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        if matches!(
+            creds.state(&ts.project, &ts.cred_workload).await?,
+            crate::managed_sql::CredState::Owned { .. }
+        ) {
+            return Ok(current);
+        }
     }
+    // Without a proof (a project that predates incarnations has no markers), fall back to the
+    // creation time — but only with a wide margin, so clock skew between the node that created
+    // the project and the node that soft-deleted can only make an ambiguous tombstone
+    // UNRECOVERABLE (kept until reaped), never hand it to a later project of the same name.
+    if boatramp_core::project::is_legacy_class_incarnation(&current) {
+        let created_at = project_created_at(kv, &ts.project).await?;
+        if let Some(c) = created_at
+            && c.saturating_add(LEGACY_SKEW_MARGIN_SECS) <= ts.deleted_at
+        {
+            return Ok(current);
+        }
+    }
+    Ok(orphaned_incarnation(ts.deleted_at))
 }
+
+/// The clock-skew margin of the creation-time fallback in [`legacy_binding`].
+const LEGACY_SKEW_MARGIN_SECS: u64 = 3600;
 
 /// A sentinel incarnation for a legacy leftover whose project is gone (or was re-created after
 /// it): never equal to any project's incarnation.
@@ -484,9 +514,29 @@ mod tests {
         assert_eq!(listed, vec![a, b], "both tombstones coexist");
     }
 
+    /// A reversible test envelope (NOT encryption).
+    struct Rev;
+    #[async_trait::async_trait]
+    impl boatramp_core::envelope::KeyEnvelope for Rev {
+        async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+            Ok(p.iter().rev().copied().collect())
+        }
+        async fn unwrap(
+            &self,
+            w: &[u8],
+        ) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+            Ok(w.iter().rev().copied().collect())
+        }
+    }
+
+    fn env() -> Arc<dyn boatramp_core::envelope::KeyEnvelope> {
+        Arc::new(Rev)
+    }
+
     /// A legacy tombstone whose project was deleted (no record) migrates to an incarnation no
     /// project has, with the credential it kept MOVED out of the live keyspace; one whose project
-    /// still exists and predates the delete binds to that project's current incarnation.
+    /// still exists and predates the delete by more than the skew margin binds to that project's
+    /// current incarnation.
     #[tokio::test]
     async fn legacy_tombstones_migrate_bound_and_take_their_credentials() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
@@ -512,7 +562,8 @@ mod tests {
         )
         .await
         .unwrap();
-        for (project, deleted_at) in [("gone", 500u64), ("live", 500)] {
+        let live_inc = boatramp_core::project::legacy_incarnation(100, &live.id());
+        for (project, deleted_at) in [("gone", 10_000u64), ("live", 10_000)] {
             let ts = Tombstone {
                 project: project.into(),
                 incarnation: String::new(),
@@ -541,7 +592,7 @@ mod tests {
             .unwrap();
         }
 
-        assert_eq!(migrate_legacy(&kv, None).await.unwrap(), 2);
+        assert_eq!(migrate_legacy(&kv, &env(), None).await.unwrap(), 2);
         assert!(
             kv.list_prefix("tenant-tombstone/")
                 .await
@@ -551,9 +602,9 @@ mod tests {
         );
         let all = list(&kv).await.unwrap();
         let gone = all.iter().find(|t| t.project == "gone").unwrap();
-        assert_eq!(gone.incarnation, "orphaned-500");
+        assert_eq!(gone.incarnation, "orphaned-10000");
         let live_ts = all.iter().find(|t| t.project == "live").unwrap();
-        assert_eq!(live_ts.incarnation, "legacy-100");
+        assert_eq!(live_ts.incarnation, live_inc);
         for ts in [gone, live_ts] {
             let blobs = ts.sealed_blobs();
             assert_eq!(
@@ -580,6 +631,94 @@ mod tests {
             );
         }
         // Idempotent.
-        assert_eq!(migrate_legacy(&kv, None).await.unwrap(), 0);
+        assert_eq!(migrate_legacy(&kv, &env(), None).await.unwrap(), 0);
+    }
+
+    /// MEDIUM-1 (round 4): the creation-time fallback never binds a tombstone written within the
+    /// clock-skew margin of the project's creation (a skewed clock can only make it unrecoverable),
+    /// and a tombstone whose kept credential carries a marker verifying for the CURRENT
+    /// incarnation binds by PROOF whatever the clocks say.
+    #[tokio::test]
+    async fn legacy_binding_uses_proof_and_never_trusts_a_close_clock() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = boatramp_core::deploy::DeployStore::new(
+            Arc::new(boatramp_storage::fs::FsStorage::new(std::env::temp_dir())),
+            kv.clone(),
+        );
+        // A legacy (0.77-written) record created at t=1000.
+        let rec = boatramp_core::project::Project {
+            version: 1,
+            name: "old".into(),
+            created_at: 1000,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        kv.put(
+            &boatramp_core::project::spec_key(&rec.id()),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(
+            &boatramp_core::project::pointer_key("old"),
+            rec.id().into_bytes(),
+        )
+        .await
+        .unwrap();
+        // Deleted 10 minutes "before" creation by a skewed clock, or just after: ambiguous.
+        for deleted_at in [400u64, 1200] {
+            let ts = Tombstone {
+                project: "old".into(),
+                incarnation: String::new(),
+                cred_workload: String::new(),
+                renamed_db: format!("db__deleted_{deleted_at}"),
+                deleted_at,
+                ..sample()
+            };
+            put(&kv, &ts).await.unwrap();
+        }
+        migrate_legacy(&kv, &env(), Some("old")).await.unwrap();
+        for t in list(&kv).await.unwrap() {
+            assert!(t.incarnation.starts_with("orphaned-"), "{t:?}");
+        }
+
+        // A project created on 0.78 whose site tenant a 0.77 node soft-deleted: the kept
+        // credential's marker proves it — bound even though the clocks say "before creation".
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: "new".into(),
+                created_at: 5_000_000,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap();
+        let inc = deploy.project_incarnation("new").await.unwrap();
+        let creds = crate::managed_sql::ManagedSqlCredentials::new(kv.clone(), env());
+        creds.mint("new", "pg/t", true).await.unwrap();
+        put(
+            &kv,
+            &Tombstone {
+                project: "new".into(),
+                incarnation: String::new(),
+                cred_workload: "pg/t".into(),
+                deleted_at: 1,
+                ..sample()
+            },
+        )
+        .await
+        .unwrap();
+        migrate_legacy(&kv, &env(), Some("new")).await.unwrap();
+        let bound: Vec<_> = list(&kv)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.project == "new")
+            .collect();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].incarnation, inc, "bound by the marker proof");
     }
 }

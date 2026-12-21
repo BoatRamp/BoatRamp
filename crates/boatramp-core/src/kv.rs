@@ -173,6 +173,15 @@ pub trait KvStore: Send + Sync {
     /// Fetch the value for `key`, or `None` if absent.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError>;
 
+    /// A **fresh** read of `key`: never served from a read cache, and — on a replicated store —
+    /// reflecting every write committed before the call (a linearizable read). For decisions that
+    /// must not act on a lagging view: who owns a managed database, which incarnation a project
+    /// is. The default is [`get`](Self::get) (a backend whose plain read is already fresh); a
+    /// caching wrapper and the Raft store override it.
+    async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+        self.get(key).await
+    }
+
     /// Set `key` to `value`, atomically replacing any previous value.
     async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError>;
 
@@ -782,6 +791,18 @@ impl KvStore for CachedKv {
         self.inner.maintenance_gc(min_age).await
     }
 
+    async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+        // Read through, and refresh the cache with what the backing store says now.
+        let value = self.inner.get_fresh(key).await?;
+        let mut cache = self.cache.lock().unwrap();
+        if value.is_some() || Self::negative_cacheable(key) {
+            cache.put(key.to_string(), value.clone());
+        } else {
+            cache.pop(key);
+        }
+        Ok(value)
+    }
+
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
         {
             let mut cache = self.cache.lock().unwrap();
@@ -943,6 +964,10 @@ impl CheckpointKv {
 impl KvStore for CheckpointKv {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
         self.inner.get(key).await
+    }
+
+    async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+        self.inner.get_fresh(key).await
     }
 
     async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {

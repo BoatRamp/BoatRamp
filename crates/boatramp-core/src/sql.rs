@@ -1798,6 +1798,19 @@ pub trait SqlBackends: Send + Sync {
                 .to_string(),
         ))
     }
+
+    /// Delete every per-site database of `project` (its sites' default + named databases,
+    /// previews included) — the project was deleted, and a later project created under the
+    /// same name must not open them. Returns how many were removed. The default (`Ok(0)`) is for
+    /// a backend with nothing project-owned to remove.
+    async fn purge_project(&self, _project: &str) -> Result<usize, SqlError> {
+        Ok(0)
+    }
+
+    /// The per-site databases of `project` that exist (locators, for an operator message).
+    async fn project_databases(&self, _project: &str) -> Result<Vec<String>, SqlError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The outcome of a [`SqlBackends::move_database`] relocation — the resolved

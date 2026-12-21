@@ -661,6 +661,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_dynamic_credential_reads_back_a_sealed_role() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let binding = shared_pg_binding();
 

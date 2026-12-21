@@ -27,7 +27,6 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use boatramp_core::compute::{BindingKind, ComputeBinding, ComputeBindingResolver};
 use boatramp_core::sql::{SqlBackend, SqlBackends, SqlValue};
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -112,7 +111,7 @@ pub struct SqlShimResolver {
     provider: Arc<dyn SqlBackends>,
     shim: SqlShim,
     base_url: String,
-    secret: [u8; 32],
+    tokens: crate::shim_token::ShimTokens,
 }
 
 impl SqlShimResolver {
@@ -128,34 +127,17 @@ impl SqlShimResolver {
             provider,
             shim,
             base_url,
-            secret,
+            tokens: crate::shim_token::ShimTokens::new(secret),
         }
     }
 
-    /// A deterministic, unguessable bearer token for one `(project, workload, replica,
-    /// binding)` — `HMAC-SHA256(secret, project ∥ workload ∥ replica ∥ kind ∥ name)`.
-    fn token(
-        &self,
-        project: &str,
-        workload: &str,
-        replica: u32,
-        binding: &ComputeBinding,
-    ) -> String {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("hmac accepts any key len");
-        for part in [
-            project.as_bytes(),
-            workload.as_bytes(),
-            binding.name.as_bytes(),
-        ] {
-            mac.update(part);
-            mac.update(&[0]);
-        }
-        mac.update(&replica.to_le_bytes());
-        // A STABLE discriminant byte — never `format!("{:?}", kind)`, which would silently rotate
-        // every live token if the enum were reordered/renamed.
-        mac.update(&[binding.kind.stable_tag()]);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
+    /// project deleted and created again never re-issues the earlier project's token (see
+    /// [`crate::shim_token`]).
+    #[must_use]
+    pub fn with_incarnations(mut self, kv: Arc<dyn boatramp_core::kv::KvStore>) -> Self {
+        self.tokens.set_incarnations(kv);
+        self
     }
 }
 
@@ -187,7 +169,7 @@ impl ComputeBindingResolver for SqlShimResolver {
                     continue;
                 }
             };
-            let token = self.token(project, workload, replica, binding);
+            let token = self.tokens.mint(project, workload, replica, binding).await;
             self.shim.register(&token, backend).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
@@ -206,7 +188,12 @@ impl ComputeBindingResolver for SqlShimResolver {
         for binding in bindings {
             if binding.kind == BindingKind::Sql {
                 self.shim
-                    .deregister(&self.token(project, workload, replica, binding))
+                    .deregister(
+                        &self
+                            .tokens
+                            .release(project, workload, replica, binding)
+                            .await,
+                    )
                     .await;
             }
         }
@@ -224,6 +211,7 @@ impl ComputeBindingResolver for SqlShimResolver {
 pub async fn spawn_sql_shim(
     sql: Option<Arc<dyn SqlBackends>>,
     shim_url: Option<String>,
+    incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let sql = sql?;
     let base_url = shim_url?;
@@ -257,7 +245,11 @@ pub async fn spawn_sql_shim(
             return None;
         }
     }
-    Some(Arc::new(SqlShimResolver::new(sql, shim, base_url, secret)))
+    let mut resolver = SqlShimResolver::new(sql, shim, base_url, secret);
+    if let Some(kv) = incarnations {
+        resolver = resolver.with_incarnations(kv);
+    }
+    Some(Arc::new(resolver))
 }
 
 /// Extract the `Authorization: Bearer <token>` value.
