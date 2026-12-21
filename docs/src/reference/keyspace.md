@@ -44,6 +44,12 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `daemonconfig/<hash>` | **immutable** content-addressed dynamic-daemon-config body |
 | `projectver/<hash>` | **immutable** content-addressed project spec body |
 | `projectmeta/<proj>` | **mutable pointer** → the hash of the project's current spec |
+| `projectinc/<proj>` | the project's **incarnation**: a random id minted at creation, never reused, deleted with the project (a pre-0.78 project derives `legacy-<created_at>`). Managed-database ownership is bound to it |
+| `managed-sql-cred/<proj>/<key>` | a sealed managed-database credential (never exported or imported) |
+| `managed-sql-owned/<proj>/<key>` | the sealed **ownership marker** of the credential beside it: its key, the incarnation that minted it, and a hash of the sealed credential. A credential without a matching marker is never used |
+| `managed-sql-orphan/<proj>/<incarnation>/<id>` | a **leftover record**: a soft-deleted database or a failed teardown, bound to the incarnation that left it, holding the tenant's credentials (still sealed). A project cannot be created under a name that has one (`boatramp db leftovers`) |
+| `tenant-tombstone/<proj>/<db>` | a soft-delete record written by 0.77 or earlier; migrated into `managed-sql-orphan/` |
+| `ack-undecodable/<record key>` | an operator acknowledgement of an undecodable record (prune / reaper / force-delete stop holding it) |
 | `owner/<kind>/<name>` | reverse index: a resource `(kind, name)` → its owning project (single-membership guard) |
 | `authz/policy` | the RBAC policy (roles → rights); absent ⇒ the built-in default |
 | `overlay/flow-policy` | the operator-authored overlay **flow policy** (Cedar text, the `Overlay` namespace) gating the dial/publish-cap mint; absent *or empty* ⇒ the gate is off (allow); corrupt or unreadable ⇒ fail-closed deny. Separate from `authz/policy` |

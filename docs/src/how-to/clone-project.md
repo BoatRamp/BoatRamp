@@ -83,6 +83,11 @@ project — the target keeps its own identity, RBAC, and routing. For a **same-e
 recovery** of the original project (identity intact), export with `--full
 --include-identity` and import with `--identity adopt`.
 
+A bundle never carries managed-database credentials, domain-ownership proofs or replica
+state: the target provisions its own database credentials, re-verifies its domains and
+derives its own replica state. Every control-plane record in a full bundle must decode as
+the target's types, or the import is refused (`400`) and nothing is written.
+
 ## Streaming clone (pull from a live source node)
 
 A **streaming clone** pulls a project directly from a live **source** node into the **target** node

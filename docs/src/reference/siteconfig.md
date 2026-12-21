@@ -43,14 +43,17 @@ The hostnames a site answers to (virtualhost routing). See
 hosts it names into that store and never removes one; use `boatramp domain rm` to drop a single
 binding.
 
-To **replace** the whole map, send the complete map with
-`PUT /api/sites/<site>/config?replace_contexts=true`. Hosts you leave out lose their tenant
-binding. This needs the same right as any site-config write.
+A stored contexts record the server cannot decode (for example one written by a newer version
+before a rollback) has a **repair** path. While such a record exists, the site is not served and
+every ordinary write to its config is refused, because its tenant bindings are unknown. Send the
+complete map with `PUT /api/sites/<site>/config?replace_contexts=true`: it never reads the old
+record, and it replaces it wholesale — hosts you leave out have no binding afterwards. This needs
+the same right as any site-config write.
 
-This is also the **repair** path for a stored contexts record the server cannot decode, for
-example one written by a newer version before a rollback. While such a record exists, the site is
-not served, and every other write to its config is refused, because its tenant bindings are
-unknown. A `replace_contexts=true` write never reads the old record, so it can overwrite it.
+`replace_contexts=true` is only for that repair. While the stored record is readable it is
+refused with `409 Conflict`, because a wholesale replace would silently drop the bindings the body
+does not mention; change a readable map with an ordinary write, and `boatramp domain rm` to drop
+a binding.
 
 ## `security`
 

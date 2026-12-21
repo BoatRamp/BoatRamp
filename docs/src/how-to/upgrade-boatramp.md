@@ -218,6 +218,95 @@ Every host-injected tenant comparison on MySQL now compares bytes
   `RETURNING` on MySQL failed outright in 0.77, so this does not take away a
   working path. It does define what now works.
 
+### Managed databases: ownership is bound to the project, not its name
+
+**Security fix.** In 0.77 and earlier, a project that was deleted and then created again with the
+same name could take over the earlier project's managed database. The database and role names are
+derived from the project name, and the only ownership check was whether a sealed credential
+existed for the name. That check could be bypassed:
+
+- **Soft delete (the default).** A deleted Shared-Postgres tenant is renamed aside for a 7-day
+  grace window. Its credential was kept, so a re-created project re-enabled the old roles, which
+  still reach the renamed data.
+- **A teardown that failed** left the database, the roles and the credential behind.
+- **A container `{{sql.dsn}}`** minted a credential without provisioning, and a later provision
+  then skipped the check.
+- **`project import --force`** could plant a credential.
+
+0.78 gives every project an **incarnation**: a random id minted when the project is created,
+never reused, and deleted with the project.
+
+- Every managed-database credential has a sealed **ownership marker** naming the incarnation that
+  minted it. A credential with no marker, or one naming a different incarnation, is never used.
+- Only provisioning mints a credential. Serving and `{{sql.dsn}}` only read one, and they
+  provision first through the guarded path.
+- A soft-deleted database and a teardown that failed are **leftover records**, bound to the
+  deleted incarnation. The tenant's credentials move into the record.
+- A project **cannot be created** under a name that still has leftovers.
+- Only the incarnation that deleted a soft-deleted database can recover it.
+- `project import` never writes a credential. The target provisions its own.
+- A Single (dedicated) tenant of a project created on 0.78 names its data volume after the
+  incarnation, so it can never mount a volume an earlier project left behind.
+
+**What happens on upgrade.** Existing projects are *pre-incarnation*: their incarnation is derived
+from their creation time (`legacy-<created_at>`). On first use, 0.78 writes a marker for each
+existing credential. This keeps every existing tenant working without operator action. The one
+exception is a credential that a soft-delete tombstone kept for an earlier tenant of the same
+name: it is moved into that tombstone's leftover record instead, and it is never adopted.
+Tombstones written by 0.77 are migrated into leftover records automatically.
+
+**What this cannot detect.** 0.77 recorded nothing about who minted a credential. Suppose a
+0.77 teardown failed without leaving a tombstone, and the project was then re-created on 0.77.
+That leftover looks exactly like a live tenant, so 0.78 adopts it like any other pre-incarnation
+credential. Check for this case with the audit below.
+
+**Rolling upgrade.** The credential format is unchanged, so 0.77 nodes keep serving every tenant
+during the rollout. But a 0.77 node does not write ownership markers. A credential it mints for a
+project **created on 0.78** is refused by the 0.78 nodes, because that project has no
+pre-incarnation fallback. So finish rolling every node before you create projects that use
+managed databases.
+
+#### Audit an existing deployment for orphaned databases (do this once, after upgrading)
+
+1. **List the leftovers** (System·Admin):
+
+   ```sh
+   boatramp db leftovers ls
+   ```
+
+   This shows every soft-deleted database (with the aside name and when the reaper drops it), every
+   failed teardown (with its last error), and every record from 0.77 not yet migrated. The listing
+   is node-global. `boatramp project doctor` reports the same items as findings.
+
+2. **Reap or recover each one.**
+   - `boatramp db leftovers recover <key>` restores a soft-deleted database. This works only for
+     the project incarnation that deleted it.
+   - `boatramp db leftovers reap <key> -y` drops a leftover now. This is irreversible.
+   - `boatramp db leftovers forget <key> -y` removes only the record. Use it for a record you have
+     dealt with by hand.
+
+   A project of the same name can be created once its leftovers are gone.
+
+3. **Compare each shared server's databases against the live projects.**
+   - Per-tenant databases are named `<database>_<tenant>…`.
+   - An aside left by a soft delete or an import is named `<database>_<tenant>…__deleted_<unix-time>`
+     or `…__old_<unix-time>`.
+   - List them on the shared server, connected as its superuser:
+
+     ```sh
+     psql "$SHARED_SERVER_SUPERUSER_URL" \
+       -c "SELECT datname, pg_get_userbyid(datdba) FROM pg_database ORDER BY 1"
+     ```
+
+   A per-tenant database whose project no longer exists, or an aside with no leftover record, is
+   an orphan. If the project still exists, clear it from inside that project with
+   `boatramp db drop database <binding> -y --orphan`. Otherwise drop it by hand as the superuser,
+   once you have kept any data you need.
+4. **Check that each live project really owns its database.** This is the case 0.78 cannot detect
+   on its own: a project deleted and re-created on 0.77. For any project you know was re-created
+   on 0.77, confirm that the data in its database is that project's own. If it is not, drop the
+   database (and its roles) and let the project provision a fresh one.
+
 ### New config keys and rolling upgrades
 
 0.78.0 adds four optional keys. Each defaults to the 0.77 behaviour:

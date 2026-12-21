@@ -2247,6 +2247,18 @@ Reap stuck ORPHANED compute replicas — a replica with NO desired workload AND 
 | `--reclaim-volumes` | — | — | — | Also delete the orphan's persistent volume staging (e.g. a stranded managed-PG PGDATA). Off by default — the record + container are reaped but data preserved |
 | `--grace-secs <GRACE_SECS>` | — | — | — | Minimum orphan age (seconds) required before acting. Default 0 for an explicit target (the no-desired-workload + container-gone checks are the real guarantee) |
 
+### `boatramp compute ack-undecodable`
+
+ACKNOWLEDGE a stored record this version cannot decode (named by a held-record alert, a refused prune or a refused `project rm --force`), so the blob prune, the volume / orphan-replica reaper and a project force-delete stop holding it — after you have dealt with what it stands for (e.g. a record planted by a restore). Node-global System·Admin, audited. With no key, list the acknowledgements; `--withdraw` takes one back
+
+**Usage:** `boatramp compute ack-undecodable [OPTIONS] [KEY]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `[KEY]` | — | — | — | The record's key. Omit to list every acknowledgement |
+| `--note <NOTE>` | — | `` | — | Why (kept with the acknowledgement) |
+| `--withdraw` | — | — | — | Withdraw the acknowledgement instead |
+
 ## `boatramp sql`
 
 Operator SQL to a managed database: run a single ad-hoc script (the escape hatch — use `project migrate` for an ordered migration set) or one query
@@ -2421,6 +2433,50 @@ Restart a managed database (`Project·Admin`): stop it so the reconcile loop rel
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
 | `--db <DB>` | — | `default` | — | The database binding name (defaults to the project's `default` database) |
+
+### `boatramp db leftovers`
+
+Managed-database LEFTOVERS on this node (`System·Admin`, node-global): databases a project delete soft-deleted (recoverable during the grace window), teardowns that failed, and records this version cannot decode — each bound to the project incarnation that left it. A project cannot be created under a name that still has one
+
+**Usage:** `boatramp db leftovers <COMMAND>`
+
+#### `boatramp db leftovers ls`
+
+List every leftover (key, project, incarnation, kind, database, when it is due)
+
+**Usage:** `boatramp db leftovers ls`
+
+#### `boatramp db leftovers reap`
+
+Destroy a leftover NOW: drop its database, roles (or a Single tenant's volume) and the credentials it holds. IRREVERSIBLE; requires `-y/--yes`
+
+**Usage:** `boatramp db leftovers reap [OPTIONS] <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+| `-y, --yes` | — | — | — | Confirm the irreversible drop |
+
+#### `boatramp db leftovers recover`
+
+Restore a soft-deleted database into its project — only into the SAME project incarnation that deleted it (a later project of the same name can never take it over)
+
+**Usage:** `boatramp db leftovers recover <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+
+#### `boatramp db leftovers forget`
+
+Delete the leftover RECORD only, leaving whatever it stands for untouched (for a record dealt with by hand, or one this version cannot decode). Requires `-y/--yes`
+
+**Usage:** `boatramp db leftovers forget [OPTIONS] <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+| `-y, --yes` | — | — | — | Confirm |
 
 ## `boatramp kv`
 
@@ -2875,7 +2931,7 @@ Show one project's full record
 
 ### `boatramp project doctor`
 
-Scan for resource identifiers that the v0.7.0 strict slug allowlist no longer accepts (`Project·Read`, read-only). Lists each non-conforming name, why it fails, what it AFFECTS, and a copy-pasteable SUGGESTED FIX. Exits non-zero if any are found — a CI preflight for the breaking cutover
+Scan for resource identifiers that the v0.7.0 strict slug allowlist no longer accepts (`Project·Read`, read-only), and — with `System·Admin` — for managed-database leftovers (soft-deleted databases, failed teardowns) that block re-creating a project name. Lists each finding, why, what it AFFECTS, and a copy-pasteable SUGGESTED FIX. Exits non-zero if any are found — a CI preflight
 
 **Usage:** `boatramp project doctor`
 

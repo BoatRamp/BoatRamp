@@ -370,6 +370,8 @@ jobs:
             || { echo "::error::tenant isolation never reached the success marker (silent skip or cross-tenant breach?)" >&2; exit 1; }
           grep -q 'ADOPTION GUARD OK: a re-created project is refused the previous owner' tenant-iso.log \
             || { echo "::error::the managed-DB adoption guard never reached its marker (a re-created project could adopt a previous owner's database)" >&2; exit 1; }
+          grep -q 'INCARNATION GUARD OK: soft-delete re-create, DSN mint and planted credential all refused' tenant-iso.log \
+            || { echo "::error::the incarnation-bound ownership guard never reached its marker (soft-delete re-create / DSN mint / planted credential could adopt an earlier project's database)" >&2; exit 1; }
 
       - name: rls_session guest-SQL guard holds live (hard gate — the RLS spoof invariant)
         run: |

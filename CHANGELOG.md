@@ -21,8 +21,57 @@ Rolling-upgrade caveat for the new config keys (0.78+ refuses every unknown key;
 Finish the upgrade on every node before you use these keys, and keep the caveat in mind when
 rolling back.
 
+### Security
+
+- **A deleted project's managed database could be taken over by a project re-created with the
+  same name (0.77 and earlier).**
+  - **The risk:** a managed database's name and roles derive from the project name. The only
+    proof of ownership was that a sealed credential existed under the name, and that proof
+    outlived the project in four ways:
+    - the default soft delete kept the credential for its 7-day recovery window, so the re-created
+      project re-enabled the old roles, which still reach the renamed data;
+    - a failed teardown left the database, the roles and the credential;
+    - a container `{{sql.dsn}}` minted a credential without provisioning, after which provisioning
+      skipped the check;
+    - `project import --force` (only `Project·Admin`) could plant a credential.
+  - **The fix:** every project now has an **incarnation**, a random id minted at creation and
+    never reused.
+    - Every managed-database credential carries a sealed ownership marker. The marker binds the
+      credential to its key, to the incarnation that minted it, and to the credential itself.
+      A credential is used only when its marker matches.
+    - Only provisioning mints; serving and the DSN path read, and provision first through the
+      guarded path.
+    - Soft-deleted databases and failed teardowns become **leftover records** bound to the
+      deleted incarnation, with the credentials moved into them. Only that incarnation can
+      recover them, and the reaper retries a failed teardown.
+    - A project cannot be created under a name with leftovers. Clear them with
+      `boatramp db leftovers`.
+    - Repair and `db ensure/drop user` refuse a database the project does not own.
+    - A Single tenant of a project created on 0.78 names its data volume after the incarnation.
+    - Single and Shared, Postgres and MySQL, project- and site-scoped tenants are all covered.
+  - **Operator advisory:** after upgrading, run `boatramp db leftovers ls` (or
+    `boatramp project doctor`) and audit your shared servers for orphaned databases. See
+    [Managed databases: ownership is bound to the project](docs/src/how-to/upgrade-boatramp.md#managed-databases-ownership-is-bound-to-the-project-not-its-name).
+    That section also covers what 0.78 cannot detect (a 0.77-era failed teardown under a name
+    re-created on 0.77) and the rolling-upgrade caveat.
+- **`project import` / `project sync` no longer trust the records in a bundle.**
+  - **Dropped, never written:** managed-database credentials, ownership markers and leftover
+    records, the system-principal marker, domain-ownership proofs (the target re-earns them), and
+    observed replica, placement, metering and managed-DNS records. Export no longer carries them.
+  - **Validated:** every other record must decode as this version's type (strict tenancy
+    included), or the whole bundle is refused with `400` and nothing is written. Before, a bundle
+    could plant a record every reader would hold, which wedged the prune or the reaper.
+  - **Errors:** a bundle that writes outside the target's scope is now `400` (it was `500`).
+
 ### Breaking changes (behaviour)
 
+- **Re-creating a project name with leftover managed databases is refused** (`409`, naming the
+  records and `boatramp db leftovers`). A project delete now also deprovisions the project's
+  site-scoped managed databases, and drops the live managed-database credentials left under the
+  name.
+- **`project import` drops managed-database credentials, domain proofs and replica/placement
+  state** from the control-plane slice, and refuses a bundle with any record this version cannot
+  decode. See **Security**.
 - **Tenancy config refuses unknown keys.** A handler route's or site's `tenancy` block (including
   every `sources` entry) and the project tenancy schema (`PUT /api/tenancy`: table scopes and
   public-subset terms) now refuse a key they do not know.
@@ -42,11 +91,15 @@ rolling back.
 - **Stored records this build cannot decode are never silently skipped where that weakens a
   decision.** Such records include ones written by a newer version before a rollback. Before,
   several readers dropped them, which could delete live data or admit a persona:
-  - **Prune:** a garbage-collection prune is refused, and nothing is deleted, while any live or
-    in-grace deployment manifest, retained deployment history or stored function record cannot be
-    decoded. Before, the prune treated what that record referenced as garbage and deleted the
-    blobs and the function's component. A dry run lists the records (`undecodable_records`), and
-    `boatramp prune` prints them. `blob verify` errors naming them.
+  - **Prune:** a live or in-grace deployment manifest, retained deployment history or stored
+    function record that cannot be decoded is HELD. Before, the prune treated what that record
+    referenced as garbage and deleted the blobs and the function's component.
+    - **A JSON record:** the prune keeps every string the record holds as a live id or hash,
+      and runs. One project's unreadable record no longer stops the prune for everyone.
+    - **A record that is not JSON:** the prune is refused and nothing is deleted, until an
+      operator acknowledges the record (`boatramp compute ack-undecodable <key>`).
+    - A dry run lists held records (`undecodable_records`), and `boatramp prune` prints them.
+      `blob verify` errors naming them.
   - **Persona check:** the project-wide check that decides whether a legacy, issuer-less persona
     is kept now fails closed on an undecodable function record. Before, it skipped the record, so
     the project could look single-issuer.
@@ -76,13 +129,22 @@ rolling back.
   answers `409`, naming the records, before touching anything. It used to skip deprovisioning and
   purge the declarations, orphaning every managed database and its data. The plan and the dry-run
   now list `databases` and `undecodable_records`.
-- **A shared-server managed database is never adopted by a re-created project.**
+- **A managed database is never adopted by a re-created project.**
   - **The old behaviour:** a project re-created with the same name and binding derived the same
     database and role names, treated "database already exists" as success, and re-passworded the
     existing roles. So it got working credentials to a previous owner's orphaned data.
-  - **Now:** a FIRST provision (no credential held for the tenant) probes for the derived database
-    and roles before any DDL. It refuses if any exists, naming them for the operator.
-  - Existing tenants always hold their credential and are unaffected.
+  - **Now:** see **Security**. A first provision of this incarnation probes for the derived
+    database and roles before any DDL, and refuses if any exist. A credential this incarnation
+    did not mint is refused outright. Existing tenants are adopted on first use, as described
+    in the upgrade notes.
+- **Held records are acknowledged per key, and stop wedging other projects.**
+  - **Acknowledging:** `boatramp compute ack-undecodable <key>` (System·Admin, audited) lets the
+    blob prune, the volume and orphan-replica reaper, and a project force-delete proceed past a
+    record you have dealt with.
+  - **Volumes:** a held workload whose volumes cannot be named now holds only its own project's
+    scoped volumes and the flat (unattributable) ones. It used to hold every volume on the node.
+  - **Alerting:** every held record raises the node-health `undecodable_records` alert while it
+    stays held.
 - **Shared-mode cache:** a store read error trips the authorization fences but no longer flushes the
   cache (avoiding a flush every second during an outage). Only an undecodable invalidation entry
   flushes the cache, and it also reloads the dynamic daemon config.
@@ -92,7 +154,8 @@ rolling back.
 - **Repair for a corrupt site tenant-context record:**
   `PUT /api/sites/<site>/config?replace_contexts=true` replaces the per-host context map wholesale
   and never decodes the old record. Until such a repair, a corrupt record refuses every other write
-  to that site's config.
+  to that site's config. It is only the repair: while the record is readable the parameter is
+  refused with `409 Conflict` (use an ordinary write).
 - **Duplicate keys in `boatramp.cfg` are refused** at every level, in RON and JSON. They used to
   be last-wins, so `"control_listen"` set and then set to `null` loaded as unset.
 - **`boatramp.cfg` refuses unknown keys.** A key the schema does not know, in any section and at
@@ -170,13 +233,55 @@ rolling back.
   - `cache_coherence::Changelog::poll_checked` returns the new `Poll`.
   - `DeployStore` gains `set_site_config_replacing_contexts` and
     `get_site_config_without_contexts`.
-- **`boatramp-server`:** `ServerOptions` gains `control_listen` and `control_bound`.
+- **`boatramp-server`:** `ServerOptions` gains `control_listen`, `control_bound` and
+  `managed_db_leftovers`.
+- **Managed-database ownership (round 3):**
+  - **`boatramp-types`:** `project::{INCARNATION_PREFIX, DEFAULT_INCARNATION,
+    IMPLICIT_INCARNATION, incarnation_key, legacy_incarnation, is_legacy_class_incarnation,
+    mint_incarnation}`. Also `tenancy::{decoding_ron, ron_from_str}`: a RON entry point must
+    decode through them, because `de_opt_tenancy` no longer sniffs the deserializer's type and
+    defaults to JSON rules.
+  - **`boatramp-core`, ownership and leftovers:**
+    - `sql::TenantDeprovisioner::deprovision_project` takes the deleted project's `incarnation`.
+    - New `sql::{ManagedDbLeftovers, LeftoverInfo}` (`LeftoverInfo` is `#[non_exhaustive]`).
+    - New module `managed_sql_state`.
+    - New `deploy::{load_project_incarnation, possible_references, ACK_UNDECODABLE_PREFIX,
+      UndecodableAck}`.
+    - New `DeployStore::{project_incarnation, managed_sql_leftovers,
+      purge_managed_sql_live_state, acknowledge_undecodable, unacknowledge_undecodable,
+      list_undecodable_acks, undecodable_acknowledged}`.
+    - `DeployStore::put_project` refuses to create a project over leftovers (`Conflict`).
+  - **`boatramp-core`, import, alerts and held records:**
+    - `project_export::ProjectExportError` is now `#[non_exhaustive]` and gains `Refused`.
+    - New `project_export::{vet_imported_kv, import_class, ImportClass, VetReport}`.
+    - New `health_alert::held_records`, with the signal `UNDECODABLE_RECORDS`.
+    - `deploy::HeldWorkload` gains `references` and `acknowledged`.
+    - `DeployStore::set_site_config_replacing_contexts` refuses a readable contexts record.
+  - **`boatramp-node`:**
+    - `ManagedSqlCredentials::password` is removed. Use `mint(project, key, provisioned)` for
+      provisioning, `read` for serving, `superuser_password` for the install's own servers,
+      and `state` / `mark_provisioned` / `unit_blobs` / `delete_unit` / `restore_unit`.
+    - New `tenant_sql::{deprovision_tenant_bound, reap_due_with, NodeManagedDbLeftovers}`.
+    - `spawn_tenant_tombstone_reaper` takes the compute backends.
+    - `tenant_tombstone` records are keyed `managed-sql-orphan/<project>/<incarnation>/<id>`:
+      `get` takes the incarnation, and there are new fields and `LeftoverKind`, `list_all` and
+      `migrate_legacy`.
 
 These structs derive `Default` but are not `#[non_exhaustive]`, so a struct literal without
 `..Default::default()` stops compiling.
 
 ### Added
 
+- **`boatramp db leftovers ls | reap <key> -y | recover <key> | forget <key> -y`**
+  (System·Admin): list and act on managed-database leftovers. A leftover is a soft-deleted
+  database, a failed teardown or an unreadable record, each bound to the project incarnation
+  that left it. They are also reported by `boatramp project doctor`, and served at
+  `/api/compute/maintenance/db-leftovers`.
+- **`boatramp compute ack-undecodable [<key>] [--note …] [--withdraw]`** (System·Admin): list,
+  add or withdraw operator acknowledgements of undecodable records
+  (`/api/compute/maintenance/undecodable-acks`).
+- **Node-health alert `undecodable_records`**: raised per source (compute reconcile, volume
+  reaper, blob prune, managed-database leftovers) while any record stays held.
 - **`boatramp config check`**: checks a `boatramp.cfg` offline against this binary's schema,
   lists every unknown key (with its section and a did-you-mean) plus any other parse or
   validation error, and exits non-zero when the file would be refused.
