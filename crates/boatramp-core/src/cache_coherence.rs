@@ -31,6 +31,16 @@ use crate::time::now_unix_ms;
 /// feed and the data never collide. The poller scans this prefix.
 pub const INVAL_PREFIX: &str = "_inval/";
 
+/// One successful [`Changelog::poll_checked`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Poll {
+    /// Keys other writers changed.
+    pub changed: Vec<String>,
+    /// `Some(entry key)` when an entry could not be decoded: some keys changed, which ones is
+    /// unknown — the caller must flush its whole cache.
+    pub unknown_changes: Option<String>,
+}
+
 /// One changelog entry: who wrote it and which keys changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
@@ -120,7 +130,10 @@ impl Changelog {
     /// instead, because it MUST distinguish a genuinely-empty poll from an unreachable store (the
     /// latter trips the MF-3 [`AuthzFence`]).
     pub async fn poll(&self, cursor: &mut String) -> Vec<String> {
-        self.poll_checked(cursor).await.unwrap_or_default()
+        self.poll_checked(cursor)
+            .await
+            .map(|p| p.changed)
+            .unwrap_or_default()
     }
 
     /// Like [`poll`](Self::poll), but PROPAGATES a store error instead of swallowing it — so the
@@ -128,7 +141,11 @@ impl Changelog {
     /// store. The MF-3 fence turns on that distinction: a poll that cannot reach the store leaves
     /// the node unable to confirm currency, so it must stop trusting the cached authz keyspace
     /// (trip the [`AuthzFence`]) rather than silently treat "no entries" as "nothing changed".
-    pub async fn poll_checked(&self, cursor: &mut String) -> Result<Vec<String>, KvError> {
+    ///
+    /// An entry this build cannot DECODE (written by a newer version) is not a read failure: the
+    /// poll succeeds past it with [`Poll::unknown_changes`] set — its changed keys cannot be known,
+    /// so the caller must drop its whole cache.
+    pub async fn poll_checked(&self, cursor: &mut String) -> Result<Poll, KvError> {
         let mut entry_keys: Vec<String> = self
             .store
             .list_prefix(INVAL_PREFIX)
@@ -156,15 +173,13 @@ impl Changelog {
         if let Some(max) = entry_keys.into_iter().max() {
             *cursor = max;
         }
-        // An entry that cannot be decoded names keys that changed but cannot be known: report it as
-        // an error (the cursor HAS advanced past it, so it is not re-read forever) — the poller then
-        // trips the authz fence and flushes the WHOLE cache rather than keep possibly-stale entries.
-        if let Some(key) = undecodable {
-            return Err(KvError::Backend(format!(
-                "cache-coherence entry {key:?} cannot be decoded; the changed keys are unknown"
-            )));
-        }
-        Ok(changed)
+        // An entry that cannot be decoded names keys that changed but cannot be known: report it
+        // (the cursor HAS advanced past it, so it is not re-read forever) — the poller then flushes
+        // the WHOLE cache rather than keep possibly-stale entries.
+        Ok(Poll {
+            changed,
+            unknown_changes: undecodable,
+        })
     }
 
     /// Delete feed entries older than the retention window. Run periodically
@@ -327,10 +342,10 @@ mod tests {
     use crate::kv::{CachedKv, MemoryKv};
 
     /// An entry this build cannot decode names changed keys that cannot be known: the checked poll
-    /// reports an ERROR (the poller then trips the authz fence and flushes the whole cache) instead
-    /// of silently skipping it — and it advances past the entry, so the next poll is clean.
+    /// reports `unknown_changes` (the poller then flushes the whole cache) instead of silently
+    /// skipping it — and it advances past the entry, so the next poll is clean.
     #[tokio::test]
-    async fn an_undecodable_entry_is_an_error_not_a_skip() {
+    async fn an_undecodable_entry_reports_unknown_changes_not_a_skip() {
         let shared: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let log = Changelog::new(shared.clone(), 60);
         let mut cursor = log.current_cursor().await;
@@ -341,13 +356,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let err = log
+        let poll = log
             .poll_checked(&mut cursor)
             .await
-            .expect_err("an undecodable entry is an error");
-        assert!(err.to_string().contains("cannot be decoded"), "{err}");
+            .expect("an undecodable entry is not a read failure");
+        assert!(poll.unknown_changes.is_some(), "{poll:?}");
+        let next = log.poll_checked(&mut cursor).await.unwrap();
         assert!(
-            log.poll_checked(&mut cursor).await.unwrap().is_empty(),
+            next.changed.is_empty() && next.unknown_changes.is_none(),
             "advanced past it"
         );
     }

@@ -3927,28 +3927,31 @@ fn spawn_cache_poller(
             // A successful poll does NOT confirm the authz fence: the `_inval` feed is best-effort /
             // suppressible, so only a direct authz read-through (in the authorizer) may vouch for the
             // authz keyspace — keeping the fence independent of NOTIFY.
-            match changelog.poll_checked(&mut cursor).await {
-                Ok(changed) if !changed.is_empty() => {
-                    cache.invalidate_keys(&changed);
+            match poll_action(changelog.poll_checked(&mut cursor).await) {
+                PollAction::Nothing => {}
+                PollAction::Invalidate { keys, reload } => {
+                    cache.invalidate_keys(&keys);
                     // A peer wrote dynamic daemon config → wake an immediate reload.
-                    if let Some(daemon) = &daemon
-                        && changed.iter().any(|k| k.starts_with("daemon/"))
-                    {
+                    if reload && let Some(daemon) = &daemon {
                         daemon.notify_reload();
                     }
                 }
-                Ok(_) => {}
-                Err(err) => {
+                PollAction::FlushAndReload { entry } => {
+                    tracing::warn!(
+                        %entry,
+                        "shared-mode cache: an invalidation entry cannot be decoded; flushed the \
+                         cache"
+                    );
+                    cache.invalidate_cache();
+                    if let Some(daemon) = &daemon {
+                        daemon.notify_reload();
+                    }
+                }
+                PollAction::TripFences { err } => {
                     for fence in &authz_fences {
                         fence.trip();
                     }
-                    // Which keys changed is unknown (an unreachable store, or an entry this build
-                    // cannot decode): drop the whole cache rather than keep a possibly-stale entry.
-                    cache.invalidate_cache();
-                    tracing::warn!(
-                        %err,
-                        "shared-mode cache poll failed; tripped the authz fences and flushed the cache"
-                    );
+                    tracing::warn!(%err, "shared-mode cache poll failed; tripped the authz fences");
                 }
             }
             since_trim += poll;
@@ -3964,6 +3967,76 @@ fn spawn_cache_poller(
             }
         }
     });
+}
+
+/// What the shared-mode cache poller does with one checked poll (see [`poll_action`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PollAction {
+    /// Nothing changed.
+    Nothing,
+    /// Peers changed these keys; `reload` when one is dynamic daemon config.
+    Invalidate { keys: Vec<String>, reload: bool },
+    /// An entry could not be decoded (a newer version wrote it): which keys changed is unknown, so
+    /// drop the WHOLE cache and re-read the dynamic daemon config.
+    FlushAndReload { entry: String },
+    /// The store could not be READ: trip the authz fences only — no flush, so a store outage does
+    /// not empty the cache every second and cold-start every read once the store returns.
+    TripFences { err: String },
+}
+
+/// Decide the poller's action for one checked poll.
+fn poll_action(
+    polled: std::result::Result<boatramp_core::cache_coherence::Poll, boatramp_core::kv::KvError>,
+) -> PollAction {
+    match polled {
+        Err(err) => PollAction::TripFences {
+            err: err.to_string(),
+        },
+        Ok(p) => match p.unknown_changes {
+            Some(entry) => PollAction::FlushAndReload { entry },
+            None if p.changed.is_empty() => PollAction::Nothing,
+            None => PollAction::Invalidate {
+                reload: p.changed.iter().any(|k| k.starts_with("daemon/")),
+                keys: p.changed,
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod poll_action_tests {
+    use super::*;
+    use boatramp_core::cache_coherence::Poll;
+
+    /// A READ failure trips the fences only (no flush — avoids a flush-every-second cold surge
+    /// during a store outage); only an UNDECODABLE entry flushes (and reloads the daemon config).
+    #[test]
+    fn a_read_error_trips_fences_and_only_an_undecodable_entry_flushes() {
+        assert!(matches!(
+            poll_action(Err(boatramp_core::kv::KvError::Backend("down".into()))),
+            PollAction::TripFences { .. }
+        ));
+        assert_eq!(
+            poll_action(Ok(Poll {
+                changed: vec!["site/a".into()],
+                unknown_changes: Some("_inval/x".into()),
+            })),
+            PollAction::FlushAndReload {
+                entry: "_inval/x".into()
+            }
+        );
+        assert_eq!(poll_action(Ok(Poll::default())), PollAction::Nothing);
+        assert_eq!(
+            poll_action(Ok(Poll {
+                changed: vec!["daemon/config".into()],
+                unknown_changes: None,
+            })),
+            PollAction::Invalidate {
+                keys: vec!["daemon/config".into()],
+                reload: true
+            }
+        );
+    }
 }
 
 /// The MF-3 fence bound `T` — how long a shared-mode node may serve the cached authz keyspace before
