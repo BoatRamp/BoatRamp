@@ -36,6 +36,32 @@ rolling back.
     (5xx), the admin reads error, and a handler's schema lookup denies all. The function view
     (`GET /api/functions`) and the persisted-operation subset check now also error instead of
     silently skipping an unreadable site config.
+  - **Duplicates and bare words:** a duplicate key in a tenancy block is refused (it used to keep
+    the last one). So is a bare RON identifier where a string belongs (`namespace: idpa`), which
+    used to read as "not set".
+- **Stored records this build cannot decode are never silently skipped where that weakens a
+  decision.** Such records include ones written by a newer version before a rollback. Before,
+  several readers dropped them, which could delete live data or admit a persona:
+  - **Prune:** a garbage-collection prune is refused, and nothing is deleted, while any live or
+    in-grace deployment manifest, retained deployment history or stored function record cannot be
+    decoded. Before, the prune treated what that record referenced as garbage and deleted the
+    blobs and the function's component. A dry run lists the records (`undecodable_records`), and
+    `boatramp prune` prints them. `blob verify` errors naming them.
+  - **Persona check:** the project-wide check that decides whether a legacy, issuer-less persona
+    is kept now fails closed on an undecodable function record. Before, it skipped the record, so
+    the project could look single-issuer.
+  - **Records that now error:** compute workload records, declared managed databases, a project's
+    backend policy and a site's per-host tenant-context map now error instead of reading as
+    partial, absent or empty. Each of them feeds a reconcile, quota, placement or tenancy
+    decision.
+  - **Shared-mode cache coherence:** an invalidation entry that cannot be read or decoded is now a
+    poll error. It used to be skipped, leaving the keys it named cached. The poller then trips the
+    authorization fence and flushes the whole cache.
+  - **Records that stay readable:** a token whose metadata cannot be decoded can still be revoked.
+    The project-delete cascade still removes an undecodable function. The scheduler keeps running
+    every decodable function and logs the others by key.
+- **Duplicate keys in `boatramp.cfg` are refused** at every level, in RON and JSON. They used to
+  be last-wins, so `"control_listen"` set and then set to `null` loaded as unset.
 - **`boatramp.cfg` refuses unknown keys.** A key the schema does not know, in any section and at
   any depth, now fails the load with its section and a did-you-mean (for example
   `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Most sections used
@@ -97,8 +123,12 @@ rolling back.
   - `ServerConfig`, `ServeConfig`, `HandlersConfig`, `ClusterConfig`, `BindingsConfig`,
     `SqlBindingConfig` and `S3IngressCloud` now `deny_unknown_fields`, so deserializing them
     directly from a document with an extra key fails.
-- **`boatramp-core`:** `registry_auth::OperatorRegistryAuth` refuses unknown fields in its
-  scoped form.
+- **`boatramp-core`:**
+  - `registry_auth::OperatorRegistryAuth` refuses unknown fields in its scoped form.
+  - `error::DeployError` (not `#[non_exhaustive]`) gains `UndecodableRecords { what, keys }`.
+  - `DeployStore::list_stored_functions` now errors on an undecodable record. The new
+    `list_stored_functions_lossy` returns `(decoded, undecodable_keys)`.
+  - `GcReport` gains `undecodable_records`; a struct literal needs `..Default::default()`.
 - **`boatramp-server`:** `ServerOptions` gains `control_listen` and `control_bound`.
 
 These structs derive `Default` but are not `#[non_exhaustive]`, so a struct literal without
