@@ -9,7 +9,7 @@ use serde_json::json;
 
 const SDL: &str = r#"type Query { topReviews: [Review] } type Review { id: ID! body: String } extend type User @key(fields: "id") { id: ID! @external reviews: [Review] }"#;
 
-#[boatramp_sdk::handler(route = "POST /", subgraph)]
+#[boatramp_sdk::handler(route = "POST /", authorize = "public", subgraph)]
 fn graphql(ctx: Ctx, req: Request) -> Response {
     Subgraph::new(SDL)
         .query("topReviews", |_ctx, _args| {

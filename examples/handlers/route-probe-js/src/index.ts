@@ -5,5 +5,5 @@
 
 import { handler, text } from "@boatramp/sdk";
 
-handler({ route: "/partner/**" }, (_ctx, req) => text(`partner url=${req.url}\n`));
-handler({ route: "/admin/**" }, (_ctx, req) => text(`admin url=${req.url}\n`));
+handler({ route: "/partner/**", authorize: "public" }, (_ctx, req) => text(`partner url=${req.url}\n`));
+handler({ route: "/admin/**", authorize: "public" }, (_ctx, req) => text(`admin url=${req.url}\n`));

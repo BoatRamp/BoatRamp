@@ -23,7 +23,7 @@
 //!   type User @key(fields: "id") { id: ID! name: String email: String }
 //! "#;
 //!
-//! #[boatramp_sdk::handler(route = "POST /", subgraph)]
+//! #[boatramp_sdk::handler(route = "POST /", authorize = "public", subgraph)]
 //! fn graphql(ctx: Ctx, req: Request) -> Response {
 //!     Subgraph::new(SDL)
 //!         .query("users", |_ctx, _args| Ok(json!([{ "id": "1", "name": "Alice", "email": "a@x" }])))

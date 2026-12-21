@@ -17,7 +17,7 @@ struct Order {
     status: String,
 }
 
-#[handler(route = "GET /orders/:id")]
+#[handler(route = "GET /orders/:id", authorize = "public")]
 fn get(_ctx: Ctx, req: Request) -> Result<Response> {
     let id: i64 = req.param("id").unwrap_or("").parse().map_err(|_| boatramp_sdk::Error::not_found())?;
     let order = Order::select().filter(Order::ID.eq(id)).fetch_one(&orm::open_default()?)?;

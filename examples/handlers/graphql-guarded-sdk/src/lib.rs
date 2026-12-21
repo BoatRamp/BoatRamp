@@ -10,7 +10,7 @@ use serde_json::json;
 const SDL: &str =
     r#"type Query { secrets: [Secret] } type Secret @key(fields: "id") { id: ID! value: String }"#;
 
-#[boatramp_sdk::handler(route = "POST /", subgraph)]
+#[boatramp_sdk::handler(route = "POST /", authorize = "public", subgraph)]
 fn graphql(ctx: Ctx, req: Request) -> Response {
     Subgraph::new(SDL)
         .query("secrets", |_ctx, _args| Ok(json!([{ "id": "1", "value": "s" }])))

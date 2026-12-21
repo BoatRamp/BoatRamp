@@ -323,7 +323,7 @@ impl<M: Message> Sender<'_, M> {
     }
 }
 
-/// Serve one SERVER-STREAMING RPC from a `#[handler(route = …, stream)]`: decode the request
+/// Serve one SERVER-STREAMING RPC from a `#[handler(route = …, authorize = …, stream)]`: decode the request
 /// message, run `f` with a [`Sender`], and end the stream with `f`'s status (an EndStream or
 /// trailers frame). The route must be streaming on the host (`streaming = true`). A Connect-unary
 /// content type is refused (`415`): a streaming RPC is always enveloped.

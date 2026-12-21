@@ -32,12 +32,12 @@ The template declares two routes. In Rust (`src/lib.rs`):
 ```rust
 use boatramp_sdk::{Ctx, Request, Response, Result};
 
-#[boatramp_sdk::handler(route = "/")]
+#[boatramp_sdk::handler(route = "/", authorize = "public")]
 fn index(_ctx: Ctx, req: Request) -> Result<Response> {
     Ok(Response::text(format!("hello from your boatramp function ({})\n", req.path())))
 }
 
-#[boatramp_sdk::handler(route = "GET /hello/:name")]
+#[boatramp_sdk::handler(route = "GET /hello/:name", authorize = "public")]
 fn hello(_ctx: Ctx, req: Request) -> Result<Response> {
     let name = req.param("name").unwrap_or("world");
     Ok(Response::json(&serde_json::json!({ "greeting": format!("hello, {name}!") })))
@@ -49,12 +49,16 @@ In TypeScript (`src/index.ts`):
 ```ts
 import { handler, json, text } from "@boatramp/sdk";
 
-handler({ route: "/" }, (_ctx, req) => text(`hello from your boatramp function (${new URL(req.url).pathname})\n`));
-handler({ route: "GET /hello/:name" }, (_ctx, req) => json({ greeting: `hello, ${req.params.name ?? "world"}!` }));
+handler({ route: "/", authorize: "public" }, (_ctx, req) => text(`hello from your boatramp function (${new URL(req.url).pathname})\n`));
+handler({ route: "GET /hello/:name", authorize: "public" }, (_ctx, req) => json({ greeting: `hello, ${req.params.name ?? "world"}!` }));
 ```
 
 Each handler registers itself: the SDK routes each request to the most specific matching route,
 answers `404` / `405` when none matches, and turns an error into a sanitized `500`.
+Every route says who may call it: `authorize = "public"` makes these two open to anyone. A route
+is never public by omission: leave `authorize` out and the build fails. Use a criterion such as
+`"authenticated"` or `"role(staff)"` for a route that is not open
+([Know the caller and authorize](../how-to/author-with-the-sdk.md#know-the-caller-and-authorize)).
 
 ## 3. Test it off-host
 

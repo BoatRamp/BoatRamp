@@ -11,7 +11,7 @@ test("handler(...) and http(...) calls imported from the SDK are found, with the
     "function later() {", // 6
     '  return h({ route: "/lazy" }, () => "");', // 7
     "}", // 8
-    'const handler = (a: unknown) => a; handler({ route: "/not-the-sdk" });', // 9 (a local, not the SDK's)
+    'const handler = (a: unknown) => a; handler({ route: "/not-the-sdk", authorize: "public" });', // 9 (a local, not the SDK's)
   ].join("\n");
   expect(scanSource("/p/src/a.ts", src)).toEqual([
     { file: "/p/src/a.ts", line: 4, kind: "handler", route: "GET /orders", binding: "list" },
@@ -29,7 +29,7 @@ test("TypeScript lines are the author's lines (mapped back through the transform
     "}",
     "type Id = number;",
     "",
-    'export const create = handler({ route: "POST /orders" }, async (_ctx, req) => {',
+    'export const create = handler({ route: "POST /orders", authorize: "public" }, async (_ctx, req) => {',
     "  const b = (await req.json()) as Body;",
     "  return b.total;",
     "});",

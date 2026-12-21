@@ -150,7 +150,8 @@ A handler normally returns a complete, buffered response. To instead hold one re
 **open** and write its body incrementally — a `text/event-stream` a browser `EventSource`
 consumes, chunked output, or an LLM token stream — mark the route **streaming**. With the
 [SDK](./author-with-the-sdk.md#stream-a-response) that is a
-`#[handler(route = "…", stream)]` body (TypeScript: `handler({ route, stream: true }, …)`), and the route
+`#[handler(route = "…", authorize = "…", stream)]` body (TypeScript:
+`handler({ route, authorize, stream: true }, …)`), and the route
 carries `"streaming": true` in the component's manifest. The guest sets the response head (e.g. `Content-Type: text/event-stream`) and then
 writes body frames over the life of the call; the edge flushes each frame to the client
 promptly.

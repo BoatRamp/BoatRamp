@@ -16,7 +16,7 @@
 use boatramp_sdk::migrate::{self, MigrateError};
 use boatramp_sdk::{Ctx, Request, Response, sql};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, req: Request) -> Response {
     let cmd = String::from_utf8_lossy(req.body());
     let cmd = cmd.trim();

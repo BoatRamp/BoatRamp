@@ -64,7 +64,7 @@ fn ddl(step: &str) -> Option<&'static str> {
     }
 }
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn step(_ctx: Ctx, req: Request) -> Response {
     let Some(sql) = ddl(String::from_utf8_lossy(req.body()).trim()) else {
         return Response::text("unknown step").with_status(400);

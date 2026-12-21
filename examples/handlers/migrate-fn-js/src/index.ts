@@ -58,4 +58,4 @@ http(async (_ctx, req) => {
     default:
       return text("noop");
   }
-});
+}, { authorize: "public" });

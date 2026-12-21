@@ -6,7 +6,7 @@
 use boatramp_sdk::{Ctx, Request, Response, Result};
 
 /// `/` — a greeting (any method).
-#[boatramp_sdk::handler(route = "/")]
+#[boatramp_sdk::handler(route = "/", authorize = "public")]
 fn index(_ctx: Ctx, req: Request) -> Result<Response> {
     Ok(Response::text(format!(
         "hello from your boatramp function ({})\n",
@@ -15,7 +15,7 @@ fn index(_ctx: Ctx, req: Request) -> Result<Response> {
 }
 
 /// `GET /hello/:name` — a JSON greeting for `name`.
-#[boatramp_sdk::handler(route = "GET /hello/:name")]
+#[boatramp_sdk::handler(route = "GET /hello/:name", authorize = "public")]
 fn hello(_ctx: Ctx, req: Request) -> Result<Response> {
     let name = req.param("name").unwrap_or("world");
     Ok(Response::json(

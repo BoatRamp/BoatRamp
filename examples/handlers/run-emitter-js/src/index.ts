@@ -9,14 +9,14 @@ function notFound(e: unknown): never {
   throw e;
 }
 
-handler({ route: "POST /runs" }, (_ctx, req) => {
+handler({ route: "POST /runs", authorize: "public" }, (_ctx, req) => {
   const r = run.create();
   for (let step = 1; step <= 3; step += 1) r.progress({ step });
   if (!new URL(req.url).searchParams.has("hold")) r.result({ done: true });
   return text(r.id);
 });
 
-handler({ route: "GET /runs/:id" }, (_ctx, req) => {
+handler({ route: "GET /runs/:id", authorize: "public" }, (_ctx, req) => {
   const after = new URL(req.url).searchParams.get("after");
   let out = "";
   try {
@@ -29,7 +29,7 @@ handler({ route: "GET /runs/:id" }, (_ctx, req) => {
   return text(out);
 });
 
-handler({ route: "POST /runs/:id/cancel" }, (_ctx, req) => {
+handler({ route: "POST /runs/:id/cancel", authorize: "public" }, (_ctx, req) => {
   try {
     run.open(req.params.id as string).cancel();
   } catch (e) {
@@ -38,7 +38,7 @@ handler({ route: "POST /runs/:id/cancel" }, (_ctx, req) => {
   return text("cancelled");
 });
 
-handler({ route: "POST /runs/:id/emit" }, (_ctx, req) => {
+handler({ route: "POST /runs/:id/emit", authorize: "public" }, (_ctx, req) => {
   try {
     return text(`emitted ${run.open(req.params.id as string).progress({ late: true })}`);
   } catch (e) {
@@ -47,7 +47,7 @@ handler({ route: "POST /runs/:id/emit" }, (_ctx, req) => {
   }
 });
 
-handler({ route: "GET /runs/:id/status" }, (_ctx, req) => {
+handler({ route: "GET /runs/:id/status", authorize: "public" }, (_ctx, req) => {
   try {
     return text(run.open(req.params.id as string).status());
   } catch (e) {

@@ -320,6 +320,19 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
     if !catch_all {
         validate_pattern(&path).map_err(|e| syn::Error::new(route_span, e))?;
     }
+    // Every route declares who may call it: a route is never public by omission (consistent with
+    // the Connect `serve_*!` macros). `"public"` is the explicit open route.
+    let Some((authorize, _)) = args.authorize.clone() else {
+        let which = if catch_all { "#[http]" } else { "#[handler]" };
+        return Err(syn::Error::new(
+            Span::call_site(),
+            format!(
+                "{which} needs `authorize = \"<criterion>\"` — e.g. `authorize = \"role(staff)\"`, \
+                 `authorize = \"authenticated\"`, or `authorize = \"public\"` for an open route \
+                 (a route is never public by omission)"
+            ),
+        ));
+    };
 
     let site = ident.span().unwrap();
     let file = site.file();
@@ -350,9 +363,7 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
     if args.subgraph {
         obj.insert("subgraph".into(), true.into());
     }
-    if let Some((a, _)) = &args.authorize {
-        obj.insert("authorize".into(), a.clone().into());
-    }
+    obj.insert("authorize".into(), authorize.clone().into());
     let mut info = serde_json::Map::new();
     info.insert("fn".into(), qualified.into());
     info.insert("file".into(), file.clone().into());
@@ -387,10 +398,6 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
         quote!(::boatramp_sdk::CallerRule::Required)
     } else {
         quote!(::boatramp_sdk::CallerRule::Optional)
-    };
-    let authorize = match &args.authorize {
-        Some((a, _)) => quote!(::core::option::Option::Some(#a)),
-        None => quote!(::core::option::Option::None),
     };
 
     let (entry_fn, entry_variant) = if stream {
@@ -557,7 +564,7 @@ fn validate_pattern(p: &str) -> Result<(), String> {
 /// #[boatramp_sdk::handler(route = "POST /orders", caller = required, authorize = "role(staff)")]
 /// fn create_order(ctx: Ctx, req: Request) -> Result<Response> { … }
 ///
-/// #[boatramp_sdk::handler(route = "GET /orders/:id/events", stream)]
+/// #[boatramp_sdk::handler(route = "GET /orders/:id/events", authorize = "authenticated", stream)]
 /// fn watch(ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> { … }
 /// ```
 ///
@@ -565,7 +572,9 @@ fn validate_pattern(p: &str) -> Result<(), String> {
 /// - `route = "/path"` or `"METHOD /path"` — boatramp's route globs (`:name`, `*`, `**`);
 /// - `methods = ["GET", "POST"]` — instead of / in addition to a method in `route`;
 /// - `caller = required` — `401` before the handler runs without a host-verified caller;
-/// - `authorize = "<criterion>"` — evaluated by the component's policy before the handler runs;
+/// - `authorize = "<criterion>"` — REQUIRED: evaluated by the component's policy before the
+///   handler runs; `"public"` for an open route (a route is never public by omission — a missing
+///   `authorize` is a compile error);
 /// - `stream` — the handler writes a [`ResponseStream`]; the route is declared streaming in the
 ///   manifest (configure the host route with `streaming = true`);
 /// - `subgraph` — the component is a GraphQL federation subgraph (the manifest's `subgraph`
@@ -591,11 +600,12 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// routing, no `404`/`405`).
 ///
 /// ```ignore
-/// #[boatramp_sdk::http]
+/// #[boatramp_sdk::http(authorize = "public")]
 /// fn handle(ctx: Ctx, req: Request) -> Result<Response> { … }
 /// ```
 ///
-/// Accepts `caller = required`, `authorize = "…"` and `subgraph` like [`macro@handler`].
+/// Requires `authorize = "…"` and accepts `caller = required` and `subgraph` like
+/// [`macro@handler`].
 #[proc_macro_attribute]
 pub fn http(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = match parse_handler_args(attr) {

@@ -35,6 +35,10 @@ existing deployment's config, data or guests.
   - Handlers register themselves through `#[handler(route = "…")]` / `handler(…)`, and one component
     can serve many routes with method dispatch.
   - `caller = required` and `authorize = "role(x)"` checks run before the handler body.
+    `authorize` is required on every route (`#[handler]`, `#[http]`, `handler(…)`, `http(…)`,
+    like Connect services): a criterion, or `"public"` for an open route — a route is never public
+    by omission. Leaving it out is a compile error in Rust and a `function build` error (and a
+    registration-time throw) in TypeScript.
   - A typed, injection-safe `orm` builder and a `sql` module cover all three dialects.
   - Server-sent events (SSE) and an off-host test harness are included.
   - `boatramp function build` runs the SDK pipeline. It checks that every handler is registered,

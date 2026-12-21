@@ -7,7 +7,8 @@
 //!    `route`: `:name` one segment, `*` within a segment, `**` anything incl. `/`), the most
 //!    specific route winning; a path that matches with no method is `405` (with `allow`), no match
 //!    is `404`;
-//! 2. the prologue: `caller = required` with no verified caller is `401`; `authorize = "…"` is
+//! 2. the prologue: `caller = required` with no verified caller is `401`; the route's REQUIRED
+//!    `authorize = "…"` (`"public"` for an open route — a route is never public by omission) is
 //!    evaluated by the [`Policy`](crate::Policy) — denied is `401` (no caller) / `403` — all
 //!    **before** the handler body runs;
 //! 3. the handler; an `Err` becomes its [`Error::Http`](crate::Error::Http) status or a sanitized
@@ -52,10 +53,39 @@ pub enum Entry {
 /// (`boatramp function routes`) is therefore advisory; what is enforced is this dispatch's
 /// prologue (`caller` / `authorize`), which every registered handler runs behind.
 ///
+/// Every route declares `authorize` (`"public"` for an open one) — this compiles:
+///
+/// ```
+/// #[boatramp_sdk::handler(route = "GET /x", authorize = "public")]
+/// fn x(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// #[boatramp_sdk::handler(route = "GET /y", authorize = "role(staff)", caller = required)]
+/// fn y(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("y")
+/// }
+/// ```
+///
+/// and a route without one does not (a route is never public by omission):
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "GET /x")]
+/// fn x(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::http]
+/// fn all(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
 /// ```compile_fail
 /// // Not constructible by hand:
 /// let _ = boatramp_sdk::HandlerDef { route: "/x", methods: &[], name: "x", caller:
-///     boatramp_sdk::CallerRule::Optional, authorize: None, entry: todo!(), catch_all: false,
+///     boatramp_sdk::CallerRule::Optional, authorize: "public", entry: todo!(), catch_all: false,
 ///     file: "x.rs", line: 1 };
 /// ```
 #[derive(Clone, Copy)]
@@ -64,7 +94,7 @@ pub struct HandlerDef {
     methods: &'static [&'static str],
     name: &'static str,
     caller: CallerRule,
-    authorize: Option<&'static str>,
+    authorize: &'static str,
     entry: Entry,
     catch_all: bool,
     file: &'static str,
@@ -79,7 +109,7 @@ impl HandlerDef {
         methods: &'static [&'static str],
         name: &'static str,
         caller: CallerRule,
-        authorize: Option<&'static str>,
+        authorize: &'static str,
         entry: Entry,
         catch_all: bool,
         file: &'static str,
@@ -122,9 +152,9 @@ impl HandlerDef {
         self.caller
     }
 
-    /// The `authorize` criterion.
+    /// The `authorize` criterion (required on every route; `"public"` for an open one).
     #[must_use]
-    pub fn authorize(&self) -> Option<&'static str> {
+    pub fn authorize(&self) -> &'static str {
         self.authorize
     }
 
@@ -527,9 +557,7 @@ pub(crate) fn dispatch(
     if chosen.caller == CallerRule::Required && caller.is_none() {
         return Reply::Full(text(401, "a verified caller is required"));
     }
-    if let Some(criterion) = chosen.authorize
-        && caller::decide(policy, caller.as_ref(), criterion) != Decision::Allow
-    {
+    if caller::decide(policy, caller.as_ref(), chosen.authorize) != Decision::Allow {
         return Reply::Full(if caller.is_none() {
             text(401, "unauthorized")
         } else {
@@ -669,7 +697,7 @@ mod tests {
         methods: &'static [&'static str],
         name: &'static str,
         caller: CallerRule,
-        authorize: Option<&'static str>,
+        authorize: &'static str,
         entry: Entry,
     ) -> HandlerDef {
         HandlerDef::new(
@@ -682,7 +710,7 @@ mod tests {
         &["GET"],
         "t::get",
         CallerRule::Optional,
-        None,
+        "public",
         Entry::Plain(get),
     );
     static LIST: HandlerDef = def(
@@ -690,7 +718,7 @@ mod tests {
         &["GET"],
         "t::list",
         CallerRule::Optional,
-        None,
+        "public",
         Entry::Plain(list),
     );
     static CREATE: HandlerDef = def(
@@ -698,7 +726,7 @@ mod tests {
         &["POST"],
         "t::create",
         CallerRule::Required,
-        Some("role(staff)"),
+        "role(staff)",
         Entry::Plain(create),
     );
     static BOOM: HandlerDef = def(
@@ -706,7 +734,7 @@ mod tests {
         &[],
         "t::boom",
         CallerRule::Optional,
-        Some("public"),
+        "public",
         Entry::Plain(boom),
     );
     static WATCH: HandlerDef = def(
@@ -714,7 +742,7 @@ mod tests {
         &["GET"],
         "t::watch",
         CallerRule::Optional,
-        None,
+        "public",
         Entry::Stream(watch),
     );
     static WATCH_FAILS: HandlerDef = def(
@@ -722,7 +750,7 @@ mod tests {
         &["GET"],
         "t::watch_fails",
         CallerRule::Optional,
-        None,
+        "public",
         Entry::Stream(watch_fails),
     );
     static CUSTOM: HandlerDef = def(
@@ -730,7 +758,7 @@ mod tests {
         &[],
         "t::custom",
         CallerRule::Optional,
-        Some("scope(orders:write)"),
+        "scope(orders:write)",
         Entry::Plain(list),
     );
 
@@ -840,7 +868,7 @@ mod tests {
             &[],
             "t::all",
             CallerRule::Optional,
-            None,
+            "public",
             Entry::Plain(list),
             true,
             "t.rs",
@@ -973,7 +1001,7 @@ mod tests {
             &["GET"],
             "t::a",
             CallerRule::Optional,
-            None,
+            "public",
             Entry::Plain(tie_a),
         );
         static B: HandlerDef = def(
@@ -981,7 +1009,7 @@ mod tests {
             &["GET"],
             "t::b",
             CallerRule::Optional,
-            None,
+            "public",
             Entry::Plain(tie_b),
         );
         static C: HandlerDef = def(
@@ -989,7 +1017,7 @@ mod tests {
             &["POST"],
             "t::c",
             CallerRule::Optional,
-            None,
+            "public",
             Entry::Plain(tie_b),
         );
         let defs: Vec<&'static HandlerDef> = vec![&A, &B, &C];

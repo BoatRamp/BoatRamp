@@ -20,4 +20,4 @@ http(() => {
     // Surface a binding failure (e.g. capability not granted) as a 500 carrying the cause.
     return text(String((e as Error).message), 500);
   }
-});
+}, { authorize: "public" });

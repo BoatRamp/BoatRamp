@@ -48,13 +48,13 @@ themselves — there is no list to keep in sync:
 ```rust
 use boatramp_sdk::{handler, Ctx, Request, Response, Result};
 
-#[handler(route = "GET /orders/:id")]
+#[handler(route = "GET /orders/:id", authorize = "public")]
 fn get_order(_ctx: Ctx, req: Request) -> Result<Response> {
     let id = req.param("id").unwrap_or_default();
     Ok(Response::text(format!("order {id}\n")))
 }
 
-#[handler(route = "POST /orders", caller = required)]
+#[handler(route = "POST /orders", authorize = "authenticated", caller = required)]
 fn create_order(ctx: Ctx, req: Request) -> Result<Response> {
     let owner = ctx.require_caller()?.sub().unwrap_or_default().to_owned();
     // …
@@ -62,6 +62,10 @@ fn create_order(ctx: Ctx, req: Request) -> Result<Response> {
 }
 ```
 
+- `authorize` is **required on every route**: the criterion checked before the body
+  (see [below](#know-the-caller-and-authorize)), or `"public"` for an open route. A
+  route is never public by omission — leaving it out is a compile error (Rust) or a
+  `function build` error (TypeScript), as for Connect services.
 - `route` uses boatramp's route patterns — `:name` captures one segment
   (`req.param("name")`), `*` matches within a segment, `**` matches the rest
   (`req.splat()`). Prefix a method (`"POST /orders"`) or list several with
@@ -99,7 +103,7 @@ client. Configure the host route with `streaming = true` so it runs on the
 streaming lane:
 
 ```rust
-#[handler(route = "GET /orders/:id/events", stream)]
+#[handler(route = "GET /orders/:id/events", authorize = "public", stream)]
 fn events(_ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> {
     out.append_header("content-type", "text/event-stream");
     out.send_event(Some("status"), "open")?;
@@ -117,10 +121,10 @@ on the route and the host verifies the bearer before your component runs.
 Two arguments run **before** your handler body:
 
 - `caller = required` — no verified caller ⇒ `401`.
-- `authorize = "<criterion>"` — the component's policy decides; denied ⇒ `401` (no
-  caller) or `403`. The built-in policy understands `public`, `authenticated` and
-  `role(<name>)` (from the `role` / `roles` claim). **Any other criterion is
-  denied.**
+- `authorize = "<criterion>"` (required) — the component's policy decides; denied ⇒
+  `401` (no caller) or `403`. The built-in policy understands `public`,
+  `authenticated` and `role(<name>)` (from the `role` / `roles` claim). **Any other
+  criterion is denied.**
 
 A role is honoured only from an issuer the policy can trust. With `verify_caller`
 trusting a single issuer, `role(x)` works as written. Under multi-issuer trust it
@@ -602,7 +606,7 @@ use serde_json::json;
 
 const SDL: &str = r#"type Query { users: [User] } type User @key(fields: "id") { id: ID! name: String email: String }"#;
 
-#[boatramp_sdk::handler(route = "POST /", subgraph)]
+#[boatramp_sdk::handler(route = "POST /", authorize = "public", subgraph)]
 fn graphql(ctx: Ctx, req: Request) -> Response {
     Subgraph::new(SDL)
         .query("users", |_ctx, _args| Ok(json!([{ "id": "1", "name": "Alice" }])))
@@ -620,7 +624,7 @@ const sg = new Subgraph(SDL)
   .query("users", () => [{ id: "1", name: "Alice" }])
   .entity("User", (_ctx, repr) => ({ id: repr.id, name: "Alice" }))
   .authorize("User.email", "role(staff)");
-handler({ route: "POST /", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
+handler({ route: "POST /", authorize: "public", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
 ```
 
 `Subgraph` answers `_service` and `_entities`, executes the root fields, and projects nested

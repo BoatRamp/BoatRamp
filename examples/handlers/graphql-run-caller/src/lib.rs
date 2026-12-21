@@ -8,7 +8,7 @@
 use boatramp_sdk::graphql::{GraphqlError, Query};
 use boatramp_sdk::{Ctx, Request, Response};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, req: Request) -> Response {
     // Forward this request's own Authorization to the supergraph (re-verified per subgraph).
     let run = Query::new("{ me { name reviews { body } } }")

@@ -4,7 +4,7 @@
 
 use boatramp_sdk::{Ctx, Request, Response, kv};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, _req: Request) -> Response {
     match count_hit() {
         Ok(hits) => Response::text(format!("hits={hits}\n")),

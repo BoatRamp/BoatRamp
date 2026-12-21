@@ -14,8 +14,8 @@
 //      is `414`, a non-canonical one (dot segments — also `%2e`-encoded — or backslashes) `400`; a path that matches but not for this method is `405` (with `allow`), none
 //      is `404`, and two equally specific routes that both answer it a `500` (never a silent pick);
 //   2. the prologue, BEFORE the handler body: `caller: "required"` with no host-verified caller
-//      is `401`; `authorize: "<criterion>"` is decided by the `Policy` — denied is `401` (no
-//      caller) / `403`;
+//      is `401`; the REQUIRED `authorize: "<criterion>"` (`"public"` for an open route — a route
+//      is never public by omission) is decided by the `Policy` — denied is `401` (no caller) / `403`;
 //   3. the handler; a thrown `HttpError` becomes its status, anything else a sanitized `500`.
 
 import {
@@ -47,8 +47,12 @@ export interface HandlerOptions {
   methods?: readonly string[];
   /** `"required"`: no host-verified caller ⇒ `401` before the handler runs. */
   caller?: "required" | "optional";
-  /** An authorization criterion evaluated by the `Policy` before the handler runs. */
-  authorize?: string;
+  /**
+   * REQUIRED: the authorization criterion evaluated by the `Policy` before the handler runs —
+   * `"public"` for an open route (a route is never public by omission), `"authenticated"`,
+   * `"role(staff)"`, …. A missing one throws at registration (and fails `boatramp function build`).
+   */
+  authorize: string;
   /** The route streams its response (a `Response` with a streamed body); declared in the manifest. */
   stream?: boolean;
   /** A name for the route table (default: derived by the build from the declaration). */
@@ -80,7 +84,7 @@ export interface HandlerDef {
   readonly route: string;
   readonly methods: readonly string[];
   readonly caller: "required" | "optional";
-  readonly authorize: string | undefined;
+  readonly authorize: string;
   readonly stream: boolean;
   readonly name: string | undefined;
   /** The component is a federation subgraph (`subgraph: true`). */
@@ -165,11 +169,7 @@ function parseRoute(opts: HandlerOptions): { path: string; methods: string[] } {
 export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
   const { path, methods } = parseRoute(opts);
   const pattern = Pattern.compile(path);
-  if (opts.authorize !== undefined && parseCriterion(opts.authorize) === undefined) {
-    throw new Error(
-      `handler ${JSON.stringify(opts.route)}: authorize ${JSON.stringify(opts.authorize)} is not a criterion (\`name\` or \`name(arg, …)\`, e.g. "role(staff)")`,
-    );
-  }
+  checkAuthorize(`handler ${JSON.stringify(opts.route)}`, (opts as { authorize?: unknown }).authorize);
   if (opts.caller !== undefined && opts.caller !== "required" && opts.caller !== "optional") {
     throw new Error(`handler ${JSON.stringify(opts.route)}: caller is "required" or "optional"`);
   }
@@ -187,14 +187,30 @@ export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
   });
 }
 
-/** Declare a single-function component: `fn` receives every request (no routing). */
-export function http(
-  fn: HandlerFn,
-  opts: Omit<HandlerOptions, "route" | "methods"> = {},
-): HandlerDef {
-  if (opts.authorize !== undefined && parseCriterion(opts.authorize) === undefined) {
-    throw new Error(`http(): authorize ${JSON.stringify(opts.authorize)} is not a criterion`);
+/**
+ * Every route declares who may call it: `authorize` is required — a criterion, or `"public"` for an
+ * open route. A missing or malformed one throws (at registration: the build probe reports it, and a
+ * component that somehow skipped the build never serves).
+ */
+function checkAuthorize(what: string, authorize: unknown): void {
+  if (authorize === undefined) {
+    throw new Error(
+      `${what}: \`authorize\` is required — e.g. authorize: "role(staff)", "authenticated", or "public" for an open route (a route is never public by omission)`,
+    );
   }
+  if (typeof authorize !== "string" || parseCriterion(authorize) === undefined) {
+    throw new Error(
+      `${what}: authorize ${JSON.stringify(authorize)} is not a criterion (\`name\` or \`name(arg, …)\`, e.g. "role(staff)")`,
+    );
+  }
+}
+
+/**
+ * Declare a single-function component: `fn` receives every request (no routing). `opts.authorize`
+ * is required like on `handler` (`http(fn, { authorize: "public" })` for an open component).
+ */
+export function http(fn: HandlerFn, opts: Omit<HandlerOptions, "route" | "methods">): HandlerDef {
+  checkAuthorize("http()", (opts as { authorize?: unknown } | undefined)?.authorize);
   return register({
     route: "",
     methods: [],
@@ -490,7 +506,7 @@ export async function dispatch(
   if (chosen.caller === "required" && caller === undefined) {
     return plain(401, "a verified caller is required");
   }
-  if (chosen.authorize !== undefined && decide(policy, caller, chosen.authorize) !== "allow") {
+  if (decide(policy, caller, chosen.authorize) !== "allow") {
     return caller === undefined ? plain(401, "unauthorized") : plain(403, "forbidden");
   }
   const ctx = new Ctx(caller, policy, chosen.route, chosen.name);

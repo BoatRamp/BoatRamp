@@ -8,7 +8,7 @@
 use boatramp_sdk::invoke::{self, InvokeError};
 use boatramp_sdk::{Ctx, Request, Response};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, req: Request) -> Response {
     let path = req.header("x-invoke-path").unwrap_or("/").to_string();
     // Forwarding mode (host-authority header gate): when the caller names an `x-invoke-target`,

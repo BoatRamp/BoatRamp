@@ -16,7 +16,7 @@ const Order = defineTable("orders", {
 });
 
 // Handlers register when their module is imported.
-export const list = handler({ route: "GET /orders" }, () =>
+export const list = handler({ route: "GET /orders", authorize: "public" }, () =>
   json(
     Order.select()
       .columnAs(relatedCount("order_lines", col("order_lines.order_id").eq(col("orders.id"))), "lines")
@@ -36,8 +36,10 @@ export const pay = handler(
 );
 ```
 
-- **Handlers** — `handler({ route, methods, caller, authorize, stream }, fn)` (or `http(fn)` for a
-  single-function component) registers when its module is evaluated. The SDK serves the
+- **Handlers** — `handler({ route, authorize, methods, caller, stream }, fn)` (or
+  `http(fn, { authorize })` for a single-function component) registers when its module is
+  evaluated. `authorize` is required on every route — a criterion, or `"public"` for an open one
+  (a route is never public by omission). The SDK serves the
   component's `wasi:http/incoming-handler` with web-standard `Request`/`Response`, routes with
   boatramp's own globs (most specific wins, `404`/`405` + `allow`), and runs the prologue before
   the handler body: `caller: "required"` without a host-verified caller is `401`; `authorize` is

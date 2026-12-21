@@ -18,4 +18,4 @@ http(() => {
   } catch (e) {
     return text(`increment: ${(e as kv.KvError).kind ?? String(e)}`, 500);
   }
-});
+}, { authorize: "public" });

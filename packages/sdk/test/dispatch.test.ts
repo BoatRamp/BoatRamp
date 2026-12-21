@@ -27,19 +27,45 @@ const req = (method: string, path: string, claims?: object, trust = "single") =>
     }),
   );
 
+// Owner decision: every route declares who may call it — a route is never public by omission.
+describe("authorize is required on every route", () => {
+  test("handler(...) / http(...) without authorize (or with a malformed one) throw at registration", () => {
+    const noAuth = { route: "/x" } as unknown as Parameters<typeof handler>[0];
+    expect(() => handler(noAuth, () => "x")).toThrow(/`authorize` is required.*never public by omission/);
+    expect(() => http(() => "x", {} as unknown as Parameters<typeof http>[1])).toThrow(/`authorize` is required/);
+    expect(() => http(() => "x", undefined as unknown as Parameters<typeof http>[1])).toThrow(/`authorize` is required/);
+    expect(() => handler({ route: "/y", authorize: "role(" }, () => "y")).toThrow(/not a criterion/);
+    expect(registered()).toHaveLength(0);
+  });
+
+  test('"public" is the explicit open route; anything else is decided before the body', async () => {
+    let ran = 0;
+    handler({ route: "/open", authorize: "public" }, () => "open");
+    handler({ route: "/staff", authorize: "role(staff)" }, () => {
+      ran++;
+      return "staff";
+    });
+    expect(await (await dispatch(req("GET", "/open"))).text()).toBe("open");
+    expect((await dispatch(req("GET", "/staff"))).status).toBe(401);
+    expect((await dispatch(req("GET", "/staff", { sub: "u", roles: ["x"] }))).status).toBe(403);
+    expect(ran).toBe(0);
+    expect(await (await dispatch(req("GET", "/staff", { sub: "u", roles: ["staff"] }))).text()).toBe("staff");
+  });
+});
+
 describe("routing", () => {
   test("the most specific route wins; captures reach the handler", async () => {
-    handler({ route: "GET /orders/:id" }, (_ctx, r) => `get ${r.params.id}`);
-    handler({ route: "GET /orders/new" }, () => "new");
-    handler({ route: "/files/**" }, (_ctx, r) => `file ${r.splat}`);
+    handler({ route: "GET /orders/:id", authorize: "public" }, (_ctx, r) => `get ${r.params.id}`);
+    handler({ route: "GET /orders/new", authorize: "public" }, () => "new");
+    handler({ route: "/files/**", authorize: "public" }, (_ctx, r) => `file ${r.splat}`);
     expect(await (await dispatch(req("GET", "/orders/7"))).text()).toBe("get 7");
     expect(await (await dispatch(req("GET", "/orders/new"))).text()).toBe("new");
     expect(await (await dispatch(req("PUT", "/files/a/b.txt"))).text()).toBe("file a/b.txt");
   });
 
   test("no route is 404; a path without the method is 405 with allow", async () => {
-    handler({ route: "POST /orders" }, () => "created");
-    handler({ route: "/orders", methods: ["PUT"] }, () => "replaced");
+    handler({ route: "POST /orders", authorize: "public" }, () => "created");
+    handler({ route: "/orders", authorize: "public", methods: ["PUT"] }, () => "replaced");
     const nf = await dispatch(req("GET", "/nope"));
     expect(nf.status).toBe(404);
     const na = await dispatch(req("GET", "/orders"));
@@ -48,15 +74,15 @@ describe("routing", () => {
   });
 
   test("an http(fn) component receives every request", async () => {
-    http(() => "all");
+    http(() => "all", { authorize: "public" });
     expect(await (await dispatch(req("DELETE", "/x/y"))).text()).toBe("all");
   });
 
   test("mixing http(fn) with routes, or nothing registered, is a 500", async () => {
     expect((await dispatch(req("GET", "/"))).status).toBe(500);
     resetRegistry(); // dispatching the registry sealed it
-    http(() => "all");
-    handler({ route: "/a" }, () => "a");
+    http(() => "all", { authorize: "public" });
+    handler({ route: "/a", authorize: "public" }, () => "a");
     expect((await dispatch(req("GET", "/a"))).status).toBe(500);
   });
 });
@@ -69,8 +95,8 @@ const rawReq = (method: string, path: string) =>
 describe("raw-path routing (parity with the host and the Rust SDK)", () => {
   test("a dot-segment or backslash path is refused 400, never routed elsewhere", async () => {
     let admin = 0;
-    handler({ route: "/partner/**" }, () => "partner");
-    handler({ route: "/admin/**" }, () => {
+    handler({ route: "/partner/**", authorize: "public" }, () => "partner");
+    handler({ route: "/admin/**", authorize: "public" }, () => {
       admin += 1;
       return "admin";
     });
@@ -95,16 +121,16 @@ describe("raw-path routing (parity with the host and the Rust SDK)", () => {
   });
 
   test("an over-long path is 414 before matching", async () => {
-    handler({ route: "/f/:x" }, (_c, r) => r.params.x ?? "");
+    handler({ route: "/f/:x", authorize: "public" }, (_c, r) => r.params.x ?? "");
     expect((await dispatch(req("GET", `/f/${"a".repeat(8 * 1024)}`))).status).toBe(414);
     const atCap = "a".repeat(8 * 1024 - "/f/".length);
     expect((await dispatch(req("GET", `/f/${atCap}`))).status).toBe(200);
   });
 
   test("two equally specific routes answering one request fail closed (500)", async () => {
-    handler({ route: "GET /a/:id" }, () => "a");
-    handler({ route: "GET /a/*" }, () => "b");
-    handler({ route: "POST /a/:x" }, () => "c");
+    handler({ route: "GET /a/:id", authorize: "public" }, () => "a");
+    handler({ route: "GET /a/*", authorize: "public" }, () => "b");
+    handler({ route: "POST /a/:x", authorize: "public" }, () => "c");
     expect((await dispatch(req("GET", "/a/1"))).status).toBe(500);
     expect(await (await dispatch(req("POST", "/a/1"))).text()).toBe("c");
     expect(await (await dispatch(req("GET", "/a/"))).text()).toBe("b");
@@ -113,14 +139,14 @@ describe("raw-path routing (parity with the host and the Rust SDK)", () => {
 
 describe("the route table is fixed once serving starts", () => {
   test("registrations are frozen and a late handler(...) / setPolicy throws", async () => {
-    const d = handler({ route: "/a" }, () => "a");
+    const d = handler({ route: "/a", authorize: "public" }, () => "a");
     expect(Object.isFrozen(d)).toBe(true);
     expect(Object.isFrozen(d.methods)).toBe(true);
     expect(Object.isFrozen(registered())).toBe(true);
     expect(() => (registered() as unknown as unknown[]).push(d)).toThrow();
     await dispatch(req("GET", "/a"));
-    expect(() => handler({ route: "/late" }, () => "late")).toThrow(/started serving/);
-    expect(() => http(() => "late")).toThrow(/started serving/);
+    expect(() => handler({ route: "/late", authorize: "public" }, () => "late")).toThrow(/started serving/);
+    expect(() => http(() => "late", { authorize: "public" })).toThrow(/started serving/);
     expect(() => setPolicy({ decide: () => "allow" })).toThrow(/started serving/);
     expect((await dispatch(req("GET", "/late"))).status).toBe(404);
   });
@@ -129,7 +155,7 @@ describe("the route table is fixed once serving starts", () => {
 describe("the prologue runs before the handler body", () => {
   test("caller: required without a verified caller is 401", async () => {
     let ran = false;
-    handler({ route: "/me", caller: "required" }, (ctx) => {
+    handler({ route: "/me", authorize: "public", caller: "required" }, (ctx) => {
       ran = true;
       return ctx.requireCaller().sub ?? "";
     });
@@ -173,18 +199,18 @@ describe("the prologue runs before the handler body", () => {
 
   test("a malformed authorize is refused at registration", () => {
     expect(() => handler({ route: "/x", authorize: "role(" }, () => "")).toThrow(/criterion/);
-    expect(() => handler({ route: "x" }, () => "")).toThrow(/starts with \//);
-    expect(() => handler({ route: "/:" }, () => "")).toThrow();
+    expect(() => handler({ route: "x", authorize: "public" }, () => "")).toThrow(/starts with \//);
+    expect(() => handler({ route: "/:", authorize: "public" }, () => "")).toThrow();
   });
 });
 
 describe("results and errors", () => {
   test("return values convert to responses", async () => {
-    handler({ route: "/s" }, () => "text");
-    handler({ route: "/o" }, () => ({ a: 1 }));
-    handler({ route: "/n" }, () => undefined);
-    handler({ route: "/r" }, () => json({ created: true }, 201));
-    handler({ route: "/async" }, async () => {
+    handler({ route: "/s", authorize: "public" }, () => "text");
+    handler({ route: "/o", authorize: "public" }, () => ({ a: 1 }));
+    handler({ route: "/n", authorize: "public" }, () => undefined);
+    handler({ route: "/r", authorize: "public" }, () => json({ created: true }, 201));
+    handler({ route: "/async", authorize: "public" }, async () => {
       await new Promise((r) => setTimeout(r, 1));
       return "later";
     });
@@ -197,10 +223,10 @@ describe("results and errors", () => {
   });
 
   test("an HttpError is its status; anything else is a sanitized 500", async () => {
-    handler({ route: "/conflict" }, () => {
+    handler({ route: "/conflict", authorize: "public" }, () => {
       throw new HttpError(409, "already exists");
     });
-    handler({ route: "/boom" }, () => {
+    handler({ route: "/boom", authorize: "public" }, () => {
       throw new Error("secret detail");
     });
     const c = await dispatch(req("GET", "/conflict"));
@@ -214,7 +240,7 @@ describe("results and errors", () => {
   test("an HttpError status outside 200-599 is a sanitized 500 (parity with Rust)", async () => {
     for (const s of [0, 99, 100, 199, 600, 1000, 404.5]) {
       resetRegistry();
-      handler({ route: "/x" }, () => {
+      handler({ route: "/x", authorize: "public" }, () => {
         throw new HttpError(s, "secret");
       });
       const r = await dispatch(req("GET", "/x"));
@@ -229,7 +255,7 @@ describe("results and errors", () => {
         return outcome === "ok" ? new Caller({ sub: "app" }, "guest") : undefined;
       },
     });
-    handler({ route: "/me/:how" }, async (ctx, r) => {
+    handler({ route: "/me/:how", authorize: "public" }, async (ctx, r) => {
       const c = await ctx.authenticate(auth(r.params.how as "none" | "ok" | "bad"), r);
       return `${c?.sub ?? "-"} ${ctx.caller?.sub ?? "-"}`;
     });
@@ -239,7 +265,7 @@ describe("results and errors", () => {
   });
 
   test("multiple Set-Cookie headers survive", async () => {
-    handler({ route: "/c" }, () => {
+    handler({ route: "/c", authorize: "public" }, () => {
       const h = new Headers();
       h.append("set-cookie", "a=1");
       h.append("set-cookie", "b=2");
@@ -250,8 +276,8 @@ describe("results and errors", () => {
 });
 
 test("handlers register in module order (auto-registration)", () => {
-  handler({ route: "/a" }, () => "");
-  handler({ route: "POST /b", stream: true, name: "b" }, () => "");
+  handler({ route: "/a", authorize: "public" }, () => "");
+  handler({ route: "POST /b", authorize: "public", stream: true, name: "b" }, () => "");
   expect(registered().map((d) => [d.route, d.methods, d.stream, d.name])).toEqual([
     ["/a", [], false, undefined],
     ["/b", ["POST"], true, "b"],
@@ -259,7 +285,7 @@ test("handlers register in module order (auto-registration)", () => {
 });
 
 test("a malformed JSON body is a 400 from req.json(), not a 500", async () => {
-  handler({ route: "POST /j" }, async (_ctx, r) => (await r.json()) as object);
+  handler({ route: "POST /j", authorize: "public" }, async (_ctx, r) => (await r.json()) as object);
   const bad = await dispatch(new Request("http://site/j", { method: "POST", body: "not json" }));
   expect(bad.status).toBe(400);
   const ok = await dispatch(new Request("http://site/j", { method: "POST", body: '{"a":1}' }));
@@ -268,7 +294,7 @@ test("a malformed JSON body is a 400 from req.json(), not a 500", async () => {
 
 test("eventStream writes server-sent events", async () => {
   const { eventStream } = await import("../src/app.js");
-  handler({ route: "/events", stream: true }, () =>
+  handler({ route: "/events", authorize: "public", stream: true }, () =>
     eventStream(async (out) => {
       out.send("status", "paid");
       out.send(undefined, "a\nb");
@@ -284,7 +310,7 @@ describe("host provenance", () => {
   // The independent review's scenario: app code builds (or rebuilds / relays) a request carrying
   // the identity headers itself — never a verified caller.
   test("identity headers on an app-built or rebuilt request verify nothing", async () => {
-    handler({ route: "GET /who", caller: "required" }, (ctx) => ctx.caller?.verifiedTenant()?.id ?? "none");
+    handler({ route: "GET /who", authorize: "public", caller: "required" }, (ctx) => ctx.caller?.verifiedTenant()?.id ?? "none");
     const headers = {
       [VERIFIED_CLAIMS_HEADER]: '{"sub":"x","tid":"victim"}',
       [VERIFIED_ISSUER_TRUST_HEADER]: "single",

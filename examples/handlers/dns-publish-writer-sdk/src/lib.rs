@@ -5,7 +5,7 @@
 use boatramp_sdk::dns::publish::{self, PublishError, Record};
 use boatramp_sdk::{Ctx, Request, Response};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, req: Request) -> Response {
     let body = if req.path().starts_with("/ns") {
         [

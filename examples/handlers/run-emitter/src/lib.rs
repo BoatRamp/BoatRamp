@@ -19,7 +19,7 @@ fn not_found(e: RunError) -> Error {
     }
 }
 
-#[handler(route = "POST /runs")]
+#[handler(route = "POST /runs", authorize = "public")]
 fn create(_ctx: Ctx, req: Request) -> Result<Response> {
     let r = run::create()?;
     for step in 1..=3 {
@@ -31,7 +31,7 @@ fn create(_ctx: Ctx, req: Request) -> Result<Response> {
     Ok(Response::text(r.id().to_string()))
 }
 
-#[handler(route = "GET /runs/:id")]
+#[handler(route = "GET /runs/:id", authorize = "public")]
 fn attach(_ctx: Ctx, req: Request) -> Result<Response> {
     let id = req.param("id").unwrap_or_default();
     let after = req.query_param("after").and_then(|a| a.parse().ok());
@@ -48,7 +48,7 @@ fn attach(_ctx: Ctx, req: Request) -> Result<Response> {
     Ok(Response::text(out))
 }
 
-#[handler(route = "POST /runs/:id/cancel")]
+#[handler(route = "POST /runs/:id/cancel", authorize = "public")]
 fn cancel(_ctx: Ctx, req: Request) -> Result<Response> {
     run::open(req.param("id").unwrap_or_default())
         .cancel()
@@ -56,7 +56,7 @@ fn cancel(_ctx: Ctx, req: Request) -> Result<Response> {
     Ok(Response::text("cancelled"))
 }
 
-#[handler(route = "POST /runs/:id/emit")]
+#[handler(route = "POST /runs/:id/emit", authorize = "public")]
 fn emit(_ctx: Ctx, req: Request) -> Result<Response> {
     let r = run::open(req.param("id").unwrap_or_default());
     Ok(match r.progress(&serde_json::json!({ "late": true })) {
@@ -67,7 +67,7 @@ fn emit(_ctx: Ctx, req: Request) -> Result<Response> {
     })
 }
 
-#[handler(route = "GET /runs/:id/status")]
+#[handler(route = "GET /runs/:id/status", authorize = "public")]
 fn status(_ctx: Ctx, req: Request) -> Result<Response> {
     let s = run::open(req.param("id").unwrap_or_default())
         .status()

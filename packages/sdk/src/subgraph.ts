@@ -13,7 +13,7 @@
 //     .query("users", () => [{ id: "1", name: "Alice" }])
 //     .entity("User", (_ctx, repr) => ({ id: repr.id, name: "Alice" }))
 //     .authorize("User.email", "role(staff)");
-//   handler({ route: "POST /", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
+//   handler({ route: "POST /", authorize: "public", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
 //
 // Resolvers return plain JSON (or a Promise of it); nested fields are read from it (or computed by
 // a `field` resolver). Only what the query selects AND the schema declares is returned: a composite

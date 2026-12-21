@@ -8,7 +8,7 @@ import { Setting } from "./schema.js";
  * GET /settings — the effective settings: the caller's own override of a key wins over the shared
  * base row.
  */
-export const settings = handler({ route: "GET /settings" }, () => {
+export const settings = handler({ route: "GET /settings", authorize: "public" }, () => {
   sql
     .open()
     .execute(

@@ -6,7 +6,7 @@
 //! ```ignore
 //! use boatramp_sdk::{handler, orm, Ctx, Request, Response, Result};
 //!
-//! #[handler(route = "GET /orders/:id")]
+//! #[handler(route = "GET /orders/:id", authorize = "public")]
 //! fn get_order(ctx: Ctx, req: Request) -> Result<Response> {
 //!     let db = orm::open_default()?;
 //!     let id: i64 = req.param("id").unwrap_or("").parse().map_err(|_| boatramp_sdk::Error::not_found())?;
@@ -141,7 +141,7 @@ pub mod __private {
         methods: &'static [&'static str],
         name: &'static str,
         caller: crate::CallerRule,
-        authorize: Option<&'static str>,
+        authorize: &'static str,
         entry: Entry,
         catch_all: bool,
         file: &'static str,

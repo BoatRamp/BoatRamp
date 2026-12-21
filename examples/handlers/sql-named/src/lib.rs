@@ -6,7 +6,7 @@
 
 use boatramp_sdk::{Ctx, Request, Response, Result, params, sql};
 
-#[boatramp_sdk::http]
+#[boatramp_sdk::http(authorize = "public")]
 fn handle(_ctx: Ctx, _req: Request) -> Response {
     match run() {
         Ok(summary) => Response::text(summary),

@@ -361,7 +361,7 @@ one connection out. Omit it for **unlimited** (the default — existing deploys 
 | Use | Primitive | Guest code per connection? |
 | --- | --- | --- |
 | Fan a topic out to many subscribers (presence, notifications, dashboards) | **`stream`** (this section) | No — host-only pub/sub |
-| One request, one long response body the handler writes incrementally (token streaming, a progress feed from a single call) | a **streaming handler** (`streaming: true` + an SDK `#[handler(route = "…", stream)]` body — see [Stream a response](./author-with-the-sdk.md#stream-a-response)) | Yes — one `handle` call holds the body open |
+| One request, one long response body the handler writes incrementally (token streaming, a progress feed from a single call) | a **streaming handler** (`streaming: true` + an SDK `#[handler(route = "…", authorize = "…", stream)]` body — see [Stream a response](./author-with-the-sdk.md#stream-a-response)) | Yes — one `handle` call holds the body open |
 | A resumable, bidirectional channel that runs *your* code per inbound frame (agent UIs, chat with tool calls) | **`session`** (see [Build a duplex agent session](./sessions.md)) | Yes — re-entered per frame |
 
 [SSE]: https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events

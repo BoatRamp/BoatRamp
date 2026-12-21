@@ -14,4 +14,4 @@ const guarded = new Subgraph(SDL)
   .authorize("Query", "role(staff)")
   .requireCaller();
 
-handler({ route: "POST /", subgraph: true }, (ctx, req) => guarded.serve(ctx, req));
+handler({ route: "POST /", authorize: "public", subgraph: true }, (ctx, req) => guarded.serve(ctx, req));

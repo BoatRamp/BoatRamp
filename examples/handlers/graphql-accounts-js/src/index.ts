@@ -18,4 +18,4 @@ const accounts = new Subgraph(SDL)
     return name === undefined ? null : { id: repr.id, name };
   });
 
-handler({ route: "POST /", subgraph: true }, (ctx, req) => accounts.serve(ctx, req));
+handler({ route: "POST /", authorize: "public", subgraph: true }, (ctx, req) => accounts.serve(ctx, req));

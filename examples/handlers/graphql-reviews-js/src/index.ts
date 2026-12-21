@@ -15,4 +15,4 @@ const reviews = new Subgraph(SDL)
     return { id, reviews: [{ id: `r-${id}`, body: `review for ${id}` }] };
   });
 
-handler({ route: "POST /", subgraph: true }, (ctx, req) => reviews.serve(ctx, req));
+handler({ route: "POST /", authorize: "public", subgraph: true }, (ctx, req) => reviews.serve(ctx, req));

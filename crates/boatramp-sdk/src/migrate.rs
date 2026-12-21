@@ -9,7 +9,7 @@
 //! ```ignore
 //! use boatramp_sdk::{http, migrate, Ctx, Request, Response, Result};
 //!
-//! #[http]
+//! #[http(authorize = "public")]
 //! fn step(_ctx: Ctx, req: Request) -> Result<Response> {
 //!     migrate::exec("ALTER TABLE orders ADD COLUMN note TEXT")?;
 //!     let (n,): (i64,) = migrate::query_one("SELECT count(*) FROM orders")?;

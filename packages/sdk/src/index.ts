@@ -3,7 +3,7 @@
 //   import { handler, json } from "@boatramp/sdk";
 //   import * as sql from "@boatramp/sdk/sql";
 //
-//   handler({ route: "GET /count" }, () => {
+//   handler({ route: "GET /count", authorize: "public" }, () => {
 //     const db = sql.open();
 //     return json({ n: db.queryOne("SELECT count(*) AS n FROM hits").int("n") });
 //   });

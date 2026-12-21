@@ -6,7 +6,7 @@
 import { handler, json, text } from "@boatramp/sdk";
 
 // `/` — a greeting (any method).
-handler({ route: "/" }, (_ctx, req) => text(`hello from your boatramp function (${new URL(req.url).pathname})\n`));
+handler({ route: "/", authorize: "public" }, (_ctx, req) => text(`hello from your boatramp function (${new URL(req.url).pathname})\n`));
 
 // `GET /hello/:name` — a JSON greeting for `name`.
-handler({ route: "GET /hello/:name" }, (_ctx, req) => json({ greeting: `hello, ${req.params.name ?? "world"}!` }));
+handler({ route: "GET /hello/:name", authorize: "public" }, (_ctx, req) => json({ greeting: `hello, ${req.params.name ?? "world"}!` }));

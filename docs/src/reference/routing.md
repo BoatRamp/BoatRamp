@@ -262,7 +262,7 @@ Matched after redirects, before static lookup. See
 | `methods` | list\<string\> | `[]` (all) | HTTP methods answered (`GET`, `POST`, …). |
 | `component` | string | — | Path to the component `.wasm` within the deployment. |
 | `imports` | list\<string\> | `[]` | Requested capabilities — see [imports](#imports). |
-| `streaming` | bool | `false` | A **streaming** handler: the guest writes its response body incrementally (SSE, chunked, agent token streaming) — with the [SDK](../how-to/author-with-the-sdk.md), a `#[handler(route = …, stream)]` body. Served on the isolated streaming lane (its own concurrency budget + a much larger wall-clock), so a long-lived stream never holds a fast-request slot. |
+| `streaming` | bool | `false` | A **streaming** handler: the guest writes its response body incrementally (SSE, chunked, agent token streaming) — with the [SDK](../how-to/author-with-the-sdk.md), a `#[handler(route = …, authorize = …, stream)]` body. Served on the isolated streaming lane (its own concurrency budget + a much larger wall-clock), so a long-lived stream never holds a fast-request slot. |
 | `limits` | HandlerLimits | — | Optional resource caps, intersected with the site caps at activation. |
 | `env` | map\<string, string\> | `{}` | Static environment variables. **Never secrets** — a credential-shaped value is rejected at validate; use `[handlers].secrets` in `boatramp.cfg` for those. |
 | `invoke_targets` | list\<string\> | `[]` | Function names this handler may call via the `invoke` import — see [invoke_targets](#invoke_targets). |

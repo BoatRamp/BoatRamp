@@ -72,7 +72,7 @@ fn id_param(req: &Request) -> Result<i64> {
 }
 
 /// `GET /orders[?status=…]` — every order with its line count, newest first.
-#[handler(route = "GET /orders")]
+#[handler(route = "GET /orders", authorize = "public")]
 pub fn list(_ctx: Ctx, req: Request) -> Result<Response> {
     let db = db()?;
     let mut q = Order::select()
@@ -97,7 +97,7 @@ struct NewOrder {
 }
 
 /// `POST /orders` `{"total": 12.5}` — a new open order owned by the verified caller.
-#[handler(route = "POST /orders", caller = required)]
+#[handler(route = "POST /orders", authorize = "public", caller = required)]
 pub fn create(ctx: Ctx, req: Request) -> Result<Response> {
     let caller = ctx.require_caller()?;
     let body: NewOrder = req.json()?;
@@ -117,7 +117,7 @@ pub fn create(ctx: Ctx, req: Request) -> Result<Response> {
 }
 
 /// `GET /orders/:id`.
-#[handler(route = "GET /orders/:id")]
+#[handler(route = "GET /orders/:id", authorize = "public")]
 pub fn get(_ctx: Ctx, req: Request) -> Result<Response> {
     let id = id_param(&req)?;
     let order = Order::select().filter(Order::ID.eq(id)).fetch_one(&db()?)?;
@@ -130,7 +130,7 @@ struct NewLine {
 }
 
 /// `POST /orders/:id/lines` `{"sku": "…"}`.
-#[handler(route = "POST /orders/:id/lines")]
+#[handler(route = "POST /orders/:id/lines", authorize = "public")]
 pub fn add_line(_ctx: Ctx, req: Request) -> Result<Response> {
     let id = id_param(&req)?;
     let line: NewLine = req.json()?;
@@ -158,7 +158,7 @@ pub fn pay(_ctx: Ctx, req: Request) -> Result<Response> {
 }
 
 /// `GET /orders/:id/events` — the order's state as server-sent events.
-#[handler(route = "GET /orders/:id/events", stream)]
+#[handler(route = "GET /orders/:id/events", authorize = "public", stream)]
 pub fn events(_ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> {
     let id = id_param(&req)?;
     let db = db()?;
@@ -179,7 +179,7 @@ pub fn events(_ctx: Ctx, req: Request, out: &mut ResponseStream) -> Result<()> {
 /// `GET /settings` — the effective settings: the caller's own override of a key wins over the
 /// shared base row. The route runs under in-site tenancy, where the host confines every statement
 /// (and refuses raw DDL), so the `settings (tenant_id, key, value)` table comes from a migration.
-#[handler(route = "GET /settings")]
+#[handler(route = "GET /settings", authorize = "public")]
 pub fn settings(_ctx: Ctx, _req: Request) -> Result<Response> {
     let rows = Setting::select()
         .own_first()

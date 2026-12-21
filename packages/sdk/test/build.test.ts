@@ -50,22 +50,22 @@ describe("the componentize invocation", () => {
 describe("the completeness check", () => {
   test("handlers across modules register: the route table names each one", async () => {
     const dir = project({
-      "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nexport const health = handler({ route: "GET /health" }, () => "ok");\n',
+      "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nexport const health = handler({ route: "GET /health", authorize: "public" }, () => "ok");\n',
       "src/orders.ts":
-        'import { handler } from "@boatramp/sdk";\nexport const create = handler({ route: "POST /orders", caller: "required", authorize: "role(staff)" }, () => "");\nexport const watch = handler({ route: "GET /orders/:id/events", stream: true }, () => "");\n',
+        'import { handler } from "@boatramp/sdk";\nexport const create = handler({ route: "POST /orders", caller: "required", authorize: "role(staff)" }, () => "");\nexport const watch = handler({ route: "GET /orders/:id/events", authorize: "public", stream: true }, () => "");\n',
     });
     const r = await build({ projectDir: dir, checkOnly: true, ...quiet });
     expect(r.handlers.map((h) => [h.fn, h.route, h.methods, h.caller, h.authorize, h.stream, h.line])).toEqual([
       ["src/orders::create", "/orders", ["POST"], "required", "role(staff)", false, 2],
-      ["src/orders::watch", "/orders/:id/events", ["GET"], "optional", undefined, true, 3],
-      ["src/index::health", "/health", ["GET"], "optional", undefined, false, 3],
+      ["src/orders::watch", "/orders/:id/events", ["GET"], "optional", "public", true, 3],
+      ["src/index::health", "/health", ["GET"], "optional", "public", false, 3],
     ]);
   });
 
   test("a module the entry never imports: the build fails, naming it", async () => {
     const dir = project({
-      "src/index.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\n',
-      "src/admin.ts": 'import { handler } from "@boatramp/sdk";\nexport const purge = handler({ route: "POST /admin/purge" }, () => "");\n',
+      "src/index.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a", authorize: "public" }, () => "a");\n',
+      "src/admin.ts": 'import { handler } from "@boatramp/sdk";\nexport const purge = handler({ route: "POST /admin/purge", authorize: "public" }, () => "");\n',
     });
     const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
     expect(err).toBeInstanceOf(CompletenessError);
@@ -75,10 +75,19 @@ describe("the completeness check", () => {
     expect(err.message).toContain("src/admin.ts is never imported by the entry (src/index.ts)");
   });
 
+  test("a route without authorize fails the build (the probe registers it), naming the route", async () => {
+    const dir = project({
+      "src/index.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\n',
+    });
+    const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err.message)).toContain('handler "/a": `authorize` is required');
+  });
+
   test("a handler(...) that does not run at module load (inside a function): fails", async () => {
     const dir = project({
       "src/index.ts":
-        'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\nexport function registerLater() {\n  handler({ route: "/b" }, () => "b");\n}\n',
+        'import { handler } from "@boatramp/sdk";\nhandler({ route: "/a", authorize: "public" }, () => "a");\nexport function registerLater() {\n  handler({ route: "/b", authorize: "public" }, () => "b");\n}\n',
     });
     const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
     expect(err).toBeInstanceOf(CompletenessError);
@@ -90,8 +99,8 @@ describe("the completeness check", () => {
   test('a bare import tree-shaken under "sideEffects": false: fails (bundled, never registered)', async () => {
     const dir = project(
       {
-        "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nhandler({ route: "/a" }, () => "a");\n',
-        "src/orders.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/orders" }, () => "");\n',
+        "src/index.ts": 'import "./orders.js";\nimport { handler } from "@boatramp/sdk";\nhandler({ route: "/a", authorize: "public" }, () => "a");\n',
+        "src/orders.ts": 'import { handler } from "@boatramp/sdk";\nhandler({ route: "/orders", authorize: "public" }, () => "");\n',
       },
       { sideEffects: false },
     );
@@ -104,7 +113,7 @@ describe("the completeness check", () => {
   test("a host call at module top level fails the probe with the import's name", async () => {
     const dir = project({
       "src/index.ts":
-        'import { handler } from "@boatramp/sdk";\nimport * as sql from "@boatramp/sdk/sql";\nconst db = sql.open();\nhandler({ route: "/a" }, () => String(db));\n',
+        'import { handler } from "@boatramp/sdk";\nimport * as sql from "@boatramp/sdk/sql";\nconst db = sql.open();\nhandler({ route: "/a", authorize: "public" }, () => String(db));\n',
     });
     const err = await build({ projectDir: dir, checkOnly: true, ...quiet }).catch((e) => e);
     expect(err).toBeInstanceOf(BuildError);
@@ -125,12 +134,12 @@ describe("a full build", () => {
         'import * as sql from "@boatramp/sdk/sql";',
         'import { col, relatedCount, select, vecLiteral } from "@boatramp/sdk/orm";',
         "void vecLiteral; // imported, never called: tree-shaken with its marker",
-        'export const count = handler({ route: "GET /count" }, () => {',
+        'export const count = handler({ route: "GET /count", authorize: "public" }, () => {',
         "  const db = sql.open();",
         '  const q = select("o").column(relatedCount("l", col("l.o").eq(col("o.id"))));',
         '  return json({ n: db.queryOne("SELECT 1 AS n").int("n"), q: q.lower().exprs.length });',
         "});",
-        'export const events = handler({ route: "GET /events", stream: true }, () => "");',
+        'export const events = handler({ route: "GET /events", authorize: "public", stream: true }, () => "");',
       ].join("\n"),
     });
     const r = await build({ projectDir: dir, out: "c.wasm", ...quiet });
@@ -159,7 +168,7 @@ describe("a full build", () => {
         'import * as t from "@boatramp/sdk/columns";',
         'import { defineTable } from "@boatramp/sdk/orm";',
         `const T = defineTable("x", { id: t.int(), ${useJson ? "meta: t.json<{ a: number }>()" : "name: t.text()"} });`,
-        'handler({ route: "/x" }, () => String(T.columns.length));',
+        'handler({ route: "/x", authorize: "public" }, () => String(T.columns.length));',
       ].join("\n"),
     });
     const without = await build({ projectDir: project(files(false)), out: "c.wasm", ...quiet });
@@ -192,7 +201,7 @@ describe("a full build", () => {
     const both = await build({
       projectDir: project({
         "src/index.ts":
-          'import { consumer, handler } from "@boatramp/sdk";\nconsumer(() => {});\nhandler({ route: "/a" }, () => "a");\n',
+          'import { consumer, handler } from "@boatramp/sdk";\nconsumer(() => {});\nhandler({ route: "/a", authorize: "public" }, () => "a");\n',
       }),
       out: "c.wasm",
       ...quiet,
@@ -235,7 +244,7 @@ describe("a full build", () => {
       build({
         projectDir: project({
           "src/index.ts":
-            'import { handler } from "@boatramp/sdk";\nimport { host } from "@boatramp/sdk/testing";\nhandler({ route: "GET /" }, (_c, r) => String(host(r) !== undefined));\n',
+            'import { handler } from "@boatramp/sdk";\nimport { host } from "@boatramp/sdk/testing";\nhandler({ route: "GET /", authorize: "public" }, (_c, r) => String(host(r) !== undefined));\n',
         }),
         out: "c.wasm",
         ...quiet,
@@ -255,7 +264,7 @@ describe("a full build", () => {
       "src/index.ts": [
         'import { handler } from "@boatramp/sdk";',
         'import * as blob from "@boatramp/sdk/blob";',
-        `handler({ route: "/x" }, () => ${page ? 'blob.listPage("c").names.join()' : 'blob.container("c").getText("k")'});`,
+        `handler({ route: "/x", authorize: "public" }, () => ${page ? 'blob.listPage("c").names.join()' : 'blob.container("c").getText("k")'});`,
       ].join("\n"),
     });
     const plain = await build({ projectDir: project(files(false)), out: "c.wasm", ...quiet });
@@ -269,7 +278,7 @@ describe("a full build", () => {
   test("an import outside the host WIT is refused", async () => {
     const dir = project({
       "src/index.ts":
-        'import { handler } from "@boatramp/sdk";\nimport { x } from "boatramp:handlers/nope";\nhandler({ route: "/a" }, () => String(x));\n',
+        'import { handler } from "@boatramp/sdk";\nimport { x } from "boatramp:handlers/nope";\nhandler({ route: "/a", authorize: "public" }, () => String(x));\n',
     });
     await expect(build({ projectDir: dir, ...quiet })).rejects.toThrow(/boatramp:handlers\/nope.*not an interface/);
   });
