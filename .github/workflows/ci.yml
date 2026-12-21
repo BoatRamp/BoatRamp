@@ -1336,7 +1336,7 @@ jobs:
             cargo-zigbuild build --target '"$musl"' -p boatramp --no-default-features --features fs
             bin="$CARGO_TARGET_DIR/'"$musl"'/debug/boatramp"
             (cd packages/sdk && npm ci && npm run stage-wit && npm run build)
-            for n in kv-counter-js event-consumer-js migrate-fn-js; do
+            for n in kv-counter-js event-consumer-js migrate-fn-js session-echo-js run-emitter-js; do
               (cd "examples/handlers/$n" && npm ci)
               "$bin" function build --dir "$PWD/examples/handlers/$n"
               cp "examples/handlers/$n/$n.wasm" "$BOATRAMP_JS_SDK_FIXTURES/"
@@ -1389,6 +1389,12 @@ jobs:
             -p boatramp-server --features handlers,oidc,mcp,compression,domain-verify-dns --lib dispatcher_delivers_at_least_once_then_dead_letters
           gate migrate-fn 2 'MIGRATE FUNCTION-STEP OK [postgres]' 'JS SDK MIGRATE FUNCTION-STEP OK [postgres]' -- \
             -p boatramp-node --features sql-postgres,migrate --test migrate_function_live
+          # P3: the session capability gate (raw ABI guest, Rust-SDK twin, JS twin) and the durable-run
+          # gate (the Rust-SDK run-emitter and its JS twin; run posture ON in the fixture).
+          gate session 3 'SESSION CAPABILITY GATE OK [js-sdk]' 'SESSION CAPABILITY GATE OK [rust-sdk]' -- \
+            -p boatramp-server --features session --test session_live session_capability
+          gate run 2 'RUN SDK LIVE OK [rust-sdk]' 'RUN SDK LIVE OK [js-sdk]' -- \
+            -p boatramp-server --features run-streaming --test run_sdk_live
           echo "js-sdk-data-plane live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

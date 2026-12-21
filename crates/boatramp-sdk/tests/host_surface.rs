@@ -123,90 +123,43 @@ const WRAPPED: &[&str] = &[
     "boatramp:handlers/invoke-types",          // via `invoke`
     "boatramp:handlers/graphql",               // `graphql`
     "boatramp:handlers/graphql-types",         // via `graphql`
+    // P3.
+    "boatramp:handlers/run",                    // `run`
+    "boatramp:handlers/run-types",              // via `run`
+    "boatramp:handlers/session",                // `session`
+    "boatramp:handlers/session-handler",        // `#[session]` · `session(...)`
+    "boatramp:handlers/session-types",          // via `session`
+    "boatramp:handlers/tcp-connection-handler", // `#[tcp_connection]` · `tcpConnection(...)`
+    "boatramp:handlers/tcp-connection-types",   // via `tcp`
+    "boatramp:handlers/tcp-connection-context", // `tcp::context`
+    "boatramp:handlers/tcp-egress",             // `tcp` connect_tls / connect_plaintext / start_tls
+    "boatramp:handlers/tcp-egress-types",       // via `tcp`
+    "boatramp:handlers/dns-resolve",            // `dns` resolve_*
+    "boatramp:handlers/dns-publish",            // `dns::publish`
+    "boatramp:handlers/tenant-secrets",         // `secrets`
+    "boatramp:handlers/tenant-secrets-types",   // via `secrets`
+    "boatramp:handlers/sealed-state",           // `sealed_state`
+    "boatramp:handlers/sealed-state-types",     // via `sealed_state`
+    "boatramp:handlers/capability-minter",      // `capability`
+    "boatramp:handlers/capability-types",       // via `capability`
+    "boatramp:handlers/blob-upload",            // `blob_upload`
+    "boatramp:handlers/blob-upload-types",      // via `blob_upload`
+    "boatramp:handlers/admin",                  // `admin`
+    "boatramp:handlers/admin-types",            // via `admin`
+    "boatramp:handlers/egress-register",        // `egress`
+    "boatramp:handlers/tenancy",                // `tenancy`
+    "boatramp:handlers/target-context",         // `target_context`
+    // wasi:io: the `io` module's InputStream / OutputStream (Read / Write · read / write); its
+    // blocking calls subsume `poll` (pollables stay internal, by design) and stream failures
+    // surface `error` as the io error's message.
+    "wasi:io/streams",
+    "wasi:io/poll",
+    "wasi:io/error",
 ];
 
-/// Guest-facing interfaces deliberately not (yet) wrapped, each with its reason. P3 must leave
-/// this empty or fully justified.
-const UNWRAPPED: &[(&str, &str)] = &[
-    // P3 (everything else).
-    ("boatramp:handlers/run", "P3: run module"),
-    (
-        "boatramp:handlers/run-types",
-        "types-only; covered with run (P3)",
-    ),
-    ("boatramp:handlers/session", "P3: session module"),
-    ("boatramp:handlers/session-handler", "P3: #[session]"),
-    (
-        "boatramp:handlers/session-types",
-        "types-only; covered with session (P3)",
-    ),
-    (
-        "boatramp:handlers/tcp-connection-handler",
-        "P3: #[tcp_connection]",
-    ),
-    (
-        "boatramp:handlers/tcp-connection-types",
-        "types-only; covered with tcp (P3)",
-    ),
-    ("boatramp:handlers/tcp-connection-context", "P3: tcp module"),
-    ("boatramp:handlers/tcp-egress", "P3: tcp module"),
-    (
-        "boatramp:handlers/tcp-egress-types",
-        "types-only; covered with tcp (P3)",
-    ),
-    ("boatramp:handlers/dns-resolve", "P3: dns module"),
-    ("boatramp:handlers/dns-publish", "P3: dns module"),
-    ("boatramp:handlers/tenant-secrets", "P3: secrets module"),
-    (
-        "boatramp:handlers/tenant-secrets-types",
-        "types-only; covered with secrets (P3)",
-    ),
-    ("boatramp:handlers/sealed-state", "P3: sealed_state module"),
-    (
-        "boatramp:handlers/sealed-state-types",
-        "types-only; covered with sealed_state (P3)",
-    ),
-    (
-        "boatramp:handlers/capability-minter",
-        "P3: capability module",
-    ),
-    (
-        "boatramp:handlers/capability-types",
-        "types-only; covered with capability (P3)",
-    ),
-    ("boatramp:handlers/blob-upload", "P3: blob_upload module"),
-    (
-        "boatramp:handlers/blob-upload-types",
-        "types-only; covered with blob_upload (P3)",
-    ),
-    ("boatramp:handlers/admin", "P3: admin module"),
-    (
-        "boatramp:handlers/admin-types",
-        "types-only; covered with admin (P3)",
-    ),
-    ("boatramp:handlers/egress-register", "P3: egress module"),
-    (
-        "boatramp:handlers/tenancy",
-        "P3: tenancy module (Rust `caller::async_principal` reads current-principal, P1)",
-    ),
-    (
-        "boatramp:handlers/target-context",
-        "Rust `caller::target_context` (P1); TypeScript pending",
-    ),
-    // Foundational: reached through the wrappers above, never wrapped on their own.
-    (
-        "wasi:io/streams",
-        "foundational; reached via http/kv/blob/tcp wrappers",
-    ),
-    (
-        "wasi:io/poll",
-        "foundational; reached via the stream wrappers",
-    ),
-    (
-        "wasi:io/error",
-        "foundational; reached via the stream wrappers",
-    ),
-];
+/// Guest-facing interfaces deliberately not (yet) wrapped, each with its reason. Empty: every
+/// guest-facing interface is wrapped in both SDKs (P3).
+const UNWRAPPED: &[(&str, &str)] = &[];
 
 /// Every guest-facing interface of the canonical host WIT — imported or exported by a canonical
 /// world, plus the `wasi:http` handler export every SDK handler implements, the outgoing handler the

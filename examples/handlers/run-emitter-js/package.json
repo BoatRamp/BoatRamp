@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-run-emitter-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The run-emitter example on @boatramp/sdk (TypeScript): a durable run emitter and attacher (create, emit progress + result, attach with resume, cancel).",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

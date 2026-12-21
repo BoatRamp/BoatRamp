@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-session-echo-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The session-echo example on @boatramp/sdk (TypeScript): a duplex session echoing each frame as echo#<n>:<frame>, the count checkpointed across re-entries.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}
