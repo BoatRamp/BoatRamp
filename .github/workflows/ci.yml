@@ -1691,9 +1691,9 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::connect-unary live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 2 passed' "$log" \
+          grep -qE 'test result: ok\. 3 passed' "$log" \
             || { echo "::error::connect-unary live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          for m in 'CONNECT UNARY LIVE OK [raw]' 'CONNECT UNARY LIVE OK [rust-sdk]'; do
+          for m in 'CONNECT UNARY LIVE OK [raw]' 'CONNECT UNARY LIVE OK [rust-sdk]' 'CONNECT UNARY LIVE OK [rust-sdk-build]'; do
             grep -qF "$m" "$log" \
               || { echo "::error::connect-unary live gate never reached its marker: $m" >&2; exit 1; }
           done
