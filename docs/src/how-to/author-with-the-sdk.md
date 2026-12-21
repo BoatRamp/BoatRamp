@@ -4,8 +4,9 @@
 
 The boatramp SDK is the first-party way to write a handler in Rust. It gives you
 routing, a verified caller, typed database queries and raw SQL, migrations, key/value and blob
-storage, messaging (publish and consumers), outbound HTTP, email, function calls and GraphQL on top
-of boatramp's native capabilities, and it works out which capabilities your component needs from
+storage, messaging (publish and consumers), outbound HTTP, email, function calls, GraphQL,
+sessions, raw TCP, durable runs, DNS, tenant secrets, sealed state, capabilities, upload
+credentials, project administration and runtime egress on top of boatramp's native capabilities, and it works out which capabilities your component needs from
 what your code actually uses — you never declare `requires` by hand. (A
 TypeScript SDK, `@boatramp/sdk`, follows the same design.)
 
@@ -341,12 +342,202 @@ Every module reports a failed host call as its own error type that keeps every c
 reports (`KvError`, `MigrateError`, `InvokeError`, … — in TypeScript a `CapabilityError`
 subclass with a typed `kind`). Returned from a handler, any of them is a sanitized `500`.
 
+## Serve sessions and TCP
+
+A **session** handler serves a duplex, resumable channel (SSE out + POST in, or a TCP listener
+connection) that the host re-enters with each batch of inbound frames; state that must survive goes
+in a checkpoint. A **TCP connection** handler is called once per connection accepted on an
+operator-declared listener, with the connection's two byte streams. A component has at most one of
+each, and they are synchronous.
+
+```rust
+use boatramp_sdk::session::{self, SessionInput};
+use boatramp_sdk::tcp::TcpConnection;
+
+#[boatramp_sdk::session]
+fn agent(input: SessionInput) -> boatramp_sdk::Result<()> {
+    let mut n: u32 = input.resume_json()?.unwrap_or(0);
+    for frame in input.frames() {
+        n += 1;
+        session::send(frame)?;
+    }
+    session::checkpoint_json(&n)?;
+    Ok(())
+}
+
+#[boatramp_sdk::tcp_connection]
+fn echo(mut conn: TcpConnection) -> boatramp_sdk::Result<()> {
+    std::io::copy(&mut conn.input, &mut conn.output)?;
+    Ok(())
+}
+```
+
+```ts
+import { session, tcpConnection } from "@boatramp/sdk";
+import * as s from "@boatramp/sdk/session";
+
+session((input) => {
+  let n = s.resumeJson<number>(input) ?? 0;
+  for (const frame of input.frames) {
+    n += 1;
+    s.send(frame);
+  }
+  s.checkpointJson(n);
+});
+
+tcpConnection((conn) => {
+  for (const chunk of conn.input) conn.output.write(chunk);
+});
+```
+
+The session functions act on the current session only — there is no session id to pass. A
+listener session that has authenticated its client can `session::promote` / `s.promote` the
+connection to a persistent splice with an upstream (gated like a TCP dial). To dial out yourself,
+`tcp::connect_tls` / `tcp.connectTls` gets a connection the host terminates TLS on (always strict
+verification), and `connect_plaintext` / `connectPlaintext` returns a plaintext connection whose
+only upgrade is `start_tls` / `startTls`, once. The byte streams are the `io` module's
+`InputStream` / `OutputStream` (`Read` / `Write` in Rust; `read()` / iteration / `write()` in
+TypeScript); the host's `wasi:io` pollables stay internal. See [Sessions](./sessions.md) and
+[`serve.listeners`](../reference/boatramp-cfg.md#servelisteners).
+
+## Durable runs
+
+`run` is a durable, resumable event stream: an emitter creates a run and reports progress and a
+terminal result; any number of watchers attach and read events in order, resuming after the last
+`seq` they saw. The host fences a run to its creator's tenant and project, so a foreign id is
+`not-found`. When a run was cancelled or already concluded, an emit fails with a **stop signal**
+(`RunError::is_stop()` / `e.isStop`) — the emitter's cue to stop work, not an error to retry.
+
+```rust
+use boatramp_sdk::run;
+
+let r = run::create()?;
+r.progress(&serde_json::json!({ "step": 1 }))?;
+r.result(&serde_json::json!({ "ok": true }))?;
+for event in run::attach(r.id(), None)? {
+    let event = event?;
+    println!("{} {:?}", event.seq, event.kind);
+}
+```
+
+```ts
+import * as run from "@boatramp/sdk/run";
+
+const r = run.create();
+r.progress({ step: 1 });
+r.result({ ok: true });
+for (const e of run.attach(r.id)) console.log(e.seq, e.kind);
+```
+
+`seq` is a `u64` in Rust and a `bigint` in TypeScript. `examples/handlers/run-emitter` (and
+`run-emitter-js`) is a complete emitter and watcher over HTTP.
+
+## Resolve and publish DNS
+
+`dns` resolves MX, address and TXT records through the host (gated by the node posture; address
+lookups drop non-public addresses). `dns::publish` writes records through a provider credential the
+host holds: every write is checked against the component's writable zones, a record guardrail (no
+apex `NS`, well-formed data) and a per-invocation budget.
+
+```rust
+use boatramp_sdk::dns::{self, publish::{self, Record}};
+
+let mx = dns::resolve_mx("example.com")?; // most preferred first
+publish::upsert(&Record::mx("app.example.com", 10, "mx.example.net").ttl(300))?;
+publish::delete(&Record::txt("_acme.app.example.com", "token"))?;
+```
+
+```ts
+import * as dns from "@boatramp/sdk/dns";
+
+const mx = dns.resolveMx("example.com");
+dns.publish.upsert(dns.publish.mx("app.example.com", 10, "mx.example.net"));
+dns.publish.delete(dns.publish.txt("_acme.app.example.com", "token"));
+```
+
+A tenant can register its own provider credential for its zone with
+`publish::register_zone_credential` / `dns.publish.registerZoneCredential`; the host seals it to
+the invocation's own project and tenant and never returns it.
+
+## Secrets, tenants and capabilities
+
+These modules handle credentials and tenant identity, so their API shapes are deliberately narrow:
+
+- **Secret values never print.** A secret comes back as `SecretBytes` / `SecretString` in Rust
+  (redacted `Debug`, no `Display`, zeroed on drop; `.expose()` to read it) and as a `Secret` in
+  TypeScript (prints as `[redacted]` through `String`, `JSON.stringify` and `console.log`;
+  `.expose()` / `.exposeText()` to read it, `.wipe()` to zero it). Error messages never carry one.
+- **The tenant is the host's, not a parameter.** `secrets` (per-tenant sealed secrets) and
+  `sealed_state` act on the invocation's host-resolved tenant; there is no tenant argument, and a
+  handler with no single resolved tenant gets `no-resolved-tenant`.
+- **Where a tenant is a parameter, it is a `Tenant`.** `capability::mint` takes a `Tenant`, which
+  records where the id came from: `caller.verified_tenant()` / `caller.verifiedTenant()` (verified
+  by a host lane — never by an in-guest authenticator), `tenancy::current_principal()` on the async
+  lane, or an explicit `Tenant::chosen_by_app(..)` / `Tenant.chosenByApp(..)` when the application
+  itself decided. A plain string is not accepted.
+
+```rust
+use boatramp_sdk::{capability::{self, Grant}, secrets, sealed_state::{self, StateRequest}};
+
+let api_key = secrets::get("stripe")?.ok_or(Error::bad_request("not configured"))?;
+let state = sealed_state::mint(StateRequest::new().pkce(verifier).ttl_seconds(600))?;
+let tenant = caller.verified_tenant().ok_or(Error::http(403, "no tenant"))?;
+let share = capability::mint(Grant::new(&tenant, "orders").context("sub", "client-7"))?;
+```
+
+```ts
+import * as capability from "@boatramp/sdk/capability";
+import * as sealedState from "@boatramp/sdk/sealed-state";
+import * as secrets from "@boatramp/sdk/secrets";
+
+const apiKey = secrets.get("stripe");
+const state = sealedState.mint({ pkce: verifier, ttlSeconds: 600 });
+const tenant = caller.verifiedTenant();
+if (!tenant) throw new HttpError(403, "no tenant");
+const share = capability.mint({ tenant, publicSubset: "orders", context: { sub: "client-7" } });
+```
+
+A redeeming route reads the app context the capability carried with `target_context::get()` /
+`targetContext.get()`. `tenancy::present_token` / `tenancy.presentToken` hands a tenant credential to
+the host to re-verify (it then stamps that tenant on this invocation's publishes).
+
+## Upload credentials, project administration and egress
+
+```rust
+use boatramp_sdk::{admin, blob_upload::{self, Credentials, Upload}, egress};
+
+match blob_upload::mint(Upload::key("photos", "cat.jpg").max_bytes(5 << 20))? {
+    Credentials::PresignedPut(put) => { /* hand put.url.expose() to the client */ }
+    Credentials::Temporary(t) => { /* configure an S3 client */ }
+    _ => {}
+}
+let challenge = admin::domains::add("www", "shop.example.com", admin::ChallengeMethod::Dns)?;
+egress::set(&["api.partner.example:443"])?;
+```
+
+```ts
+import * as admin from "@boatramp/sdk/admin";
+import * as blobUpload from "@boatramp/sdk/blob-upload";
+import * as egress from "@boatramp/sdk/egress";
+
+const cred = blobUpload.mint({ container: "photos", key: "cat.jpg", maxBytes: 5 << 20 });
+const challenge = admin.domains.add("www", "shop.example.com", "dns");
+egress.set(["api.partner.example:443"]);
+```
+
+`blob_upload` credentials (the presigned URL, the secret key, the session token) are secrets. The
+`admin` module's grants are per surface (`admin:domains`, `:email`, `:site`, `:secrets`); project
+secrets are write-only and SMTP passwords are sealed host-side — no call returns either. `egress::set`
+replaces this workload's own runtime egress list (validated as a whole, applied from the next
+invocation).
+
 ## Entry points follow use
 
 A component exposes only the entry points its code declares: the `wasi:http` handler export when
-it has a `#[handler]` / `#[http]` (`handler(...)` / `http(...)`), and the messaging-consumer export
-when it has a `#[consumer]` (`consumer(...)`). A consumer-only component is not an HTTP handler,
-and an HTTP-only component is not a consumer. `boatramp function routes` prints the component's
+it has a `#[handler]` / `#[http]` (`handler(...)` / `http(...)`), the messaging-consumer export
+when it has a `#[consumer]` (`consumer(...)`), the session export for a `#[session]`
+(`session(...)`), and the TCP-connection export for a `#[tcp_connection]` (`tcpConnection(...)`).
+A consumer-only component is not an HTTP handler, and an HTTP-only component is not a consumer. `boatramp function routes` prints the component's
 entry points with its route table.
 
 ## Build, check, and deploy

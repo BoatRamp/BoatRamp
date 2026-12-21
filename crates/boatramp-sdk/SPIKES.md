@@ -207,11 +207,13 @@ Gating it in the SDK would need feature flags (ruled out by D3) or a cfg that a 
 - `boatramp_sdk::raw` is generated from `all` with `pub_export_macro: true`. wit-bindgen then embeds
   `all` **with its exports removed** (only imports, which are pruned to what is called). It does
   not invoke the world `export!`. Instead `export.rs` invokes the per-interface `*_cabi` export
-  macros for HTTP and the consumer, which define the core functions and add no section.
+  macros for HTTP, the consumer, the session handler and the TCP-connection handler (P3), which
+  define the core functions and add no section.
 - `build.rs` encodes each `*-entry` world as `component-type` metadata into `OUT_DIR`, using
   `wit_component::metadata::encode`, the same format wit-bindgen embeds.
-- `#[handler]` / `#[http]` embed the `http-entry` bytes, and `#[consumer]` the `consumer-entry`
-  bytes, as a `#[used] #[link_section = "component-type:boatramp-sdk:<kind>-entry:<hash>"]` static
+- `#[handler]` / `#[http]` embed the `http-entry` bytes, `#[consumer]` the `consumer-entry`
+  bytes, `#[session]` the `session-entry` bytes and `#[tcp_connection]` the `tcp-listener-entry`
+  bytes (P3), as a `#[used] #[link_section = "component-type:boatramp-sdk:<kind>-entry:<hash>"]` static
   in the guest crate. `wasm-ld` concatenates same-named custom sections, so each declaration gets
   its own section name (a hash of file:line:column:fn). `wit-component` merges identical worlds.
   `wit-component` strips the sections, so they cost nothing in the final component.
@@ -224,6 +226,12 @@ Gating it in the SDK would need feature flags (ruled out by D3) or a cfg that a 
 | `orders` | seven `#[handler]`s (seven identical entry sections, merged) | `wasi:http/incoming-handler@0.2.10` only |
 | `event-consumer` | one `#[consumer]` | `boatramp:handlers/messaging-handler` only |
 | two `#[consumer]`s (one with `topic`) | | `boatramp:handlers/messaging-handler` only |
+| `session-echo-sdk` (P3) | one `#[session]` | `boatramp:handlers/session-handler` only |
+| `tcp-echo-sdk` (P3) | one `#[tcp_connection]` | `boatramp:handlers/tcp-connection-handler` only |
+| `run-emitter` (P3) | five `#[handler]`s | `wasi:http/incoming-handler@0.2.10` only |
+
+The CLI test `components_expose_only_the_entry_points_they_declare` (crates/boatramp,
+function/inspect.rs) pins these rows.
 
 The engine test `compile_failures_are_classified_by_error_type` confirms this independently: the
 SDK-built `event-consumer` is **not** a `wasi:http` proxy on the request lane.
@@ -237,8 +245,11 @@ granted. Dropping that dead code would need the once-per-crate emission ruled ou
 **Mechanism (JS).** The derived world already names exactly the imports that survive
 tree-shaking. The build now also derives the exports. It writes `export
 wasi:http/incoming-handler` only when `handler(...)`/`http(...)` registered, and `export
-boatramp:handlers/messaging-handler` only when `consumer(...)` registered. The generated entry
-module exports `messagingHandler` / calls `serve()` to match. A spike: a bundle exporting only
+boatramp:handlers/messaging-handler` only when `consumer(...)` registered (and, P3,
+`boatramp:handlers/session-handler` for `session(...)`, `boatramp:handlers/tcp-connection-handler`
+for `tcpConnection(...)`). The generated entry module exports `messagingHandler` /
+`sessionHandler` / `tcpConnectionHandler` / calls `serve()` to match. `session-echo-js` builds to a
+component whose world exports only `boatramp:handlers/session-handler`. A spike: a bundle exporting only
 `messagingHandler`, built against a world `{ import wasi:keyvalue/*; export
 boatramp:handlers/messaging-handler; }` with `jco componentize -d stdio` (jco 1.43.0 /
 componentize-js 0.23.0), builds a 12 MB component whose only export is

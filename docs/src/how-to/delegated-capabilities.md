@@ -21,24 +21,41 @@ tenant `B`.
 
 ## Mint it from a guest
 
-Import `boatramp:handlers/capability` and call `mint`:
-
-```wit
-use boatramp:handlers/capability-minter.{mint};
-use boatramp:handlers/capability-types.{mint-request};
-```
+With the [handler SDK](./author-with-the-sdk.md#secrets-tenants-and-capabilities), call
+`capability::mint` (Rust) or `capability.mint` (TypeScript). The tenant it grants is a `Tenant`,
+not a string, so the code states where the tenant came from — here an app-level tag the
+application itself authorized (`chosen_by_app`); the caller's own host-verified tenant would be
+`caller.verified_tenant()`:
 
 ```rust
-let token = mint(&MintRequest {
-    target_tenant: "tenant_B".into(),      // the app's tenant tag the capability grants
-    public_subset: "storefront".into(),    // must match a redeeming route's `public`
-    app_context: vec![("sub".into(), "client-42".into())],  // opaque; the host never reads it
-    ttl_seconds: 300,                       // clamped to the operator ceiling
-})?;
-// hand `token` to the client / embed / peer — it is an opaque bearer
+use boatramp_sdk::capability::{self, Grant};
+use boatramp_sdk::tenancy::Tenant;
+
+let token = capability::mint(
+    Grant::new(&Tenant::chosen_by_app("tenant_B"), "storefront") // `public` of a redeeming route
+        .context("sub", "client-42") // opaque; the host never reads it
+        .ttl_seconds(300),           // clamped to the operator ceiling
+)?;
+// hand `token.expose()` to the client / embed / peer — it is an opaque bearer
 ```
 
-The returned string is the encoded token. Everything security-relevant is **host-forced**, so
+```ts
+import { Tenant } from "@boatramp/sdk";
+import * as capability from "@boatramp/sdk/capability";
+
+const token = capability.mint({
+  tenant: Tenant.chosenByApp("tenant_B"),
+  publicSubset: "storefront",
+  context: { sub: "client-42" },
+  ttlSeconds: 300,
+});
+// token is a Secret (redacted when printed): token.exposeText() to hand it out
+```
+
+Without the SDK, import `boatramp:handlers/capability-minter` and call its `mint` with a
+`capability-types.mint-request` (`target-tenant`, `public-subset`, `app-context`, `ttl-seconds`).
+
+The returned value is the encoded token. Everything security-relevant is **host-forced**, so
 a malicious or buggy guest cannot widen it:
 
 - **Audience is your own project.** The guest never names the audience — the host stamps the
@@ -70,16 +87,18 @@ already holds — the mint side only enforces audience-forcing, the TTL clamp, a
 The `via: [capability]` field confines to `tenant = B`, but a **per-client** filter (e.g. show
 one client's own invoices *within* `B`) is within-tenant authorization, not a tenancy axis — so
 it stays in your resolver's own query. Recover the opaque `sub` the capability carried with the
-`boatramp:handlers/target-context` binding:
-
-```wit
-use boatramp:handlers/target-context.{get};
-```
+`target_context` module (the `boatramp:handlers/target-context` binding):
 
 ```rust
-let ctx = get();   // list of (key, value) pairs; empty for any non-capability principal
-let sub = ctx.iter().find(|(k, _)| k == "sub").map(|(_, v)| v.clone());
+let ctx = boatramp_sdk::target_context::get()?; // empty for any non-capability principal
+let sub = ctx.get("sub");
 // add `client_id = sub` to your own query — the host floor (tenant = B) already applied
+```
+
+```ts
+import * as targetContext from "@boatramp/sdk/target-context";
+
+const sub = targetContext.get().get("sub");
 ```
 
 Two things make this safe to expose with **no grant**: the host-forced target tenant `B` is

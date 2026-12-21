@@ -64,40 +64,63 @@ capabilities whose *availability varies by host build* (e.g. [`session`](./sessi
 
 ## Use it from a guest
 
-```wit
-use boatramp:handlers/admin.{domain-add, domain-verify, email-set};
-use boatramp:handlers/admin-types.{email-profile};
-```
-
-Add a customer's custom domain (the guest never holds a token):
+With the [handler SDK](./author-with-the-sdk.md#upload-credentials-project-administration-and-egress),
+each surface is a submodule of `admin`. Add a customer's custom domain (the guest never holds a
+token):
 
 ```rust
+use boatramp_sdk::admin::{self, ChallengeMethod};
+
 // 1) start verification — returns the challenge token to publish
-let challenge = domain_add("app", "shop.customer.com", "http")?;
+let challenge = admin::domains::add("app", "shop.customer.com", ChallengeMethod::Http)?;
 //    publish `challenge.token` at the challenge location for the customer's domain
 //    (a /.well-known/… file for http, a TXT record for dns)
 
 // 2) prove ownership — boatramp runs the SAME real-network probe as the normal flow
-if domain_verify("app", "shop.customer.com")? {
+if admin::domains::verify("app", "shop.customer.com")? {
     // verified + attached: routing now serves shop.customer.com for site "app"
 }
 ```
 
+```ts
+import * as admin from "@boatramp/sdk/admin";
+
+const challenge = admin.domains.add("app", "shop.customer.com", "http");
+if (admin.domains.verify("app", "shop.customer.com")) {
+  // verified + attached
+}
+```
+
 Set an SMTP profile (a create-or-merge; unset fields keep the stored value, exactly
-like [`boatramp email set`](./send-email.md)):
+like [`boatramp email set`](./send-email.md)). The password is a secret type — redacted if
+printed, sealed host-side, never returned:
 
 ```rust
-email_set("default", &EmailProfile {
-    host: Some("smtp.example.com".into()),
-    port: Some(587),
-    security: Some("starttls".into()),
-    username: Some("apikey".into()),
-    password: Some(secret_from_your_config),   // sealed host-side; never returned
-    from: Some("no-reply@customer.com".into()),
-    durable: None,
-    clear_auth: false,
-})?;
+use boatramp_sdk::admin::{self, EmailProfile};
+
+admin::email::set(
+    "default",
+    &EmailProfile::new()
+        .server("smtp.example.com", 587)
+        .security("starttls")
+        .auth("apikey", secret_from_your_config) // a SecretString
+        .from("no-reply@customer.com"),
+)?;
 ```
+
+```ts
+admin.email.set("default", {
+  host: "smtp.example.com",
+  port: 587,
+  security: "starttls",
+  username: "apikey",
+  password: secretFromYourConfig, // a Secret
+  from: "no-reply@customer.com",
+});
+```
+
+Without the SDK, the same calls are the `boatramp:handlers/admin` WIT functions (`domain-add`,
+`domain-verify`, `email-set`, …) with an `admin-types.email-profile` record.
 
 The `site` argument on the domain/site verbs must be one of the **guest's own
 project's** sites — it is validated within the host-stamped project, so a crafted

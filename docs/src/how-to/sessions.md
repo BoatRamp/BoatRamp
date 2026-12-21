@@ -57,11 +57,63 @@ one before returning. You get three host calls: `send` (enqueue an outbound fram
 ordered, host-buffered for at-least-once resume), `checkpoint` (persist opaque resume
 state), and `close` (end the session).
 
-The [handler SDK](./author-with-the-sdk.md) covers the HTTP lane only, so a session
-guest is written against the WIT directly: export
-`boatramp:handlers/session-handler` and import `boatramp:handlers/session`. From
-`examples/handlers/session-echo`, a complete, dependency-free example that backs
-the live capability gate:
+Write it with the [handler SDK](./author-with-the-sdk.md#serve-sessions-and-tcp): declare the
+handler with `#[session]` (Rust) or `session(...)` (TypeScript) and use the `session` module. In
+Rust (from `examples/handlers/session-echo-sdk`, which backs the live capability gate):
+
+```rust
+use boatramp_sdk::session::{self, SessionInput};
+use boatramp_sdk::Result;
+
+#[boatramp_sdk::session]
+fn echo(input: SessionInput) -> Result<()> {
+    // Rehydrate from the resume checkpoint (never a static/in-memory value).
+    let mut count = match input.resumed.as_deref() {
+        Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+        _ => 0,
+    };
+    for frame in input.frames() {
+        if frame == b"cancel" {
+            session::close("client cancel")?;
+            return Ok(());
+        }
+        count += 1;
+        let mut out = format!("echo#{count}:").into_bytes();
+        out.extend_from_slice(frame);
+        session::send(&out)?; // opaque bytes out
+    }
+    session::checkpoint(&count.to_le_bytes())?; // survives the next re-entry
+    Ok(())
+}
+```
+
+In TypeScript (from `examples/handlers/session-echo-js`; a session handler is synchronous):
+
+```ts
+import { session } from "@boatramp/sdk";
+import * as s from "@boatramp/sdk/session";
+
+session((input) => {
+  const r = input.resumed;
+  let count = r ? new DataView(r.buffer, r.byteOffset, 4).getUint32(0, true) : 0;
+  for (const frame of input.frames) {
+    count += 1;
+    s.send(`echo#${count}:${new TextDecoder().decode(frame)}`);
+  }
+  const cp = new Uint8Array(4);
+  new DataView(cp.buffer).setUint32(0, count, true);
+  s.checkpoint(cp);
+});
+```
+
+`session::checkpoint_json` / `s.checkpointJson` and `input.resume_json()` / `s.resumeJson(input)`
+carry a JSON state instead of raw bytes; `session::promote` / `s.promote` splices a listener
+connection to an upstream (below). A handler error that is a session error keeps its case for
+the host; any other is `other`.
+
+Without the SDK, a guest exports `boatramp:handlers/session-handler` and imports
+`boatramp:handlers/session` by hand (`examples/handlers/session-echo`, kept as the raw ABI
+fixture the same gate also runs):
 
 ```rust
 wit_bindgen::generate!({ world: "boatramp:caps-example/session", path: "wit", generate_all });
@@ -97,7 +149,8 @@ impl Guest for Component {
 export!(Component);
 ```
 
-Exporting `session-handler` makes the component require the host's `session`
+A component exposes the `session-handler` entry point only when it declares a session handler,
+and exporting it makes the component require the host's `session`
 feature: `boatramp function build` / `deploy` derive that `requires` token from the
 export (see the [function manifest reference](../reference/function-manifest.md)).
 

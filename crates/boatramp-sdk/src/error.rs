@@ -195,12 +195,12 @@ impl std::fmt::Display for Error {
             Self::Resolve(e) => write!(f, "resolve: {e}"),
             Self::Publish(e) => write!(f, "publish: {e}"),
             Self::Secret(e) => write!(f, "secret: {e}"),
-            Self::SealedState(e) => write!(f, "sealedstate: {e}"),
+            Self::SealedState(e) => write!(f, "sealed state: {e}"),
             Self::Tenancy(e) => write!(f, "tenancy: {e}"),
             Self::Capability(e) => write!(f, "capability: {e}"),
             Self::Upload(e) => write!(f, "upload: {e}"),
             Self::Admin(e) => write!(f, "admin: {e}"),
-            Self::EgressRegister(e) => write!(f, "egressregister: {e}"),
+            Self::EgressRegister(e) => write!(f, "egress register: {e}"),
         }
     }
 }
@@ -225,12 +225,28 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+/// A stream read or write failed (a `tcp` connection's [`io`](crate::io) streams): an internal
+/// failure, so `?` works on `std::io::copy` and friends inside a handler.
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Internal(format!("io: {e}"))
+    }
+}
+
 /// `Result<T, boatramp_sdk::Error>`.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[cfg(test)]
 mod tests {
     use super::SqlError;
+
+    #[test]
+    fn io_errors_are_internal() {
+        let e: super::Error =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "peer closed").into();
+        assert_eq!(e.status(), 500);
+        assert_eq!(e.to_string(), "io: peer closed");
+    }
 
     /// The host's engine refusals (their exact message shapes, as `boatramp-core` renders them)
     /// become `Unsupported`; an ordinary syntax error stays `Syntax`. The host side pins the same

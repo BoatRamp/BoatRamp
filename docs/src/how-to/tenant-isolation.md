@@ -519,9 +519,24 @@ in a POST body, a portal cookie's bearer — it hands the credential to the host
 
 ```rust
 // The emitter declares `imports: ["tenancy"]` + a `token` source + `token_claims`.
-boatramp::handlers::tenancy::present_token(&handoff_jwt)?; // host RE-verifies, extracts the tenant
-emit::message("bus:handoff.confirmed", &payload)?;         // now carries that tenant's context
+use boatramp_sdk::{messaging, tenancy};
+
+tenancy::present_token(&handoff_jwt)?;                     // host RE-verifies, extracts the tenant
+messaging::publish_json("bus:handoff.confirmed", &payload)?; // now carries that tenant's context
 ```
+
+```ts
+import * as messaging from "@boatramp/sdk/messaging";
+import * as tenancy from "@boatramp/sdk/tenancy";
+
+tenancy.presentToken(handoffJwt);
+messaging.publishJson("bus:handoff.confirmed", payload);
+```
+
+(With the [handler SDK](./author-with-the-sdk.md#secrets-tenants-and-capabilities); without it,
+`present-token` is the `boatramp:handlers/tenancy` WIT function.) On the consumer side,
+`tenancy::current_principal()` / `tenancy.currentPrincipal()` returns the host-verified tenant as
+a `Tenant`.
 
 The **host** re-verifies the presented token against the component's declared `token_claims`
 (JWKS / issuer / audience / expiry) and stamps the extracted tenant — the guest never names

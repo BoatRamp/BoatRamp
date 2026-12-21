@@ -129,32 +129,48 @@ The single-key / PUT-only shape returns a **presigned PUT URL** — no SigV4 in 
 browser, one `fetch()`. A handler under the user's session mints it:
 
 ```rust
-// inside a wasm handler (imports "blob-upload:write"). The exact generated names
-// come from the `boatramp:handlers/blob-upload` WIT via the guest bindings; the
-// shape below is faithful (WIT kebab-case maps to snake_case in Rust).
-let creds = mint(&MintRequest {
-    container: "avatars".into(),
-    // Exactly one object key — the browser-UGC shape. Create-only by default.
-    target: UploadTarget { key: Some(format!("users/{user_id}/{uuid}.jpg")), prefix: None },
-    perms: vec![UploadPerm::Put],
-    constraints: UploadConstraints {
-        max_bytes: Some(5 * 1024 * 1024),        // ≤ 5 MiB (clamped to the ceiling)
-        content_type: Some("image/*".into()),    // an exact type or a type/* family
-        require_sha256: false,
-        create_only: true,                        // refuse to overwrite (default for a key)
-    },
-    ttl_seconds: 300,                             // 5 min (clamped to the ceiling)
-})?;
+// inside a wasm handler (imports "blob-upload:write"), with the handler SDK
+use boatramp_sdk::blob_upload::{self, Credentials, Perm, Upload};
+
+let creds = blob_upload::mint(
+    // Exactly one object key — the browser-UGC shape.
+    Upload::key("avatars", format!("users/{user_id}/{uuid}.jpg"))
+        .perm(Perm::Put)
+        .max_bytes(5 * 1024 * 1024)   // ≤ 5 MiB (clamped to the ceiling)
+        .content_type("image/*")      // an exact type or a type/* family
+        .create_only()                // refuse to overwrite (default for a key)
+        .ttl_seconds(300),            // 5 min (clamped to the ceiling)
+)?;
+let Credentials::PresignedPut(put) = creds else { unreachable!("a single key mints a presigned PUT") };
+// put.url is a SecretString (a bearer URL): put.url.expose() when handing it to the browser
 ```
+
+```ts
+import * as blobUpload from "@boatramp/sdk/blob-upload";
+
+const creds = blobUpload.mint({
+  container: "avatars",
+  key: `users/${userId}/${uuid}.jpg`,
+  perms: ["put"],
+  maxBytes: 5 * 1024 * 1024,
+  contentType: "image/*",
+  createOnly: true,
+  ttlSeconds: 300,
+});
+// creds.kind === "presigned-put"; creds.url is a Secret: creds.url.exposeText() for the browser
+```
+
+Without the SDK, this is the `mint` function of the `boatramp:handlers/blob-upload` WIT with a
+`mint-request` record.
 
 The handler returns the presigned form to the browser, which uploads with a
 single request:
 
 ```js
-// creds is the presigned-put variant: { url, method, required_headers, expires_in_secs }
+// creds is the presigned-put form: { url, method, requiredHeaders, expiresInSecs }
 await fetch(creds.url, {
   method: creds.method,                 // "PUT"
-  headers: Object.fromEntries(creds.required_headers), // e.g. Content-Type: image/jpeg
+  headers: Object.fromEntries(creds.requiredHeaders), // e.g. Content-Type: image/jpeg
   body: file,
 });
 ```
