@@ -16,6 +16,8 @@ extend-ignore-re = [
 ]
 
 [default.extend-words]
+# `WRONLY` = the POSIX `O_WRONLY` open flag (rustix `OFlags::WRONLY`). Not a typo of "wrongly".
+WRONLY = "WRONLY"
 # `mke2fs` is the e2fsprogs tool name; not a typo of "make".
 mke = "mke"
 # `THR` = the 8250 UART Transmit Holding Register (embedded VMM serial).

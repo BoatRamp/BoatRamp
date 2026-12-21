@@ -522,6 +522,10 @@ serde_yaml = { workspace = true, optional = true }
 # a located wizer, `O_NOFOLLOW` for the wrapper's temp file, and a random temp name.
 libc = "0.2"
 getrandom = "0.2"
+# `function init` (src/function/scaffold.rs): every template file is written through a handle to
+# the project directory it created (`mkdirat` / `openat` with `O_NOFOLLOW`), never by path. Already
+# in the dependency tree (tempfile, wasmtime), so this pins the same build.
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 # `function init --sdk-path`: the scaffolded Cargo.toml must parse whatever the path holds.

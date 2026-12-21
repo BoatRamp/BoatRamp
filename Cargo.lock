@@ -1668,6 +1668,7 @@ dependencies = [
  "rolldown",
  "ron",
  "rpassword",
+ "rustix 1.1.4",
  "rustls 0.23.46",
  "rustls-acme",
  "rustls-pemfile",

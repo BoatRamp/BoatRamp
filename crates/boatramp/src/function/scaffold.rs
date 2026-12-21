@@ -103,32 +103,145 @@ pub(super) fn init_project(
     let target = dir
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(&crate_name);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Create the project directory EXCLUSIVELY (never reuse one that appeared since a check — a
-    // planted symlink in a shared `--dir` would redirect the writes).
-    match std::fs::create_dir(&target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(FunctionError::AlreadyExists(target));
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    // Create the project directory EXCLUSIVELY and write every file THROUGH a handle to it (never
+    // by path): a directory or symlink planted in a shared `--dir` — before or after the create —
+    // can never redirect a write outside the new project.
+    let mut out = ProjectDir::create(parent, &crate_name).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            FunctionError::AlreadyExists(target.clone())
+        } else {
+            e.into()
         }
-        Err(e) => return Err(e.into()),
-    }
-    write_template(template, &target, &crate_name, sdk)?;
+    })?;
+    write_template(template, &mut out, &crate_name, sdk)?;
     Ok(Scaffolded {
         crate_name,
         dir: target,
     })
 }
 
-/// Write every embedded template file to `dest_root`. Any `*.tmpl` file is written
+/// The new project directory, written only relative to a handle opened on it.
+///
+/// On unix every step is `*at` with `O_NOFOLLOW`: the project directory is `mkdirat`-ed
+/// (exclusive) under the parent's handle and opened `O_DIRECTORY | O_NOFOLLOW` (a symlink swapped in
+/// after the create is refused, never followed); sub-directories are created and opened the same
+/// way; files are created `O_CREAT | O_EXCL | O_NOFOLLOW` (an existing file or symlink fails). So
+/// whatever appears in a shared parent, every byte lands inside the directory this call created.
+struct ProjectDir {
+    #[cfg(unix)]
+    fd: rustix::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProjectDir {
+    const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::DIRECTORY
+        .union(rustix::fs::OFlags::NOFOLLOW)
+        .union(rustix::fs::OFlags::RDONLY)
+        .union(rustix::fs::OFlags::CLOEXEC);
+
+    fn create(parent: &std::path::Path, name: &str) -> std::io::Result<Self> {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+        // The parent is the user's own `--dir` (following its symlinks is their choice).
+        let parent = open(
+            parent,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        mkdirat(&parent, name, Mode::from_raw_mode(0o777))?;
+        Ok(Self {
+            fd: openat(&parent, name, Self::DIR_FLAGS, Mode::empty())?,
+        })
+    }
+
+    /// Write `rel` (a relative template path, no `..`) under the project, creating its directories.
+    fn write(&mut self, rel: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        use std::io::Write as _;
+        let parts = rel_components(rel)?;
+        let (file, dirs) = parts.split_last().expect("rel_components is non-empty");
+        let mut owned: Option<rustix::fd::OwnedFd> = None;
+        for d in dirs {
+            let cur = owned.as_ref().unwrap_or(&self.fd);
+            match mkdirat(cur, d.as_str(), Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let next = openat(cur, d.as_str(), Self::DIR_FLAGS, Mode::empty())?;
+            owned = Some(next);
+        }
+        let cur = owned.as_ref().unwrap_or(&self.fd);
+        let fd = openat(
+            cur,
+            file.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )?;
+        std::fs::File::from(fd).write_all(contents)
+    }
+}
+
+#[cfg(not(unix))]
+impl ProjectDir {
+    fn create(parent: &std::path::Path, name: &str) -> std::io::Result<Self> {
+        let path = parent.join(name);
+        std::fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    fn write(&mut self, rel: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let parts = rel_components(rel)?;
+        let mut dest = self.path.clone();
+        for p in &parts {
+            dest.push(p);
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)?
+            .write_all(contents)
+    }
+}
+
+/// The plain name components of a relative template path (`..`, roots and prefixes refused).
+fn rel_components(rel: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let bad = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bad template path {}", rel.display()),
+        )
+    };
+    let mut out = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => out.push(s.to_str().ok_or_else(bad)?.to_string()),
+            std::path::Component::CurDir => {}
+            _ => return Err(bad()),
+        }
+    }
+    if out.is_empty() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
+/// Write every embedded template file into the project (through `out`'s handle). Any `*.tmpl` file is written
 /// without the `.tmpl` suffix with `BOATRAMP_FUNCTION_NAME` and the SDK dependency
 /// (`BOATRAMP_SDK_DEP`, `BOATRAMP_SDK_NPM_DEP`) substituted (so `Cargo.toml.tmpl` /
 /// `package.json.tmpl` become the real manifests).
 fn write_template(
     dir: &include_dir::Dir,
-    dest_root: &std::path::Path,
+    out: &mut ProjectDir,
     crate_name: &str,
     sdk: &SdkSource,
 ) -> Result<()> {
@@ -153,11 +266,7 @@ fn write_template(
         } else {
             (rel.to_path_buf(), file.contents().to_vec())
         };
-        let dest = dest_root.join(&rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, contents)?;
+        out.write(&rel, &contents)?;
     }
     Ok(())
 }
@@ -221,6 +330,72 @@ pub(super) fn sanitize_crate_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::SdkSource;
+
+    /// The review's L2: once created, the project is written through its handle — swapping the
+    /// path for a symlink to elsewhere afterwards redirects nothing, and a file name that is
+    /// already a symlink is refused, never followed.
+    #[cfg(unix)]
+    #[test]
+    fn writes_go_through_the_created_directory_never_the_path() {
+        let root = std::env::temp_dir().join(format!("br-scaffold-l2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut out = super::ProjectDir::create(&root, "proj").unwrap();
+        // An attacker swaps `proj` for a symlink to a directory they control.
+        std::fs::rename(root.join("proj"), root.join("moved")).unwrap();
+        std::fs::create_dir(root.join("evil")).unwrap();
+        std::os::unix::fs::symlink(root.join("evil"), root.join("proj")).unwrap();
+        out.write(std::path::Path::new("src/lib.rs"), b"fn x() {}")
+            .unwrap();
+        out.write(std::path::Path::new("Cargo.toml"), b"[package]")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("moved/src/lib.rs")).unwrap(),
+            b"fn x() {}"
+        );
+        assert!(root.join("moved/Cargo.toml").is_file());
+        assert_eq!(
+            std::fs::read_dir(root.join("evil")).unwrap().count(),
+            0,
+            "nothing escaped"
+        );
+        // A planted symlink at a file name (or a sub-directory name) is refused.
+        std::fs::write(root.join("target.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("moved/README.md")).unwrap();
+        assert!(out.write(std::path::Path::new("README.md"), b"x").is_err());
+        std::os::unix::fs::symlink(root.join("evil"), root.join("moved/tests")).unwrap();
+        assert!(out.write(std::path::Path::new("tests/a.rs"), b"x").is_err());
+        assert_eq!(std::fs::read(root.join("target.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(root.join("evil")).unwrap().count(), 0);
+        // A template path never climbs out.
+        assert!(out.write(std::path::Path::new("../x"), b"x").is_err());
+        assert!(out.write(std::path::Path::new("/etc/x"), b"x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An existing project path (directory or symlink) is refused, not reused.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_project_path_is_refused() {
+        let root = std::env::temp_dir().join(format!("br-scaffold-l2b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("taken")).unwrap();
+        let Err(err) =
+            super::init_project("taken", "rust", Some(root.clone()), &SdkSource::Published)
+        else {
+            panic!("an existing project path must be refused");
+        };
+        assert!(
+            matches!(err, super::FunctionError::AlreadyExists(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(root.join("elsewhere")).unwrap().count(),
+            0
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A checkout path with quotes, backslashes, braces or a newline lands in the manifests as
     /// exactly that path — never as TOML / JSON structure of its own.
