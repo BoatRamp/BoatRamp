@@ -75,7 +75,7 @@ export const email = {
       }),
     ),
   /** Delete the profile `name`. */
-  remove: (name: string): void => call("email-delete", () => host.emailDelete(name)),
+  delete: (name: string): void => call("email-delete", () => host.emailDelete(name)),
   /** The profile names. */
   list: (): string[] => call("email-list", () => host.emailList()),
 };
@@ -93,7 +93,7 @@ export const secrets = {
   /** Set the project secret `name`. */
   set: (name: string, value: Secret): void => call("secret-set", () => host.secretSet(name, value.exposeText())),
   /** Delete the project secret `name`. */
-  remove: (name: string): void => call("secret-delete", () => host.secretDelete(name)),
+  delete: (name: string): void => call("secret-delete", () => host.secretDelete(name)),
   /** The secret names (never values). */
   list: (): string[] => call("secret-list", () => host.secretList()),
 };

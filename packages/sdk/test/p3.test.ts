@@ -173,8 +173,10 @@ test("secrets never print; every module keeps its host cases", () => {
 });
 
 test("Tenant records provenance; capability.mint names it", () => {
-  expect(tenancy.Tenant.fromCaller(new Caller({ tenant: "acme" }, "http"))?.hostVerified).toBe(true);
-  expect(tenancy.Tenant.fromCaller(new Caller({ tenant: "acme" }, "guest"))).toBeUndefined();
+  expect(new Caller({ tenant: "acme" }, "http").verifiedTenant()?.hostVerified).toBe(true);
+  expect(new Caller({ tenant: "acme" }, "guest").verifiedTenant()).toBeUndefined();
+  host.answer("del.delete", true);
+  expect(secrets.delete("k")).toBe(true);
   const t = tenancy.Tenant.chosenByApp("tag-7");
   expect(t.hostVerified).toBe(false);
   const tok = capability.mint({ tenant: t, publicSubset: "orders", context: { sub: "c1" } });

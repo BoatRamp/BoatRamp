@@ -89,6 +89,7 @@ export {
 } from "./tcp-entry.js";
 export { CapabilityError, HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
 export { Secret } from "./secret.js";
+export { Tenant } from "./tenant.js";
 export { Row, Rows } from "./rows.js";
 export { MAX_PATH_BYTES, methodMatches, Pattern, pathIsCanonical } from "./router.js";
 export {

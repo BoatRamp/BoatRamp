@@ -1275,7 +1275,9 @@ jobs:
   # unchanged: the handler-route conformance gate (routing → dispatch → engine → kv, hits=1/2),
   # the consumer delivery gate (at-least-once + dead-letter through the real dispatcher), and the
   # migration function-step gate against a throwaway Postgres (owner DDL, binding split, ledger
-  # guard, idempotent re-run, context gate, baseline). Each JS twin is `#[ignore]`d in-tree (it
+  # guard, idempotent re-run, context gate, baseline). P3 adds session-echo-js (`session(...)`, the
+  # session capability gate) and run-emitter-js (`run`, the durable-run gate, which runs its Rust
+  # twin here too). Each JS twin is `#[ignore]`d in-tree (it
   # needs the ~12 MB components built first, BOATRAMP_JS_SDK_FIXTURES) and run here with
   # `--include-ignored`; pass counts + markers grepped per gate, so a silent skip fails the merge.
   live-gate-js-sdk-data-plane:

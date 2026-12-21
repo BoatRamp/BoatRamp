@@ -58,7 +58,7 @@ export function set(name: string, value: Secret | Uint8Array | string): SecretMe
 }
 
 /** Delete the current tenant's secret `name`; whether it existed. */
-export function remove(name: string): boolean {
+function del(name: string): boolean {
   try {
     return hostDelete(name);
   } catch (e) {
@@ -74,3 +74,5 @@ export function list(): SecretMeta[] {
     fail(e, "list");
   }
 }
+
+export { del as delete };

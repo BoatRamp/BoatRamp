@@ -61,7 +61,7 @@ export type Credentials =
 
 /** Mint an upload credential. */
 export function mint(u: Upload): Credentials {
-  let r: { tag: string; val: Record<string, unknown> };
+  let r: ReturnType<typeof hostMint>;
   try {
     r = hostMint({
       container: u.container,
@@ -74,12 +74,12 @@ export function mint(u: Upload): Credentials {
         createOnly: u.createOnly ?? false,
       },
       ttlSeconds: BigInt(u.ttlSeconds ?? 300),
-    }) as unknown as { tag: string; val: Record<string, unknown> };
+    });
   } catch (e) {
     rethrowHost(e, (kind, detail) => new UploadError(kind as UploadErrorKind, detail, "mint"), "failed");
   }
-  const v = r.val as Record<string, never>;
   if (r.tag === "presigned-put") {
+    const v = r.val;
     return {
       kind: "presigned-put",
       url: new Secret(v.url),
@@ -89,6 +89,7 @@ export function mint(u: Upload): Credentials {
       expiresInSecs: v.expiresInSecs,
     };
   }
+  const v = r.val;
   return {
     kind: "temporary",
     accessKeyId: v.accessKeyId,

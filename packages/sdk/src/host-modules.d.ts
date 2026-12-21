@@ -257,7 +257,19 @@ declare module "boatramp:handlers/dns-resolve" {
 }
 
 declare module "boatramp:handlers/dns-publish" {
-  export type DnsRecord = { name: string; ttl: number; data: { tag: string; val: unknown } };
+  type Svcb = { priority: number; target: string; params: { key: string; value: string }[] };
+  export interface DnsRecord {
+    name: string;
+    ttl: number;
+    data:
+      | { tag: "a" | "aaaa" | "cname" | "ns" | "ptr"; val: string }
+      | { tag: "txt"; val: string[] }
+      | { tag: "mx"; val: { preference: number; exchange: string } }
+      | { tag: "srv"; val: { priority: number; weight: number; port: number; target: string } }
+      | { tag: "caa"; val: { flags: number; tag: "issue" | "issue-wild" | "iodef"; value: string } }
+      | { tag: "https" | "svcb"; val: Svcb }
+      | { tag: "tlsa"; val: { usage: number; selector: number; matching: number; data: string } };
+  }
   export function registerZoneCredential(zoneRoot: string, provider: string, credential: { name: string; value: string }[]): void;
   export function unregisterZoneCredential(zoneRoot: string): void;
   export function upsert(rec: DnsRecord): void;
@@ -300,7 +312,27 @@ declare module "boatramp:handlers/blob-upload" {
     perms: ("put" | "multipart")[];
     constraints: { maxBytes?: bigint; contentType?: string; requireSha256: boolean; createOnly: boolean };
     ttlSeconds: bigint;
-  }): { tag: "presigned-put" | "temp-credentials"; val: unknown };
+  }):
+    | {
+        tag: "presigned-put";
+        val: { url: string; method: string; requiredHeaders: [string, string][]; expiresAt: bigint; expiresInSecs: bigint };
+      }
+    | {
+        tag: "temp-credentials";
+        val: {
+          accessKeyId: string;
+          secret: string;
+          sessionToken: string;
+          endpoint: string;
+          region: string;
+          bucket: string;
+          forcePathStyle: boolean;
+          expiresAt: bigint;
+          expiresInSecs: bigint;
+          enforced: string[];
+          advisory: string[];
+        };
+      };
 }
 
 declare module "boatramp:handlers/egress-register" {

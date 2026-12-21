@@ -70,9 +70,9 @@ export const ns = (name: string, target: string, ttl = 300): Record => ({ name, 
 /** A `TXT` record. */
 export const txt = (name: string, text: string, ttl = 300): Record => ({ name, ttl, data: { type: "TXT", texts: [text] } });
 
-type Wire = { tag: string; val: unknown };
+type DnsRecord = import("boatramp:handlers/dns-publish").DnsRecord;
 
-function wireData(d: Rdata): Wire {
+function wireData(d: Rdata): DnsRecord["data"] {
   switch (d.type) {
     case "A":
       return { tag: "a", val: d.ip };
@@ -89,11 +89,9 @@ function wireData(d: Rdata): Wire {
     case "CAA":
       return { tag: "caa", val: { flags: d.flags, tag: d.tag, value: d.value } };
     case "HTTPS":
+      return { tag: "https", val: svcb(d) };
     case "SVCB":
-      return {
-        tag: d.type.toLowerCase(),
-        val: { priority: d.priority, target: d.target, params: d.params.map(([key, value]) => ({ key, value })) },
-      };
+      return { tag: "svcb", val: svcb(d) };
     case "NS":
       return { tag: "ns", val: d.target };
     case "PTR":
@@ -103,24 +101,28 @@ function wireData(d: Rdata): Wire {
   }
 }
 
+function svcb(d: { priority: number; target: string; params: [string, string][] }) {
+  return { priority: d.priority, target: d.target, params: d.params.map(([key, value]) => ({ key, value })) };
+}
+
 /** @internal */
-export function wire(r: Record): { name: string; ttl: number; data: Wire } {
+export function wire(r: Record): DnsRecord {
   return { name: r.name, ttl: r.ttl ?? 300, data: wireData(r.data) };
 }
 
 /** Create or replace one record (idempotent). */
 export function upsert(r: Record): void {
   try {
-    hostUpsert(wire(r) as never);
+    hostUpsert(wire(r));
   } catch (e) {
     fail(e, `upsert ${r.name}`);
   }
 }
 
 /** Remove one record (absent is success). */
-export function remove(r: Record): void {
+function del(r: Record): void {
   try {
-    hostDelete(wire(r) as never);
+    hostDelete(wire(r));
   } catch (e) {
     fail(e, `delete ${r.name}`);
   }
@@ -129,7 +131,7 @@ export function remove(r: Record): void {
 /** Upsert a whole set — validated as a whole before any write. */
 export function upsertSet(records: readonly Record[]): void {
   try {
-    hostUpsertSet(records.map(wire) as never);
+    hostUpsertSet(records.map(wire));
   } catch (e) {
     fail(e, "upsert-set");
   }
@@ -173,3 +175,5 @@ export function unregisterZoneCredential(zoneRoot: string): void {
     fail(e, `unregister ${zoneRoot}`);
   }
 }
+
+export { del as delete };

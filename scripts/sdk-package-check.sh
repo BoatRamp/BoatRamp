@@ -102,7 +102,7 @@ for need in ("dist/index.js", "dist/index.d.ts", "dist/manifest.js", "dist/sql.j
              "dist/session-entry.js", "dist/tcp/index.js", "dist/tcp-entry.js", "dist/io.js",
              "dist/dns/index.js", "dist/secrets.js", "dist/sealed-state.js", "dist/capability.js",
              "dist/blob-upload.js", "dist/admin.js", "dist/egress.js", "dist/tenancy.js",
-             "dist/target-context.js", "dist/secret.js"):
+             "dist/target-context.js", "dist/secret.js", "dist/tenant.js"):
     if need not in files:
         sys.exit(f"npm pack is missing {need}")
 if not any(p.startswith("types/interfaces/boatramp-handlers-") for p in files):

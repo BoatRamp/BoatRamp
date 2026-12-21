@@ -40,6 +40,8 @@
 // In-guest verification is opt-in: an app that verifies its own tokens implements `Authenticator`
 // and calls `ctx.authenticate(auth, req)`; the result applies to that request only.
 
+import { type Tenant, verifiedTenant } from "./tenant.js";
+
 /** The header the host writes the verified caller claims into. */
 export const VERIFIED_CLAIMS_HEADER = "x-boatramp-verified-claims";
 
@@ -97,6 +99,16 @@ export class Caller {
       if (v !== undefined) return typeof v === "string" ? v : undefined;
     }
     return undefined;
+  }
+
+  /**
+   * The caller's tenant as a host-verified `Tenant` — `undefined` when there is none, or when the
+   * caller came from an in-guest `Authenticator` (lane `guest`): only a host lane verifies a tenant.
+   */
+  verifiedTenant(): Tenant | undefined {
+    if (this.lane === "guest") return undefined;
+    const t = this.tenant;
+    return t === undefined ? undefined : verifiedTenant(t);
   }
 
   /** Any claim. */

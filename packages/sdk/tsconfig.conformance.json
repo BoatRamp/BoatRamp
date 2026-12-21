@@ -1,0 +1,26 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": [
+    "types/interfaces/*.d.ts",
+    "src/run.ts",
+    "src/session.ts",
+    "src/session-entry.ts",
+    "src/tcp/*.ts",
+    "src/tcp-entry.ts",
+    "src/io.ts",
+    "src/dns/*.ts",
+    "src/secrets.ts",
+    "src/sealed-state.ts",
+    "src/capability.ts",
+    "src/blob-upload.ts",
+    "src/admin.ts",
+    "src/egress.ts",
+    "src/tenancy.ts",
+    "src/target-context.ts",
+    "test/conformance.ts"
+  ]
+}

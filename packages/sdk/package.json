@@ -152,7 +152,7 @@
     "stage-wit": "node scripts/stage-wit.mjs",
     "guest-types": "node scripts/guest-types.mjs",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run stage-wit && npm run build && tsc -p tsconfig.test.json && vitest run",
+    "test": "npm run stage-wit && npm run guest-types && npm run build && tsc -p tsconfig.conformance.json && tsc -p tsconfig.test.json && vitest run",
     "prepack": "npm run stage-wit && npm run guest-types && npm run build"
   },
   "engines": {
