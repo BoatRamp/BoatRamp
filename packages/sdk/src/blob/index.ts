@@ -27,6 +27,7 @@ export {
   containerOrCreate,
   copy,
   createContainer,
+  DEFAULT_READ_LIMIT,
   deleteContainer,
   type ObjectId,
   type ObjectInfo,

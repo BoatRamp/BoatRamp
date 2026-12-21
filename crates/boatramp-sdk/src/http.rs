@@ -43,6 +43,11 @@ pub enum FetchError {
     InvalidHeader(String),
     /// Reading or writing a body failed mid-stream.
     Body(String),
+    /// The response body exceeded the request's [`limit`](ClientRequest::limit).
+    TooLarge {
+        /// The limit in bytes.
+        limit: u64,
+    },
 }
 
 impl std::fmt::Display for FetchError {
@@ -57,6 +62,10 @@ impl std::fmt::Display for FetchError {
             Self::Failed { code, detail: None } => write!(f, "{code}"),
             Self::InvalidHeader(h) => write!(f, "invalid header: {h}"),
             Self::Body(m) => write!(f, "body: {m}"),
+            Self::TooLarge { limit } => write!(
+                f,
+                "the response body exceeds {limit} bytes (raise `limit` or use `send_streaming`)"
+            ),
         }
     }
 }
@@ -77,18 +86,20 @@ pub(crate) struct Target {
     pub(crate) path_with_query: String,
 }
 
-/// `url` for an error message: scheme, host and path only — userinfo, query and fragment may carry
-/// credentials and never reach a log line.
+/// `url` for an error message: `scheme://host/path` only. Nothing before the last `@` of the
+/// authority (userinfo), no query, no fragment; a URL that is not `http(s)://…` prints as
+/// `<invalid url>` — credentials never reach a log line, however malformed the URL.
 fn redact(url: &str) -> String {
-    let no_frag = url.split(['?', '#']).next().unwrap_or("");
-    match no_frag.split_once("://") {
-        Some((scheme, rest)) => {
-            let (auth, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let host = auth.rsplit('@').next().unwrap_or(auth);
-            format!("{scheme}://{host}{path}")
-        }
-        None => no_frag.chars().take(64).collect(),
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<invalid url>".into();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return "<invalid url>".into();
     }
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or("");
+    format!("{}://{host}{path}", scheme.to_ascii_lowercase())
 }
 
 /// Split `http(s)://authority/path?query` (a fragment is dropped; no userinfo).
@@ -123,7 +134,7 @@ pub(crate) fn parse_url(url: &str) -> Result<Target, FetchError> {
 
 /// An outbound request (built with [`ClientRequest::get`] / [`post`](ClientRequest::post) /
 /// [`new`](ClientRequest::new), sent with [`send`](ClientRequest::send)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientRequest {
     /// The method.
@@ -134,7 +145,13 @@ pub struct ClientRequest {
     pub headers: Vec<(String, Vec<u8>)>,
     /// The body (empty for none).
     pub body: Vec<u8>,
+    /// The most response-body bytes [`send`](Self::send) reads ([`DEFAULT_BODY_LIMIT`] unless
+    /// raised with [`limit`](Self::limit)).
+    pub limit: u64,
 }
+
+/// The default response-body cap of [`ClientRequest::send`] (16 MiB).
+pub const DEFAULT_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 
 impl ClientRequest {
     /// A request with `method` to `url`.
@@ -145,7 +162,16 @@ impl ClientRequest {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            limit: DEFAULT_BODY_LIMIT,
         }
+    }
+
+    /// Read at most `bytes` of the response body in [`send`](Self::send) (a larger body is
+    /// [`FetchError::TooLarge`]); for a body of any size, use [`send_streaming`](Self::send_streaming).
+    #[must_use]
+    pub fn limit(mut self, bytes: u64) -> Self {
+        self.limit = bytes;
+        self
     }
 
     /// `GET url`.
@@ -193,12 +219,19 @@ impl ClientRequest {
             .body(serde_json::to_vec(value)?))
     }
 
-    /// Send it and read the whole response.
+    /// Send it and read the whole response (at most [`limit`](Self::limit) bytes of body).
     pub fn send(self) -> Result<ClientResponse, FetchError> {
+        let limit = self.limit;
         let mut streaming = self.send_streaming()?;
         let mut body = Vec::new();
-        std::io::Read::read_to_end(&mut streaming.body, &mut body)
-            .map_err(|e| FetchError::Body(e.to_string()))?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut streaming.body, limit.saturating_add(1)),
+            &mut body,
+        )
+        .map_err(|e| FetchError::Body(e.to_string()))?;
+        if body.len() as u64 > limit {
+            return Err(FetchError::TooLarge { limit });
+        }
         Ok(ClientResponse {
             status: streaming.status,
             headers: streaming.headers,
@@ -210,6 +243,17 @@ impl ClientRequest {
     pub fn send_streaming(self) -> Result<StreamingResponse, FetchError> {
         let target = parse_url(&self.url)?;
         host::send(&self.method, &target, &self.headers, &self.body)
+    }
+}
+
+impl std::fmt::Debug for ClientRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientRequest")
+            .field("method", &self.method)
+            .field("url", &redact(&self.url))
+            .field("headers", &crate::redact::Headers(&self.headers))
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
     }
 }
 
@@ -390,7 +434,7 @@ pub mod dynamic {
 
     /// A dynamic request: everything inside the request line and below — the `https` scheme and
     /// the authority are supplied by [`send`](Request::send).
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct Request {
         /// The method token.
@@ -461,6 +505,17 @@ pub mod dynamic {
                 ));
             }
             super::host::dynamic(host, port, self)
+        }
+    }
+
+    impl std::fmt::Debug for Request {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Request")
+                .field("method", &self.method)
+                .field("path", &self.path.split(['?', '#']).next().unwrap_or(""))
+                .field("headers", &crate::redact::Headers(&self.headers))
+                .field("body", &format_args!("<{} bytes>", self.body.len()))
+                .finish()
         }
     }
 
@@ -753,6 +808,18 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// `send` reads at most `limit` bytes of body (16 MiB unless raised).
+    #[test]
+    fn response_bodies_are_capped() {
+        assert_eq!(ClientRequest::get("https://h/").limit, DEFAULT_BODY_LIMIT);
+        assert_eq!(ClientRequest::get("https://h/").limit(10).limit, 10);
+        assert!(
+            FetchError::TooLarge { limit: 10 }
+                .to_string()
+                .contains("exceeds 10 bytes")
+        );
     }
 
     #[test]

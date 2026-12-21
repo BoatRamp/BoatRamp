@@ -53,6 +53,7 @@ pub mod manifest;
 pub mod messaging;
 pub mod migrate;
 pub mod orm;
+mod redact;
 pub mod requires;
 mod router;
 pub mod row;

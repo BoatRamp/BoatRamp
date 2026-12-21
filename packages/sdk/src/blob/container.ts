@@ -17,6 +17,9 @@ const enc = /* @__PURE__ */ new TextEncoder();
 const dec = /* @__PURE__ */ new TextDecoder("utf-8", { fatal: true });
 const U64_MAX = 18446744073709551615n;
 
+/** The default read cap of `Container.get` (64 MiB). */
+export const DEFAULT_READ_LIMIT = 64 * 1024 * 1024;
+
 /** A container's metadata. */
 export interface ContainerInfo {
   name: string;
@@ -56,17 +59,29 @@ export class Container {
     }
   }
 
-  /** The whole object `name`. */
-  get(name: string): Uint8Array {
-    return this.getRange(name, 0n, U64_MAX);
+  /**
+   * The whole object `name`, refused (before it is read) when larger than `limit` bytes (default
+   * `DEFAULT_READ_LIMIT`, 64 MiB) — read a larger one in ranges with `getRange`.
+   */
+  get(name: string, opts: { limit?: number | bigint } = {}): Uint8Array {
+    return this.#read(name, 0n, U64_MAX, BigInt(opts.limit ?? DEFAULT_READ_LIMIT));
   }
 
   /** Bytes `start..=end` of the object (inclusive offsets, clamped by the host). */
   getRange(name: string, start: bigint | number, end: bigint | number): Uint8Array {
+    return this.#read(name, BigInt(start), BigInt(end), U64_MAX);
+  }
+
+  #read(name: string, start: bigint, end: bigint, limit: bigint): Uint8Array {
     try {
-      const v = this.#c.getData(name, BigInt(start), BigInt(end));
+      const v = this.#c.getData(name, start, end);
+      const size = v.size();
+      if (size > limit) {
+        throw new BlobError(`object ${JSON.stringify(name)} is ${size} bytes, over the ${limit}-byte read limit (use getRange)`);
+      }
       return IncomingValue.incomingValueConsumeSync(v);
     } catch (e) {
+      if (e instanceof BlobError) throw e;
       fail(e, `get ${JSON.stringify(name)}`);
     }
   }

@@ -9,6 +9,9 @@ export class IncomingValue {
   static incomingValueConsumeSync(v: IncomingValue): Uint8Array {
     return v.bytes;
   }
+  size(): bigint {
+    return BigInt(this.bytes.length);
+  }
 }
 class Stream {
   chunks: Uint8Array[] = [];

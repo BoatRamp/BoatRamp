@@ -64,7 +64,7 @@ pub enum Operation {
 }
 
 /// One operation run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Query {
     /// The operation.
@@ -75,6 +75,23 @@ pub struct Query {
     pub operation_name: Option<String>,
     /// The caller's raw `Authorization` header value, forwarded to every subgraph.
     pub authorization: Option<String>,
+}
+
+impl std::fmt::Debug for Query {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Query")
+            .field("operation", &self.operation)
+            .field(
+                "variables",
+                &format_args!("<{} variables>", self.variables.len()),
+            )
+            .field("operation_name", &self.operation_name)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 impl Query {

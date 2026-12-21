@@ -48,6 +48,18 @@ test("migrate: exec, the {columns, rows} query shape, and every refusal kept", (
     }
   }
   expect(() => migrate.parseRows("[[1]]")).toThrow(migrate.MigrateError);
+  // 64-bit integers survive exactly (a plain JSON.parse would round them) and documents keep
+  // their exact source text.
+  const big = migrate.parseRows('{"columns":["a","b","c","d"],"rows":[[9007199254740993,1234567890123456789,-9223372036854775808,{"x":9007199254740993}]]}');
+  const r0 = big.first();
+  expect(["a", "b", "c", "d"].map((c) => (r0?.value(c) as { val: unknown }).val)).toEqual([
+    9007199254740993n,
+    1234567890123456789n,
+    -9223372036854775808n,
+    '{"x":9007199254740993}',
+  ]);
+  expect(() => migrate.parseRows('{"columns":["a"],"rows":[[9223372036854775808]]}')).toThrow("outside the 64-bit range");
+  expect(() => migrate.parseRows('{"columns":["a"],"rows":[[1]]} x')).toThrow(migrate.MigrateError);
   expect(() => migrate.parseRows('{"columns":["a"],"rows":[[1,2]]}')).toThrow("2 cells for 1 columns");
 });
 
@@ -61,7 +73,7 @@ test("kv: bytes / text / JSON, atomic increments, batches, typed errors", () => 
   host.answer("kv.get", undefined);
   expect(b.getText("absent")).toBeUndefined();
   host.answer("kv.increment", 5n);
-  expect(kv.increment(b, "hits")).toBe(5);
+  expect(kv.increment(b, "hits")).toBe(5n);
   expect(host.calls.find((c) => c.fn === "increment")?.args).toEqual(["", "hits", 1n]);
   host.answer("kv.list-keys", { keys: ["a"], cursor: 1n });
   host.answer("kv.list-keys", { keys: ["b"] });
@@ -83,6 +95,7 @@ test("blob: put streams the body and drops it before finish; reads, lists, pages
   const c = blob.container("photos");
   c.put("cat.txt", "x".repeat(10_000));
   expect(c.getText("cat.txt").length).toBe(10_000);
+  expect(() => c.get("cat.txt", { limit: 100 })).toThrow("over the 100-byte read limit");
   expect(c.getRange("cat.txt", 0, 2)).toEqual(enc.encode("xxx"));
   expect(host.calls.find((x) => x.fn === "get-data")?.args).toEqual(["photos", "cat.txt", 0n, 2n ** 64n - 1n]);
   c.putJson("j", { a: 1 });
@@ -120,7 +133,7 @@ test("messaging: one delivery option per message, plain batches, stats", () => {
     expect((e as messaging.MessagingError).kind).toBe("access-denied");
   }
   host.answer("messaging-stats.get", { deadLetterCount: 2n, backlog: 3n, inFlight: 1n });
-  expect(messaging.stats.get("t")).toEqual({ deadLetterCount: 2, backlog: 3, inFlight: 1 });
+  expect(messaging.stats.get("t")).toEqual({ deadLetterCount: 2n, backlog: 3n, inFlight: 1n });
   host.answer("messaging-stats.groups", new HostError({ tag: "not-declared" }));
   expect(() => messaging.stats.groups("bus:x")).toThrow("not-declared");
 });
@@ -147,9 +160,11 @@ test("consumers route by topic (most specific wins), and the export maps failure
   } catch (e) {
     expect((e as { payload: unknown }).payload).toEqual({ tag: "other", val: "intentional consumer failure" });
   }
-  // A Promise-returning consumer is refused (the host acks when the call returns).
+  // An async consumer is refused at registration; a (non-async) one returning a Promise is
+  // refused at delivery (the host acks when the call returns).
   resetConsumers();
-  consumer(async () => {});
+  expect(() => consumer(async () => {})).toThrow("a consumer is synchronous");
+  consumer((() => Promise.resolve()) as unknown as (m: Delivered) => void);
   expect(() => deliver(new Delivered("t", "x"))).toThrow("a consumer is synchronous");
   // No consumer claims the topic: an error (redelivered), never a silent ack.
   resetConsumers();
@@ -193,6 +208,11 @@ test("http.fetch refuses a relative / credential-bearing URL, never echoing the 
   expect(e).toBeInstanceOf(http.FetchError);
   expect(String((e as Error).message)).toBe("http: invalid-url: https://h.example/p");
   expect(() => http.dynamic.request("h", { path: "http://other/" })).toThrow("origin-form");
+  for (const bad of ["https:/user:s3cret@host", "admin:hunter2@host/x", "ftp://u:s3cret@h/", "https://a:s3cret@b@host/x"]) {
+    expect(http.redact(bad)).not.toMatch(/s3cret|hunter2/);
+  }
+  expect(http.redact("admin:hunter2@host/x")).toBe("<invalid url>");
+  expect(http.redact("https://a:s3cret@b@host/x?k=1")).toBe("https://host/x");
 });
 
 test("email, invoke and graphql map their requests and keep every refusal", () => {
@@ -236,4 +256,28 @@ test("log goes through wasi:logging with the level kept", () => {
     ["warn", "app", "careful"],
     ["info", "orders", "hello"],
   ]);
+});
+
+test("http.fetch: redirects are manual by default, credentials never follow, the body is capped", async () => {
+  const seen: RequestInit[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+    seen.push(init ?? {});
+    return new Response("x".repeat(100));
+  }) as typeof fetch;
+  try {
+    await http.fetch("https://api.example/a");
+    expect(seen[0]?.redirect).toBe("manual");
+    await http.fetch("https://api.example/a", { redirect: "follow" });
+    expect(seen[1]?.redirect).toBe("follow");
+    await expect(
+      http.fetch("https://api.example/a", { redirect: "follow", headers: { authorization: "Bearer t" } }),
+    ).rejects.toThrow("follow the redirect yourself");
+    expect(seen.length).toBe(2);
+    const small = await http.fetch("https://api.example/a", { limit: 10 });
+    await expect(small.text()).rejects.toThrow(/exceeds 10 bytes/);
+    expect((await (await http.fetch("https://api.example/a")).text()).length).toBe(100);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

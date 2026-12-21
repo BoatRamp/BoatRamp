@@ -6,21 +6,21 @@
 import { get as hostGet, groups as hostGroups } from "boatramp:handlers/messaging-stats";
 import { CapabilityError, rethrowHost } from "../error.js";
 
-/** A topic's gauges. */
+/** A topic's gauges (64-bit counts, as `bigint`). */
 export interface TopicStats {
   /** Dead-lettered messages retained on the topic. */
-  deadLetterCount: number;
+  deadLetterCount: bigint;
   /** Queued messages (claimable or leased) — the backlog. */
-  backlog: number;
+  backlog: bigint;
   /** Leased-but-unacked messages. */
-  inFlight: number;
+  inFlight: bigint;
 }
 
-/** One consumer group's gauges. */
+/** One consumer group's gauges (64-bit counts, as `bigint`). */
 export interface GroupStats {
   group: string;
-  inFlight: number;
-  lag: number;
+  inFlight: bigint;
+  lag: bigint;
 }
 
 /**
@@ -46,7 +46,7 @@ function fail(e: unknown, context: string): never {
 export function get(topic: string): TopicStats {
   try {
     const s = hostGet(topic);
-    return { deadLetterCount: Number(s.deadLetterCount), backlog: Number(s.backlog), inFlight: Number(s.inFlight) };
+    return { deadLetterCount: s.deadLetterCount, backlog: s.backlog, inFlight: s.inFlight };
   } catch (e) {
     fail(e, `get ${JSON.stringify(topic)}`);
   }
@@ -55,7 +55,7 @@ export function get(topic: string): TopicStats {
 /** The per-group gauges for a grouped `topic` (empty for a work-queue topic). */
 export function groups(topic: string): GroupStats[] {
   try {
-    return hostGroups(topic).map((g) => ({ group: g.group, inFlight: Number(g.inFlight), lag: Number(g.lag) }));
+    return hostGroups(topic).map((g) => ({ group: g.group, inFlight: g.inFlight, lag: g.lag }));
   } catch (e) {
     fail(e, `groups ${JSON.stringify(topic)}`);
   }

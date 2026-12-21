@@ -72,32 +72,153 @@ export function query(sql: string): Rows {
   return parseRows(queryJson(sql));
 }
 
-/** @internal Parse the host's `{columns, rows}` JSON. */
+/**
+ * A JSON value whose numbers keep their source text (so a 64-bit integer survives exactly — a
+ * plain `JSON.parse` rounds anything past 2^53 before it could become a `bigint`), and whose
+ * object/array nodes keep their exact source slice.
+ */
+type Lossless =
+  | { t: "null" }
+  | { t: "bool"; v: boolean }
+  | { t: "num"; src: string }
+  | { t: "str"; v: string }
+  | { t: "arr"; v: Lossless[]; src: string }
+  | { t: "obj"; v: Map<string, Lossless>; src: string };
+
+/** @internal Parse JSON losslessly (see `Lossless`). Throws `MigrateError("malformed")`. */
+export function parseLossless(text: string): Lossless {
+  let i = 0;
+  const bad = (what: string): never => {
+    throw new MigrateError("malformed", `${what} at offset ${i}`);
+  };
+  const ws = () => {
+    while (i < text.length && " \t\n\r".includes(text[i] as string)) i += 1;
+  };
+  const str = (): string => {
+    const start = i;
+    i += 1;
+    while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+    if (i >= text.length) bad("unterminated string");
+    i += 1;
+    return JSON.parse(text.slice(start, i)) as string;
+  };
+  const value = (): Lossless => {
+    ws();
+    const c = text[i];
+    const start = i;
+    if (c === "{") {
+      i += 1;
+      const v = new Map<string, Lossless>();
+      ws();
+      if (text[i] === "}") {
+        i += 1;
+        return { t: "obj", v, src: text.slice(start, i) };
+      }
+      for (;;) {
+        ws();
+        if (text[i] !== '"') bad("expected a key");
+        const k = str();
+        ws();
+        if (text[i] !== ":") bad("expected `:`");
+        i += 1;
+        v.set(k, value());
+        ws();
+        if (text[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (text[i] === "}") {
+          i += 1;
+          return { t: "obj", v, src: text.slice(start, i) };
+        }
+        bad("expected `,` or `}`");
+      }
+    }
+    if (c === "[") {
+      i += 1;
+      const v: Lossless[] = [];
+      ws();
+      if (text[i] === "]") {
+        i += 1;
+        return { t: "arr", v, src: text.slice(start, i) };
+      }
+      for (;;) {
+        v.push(value());
+        ws();
+        if (text[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (text[i] === "]") {
+          i += 1;
+          return { t: "arr", v, src: text.slice(start, i) };
+        }
+        bad("expected `,` or `]`");
+      }
+    }
+    if (c === '"') return { t: "str", v: str() };
+    if (text.startsWith("true", i)) {
+      i += 4;
+      return { t: "bool", v: true };
+    }
+    if (text.startsWith("false", i)) {
+      i += 5;
+      return { t: "bool", v: false };
+    }
+    if (text.startsWith("null", i)) {
+      i += 4;
+      return { t: "null" };
+    }
+    const m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i));
+    if (!m) bad("unexpected character");
+    i += (m as RegExpExecArray)[0].length;
+    return { t: "num", src: (m as RegExpExecArray)[0] };
+  };
+  const v = value();
+  ws();
+  if (i !== text.length) bad("trailing characters");
+  return v;
+}
+
+const I64_MIN = -(2n ** 63n);
+const I64_MAX = 2n ** 63n - 1n;
+
+/** @internal Parse the host's `{columns, rows}` JSON (integers exact, as `bigint`). */
 export function parseRows(json: string): Rows {
-  let wire: unknown;
-  try {
-    wire = JSON.parse(json);
-  } catch (e) {
-    throw new MigrateError("malformed", (e as Error).message);
-  }
-  const w = wire as { columns?: unknown; rows?: unknown };
-  if (!w || !Array.isArray(w.columns) || !Array.isArray(w.rows)) {
+  const wire = parseLossless(json);
+  const columnsNode = wire.t === "obj" ? wire.v.get("columns") : undefined;
+  const rowsNode = wire.t === "obj" ? wire.v.get("rows") : undefined;
+  if (columnsNode?.t !== "arr" || rowsNode?.t !== "arr") {
     throw new MigrateError("malformed", "expected an object with `columns` and `rows` arrays");
   }
-  const columns = w.columns.map(String);
-  const rows = (w.rows as unknown[]).map((r): Value[] => {
-    if (!Array.isArray(r) || r.length !== columns.length) {
-      throw new MigrateError("malformed", `a row has ${Array.isArray(r) ? r.length : 0} cells for ${columns.length} columns`);
+  const columns = columnsNode.v.map((c) => (c.t === "str" ? c.v : ""));
+  const rows = rowsNode.v.map((r): Value[] => {
+    if (r.t !== "arr" || r.v.length !== columns.length) {
+      throw new MigrateError("malformed", `a row has ${r.t === "arr" ? r.v.length : 0} cells for ${columns.length} columns`);
     }
-    return r.map(cell);
+    return r.v.map(cell);
   });
   return new Rows(columns, rows);
 }
 
-function cell(v: unknown): Value {
-  if (v === null || v === undefined) return { tag: "null" };
-  if (typeof v === "boolean") return { tag: "boolean", val: v };
-  if (typeof v === "number") return Number.isInteger(v) ? { tag: "integer", val: BigInt(v) } : { tag: "float", val: v };
-  if (typeof v === "string") return { tag: "text", val: v };
-  return { tag: "json", val: JSON.stringify(v) };
+function cell(v: Lossless): Value {
+  switch (v.t) {
+    case "null":
+      return { tag: "null" };
+    case "bool":
+      return { tag: "boolean", val: v.v };
+    case "str":
+      return { tag: "text", val: v.v };
+    case "num": {
+      if (/^-?\d+$/.test(v.src)) {
+        const n = BigInt(v.src);
+        if (n < I64_MIN || n > I64_MAX) throw new MigrateError("malformed", `integer ${v.src} is outside the 64-bit range`);
+        return { tag: "integer", val: n };
+      }
+      return { tag: "float", val: Number(v.src) };
+    }
+    default:
+      // A JSON document cell, exactly as the host sent it.
+      return { tag: "json", val: v.src };
+  }
 }

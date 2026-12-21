@@ -50,7 +50,7 @@ impl From<InvokeError> for Error {
 }
 
 /// A call to a sibling function.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Call {
     /// The target function's name.
@@ -123,6 +123,18 @@ impl Call {
     /// Call it; status and headers now, the body read incrementally ([`std::io::Read`]).
     pub fn send_streaming(self) -> Result<StreamingReply, InvokeError> {
         host::invoke_streaming(self)
+    }
+}
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("target", &self.target)
+            .field("method", &self.method)
+            .field("path", &self.path.split(['?', '#']).next().unwrap_or(""))
+            .field("headers", &crate::redact::Headers(&self.headers))
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
     }
 }
 

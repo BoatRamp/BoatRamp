@@ -73,6 +73,18 @@ pub struct Page {
     pub cursor: Option<String>,
 }
 
+/// The error for an object over a read limit.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn too_large(name: &str, size: u64, limit: u64) -> BlobError {
+    BlobError::Failed(format!(
+        "object `{name}` is {size} bytes, over the {limit}-byte read limit (use get_limited or \
+         get_range)"
+    ))
+}
+
+/// The default read cap of [`Container::get`] (64 MiB).
+pub const DEFAULT_READ_LIMIT: u64 = 64 * 1024 * 1024;
+
 /// An open container.
 pub struct Container {
     name: String,
@@ -139,14 +151,21 @@ impl Container {
         host::info(self)
     }
 
-    /// The whole object `name`.
+    /// The whole object `name`, at most [`DEFAULT_READ_LIMIT`] bytes (a larger object is an error:
+    /// use [`get_limited`](Self::get_limited) or read it in ranges with
+    /// [`get_range`](Self::get_range)).
     pub fn get(&self, name: &str) -> Result<Vec<u8>, BlobError> {
-        host::get_data(self, name, 0, u64::MAX)
+        self.get_limited(name, DEFAULT_READ_LIMIT)
+    }
+
+    /// The whole object `name`, refused (before reading it) when larger than `limit` bytes.
+    pub fn get_limited(&self, name: &str, limit: u64) -> Result<Vec<u8>, BlobError> {
+        host::get_data(self, name, 0, u64::MAX, limit)
     }
 
     /// Bytes `start..=end` of the object `name` (inclusive offsets, clamped by the host).
     pub fn get_range(&self, name: &str, start: u64, end: u64) -> Result<Vec<u8>, BlobError> {
-        host::get_data(self, name, start, end)
+        host::get_data(self, name, start, end, u64::MAX)
     }
 
     /// The object `name` as UTF-8 text.
@@ -272,8 +291,13 @@ mod host {
         name: &str,
         start: u64,
         end: u64,
+        limit: u64,
     ) -> Result<Vec<u8>, BlobError> {
         let value = c.inner.get_data(name, start, end).map_err(err)?;
+        let size = value.size();
+        if size > limit {
+            return Err(super::too_large(name, size, limit));
+        }
         types::IncomingValue::incoming_value_consume_sync(value).map_err(err)
     }
     pub(super) fn write_data(c: &Container, name: &str, data: &[u8]) -> Result<(), BlobError> {
@@ -371,7 +395,13 @@ mod host {
     pub(super) fn info(_: &Container) -> Result<ContainerInfo, BlobError> {
         off()
     }
-    pub(super) fn get_data(_: &Container, _: &str, _: u64, _: u64) -> Result<Vec<u8>, BlobError> {
+    pub(super) fn get_data(
+        _: &Container,
+        _: &str,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<Vec<u8>, BlobError> {
         off()
     }
     pub(super) fn write_data(_: &Container, _: &str, _: &[u8]) -> Result<(), BlobError> {

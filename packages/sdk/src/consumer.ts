@@ -81,6 +81,14 @@ export function consumer(fn: ConsumerFn): ConsumerDef;
 export function consumer(a: ConsumerOptions | ConsumerFn, b?: ConsumerFn): ConsumerDef {
   const [opts, fn] = typeof a === "function" ? [{}, a] : [a, b];
   if (typeof fn !== "function") throw new Error("consumer(opts, fn): fn is the consumer body");
+  // An async consumer would ack (or fail) when the call returns, not when its work settles — and
+  // its side effects before the first `await` would re-run on every redelivery. Refused here, so
+  // the build (whose probe evaluates every registration) fails too.
+  if ((fn as { constructor?: { name?: string } }).constructor?.name === "AsyncFunction") {
+    throw new Error(
+      "consumer(...): a consumer is synchronous — an async function would be acked before its work settles; use the synchronous host APIs",
+    );
+  }
   if (sealed) {
     throw new Error("consumer(...) after the component started consuming: declare every consumer at module top level");
   }

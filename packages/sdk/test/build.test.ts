@@ -200,6 +200,13 @@ describe("a full build", () => {
     expect(both.worldExports).toEqual(["wasi:http/incoming-handler@0.2.10", "boatramp:handlers/messaging-handler"]);
   });
 
+  test("an async consumer fails the build (the probe evaluates its registration)", async () => {
+    const dir = project({
+      "src/index.ts": 'import { consumer } from "@boatramp/sdk";\nconsumer(async () => { await 0; });\n',
+    });
+    await expect(build({ projectDir: dir, out: "c.wasm", ...quiet })).rejects.toThrow(/a consumer is synchronous/);
+  });
+
   test("a separately-gated capability is imported (and required) only when used: blob listPage", async () => {
     const files = (page: boolean) => ({
       "src/index.ts": [
