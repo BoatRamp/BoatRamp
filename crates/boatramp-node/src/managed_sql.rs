@@ -537,11 +537,12 @@ impl ManagedSqlCredentials {
             .await
             .map_err(|e| e.to_string())?;
         if observed.is_some() {
+            // Poll the ordinary read; the decision to replace the claim is made on a fresh one.
             let deadline = std::time::Instant::now() + MINT_RACE_WAIT;
             while std::time::Instant::now() < deadline {
                 if self
                     .kv
-                    .get_fresh(&key)
+                    .get(&key)
                     .await
                     .map_err(|e| e.to_string())?
                     .is_some()
@@ -549,6 +550,15 @@ impl ManagedSqlCredentials {
                     return self.await_winner(project, workload).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if self
+                .kv
+                .get_fresh(&key)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return self.await_winner(project, workload).await;
             }
         }
         let claimed = self
@@ -904,6 +914,26 @@ impl ManagedSqlCredentials {
     }
 }
 
+/// The refusal (and alert) for a marker master that is gone while markers exist.
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+fn marker_master_lost() -> String {
+    boatramp_core::health_alert::held_records::report(
+        MARKER_MASTER_ALERT,
+        std::iter::once(MARKER_MASTER_KEY.to_string()),
+    );
+    tracing::error!(
+        key = MARKER_MASTER_KEY,
+        "the managed-database ownership-marker master secret is MISSING while ownership markers \
+         exist; managed databases are refused until an operator re-marks them \
+         (`boatramp db leftovers reap {MARKER_MASTER_KEY}`)"
+    );
+    format!(
+        "the ownership-marker master secret ({MARKER_MASTER_KEY}) is missing while ownership \
+         markers exist — no marker can be verified; an operator re-marks them with `boatramp db \
+         leftovers reap {MARKER_MASTER_KEY}`"
+    )
+}
+
 /// See [`ManagedSqlCredentials::marker_mac_key`]. The unsealed master is cached in-process by its
 /// sealed bytes (an envelope unwrap may be a KMS round trip), so a rotated or different store's
 /// master is never confused with another.
@@ -928,33 +958,30 @@ pub(crate) async fn marker_mac_key(
             .await
             .map_err(|e| e.to_string())?,
     };
-    let sealed = match current {
-        Some(s) => s,
-        // Markers exist, so a master DID: minting a new one now would silently make every marker
-        // unverifiable — and every credential behind one "foreign". Refuse, raise the alert, and
-        // leave the decision to the operator (`boatramp db leftovers reap managed-sql-mac/master`).
+    // Markers exist, so a master DID: minting a new one now would silently make every marker
+    // unverifiable — and every credential behind one "foreign". A marker is only ever written
+    // after the master exists, so once one is seen a FRESH re-read of the master settles whether
+    // it is really gone (and not just created by a concurrent first mint since the read above).
+    let current = match current {
         None if !kv
             .list_from(boatramp_core::managed_sql_state::OWNED_PREFIX, "", 1)
             .await
             .map_err(|e| e.to_string())?
             .is_empty() =>
         {
-            boatramp_core::health_alert::held_records::report(
-                MARKER_MASTER_ALERT,
-                std::iter::once(MARKER_MASTER_KEY.to_string()),
-            );
-            tracing::error!(
-                key = MARKER_MASTER_KEY,
-                "the managed-database ownership-marker master secret is MISSING while ownership \
-                 markers exist; managed databases are refused until an operator re-marks them \
-                 (`boatramp db leftovers reap {MARKER_MASTER_KEY}`)"
-            );
-            return Err(format!(
-                "the ownership-marker master secret ({MARKER_MASTER_KEY}) is missing while \
-                 ownership markers exist — no marker can be verified; an operator re-marks them \
-                 with `boatramp db leftovers reap {MARKER_MASTER_KEY}`"
-            ));
+            match kv
+                .get_fresh(MARKER_MASTER_KEY)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                Some(s) => Some(s),
+                None => return Err(marker_master_lost()),
+            }
         }
+        other => other,
+    };
+    let sealed = match current {
+        Some(s) => s,
         None => {
             let mut master = [0u8; 32];
             getrandom::getrandom(&mut master).map_err(|e| format!("rng: {e}"))?;
@@ -4711,6 +4738,72 @@ mod tests {
             "re-marked, provisioned state kept"
         );
         assert_eq!(creds.read("acme", "pg/t").await.unwrap(), password);
+    }
+
+    /// A node whose first read of the master races a concurrent FIRST mint (no master yet when it
+    /// looked, the winner's marker already there when it checked for markers) is not "a lost
+    /// master": a marker is only written after the master exists, so the fresh re-read finds it.
+    #[tokio::test]
+    async fn a_master_created_concurrently_is_not_mistaken_for_a_lost_one() {
+        /// Delegates to `inner`, but its FIRST read of the master misses (as if it ran just before
+        /// a concurrent first mint created it).
+        struct FirstMasterReadMisses {
+            inner: Arc<dyn KvStore>,
+            missed: std::sync::atomic::AtomicBool,
+        }
+        impl FirstMasterReadMisses {
+            fn miss(&self, key: &str) -> bool {
+                key == MARKER_MASTER_KEY
+                    && !self.missed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+        #[async_trait::async_trait]
+        impl KvStore for FirstMasterReadMisses {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, boatramp_core::kv::KvError> {
+                if self.miss(key) {
+                    return Ok(None);
+                }
+                self.inner.get(key).await
+            }
+            async fn get_fresh(
+                &self,
+                key: &str,
+            ) -> Result<Option<Vec<u8>>, boatramp_core::kv::KvError> {
+                if self.miss(key) {
+                    return Ok(None);
+                }
+                self.inner.get_fresh(key).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                value: Vec<u8>,
+            ) -> Result<(), boatramp_core::kv::KvError> {
+                self.inner.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), boatramp_core::kv::KvError> {
+                self.inner.delete(key).await
+            }
+            async fn list_prefix(
+                &self,
+                prefix: &str,
+            ) -> Result<Vec<String>, boatramp_core::kv::KvError> {
+                self.inner.list_prefix(prefix).await
+            }
+        }
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        create_test_projects(&kv, TEST_PROJECTS).await;
+        let env: Arc<dyn KeyEnvelope> = Arc::new(ReverseEnvelope);
+        ManagedSqlCredentials::new(kv.clone(), env.clone())
+            .mint("acme", "pg/t", true)
+            .await
+            .unwrap();
+        let expected = marker_mac_key(&kv, &env, true).await.unwrap();
+        let racing: Arc<dyn KvStore> = Arc::new(FirstMasterReadMisses {
+            inner: kv.clone(),
+            missed: std::sync::atomic::AtomicBool::new(false),
+        });
+        assert_eq!(marker_mac_key(&racing, &env, true).await.unwrap(), expected);
     }
 
     /// LOW-1 (round 4): the marker is an HMAC record under a DEDICATED key, never a sealed blob.
