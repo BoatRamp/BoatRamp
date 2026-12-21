@@ -35,7 +35,7 @@ members = [
   # The service-by-name tunneler (overlay service tunneler plan, R1): shared core + SOCKS5
   # front-end over `boatramp-overlay-client`. See crates/boatramp-overlay-tunnel for detail.
   "crates/boatramp-overlay-tunnel",
-  # A HOST bin example embedding the overlay client SDK (overlay follow-up #4). A member (not
+  # A HOST bin example embedding the overlay client library (overlay follow-up #4). A member (not
   # excluded like the wasm guests): it targets the host, so the normal `--workspace` build/clippy gate
   # compiles it. Its dep set is only `boatramp-overlay-client` + a minimal tokio.
   "examples/overlay-embed",

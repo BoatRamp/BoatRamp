@@ -1,4 +1,4 @@
-//! # boatramp overlay client SDK
+//! # boatramp overlay client library
 //!
 //! A lean, embeddable client for the boatramp **overlay fabric** — the relay-blind, end-to-end
 //! encrypted QUIC-on-raw-public-key-TLS mesh. An external program links this crate to **dial**,
@@ -11,7 +11,7 @@
 //!
 //! ## Why a standalone crate
 //!
-//! The SDK depends on [`boatramp_overlay`] with `default-features = false, features = ["client"]`, so
+//! The client library depends on [`boatramp_overlay`] with `default-features = false, features = ["client"]`, so
 //! the relay/egress/control-plane + cluster-mesh roles (and their rpktls mesh types) are never
 //! linked. Built on its own, the dependency graph is **ring-free** and **rustls-platform-verifier
 //! -free** — the overlay uses `aws-lc-rs` as its one crypto provider and raw-public-key TLS with no
@@ -34,7 +34,7 @@
 //! holder-bound capabilities, SAS-gated pairing) is preserved verbatim — this crate only re-packages
 //! the client-edge entry points behind a stable, versioned API; it adds no new authority.
 
-// The SDK confines `unsafe` to exactly ONE function — the connected-fd adoption seam
+// The client library confines `unsafe` to exactly ONE function — the connected-fd adoption seam
 // ([`tcp_stream_from_connected_fd`]) — enforced crate-wide: any other `unsafe` fails to compile.
 // (The `-overlay` / `-overlay-proto` crates keep `#![forbid(unsafe_code)]`; this crate cannot, because
 // adopting a raw OS descriptor from a future C-ABI caller is inherently unsafe.)
@@ -43,7 +43,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-// Internal-only overlay entry points + types the SDK builds on but does not surface.
+// Internal-only overlay entry points + types the client library builds on but does not surface.
 use boatramp_overlay::quinn::Endpoint;
 use boatramp_overlay::{
     OverlayPeerPolicy, client_endpoint, client_endpoint_server_auth, forward_flow, pair_handshake,
@@ -54,7 +54,7 @@ use tokio::net::TcpStream;
 
 // Consumer-facing re-exports, so an embedder names every overlay type through this one crate (these
 // are used internally too). The identity/secret, the dial request + path mode, the pairing SAS code,
-// role, and fingerprint, the dial trust-root, and the error vocabulary the SDK's error wraps.
+// role, and fingerprint, the dial trust-root, and the error vocabulary the client library's error wraps.
 pub use boatramp_overlay::{
     DialRequest, Fingerprint, NetError, OverlayId, OverlayIdError, OverlaySecret, PairError,
     PathMode, QuicError, RegisterReject, Role, SasCode, TokenPublicKey, identity_fp,
@@ -66,7 +66,7 @@ const FLOW_PIPE_BUF: usize = 64 * 1024;
 
 /// A stable, versioned error for every overlay client operation. The transport
 /// ([`NetError`]) and pairing ([`PairError`]) errors are mapped through transparently so a consumer
-/// can match on the underlying cause while the enum's shape stays stable across SDK versions.
+/// can match on the underlying cause while the enum's shape stays stable across client-library versions.
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayClientError {
     /// A forwarded-flow / transport failure (dial, E2EE handshake, splice, registration).
@@ -167,7 +167,7 @@ impl OverlayClient {
         DialRequest {
             service: service.to_string(),
             token: cap.to_string(),
-            // The SDK always requires end-to-end encryption to the egress (the overlay's zero-trust
+            // The client library always requires end-to-end encryption to the egress (the overlay's zero-trust
             // posture); a relay/egress that does not enforce it would refuse a cleartext dial anyway.
             e2ee: true,
         }

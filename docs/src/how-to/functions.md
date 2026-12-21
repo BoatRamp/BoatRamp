@@ -22,51 +22,59 @@ writes / invoke, `project_viewer:<proj>` for reads).
 
 ## Scaffold a new function
 
-Start from a template instead of hand-wiring a `wasi:http` component:
+Start from a template — a project on the [handler SDK](./author-with-the-sdk.md):
 
 ```console
 $ boatramp function init greeter
 scaffolded greeter in ./greeter
-  next: cd greeter && boatramp function build
+  next: cd ./greeter && boatramp function build
 
 $ cd greeter && boatramp function build
 built target/wasm32-wasip2/release/greeter.wasm
+  handlers: 2 registered (all declared handlers present)
   requires: (none)
+  imports: (none to grant)
   deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/greeter.wasm
 ```
 
-`function init` writes a minimal component (a `handle` function you edit) plus its
-`wit/` world; `function build` compiles it and prints the produced component,
-detecting the language from the project files:
+The template has two routes — `/` (a greeting) and `GET /hello/:name` (a JSON greeting) — plus
+an off-host test of them. `function build` detects the language from the project files, compiles
+the component, checks that every declared handler made it into the build, and prints what the
+component needs:
 
-- **`--lang rust`** (default) — a `wasi:http` component built with `cargo build
-  --release --target wasm32-wasip2`. Needs the `wasm32-wasip2` target (`rustup
-  target add wasm32-wasip2`, or the project's `nix develop` shell).
-- **`--lang js`** — a JavaScript component built with
-  [`jco componentize`](https://github.com/bytecodealliance/jco): the project's
-  own `node_modules/.bin/jco` after `npm install` (the template pins it, and
-  `package-lock.json` locks its dependencies); without it, `function build` warns
-  and fetches the pinned version via `npx`, so only Node is required (`nix
-  develop` provides it).
-  On NixOS, npm's prebuilt `wizer` (which jco runs) cannot start; the Linux
-  `nix develop` shell sets `BOATRAMP_JCO_WIZER_BIN` to a patched copy of the
-  same pinned binary, and `function build` passes it to jco as `--wizer-bin`
-  (set it yourself to point at any other compatible `wizer`).
-- **`--lang python`** — a Python component built with
+- **`--lang rust`** (default) — a `boatramp-sdk` crate (`#[handler]` functions in `src/lib.rs`,
+  `cargo test` runs the routes off-host), built with `cargo build --release --target
+  wasm32-wasip2`. Needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`, or the
+  project's `nix develop` shell).
+- **`--lang js`** — an `@boatramp/sdk` TypeScript project (`handler(...)` calls in
+  `src/index.ts`). Run `npm install` first: `function build` runs the SDK package's own build
+  pipeline (bundle, handler check, the component's world derived from what it imports, `jco
+  componentize` with the jco and ComponentizeJS versions the SDK package pins). Needs Node
+  (`nix develop` provides it). On NixOS, npm's prebuilt `wizer` (which jco runs) cannot start;
+  the Linux `nix develop` shell sets `BOATRAMP_JCO_WIZER_BIN` to a patched copy of the same pinned
+  binary, and the build passes it to jco as `--wizer-bin`.
+- **`--lang python`** — a raw `wasi:http` Python component built with
   [`componentize-py`](https://github.com/bytecodealliance/componentize-py) (run
-  version-pinned via `uvx`, so only `uv` is required; `nix develop` provides it).
+  version-pinned via `uvx`, so only `uv` is required; `nix develop` provides it). There is no
+  Python SDK.
 
-After compiling, `function build` stamps the component's `requires` — the capability
-features it needs, derived from what it actually imports and uses — so a server that
-lacks one refuses the deploy with a clear message instead of failing later (see the
-[function manifest](../reference/function-manifest.md)). For a component written with the
-[SDK](./author-with-the-sdk.md) it also checks that every `#[handler]` made it into the
-build; `boatramp function routes` lists them.
+The Rust and JS templates depend on the SDK at the same version as your `boatramp` CLI (the SDK is
+released in lockstep). To build against the SDK of a boatramp checkout instead — a development
+build, or a fix not yet released — pass `--sdk-path <checkout>`: the template then uses a path
+(Rust) or `file:` (npm) dependency on that checkout's SDK.
+
+After compiling, `function build` stamps the component's `requires` — the capability features it
+needs, derived from what it actually imports and uses — so a server that lacks one refuses the
+deploy with a clear message instead of failing later (see the
+[function manifest](../reference/function-manifest.md)). The `imports:` line lists the deploy
+`imports` grants the component needs. `boatramp function routes` lists the handlers of any built
+component.
 
 The produced `.wasm` is a portable WASI component in every case — deploy it with
-`function deploy`, and it runs on the same engine. Note the JS and Python
-components bundle their language runtime (~12–18 MB) and so are larger than a Rust
-component; pick the language that fits your code.
+`function deploy`, and it runs on the same engine. The JS and Python components bundle their
+language runtime (~12–18 MB) and so are larger than a Rust component; pick the language that fits
+your code. A JavaScript project you write without the SDK (a raw `incomingHandler` export) still
+builds: `function build` componentizes it with the same pinned jco.
 
 ### Run it locally
 
@@ -77,9 +85,9 @@ production:
 ```console
 # One request + assertions (exits non-zero if an assertion fails):
 $ boatramp function test --component target/wasm32-wasip2/release/greeter.wasm \
-    --path /hello --expect-status 200 --expect-body "hello"
+    --path /hello/ada --expect-status 200 --expect-body "hello, ada"
 HTTP 200
-hello from your boatramp function (/hello)
+{"greeting":"hello, ada!"}
 ok
 
 # Or serve it on a local port and curl it:
@@ -88,8 +96,9 @@ serving …/greeter.wasm on http://127.0.0.1:8787  (Ctrl-C to stop)
 ```
 
 The harness grants no host capabilities (kv/sql/blobstore/messaging), so it suits
-components that only use the HTTP request/response — capability-backed local
-testing comes later. `function test`/`dev` are in the build compiled with the
+components that only use the HTTP request/response. For unit tests of your routes, the SDK's
+off-host harness runs them through the real router in a plain `cargo test` / vitest run (see
+[Test handlers off-host](./author-with-the-sdk.md#test-handlers-off-host)). `function test`/`dev` are in the build compiled with the
 `handlers` feature (the engine).
 
 ## Deploy a version

@@ -1,3 +1,5 @@
+# ABI FIXTURE (kept on purpose): a raw component for the `boatramp compose` test, built against its
+# own `wit/compose.wit` (not a handler; the handler SDK does not apply).
 # Example edge (root) component: imports the `adder` interface and exports `run`.
 # Built to a component with `cargo build --release --target wasm32-wasip2`; its
 # `adder` import is satisfied by the `plugin` component via `boatramp compose`.

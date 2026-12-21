@@ -3,7 +3,7 @@
 //! Reach overlay services **by name**, OpenZiti-style: the fabric already assigns dynamic internal
 //! topology and authorizes by identity + capability + policy, never by address, so this crate adds
 //! no new authority — it is a client-side consumption layer over the existing
-//! [`boatramp_overlay_client`] SDK.
+//! [`boatramp_overlay_client`] client library.
 //!
 //! `plans/overlay-service-tunneler.md` (in the main boatramp checkout) is the authoritative design
 //! doc this crate implements; module docs below point back at its sections.
@@ -28,10 +28,10 @@
 //!
 //! ## Dependency posture
 //!
-//! The only boatramp dependency is [`boatramp_overlay_client`] (the embeddable overlay client SDK).
+//! The only boatramp dependency is [`boatramp_overlay_client`] (the embeddable overlay client library).
 //! This crate never links `boatramp-overlay`'s server roles, `boatramp-server`, or `boatramp-core` —
 //! the lean (no-`tun`) build graph stays ring-free / rustls-platform-verifier-free, matching the
-//! SDK's own posture (see `.github/workflows/mobile.yml`).
+//! client library's own posture (see `.github/workflows/mobile.yml`).
 #![forbid(unsafe_code)]
 
 pub mod core;

@@ -105,7 +105,7 @@ sql-delta-libsql = ["project-export", "boatramp-node/sql-delta-libsql"]
 # forwards connections into the cluster over the relay-blind overlay fabric.
 # `dep:async-trait` is for the `LiveExposers` impl bridging the shared reverse-ingress registry into
 # the control-plane overlay directory (serve.rs); it is an `#[async_trait]` trait on boatramp-server.
-# Pulls BOTH: `boatramp-overlay-client` (the embeddable client SDK the `forward`/`expose`/`pair`
+# Pulls BOTH: `boatramp-overlay-client` (the embeddable client library the `forward`/`expose`/`pair`
 # subcommands dogfood) AND `boatramp-overlay` with its `server` feature (the relay/egress/ingress
 # roles `serve` stands up). `boatramp-overlay`'s default `client` feature stays on too, so the CLI
 # gets the full client+server surface.
@@ -410,7 +410,7 @@ boatramp-server.workspace = true
 # The overlay network fabric — backs the `boatramp forward` client-edge (behind
 # the `overlay` feature; pulls quinn, so a lean build can opt out).
 boatramp-overlay = { workspace = true, optional = true }
-# The embeddable overlay client SDK: the single-source client-edge the `forward`/`expose`/`pair`
+# The embeddable overlay client library: the single-source client-edge the `forward`/`expose`/`pair`
 # subcommands consume (dogfood). Behind the `overlay` feature.
 boatramp-overlay-client = { workspace = true, optional = true }
 # The overlay service tunneler (shared core + SOCKS5 front-end, R1): backs `boatramp tunnel` /

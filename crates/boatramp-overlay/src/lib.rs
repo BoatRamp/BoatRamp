@@ -30,7 +30,7 @@ pub use direct::{PathMode, negotiate_direct};
 pub use e2ee::{SpliceError, establish, splice};
 // Client-edge + shared surface: the dialing/forwarding/exposing client roles and the wire types the
 // client half of the registration protocol parses (`RegisterReject`, carried in `NetError`). Always
-// available — this is what the embeddable `boatramp-overlay-client` SDK links against.
+// available — this is what the embeddable `boatramp-overlay-client` client library links against.
 pub use net::{
     NetError, PairReject, RegisterReject, forward_flow, pair_relay_park,
     pair_relay_park_authenticated, pair_relay_redeem, pair_relay_redeem_short,
@@ -39,7 +39,7 @@ pub use net::{
 // Server/relay/control-plane roles (overlay follow-up #4): the forwarding/egress/ingress routers,
 // the exposer registry, the pairing rendezvous (follow-up #2 inc2), the pairing SHORT-CODE alias
 // table (follow-up #2 inc3), the relay client-auth posture, and the per-relay open-vs-authenticated
-// pairing-park mode (overlay pairing PARK operator config). Behind `server` so the client SDK never
+// pairing-park mode (overlay pairing PARK operator config). Behind `server` so the client library never
 // links them.
 #[cfg(feature = "server")]
 pub use net::{
@@ -49,7 +49,7 @@ pub use net::{
 };
 pub use pair::{PairError, VerifiedPeer, VerifiedPeers, pair_handshake};
 // The dial/publish trust-root type that appears in `run_published_service`'s (and `terminate_one`'s)
-// public signature — re-exported so a consumer (the `boatramp-overlay-client` SDK, `boatramp expose`)
+// public signature — re-exported so a consumer (the `boatramp-overlay-client` client library, `boatramp expose`)
 // names it through this one crate rather than reaching into `boatramp-core`.
 pub use boatramp_core::cose::TokenPublicKey;
 // Client/shared QUIC endpoints: dial-only, pairing-dial, and the dial+accept peer socket the
@@ -68,7 +68,7 @@ pub use quic::{
 // `server` — the client edge never touches the mesh identity/trust-set types.
 #[cfg(feature = "server")]
 pub use boatramp_rpktls::{PeerId, RpkTls, TrustSet};
-// quinn itself stays available to the client edge: the SDK holds a `quinn::Endpoint` for its dial
+// quinn itself stays available to the client edge: the client library holds a `quinn::Endpoint` for its dial
 // socket, and a consumer may name the connection/stream types.
 pub use quinn;
 

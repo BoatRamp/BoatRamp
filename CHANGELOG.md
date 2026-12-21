@@ -45,6 +45,34 @@ existing deployment's config, data or guests.
     turns it into golden SQL for SQLite, Postgres and MySQL. That chain is gated.
   - Examples: `sql-counter`, `sql-named`, `orders` and their `-js` twins. See *Write handlers with the
     SDK*.
+- **Handler SDKs (P2–P4): every native capability, Connect serving and GraphQL subgraphs.** Both
+  SDKs now wrap the whole `boatramp:handlers` surface — `migrate`, `kv`, `blob`, `messaging`
+  (publish + consumers), `http` / `http.dynamic`, `email`, `invoke`, `graphql`, `run`, `session`,
+  `tcp`, `dns`, tenant `secrets`, `sealed_state`, `capability`, `blob_upload`, `admin`, `egress`,
+  `tenancy` and `target_context` — with typed errors that keep every host case and secret types
+  that never print. A component exposes only the entry points it declares (HTTP, consumer,
+  session, TCP).
+  - `connect`: serve Connect / gRPC-web RPCs (unary + server-streaming, proto or proto3 JSON).
+    Rust: `just codegen` generates a service trait and a `serve_<package>_<service>!` macro per
+    `.proto` service; TypeScript: `connect.service(descriptor, impl, { authorize })` over the
+    protobuf-es descriptors. `authorize` is required — a service is never public by omission.
+  - `subgraph`: serve a GraphQL federation subgraph (`_service`, `_entities`, field- and type-level
+    `authorize` through the Policy, `require_caller`); `#[handler(…, subgraph)]` /
+    `subgraph: true` writes the manifest marker, so a deploy auto-registers it.
+  - Only the request the host delivered carries a verified caller: an identity header on a request
+    the app built verifies nothing (`testing::host` / `@boatramp/sdk/testing` simulate the host off
+    host; `function build` refuses a component that bundles the JS test harness).
+- **`function build` prints the deploy grants a component needs** (`imports:`; `function routes`:
+  `imports to grant:`), from the same table `sync` enforces.
+
+### Changed
+
+- **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
+  at the CLI's version, two routes, an off-host test) instead of a raw `wasi:http` component with
+  a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp checkout's SDK. The Python
+  template is unchanged. The round-trip gates now deploy and serve both templates.
+- **`boatramp-overlay-client`'s published description says "client library", not "SDK"** ("SDK"
+  in boatramp now means the handler SDK). No code change.
 - **Roles are issuer-bound.** With `verify_caller`, the host now sends the verified issuer-trust
   verdict alongside the verified claims, in the new reserved header
   `x-boatramp-verified-issuer-trust`.

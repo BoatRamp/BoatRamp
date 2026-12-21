@@ -1,122 +1,156 @@
 # Write your first handler
 
-In this tutorial you build a WebAssembly handler, wire it to a route, and call
-it. You start from a handler boatramp ships as an example, so the build is
-guaranteed to work, then deploy it to a running server.
+In this tutorial you scaffold a handler on the boatramp SDK, test it, build it to a WebAssembly
+component, wire it to a route, and call it. You can follow it in **Rust** or in **TypeScript**;
+each step shows both.
 
-You need the `boatramp` binary (see [Install boatramp](../how-to/install.md), and
-a server built with the `handlers` feature) and a Rust toolchain with `cargo`.
+You need the `boatramp` binary (see [Install boatramp](../how-to/install.md)) and a server built
+with the `handlers` feature, plus:
 
-## 1. Get the example handler
+- **Rust:** a Rust toolchain with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
+- **TypeScript:** Node.js (with `npm`).
 
-boatramp's repository ships example handlers under `examples/handlers`. The
-simplest, `http-200`, exports `wasi:http/incoming-handler` and answers every
-request with a fixed body. Clone the repository and change into it:
-
-```sh
-git clone https://github.com/BoatRamp/BoatRamp.git
-cd BoatRamp
-```
-
-## 2. Build it to a component
-
-A handler is a WebAssembly component built for the `wasm32-wasip2` target. Add
-the target once, then build the example in release mode:
+## 1. Scaffold the project
 
 ```sh
-rustup target add wasm32-wasip2
-cargo build -p boatramp-example-http-200 --target wasm32-wasip2 --release
+boatramp function init hello                # Rust
+boatramp function init hello --lang js      # TypeScript
 ```
 
 ```text
-    Finished `release` profile [optimized] target(s) in 21.4s
+scaffolded hello in ./hello
+  next: cd ./hello && boatramp function build
 ```
 
-The component is at
-`target/wasm32-wasip2/release/boatramp_example_http_200.wasm`. Copy it next to a
-site folder you will publish:
+The project depends on the SDK at the same version as your `boatramp` CLI. (Working from a
+boatramp checkout instead? Add `--sdk-path <checkout>` to build against its SDK.)
+
+## 2. Read the code
+
+The template declares two routes. In Rust (`src/lib.rs`):
+
+```rust
+use boatramp_sdk::{Ctx, Request, Response, Result};
+
+#[boatramp_sdk::handler(route = "/")]
+fn index(_ctx: Ctx, req: Request) -> Result<Response> {
+    Ok(Response::text(format!("hello from your boatramp function ({})\n", req.path())))
+}
+
+#[boatramp_sdk::handler(route = "GET /hello/:name")]
+fn hello(_ctx: Ctx, req: Request) -> Result<Response> {
+    let name = req.param("name").unwrap_or("world");
+    Ok(Response::json(&serde_json::json!({ "greeting": format!("hello, {name}!") })))
+}
+```
+
+In TypeScript (`src/index.ts`):
+
+```ts
+import { handler, json, text } from "@boatramp/sdk";
+
+handler({ route: "/" }, (_ctx, req) => text(`hello from your boatramp function (${new URL(req.url).pathname})\n`));
+handler({ route: "GET /hello/:name" }, (_ctx, req) => json({ greeting: `hello, ${req.params.name ?? "world"}!` }));
+```
+
+Each handler registers itself: the SDK routes each request to the most specific matching route,
+answers `404` / `405` when none matches, and turns an error into a sanitized `500`.
+
+## 3. Test it off-host
+
+The Rust template includes a test that runs the routes through the SDK's real router — no
+server needed:
 
 ```sh
-mkdir -p site
-cp target/wasm32-wasip2/release/boatramp_example_http_200.wasm site/hello.wasm
+cd hello
+cargo test
 ```
 
-## 3. Wire it to a route
+```text
+test tests::routes ... ok
+```
 
-Create `project.cfg` in the project folder and declare the handler under
-`routing.handlers`. This entry serves the component at `/hello` for `GET`
-requests; it requests no host bindings:
+(In TypeScript, `npm install`, then test with `@boatramp/sdk/testing` under vitest — see
+[Test handlers off-host](../how-to/author-with-the-sdk.md#test-handlers-off-host).)
+
+## 4. Build it to a component
+
+```sh
+boatramp function build                     # Rust
+npm install && boatramp function build      # TypeScript
+```
+
+```text
+built target/wasm32-wasip2/release/hello.wasm
+  handlers: 2 registered (all declared handlers present)
+  requires: (none)
+  imports: (none to grant)
+```
+
+`function build` compiled the component, checked that both handlers made it in, and worked out
+what it needs from the host: nothing (`requires`, `imports`) — it uses no database, queue or
+other capability yet. (The TypeScript build prints `built hello.wasm` in the project folder.)
+
+## 5. Wire it to a route
+
+In a separate project folder, copy the component next to a site folder you will publish:
+
+```sh
+mkdir -p ../my-project/site && cp target/wasm32-wasip2/release/hello.wasm ../my-project/site/hello.wasm   # Rust
+mkdir -p ../my-project/site && cp hello.wasm ../my-project/site/hello.wasm                              # TypeScript
+cd ../my-project
+```
+
+Create `project.cfg` and declare the handler under `routing.handlers`. This entry serves the
+component under `/hello/` and grants it no host bindings:
 
 ```ron
 (
     publish: ( server: "http://127.0.0.1:8080", site: "my-site" ),
     routing: (
         handlers: [
-            ( route: "/hello", component: "hello.wasm", methods: ["GET"], imports: [] ),
+            ( route: "/hello/**", component: "hello.wasm", imports: [] ),
         ],
     ),
 )
 ```
 
-## 4. Enable handlers on the site
+## 6. Enable handlers on the site
 
-A deployment that ships handlers is refused at activation unless the **site**
-permits them — the `handlers.enabled`
-[site policy](../reference/siteconfig.md#handlers), which is separate from the
-deployment and which **`sync` does not set**. Enable it once. This handler requests
-no imports, so there's no allowlist to pass:
+A deployment that ships handlers is refused at activation unless the **site** permits them —
+the `handlers.enabled` [site policy](../reference/siteconfig.md#handlers), which is separate from
+the deployment and which **`sync` does not set**. Enable it once (this handler requests no
+imports, so there is no allowlist to pass):
 
 ```sh
 boatramp handlers enable --site my-site
 ```
 
-(`boatramp handlers show --site my-site` prints the policy. You can also declare it in
-an `apply.cfg` and run `boatramp apply` instead — see
-[Deploy a handler](../how-to/deploy-handler.md#3-enable-handlers-on-the-site).)
+## 7. Publish and call it
 
-## 5. Validate and publish
-
-Check the config, then publish the `site` folder. The component blob is validated
-at sync — parseability and the `wasi:http/incoming-handler` export:
-
-```sh
-boatramp validate
-```
-
-```text
-project.cfg: routing OK (1 handler: /hello [GET])
-```
-
-Start the server in another terminal (`boatramp serve`), then sync:
+Start the server in another terminal (`boatramp serve`), then publish the `site` folder. `sync`
+validates the component (it parses, and exports the HTTP entry point) before it activates:
 
 ```sh
 boatramp sync ./site
 ```
 
-```text
-validated hello.wasm — exports wasi:http/incoming-handler
-uploading 1 missing blob(s)… done
-activated my-site -> 8c1f2a3d — handler /hello
-```
-
-## 6. Call the route
-
-`my-site` is the only site on this server, so it answers at the root — call the
-handler's route directly:
+`my-site` is the only site on this server, so it answers at the root:
 
 ```sh
-curl http://127.0.0.1:8080/hello
+curl http://127.0.0.1:8080/hello/ada
 ```
 
 ```text
-hello from boatramp handler
+{"greeting":"hello, ada!"}
 ```
 
-Your handler is live. It ran in an in-process wasmtime sandbox, reached only what
-you granted (nothing, here), and streamed its response.
+Your handler is live. It ran in an in-process wasmtime sandbox and reached only what you granted
+(nothing, here).
 
 ## Where to go next
 
-- Grant a handler data access: [Use kv / sql / blobstore / messaging](../how-to/handler-bindings.md).
+- Add a database, a queue, outbound HTTP and more: [Write handlers with the SDK](../how-to/author-with-the-sdk.md).
+- Call it by name instead of a route: [Deploy & invoke a function](../how-to/functions.md).
 - Run work off the request path: [Run consumers, crons, and streams](../how-to/background-work.md).
 - Deploy a component you built elsewhere: [Deploy a handler](../how-to/deploy-handler.md).

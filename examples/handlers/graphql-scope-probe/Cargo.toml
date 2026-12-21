@@ -1,3 +1,6 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` / `wasi:http` WIT by
+# hand with wit-bindgen (its `wit/` is a deliberate excerpt), so the host gates keep proving that a
+# non-SDK guest links and serves. (A raw-ABI test guest for the engine's host bindings.)
 # Example WebAssembly handler guest: a wasi:http handler that
 # also imports the sql capability, exercising the engine's keyvalue host binding
 # end-to-end. Built to a component with

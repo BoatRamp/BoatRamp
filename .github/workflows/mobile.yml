@@ -1,6 +1,6 @@
-# Mobile cross-compile (SDK) — the empirical "cross-compiles to iOS + Android in CI"
-# proof for the embeddable overlay client SDK `boatramp-overlay-client` (overlay
-# follow-up #4, SDK increment 2). A feasibility pass already proved the stack is
+# Mobile cross-compile (overlay client library) — the empirical "cross-compiles to iOS + Android in CI"
+# proof for the embeddable overlay client library `boatramp-overlay-client` (overlay
+# follow-up #4, client-library increment 2). A feasibility pass already proved the stack is
 # buildable (aws-lc-sys 0.41 has first-class iOS/Android CMake support + pregenerated
 # bindings — non-FIPS, so NO bindgen/libclang — and the lean client graph is
 # aws-lc-rs-only: no `ring`, no `rustls-platform-verifier`). This workflow turns that
@@ -23,7 +23,7 @@
 #   build legs (`dtolnay/rust-toolchain` adds the target via rustup; `Swatinem/rust-cache`
 #   keyed by target), NOT a nix/cargo-zigbuild lane.
 #
-# SCOPE — the SDK crate ONLY: `-p boatramp-overlay-client --no-default-features
+# SCOPE — the client-library crate ONLY: `-p boatramp-overlay-client --no-default-features
 # --features client` (the lean client build; `client` turns off boatramp-overlay's
 # server/relay/egress/mesh roles). The host consumer `examples/overlay-embed` is a host
 # `bin` already compiled by ci.yml's `--workspace` gate and is NOT cross-compiled here;
@@ -38,7 +38,7 @@ name: Mobile cross-compile (SDK)
 
 on:
   # Mirror the merge gate's push/PR shape, but scoped to paths that can actually affect
-  # the SDK's mobile build (the SDK + its overlay graph, the lockfile, the toolchain
+  # the client library's mobile build (the library + its overlay graph, the lockfile, the toolchain
   # pin, and this workflow) so we don't spend macOS minutes on unrelated pushes. The
   # workflow file itself is in the filter, so edits to this lane always trigger a run
   # while it is being driven to green.
@@ -126,7 +126,7 @@ jobs:
           xcodebuild -version || true
 
       # Build-only — this is the whole gate. `--locked` keeps the vetted Cargo.lock.
-      - name: Build the SDK (lean client, build-only)
+      - name: Build the overlay client library (lean client, build-only)
         run: |
           cargo build -p boatramp-overlay-client \
             --no-default-features --features client \
@@ -195,14 +195,14 @@ jobs:
       # then runs the cargo invocation after `build`. `--platform 21` is the min Android
       # API level aws-lc-rs supports; bump to 24 if a link error reports a missing libc
       # symbol. Build-only — no `-o`/jniLibs copy, no packaging.
-      - name: Build the SDK (lean client, build-only) via cargo-ndk
+      - name: Build the overlay client library (lean client, build-only) via cargo-ndk
         run: |
           cargo ndk -t ${{ matrix.abi }} --platform 21 \
             build -p boatramp-overlay-client \
             --no-default-features --features client --locked
 
   # overlay service tunneler (R1 SOCKS + R2 TUN) — the lean (no-`tun`) SOCKS build's ring-free
-  # proof. The SOCKS front-end adds NO new dependency on top of the SDK (hand-rolled codec, no
+  # proof. The SOCKS front-end adds NO new dependency on top of the client library (hand-rolled codec, no
   # crypto crate of its own), so it MUST stay exactly as ring-free / rustls-platform-verifier-free
   # as `boatramp-overlay-client` itself (same aws-lc-rs-only posture). Cheap (`cargo tree` resolves,
   # it does not compile) so it runs on every push/PR that touches the crate, unlike the mobile legs

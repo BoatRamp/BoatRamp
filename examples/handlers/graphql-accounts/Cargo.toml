@@ -1,3 +1,7 @@
+# ABI FIXTURE (kept on purpose): this guest binds the raw `boatramp:handlers` / `wasi:http` WIT by
+# hand with wit-bindgen (its `wit/` is a deliberate excerpt), so the host gates keep proving that a
+# non-SDK guest links and serves. Its boatramp-sdk twins are `examples/handlers/graphql-accounts-sdk` (Rust) and
+# `graphql-accounts-js` (TypeScript); all run the same federation gate.
 # Example GraphQL federation **subgraph** guest (the `accounts` subgraph). Built to a
 # `wasi:http` component with `cargo build --release --target wasm32-wasip2`; consumed as a
 # fixture by the `boatramp-server` federation end-to-end conformance test. Excluded from

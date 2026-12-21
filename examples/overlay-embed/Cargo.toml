@@ -1,9 +1,9 @@
-# Example HOST binary embedding the boatramp overlay client SDK (overlay follow-up #4, SDK inc1):
+# Example HOST binary embedding the boatramp overlay client library (overlay follow-up #4, client-library increment 1):
 # bind a local TCP port, and forward each accepted connection into the cluster over the relay-blind
 # overlay to an in-cluster service — the shape a native app (or `boatramp forward`) uses. Depends ONLY
 # on `boatramp-overlay-client` + a minimal tokio. A HOST workspace member (unlike the wasm example
 # guests, which must be excluded for their target): so `cargo build --workspace` /
-# `cargo clippy --workspace --all-targets` (the merge gate) compiles it automatically — the SDK's
+# `cargo clippy --workspace --all-targets` (the merge gate) compiles it automatically — the client library's
 # standalone ring-free graph is proven separately via `cargo tree -p boatramp-overlay-client`. Not
 # published (`publish = false`).
 [package]

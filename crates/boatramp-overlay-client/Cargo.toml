@@ -11,11 +11,11 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Embeddable client SDK for the boatramp overlay fabric — a lean, linkable crate external programs use to dial, forward, expose, and pair over the relay-blind overlay (client-edge only; no relay/egress/control-plane roles)."
+description = "Embeddable client library for the boatramp overlay fabric — a lean, linkable crate external programs use to dial, forward, expose, and pair over the relay-blind overlay (client-edge only; no relay/egress/control-plane roles)."
 
 # Linkable three ways: a normal Rust `lib`, a `staticlib` for a native app to link, and a `cdylib`
 # the increment-2 C-ABI / UniFFI mobile bindings (iOS/Android) build on. This increment is the
-# host-buildable Rust core only; the C-ABI surface + mobile CI land in SDK increment 2.
+# host-buildable Rust core only; the C-ABI surface + mobile CI land in client-library increment 2.
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
 
@@ -35,7 +35,7 @@ client = ["boatramp-overlay/client"]
 boatramp-overlay = { path = "../boatramp-overlay", version = "0.77.3", default-features = false, features = [
   "client",
 ] }
-# The SDK's OWN minimal tokio: just the runtime + the primitives the splice/forward path needs. NOT
+# The client library's OWN minimal tokio: just the runtime + the primitives the splice/forward path needs. NOT
 # `fs`/`process`/`signal`/`io-std` (a server/CLI concern) — a native app embedding this brings its
 # own runtime shape.
 tokio = { version = "1", default-features = false, features = [
@@ -47,7 +47,7 @@ tokio = { version = "1", default-features = false, features = [
   "time",
   "macros",
 ] }
-# A stable, versioned error vocabulary for the SDK: typed `thiserror` enums only (the untyped-error
+# A stable, versioned error vocabulary for the client library: typed `thiserror` enums only (the untyped-error
 # convenience crate is CI-banned and is the wrong choice for a library's public error type anyway).
 thiserror = { workspace = true }
 

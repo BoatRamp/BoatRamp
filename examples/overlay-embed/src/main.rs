@@ -1,8 +1,8 @@
-//! Minimal native embedder of the boatramp overlay client SDK.
+//! Minimal native embedder of the boatramp overlay client library.
 //!
 //! Binds a local TCP port and forwards every accepted connection into the cluster over the
 //! relay-blind, end-to-end-encrypted overlay to an in-cluster `service`, using an operator-minted
-//! dial capability. This is the shape a native app (or `boatramp forward`) uses — the SDK hides the
+//! dial capability. This is the shape a native app (or `boatramp forward`) uses — the client library hides the
 //! QUIC dial, the E2EE handshake, and the splice behind two calls.
 //!
 //! Usage:
@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Forward one accepted connection into the cluster. On unix the connection's OWNED fd is handed to
-/// the SDK's fd-adoption seam ([`OverlayClient::forward_connected_fd`]) — the path the increment-2
+/// the client library's fd-adoption seam ([`OverlayClient::forward_connected_fd`]) — the path the increment-2
 /// C-ABI / UniFFI mobile bindings funnel a platform socket into; elsewhere the plain
 /// [`OverlayClient::forward_socket`] entry point is used.
 async fn forward_one(
