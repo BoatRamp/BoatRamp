@@ -488,8 +488,12 @@ the framing headers (`host`, `connection: close`, `content-length`) — a guest 
 dropped. The response is bounded by a per-call timeout **and** a response-size cap (a larger response
 is refused with `response-too-large`, never truncated). **Redirects are not followed**: a 3xx is
 returned as-is, and the guest re-calls for the new host (which is itself re-gated against the
-allowlist) — so the host never auto-follows a redirect to an un-gated host. A guest declares
-`requires = ["http-egress"]` so a deploy against a host predating BR-REQ-3 is refused cleanly.
+allowlist) — so the host never auto-follows a redirect to an un-gated host. A component that calls
+it needs the host's `http-egress` feature: `boatramp function build` derives that `requires` token
+from the component's import and stamps it (see [the function manifest](./function-manifest.md)),
+so a deploy against a host predating BR-REQ-3 is refused cleanly. With the
+[handler SDK](../how-to/author-with-the-sdk.md#call-out-over-http) the call is
+`http::dynamic::Request::post("/hook").send(host)` / `http.dynamic.request(host, { … })`.
 
 ### `dns_publish_zones`
 

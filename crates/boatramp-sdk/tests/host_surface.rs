@@ -89,86 +89,45 @@ fn sdk_worlds_cover_every_canonical_import_and_export() {
     );
 }
 
-/// Ergonomic wrappers that exist, per interface. A wrapped interface must be wrapped in BOTH the
-/// Rust and the TypeScript SDK before it moves here. Empty in P0.
-const WRAPPED: &[&str] = &[];
+/// Ergonomic wrappers that exist, per interface — each wrapped in BOTH the Rust and the TypeScript
+/// SDK (a module per row; the `*-types` rows are reached through their interface's module).
+const WRAPPED: &[&str] = &[
+    // P1.
+    "boatramp:handlers/orm",       // Rust `orm` · TS `@boatramp/sdk/orm`
+    "boatramp:handlers/sql-query", // `sql`
+    "boatramp:handlers/sql-types", // via `sql` / `orm`
+    "wasi:http/incoming-handler",  // `#[handler]`/`#[http]` · `handler(...)`/`http(...)`
+    "wasi:cli/environment",        // `env`
+    "wasi:logging/logging",        // `log`
+    // P2.
+    "boatramp:handlers/migrate-ddl",           // `migrate`
+    "boatramp:handlers/migrate-ddl-types",     // via `migrate`
+    "wasi:http/outgoing-handler",              // `http` (Rust `ClientRequest` · TS `http.fetch`)
+    "boatramp:handlers/http-egress",           // `http::dynamic` · `http.dynamic`
+    "boatramp:handlers/http-egress-types",     // via `http::dynamic`
+    "boatramp:handlers/messaging-producer",    // `messaging` (publish, Message, batch)
+    "boatramp:handlers/messaging-handler",     // `#[consumer]` · `consumer(...)`
+    "boatramp:handlers/messaging-types",       // via `messaging`
+    "boatramp:handlers/messaging-stats",       // `messaging::stats` · `messaging.stats`
+    "boatramp:handlers/messaging-stats-types", // via `messaging::stats`
+    "wasi:keyvalue/store",                     // `kv`
+    "wasi:keyvalue/atomics",                   // `kv` increment
+    "wasi:keyvalue/batch",                     // `kv` get/set/delete many
+    "wasi:blobstore/blobstore",                // `blob`
+    "wasi:blobstore/container",                // `blob::Container`
+    "wasi:blobstore/types",                    // via `blob`
+    "boatramp:handlers/blob-list",             // `blob` list_page / listPage
+    "boatramp:handlers/email-sender",          // `email`
+    "boatramp:handlers/email-types",           // via `email`
+    "boatramp:handlers/invoke",                // `invoke`
+    "boatramp:handlers/invoke-types",          // via `invoke`
+    "boatramp:handlers/graphql",               // `graphql`
+    "boatramp:handlers/graphql-types",         // via `graphql`
+];
 
 /// Guest-facing interfaces deliberately not (yet) wrapped, each with its reason. P3 must leave
 /// this empty or fully justified.
 const UNWRAPPED: &[(&str, &str)] = &[
-    // P1 (MVP). Wrapped in Rust (`orm`, `sql`, `#[handler]`/`#[http]`, `env`, `log`); they move to
-    // WRAPPED once the TypeScript SDK wraps them too.
-    (
-        "boatramp:handlers/orm",
-        "P1: Rust `orm` done; TypeScript pending",
-    ),
-    (
-        "boatramp:handlers/sql-query",
-        "P1: Rust `sql` done; TypeScript pending",
-    ),
-    (
-        "boatramp:handlers/sql-types",
-        "types-only; covered with sql-query (P1)",
-    ),
-    (
-        "wasi:http/incoming-handler",
-        "P1: Rust #[handler]/#[http] done; TypeScript pending",
-    ),
-    (
-        "wasi:cli/environment",
-        "P1: Rust `env` done; TypeScript pending",
-    ),
-    (
-        "wasi:logging/logging",
-        "P1: Rust `log` done; TypeScript pending",
-    ),
-    // P2 (data plane).
-    ("boatramp:handlers/migrate-ddl", "P2: migrate module"),
-    (
-        "boatramp:handlers/migrate-ddl-types",
-        "types-only; covered with migrate-ddl (P2)",
-    ),
-    ("boatramp:handlers/http-egress", "P2: http.dynamic module"),
-    (
-        "boatramp:handlers/http-egress-types",
-        "types-only; covered with http-egress (P2)",
-    ),
-    (
-        "boatramp:handlers/messaging-producer",
-        "P2: messaging module",
-    ),
-    ("boatramp:handlers/messaging-handler", "P2: #[consumer]"),
-    (
-        "boatramp:handlers/messaging-types",
-        "types-only; covered with messaging (P2)",
-    ),
-    ("boatramp:handlers/messaging-stats", "P2: messaging.stats"),
-    (
-        "boatramp:handlers/messaging-stats-types",
-        "types-only; covered with messaging-stats (P2)",
-    ),
-    ("wasi:keyvalue/store", "P2: kv module"),
-    ("wasi:keyvalue/atomics", "P2: kv module"),
-    ("wasi:keyvalue/batch", "P2: kv module"),
-    ("wasi:blobstore/blobstore", "P2: blob module"),
-    ("wasi:blobstore/container", "P2: blob module"),
-    ("wasi:blobstore/types", "types-only; covered with blob (P2)"),
-    ("boatramp:handlers/blob-list", "P2: blob.listPage"),
-    ("boatramp:handlers/email-sender", "P2: email module"),
-    (
-        "boatramp:handlers/email-types",
-        "types-only; covered with email (P2)",
-    ),
-    ("boatramp:handlers/invoke", "P2: invoke module"),
-    (
-        "boatramp:handlers/invoke-types",
-        "types-only; covered with invoke (P2)",
-    ),
-    ("boatramp:handlers/graphql", "P2: graphql module"),
-    (
-        "boatramp:handlers/graphql-types",
-        "types-only; covered with graphql (P2)",
-    ),
     // P3 (everything else).
     ("boatramp:handlers/run", "P3: run module"),
     (
@@ -250,8 +209,8 @@ const UNWRAPPED: &[(&str, &str)] = &[
 ];
 
 /// Every guest-facing interface of the canonical host WIT — imported or exported by a canonical
-/// world, plus the `wasi:http` handler export every SDK handler implements and the WASI
-/// environment the `env` module wraps — is either wrapped or on the reasoned allowlist; and the
+/// world, plus the `wasi:http` handler export every SDK handler implements, the outgoing handler the
+/// `http` module wraps, and the WASI environment the `env` module wraps — is either wrapped or on the reasoned allowlist; and the
 /// lists carry no stale or duplicate entry.
 #[test]
 fn every_guest_facing_interface_is_wrapped_or_listed() {
@@ -285,6 +244,7 @@ fn every_guest_facing_interface_is_wrapped_or_listed() {
         stack.extend(r.interface_direct_deps(id));
     }
     guest_facing.insert("wasi:http/incoming-handler".into());
+    guest_facing.insert("wasi:http/outgoing-handler".into());
     guest_facing.insert("wasi:cli/environment".into());
 
     let mut listed = BTreeSet::new();

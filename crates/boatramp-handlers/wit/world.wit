@@ -1350,8 +1350,9 @@ interface migrate-ddl {
   exec: func(script: string) -> result<_, migrate-error>;
   /// Run several scripts in order, each auto-committing (a convenience over repeated `exec`).
   exec-batch: func(scripts: list<string>) -> result<_, migrate-error>;
-  /// Run a read `query` as the owner role and return the rows as a **JSON string** — an array of
-  /// row arrays, each cell a JSON scalar (null / number / bool / string). For in-migration
+  /// Run a read `query` as the owner role and return the result as a **JSON string**: an object
+  /// `{"columns": [<name>, ...], "rows": [[<cell>, ...], ...]}`, each cell a JSON scalar (null /
+  /// number / bool / string; a JSON-typed column's document is inlined). For in-migration
   /// verification (the owner sees all rows, which is correct for a schema/data-migration check).
   query: func(sql: string) -> result<string, migrate-error>;
 }

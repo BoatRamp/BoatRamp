@@ -3,13 +3,15 @@
 **For: app developers**
 
 The boatramp SDK is the first-party way to write a handler in Rust. It gives you
-routing, a verified caller, typed database queries and raw SQL on top of boatramp's
-native capabilities, and it works out which capabilities your component needs from
+routing, a verified caller, typed database queries and raw SQL, migrations, key/value and blob
+storage, messaging (publish and consumers), outbound HTTP, email, function calls and GraphQL on top
+of boatramp's native capabilities, and it works out which capabilities your component needs from
 what your code actually uses — you never declare `requires` by hand. (A
 TypeScript SDK, `@boatramp/sdk`, follows the same design.)
 
-This page covers the Rust crate, `boatramp-sdk`. For the raw interfaces underneath
-it, see [Use handler bindings](./handler-bindings.md).
+This page covers the Rust crate, `boatramp-sdk`, with the TypeScript (`@boatramp/sdk`) form of
+each capability module beside it. For the raw interfaces underneath them, see
+[Use handler bindings](./handler-bindings.md).
 
 ## Set up a project
 
@@ -201,6 +203,151 @@ let (n,): (i64,) = db.query_one("SELECT count(*) FROM hits", params![])?;
 Rows decode into tuples by position or `#[derive(FromRow)]` structs by name.
 Times use [jiff](https://docs.rs/jiff) (`jiff::Timestamp`, `jiff::civil::Date`).
 `orm` and `sql` share the invocation's transaction.
+
+## Run migration steps
+
+A [function migration step](./in-app-migrations.md#a-function-migration-step) uses the `migrate`
+module: owner-role DDL that the host runs only while the component is a step of a migration run
+(anywhere else every call is a typed `not-a-migration` refusal).
+
+```rust
+use boatramp_sdk::migrate;
+
+migrate::exec("ALTER TABLE orders ADD COLUMN note TEXT")?;
+let (n,): (i64,) = migrate::query_one("SELECT count(*) FROM orders")?;
+```
+
+```ts
+import * as migrate from "@boatramp/sdk/migrate";
+
+migrate.exec("ALTER TABLE orders ADD COLUMN note TEXT");
+const n = migrate.query("SELECT count(*) AS n FROM orders").first()?.int("n");
+```
+
+## Store keys and blobs
+
+`kv` is the site's key/value store (`wasi:keyvalue`), `blob` its object storage
+(`wasi:blobstore`); the host scopes both to the calling site (and tenant).
+
+```rust
+use boatramp_sdk::{blob, kv};
+
+let bucket = kv::open_default()?;
+let hits = bucket.increment("hits", 1)?;
+bucket.set_json("last", &serde_json::json!({ "hits": hits }))?;
+
+let photos = blob::container("photos")?;
+photos.put("cat.jpg", &bytes)?;
+let page = photos.list_page(Some("thumbs/"), None, 100)?; // nested keys, resumable cursor
+```
+
+```ts
+import * as blob from "@boatramp/sdk/blob";
+import * as kv from "@boatramp/sdk/kv";
+
+const bucket = kv.open();
+const hits = kv.increment(bucket, "hits");
+bucket.setJson("last", { hits });
+
+blob.container("photos").put("cat.jpg", bytes);
+const page = blob.listPage("photos", { prefix: "thumbs/", limit: 100 });
+```
+
+In TypeScript the atomic counter, the batch operations (`getMany`, `setMany`, `deleteMany`) and
+`listPage` are functions of the module rather than methods, so a component that never calls them
+does not import their interfaces (`listPage` is its own `blob-list` feature). See
+[the kv binding](./handler-binding-kv.md) and [the blob binding](./handler-binding-blob.md).
+
+## Publish and consume messages
+
+`messaging` publishes to topics — `publish`, a `Message` with one delivery option (`delay`, `ttl`
+or `priority`), an all-or-nothing `batch` — and reads topic gauges (`messaging::stats`).
+A **consumer** is declared like a handler and registers itself; the host calls it once per
+delivered message, and an error redelivers it:
+
+```rust
+use boatramp_sdk::{consumer, messaging::{self, Delivered}, Result};
+
+#[consumer(topic = "orders.*")]
+fn on_order(msg: Delivered) -> Result<()> {
+    let order: Order = msg.json()?;
+    messaging::publish_json("invoices.due", &order)?;
+    Ok(())
+}
+```
+
+```ts
+import { consumer } from "@boatramp/sdk";
+import * as messaging from "@boatramp/sdk/messaging";
+
+consumer({ topic: "orders.*" }, (msg) => {
+  messaging.publishJson("invoices.due", msg.json());
+});
+```
+
+A TypeScript consumer is synchronous. Topic patterns, ordering and the delivery modes are in
+[the messaging binding](./handler-binding-messaging.md#publish-and-consume-with-the-sdk).
+
+## Call out over HTTP
+
+`http` fetches a URL over the component's own outbound HTTP, which the host limits to the
+operator's per-handler egress allowlist. `http::dynamic` reaches a host only known at run time
+(a tenant's webhook) through the host-mediated, HTTPS-only [`http-egress`](../reference/routing.md#dynamic_egress_hosts)
+verb, gated by the component's `dynamic_egress_hosts`; it never follows a redirect — a 3xx comes
+back as-is.
+
+```rust
+use boatramp_sdk::http::{self, dynamic};
+
+let rates: Rates = http::get("https://api.example.com/rates")?.json()?;
+let hook = dynamic::Request::post("/hooks/order").json(&event)?.send(&tenant_host)?;
+if let Some(next) = hook.redirect() { /* your decision, re-gated if you call it */ }
+```
+
+```ts
+import * as http from "@boatramp/sdk/http";
+
+const rates = await (await http.get("https://api.example.com/rates")).json();
+const hook = http.dynamic.request(tenantHost, { method: "POST", path: "/hooks/order", json: event });
+```
+
+The TypeScript `fetch` is the runtime's web `fetch` (asynchronous, for HTTP handlers);
+`http.dynamic` is synchronous.
+
+## Send email, call functions, query the supergraph
+
+```rust
+use boatramp_sdk::{email::Email, graphql::Query, invoke};
+
+Email::new().to("ada@example.com").subject("Shipped").text("On its way.").send()?;
+let greeting = invoke::get("greeter", "/hello")?;
+let me: Me = Query::new("{ me { name } }")
+    .authorization(req.header("authorization"))
+    .run()?
+    .data()?;
+```
+
+```ts
+import * as email from "@boatramp/sdk/email";
+import * as graphql from "@boatramp/sdk/graphql";
+import * as invoke from "@boatramp/sdk/invoke";
+
+email.send({ to: ["ada@example.com"], subject: "Shipped", text: "On its way." });
+const greeting = invoke.get("greeter", "/hello").text();
+const me = graphql.run("{ me { name } }", { authorization: req.headers.get("authorization") }).data();
+```
+
+Every module reports a failed host call as its own error type that keeps every case the host
+reports (`KvError`, `MigrateError`, `InvokeError`, … — in TypeScript a `CapabilityError`
+subclass with a typed `kind`). Returned from a handler, any of them is a sanitized `500`.
+
+## Entry points follow use
+
+A component exposes only the entry points its code declares: the `wasi:http` handler export when
+it has a `#[handler]` / `#[http]` (`handler(...)` / `http(...)`), and the messaging-consumer export
+when it has a `#[consumer]` (`consumer(...)`). A consumer-only component is not an HTTP handler,
+and an HTTP-only component is not a consumer. `boatramp function routes` prints the component's
+entry points with its route table.
 
 ## Build, check, and deploy
 

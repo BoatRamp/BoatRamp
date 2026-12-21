@@ -45,7 +45,51 @@ the host executes each statement as the owner. The function can also do everythi
 function can — sync an external source over `wasi:http`, compute, log — so a data migration
 and its schema change live in one author-controlled step.
 
-A minimal Rust guest (from `examples/handlers/migrate-fn`):
+Write the step with the [handler SDK](./author-with-the-sdk.md)'s `migrate` module. In Rust
+(from `examples/handlers/migrate-fn`):
+
+```rust
+use boatramp_sdk::migrate::{self, MigrateError};
+use boatramp_sdk::{Ctx, Request, Response};
+
+#[boatramp_sdk::http]
+fn step(_ctx: Ctx, req: Request) -> Response {
+    // The step's `args` arrive as the request body.
+    let sql = String::from_utf8_lossy(req.body()).to_string();
+    match migrate::exec(&sql) {
+        Ok(()) => Response::text("exec-ok"),
+        // Every refusal is a typed case: not-a-migration / ledger-protected / txn-control / sql.
+        Err(MigrateError::Sql(m)) => Response::text(format!("exec-err:sql:{m}")).with_status(500),
+        Err(e) => Response::text(format!("exec-err:{}", e.kind())).with_status(500),
+    }
+}
+```
+
+In TypeScript (from `examples/handlers/migrate-fn-js`):
+
+```ts
+import { http, text } from "@boatramp/sdk";
+import * as migrate from "@boatramp/sdk/migrate";
+
+http(async (_ctx, req) => {
+  try {
+    migrate.exec(await req.text());
+    return text("exec-ok");
+  } catch (e) {
+    if (e instanceof migrate.MigrateError) return text(`exec-err:${e.kind}`, 500);
+    throw e;
+  }
+});
+```
+
+`migrate::exec_batch` / `migrate.execBatch` run several scripts in order, and a verification
+query comes back typed: `migrate::query_as::<(i64,)>("SELECT count(*) FROM t")` /
+`migrate.query("SELECT count(*) AS n FROM t").first()?.int("n")` decode the host's
+`{"columns": [...], "rows": [[...]]}` result (`query_json` / `queryJson` return it raw).
+`boatramp function build` derives the step's imports from what it calls, so the component imports
+`migrate-ddl` (and nothing it does not use).
+
+Without the SDK, a raw `wit-bindgen` guest imports `boatramp:handlers/migrate-ddl` directly:
 
 ```rust
 wit_bindgen::generate!({ world: "handler", path: "wit", generate_all });
@@ -84,9 +128,6 @@ fn reason(e: &MigrateError) -> String {
     }
 }
 ```
-
-> The [handler SDK](./author-with-the-sdk.md) does not wrap `migrate-ddl`; a migration
-> step imports it directly, as above (the full guest is `examples/handlers/migrate-fn`).
 
 Four properties of a function step are load-bearing — know them before you write one:
 

@@ -32,6 +32,59 @@ routing: (
 The messaging binding takes **no per-binding backend block** — it follows the
 server's backends set under `serve`.
 
+## Publish and consume with the SDK
+
+The [handler SDK](./author-with-the-sdk.md#publish-and-consume-messages) wraps the whole surface.
+Publish from any handler:
+
+```rust
+use boatramp_sdk::messaging::{self, Message};
+use std::time::Duration;
+
+messaging::publish("orders.created", b"42")?;
+Message::json("orders.reminder", &order)?.delay(Duration::from_secs(3600)).send()?;
+```
+
+```ts
+import * as messaging from "@boatramp/sdk/messaging";
+
+messaging.publish("orders.created", "42");
+messaging.Message.json("orders.reminder", order).delay(3_600_000).send();
+```
+
+A **consumer** is a function the host calls once per delivered message: returning `Ok` (or
+returning normally in TypeScript) acks; an error — or a trap — redelivers, and after
+`max_attempts` dead-letters. Declare it with `#[consumer]` / `consumer(...)`; it registers itself,
+and the component then exposes the `boatramp:handlers/messaging-handler` entry point (a component
+that declares no consumer does not):
+
+```rust
+use boatramp_sdk::{consumer, kv, messaging::Delivered, Result};
+
+#[consumer]
+fn handle(msg: Delivered) -> Result<()> {
+    kv::open_default()?.increment(&format!("delivered/{}", msg.topic()), 1)?;
+    Ok(())
+}
+```
+
+```ts
+import { consumer } from "@boatramp/sdk";
+import * as kv from "@boatramp/sdk/kv";
+
+consumer((msg) => {
+  kv.increment(kv.open(), `delivered/${msg.topic}`);
+});
+```
+
+Which topics reach the component is the `routing.consumers` entry's `topic`. Inside the component,
+several consumers can split the deliveries with `topic` patterns (`#[consumer(topic = "orders.*")]`
+/ `consumer({ topic: "orders.*" }, fn)`, the [route glob](../reference/routing.md) rules); the most
+specific pattern wins and a consumer without a `topic` takes the rest. A delivery that no consumer
+claims, or that two equally specific patterns both claim, is an error — redelivered, never silently
+acked. A TypeScript consumer is synchronous (the host acks when the call returns). The full examples
+are `examples/handlers/event-consumer` and `examples/handlers/event-consumer-js`.
+
 ## Topic namespaces: component-private vs the project bus
 
 A topic name resolves into one of two **host-namespaced** namespaces (the guest never writes the
@@ -52,7 +105,8 @@ So a handler that must reach a `bind-messaging` worker publishes `bus:<topic>`, 
 ## Delivery modes: batch, delay, TTL, and priority
 
 Beyond the plain `publish`, `messaging-producer` has four more verbs for batching and per-message
-delivery control. They ride the SAME `wasi:messaging` grant as `publish` — no extra capability,
+delivery control (in the SDK: `messaging::batch` / `messaging.batch`, and a `Message` with ONE of
+`.delay` / `.ttl` / `.priority` — setting two is refused, since no host verb carries both). They ride the SAME `wasi:messaging` grant as `publish` — no extra capability,
 feature, or posture to turn on.
 
 ```wit
@@ -95,8 +149,10 @@ A component that needs to *show* how a flow is doing — "is this customer's syn
 dead-lettering?" — grants the read-only **`messaging-stats`** capability and reads the gauges
 boatramp already computes for a topic: `get(topic)` returns `{ dead_letter_count, backlog,
 in_flight }`, and `groups(topic)` returns per-consumer-group `{ group, in_flight, lag }`. It is
-**read-only** — there is no claim/redrive/purge here. (Since v0.4.26. From a raw
-`wit-bindgen` guest: `messaging_stats::get(topic)` / `groups(topic)`.)
+**read-only** — there is no claim/redrive/purge here. (Since v0.4.26. With the SDK:
+`messaging::stats::get(topic)` / `messaging.stats.get(topic)` and `groups`, with every refusal a
+typed `StatsError`; from a raw `wit-bindgen` guest: `messaging_stats::get(topic)` / `groups(topic)`.)
+`boatramp function build` derives the `messaging-stats` requirement from the call.
 
 It is tenant-scoped **host-side**, because per-topic depth/DLQ counts are otherwise a cross-tenant
 oracle:
