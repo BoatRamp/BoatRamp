@@ -1048,14 +1048,34 @@ pub(super) async fn deploy_function(
     {
         return resp.into_response();
     }
+    // BEFORE activation: unregister the triggers this version / config drops (fail closed).
+    #[cfg(feature = "handlers")]
+    if let Err(err) = crate::declared_triggers::prune(
+        handlers.inner.as_deref(),
+        &deploy,
+        project.as_ref(),
+        &name,
+        &declared,
+        &f.config,
+    )
+    .await
+    {
+        return crate::declared_triggers::prune_failed(&name, &err);
+    }
     if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
         return deploy_error_response(err);
     }
-    // The version is active: make the deploy-managed triggers exactly its declarations.
+    // Active: register the triggers it adds.
     #[cfg(feature = "handlers")]
-    if let Err(err) =
-        crate::declared_triggers::reconcile(&handlers, &deploy, project.as_ref(), &name, &declared)
-            .await
+    if let Err(err) = crate::declared_triggers::register_missing(
+        handlers.inner.as_deref(),
+        &deploy,
+        project.as_ref(),
+        &name,
+        &declared,
+        &f.config,
+    )
+    .await
     {
         return crate::declared_triggers::reconcile_failed(&name, &err);
     }
@@ -1174,20 +1194,45 @@ pub(crate) async fn run_async_deploy(
     //    on it) and persist — the SINGLE point where the served version changes, reached only after
     //    every validation above passed.
     let _ = f.rollback(component);
+    // Before the flip: unregister the triggers this version / config drops (fail closed).
+    if let Err(err) = crate::declared_triggers::prune(
+        handlers.inner.as_deref(),
+        &deploy,
+        project,
+        name,
+        &declared,
+        &f.config,
+    )
+    .await
+    {
+        tracing::warn!(%project_id, %name, %component, error = %err, "async deploy: unregistering dropped triggers failed");
+        return DeployStatus::Failed {
+            reason: "unregistering the triggers this version drops failed".to_string(),
+        };
+    }
     if let Err(e) = deploy.put_function(project, &f).await {
         tracing::warn!(%project_id, %name, %component, error = %e, "async deploy: could not persist activation");
         return DeployStatus::Failed {
             reason: "could not persist activation".to_string(),
         };
     }
-    // 5) Active: make the deploy-managed triggers exactly its declarations.
-    if let Err(err) =
-        crate::declared_triggers::reconcile(&handlers, &deploy, project, name, &declared).await
+    // 5) Active: register the triggers it adds (a failure leaves one missing, never extra; the
+    //    scheduler's resync registers it).
+    if let Err(err) = crate::declared_triggers::register_missing(
+        handlers.inner.as_deref(),
+        &deploy,
+        project,
+        name,
+        &declared,
+        &f.config,
+    )
+    .await
     {
-        tracing::warn!(%project_id, %name, %component, error = %err, "async deploy: declared-trigger reconcile failed after activation");
+        tracing::warn!(%project_id, %name, %component, error = %err, "async deploy: registering declared triggers failed after activation");
         return DeployStatus::Failed {
-            reason: "activated, but reconciling its declared triggers failed (re-deploy to retry)"
-                .to_string(),
+            reason:
+                "activated, but registering its declared triggers failed (the scheduler retries)"
+                    .to_string(),
         };
     }
     DeployStatus::Active
@@ -1259,16 +1304,30 @@ pub(super) async fn rollback_function(
             let _ = &handlers;
             match f.rollback(&body.to) {
                 Ok(()) => {
-                    if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
-                        return deploy_error_response(err);
-                    }
                     #[cfg(feature = "handlers")]
-                    if let Err(err) = crate::declared_triggers::reconcile(
-                        &handlers,
+                    if let Err(err) = crate::declared_triggers::prune(
+                        handlers.inner.as_deref(),
                         &deploy,
                         project.as_ref(),
                         &name,
                         &declared,
+                        &f.config,
+                    )
+                    .await
+                    {
+                        return crate::declared_triggers::prune_failed(&name, &err);
+                    }
+                    if let Err(err) = deploy.put_function(project.as_ref(), &f).await {
+                        return deploy_error_response(err);
+                    }
+                    #[cfg(feature = "handlers")]
+                    if let Err(err) = crate::declared_triggers::register_missing(
+                        handlers.inner.as_deref(),
+                        &deploy,
+                        project.as_ref(),
+                        &name,
+                        &declared,
+                        &f.config,
                     )
                     .await
                     {
@@ -1345,12 +1404,18 @@ pub(super) async fn remove_function(
     Path(name): Path<String>,
 ) -> Response {
     // Unregister every trigger first, so a blob trigger's provisioned pipeline is retracted
-    // rather than leaked by the subtree sweep below.
+    // rather than leaked by the subtree sweep below. Fail closed: if any cannot be unregistered,
+    // the function is NOT removed (nothing orphaned) — retry the removal.
     #[cfg(feature = "handlers")]
     if let Err(err) =
         crate::declared_triggers::unregister_all(&handlers, &deploy, project.as_ref(), &name).await
     {
-        tracing::warn!(function = %name, error = %err, "unregistering triggers before removal failed");
+        tracing::warn!(function = %name, error = %err, "unregistering triggers before removal failed; not removing");
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("function {name:?} not removed: {err}; retry\n"),
+        )
+            .into_response();
     }
     #[cfg(not(feature = "handlers"))]
     let _ = &handlers;

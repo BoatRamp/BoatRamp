@@ -2932,10 +2932,46 @@ pub(super) async fn register_trigger(
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")))
 }
 
+/// Why [`unregister_trigger`] failed: the store, or retracting a blob trigger's provisioned cloud
+/// pipeline (the trigger record is KEPT then, so the removal can be retried — never a pipeline
+/// orphaned without the record that owns it).
+#[cfg(feature = "handlers")]
+#[derive(Debug)]
+pub(super) enum UnregisterError {
+    Store(boatramp_core::DeployError),
+    Retract(String),
+}
+
+#[cfg(feature = "handlers")]
+impl std::fmt::Display for UnregisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(err) => write!(f, "{err}"),
+            Self::Retract(err) => write!(f, "retracting the blob notification pipeline: {err}"),
+        }
+    }
+}
+
+#[cfg(feature = "handlers")]
+impl UnregisterError {
+    /// The HTTP response for an operator call.
+    pub(super) fn into_response(self) -> Response {
+        match self {
+            Self::Store(err) => deploy_error_response(err),
+            Self::Retract(_) => (
+                StatusCode::BAD_GATEWAY,
+                format!("{self}; nothing removed, retry\n"),
+            )
+                .into_response(),
+        }
+    }
+}
+
 /// Unregister a stored trigger — the ONE removal path (operator `DELETE`, a deploy dropping a
 /// declared trigger, a function removal): a `Blob` trigger first **retracts** the cloud
-/// notification pipeline provisioned for it (so no leaked queues), then the record goes.
-/// Idempotent.
+/// notification pipeline provisioned for it, then the record goes. Fail closed: when the retract
+/// (or reading what to retract) fails, the record is KEPT and the error returned, so no pipeline is
+/// ever leaked without its owning record. Idempotent.
 #[cfg(feature = "handlers")]
 pub(super) async fn unregister_trigger(
     inner: Option<&HandlerRuntimeInner>,
@@ -2943,23 +2979,30 @@ pub(super) async fn unregister_trigger(
     project: ProjectRef<'_>,
     name: &str,
     id: &str,
-) -> Result<bool, boatramp_core::DeployError> {
-    if let (Some(inner), Ok(Some(trigger))) = (inner, deploy.get_trigger(project, name, id).await)
+) -> Result<bool, UnregisterError> {
+    let trigger = deploy
+        .get_trigger(project, name, id)
+        .await
+        .map_err(UnregisterError::Store)?;
+    if let (Some(inner), Some(trigger)) = (inner, trigger)
         && let (boatramp_core::function::TriggerKind::Blob { prefix }, Some(provider)) =
             (&trigger.kind, inner.watch_provider.get())
     {
         let storage_prefix = blob_storage_prefix(project, name, prefix);
-        if let Ok(Some(record)) = deploy
+        let record = deploy
             .get_managed_notification(project, name, &storage_prefix)
             .await
-            && let Err(err) =
-                boatramp_core::blob_provision::retract_watch(provider.as_ref(), &record, deploy)
-                    .await
-        {
-            tracing::warn!(function = %name, %err, "retracting blob notification failed");
+            .map_err(UnregisterError::Store)?;
+        if let Some(record) = record {
+            boatramp_core::blob_provision::retract_watch(provider.as_ref(), &record, deploy)
+                .await
+                .map_err(|err| UnregisterError::Retract(err.to_string()))?;
         }
     }
-    deploy.delete_trigger(project, name, id).await
+    deploy
+        .delete_trigger(project, name, id)
+        .await
+        .map_err(UnregisterError::Store)
 }
 
 /// `PUT /api/functions/:name/triggers/:id` — add/replace a stored trigger on a
@@ -3058,7 +3101,7 @@ pub(super) async fn delete_trigger_handler(
     .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => deploy_error_response(err),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -3101,7 +3144,7 @@ pub(super) async fn dispatch_function_triggers(
             return;
         }
     };
-    for mut trigger in triggers {
+    for trigger in triggers {
         match &trigger.kind {
             TriggerKind::Cron { schedule, .. } => {
                 let Ok(parsed) = boatramp_core::cron::CronSchedule::parse(schedule) else {
@@ -3114,8 +3157,19 @@ pub(super) async fn dispatch_function_triggers(
                     continue; // already fired this minute
                 }
                 enqueue_scheduled_invocation(deploy, project, function, now.minute_stamp).await;
-                trigger.last_fired_minute = Some(now.minute_stamp);
-                let _ = deploy.put_trigger(project, &function.name, &trigger).await;
+                // Stamp the fire with a compare-and-swap on the record we listed: if the trigger
+                // was unregistered (a deploy dropped it, `function rm`) while this fired, the stale
+                // write-back must not resurrect it.
+                let stamped = boatramp_core::function::FunctionTrigger {
+                    last_fired_minute: Some(now.minute_stamp),
+                    ..trigger.clone()
+                };
+                if let Err(err) = deploy
+                    .update_trigger(project, &function.name, &trigger, &stamped)
+                    .await
+                {
+                    tracing::warn!(function = %function.name, id = %trigger.id, %err, "stamping a cron fire failed");
+                }
             }
             TriggerKind::Queue {
                 topic,

@@ -107,7 +107,7 @@ pub enum Entry {
 /// ```
 /// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
 ///     cron("*/5 * * * *"), queue("jobs"), queue("bus:events", group = "billing"),
-///     blob("uploads/"), webhook("STRIPE_SECRET"),
+///     blob("uploads/"), webhook("boatramp:stripe-secret"),
 /// ])]
 /// fn on_event(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
 ///     boatramp_sdk::Response::text("ok")
@@ -126,6 +126,13 @@ pub enum Entry {
 /// ```compile_fail
 /// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [cron("every minute")])]
 /// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [webhook("vault:x")])]
+/// fn hook(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
 ///     boatramp_sdk::Response::text("x")
 /// }
 /// ```

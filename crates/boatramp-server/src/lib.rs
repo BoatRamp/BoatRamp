@@ -562,6 +562,15 @@ struct HandlerRuntimeInner {
     /// refuses such a ref instead of injecting the host value, closing the
     /// cross-tenant host-env exfiltration path under the multi-tenant posture.
     allow_env_secret_refs: std::sync::OnceLock<bool>,
+    /// The declared triggers of a component, by its CONTENT hash (immutable, so never stale): the
+    /// scheduler's declared-trigger re-sync reads a function's active component once, not every
+    /// pass. Bounded (cleared when it grows past a cap).
+    declared_triggers_cache: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            Arc<Vec<boatramp_core::declared_trigger::DeclaredTrigger>>,
+        >,
+    >,
     /// Whether a site/function that imports `sql`/`orm` must declare an explicit in-site tenancy
     /// decision (Dimension 0), from the posture's `require_tenancy_declaration`. Set at startup
     /// via [`HandlerRuntime::set_tenancy_posture`]; **unset reads as `true`** (fail-closed — a
@@ -1116,6 +1125,7 @@ impl HandlerRuntime {
                 data_dir: std::sync::OnceLock::new(),
                 max_component_bytes: std::sync::OnceLock::new(),
                 allow_env_secret_refs: std::sync::OnceLock::new(),
+                declared_triggers_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
                 require_tenancy_declaration: std::sync::OnceLock::new(),
                 allow_cross_tenant_db: std::sync::OnceLock::new(),
                 secret_store: std::sync::OnceLock::new(),

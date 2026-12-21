@@ -1417,6 +1417,9 @@ pub(super) async fn run_scheduler_tick(
                 // the OWNER/LEADER (single-fire, no CAS dedup for the enqueue) — never on the safety
                 // net; the queue drain runs everywhere it's reached (CAS-idempotent).
                 if async_pass != AsyncPass::UnshardedSafetyNet {
+                    // Self-heal the deploy-managed (declared) triggers against the ACTIVE version +
+                    // current config before firing any (owner-only, like the firing itself).
+                    crate::declared_triggers::resync(inner, deploy, project, &function).await;
                     dispatch_function_triggers(inner, deploy, project, &function, &now).await;
                 }
                 drain_function_invocations(

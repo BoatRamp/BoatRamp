@@ -103,6 +103,32 @@ enum Arg {
     Triggers(Vec<serde_json::Value>),
 }
 
+/// A webhook's verifying-secret ref: `boatramp:<name>` (the project secret store) or a host env
+/// var (`env:<VAR>` / bare `<VAR>`) — the grammar the host resolves (`boatramp-types`
+/// `declared_trigger::webhook_secret_ref_error`).
+fn webhook_secret_ref_ok(r: &str) -> bool {
+    let env_ok = |v: &str| {
+        let mut cs = v.chars();
+        cs.next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && cs.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    };
+    match r.split_once(':') {
+        Some(("boatramp", name)) => {
+            !name.is_empty()
+                && name.len() <= 128
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }
+        Some(("env", var)) => env_ok(var),
+        Some(_) => false,
+        None => env_ok(r),
+    }
+}
+
 /// One `triggers = [...]` entry: `cron("<schedule>")`, `queue("<topic>")`,
 /// `queue("<topic>", group = "<group>")`, `blob("<prefix>")`, `webhook("<SECRET_ENV>")` — the
 /// manifest's declared-trigger object (`{"on": "<kind>", …}`).
@@ -157,15 +183,12 @@ fn parse_trigger(input: ParseStream<'_>) -> syn::Result<serde_json::Value> {
         }
         "blob" => serde_json::json!({"on": "blob", "source": value}),
         "webhook" => {
-            let mut cs = value.chars();
-            let ok = cs
-                .next()
-                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-                && cs.all(|c| c == '_' || c.is_ascii_alphanumeric());
-            if !ok {
+            if !webhook_secret_ref_ok(&value) {
                 return Err(syn::Error::new(
                     span,
-                    "`webhook(\"<ENV>\")` names the host env var holding the verifying secret",
+                    "`webhook(\"boatramp:<name>\")` names the verifying secret in the project \
+                     secret store ([A-Za-z0-9._-]); a host env var (`webhook(\"<VAR>\")`) is \
+                     admitted only on a single-tenant node",
                 ));
             }
             serde_json::json!({"on": "webhook", "secret_env": value})

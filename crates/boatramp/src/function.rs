@@ -124,10 +124,11 @@ enum FunctionCommand {
         #[arg(long)]
         webhook_publish: Option<String>,
         /// Grant a trigger the component DECLARES (`triggers = […]` on an SDK handler), so the
-        /// deploy registers it: `<kind>` for any target or `<kind>:<target>` with `*` wildcards —
-        /// `cron`, `queue:orders`, `queue:bus:*`, `blob:uploads/*`. Repeatable. A declared trigger
-        /// the deploy does not grant refuses the deploy (`function build` lists the grants needed);
-        /// a webhook is granted by `--webhook-secret-env`.
+        /// deploy registers it: `<kind>` for any target, or `<kind>:<target>` — a cron target is an
+        /// EXACT schedule (`'cron:*/5 * * * *'`; `*` is cron syntax, never a wildcard), a queue /
+        /// blob target takes `*` wildcards (`queue:bus:*`, `blob:uploads/*`). Repeatable. A
+        /// declared trigger the deploy does not grant refuses the deploy (`function build` lists
+        /// the grants needed); a webhook is granted by `--webhook-secret-env`.
         #[arg(long = "grant-trigger", value_name = "KIND[:TARGET]")]
         grant_triggers: Vec<String>,
         /// Server base URL.

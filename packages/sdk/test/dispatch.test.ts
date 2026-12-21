@@ -84,7 +84,12 @@ describe("declared triggers", () => {
     resetRegistry();
     expect(() => handler({ route: "GET /tick", authorize: "trigger", triggers: [trigger.cron("* * * * *")] }, () => "")).toThrow(/POST \//);
     expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.cron("every minute")] }, () => "")).toThrow(/5 fields/);
-    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("9x")] }, () => "")).toThrow(/env var/);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("9x")] }, () => "")).toThrow(/project secret store/);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("vault:x")] }, () => "")).toThrow(/project secret store/);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:a/b")] }, () => "")).toThrow(/project secret store/);
+    resetRegistry();
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:stripe-secret")] }, () => "")).not.toThrow();
+    resetRegistry();
     expect(() => handler({ route: "POST /", authorize: "trigger(ftp)" }, () => "")).toThrow(/cron, queue, blob or webhook/);
     expect(() => http(() => "", { authorize: "trigger", triggers: [trigger.queue("jobs")] })).not.toThrow();
   });

@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::function::{TriggerKind, WebhookConfig};
 
+/// The cron grant that admits ANY schedule (`--grant-trigger cron`). Every other cron grant is an
+/// exact schedule.
+pub const ANY_SCHEDULE: &str = "any";
+
 /// The id prefix of a stored trigger a deploy registered from the component's declarations.
 /// Operator-created triggers (`PUT /api/functions/:name/triggers/:id`) must not use it.
 pub const DECLARED_ID_PREFIX: &str = "decl-";
@@ -179,27 +183,85 @@ impl DeclaredTrigger {
             Self::Blob { source } if bad_path(source) => Some(format!(
                 "blob prefix {source:?} is not a plain relative prefix"
             )),
-            Self::Webhook { secret_env } => {
-                let mut cs = secret_env.chars();
-                let ok = cs
-                    .next()
-                    .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-                    && cs.all(|c| c == '_' || c.is_ascii_alphanumeric());
-                (!ok).then(|| format!("webhook secret env var {secret_env:?} is not a valid name"))
-            }
+            Self::Webhook { secret_env } => webhook_secret_ref_error(secret_env),
             _ => None,
         }
     }
 }
 
-/// Which declared triggers a deploy may register — per kind, a list of allowed TARGETS, each
-/// matched with [`wildcard_match`] (`*` = any run of characters; `"*"` alone = any target of the
-/// kind). Empty (the default) grants nothing: a component that declares a trigger is refused
-/// until the deploy grants it. (A webhook is granted by the function's `webhook` config.)
+/// The verifying-secret reference of a webhook, as the host resolves it: `boatramp:<name>` — the
+/// PROJECT secret store (the form for a multi-tenant node: it can never reach the operator's
+/// environment or another tenant) — or a host env var (`env:<VAR>` / bare `<VAR>`, admitted only
+/// under the single-tenant posture: the deploy admission applies the host's secret-ref posture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretRef<'a> {
+    /// `boatramp:<name>` — the project secret store.
+    Project(&'a str),
+    /// `env:<VAR>` or a bare `<VAR>` — a host environment variable.
+    HostEnv(&'a str),
+}
+
+/// Parse a webhook secret reference (`None`: an unsupported scheme).
+#[must_use]
+pub fn parse_secret_ref(r: &str) -> Option<SecretRef<'_>> {
+    match r.split_once(':') {
+        Some(("boatramp", name)) => Some(SecretRef::Project(name)),
+        Some(("env", var)) => Some(SecretRef::HostEnv(var)),
+        Some(_) => None,
+        None => Some(SecretRef::HostEnv(r)),
+    }
+}
+
+/// Why a webhook secret reference is malformed (`None`: well-formed). A project secret name is
+/// `[A-Za-z0-9._-]{1,128}` (not `.`/`..`, the store's key grammar); a host env var is
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+#[must_use]
+pub fn webhook_secret_ref_error(r: &str) -> Option<String> {
+    match parse_secret_ref(r) {
+        Some(SecretRef::Project(name)) => {
+            let ok = !name.is_empty()
+                && name.len() <= 128
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            (!ok).then(|| {
+                format!("webhook secret {r:?}: a project secret name is [A-Za-z0-9._-]{{1,128}}")
+            })
+        }
+        Some(SecretRef::HostEnv(var)) => {
+            let mut cs = var.chars();
+            let ok = cs
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                && cs.all(|c| c == '_' || c.is_ascii_alphanumeric());
+            (!ok).then(|| format!("webhook secret env var {r:?} is not a valid name"))
+        }
+        None => Some(format!(
+            "webhook secret {r:?}: use `boatramp:<name>` (the project secret store) or a host env var"
+        )),
+    }
+}
+
+/// The whitespace-normalised form of a cron schedule (fields joined by one space) — what a cron
+/// grant is compared on. Cron grants are EXACT schedules, never patterns: `*` is cron syntax.
+#[must_use]
+pub fn normalize_schedule(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which declared triggers a deploy may register — per kind, a list of allowed TARGETS. Queue and
+/// blob targets are matched with [`wildcard_match`] (`*` = any run of characters; `"*"` alone =
+/// any target of the kind). Cron targets are EXACT schedules compared whitespace-normalised (`*`
+/// is cron syntax, so a pattern would over-admit: `*/5 * * * *` must not admit `*/1,*/5 * * * *`);
+/// only the literal [`ANY_SCHEDULE`] grants any schedule. Empty (the default) grants nothing: a
+/// component that declares a trigger is refused until the deploy grants it. (A webhook is granted
+/// by the function's `webhook` config.)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TriggerGrants {
-    /// Allowed cron schedules.
+    /// Allowed cron schedules: exact (whitespace-normalised) schedules, or [`ANY_SCHEDULE`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cron: Vec<String>,
     /// Allowed queue topics (`bus:<topic>` for the shared project bus).
@@ -218,11 +280,26 @@ impl TriggerGrants {
     }
 
     /// Add one `--grant-trigger` value: `<kind>` (any target) or `<kind>:<target>`
-    /// (`cron`, `queue:orders`, `queue:bus:*`, `blob:uploads/*`).
+    /// (`cron`, `cron:*/5 * * * *` — an exact schedule —, `queue:orders`, `queue:bus:*`,
+    /// `blob:uploads/*`).
     pub fn add(&mut self, spec: &str) -> Result<(), String> {
         let (kind, target) = match spec.split_once(':') {
             Some((k, t)) => (k.trim(), t.trim()),
-            None => (spec.trim(), "*"),
+            None => (
+                spec.trim(),
+                if spec.trim() == "cron" {
+                    ANY_SCHEDULE
+                } else {
+                    "*"
+                },
+            ),
+        };
+        let normalized;
+        let target = if kind == "cron" && target != ANY_SCHEDULE {
+            normalized = normalize_schedule(target);
+            normalized.as_str()
+        } else {
+            target
         };
         if target.is_empty() {
             return Err(format!(
@@ -256,7 +333,12 @@ impl TriggerGrants {
     pub fn grants(&self, trigger: &DeclaredTrigger, webhook: Option<&WebhookConfig>) -> bool {
         let any = |list: &[String], target: &str| list.iter().any(|p| wildcard_match(p, target));
         match trigger {
-            DeclaredTrigger::Cron { schedule } => any(&self.cron, schedule),
+            DeclaredTrigger::Cron { schedule } => {
+                let want = normalize_schedule(schedule);
+                self.cron
+                    .iter()
+                    .any(|g| g == ANY_SCHEDULE || normalize_schedule(g) == want)
+            }
             DeclaredTrigger::Queue { channel, .. } => any(&self.queue, channel),
             DeclaredTrigger::Blob { source } => any(&self.blob, source),
             DeclaredTrigger::Webhook { secret_env } => {
@@ -441,6 +523,7 @@ mod tests {
         };
         assert!(!g.grants(&cron, None) && !g.grants(&q, None) && !g.grants(&blob, None));
         g.add("cron").unwrap();
+        assert_eq!(g.cron, [ANY_SCHEDULE]);
         g.add("queue:bus:*").unwrap();
         g.add("blob:images/*").unwrap();
         assert!(g.grants(&cron, None));
@@ -511,6 +594,61 @@ mod tests {
         let mut all = TriggerGrants::default();
         all.add("blob").unwrap();
         assert!(check_declared(&bad, &all, None, true).is_err());
+    }
+
+    /// The review's L1: a cron grant is an exact (whitespace-normalised) schedule — `*` is cron
+    /// syntax, so it is never a pattern; only the bare `cron` grant admits any schedule.
+    #[test]
+    fn cron_grants_are_exact_schedules() {
+        let mut g = TriggerGrants::default();
+        g.add("cron:*/5 * * * *").unwrap();
+        let c = |s: &str| DeclaredTrigger::Cron { schedule: s.into() };
+        assert!(g.grants(&c("*/5 * * * *"), None));
+        assert!(g.grants(&c("*/5  *\t* * *"), None), "whitespace-normalised");
+        for over in [
+            "*/1,*/5 * * * *",
+            "* * * * *",
+            "*/5 * * * 1",
+            "*/50 * * * *",
+        ] {
+            assert!(!g.grants(&c(over), None), "{over} must not be admitted");
+        }
+        // A literal `*` grant is the every-minute schedule, not a wildcard.
+        let mut star = TriggerGrants::default();
+        star.add("cron:*").unwrap();
+        assert!(!star.grants(&c("*/5 * * * *"), None));
+        let mut any = TriggerGrants::default();
+        any.add("cron").unwrap();
+        assert!(any.grants(&c("*/1,*/5 * * * *"), None));
+    }
+
+    /// Webhook secret refs: the project store (`boatramp:<name>`) or a host env var.
+    #[test]
+    fn webhook_secret_refs() {
+        for ok in [
+            "boatramp:stripe-secret",
+            "boatramp:a.b_c",
+            "STRIPE_SECRET",
+            "env:STRIPE",
+        ] {
+            assert!(webhook_secret_ref_error(ok).is_none(), "{ok}");
+        }
+        for bad in [
+            "boatramp:",
+            "boatramp:..",
+            "boatramp:a/b",
+            "9X",
+            "env:",
+            "vault:x",
+            "env:a-b",
+        ] {
+            assert!(webhook_secret_ref_error(bad).is_some(), "{bad}");
+        }
+        assert_eq!(
+            parse_secret_ref("boatramp:s"),
+            Some(SecretRef::Project("s"))
+        );
+        assert_eq!(parse_secret_ref("S"), Some(SecretRef::HostEnv("S")));
     }
 
     #[test]

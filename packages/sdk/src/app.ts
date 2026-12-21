@@ -90,9 +90,26 @@ export const trigger = Object.freeze({
     opts.group ? { on: "queue", channel: topic, group: opts.group } : { on: "queue", channel: topic },
   /** Object-storage changes under a prefix of the function's blob namespace. */
   blob: (prefix: string): DeclaredTrigger => ({ on: "blob", source: prefix }),
-  /** A signed inbound webhook verified with the secret in this host env var. */
-  webhook: (secretEnv: string): DeclaredTrigger => ({ on: "webhook", secret_env: secretEnv }),
+  /**
+   * A signed inbound webhook, verified with the secret this ref names: `"boatramp:<name>"` (the
+   * project secret store — use this on a multi-tenant node) or a host env var (single-tenant only).
+   */
+  webhook: (secretRef: string): DeclaredTrigger => ({ on: "webhook", secret_env: secretRef }),
 });
+
+/**
+ * A webhook's verifying-secret ref: `boatramp:<name>` (the project secret store — the form for a
+ * multi-tenant node) or a host env var (`env:<VAR>` / bare `<VAR>`, single-tenant nodes only).
+ */
+function webhookSecretRefOk(r: string): boolean {
+  const env = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const i = r.indexOf(":");
+  if (i < 0) return env.test(r);
+  const [scheme, rest] = [r.slice(0, i), r.slice(i + 1)];
+  if (scheme === "boatramp") return /^[A-Za-z0-9._-]{1,128}$/.test(rest) && rest !== "." && rest !== "..";
+  if (scheme === "env") return env.test(rest);
+  return false;
+}
 
 /** Why a declared trigger is malformed (`undefined` when it is fine). */
 function triggerError(t: DeclaredTrigger): string | undefined {
@@ -108,9 +125,9 @@ function triggerError(t: DeclaredTrigger): string | undefined {
     case "blob":
       return typeof t.source === "string" ? undefined : "a blob trigger names a prefix";
     case "webhook":
-      return typeof t.secret_env === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t.secret_env)
+      return typeof t.secret_env === "string" && webhookSecretRefOk(t.secret_env)
         ? undefined
-        : "webhook(<ENV>) names the host env var holding the verifying secret";
+        : 'webhook("boatramp:<name>") names the verifying secret in the project secret store ([A-Za-z0-9._-]); a host env var is admitted only on a single-tenant node';
     default:
       return `unknown trigger ${JSON.stringify(t)} (use trigger.cron / queue / blob / webhook)`;
   }

@@ -275,7 +275,7 @@ host delivers every trigger as `POST /`:
 
 ```rust
 #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
-    cron("*/5 * * * *"), queue("jobs"), blob("uploads/"), webhook("STRIPE_SECRET"),
+    cron("*/5 * * * *"), queue("jobs"), blob("uploads/"), webhook("boatramp:stripe-secret"),
 ])]
 fn on_event(ctx: Ctx, req: Request) -> Result<Response> { … }
 ```
@@ -287,18 +287,24 @@ handler({ route: "POST /", authorize: "trigger",
 
 The component registers nothing itself. `boatramp function build` lists what it
 declares and the exact grants, and `function deploy` registers **only** what you
-grant — per kind and per target, with `*` wildcards — and refuses the deploy
-otherwise:
+grant — per kind and per target — and refuses the deploy otherwise:
 
 ```console
+$ boatramp secrets set stripe-secret --stdin < stripe-secret.txt
 $ boatramp function deploy events --component ./events.wasm \
     --grant-trigger 'cron:*/5 * * * *' --grant-trigger queue:jobs \
-    --grant-trigger 'blob:uploads/*' --webhook-secret-env STRIPE_SECRET
+    --grant-trigger 'blob:uploads/*' --webhook-secret-env boatramp:stripe-secret
 ```
 
-(`--grant-trigger cron` grants any schedule; a webhook is granted by
-`--webhook-secret-env`, and for an SDK component a configured webhook must be
-declared too.) The deploy keeps the function's registered triggers equal to the
+A cron grant is an **exact** schedule (`*` is cron syntax, so it is never a
+wildcard); `--grant-trigger cron` alone grants any schedule. Queue and blob
+targets take `*` wildcards. A webhook is granted by `--webhook-secret-env`, and for
+an SDK component a configured webhook must be declared too. Name its verifying
+secret with `boatramp:<name>` — the project secret store, set with `boatramp
+secrets set` — which is what a multi-tenant node admits; a host environment
+variable (`webhook("STRIPE_SECRET")`) reads the operator's environment, so the
+deploy refuses it unless the node runs the single-tenant posture
+(`allow_env_secret_refs`). The deploy keeps the function's registered triggers equal to the
 active version's declarations: a version that drops one unregisters it, a
 **rollback** re-applies the target version's set (refused when the current config
 does not grant it), and `function rm` unregisters everything. These deploy-managed

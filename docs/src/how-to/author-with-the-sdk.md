@@ -549,7 +549,10 @@ invocation).
 Declare the triggers a component expects on the handler that receives them — the
 host delivers each as `POST /`. The component registers nothing: a
 `boatramp function deploy` registers each declared trigger **only** when its config
-grants it (`--grant-trigger`), and refuses the deploy otherwise.
+grants it (`--grant-trigger`), and refuses the deploy otherwise. Name a webhook's
+verifying secret by its project secret (`boatramp:<name>`, set with `boatramp
+secrets set`): a host environment variable is admitted only on a single-tenant
+node.
 
 ```rust
 use boatramp_sdk::caller::host_trigger;
@@ -559,7 +562,7 @@ use boatramp_sdk::caller::host_trigger;
     queue("jobs"),                         // the function's own queue
     queue("bus:orders", group = "billing"),// the shared project bus, a fan-out group
     blob("uploads/"),                      // changes under a prefix of its blob namespace
-    webhook("STRIPE_SECRET"),              // POST /_webhooks/<function>, verified
+    webhook("boatramp:stripe-secret"),     // POST /_webhooks/<function>, verified
 ])]
 fn on_event(_ctx: Ctx, req: Request) -> Result<Response> {
     match host_trigger(&req) {             // "cron" | "queue" | "blob" | "webhook"

@@ -488,7 +488,7 @@ Deploy a version of a top-level function from a component `.wasm`
 | `--runtime <RUNTIME>` | — | — | — | Execution substrate: `wasm` (default), `microvm`, or `container` |
 | `--webhook-secret-env <WEBHOOK_SECRET_ENV>` | — | — | — | Enable a signed webhook: the host env var holding the HMAC-SHA256 verifying secret (never the secret itself) |
 | `--webhook-publish <WEBHOOK_PUBLISH>` | — | — | — | Make the webhook an **ingress**: a verified request publishes its body onto the project bus at this topic (a consumer subscribes with `bus:<topic>`) and returns 202 — no component runs. Needs `--webhook-secret-env` |
-| `--grant-trigger <KIND[:TARGET]>` | — | — | — | Grant a trigger the component DECLARES (`triggers = […]` on an SDK handler), so the deploy registers it: `<kind>` for any target or `<kind>:<target>` with `*` wildcards — `cron`, `queue:orders`, `queue:bus:*`, `blob:uploads/*`. Repeatable. A declared trigger the deploy does not grant refuses the deploy (`function build` lists the grants needed); a webhook is granted by `--webhook-secret-env` |
+| `--grant-trigger <KIND[:TARGET]>` | — | — | — | Grant a trigger the component DECLARES (`triggers = […]` on an SDK handler), so the deploy registers it: `<kind>` for any target, or `<kind>:<target>` — a cron target is an EXACT schedule (`'cron:*/5 * * * *'`; `*` is cron syntax, never a wildcard), a queue / blob target takes `*` wildcards (`queue:bus:*`, `blob:uploads/*`). Repeatable. A declared trigger the deploy does not grant refuses the deploy (`function build` lists the grants needed); a webhook is granted by `--webhook-secret-env` |
 | `--server <SERVER>` | — | — | — | Server base URL |
 
 ### `boatramp function rollback`

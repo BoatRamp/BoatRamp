@@ -32,6 +32,7 @@ use axum::http::{Request, StatusCode};
 use boatramp_core::deploy::{DeployStore, sha256_hex};
 use boatramp_core::kv::{KvStore, MemoryKv};
 use boatramp_core::messaging::{LogMessaging, Messaging};
+use boatramp_core::project::ProjectRef;
 use boatramp_core::{ByteStream, PutMeta, Storage};
 use boatramp_handlers::{HandlerEngine, Limits};
 use boatramp_server::{Auth, HandlerRuntime, router};
@@ -68,6 +69,13 @@ impl Drop for Harness {
 }
 
 async fn harness(tag: &str) -> Harness {
+    harness_with(tag, true).await
+}
+
+/// `allow_env_secret_refs`: the single-tenant posture (a host-env webhook secret ref admitted).
+/// The fixtures declare a host-env webhook secret, so the gates run single-tenant; the lifecycle
+/// gate also proves the multi-tenant posture refuses it.
+async fn harness_with(tag: &str, allow_env_secret_refs: bool) -> Harness {
     // A filesystem store so blob `watch` is supported (MemStorage is not watchable).
     let root = std::env::temp_dir().join(format!("boatramp-decltrig-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -83,6 +91,7 @@ async fn harness(tag: &str) -> Harness {
         None,
         Some(messaging.clone()),
     );
+    runtime.set_allow_env_secret_refs(allow_env_secret_refs);
     runtime.set_env_source(Arc::new(
         boatramp_core::env::MapEnv::new().with(SECRET_ENV, std::str::from_utf8(SECRET).unwrap()),
     ));
@@ -103,7 +112,7 @@ async fn harness(tag: &str) -> Harness {
 fn full_config() -> serde_json::Value {
     serde_json::json!({
         "imports": ["wasi:keyvalue"],
-        "trigger_grants": { "cron": ["*"], "queue": ["jobs"], "blob": ["uploads/*"] },
+        "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
         "webhook": { "secret_env": SECRET_ENV },
     })
 }
@@ -310,6 +319,29 @@ async fn lifecycle_gate(component: &[u8], label: &str) {
         "{body}"
     );
 
+    // A cron grant is an EXACT schedule (`*` is cron syntax, never a wildcard): neither another
+    // schedule nor a lone `*` grants the declared `* * * * *`.
+    for other in ["*/5 * * * *", "*"] {
+        let mut cfg = full_config();
+        cfg["trigger_grants"]["cron"] = serde_json::json!([other]);
+        let (status, body) = deploy_fn(&h, &hash, cfg).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{other}: {body}");
+        assert!(
+            body.contains("cron * * * * * is declared but not granted"),
+            "{body}"
+        );
+    }
+    // The multi-tenant posture refuses a host-env webhook secret (the host's secret-ref posture).
+    {
+        let mt = harness_with(&format!("life-mt-{label}"), false).await;
+        let hash = upload(&mt, component).await;
+        let (status, body) = deploy_fn(&mt, &hash, full_config()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("multi-tenant posture"), "{body}");
+        assert!(body.contains("boatramp:<name>"), "{body}");
+        assert!(trigger_ids(&mt).await.is_empty());
+    }
+
     // 2) Everything granted: registered.
     let (status, body) = deploy_fn(&h, &hash, full_config()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -392,7 +424,45 @@ async fn lifecycle_gate(component: &[u8], label: &str) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(decl(&trigger_ids(&h).await).is_empty());
 
-    // 7) Removing the function unregisters everything.
+    // 7) Drift self-heals: the scheduler's resync re-registers a deploy-managed trigger removed
+    //    behind its back, and removes one written behind its back.
+    deploy_granted(&h, component).await;
+    let ids = trigger_ids(&h).await;
+    let victim = ids
+        .iter()
+        .find(|i| i.starts_with("decl-queue-"))
+        .unwrap()
+        .clone();
+    h.deploy
+        .delete_trigger(ProjectRef::DEFAULT, NAME, &victim)
+        .await
+        .unwrap();
+    let stray = boatramp_core::function::FunctionTrigger {
+        id: "decl-cron-stray".into(),
+        kind: boatramp_core::function::TriggerKind::Cron {
+            schedule: "0 0 1 1 *".into(),
+            overlap: Default::default(),
+        },
+        last_fired_minute: None,
+    };
+    h.deploy
+        .put_trigger(ProjectRef::DEFAULT, NAME, &stray)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let now = trigger_ids(&h).await;
+        if now.contains(&victim) && !now.iter().any(|i| i == "decl-cron-stray") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resync never healed the drift: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // 8) Removing the function unregisters everything.
     deploy_granted(&h, component).await;
     let req = Request::builder()
         .method("DELETE")

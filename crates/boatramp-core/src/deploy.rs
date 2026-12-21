@@ -2179,6 +2179,27 @@ impl DeployStore {
         Ok(())
     }
 
+    /// Replace stored trigger `previous` with `next` ONLY if the stored record is still exactly
+    /// `previous` (a compare-and-swap): a trigger unregistered (or rewritten) meanwhile is never
+    /// resurrected by a stale write-back (the scheduler's post-fire stamp). `Ok(false)` when the
+    /// record changed or is gone.
+    pub async fn update_trigger(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+        previous: &crate::function::FunctionTrigger,
+        next: &crate::function::FunctionTrigger,
+    ) -> Result<bool, DeployError> {
+        let key = crate::function::keys::trigger(project.as_str(), function, &previous.id);
+        let expected =
+            serde_json::to_vec(previous).map_err(|e| DeployError::Serde(e.to_string()))?;
+        let bytes = serde_json::to_vec(next).map_err(|e| DeployError::Serde(e.to_string()))?;
+        Ok(self
+            .kv
+            .compare_and_swap(&key, Some(&expected), bytes)
+            .await?)
+    }
+
     /// Load one stored trigger, if any.
     pub async fn get_trigger(
         &self,
@@ -6940,6 +6961,68 @@ mod tests {
                 .delete_workflow(ProjectRef::DEFAULT, "etl")
                 .await
                 .unwrap()
+        );
+    }
+
+    /// The review's L3: the scheduler's post-fire stamp is a compare-and-swap — it updates the
+    /// record it listed, and never resurrects a trigger unregistered (or rewritten) meanwhile.
+    #[tokio::test]
+    async fn a_stale_trigger_write_back_never_resurrects_it() {
+        use crate::function::{FunctionTrigger, TriggerKind};
+        use crate::kv::MemoryKv;
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let listed = FunctionTrigger {
+            id: "decl-cron-x".into(),
+            kind: TriggerKind::Cron {
+                schedule: "* * * * *".into(),
+                overlap: Default::default(),
+            },
+            last_fired_minute: None,
+        };
+        let stamped = FunctionTrigger {
+            last_fired_minute: Some(7),
+            ..listed.clone()
+        };
+        let p = ProjectRef::DEFAULT;
+        store.put_trigger(p, "f", &listed).await.unwrap();
+        // Unchanged: the stamp lands.
+        assert!(
+            store
+                .update_trigger(p, "f", &listed, &stamped)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
+            Some(stamped.clone())
+        );
+        // Removed while the fire ran: the write-back is refused, nothing reappears.
+        store.delete_trigger(p, "f", "decl-cron-x").await.unwrap();
+        assert!(
+            !store
+                .update_trigger(p, "f", &stamped, &stamped)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
+            None
+        );
+        // Rewritten meanwhile: refused, the newer record stays.
+        store.put_trigger(p, "f", &listed).await.unwrap();
+        let other = FunctionTrigger {
+            last_fired_minute: Some(9),
+            ..listed.clone()
+        };
+        assert!(
+            !store
+                .update_trigger(p, "f", &stamped, &other)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
+            Some(listed)
         );
     }
 

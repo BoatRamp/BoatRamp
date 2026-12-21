@@ -4332,6 +4332,8 @@ async fn function_blob_trigger_refused_on_unwatchable_backend() {
 struct MockWatchProvider {
     provisioned: std::sync::Mutex<Vec<String>>,
     retracted: std::sync::Mutex<Vec<String>>,
+    /// Make `retract` fail (the cloud API is down).
+    fail_retract: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "handlers")]
@@ -4366,6 +4368,11 @@ impl boatramp_core::blob_provision::WatchProvider for MockWatchProvider {
         &self,
         resources: &[boatramp_core::blob_notify::ManagedResource],
     ) -> Result<(), boatramp_core::blob_provision::ProvisionError> {
+        if self.fail_retract.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(boatramp_core::blob_provision::ProvisionError::Backend(
+                "retract failed".into(),
+            ));
+        }
         for r in resources {
             self.retracted.lock().unwrap().push(r.id.clone());
         }
@@ -4452,6 +4459,212 @@ async fn function_blob_trigger_provisions_and_retracts_via_cloud_provider() {
             .is_none()
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The review's L3: a trigger removal never orphans a provisioned blob pipeline. When retracting
+/// it fails, the trigger DELETE and the `function rm` both fail and keep everything (record,
+/// ledger entry, the function), so the removal can be retried; once the provider recovers, the
+/// removal completes and retracts the pipeline.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn a_failed_blob_retract_orphans_nothing() {
+    use boatramp_core::Storage;
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const KV_COUNTER: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/kv-counter.wasm");
+    let root = std::env::temp_dir().join(format!("boatramp-blobretract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let storage: Arc<dyn Storage> = Arc::new(boatramp_storage::FsStorage::new(&root));
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    deploy_test_function(&deploy, "counter", KV_COUNTER, vec!["wasi:keyvalue".into()]).await;
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage.clone(), None, None);
+    let provider = Arc::new(MockWatchProvider::default());
+    runtime.set_watch_provider(provider.clone());
+    runtime.set_provision_tier(boatramp_core::blob_notify::ProvisionTier::Provision);
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+    assert_eq!(
+        put_trigger(
+            &app,
+            "counter",
+            "onupload",
+            serde_json::json!({ "type": "blob", "prefix": "uploads/" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    let ledger = || {
+        deploy.get_managed_notification(
+            ProjectRef::DEFAULT,
+            "counter",
+            "hblob/default/fn/counter/uploads/",
+        )
+    };
+    let request = |method: &str, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+    provider
+        .fail_retract
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let resp = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            "/api/functions/counter/triggers/onupload",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        deploy
+            .get_trigger(ProjectRef::DEFAULT, "counter", "onupload")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(ledger().await.unwrap().is_some());
+    let resp = app
+        .clone()
+        .oneshot(request("DELETE", "/api/functions/counter"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        deploy
+            .get_function(ProjectRef::DEFAULT, "counter")
+            .await
+            .unwrap()
+            .is_some(),
+        "not removed"
+    );
+    assert!(ledger().await.unwrap().is_some());
+    // The provider recovers: the removal completes and retracts.
+    provider
+        .fail_retract
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let resp = app
+        .clone()
+        .oneshot(request("DELETE", "/api/functions/counter"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(provider.retracted.lock().unwrap().len(), 1);
+    assert!(ledger().await.unwrap().is_none());
+    assert!(
+        deploy
+            .get_function(ProjectRef::DEFAULT, "counter")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The review's L2: the triggers a new version DROPS are unregistered BEFORE it activates, so a
+/// failure there refuses the activation (the old version keeps serving with its triggers) — never
+/// a new version running with a trigger it no longer declares.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn a_failed_prune_refuses_the_activation() {
+    use boatramp_core::Storage;
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const TRIGGERS_SDK: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/triggers-sdk.wasm");
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    let root = std::env::temp_dir().join(format!("boatramp-prunefail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let storage: Arc<dyn Storage> = Arc::new(boatramp_storage::FsStorage::new(&root));
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage.clone(), None, None);
+    runtime.set_allow_env_secret_refs(true);
+    let provider = Arc::new(MockWatchProvider::default());
+    runtime.set_watch_provider(provider.clone());
+    runtime.set_provision_tier(boatramp_core::blob_notify::ProvisionTier::Provision);
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+    let upload = |bytes: &'static [u8]| {
+        let deploy = deploy.clone();
+        async move {
+            let hash = sha256_hex(bytes);
+            let stream: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from_static(bytes)) }).boxed();
+            deploy.put_blob(&hash, stream).await.unwrap();
+            hash
+        }
+    };
+    let config = serde_json::json!({
+        "imports": ["wasi:keyvalue"],
+        "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
+        "webhook": { "secret_env": "BR_TRIGGERS_WEBHOOK_SECRET" },
+    });
+    let put_fn = |hash: String| {
+        let app = app.clone();
+        let config = config.clone();
+        async move {
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/api/functions/trig")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "component": hash, "config": config, "lifecycle": "independent",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let v1 = upload(TRIGGERS_SDK).await;
+    let (status, body) = put_fn(v1.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let blob_ids = || async {
+        deploy
+            .list_triggers(ProjectRef::DEFAULT, "trig")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.id.starts_with("decl-blob-"))
+            .count()
+    };
+    assert_eq!(blob_ids().await, 1);
+    // v2 declares nothing; unregistering v1's blob trigger fails (retract down) ⇒ v2 never activates.
+    provider
+        .fail_retract
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let v2 = upload(HTTP_200).await;
+    let (status, body) = put_fn(v2.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("not activated"), "{body}");
+    let f = deploy
+        .get_function(ProjectRef::DEFAULT, "trig")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.active, v1, "the previous version keeps serving");
+    assert_eq!(
+        blob_ids().await,
+        1,
+        "its blob trigger (and pipeline) intact"
+    );
+    // Recovered: v2 activates and the dropped trigger is gone (and retracted).
+    provider
+        .fail_retract
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = put_fn(v2.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(blob_ids().await, 0);
+    assert_eq!(provider.retracted.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&root);
 }
 

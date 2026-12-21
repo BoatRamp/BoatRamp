@@ -80,14 +80,18 @@ existing deployment's config, data or guests.
 
 - **Handler-declared triggers, deploy-granted.** An SDK handler declares the triggers it receives
   — `#[handler(route = "POST /", authorize = "trigger", triggers = [cron("*/5 * * * *"),
-  queue("jobs"), blob("uploads/"), webhook("STRIPE_SECRET")])]` / `handler({ …, triggers:
+  queue("jobs"), blob("uploads/"), webhook("boatramp:stripe-secret")])]` / `handler({ …, triggers:
   [trigger.cron(…)] })` — and the component registers nothing itself: `boatramp function deploy`
   registers each declared trigger only when its config grants it (`--grant-trigger
-  <kind>[:<target>]`, per kind and target with `*` wildcards; a webhook via
-  `--webhook-secret-env`) and refuses the deploy otherwise, naming the exact grants. The
-  function's deploy-managed (`decl-`) triggers always equal the active version's declarations: a
-  version that drops one unregisters it, a rollback re-applies the target version's set (refused
-  when the current config does not grant it), `function rm` unregisters everything, and an
+  <kind>[:<target>]`: a cron grant is an exact schedule, queue/blob targets take `*` wildcards; a
+  webhook via `--webhook-secret-env`, its secret a `boatramp:<name>` project secret — a host env
+  var is admitted only under the single-tenant secret-ref posture) and refuses the deploy
+  otherwise, naming the exact grants. The
+  function's deploy-managed (`decl-`) triggers always equal the active version's declarations: the
+  ones a version drops are unregistered BEFORE it activates (a failure refuses the activation), the
+  ones it adds after; the scheduler re-syncs them against the active version + config, so drift
+  self-heals; a rollback re-applies the target version's set (refused when the current config does
+  not grant it); `function rm` unregisters everything and refuses to finish if it cannot; an
   operator's `function trigger add/rm` cannot touch them. Every trigger delivery (cron, queue,
   blob, webhook) now carries the host-sealed `x-boatramp-trigger: <kind>` provenance, and the new
   `authorize = "trigger"` / `"trigger(<kind>)"` criteria admit exactly those requests (never an
@@ -144,9 +148,11 @@ existing deployment's config, data or guests.
   pre-published the next version of a not-yet-claimed name (the SDK crates are claimed at their
   first release) would have been silently skipped and linked into `boatramp`. Now
   (`scripts/release-registry-guard.mjs`, unit-tested in the merge gate) an existing version is
-  skipped only when the release owner published it AND its bytes equal the locally packaged
-  artifact (crates.io checksum / npm integrity — packaging is reproducible from the tag); anything
-  else fails the release. A new `registry-preflight` job fails before any upload if a
+  skipped only when it is provably the release's AND its bytes equal the locally packaged artifact
+  (crates.io checksum / npm integrity — packaging is reproducible from the tag): on crates.io EVERY
+  owner of the crate must be a release identity and the version published by one; on npm every
+  maintainer must be one AND the version's SLSA provenance must name this repository's
+  `release.yml` on a `v*` tag for exactly those bytes. Anything else fails the release. A new `registry-preflight` job fails before any upload if a
   `crate_order` name or an `@boatramp/*` npm package has a foreign owner (a name that does not
   exist yet is fine: the publish claims it).
 
@@ -211,7 +217,12 @@ existing deployment's config, data or guests.
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline
   a `blob` trigger had provisioned. Every trigger is now unregistered through the one removal path
-  (which retracts the pipeline) before the function is deleted.
+  (which retracts the pipeline) before the function is deleted; when a retract fails, the trigger
+  `DELETE` and `function rm` fail (`502`) and keep everything for a retry, never orphaning the
+  pipeline.
+- **A removed function cron can no longer reappear.** The scheduler stamped a fired cron trigger
+  with a blind write, which re-created a trigger removed while it fired; the stamp is now a
+  compare-and-swap on the record it fired.
 
 - **A consumer group could miss a message published right after it registered on another node
   (cluster).**
