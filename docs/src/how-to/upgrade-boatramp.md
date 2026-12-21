@@ -260,11 +260,30 @@ Tombstones written by 0.77 are migrated into leftover records automatically.
 That leftover looks exactly like a live tenant, so 0.78 adopts it like any other pre-incarnation
 credential. Check for this case with the audit below.
 
-**Rolling upgrade.** The credential format is unchanged, so 0.77 nodes keep serving every tenant
-during the rollout. But a 0.77 node does not write ownership markers. A credential it mints for a
-project **created on 0.78** is refused by the 0.78 nodes, because that project has no
-pre-incarnation fallback. So finish rolling every node before you create projects that use
-managed databases.
+**Rolling upgrade and rollback: do not create or delete projects through a 0.77 node.** The
+credential format is unchanged, so 0.77 nodes keep serving every tenant during the rollout. But a
+0.77 node knows nothing about incarnations:
+
+- A credential it mints for a project **created on 0.78** has no ownership marker, so the 0.78 nodes
+  refuse it (that project has no pre-incarnation fallback).
+- A project it **deletes** keeps its incarnation record, and a project it then **creates** under the
+  same name runs no leftover check. The 0.78 nodes detect this: the stored incarnation was bound to a
+  different project record, so the name's incarnation reads **stale**. Every managed database of the
+  name is then refused, and an `undecodable_records` alert (`stale-incarnation/<name>`) fires.
+- It also does not purge the name's data plane, and does not revoke the name's tokens (both below).
+
+So, until every node runs 0.78 (and after any rollback to 0.77), route every project create and
+delete through a 0.78 node, or make none. A stale name shows in `boatramp db leftovers ls` as
+`projectinc/<name>`. Resolve it with `boatramp db leftovers reap projectinc/<name> -y`. This drops
+every managed-database credential under the name, because none can be attributed to the project
+that holds it now, and binds a fresh incarnation to the current record. The next provision then
+probes for the old database and roles and refuses to adopt them. Clear those with
+`boatramp db drop database <binding> -y --orphan`, or keep them, before the project provisions
+afresh.
+
+A project's first credential is minted with a put-if-absent. Two nodes provisioning the same new
+tenant at once therefore converge on one password: the loser waits for the winner and uses its
+credential, never a second one.
 
 #### Audit an existing deployment for orphaned databases (do this once, after upgrading)
 
@@ -306,6 +325,40 @@ managed databases.
    on its own: a project deleted and re-created on 0.77. For any project you know was re-created
    on 0.77, confirm that the data in its database is that project's own. If it is not, drop the
    database (and its roles) and let the project provision a fresh one.
+
+### A deleted project's name no longer carries anything to the next owner
+
+**Security fix.** A project's data and credentials were keyed by its NAME, and a project delete
+left most of them behind. So a project later created under the same name by a different owner
+inherited a lot from the earlier one:
+
+- **Role tokens:** every role token scoped to it (`project_admin@acme`, site grants).
+- **Handler data:** its handler KV (`hkv/`), blob objects (`hblob/`) and per-site SQL databases.
+- **Messaging:** its pending messages, dead letters and consumer-group offsets.
+- **Sessions and runs:** its persisted sessions and run streams.
+- **GraphQL:** its GraphQL subgraphs and persisted-query safelist (after a plain delete).
+- **Compute shim tokens:** these were re-issued byte-for-byte to a same-named workload.
+
+0.78 changes this in four ways:
+
+- **Everything under the name goes with the delete.** A project delete, plain or `--force`, now
+  purges all of it.
+- **Earlier tokens are revoked by epoch.** The delete records a revocation epoch for the name: every
+  role grant on the project, and every S3-ingress session for it, issued before the delete (plus a
+  60-second clock-skew margin) is void. A token you mint for the new project within that minute is
+  void too, so mint it again.
+- **Shim tokens include the incarnation.** Compute-shim tokens mix in the project's incarnation.
+- **Re-creating the name is refused while leftovers remain.** This covers data written by an
+  in-flight request after the delete, or data a 0.77 node did not purge. The refusal names what
+  remains; purge it with `boatramp project rm --force <name>`, which also works on a name with no
+  project record.
+
+Known limits:
+
+- **Remote sqld per-site databases** (the cluster `sqld` libsql mode) are not dropped
+  automatically. Each site's namespace is derived from its name, and a project's namespaces cannot
+  be listed from the name alone, so drop them per site.
+- **Target-capability tokens** (`aud` = the project) stay valid until their own short expiry.
 
 ### New config keys and rolling upgrades
 

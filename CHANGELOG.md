@@ -54,6 +54,37 @@ rolling back.
     [Managed databases: ownership is bound to the project](docs/src/how-to/upgrade-boatramp.md#managed-databases-ownership-is-bound-to-the-project-not-its-name).
     That section also covers what 0.78 cannot detect (a 0.77-era failed teardown under a name
     re-created on 0.77) and the rolling-upgrade caveat.
+- **Round 4 hardening of the ownership binding.**
+  - **Stale incarnations:** an incarnation is bound to the exact project RECORD it was minted for. A
+    name deleted and re-created by a 0.77 node (a rolling upgrade, or a rollback) reads **stale**,
+    never the old id. Its managed databases are refused, an alert fires, and the operator resolves
+    it with `boatramp db leftovers reap projectinc/<name>`.
+  - **Implicit names:** a name with no project record is refused outright.
+  - **Markers are MACs:** ownership markers are now an HMAC under a dedicated, domain-separated key,
+    not an envelope-sealed blob that a generic wrap could produce.
+  - **Fresh reads:** ownership reads are fresh, through the cache and linearizable on Raft.
+  - **One first credential:** a first credential is minted with a put-if-absent, so two nodes
+    converge on one.
+  - **Clock-independent tombstone binding:** a 0.77 tombstone binds to the current project only
+    with a marker proof, or with a creation time clearly before the delete (one-hour margin). It is
+    never decided by a close or skewed clock.
+- **A deleted project's NAME no longer carries anything to the next owner (0.77 and earlier).**
+  - **What a project re-created under a deleted name inherited:**
+    - the earlier owner's role tokens on it;
+    - its handler KV, blob objects and per-site SQL databases;
+    - its pending messages, dead letters and consumer offsets;
+    - its sessions and run streams;
+    - its GraphQL registry, after a plain delete;
+    - byte-identical compute-shim tokens.
+  - **The fix:**
+    - A project delete, plain or forced, purges everything keyed by the name.
+    - The delete records a revocation epoch that voids every grant on the project, and every
+      S3-ingress session for it, issued before it (plus 60 s of skew).
+    - Shim tokens include the project's incarnation.
+    - Creating a name is refused while anything of an earlier project remains;
+      `project rm --force <name>` purges it.
+  - **Residuals:** remote sqld per-site namespaces are dropped by hand, and target-capability tokens
+    run to their short expiry. See the upgrade guide.
 - **`project import` / `project sync` no longer trust the records in a bundle.**
   - **Dropped, never written:** managed-database credentials, ownership markers and leftover
     records, the system-principal marker, domain-ownership proofs (the target re-earns them), and
@@ -65,6 +96,14 @@ rolling back.
 
 ### Breaking changes (behaviour)
 
+- **Create and delete projects only through 0.78 nodes during a rolling upgrade, and after a rollback
+  to 0.77.** A name a 0.77 node deletes and re-creates reads as a **stale** incarnation, and its
+  managed databases are refused until an operator resolves it.
+- **A project delete purges everything keyed by the project's name.** That covers handler KV,
+  blobs, per-site SQL files, messages and offsets, sessions, run state and caches, as well as the
+  GraphQL registry and safelist. It also voids the project's tokens issued before the delete,
+  including any minted within the next 60 s. Re-creating the name is refused while any of it
+  remains.
 - **Re-creating a project name with leftover managed databases is refused** (`409`, naming the
   records and `boatramp db leftovers`). A project delete now also deprovisions the project's
   site-scoped managed databases, and drops the live managed-database credentials left under the
@@ -235,6 +274,26 @@ rolling back.
     `get_site_config_without_contexts`.
 - **`boatramp-server`:** `ServerOptions` gains `control_listen`, `control_bound` and
   `managed_db_leftovers`.
+- **Round 4:**
+  - **`boatramp-core`:**
+    - `kv::KvStore` gains `get_fresh` (default = `get`; overridden by `CachedKv`, `CheckpointKv`,
+      the default-scope wrapper and Raft).
+    - `cose::VerifiedChain` and `cose::S3Session` gain `iat` (a struct literal needs it).
+    - `deploy` gains `IncarnationRecord`, `ProjectDataPurger`, `project_data_plane_prefixes`.
+    - `DeployStore` gains `stale_incarnations`, `reset_stale_incarnation`, `ensure_project_epochs`,
+      `project_epochs`, `record_project_deletion`, `project_data_plane_leftovers`,
+      `project_name_data_leftovers`, `purge_project_data_plane` and `set_project_data_purger`.
+    - `sql::SqlBackends` gains `purge_project` and `project_databases` (both with defaults).
+  - **`boatramp-types`:**
+    - `authz` gains `PROJECT_EPOCHS_KEY`, `PROJECT_EPOCH_SKEW_SECS`, `target_project` and
+      `drop_revoked_project_grants`.
+    - `project` gains `STALE_INCARNATION` and `incarnation_admits_managed_db`.
+    - `legacy_incarnation` now takes the record hash.
+  - **`boatramp-server`:** `spawn_sql_shim`, `spawn_blob_shim` and `spawn_messaging_shim` take the
+    control-plane store the incarnations are read from. Each shim resolver gains `with_incarnations`.
+  - **`boatramp-node`:**
+    - `tenant_tombstone::migrate_legacy` takes the envelope.
+    - New `project_data::NodeProjectDataPurger`.
 - **Managed-database ownership (round 3):**
   - **`boatramp-types`:** `project::{INCARNATION_PREFIX, DEFAULT_INCARNATION,
     IMPLICIT_INCARNATION, incarnation_key, legacy_incarnation, is_legacy_class_incarnation,
