@@ -108,6 +108,18 @@ existing deployment's config, data or guests.
 
 ### Security
 
+- **The release no longer skips a registry version it did not publish (dependency confusion).**
+  `just publish` skipped any crate version already on crates.io, and the release `npm` job any
+  `@boatramp/sdk` version already on npm, without checking who published it — so a squatter who
+  pre-published the next version of a not-yet-claimed name (the SDK crates are claimed at their
+  first release) would have been silently skipped and linked into `boatramp`. Now
+  (`scripts/release-registry-guard.mjs`, unit-tested in the merge gate) an existing version is
+  skipped only when the release owner published it AND its bytes equal the locally packaged
+  artifact (crates.io checksum / npm integrity — packaging is reproducible from the tag); anything
+  else fails the release. A new `registry-preflight` job fails before any upload if a
+  `crate_order` name or an `@boatramp/*` npm package has a foreign owner (a name that does not
+  exist yet is fine: the publish claims it).
+
 - **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
   `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer receives was never
   stripped from client- or guest-originated requests, so anyone who could reach the authorizer

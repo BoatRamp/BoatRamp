@@ -268,6 +268,10 @@ jobs:
           # The generated Connect services: `authorize` is required by the serve macros (doc tests,
           # one of them `compile_fail`).
           ( cd examples/connect-services && cargo test --locked --doc )
+      # The release registry guard (`just publish` / release.yml): never skip an existing version
+      # that is not provably ours (owner + identical bytes); a squatted name fails the release.
+      - name: Release registry guard decisions
+        run: node --test scripts/release-registry-guard.test.mjs
       - name: Package contents + isolated packaged build (D2)
         run: |
           set -o pipefail

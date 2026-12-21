@@ -372,6 +372,13 @@ sdk-publish-flags crate:
 # validate a dependent crate until its internal deps are actually on crates.io, so
 # those are reported DEFERRED (not a failure — they're validated for real when
 # published in order); only a genuine packaging problem is a FAIL. Safe anytime.
+# Registry ownership preflight (the release `registry-preflight` job; no credentials): every crate
+# in `crate_order` is owned by the release owner on crates.io or not there yet (claimed by the
+# publish), and every `@boatramp/*` npm package has only release-identity publishers.
+registry-preflight:
+    node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
+    node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
+
 publish-dry: sdk-stage-wit
     #!/usr/bin/env bash
     set -uo pipefail
@@ -400,8 +407,10 @@ publish-dry: sdk-stage-wit
 
 # Publish every workspace crate to crates.io, in dependency order. Runs ONLY from
 # an exact `vX.Y.Z` tag matching the workspace version (the release discipline),
-# and is resumable — already-published versions are skipped, so a rerun after a
-# crates.io rate-limit stall picks up where it left off. Authenticate first: run
+# and is resumable — a version already on crates.io is skipped ONLY when the release owner
+# published it with byte-identical contents (scripts/release-registry-guard.mjs;
+# anything else FAILS), so a rerun after a crates.io rate-limit stall picks up where it left off.
+# Authenticate first: run
 # `cargo login` locally, or set CARGO_REGISTRY_TOKEN (how the release CI job runs it).
 publish:
     #!/usr/bin/env bash
@@ -418,16 +427,27 @@ publish:
       echo "refusing to publish: tag $tag does not match the workspace version $wsver." >&2
       exit 1
     fi
-    ua="boatramp-publish (info@giacomocariello.com)"
     # The SDK packages carry a COPY of the canonical host WIT (gitignored, never committed):
     # re-stage it fresh from this exact tag before anything is packaged (D2).
     just sdk-stage-wit
+    # Every crate name is ours or still free (404 = claimed by this publish) BEFORE anything is
+    # uploaded: a squatted name fails the release here, not halfway through.
+    node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
     for c in {{ crate_order }}; do
-      code="$(curl -s -A "$ua" -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$c/$ver" || echo 000)"
-      if [[ "$code" == "200" ]]; then
-        echo "== skip $c@$ver (already on crates.io) =="
+      flags="$(just sdk-publish-flags "$c")"
+      # Package locally (reproducible from the tag) so the guard can compare bytes: an existing
+      # version is skipped ONLY when the release owner published it AND its checksum equals this
+      # package (an idempotent re-run); a foreign or different existing version FAILS — never a
+      # silent skip that would leave `boatramp` linking someone else's crate.
+      # shellcheck disable=SC2086 # $flags is empty or exactly `--allow-dirty`
+      cargo package -q -p "$c" --no-verify $flags
+      crate_file="${CARGO_TARGET_DIR:-target}/package/$c-$ver.crate"
+      decision="$(node scripts/release-registry-guard.mjs crate "$c" "$ver" "$crate_file")"
+      if [[ "$decision" == "skip" ]]; then
+        echo "== skip $c@$ver (already on crates.io, ours, identical) =="
         continue
       fi
+      [[ "$decision" == "publish" ]] || { echo "unexpected guard decision '$decision' for $c" >&2; exit 1; }
       echo "== publish $c@$ver =="
       # `--no-verify`: skip cargo's per-crate verify BUILD. That build re-compiles each packaged
       # crate from its tarball; done 24× in sequence it accumulates target artifacts until the
@@ -436,7 +456,6 @@ publish:
       # redundant here: the Release's `preflight` (test --all-features), the 5 `build` targets, and
       # the GHCR image builds all compile this exact tree, and `publish-dry` validates packaging —
       # so verification already happened before this job runs. Publishing is package + upload only.
-      flags="$(just sdk-publish-flags "$c")"
       # shellcheck disable=SC2086 # $flags is empty or exactly `--allow-dirty`
       cargo publish -p "$c" --no-verify $flags
     done
