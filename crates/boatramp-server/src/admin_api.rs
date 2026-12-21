@@ -379,10 +379,28 @@ pub(super) async fn check_added_domains_verified(
     site: &str,
     next: &SiteConfig,
 ) -> Result<DomainGuard, boatramp_core::error::DeployError> {
-    let current = deploy
-        .get_site_config(project, site)
-        .await?
-        .unwrap_or_default();
+    check_added_domains_verified_with(deploy, project, site, next, false).await
+}
+
+/// [`check_added_domains_verified`]; with `without_contexts`, the CURRENT config is read without
+/// its per-host context overlay (the context-replacing repair write must not fail on an
+/// undecodable contexts record). Context hosts are never counted as "existing" there, so the check
+/// is only ever STRICTER.
+pub(super) async fn check_added_domains_verified_with(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    site: &str,
+    next: &SiteConfig,
+    without_contexts: bool,
+) -> Result<DomainGuard, boatramp_core::error::DeployError> {
+    let current = if without_contexts {
+        deploy
+            .get_site_config_without_contexts(project, site)
+            .await?
+    } else {
+        deploy.get_site_config(project, site).await?
+    }
+    .unwrap_or_default();
     let existing: std::collections::BTreeSet<String> = current
         .domains
         .exact_hosts()
@@ -435,6 +453,12 @@ pub(super) async fn check_added_domains_verified(
 pub(super) struct PutSiteConfigQuery {
     #[serde(default)]
     dry_run: bool,
+    /// `replace_contexts=true`: the body's `domains.contexts` is the site's COMPLETE per-host
+    /// tenant-context map — the stored map is replaced (hosts it omits lose their binding), never
+    /// merged. Also the REPAIR path for a stored contexts record this server cannot decode, which
+    /// otherwise refuses every write to the site's config: this write never decodes it.
+    #[serde(default)]
+    replace_contexts: bool,
 }
 
 // Axum extractors: the `dry_run` Query is the 8th, one past clippy's default — a handler signature,
@@ -467,7 +491,15 @@ pub(super) async fn put_site_config(
         )
             .into_response();
     }
-    match check_added_domains_verified(&deploy, project.as_ref(), &site, &config).await {
+    match check_added_domains_verified_with(
+        &deploy,
+        project.as_ref(),
+        &site,
+        &config,
+        opts.replace_contexts,
+    )
+    .await
+    {
         Ok(DomainGuard::Ok) => {}
         Ok(DomainGuard::Unverified(reason)) => {
             return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
@@ -512,7 +544,14 @@ pub(super) async fn put_site_config(
         }
         // Compare against the CURRENT stored overlay to detect an EDIT (add OR remove); fail-closed on
         // a read error. One cache-backed read of the fresh pointer.
-        let current = match deploy.get_site_config(project.as_ref(), &site).await {
+        let current = if opts.replace_contexts {
+            deploy
+                .get_site_config_without_contexts(project.as_ref(), &site)
+                .await
+        } else {
+            deploy.get_site_config(project.as_ref(), &site).await
+        };
+        let current = match current {
             Ok(c) => c.unwrap_or_default(),
             Err(err) => return deploy_error_response(err),
         };
@@ -574,15 +613,21 @@ pub(super) async fn put_site_config(
     // Cooperative (apply-merge-contexts): a whole-config PUT preserves imperatively-written
     // `domains.contexts`/`aliases` the incoming config doesn't mention — so a declarative `apply`
     // (which calls this) can't wipe a tenant's runtime host routing. Removal stays via `domain rm`.
-    match deploy
-        .set_site_config_cooperative_if_egress_unchanged(
-            project.as_ref(),
-            &site,
-            &config,
-            &expected_egress,
-        )
-        .await
-    {
+    let written = if opts.replace_contexts {
+        deploy
+            .set_site_config_replacing_contexts(project.as_ref(), &site, &config, &expected_egress)
+            .await
+    } else {
+        deploy
+            .set_site_config_cooperative_if_egress_unchanged(
+                project.as_ref(),
+                &site,
+                &config,
+                &expected_egress,
+            )
+            .await
+    };
+    match written {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // LOW-3: a `Conflict` here is a concurrent egress-overlay edit in the read→write window; it
         // maps to 409 (the client re-reads + retries) rather than clobbering under a stale authz view.
@@ -6965,6 +7010,94 @@ pub(super) struct InvalidateRequest {
 mod tests {
     use super::*;
 
+    /// A stored per-host tenant-context record this server cannot decode blocks every ordinary
+    /// write to the site's config (its tenant bindings are unknown — fail closed). The repair path is
+    /// a full contexts overwrite, `PUT …/config?replace_contexts=true`: it never decodes the old
+    /// record, replaces it with the body's map, and the site config reads cleanly again.
+    #[tokio::test]
+    async fn a_corrupt_contexts_record_is_repaired_by_a_full_contexts_overwrite() {
+        use boatramp_core::kv::KvStore;
+        let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(
+            std::sync::Arc::new(crate::tests::MemStorage::default()),
+            kv.clone(),
+        );
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let mut cfg = SiteConfig::default();
+        cfg.domains
+            .contexts
+            .insert("tenant.example.net".into(), "t1".into());
+        deploy.set_site_config(project, "web", &cfg).await.unwrap();
+        // Corrupt the stored contexts record (key format owned by the store).
+        let ctx_keys: Vec<String> = kv
+            .list_prefix("")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.contains("context"))
+            .collect();
+        assert_eq!(ctx_keys.len(), 1, "{ctx_keys:?}");
+        for k in &ctx_keys {
+            kv.put(k, b"\xff not json".to_vec()).await.unwrap();
+        }
+        assert!(deploy.get_site_config(project, "web").await.is_err());
+        let put = |replace_contexts: bool, cfg: SiteConfig| {
+            put_site_config(
+                State(deploy.clone()),
+                Extension(ProjectContext::default_project()),
+                Extension(crate::auth::Auth::disabled()),
+                Extension(Arc::new(crate::HandlerRuntime::disabled())),
+                None,
+                Path("web".to_string()),
+                Query(PutSiteConfigQuery {
+                    dry_run: false,
+                    replace_contexts,
+                }),
+                Json(cfg),
+            )
+        };
+        // An ordinary write stays refused (fail closed).
+        assert!(
+            put(false, SiteConfig::default())
+                .await
+                .status()
+                .is_server_error()
+        );
+        // The full overwrite repairs it.
+        let mut fixed = SiteConfig::default();
+        fixed
+            .domains
+            .contexts
+            .insert("tenant.example.net".into(), "t2".into());
+        let resp = put(true, fixed).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let read = deploy
+            .get_site_config(project, "web")
+            .await
+            .expect("reads cleanly after the repair")
+            .unwrap();
+        assert_eq!(
+            read.domains
+                .contexts
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t2")
+        );
+        // Replace semantics: a host the body omits loses its binding.
+        let resp = put(true, SiteConfig::default()).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .unwrap()
+                .domains
+                .contexts
+                .is_empty()
+        );
+    }
+
     /// The tenant-reachable `compute set --dry-run` preview never fails because ANOTHER project
     /// holds a workload record this build cannot decode, and never names that project / workload
     /// (it used to return the cross-project listing's error, keys included, to the tenant).
@@ -7170,7 +7303,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: false }),
+            Query(PutSiteConfigQuery {
+                dry_run: false,
+                replace_contexts: false,
+            }),
             Json(bad),
         )
         .await;
@@ -7251,7 +7387,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: true }),
+            Query(PutSiteConfigQuery {
+                dry_run: true,
+                replace_contexts: false,
+            }),
             Json(bad),
         )
         .await;
@@ -7281,7 +7420,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: true }),
+            Query(PutSiteConfigQuery {
+                dry_run: true,
+                replace_contexts: false,
+            }),
             Json(good),
         )
         .await;

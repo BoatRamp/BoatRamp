@@ -1683,7 +1683,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, false, None)
+        self.set_site_config_locked(project, site, config, false, None, false)
             .await
     }
 
@@ -1703,7 +1703,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, None)
+        self.set_site_config_locked(project, site, config, true, None, false)
             .await
     }
 
@@ -1724,8 +1724,35 @@ impl DeployStore {
         expected: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, Some(expected))
+        self.set_site_config_locked(project, site, config, true, Some(expected), false)
             .await
+    }
+
+    /// [`set_site_config_cooperative_if_egress_unchanged`](Self::set_site_config_cooperative_if_egress_unchanged),
+    /// but the incoming `domains.contexts` REPLACES the site's whole per-host tenant-context map
+    /// (removing any host it omits) instead of merging into it. This is also the REPAIR path for a
+    /// stored contexts record this build cannot decode — every other site-config write refuses on
+    /// it (its tenant bindings are unknown) — so it never decodes the old map before overwriting it.
+    pub async fn set_site_config_replacing_contexts(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        config: &SiteConfig,
+        expected: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        self.set_site_config_locked(project, site, config, true, Some(expected), true)
+            .await
+    }
+
+    /// The site's stored config body WITHOUT the per-host context overlay (`None` when unset) — for
+    /// the context-replacing write path, which must not fail on an undecodable contexts record.
+    pub async fn get_site_config_without_contexts(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<Option<SiteConfig>, DeployError> {
+        self.get_site_config_body(project, site).await
     }
 
     /// Atomically REPLACE-SET one workload's runtime egress overlay
@@ -1770,7 +1797,7 @@ impl DeployStore {
                 .egress_allow
                 .insert(workload.to_string(), hosts);
         }
-        self.set_site_config_locked(project, site, &config, true, None)
+        self.set_site_config_locked(project, site, &config, true, None, false)
             .await
     }
 
@@ -1789,6 +1816,11 @@ impl DeployStore {
         // [`DeployError::Conflict`]. Closes the control-plane put_site_config read→write TOCTOU on the
         // egress overlay (a stale authz decision / a clobbered concurrent egress edit). `None` ⇒ no check.
         expected_egress: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        // `true` ⇒ the incoming `domains.contexts` is the COMPLETE per-host tenant-context map (a full
+        // overwrite): the stored map is replaced, not merged — and an UNDECODABLE stored map is the
+        // one thing this write may discard (it is the repair path for a corrupt contexts record,
+        // which otherwise blocks every write to the site's config).
+        replace_contexts: bool,
     ) -> Result<(), DeployError> {
         // Validate the gateway on EVERY write, not just the CLI `gateway`/`apply` paths: a raw
         // operator-API PUT or a guest `admin:site` write must not persist a gateway a `gateway apply`
@@ -1802,7 +1834,25 @@ impl DeployStore {
         // The current config ONCE (its `domains.contexts` already overlaid from the context store
         // by `get_site_config`). Reused for the context base, the alias oracle, and the
         // stale-domain-key deletes below.
-        let old = self.get_site_config(project, site).await?;
+        let old = if replace_contexts {
+            // Repair path: the body, overlaid with the stored contexts only when they decode (they
+            // are being replaced wholesale anyway).
+            let mut body = self.get_site_config_body(project, site).await?;
+            match self.get_site_contexts(project, site).await {
+                Ok(Some(ctx)) => {
+                    if let Some(b) = body.as_mut() {
+                        b.domains.contexts = ctx;
+                    }
+                }
+                Ok(None) => {}
+                // Undecodable: discarded — the write below replaces it with the incoming map.
+                Err(DeployError::Serde(_)) => {}
+                Err(e) => return Err(e),
+            }
+            body
+        } else {
+            self.get_site_config(project, site).await?
+        };
 
         // LOW-3 egress precondition: fail-closed CONFLICT if the stored egress overlay changed since the
         // caller read it (under THIS lock, so the check + the write are one critical section). Only the
@@ -1831,10 +1881,13 @@ impl DeployStore {
         // structurally cannot wipe a runtime tenant tag. (Migration: a pre-v0.4.23 site's contexts
         // arrive here via `old` — overlaid from the still-embedded blob field — and get seeded into
         // the store on this write; the blob is stripped below.)
-        let mut effective_ctx: BTreeMap<String, String> = old
-            .as_ref()
-            .map(|o| o.domains.contexts.clone())
-            .unwrap_or_default();
+        let mut effective_ctx: BTreeMap<String, String> = if replace_contexts {
+            BTreeMap::new()
+        } else {
+            old.as_ref()
+                .map(|o| o.domains.contexts.clone())
+                .unwrap_or_default()
+        };
         for (host, tag) in &config.domains.contexts {
             effective_ctx.insert(host.clone(), tag.clone());
         }
@@ -3351,7 +3404,7 @@ impl DeployStore {
         config.domains.wildcards.retain(|wildcard| wildcard != host);
         changed |= config.domains.wildcards.len() != before;
         if changed {
-            self.set_site_config_locked(project, site.as_str(), &config, false, None)
+            self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
                 .await?;
         }
         // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
@@ -3425,7 +3478,7 @@ impl DeployStore {
         // Entry-level write (attach a verified domain): non-cooperative — this path already
         // read-modified-write the full config, so a merge would be redundant, and it must be able
         // to reflect the exact `config` it computed.
-        self.set_site_config_locked(project, site.as_str(), &config, false, None)
+        self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
             .await?;
         Ok(config)
     }
@@ -3469,7 +3522,7 @@ impl DeployStore {
         // its effective context map is now the host-free store, so the host's routing-index value
         // is re-stamped without the tag. If the site has no config, just drop cached resolutions.
         if let Some(cfg) = self.get_site_config(project, site).await? {
-            self.set_site_config_locked(project, site, &cfg, false, None)
+            self.set_site_config_locked(project, site, &cfg, false, None, false)
                 .await?;
         } else {
             self.bump_domain_epoch();
