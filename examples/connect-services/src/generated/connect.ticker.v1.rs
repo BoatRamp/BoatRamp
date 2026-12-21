@@ -34,13 +34,14 @@ pub trait Ticker {
 
 /// Serve `connect.ticker.v1.Ticker` with `$service` (an expression implementing [`Ticker`]): declares
 /// one boatramp-SDK handler per RPC on its Connect route. Invoke it once, at module level of
-/// the component crate. Optional route arguments apply to every RPC, exactly as on
-/// `#[handler]`: `serve_connect_ticker_v1_ticker!(impl, caller = required, authorize = "role(staff)")`.
+/// the component crate. `authorize` is REQUIRED (`"public"` for an open service: a
+/// service is never public by omission) and applies to every RPC; other route arguments
+/// follow it, as on `#[handler]`: `serve_connect_ticker_v1_ticker!(impl, authorize = "role(staff)", caller = required)`.
 #[macro_export]
 macro_rules! serve_connect_ticker_v1_ticker {
-    ($service:expr $(, $key:ident = $value:tt)* $(,)?) => {
+    ($service:expr, authorize = $authorize:literal $(, $key:ident = $value:tt)* $(,)?) => {
         const _: () = {
-            #[::boatramp_sdk::handler(route = "POST /connect.ticker.v1.Ticker/Subscribe", stream $(, $key = $value)*)]
+            #[::boatramp_sdk::handler(route = "POST /connect.ticker.v1.Ticker/Subscribe", stream, authorize = $authorize $(, $key = $value)*)]
             fn connect_ticker_v1_ticker_subscribe(
                 ctx: ::boatramp_sdk::Ctx,
                 req: ::boatramp_sdk::Request,
@@ -51,6 +52,9 @@ macro_rules! serve_connect_ticker_v1_ticker {
                 })
             }
         };
+    };
+    ($($rest:tt)*) => {
+        ::core::compile_error!("serve_connect_ticker_v1_ticker!(impl, authorize = \"…\", …): `authorize` is required (\"public\" for an open service)");
     };
 }
 

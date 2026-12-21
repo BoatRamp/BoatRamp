@@ -18,7 +18,7 @@ connect.service(Greeter, {
     }
     return { greeting: `hello, ${request.name === "" ? "world" : request.name}!` };
   },
-});
+}, { authorize: "public" }); // required: a service is never public by omission
 
 connect.service(Ticker, {
   async subscribe(_ctx, request, out) {
@@ -28,4 +28,4 @@ connect.service(Ticker, {
       await out.send({ seq: BigInt(seq), note: `tick ${seq} of ${count}` }); // awaits a slow client
     }
   },
-});
+}, { authorize: "public" });

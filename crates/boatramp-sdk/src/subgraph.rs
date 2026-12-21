@@ -89,6 +89,10 @@ pub struct Subgraph {
     fields: BTreeMap<(String, String), FieldFn>,
     /// `(type, Some(field))` field rules, `(type, None)` type rules.
     authorize: BTreeMap<(String, Option<String>), String>,
+    /// Every field (but `_service`) needs a host-verified caller.
+    require_caller: bool,
+    /// The open-entity warning was logged (once per instance).
+    warned: std::cell::Cell<bool>,
 }
 
 impl std::fmt::Debug for Subgraph {
@@ -244,7 +248,19 @@ impl Subgraph {
             entities: BTreeMap::new(),
             fields: BTreeMap::new(),
             authorize: BTreeMap::new(),
+            require_caller: false,
+            warned: std::cell::Cell::new(false),
         }
+    }
+
+    /// Require a host-verified caller for every field — root fields, `_entities` and every nested
+    /// field — except `_service` (the host introspects the SDL anonymously to register the
+    /// subgraph). A request without one gets `null` + `UNAUTHENTICATED` everywhere. Use it when the
+    /// subgraph has no anonymous data: its route is also reachable without the gateway.
+    #[must_use]
+    pub fn require_caller(mut self) -> Self {
+        self.require_caller = true;
+        self
     }
 
     /// Resolve the root `Query.<field>`.
@@ -308,6 +324,36 @@ impl Subgraph {
         };
         self.authorize.insert(key, criterion.to_string());
         self
+    }
+
+    /// Log (once) the entity types anyone can resolve: an `entity` resolver with no rule on its
+    /// type (or an interface of it), on `Query._entities` or `Query`, and no `require_caller`.
+    /// The route is reachable without the gateway, so such an entity is public data.
+    fn warn_open_entities(&self, schema: &Schema) {
+        if self.warned.get() || self.require_caller {
+            return;
+        }
+        let ruled = |t: &str, f: Option<&str>| {
+            self.authorize
+                .contains_key(&(t.to_string(), f.map(str::to_string)))
+        };
+        if ruled(&schema.query, None) || ruled(&schema.query, Some("_entities")) {
+            return;
+        }
+        let open: Vec<&str> = self
+            .entities
+            .keys()
+            .map(String::as_str)
+            .filter(|t| !ruled(t, None) && !schema.interfaces(t).iter().any(|i| ruled(i, None)))
+            .collect();
+        if !open.is_empty() {
+            self.warned.set(true);
+            crate::log::warn(&format!(
+                "subgraph: anyone who can reach this route can resolve {} through `_entities` (no \
+                 `authorize` on the type, `Query._entities` or `Query`, and no `require_caller`)",
+                open.join(", ")
+            ));
+        }
     }
 
     /// The rules the schema cannot honour (each is a configuration error).
@@ -382,6 +428,7 @@ impl Subgraph {
             crate::log::error(&format!("subgraph misconfigured: {}", bad.join("; ")));
             return only("the subgraph is misconfigured");
         }
+        self.warn_open_entities(schema);
         if text_nesting(query) > MAX_TEXT_NESTING {
             return only("the query is nested too deeply");
         }
@@ -637,23 +684,60 @@ impl<'a> Exec<'a> {
         })
     }
 
-    /// The criterion guarding `type_name.field` (`None` = the type rule), and the interfaces'.
-    fn denied(&self, type_name: &str, field: Option<&str>) -> Option<&'static str> {
+    /// THE authorization check — every resolution path calls it (and nothing else decides):
+    /// `require_caller`, the type rule of `type_name` and of its interfaces, and — for a field —
+    /// the field rule on the type and on its interfaces. `Some(code)` denies.
+    fn check(&self, type_name: &str, field: Option<&str>) -> Option<&'static str> {
+        let code = || {
+            Some(if self.ctx.caller().is_none() {
+                "UNAUTHENTICATED"
+            } else {
+                "FORBIDDEN"
+            })
+        };
+        if self.sg.require_caller && self.ctx.caller().is_none() {
+            return code();
+        }
         let mut owners = vec![type_name];
         owners.extend(self.schema.interfaces(type_name));
         for owner in owners {
-            let key = (owner.to_string(), field.map(str::to_string));
-            if let Some(c) = self.sg.authorize.get(&key)
-                && !self.ctx.can(c)
-            {
-                return Some(if self.ctx.caller().is_none() {
-                    "UNAUTHENTICATED"
-                } else {
-                    "FORBIDDEN"
-                });
+            let mut keys = vec![(owner.to_string(), None)];
+            if let Some(f) = field {
+                keys.push((owner.to_string(), Some(f.to_string())));
+            }
+            for key in keys {
+                if let Some(c) = self.sg.authorize.get(&key)
+                    && !self.ctx.can(c)
+                {
+                    return code();
+                }
             }
         }
         None
+    }
+
+    /// `_service`'s check: only an explicit `Query._service` rule (never the `Query` type rule or
+    /// `require_caller`): the host introspects the SDL ANONYMOUSLY on deploy to register the
+    /// subgraph, so a rule here also stops auto-registration (publish the SDL yourself then).
+    fn check_service(&self, root_type: &str) -> Option<&'static str> {
+        match self
+            .sg
+            .authorize
+            .get(&(root_type.to_string(), Some("_service".to_string())))
+        {
+            Some(c) if !self.ctx.can(c) => Some(if self.ctx.caller().is_none() {
+                "UNAUTHENTICATED"
+            } else {
+                "FORBIDDEN"
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether a fragment on `condition` applies to an object of `type_name`: the same type, or an
+    /// interface / union `type_name` belongs to.
+    fn applies(&self, condition: &str, type_name: &str) -> bool {
+        condition == type_name || self.schema.is_possible(condition, type_name)
     }
 
     /// The flattened fields of `set` for an object of `type_name` (fragments applied), counting
@@ -690,7 +774,7 @@ impl<'a> Exec<'a> {
                         .node
                         .type_condition
                         .as_ref()
-                        .is_none_or(|c| c.node.on.node.as_str() == type_name);
+                        .is_none_or(|c| self.applies(c.node.on.node.as_str(), type_name));
                     if applies {
                         self.collect_in(type_name, &frag.node.selection_set.node, out, depth + 1);
                     }
@@ -698,7 +782,7 @@ impl<'a> Exec<'a> {
                 Selection::FragmentSpread(spread) => {
                     let doc: &'a ExecutableDocument = self.doc;
                     if let Some(def) = doc.fragments.get(&spread.node.fragment_name.node)
-                        && def.node.type_condition.node.on.node.as_str() == type_name
+                        && self.applies(def.node.type_condition.node.on.node.as_str(), type_name)
                     {
                         self.collect_in(type_name, &def.node.selection_set.node, out, depth + 1);
                     }
@@ -726,7 +810,12 @@ impl<'a> Exec<'a> {
             let value = match name {
                 "__typename" => Ok(Value::String(root_type.to_string())),
                 "_service" | "_entities" if kind == "query" => {
-                    if let Some(code) = self.denied(root_type, Some(name)) {
+                    let denied = if name == "_service" {
+                        self.check_service(root_type)
+                    } else {
+                        self.check(root_type, Some(name))
+                    };
+                    if let Some(code) = denied {
                         self.error("not authorized", &path, Some(code));
                         Ok(Value::Null)
                     } else if name == "_service" {
@@ -804,7 +893,7 @@ impl<'a> Exec<'a> {
             self.error(&why, path, None);
             return self.complete(Value::Null, &ty, field, path, true);
         }
-        if let Some(code) = self.denied(root_type, Some(name)) {
+        if let Some(code) = self.check(root_type, Some(name)) {
             self.error("not authorized", path, Some(code));
             return self.complete(Value::Null, &ty, field, path, true);
         }
@@ -860,7 +949,7 @@ impl<'a> Exec<'a> {
                 continue;
             }
             // The type rule guards the entity resolver itself.
-            if let Some(code) = self.denied(type_name, None) {
+            if let Some(code) = self.check(type_name, None) {
                 self.error("not authorized", &p, Some(code));
                 out.push(Value::Null);
                 continue;
@@ -1030,7 +1119,7 @@ impl<'a> Exec<'a> {
             return Err(Bubble);
         }
         // The type rule guards every object of the type.
-        if let Some(code) = self.denied(type_name, None) {
+        if let Some(code) = self.check(type_name, None) {
             self.error("not authorized", path, Some(code));
             return Err(Bubble);
         }
@@ -1066,7 +1155,7 @@ impl<'a> Exec<'a> {
             let completed = if let Some(why) = self.shape_error(&ty, field) {
                 self.error(&why, &p, None);
                 self.complete(Value::Null, &ty, field, &p, true)
-            } else if let Some(code) = self.denied(type_name, Some(name)) {
+            } else if let Some(code) = self.check(type_name, Some(name)) {
                 self.error("not authorized", &p, Some(code));
                 self.complete(Value::Null, &ty, field, &p, true)
             } else {
@@ -1355,5 +1444,152 @@ mod tests {
             &req.with_header("content-type", "application/json; charset=utf-8"),
         );
         assert_eq!(ok.status(), 200);
+    }
+
+    /// Every rule target `misconfigured` accepts × every path that can reach the data it guards:
+    /// an anonymous caller gets `null` (+ an error), a staff caller gets the data. (The review's
+    /// H1 — a `Query` / `Mutation` type rule that was accepted but never consulted — is rows 5–6.)
+    #[test]
+    fn every_accepted_rule_target_guards_every_path() {
+        const SDL2: &str = r#"
+            type Query { users: [User] node: Node secretCount: Int }
+            type Mutation { wipe: Boolean }
+            interface Node { id: ID! secret: String }
+            type User implements Node @key(fields: "id") { id: ID! email: String secret: String }
+        "#;
+        let base = || {
+            Subgraph::new(SDL2)
+                .query("users", |_, _| {
+                    Ok(json!([{ "id": "1", "email": "e", "secret": "s" }]))
+                })
+                .query("node", |_, _| {
+                    Ok(json!({ "__typename": "User", "id": "1", "email": "e", "secret": "s" }))
+                })
+                .query("secretCount", |_, _| Ok(json!(42)))
+                .mutation("wipe", |_, _| Ok(json!(true)))
+                .entity("User", |_, r| {
+                    Ok(json!({ "id": r["id"], "email": "e", "secret": "s" }))
+                })
+        };
+        let ents = "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id email secret } } }";
+        // (target, [(query, pointer to the guarded value)])
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "User",
+                &[
+                    ("{ users { id } }", "/data/users/0"),
+                    (ents, "/data/_entities/0"),
+                    ("{ node { id } }", "/data/node"),
+                ],
+            ),
+            (
+                "Node",
+                &[
+                    ("{ users { id } }", "/data/users/0"),
+                    (ents, "/data/_entities/0"),
+                    ("{ node { ... on Node { id } } }", "/data/node"),
+                ],
+            ),
+            (
+                "User.email",
+                &[
+                    ("{ users { email } }", "/data/users/0/email"),
+                    (ents, "/data/_entities/0/email"),
+                    ("{ node { ... on User { email } } }", "/data/node/email"),
+                ],
+            ),
+            (
+                "Node.secret",
+                &[
+                    ("{ users { secret } }", "/data/users/0/secret"),
+                    (ents, "/data/_entities/0/secret"),
+                    ("{ node { ... on Node { secret } } }", "/data/node/secret"),
+                ],
+            ),
+            (
+                "Query",
+                &[
+                    ("{ secretCount }", "/data/secretCount"),
+                    ("{ users { id } }", "/data/users"),
+                    (ents, "/data/_entities"),
+                ],
+            ),
+            ("Mutation", &[("mutation { wipe }", "/data/wipe")]),
+            (
+                "Query.secretCount",
+                &[("{ secretCount }", "/data/secretCount")],
+            ),
+            ("Mutation.wipe", &[("mutation { wipe }", "/data/wipe")]),
+            ("Query._entities", &[(ents, "/data/_entities")]),
+            (
+                "Query._service",
+                &[("{ _service { sdl } }", "/data/_service")],
+            ),
+        ];
+        let vars = json!({ "r": [{ "__typename": "User", "id": "1" }] });
+        for (target, probes) in cases {
+            let sg = base().authorize(target, "role(staff)");
+            for (q, ptr) in *probes {
+                let anon = sg.execute(&Ctx::for_test(None), q, vars.as_object().unwrap(), None);
+                assert_eq!(
+                    anon.pointer(ptr),
+                    Some(&Value::Null),
+                    "{target} anon {q}: {anon}"
+                );
+                assert!(anon.get("errors").is_some(), "{target} {q}: {anon}");
+                let ok = sg.execute(&staff(), q, vars.as_object().unwrap(), None);
+                assert!(
+                    ok.pointer(ptr).is_some_and(|v| !v.is_null()),
+                    "{target} staff {q}: {ok}"
+                );
+            }
+        }
+        // `require_caller` guards everything but `_service` (the host introspects anonymously).
+        let sg = base().require_caller();
+        for (q, ptr) in [
+            ("{ secretCount }", "/data/secretCount"),
+            ("mutation { wipe }", "/data/wipe"),
+            (ents, "/data/_entities"),
+        ] {
+            let anon = sg.execute(&Ctx::for_test(None), q, vars.as_object().unwrap(), None);
+            assert_eq!(anon.pointer(ptr), Some(&Value::Null), "{q}: {anon}");
+        }
+        let svc = sg.execute(
+            &Ctx::for_test(None),
+            "{ _service { sdl } }",
+            &Map::new(),
+            None,
+        );
+        assert_eq!(svc["data"]["_service"]["sdl"], SDL2);
+    }
+
+    /// The review's L2: a fragment on an interface or union applies to its members.
+    #[test]
+    fn fragments_on_abstract_types_apply_to_members() {
+        let r = run(&sg(), &staff(), "{ users { ... on Node { id secret } } }");
+        assert_eq!(r["data"]["users"][0]["id"], "1", "{r}");
+        let r = run(
+            &sg(),
+            &staff(),
+            "query { users { ...N } } fragment N on Node { id }",
+        );
+        assert_eq!(r["data"]["users"][1]["id"], "2", "{r}");
+    }
+
+    /// The review's L1: an entity anyone can resolve is reported (once); a rule or
+    /// `require_caller` silences it.
+    #[test]
+    fn open_entities_are_reported_once() {
+        let open = sg();
+        let _ = run(&open, &Ctx::for_test(None), "{ users { id } }");
+        assert!(open.warned.get());
+        for guarded in [
+            sg().authorize("User", "authenticated"),
+            sg().authorize("Query._entities", "authenticated"),
+            sg().require_caller(),
+        ] {
+            let _ = run(&guarded, &Ctx::for_test(None), "{ users { id } }");
+            assert!(!guarded.warned.get());
+        }
     }
 }

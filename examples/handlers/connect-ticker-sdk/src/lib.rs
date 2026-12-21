@@ -38,4 +38,5 @@ impl Ticker for Ticks {
     }
 }
 
-boatramp_connect_services::serve_connect_ticker_v1_ticker!(Ticks);
+// `authorize` is required: a service is never public by omission.
+boatramp_connect_services::serve_connect_ticker_v1_ticker!(Ticks, authorize = "public");

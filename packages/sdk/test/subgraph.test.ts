@@ -145,3 +145,71 @@ test("query size is bounded", async () => {
   const r = await sg().execute(anon(), "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id } } }", { r: many });
   expect((r.errors as { message: string }[])[0]?.message).toContain("at most 1000");
 });
+
+// The P4 independent review's H1 (a Query / Mutation type rule accepted but never consulted): every
+// rule target `misconfigured` accepts × every path that reaches the data it guards.
+test("every accepted rule target guards every path", async () => {
+  const SDL2 = `
+    type Query { users: [User] node: Node secretCount: Int }
+    type Mutation { wipe: Boolean }
+    interface Node { id: ID! secret: String }
+    type User implements Node @key(fields: "id") { id: ID! email: String secret: String }
+  `;
+  const base = () =>
+    new Subgraph(SDL2)
+      .query("users", () => [{ id: "1", email: "e", secret: "s" }])
+      .query("node", () => ({ __typename: "User", id: "1", email: "e", secret: "s" }))
+      .query("secretCount", () => 42)
+      .mutation("wipe", () => true)
+      .entity("User", (_c, r) => ({ id: r.id, email: "e", secret: "s" }));
+  const ents = "query($r: [_Any!]!) { _entities(representations: $r) { ... on User { id email secret } } }";
+  const cases: [string, [string, (string | number)[]][]][] = [
+    ["User", [["{ users { id } }", ["users", 0]], [ents, ["_entities", 0]], ["{ node { id } }", ["node"]]]],
+    ["Node", [["{ users { id } }", ["users", 0]], [ents, ["_entities", 0]], ["{ node { ... on Node { id } } }", ["node"]]]],
+    ["User.email", [["{ users { email } }", ["users", 0, "email"]], [ents, ["_entities", 0, "email"]], ["{ node { ... on User { email } } }", ["node", "email"]]]],
+    ["Node.secret", [["{ users { secret } }", ["users", 0, "secret"]], [ents, ["_entities", 0, "secret"]], ["{ node { ... on Node { secret } } }", ["node", "secret"]]]],
+    ["Query", [["{ secretCount }", ["secretCount"]], ["{ users { id } }", ["users"]], [ents, ["_entities"]]]],
+    ["Mutation", [["mutation { wipe }", ["wipe"]]]],
+    ["Query.secretCount", [["{ secretCount }", ["secretCount"]]]],
+    ["Mutation.wipe", [["mutation { wipe }", ["wipe"]]]],
+    ["Query._entities", [[ents, ["_entities"]]]],
+    ["Query._service", [["{ _service { sdl } }", ["_service"]]]],
+  ];
+  const at = (r: Record<string, unknown>, path: (string | number)[]) =>
+    path.reduce<unknown>((v, k) => (v == null ? undefined : (v as Record<string | number, unknown>)[k]), r.data);
+  const vars = { r: [{ __typename: "User", id: "1" }] };
+  for (const [target, probes] of cases) {
+    const g = base().authorize(target, "role(staff)");
+    for (const [q, path] of probes) {
+      const a = await g.execute(anon(), q, vars);
+      expect(at(a, path), `${target} anon ${q}: ${JSON.stringify(a)}`).toBeNull();
+      expect(a.errors, `${target} ${q}`).toBeDefined();
+      const s = await g.execute(staff(), q, vars);
+      expect(at(s, path), `${target} staff ${q}: ${JSON.stringify(s)}`).not.toBeNull();
+      expect(at(s, path)).toBeDefined();
+    }
+  }
+  const g = base().requireCaller();
+  for (const [q, path] of [
+    ["{ secretCount }", ["secretCount"]],
+    ["mutation { wipe }", ["wipe"]],
+    [ents, ["_entities"]],
+  ] as [string, string[]][]) {
+    expect(at(await g.execute(anon(), q, vars), path)).toBeNull();
+  }
+  expect(((await g.execute(anon(), "{ _service { sdl } }")).data as { _service: { sdl: string } })._service.sdl).toBe(SDL2);
+});
+
+test("fragments on abstract types apply to their members; open entities are reported once", async () => {
+  const r = (await sg().execute(staff(), "{ users { ... on Node { id secret } } }")) as { data: { users: { id: string }[] } };
+  expect(r.data.users[0]?.id).toBe("1");
+  const f = (await sg().execute(staff(), "query { users { ...N } } fragment N on Node { id }")) as { data: { users: { id: string }[] } };
+  expect(f.data.users[1]?.id).toBe("2");
+  const open = sg();
+  await open.execute(anon(), "{ users { id } }");
+  expect(open.warnedOpenEntities).toBe(true);
+  for (const guarded of [sg().authorize("User", "authenticated"), sg().authorize("Query._entities", "authenticated"), sg().requireCaller()]) {
+    await guarded.execute(anon(), "{ users { id } }");
+    expect(guarded.warnedOpenEntities).toBe(false);
+  }
+});

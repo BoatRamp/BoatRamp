@@ -19,7 +19,7 @@ const greeter = () =>
       if (req.name === "http") throw new HttpError(404, "gone");
       return { greeting: `hello, ${req.name || "world"}!` };
     },
-  });
+  }, { authorize: "public" });
 
 const post = (path: string, ct: string, body: Uint8Array | string, headers: Record<string, string> = {}) =>
   dispatch(new Request(`http://x${path}`, { method: "POST", headers: { "content-type": ct, ...headers }, body: body as BodyInit }));
@@ -69,7 +69,7 @@ test("server stream: messages then the status frame; streaming is always envelop
         await out.send({ seq: BigInt(i), note: `t${i}` });
       }
     },
-  });
+  }, { authorize: "public" });
   const sub = (n: number) => frame.encodeEnvelope(0, toBinary(SubscribeRequestSchema, create(SubscribeRequestSchema, { count: n })));
   let r = await post("/connect.ticker.v1.Ticker/Subscribe", "application/connect+proto", sub(2));
   let frames = frame.decodeFrames(new Uint8Array(await r.arrayBuffer()));
@@ -84,7 +84,10 @@ test("server stream: messages then the status frame; streaming is always envelop
 });
 
 test("a service missing a method is refused at declaration", () => {
-  expect(() => connect.service(Greeter, {} as never)).toThrow("no implementation of sayHello");
+  expect(() => connect.service(Greeter, {} as never, { authorize: "public" })).toThrow("no implementation of sayHello");
+  // A service is never public by omission.
+  expect(() => connect.service(Greeter, { sayHello: () => ({}) }, undefined as never)).toThrow("`authorize` is required");
+  expect(() => connect.service(Greeter, { sayHello: () => ({}) }, {} as never)).toThrow("`authorize` is required");
 });
 
 test("the descriptor copies these tests use are the generated ones (rerun `just codegen` + recopy)", async () => {
@@ -118,7 +121,7 @@ test("server stream: a client that cancels stops the sender", async () => {
         thrown = e;
       }
     },
-  });
+  }, { authorize: "public" });
   const sub = frame.encodeEnvelope(0, toBinary(SubscribeRequestSchema, create(SubscribeRequestSchema, { count: 1 })));
   const r = await post("/connect.ticker.v1.Ticker/Subscribe", "application/connect+proto", sub);
   const reader = (r.body as ReadableStream<Uint8Array>).getReader();

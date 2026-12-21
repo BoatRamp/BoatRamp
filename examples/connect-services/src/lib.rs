@@ -6,6 +6,28 @@
 //!
 //! Do not hand-edit `src/generated/`: change the `.proto` under `proto/` and rerun `just codegen`.
 
+//! `authorize` is required — a service is never public by omission:
+//!
+//! ```
+//! use boatramp_connect_services::connect::greeter::v1::{Greeter, SayHelloRequest, SayHelloResponse};
+//! struct S;
+//! impl Greeter for S {
+//!     fn say_hello(&self, _: &boatramp_sdk::Ctx, _: SayHelloRequest)
+//!         -> Result<SayHelloResponse, boatramp_sdk::connect::Status> { Ok(SayHelloResponse::default()) }
+//! }
+//! boatramp_connect_services::serve_connect_greeter_v1_greeter!(S, authorize = "public");
+//! ```
+//!
+//! ```compile_fail
+//! use boatramp_connect_services::connect::greeter::v1::{Greeter, SayHelloRequest, SayHelloResponse};
+//! struct S;
+//! impl Greeter for S {
+//!     fn say_hello(&self, _: &boatramp_sdk::Ctx, _: SayHelloRequest)
+//!         -> Result<SayHelloResponse, boatramp_sdk::connect::Status> { Ok(SayHelloResponse::default()) }
+//! }
+//! boatramp_connect_services::serve_connect_greeter_v1_greeter!(S); // error: `authorize` is required
+//! ```
+
 #![allow(clippy::all)]
 
 /// `connect.*` packages.

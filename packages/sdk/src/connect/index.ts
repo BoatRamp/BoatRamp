@@ -7,7 +7,7 @@
 //
 //   connect.service(Greeter, {
 //     sayHello: (_ctx, req) => ({ greeting: `hello, ${req.name || "world"}!` }),
-//   });
+//   }, { authorize: "public" });   // authorize is required: never public by omission
 //
 // `service` declares one handler per RPC on its Connect route `POST /<package>.<Service>/<Method>`
 // (a server-streaming RPC as a `stream: true` route — configure the host route `streaming = true`),
@@ -309,8 +309,11 @@ export type ServiceImpl<S extends DescService> = {
 export interface ServiceOptions {
   /** `"required"`: no host-verified caller ⇒ `401` before the RPC runs. */
   caller?: "required" | "optional";
-  /** An authorization criterion every RPC of the service is checked against first. */
-  authorize?: string;
+  /**
+   * REQUIRED: the criterion every RPC of the service is checked against first — `"public"` for an
+   * open service. A service is never public by omission.
+   */
+  authorize: string;
 }
 
 /**
@@ -318,7 +321,12 @@ export interface ServiceOptions {
  * (`POST /<typeName>/<Method>`). Client- and bidi-streaming methods are refused (not served over
  * this transport). Call it at module top level, like `handler(...)`.
  */
-export function service<S extends DescService>(svc: S, impl: ServiceImpl<S>, opts: ServiceOptions = {}): HandlerDef[] {
+export function service<S extends DescService>(svc: S, impl: ServiceImpl<S>, opts: ServiceOptions): HandlerDef[] {
+  if (typeof opts?.authorize !== "string" || opts.authorize.trim() === "") {
+    throw new Error(
+      `connect.service(${svc.typeName}, impl, { authorize }): \`authorize\` is required ("public" for an open service)`,
+    );
+  }
   const defs: HandlerDef[] = [];
   for (const m of svc.methods as readonly DescMethod[]) {
     const fn = (impl as Record<string, unknown>)[m.localName];

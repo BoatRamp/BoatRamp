@@ -564,7 +564,7 @@ impl Greeter for Hello {
         Ok(SayHelloResponse { greeting: format!("hello, {}!", req.name) })
     }
 }
-boatramp_connect_services::serve_connect_greeter_v1_greeter!(Hello);
+boatramp_connect_services::serve_connect_greeter_v1_greeter!(Hello, authorize = "public");
 ```
 
 ```ts
@@ -573,15 +573,17 @@ import { Greeter } from "./gen/connect/greeter/v1/greeter_pb.js";
 
 connect.service(Greeter, {
   sayHello: (_ctx, req) => ({ greeting: `hello, ${req.name}!` }),
-});
+}, { authorize: "public" });
 ```
 
 A server-streaming method gets a sender (`out.send(&msg)?` in Rust, which blocks until the bytes
 are flushed; `await out.send(msg)` in TypeScript, which resolves when the client is ready for more)
 and is declared as a `stream` route — configure the host route `streaming = true`. A request
-carries exactly one message (client and bidirectional streaming are not served). Route arguments
-apply to every RPC: `serve_…!(impl, caller = required, authorize = "role(staff)")` in Rust,
-`connect.service(svc, impl, { caller: "required", authorize: "role(staff)" })` in TypeScript. A method returns (or throws) a
+carries exactly one message (client and bidirectional streaming are not served). **`authorize` is
+required** and applies to every RPC — `"public"` for an open service, so a service is never public
+by omission: `serve_…!(impl, authorize = "role(staff)", caller = required)` in Rust (a missing
+`authorize` is a compile error), `connect.service(svc, impl, { authorize: "role(staff)", caller:
+"required" })` in TypeScript (it throws at registration). A method returns (or throws) a
 `Status`: its code and message reach the client as written. Any other error becomes `internal`
 with no detail (it is logged), compressed requests are refused (`unimplemented`), and responses are
 never compressed. Without codegen, call `connect::unary` / `connect::server_stream` (TS:
@@ -629,11 +631,21 @@ have a selection, a scalar field returns a scalar, and keys your resolver return
 not declare never reach the client. An interface or union value picks its concrete type with
 `__typename`, which must name one of its possible types. In TypeScript a resolver may be `async`.
 
+**Who can reach it.** A subgraph's route is an ordinary handler route: besides the gateway, anyone
+who can reach the site (or `invoke` the function) can POST a query to it directly, and a field with
+no rule is public. Guard what is not public: `authorize(..)` rules, or `require_caller()` /
+`requireCaller()` to require a host-verified caller for everything except `_service` (the host
+introspects the SDL anonymously to register the subgraph, so `_service` is governed only by an
+explicit `Query._service` rule — which also stops auto-registration). A subgraph that lets anyone
+resolve an entity type through `_entities` logs a warning once.
+
 **Authorization:** `authorize(target, criterion)` is decided by your component's Policy against the
 caller the host verified — declare `verify_caller` on the subgraph's function (the gateway forwards
 the caller's bearer on every fetch). The target is a field (`"User.email"`, `"Query.users"`,
-`"Query._entities"`) or a whole type (`"User"`: every `User` object, and its entity resolver); an
-interface's rules apply to its implementations. A denied field or object is `null` with an
+`"Query._entities"`) or a whole type (`"User"`: every `User` object and its entity resolver;
+`"Query"` / `"Mutation"`: every root field of that operation type, `_entities` included); an
+interface's rules apply to its implementations, and a fragment on an interface or union applies to
+its members. A denied field or object is `null` with an
 `UNAUTHENTICATED` or `FORBIDDEN` error at its path, and its resolver never runs. A target the SDL
 does not declare (a typo) makes every request fail rather than leaving the data unprotected.
 

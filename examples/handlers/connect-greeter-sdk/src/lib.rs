@@ -23,5 +23,6 @@ impl Greeter for Hello {
     }
 }
 
-// Route arguments apply to every RPC, exactly as on `#[handler]` (`caller = required`, …).
+// `authorize` is required (a service is never public by omission); further route arguments apply to
+// every RPC, as on `#[handler]` (`caller = required`, …).
 boatramp_connect_services::serve_connect_greeter_v1_greeter!(Hello, authorize = "public");

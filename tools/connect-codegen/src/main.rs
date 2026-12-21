@@ -239,11 +239,12 @@ impl ServiceGenerator for SdkServiceGenerator {
         buf.push_str(&format!(
             "\n/// Serve `{fq_name}` with `$service` (an expression implementing [`{trait_name}`]): declares\n\
              /// one boatramp-SDK handler per RPC on its Connect route. Invoke it once, at module level of\n\
-             /// the component crate. Optional route arguments apply to every RPC, exactly as on\n\
-             /// `#[handler]`: `{macro_name}!(impl, caller = required, authorize = \"role(staff)\")`.\n\
+             /// the component crate. `authorize` is REQUIRED (`\"public\"` for an open service: a\n\
+             /// service is never public by omission) and applies to every RPC; other route arguments\n\
+             /// follow it, as on `#[handler]`: `{macro_name}!(impl, authorize = \"role(staff)\", caller = required)`.\n\
              #[macro_export]\n\
              macro_rules! {macro_name} {{\n\
-             \x20   ($service:expr $(, $key:ident = $value:tt)* $(,)?) => {{\n\
+             \x20   ($service:expr, authorize = $authorize:literal $(, $key:ident = $value:tt)* $(,)?) => {{\n\
              \x20       const _: () = {{\n"
         ));
         for m in &service.methods {
@@ -256,7 +257,7 @@ impl ServiceGenerator for SdkServiceGenerator {
             let name = &m.name;
             if m.server_streaming {
                 buf.push_str(&format!(
-                    "            #[::boatramp_sdk::handler(route = \"{route}\", stream $(, $key = $value)*)]\n\
+                    "            #[::boatramp_sdk::handler(route = \"{route}\", stream, authorize = $authorize $(, $key = $value)*)]\n\
                      \x20           fn {handler}(\n\
                      \x20               ctx: ::boatramp_sdk::Ctx,\n\
                      \x20               req: ::boatramp_sdk::Request,\n\
@@ -269,7 +270,7 @@ impl ServiceGenerator for SdkServiceGenerator {
                 ));
             } else {
                 buf.push_str(&format!(
-                    "            #[::boatramp_sdk::handler(route = \"{route}\" $(, $key = $value)*)]\n\
+                    "            #[::boatramp_sdk::handler(route = \"{route}\", authorize = $authorize $(, $key = $value)*)]\n\
                      \x20           fn {handler}(ctx: ::boatramp_sdk::Ctx, req: ::boatramp_sdk::Request) -> ::boatramp_sdk::Response {{\n\
                      \x20               ::boatramp_sdk::connect::unary(&ctx, &req, |ctx, request| {{\n\
                      \x20                   $crate::{module}::{trait_name}::{name}(&$service, ctx, request)\n\
@@ -278,11 +279,14 @@ impl ServiceGenerator for SdkServiceGenerator {
                 ));
             }
         }
-        buf.push_str(
-            "        };\n\
-             \x20   };\n\
-             }\n",
-        );
+        buf.push_str(&format!(
+            "        }};\n\
+             \x20   }};\n\
+             \x20   ($($rest:tt)*) => {{\n\
+             \x20       ::core::compile_error!(\"{macro_name}!(impl, authorize = \\\"…\\\", …): `authorize` is required (\\\"public\\\" for an open service)\");\n\
+             \x20   }};\n\
+             }}\n"
+        ));
 
     }
 }

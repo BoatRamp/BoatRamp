@@ -265,6 +265,9 @@ jobs:
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
           done
           ( cd examples/handlers/orders && cargo test --locked )
+          # The generated Connect services: `authorize` is required by the serve macros (doc tests,
+          # one of them `compile_fail`).
+          ( cd examples/connect-services && cargo test --locked --doc )
       - name: Package contents + isolated packaged build (D2)
         run: |
           set -o pipefail

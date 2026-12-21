@@ -30,19 +30,23 @@ pub trait Greeter {
 
 /// Serve `connect.greeter.v1.Greeter` with `$service` (an expression implementing [`Greeter`]): declares
 /// one boatramp-SDK handler per RPC on its Connect route. Invoke it once, at module level of
-/// the component crate. Optional route arguments apply to every RPC, exactly as on
-/// `#[handler]`: `serve_connect_greeter_v1_greeter!(impl, caller = required, authorize = "role(staff)")`.
+/// the component crate. `authorize` is REQUIRED (`"public"` for an open service: a
+/// service is never public by omission) and applies to every RPC; other route arguments
+/// follow it, as on `#[handler]`: `serve_connect_greeter_v1_greeter!(impl, authorize = "role(staff)", caller = required)`.
 #[macro_export]
 macro_rules! serve_connect_greeter_v1_greeter {
-    ($service:expr $(, $key:ident = $value:tt)* $(,)?) => {
+    ($service:expr, authorize = $authorize:literal $(, $key:ident = $value:tt)* $(,)?) => {
         const _: () = {
-            #[::boatramp_sdk::handler(route = "POST /connect.greeter.v1.Greeter/SayHello" $(, $key = $value)*)]
+            #[::boatramp_sdk::handler(route = "POST /connect.greeter.v1.Greeter/SayHello", authorize = $authorize $(, $key = $value)*)]
             fn connect_greeter_v1_greeter_say_hello(ctx: ::boatramp_sdk::Ctx, req: ::boatramp_sdk::Request) -> ::boatramp_sdk::Response {
                 ::boatramp_sdk::connect::unary(&ctx, &req, |ctx, request| {
                     $crate::connect::greeter::v1::Greeter::say_hello(&$service, ctx, request)
                 })
             }
         };
+    };
+    ($($rest:tt)*) => {
+        ::core::compile_error!("serve_connect_greeter_v1_greeter!(impl, authorize = \"…\", …): `authorize` is required (\"public\" for an open service)");
     };
 }
 

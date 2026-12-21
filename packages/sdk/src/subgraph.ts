@@ -217,6 +217,8 @@ export class Subgraph {
   readonly #fields = new Map<string, FieldFn>();
   /** `Type.field` field rules, `Type` type rules. */
   readonly #authorize = new Map<string, string>();
+  #requireCaller = false;
+  #warned = false;
 
   /** A subgraph with this SDL (`_service { sdl }` returns it verbatim). */
   constructor(sdl: string) {
@@ -250,6 +252,42 @@ export class Subgraph {
   field(typeName: string, field: string, fn: FieldFn): this {
     this.#fields.set(`${typeName}.${field}`, fn);
     return this;
+  }
+
+  /**
+   * Require a host-verified caller for every field — root fields, `_entities` and every nested
+   * field — except `_service` (the host introspects the SDL anonymously to register the subgraph).
+   * Use it when the subgraph has no anonymous data: its route is also reachable without the gateway.
+   */
+  requireCaller(): this {
+    this.#requireCaller = true;
+    return this;
+  }
+
+  /** @internal Whether the open-entity warning was logged (tests). */
+  get warnedOpenEntities(): boolean {
+    return this.#warned;
+  }
+
+  #warnOpenEntities(schema: Schema): void {
+    if (this.#warned || this.#requireCaller) return;
+    const ruled = (k: string) => this.#authorize.has(k);
+    if (ruled(schema.query) || ruled(`${schema.query}._entities`)) return;
+    const open = [...this.#entities.keys()].filter((t) => {
+      const d = schema.types.get(t);
+      const ifaces = d?.kind === "object" ? [...d.implements] : [];
+      return !ruled(t) && !ifaces.some(ruled);
+    });
+    if (open.length > 0) {
+      this.#warned = true;
+      try {
+        console.warn(
+          `boatramp-sdk: subgraph: anyone who can reach this route can resolve ${open.join(", ")} through \`_entities\` (no \`authorize\` on the type, \`Query._entities\` or \`Query\`, and no \`requireCaller\`)`,
+        );
+      } catch {
+        // logging is best-effort
+      }
+    }
   }
 
   /** Require `criterion` for a field (`"User.email"`, `"Query._entities"`) or a type (`"User"`). */
@@ -316,6 +354,7 @@ export class Subgraph {
       logError(`subgraph misconfigured: ${bad.join("; ")}`);
       return only("the subgraph is misconfigured");
     }
+    this.#warnOpenEntities(schema);
     if (textNesting(query) > MAX_TEXT_NESTING) return only("the query is nested too deeply");
     let doc: DocumentNode;
     try {
@@ -340,7 +379,14 @@ export class Subgraph {
     const kind = op.operation;
     const rootType = kind === "query" ? schema.query : schema.mutation;
     const x = new Exec(
-      { sdl: this.#sdl, roots: this.#roots, entities: this.#entities, fields: this.#fields, authorize: this.#authorize },
+      {
+        sdl: this.#sdl,
+        roots: this.#roots,
+        entities: this.#entities,
+        fields: this.#fields,
+        authorize: this.#authorize,
+        requireCaller: this.#requireCaller,
+      },
       schema,
       ctx,
       doc,
@@ -375,20 +421,25 @@ interface Parts {
   entities: ReadonlyMap<string, EntityFn>;
   fields: ReadonlyMap<string, FieldFn>;
   authorize: ReadonlyMap<string, string>;
+  requireCaller: boolean;
 }
 
 class Exec {
   readonly errors: Record<string, unknown>[] = [];
   fieldsSeen = 0;
   tooLarge = false;
+  /** The document's fragments, indexed once. */
+  readonly #fragments = new Map<string, FragmentDefinitionNode>();
 
   constructor(
     private readonly sg: Parts,
     private readonly schema: Schema,
     private readonly ctx: Ctx,
-    private readonly doc: DocumentNode,
+    doc: DocumentNode,
     private readonly variables: Record<string, unknown>,
-  ) {}
+  ) {
+    for (const d of doc.definitions) if (d.kind === Kind.FRAGMENT_DEFINITION) this.#fragments.set(d.name.value, d);
+  }
 
   error(message: string, path: Path, code?: string): void {
     this.errors.push(code ? { message, path: [...path], extensions: { code } } : { message, path: [...path] });
@@ -420,15 +471,38 @@ class Exec {
     return false;
   }
 
-  /** The denial code for `typeName.field` (`field` undefined = the type rule), interfaces included. */
-  denied(typeName: string, field?: string): string | undefined {
+  #code(): string {
+    return this.ctx.caller === undefined ? "UNAUTHENTICATED" : "FORBIDDEN";
+  }
+
+  /**
+   * THE authorization check — every resolution path calls it: `requireCaller`, the type rule of
+   * `typeName` and of its interfaces, and — for a field — the field rule on the type and its
+   * interfaces. A string denies (the error code).
+   */
+  check(typeName: string, field?: string): string | undefined {
+    if (this.sg.requireCaller && this.ctx.caller === undefined) return this.#code();
     const d = this.schema.types.get(typeName);
     const owners = [typeName, ...(d?.kind === "object" ? [...d.implements] : [])];
     for (const owner of owners) {
-      const c = this.sg.authorize.get(field === undefined ? owner : `${owner}.${field}`);
-      if (c !== undefined && !this.ctx.can(c)) return this.ctx.caller === undefined ? "UNAUTHENTICATED" : "FORBIDDEN";
+      const keys = field === undefined ? [owner] : [owner, `${owner}.${field}`];
+      for (const k of keys) {
+        const c = this.sg.authorize.get(k);
+        if (c !== undefined && !this.ctx.can(c)) return this.#code();
+      }
     }
     return undefined;
+  }
+
+  /** `_service`: only an explicit `Query._service` rule (the host introspects anonymously). */
+  checkService(rootType: string): string | undefined {
+    const c = this.sg.authorize.get(`${rootType}._service`);
+    return c !== undefined && !this.ctx.can(c) ? this.#code() : undefined;
+  }
+
+  /** Whether a fragment on `condition` applies to an object of `typeName`. */
+  applies(condition: string, typeName: string): boolean {
+    return condition === typeName || isPossible(this.schema, condition, typeName);
   }
 
   /** Why `field`'s selection does not fit its declared type (checked before anything resolves). */
@@ -456,14 +530,12 @@ class Exec {
         }
         out.push(sel);
       } else if (sel.kind === Kind.INLINE_FRAGMENT) {
-        if (!sel.typeCondition || sel.typeCondition.name.value === typeName) {
+        if (!sel.typeCondition || this.applies(sel.typeCondition.name.value, typeName)) {
           this.collect(typeName, sel.selectionSet, out, depth + 1);
         }
       } else {
-        const def = this.doc.definitions.find(
-          (d): d is FragmentDefinitionNode => d.kind === Kind.FRAGMENT_DEFINITION && d.name.value === sel.name.value,
-        );
-        if (def && def.typeCondition.name.value === typeName) this.collect(typeName, def.selectionSet, out, depth + 1);
+        const def = this.#fragments.get(sel.name.value);
+        if (def && this.applies(def.typeCondition.name.value, typeName)) this.collect(typeName, def.selectionSet, out, depth + 1);
       }
     }
   }
@@ -480,7 +552,7 @@ class Exec {
       let v: unknown;
       if (name === "__typename") v = rootType;
       else if ((name === "_service" || name === "_entities") && kind === "query") {
-        const code = this.denied(rootType, name);
+        const code = name === "_service" ? this.checkService(rootType) : this.check(rootType, name);
         if (code) {
           this.error("not authorized", path, code);
           v = null;
@@ -521,7 +593,7 @@ class Exec {
       this.error(shape, path);
       return this.complete(null, ty, field, path, true);
     }
-    const code = this.denied(rootType, name);
+    const code = this.check(rootType, name);
     if (code) {
       this.error("not authorized", path, code);
       return this.complete(null, ty, field, path, true);
@@ -560,7 +632,7 @@ class Exec {
         out.push(null);
         continue;
       }
-      const code = this.denied(typeName);
+      const code = this.check(typeName);
       if (code) {
         this.error("not authorized", p, code);
         out.push(null);
@@ -647,7 +719,7 @@ class Exec {
       this.error("the query is nested too deeply", path);
       return BUBBLE;
     }
-    const code = this.denied(typeName);
+    const code = this.check(typeName);
     if (code) {
       this.error("not authorized", path, code);
       return BUBBLE;
@@ -673,7 +745,7 @@ class Exec {
       }
       let v: unknown;
       const shape = this.shapeError(ty, field);
-      const denied = shape ? undefined : this.denied(typeName, name);
+      const denied = shape ? undefined : this.check(typeName, name);
       if (shape) {
         this.error(shape, p);
         v = await this.complete(null, ty, field, p, true);
