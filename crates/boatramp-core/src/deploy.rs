@@ -1246,24 +1246,35 @@ impl DeployStore {
         project: ProjectRef<'_>,
         site: &str,
     ) -> Result<Option<SiteConfig>, DeployError> {
+        let Some(mut cfg) = self.get_site_config_body(project, site).await? else {
+            return Ok(None);
+        };
+        // Overlay the authoritative context store (v0.4.23): contexts live outside the blob,
+        // so a fresh read reflects the store, and this is the round-trip seam (a guest that
+        // writes contexts via `site-config-put` reads them back here). A pre-v0.4.23 blob
+        // with no store yet keeps its own embedded contexts (migrated to the store on the
+        // next write). Only the non-cached read overlays — `get_site_config_cached` is the
+        // hot path, keyed by blob hash, and no consumer reads `.domains.contexts` off it.
+        // An undecodable store is an error (never an empty overlay): see `get_site_contexts`.
+        if let Some(ctx) = self.get_site_contexts(project, site).await? {
+            cfg.domains.contexts = ctx;
+        }
+        Ok(Some(cfg))
+    }
+
+    /// The site's stored config body WITHOUT the context-store overlay (the GC's pass 1, which
+    /// judges a corrupt context store separately and keeps that site's records).
+    async fn get_site_config_body(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<Option<SiteConfig>, DeployError> {
         let Some(hash) = self.kv.get(&keys::site_pointer(project, site)).await? else {
             return Ok(None);
         };
         let hash = String::from_utf8_lossy(&hash).into_owned();
         match self.kv.get(&keys::site_config_blob(&hash)).await? {
-            Some(bytes) => {
-                let mut cfg = SiteConfig::from_json(&bytes)?;
-                // Overlay the authoritative context store (v0.4.23): contexts live outside the blob,
-                // so a fresh read reflects the store, and this is the round-trip seam (a guest that
-                // writes contexts via `site-config-put` reads them back here). A pre-v0.4.23 blob
-                // with no store yet keeps its own embedded contexts (migrated to the store on the
-                // next write). Only the non-cached read overlays — `get_site_config_cached` is the
-                // hot path, keyed by blob hash, and no consumer reads `.domains.contexts` off it.
-                if let Some(ctx) = self.get_site_contexts(project, site).await? {
-                    cfg.domains.contexts = ctx;
-                }
-                Ok(Some(cfg))
-            }
+            Some(bytes) => Ok(Some(SiteConfig::from_json(&bytes)?)),
             // A dangling pointer (body GC'd out from under it) reads as unset.
             None => Ok(None),
         }
@@ -1277,7 +1288,12 @@ impl DeployStore {
         site: &str,
     ) -> Result<Option<BTreeMap<String, String>>, DeployError> {
         match self.kv.get(&keys::site_contexts(project, site)).await? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
+            // A present-but-undecodable map is an ERROR, never an empty map: the per-host tenant
+            // contexts feed the `domain` tenant source (an authz decision), so every consumer must
+            // fail closed rather than see the bindings silently vanish.
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| DeployError::Serde(format!("site {site:?} tenant contexts: {e}"))),
             None => Ok(None),
         }
     }
@@ -1341,18 +1357,23 @@ impl DeployStore {
     /// `[compute.policy]` at placement (v0.67.0). `None` ⇒ the project declared none (the
     /// back-compat shape; placement uses the node bound alone). Stored as a small JSON
     /// singleton at `project/<proj>/config/backend_policy`, exactly like
-    /// [`get_project_tenancy`](Self::get_project_tenancy). A record that fails to
-    /// deserialize degrades to `None` (never fatal to a placement pass).
+    /// [`get_project_tenancy`](Self::get_project_tenancy). A record that fails to deserialize
+    /// (e.g. written by a newer version) is an ERROR, never `None`: the policy NARROWS the node
+    /// bound (forbidden backends, the priority ceiling), so reading it as absent would widen what
+    /// the project may use. Every caller already fails safe on `Err` (placement held, preemption
+    /// skipped, the ceiling falls back to the node default).
     pub async fn get_project_backend_policy(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Option<crate::compute::ProjectBackendPolicy>, DeployError> {
-        match self
-            .kv
-            .get(&keys::project_config(project, "backend_policy"))
-            .await?
-        {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        let key = keys::project_config(project, "backend_policy");
+        match self.kv.get(&key).await? {
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("project {project:?} backend policy"),
+                    keys: vec![key],
+                }
+            }),
             None => Ok(None),
         }
     }
@@ -1517,20 +1538,30 @@ impl DeployStore {
     }
 
     /// List a project's declared managed databases (for `boatramp db ls`). Each is the
-    /// stored typed [`ApplyDatabase`](crate::compute::ApplyDatabase). A record that
-    /// fails to deserialize is skipped (forward-compat), never fatal to the listing.
+    /// stored typed [`ApplyDatabase`](crate::compute::ApplyDatabase). A record that fails to
+    /// deserialize (e.g. written by a newer version) is an ERROR naming its key, never skipped:
+    /// the list feeds the declaration quota, the drain-dependents decision and the project-delete
+    /// deprovision, each of which would decide wrongly on a partial set.
     pub async fn list_project_databases(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::compute::ApplyDatabase>, DeployError> {
         let prefix = keys::project_database_prefix(project);
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for key in self.kv.list_prefix(&prefix).await? {
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(db) = serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes)
-            {
-                out.push(db);
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes) {
+                    Ok(db) => out.push(db),
+                    Err(_) => undecodable.push(key),
+                }
             }
+        }
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} managed databases"),
+                keys: undecodable,
+            });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
@@ -2117,19 +2148,59 @@ impl DeployStore {
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::function::Function>, DeployError> {
+        let (out, undecodable) = self.list_stored_functions_lossy(project).await?;
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} functions"),
+                keys: undecodable,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every stored function record of `project`, as `(decoded, undecodable_keys)`. A record this
+    /// build cannot decode (e.g. written by a newer version) is NEVER silently dropped: it is
+    /// returned by key, for a caller that can safely continue with the others (the scheduler keeps
+    /// running the decodable functions and logs the rest). A caller making an authorization or
+    /// deletion decision uses [`list_stored_functions`](Self::list_stored_functions), which errors.
+    pub async fn list_stored_functions_lossy(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<(Vec<crate::function::Function>, Vec<String>), DeployError> {
         let prefix = crate::function::keys::functions_prefix(project.as_str());
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for key in self.kv.list_prefix(&prefix).await? {
             if key[prefix.len()..].contains('/') {
                 continue;
             }
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(f) = serde_json::from_slice(&bytes)
-            {
-                out.push(f);
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice(&bytes) {
+                    Ok(f) => out.push(f),
+                    Err(_) => undecodable.push(key),
+                }
             }
         }
-        Ok(out)
+        Ok((out, undecodable))
+    }
+
+    /// The names of every stored function of `project`, read from the KEYS (so a record this build
+    /// cannot decode is still named — the project-delete cascade must remove it too).
+    async fn stored_function_names(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Vec<String>, DeployError> {
+        let prefix = crate::function::keys::functions_prefix(project.as_str());
+        Ok(self
+            .kv
+            .list_prefix(&prefix)
+            .await?
+            .into_iter()
+            .filter_map(|key| {
+                let rest = &key[prefix.len()..];
+                (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_string())
+            })
+            .collect())
     }
 
     /// Delete a stored function. Returns whether it existed. The component blobs
@@ -3457,11 +3528,19 @@ impl DeployStore {
     /// whether a matching token was found. The marker makes every node deny the
     /// token (and its attenuations) on the next request.
     pub async fn revoke_token(&self, id_or_prefix: &str) -> Result<bool, DeployError> {
+        // The revocation id is read from the KEY (`authz/tokens/<id>`), not the decoded record, so a
+        // token whose metadata this build cannot decode can still be revoked (it used to be skipped,
+        // reporting "no such token").
         let ids: Vec<String> = self
-            .list_token_meta()
+            .kv
+            .list_prefix(crate::authz::TOKEN_META_PREFIX)
             .await?
             .into_iter()
-            .map(|m| m.revocation_id)
+            .filter_map(|key| {
+                key.strip_prefix(crate::authz::TOKEN_META_PREFIX)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
             .collect();
         let matches: Vec<&String> = ids
             .iter()
@@ -3787,12 +3866,22 @@ impl DeployStore {
     ) -> Result<Vec<crate::compute::ComputeWorkload>, DeployError> {
         let prefix = crate::compute::workloads_prefix(project.as_str());
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for key in self.kv.list_prefix(&prefix).await? {
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(w) = serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes)
-            {
-                out.push(w);
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes) {
+                    Ok(w) => out.push(w),
+                    Err(_) => undecodable.push(key),
+                }
             }
+        }
+        // Never a partial desired-state set: the reconcilers stop replicas / reap volumes of
+        // workloads absent from it, and the project-delete cascade tears down what it lists.
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} compute workloads"),
+                keys: undecodable,
+            });
         }
         Ok(out)
     }
@@ -4220,12 +4309,8 @@ impl DeployStore {
         }
         let sites: Vec<String> = site_set.into_iter().collect();
 
-        let functions: Vec<String> = self
-            .list_stored_functions(pref)
-            .await?
-            .into_iter()
-            .map(|f| f.name)
-            .collect();
+        // By KEY, not by decoded record: an undecodable function must be torn down too.
+        let functions: Vec<String> = self.stored_function_names(pref).await?;
 
         // Compute workloads + the volumes their active spec mounts (captured now,
         // before the workload — and thus its spec pointer — is deleted).
@@ -4511,14 +4596,19 @@ impl DeployStore {
             {
                 // A resolvable config (body present) makes the site live; a dangling pointer
                 // (`get_site_config` → `None`) leaves it dead and the pointer itself prunable.
-                if let Some(cfg) = self.get_site_config(pref, site).await? {
-                    config_sites.insert(site.to_string(), cfg);
-                    // Fail-closed guard: a present-but-corrupt contexts store ⇒ uncertain answered set.
-                    if let Some(bytes) = self.kv.get(&keys::site_contexts(pref, site)).await?
-                        && serde_json::from_slice::<BTreeMap<String, String>>(&bytes).is_err()
-                    {
-                        contexts_uncertain.insert(site.to_string());
+                if let Some(mut cfg) = self.get_site_config_body(pref, site).await? {
+                    // Fail-closed guard: a present-but-corrupt contexts store ⇒ uncertain answered
+                    // set (the site's records are all kept); otherwise overlay it as the serve path
+                    // does.
+                    match self.get_site_contexts(pref, site).await {
+                        Ok(Some(ctx)) => cfg.domains.contexts = ctx,
+                        Ok(None) => {}
+                        Err(DeployError::Serde(_)) => {
+                            contexts_uncertain.insert(site.to_string());
+                        }
+                        Err(e) => return Err(e),
                     }
+                    config_sites.insert(site.to_string(), cfg);
                 }
             }
         }
@@ -4861,14 +4951,25 @@ impl DeployStore {
     /// project's live set — a body is collectable only if *no* project references
     /// it. This fans out over [`discover_projects`](Self::discover_projects) and
     /// scans each project's `history/`, `current/`, and `alias/` families.
-    async fn live_deployment_ids(&self, opts: &GcOptions) -> Result<BTreeSet<String>, DeployError> {
+    async fn live_deployment_ids(
+        &self,
+        opts: &GcOptions,
+        undecodable: &mut Vec<String>,
+    ) -> Result<BTreeSet<String>, DeployError> {
         let mut ids = BTreeSet::new();
         let now = now_unix();
         for project in self.discover_projects().await? {
             let pref = ProjectRef::new(&project);
             for key in self.kv.list_prefix(&keys::history_prefix(pref)).await? {
-                if let Some(bytes) = self.kv.get(&key).await?
-                    && let Ok(history) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes)
+                let Some(bytes) = self.kv.get(&key).await? else {
+                    continue;
+                };
+                // An undecodable history would leave its deployments unreferenced (deleted by a
+                // prune): record it, never skip it.
+                let Ok(history) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes) else {
+                    undecodable.push(key);
+                    continue;
+                };
                 {
                     for (idx, entry) in history.iter().enumerate() {
                         let within_count = opts.keep_last.is_none_or(|n| idx < n);
@@ -4947,7 +5048,13 @@ impl DeployStore {
         if prune && !self.storage.allows_prune() {
             return Err(DeployError::PruneUnsafeWithFallback);
         }
-        let live_ids = self.live_deployment_ids(&opts).await?;
+        // Every record that feeds the referenced set but cannot be decoded (a retained history, a
+        // live / in-grace manifest, a stored function — e.g. written by a newer version before a
+        // rollback). What it references is UNKNOWN, so a prune that skipped it would delete live
+        // blobs / components: the prune is refused (before anything is deleted), and a dry run
+        // lists them.
+        let mut undecodable: Vec<String> = Vec::new();
+        let live_ids = self.live_deployment_ids(&opts, &mut undecodable).await?;
         let now = now_unix();
 
         let manifest_keys = self.kv.list_prefix("manifests/").await?;
@@ -4958,10 +5065,11 @@ impl DeployStore {
             let id = key.strip_prefix("manifests/").unwrap_or(key);
             let protected = live_ids.contains(id) || self.within_grace(id, now, &opts).await?;
             if protected {
-                if let Some(bytes) = self.kv.get(key).await?
-                    && let Ok(manifest) = Manifest::from_bytes(&bytes)
-                {
-                    referenced.extend(manifest.blob_hashes());
+                if let Some(bytes) = self.kv.get(key).await? {
+                    match Manifest::from_bytes(&bytes) {
+                        Ok(manifest) => referenced.extend(manifest.blob_hashes()),
+                        Err(_) => undecodable.push(key.clone()),
+                    }
                 }
             } else {
                 orphan_manifests.push(key.clone());
@@ -4972,8 +5080,14 @@ impl DeployStore {
         // cleanup to this prune. Without adding them to `referenced`, the blob sweep below would delete
         // the component of a LIVE function (every function invoke then 404s — a production `identity`
         // incident shape). So reference every stored function's active + retained version components.
-        self.extend_live_function_components(&mut referenced)
+        self.extend_live_function_components(&mut referenced, &mut undecodable)
             .await?;
+        if prune && !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "prune refused (nothing deleted)".to_string(),
+                keys: undecodable,
+            });
+        }
 
         let blobs = self.storage.list("").await?;
         let blobs_total = blobs.len();
@@ -5036,6 +5150,7 @@ impl DeployStore {
             blobs_total,
             blobs_removed,
             bytes_reclaimed,
+            undecodable_records: undecodable,
         })
     }
 
@@ -5047,12 +5162,14 @@ impl DeployStore {
     async fn extend_live_function_components(
         &self,
         referenced: &mut std::collections::BTreeSet<String>,
+        undecodable: &mut Vec<String>,
     ) -> Result<(), DeployError> {
         for project in self.discover_projects().await? {
-            for f in self
-                .list_stored_functions(ProjectRef::new(&project))
-                .await?
-            {
+            let (functions, bad) = self
+                .list_stored_functions_lossy(ProjectRef::new(&project))
+                .await?;
+            undecodable.extend(bad);
+            for f in functions {
                 if !f.active.is_empty() {
                     referenced.insert(f.active.clone());
                 }
@@ -5073,20 +5190,31 @@ impl DeployStore {
         &self,
         opts: &GcOptions,
     ) -> Result<std::collections::BTreeSet<String>, DeployError> {
-        let live_ids = self.live_deployment_ids(opts).await?;
+        let mut undecodable = Vec::new();
+        let live_ids = self.live_deployment_ids(opts, &mut undecodable).await?;
         let now = now_unix();
         let mut referenced = std::collections::BTreeSet::new();
         for key in self.kv.list_prefix("manifests/").await? {
             let id = key.strip_prefix("manifests/").unwrap_or(&key);
             if (live_ids.contains(id) || self.within_grace(id, now, opts).await?)
                 && let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(manifest) = Manifest::from_bytes(&bytes)
             {
-                referenced.extend(manifest.blob_hashes());
+                match Manifest::from_bytes(&bytes) {
+                    Ok(manifest) => referenced.extend(manifest.blob_hashes()),
+                    Err(_) => undecodable.push(key.clone()),
+                }
             }
         }
-        self.extend_live_function_components(&mut referenced)
+        self.extend_live_function_components(&mut referenced, &mut undecodable)
             .await?;
+        // The referenced set is authoritative ("what must be PRESENT"): never answer it from a
+        // partial view.
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "referenced-blob set".to_string(),
+                keys: undecodable,
+            });
+        }
         Ok(referenced)
     }
 
@@ -5116,19 +5244,30 @@ impl DeployStore {
         &self,
         opts: &GcOptions,
     ) -> Result<std::collections::BTreeMap<String, u64>, DeployError> {
-        let live_ids = self.live_deployment_ids(opts).await?;
+        let mut undecodable = Vec::new();
+        let live_ids = self.live_deployment_ids(opts, &mut undecodable).await?;
         let now = now_unix();
         let mut sizes = std::collections::BTreeMap::new();
         for key in self.kv.list_prefix("manifests/").await? {
             let id = key.strip_prefix("manifests/").unwrap_or(&key);
             if (live_ids.contains(id) || self.within_grace(id, now, opts).await?)
                 && let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(manifest) = Manifest::from_bytes(&bytes)
             {
-                for (hash, size) in manifest.blob_sizes() {
-                    sizes.entry(hash).or_insert(size);
+                match Manifest::from_bytes(&bytes) {
+                    Ok(manifest) => {
+                        for (hash, size) in manifest.blob_sizes() {
+                            sizes.entry(hash).or_insert(size);
+                        }
+                    }
+                    Err(_) => undecodable.push(key.clone()),
                 }
             }
+        }
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "referenced-blob sizes".to_string(),
+                keys: undecodable,
+            });
         }
         Ok(sizes)
     }
@@ -8882,6 +9021,185 @@ mod tests {
         );
     }
 
+    /// Two-version safety: records written by a NEWER version (here: an extra tenancy key this build
+    /// refuses) are never silently skipped where skipping weakens a decision. A prune is REFUSED with
+    /// the keys named and NOTHING deleted (the undecodable function's component and the undecodable
+    /// live manifest's blobs used to be treated as garbage); a dry run lists them; the function
+    /// listing errors (the persona scan reads it fail-closed) while the lossy listing names them; the
+    /// project-delete cascade still names the function; a token whose metadata cannot be decoded can
+    /// still be revoked; workloads / databases / backend policy error instead of reading as absent.
+    #[tokio::test]
+    async fn undecodable_stored_records_are_never_silently_skipped() {
+        use crate::function::{Function, FunctionConfig, Lifecycle, Owner};
+        use crate::kv::MemoryKv;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(MemStorage::default()), kv.clone());
+        let newer_tenancy = serde_json::json!({
+            "mode": "scoped", "column": "tenant_id",
+            "sources": [{"kind": "token", "claim": "tid", "namespacex": "idp-b"}],
+            "read": "own", "write": "own"
+        });
+
+        // A live function, then its record rewritten by a "newer version".
+        let component = sha256_hex(b"fn.wasm");
+        store
+            .put_blob(&component, once_bytes(b"fn.wasm"))
+            .await
+            .unwrap();
+        let f = Function::new(
+            "svc",
+            Owner::Project("default".into()),
+            &component,
+            FunctionConfig::default(),
+            Lifecycle::Independent,
+            1,
+        );
+        store.put_function(ProjectRef::DEFAULT, &f).await.unwrap();
+        let fkey = crate::function::keys::meta("default", "svc");
+        let mut rec: serde_json::Value =
+            serde_json::from_slice(&kv.get(&fkey).await.unwrap().unwrap()).unwrap();
+        rec["config"]["tenancy"] = newer_tenancy.clone();
+        kv.put(&fkey, serde_json::to_vec(&rec).unwrap())
+            .await
+            .unwrap();
+
+        // A live (activated) site deployment, then its manifest rewritten likewise.
+        let page = sha256_hex(b"page");
+        store.put_blob(&page, once_bytes(b"page")).await.unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "index.html".to_string(),
+            FileEntry {
+                hash: page.clone(),
+                size: 4,
+                content_type: None,
+                variants: BTreeMap::new(),
+            },
+        );
+        let id = store
+            .put_manifest(&Manifest {
+                files,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .activate(ProjectRef::DEFAULT, "web", &id)
+            .await
+            .unwrap();
+        let mkey = keys::manifest(&id);
+        let mut man: serde_json::Value =
+            serde_json::from_slice(&kv.get(&mkey).await.unwrap().unwrap()).unwrap();
+        man["config"]["handlers"] = serde_json::json!([{
+            "route": "/api/*", "component": "app.wasm", "tenancy": newer_tenancy
+        }]);
+        kv.put(&mkey, serde_json::to_vec(&man).unwrap())
+            .await
+            .unwrap();
+
+        // Prune: refused, nothing deleted.
+        let err = store
+            .collect_garbage(true)
+            .await
+            .expect_err("prune refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DeployError::UndecodableRecords { .. }),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&fkey) && msg.contains(&mkey),
+            "names both keys: {msg}"
+        );
+        assert!(
+            store.has_blob(&component).await.unwrap(),
+            "function component kept"
+        );
+        assert!(store.has_blob(&page).await.unwrap(), "live site file kept");
+        assert!(kv.get(&mkey).await.unwrap().is_some(), "live manifest kept");
+        // Dry run: lists them.
+        let report = store.collect_garbage(false).await.unwrap();
+        assert!(
+            report.undecodable_records.contains(&fkey)
+                && report.undecodable_records.contains(&mkey),
+            "{:?}",
+            report.undecodable_records
+        );
+        // The authoritative referenced set errors too.
+        assert!(store.referenced_blobs(&GcOptions::default()).await.is_err());
+
+        // Function listing: strict errors, lossy names the key, cascade names the function.
+        assert!(matches!(
+            store.list_stored_functions(ProjectRef::DEFAULT).await,
+            Err(DeployError::UndecodableRecords { .. })
+        ));
+        let (ok, bad) = store
+            .list_stored_functions_lossy(ProjectRef::DEFAULT)
+            .await
+            .unwrap();
+        assert!(ok.is_empty() && bad == vec![fkey.clone()]);
+        assert_eq!(
+            store
+                .stored_function_names(ProjectRef::DEFAULT)
+                .await
+                .unwrap(),
+            vec!["svc".to_string()]
+        );
+
+        // A token whose metadata this build cannot decode is still revocable.
+        kv.put(
+            &crate::authz::token_meta_key("rev-abc123"),
+            b"{\"from\":\"the future\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(store.revoke_token("rev-abc").await.unwrap());
+        assert!(
+            kv.get(&crate::authz::revoked_key("rev-abc123"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Desired-state / quota / policy records: an error, never a partial or absent view.
+        kv.put(
+            &crate::compute::workload_key("default", "w"),
+            b"{\"x\":1}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .list_compute_workloads(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+        kv.put(
+            &keys::project_database(ProjectRef::DEFAULT, "db"),
+            b"{\"x\":1}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .list_project_databases(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+        kv.put(
+            &keys::project_config(ProjectRef::DEFAULT, "backend_policy"),
+            b"{\"forbid\":\"not-a-list\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .get_project_backend_policy(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn verify_blobs_detects_a_dead_function_reference() {
         // A live function references a component that is MISSING from the backend (the identity-404
@@ -10192,6 +10510,47 @@ mod tests {
                 "a wildcard-covered host must be kept: {k}"
             );
         }
+    }
+
+    /// A present-but-undecodable per-host tenant-context store is an ERROR for every read that feeds
+    /// the `domain` tenant source (it used to read as an EMPTY map, silently unbinding the hosts).
+    #[tokio::test]
+    async fn a_corrupt_site_context_store_is_an_error_not_empty() {
+        use crate::kv::MemoryKv;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let acme = ProjectRef::new("acme");
+        let mut cfg = live_cfg("shop.example.com", &[]);
+        cfg.domains
+            .contexts
+            .insert("tenant.example.net".to_string(), "t".to_string());
+        store.set_site_config(acme, "shop", &cfg).await.unwrap();
+        let read = store.get_site_config(acme, "shop").await.unwrap().unwrap();
+        assert_eq!(
+            read.domains
+                .contexts
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t")
+        );
+
+        kv.put(
+            &keys::site_contexts(acme, "shop"),
+            b"\xff not json".to_vec(),
+        )
+        .await
+        .unwrap();
+        let err = store
+            .get_site_config(acme, "shop")
+            .await
+            .expect_err("corrupt contexts are an error");
+        assert!(err.to_string().contains("tenant contexts"), "{err}");
+        assert!(
+            store
+                .remove_site_context(acme, "shop", "tenant.example.net")
+                .await
+                .is_err()
+        );
     }
 
     /// Fail-closed on a CORRUPT `sitecontexts/<site>` store (Security review FINDING 1): a live

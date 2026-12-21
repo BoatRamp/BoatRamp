@@ -138,16 +138,31 @@ impl Changelog {
             .collect();
         entry_keys.sort();
         let mut changed = Vec::new();
+        let mut undecodable: Option<String> = None;
         for entry_key in &entry_keys {
-            if let Ok(Some(bytes)) = self.store.get(entry_key).await
-                && let Ok(entry) = serde_json::from_slice::<Entry>(&bytes)
-                && entry.writer != self.writer
-            {
-                changed.extend(entry.keys);
+            // A failed read PROPAGATES (cursor unchanged, so the entry is re-read next poll): the
+            // keys it names may have changed, and swallowing it would leave them cached.
+            let Some(bytes) = self.store.get(entry_key).await? else {
+                continue;
+            };
+            match serde_json::from_slice::<Entry>(&bytes) {
+                Ok(entry) if entry.writer != self.writer => changed.extend(entry.keys),
+                Ok(_) => {}
+                Err(_) => {
+                    undecodable.get_or_insert_with(|| entry_key.clone());
+                }
             }
         }
         if let Some(max) = entry_keys.into_iter().max() {
             *cursor = max;
+        }
+        // An entry that cannot be decoded names keys that changed but cannot be known: report it as
+        // an error (the cursor HAS advanced past it, so it is not re-read forever) — the poller then
+        // trips the authz fence and flushes the WHOLE cache rather than keep possibly-stale entries.
+        if let Some(key) = undecodable {
+            return Err(KvError::Backend(format!(
+                "cache-coherence entry {key:?} cannot be decoded; the changed keys are unknown"
+            )));
         }
         Ok(changed)
     }
@@ -310,6 +325,32 @@ fn random_writer_id() -> String {
 mod tests {
     use super::*;
     use crate::kv::{CachedKv, MemoryKv};
+
+    /// An entry this build cannot decode names changed keys that cannot be known: the checked poll
+    /// reports an ERROR (the poller then trips the authz fence and flushes the whole cache) instead
+    /// of silently skipping it — and it advances past the entry, so the next poll is clean.
+    #[tokio::test]
+    async fn an_undecodable_entry_is_an_error_not_a_skip() {
+        let shared: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let log = Changelog::new(shared.clone(), 60);
+        let mut cursor = log.current_cursor().await;
+        shared
+            .put(
+                &format!("{INVAL_PREFIX}99999999999999-zz-0"),
+                b"\xff not json".to_vec(),
+            )
+            .await
+            .unwrap();
+        let err = log
+            .poll_checked(&mut cursor)
+            .await
+            .expect_err("an undecodable entry is an error");
+        assert!(err.to_string().contains("cannot be decoded"), "{err}");
+        assert!(
+            log.poll_checked(&mut cursor).await.unwrap().is_empty(),
+            "advanced past it"
+        );
+    }
 
     /// Two processes (A and B) share one backing store; each fronts it with its
     /// own cache, and each cache publishes to a per-process changelog over the

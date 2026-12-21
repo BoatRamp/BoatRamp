@@ -4467,6 +4467,57 @@ mod persona_seal_gate {
         boatramp_core::time::now_unix()
     }
 
+    /// The legacy-persona scan must judge on the WHOLE project: a stored function record this build
+    /// cannot decode (e.g. a newer version wrote a multi-issuer `token_claims` + a field this build
+    /// refuses) used to be silently skipped, so the project looked single-issuer and an issuer-less
+    /// persona was kept (fail-open). It now reads as "cannot prove single issuer" → false.
+    #[tokio::test]
+    async fn the_persona_scan_fails_closed_on_an_undecodable_function_record() {
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::KvStore;
+        use boatramp_core::project::ProjectRef;
+        let kv = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(crate::tests::MemStorage::default()), kv.clone());
+        let p = ProjectRef::new("acme");
+        // A decodable single-issuer function: the project is single-issuer.
+        let f = boatramp_core::function::Function::new(
+            "svc",
+            boatramp_core::function::Owner::Project("acme".into()),
+            "c0ffee",
+            serde_json::from_value(serde_json::json!({
+                "token_claims": { "issuer": "https://a.example", "jwks_env": "J",
+                                  "token_persona_claim": "role" }
+            }))
+            .unwrap(),
+            boatramp_core::function::Lifecycle::Independent,
+            1,
+        );
+        deploy.put_function(p, &f).await.unwrap();
+        assert!(project_personas_single_issuer(&deploy, p).await);
+        // A second function record from a newer version (multi-issuer + an unknown tenancy key).
+        kv.put(
+            &boatramp_core::function::keys::meta("acme", "partner"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "partner", "owner": {"project": "acme"}, "versions": [], "active": "",
+                "config": {
+                    "token_claims": {
+                        "issuer_trust": { "allow": ["https://a.example", "https://b.example"] },
+                        "jwks": { "template": "{iss}/keys" }, "token_persona_claim": "role",
+                        "persona_issuer": "https://a.example"
+                    },
+                    "tenancy": { "mode": "disabled", "namespacex": 1 }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !project_personas_single_issuer(&deploy, p).await,
+            "an undecodable function record means the project cannot be proven single-issuer"
+        );
+    }
+
     /// Legacy (pre-0.17, issuer-less) seals, two issuers: the persona is kept while every
     /// persona-sealing config in the project trusts ONE issuer, and dropped as soon as any trusts
     /// several (another trusted org could have minted it) — also when the config cannot be read.

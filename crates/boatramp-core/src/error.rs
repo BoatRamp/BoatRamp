@@ -91,6 +91,22 @@ pub enum DeployError {
     #[error("manifest serialization error: {0}")]
     Serde(String),
 
+    /// Stored records this build cannot decode (e.g. written by a NEWER version before a
+    /// rollback). Returned wherever skipping them would weaken a decision: an authorization scan
+    /// (it must not judge on a partial set) or a deletion (a prune must not treat what they
+    /// reference as garbage). `keys` names every record, so an operator can inspect or repair them.
+    #[error(
+        "{what}: {} stored record(s) this build cannot decode (written by a newer version?): {}",
+        .keys.len(),
+        .keys.join(", ")
+    )]
+    UndecodableRecords {
+        /// The operation that refused to proceed on a partial view.
+        what: String,
+        /// Every undecodable record's KV key.
+        keys: Vec<String>,
+    },
+
     /// A referenced deployment, site, or path was not found.
     #[error("not found: {0}")]
     NotFound(String),

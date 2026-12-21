@@ -3942,7 +3942,13 @@ fn spawn_cache_poller(
                     for fence in &authz_fences {
                         fence.trip();
                     }
-                    tracing::warn!(%err, "shared-mode cache poll failed; tripped the authz fences");
+                    // Which keys changed is unknown (an unreachable store, or an entry this build
+                    // cannot decode): drop the whole cache rather than keep a possibly-stale entry.
+                    cache.invalidate_cache();
+                    tracing::warn!(
+                        %err,
+                        "shared-mode cache poll failed; tripped the authz fences and flushed the cache"
+                    );
                 }
             }
             since_trim += poll;

@@ -102,6 +102,12 @@ pub struct GcReport {
     pub blobs_removed: usize,
     /// Bytes reclaimed (or reclaimable) from removed blobs.
     pub bytes_reclaimed: u64,
+    /// Live / in-grace manifests, retained histories and stored functions this build cannot
+    /// decode (e.g. written by a newer version). A PRUNE refuses to run while any exist (what
+    /// they reference is unknown, so nothing may be judged garbage); a dry run lists them here
+    /// and its removable counts are then an over-estimate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecodable_records: Vec<String>,
 }
 
 /// One blob whose content no longer hashes to its key (a scrub finding).

@@ -472,7 +472,10 @@ pub async fn prune(args: PruneArgs, config: &ProjectConfig) -> Result<PruneOutpu
         .json()
         .await?;
 
-    if report.manifests_removed == 0 && report.blobs_removed == 0 {
+    if report.manifests_removed == 0
+        && report.blobs_removed == 0
+        && report.undecodable_records.is_empty()
+    {
         return Ok(PruneOutput::NothingToPrune);
     }
 
@@ -532,6 +535,17 @@ fn write_gc_report(
         "  ({} blob(s), {} manifest(s) total)",
         report.blobs_total, report.manifests_total
     )?;
+    if !report.undecodable_records.is_empty() {
+        writeln!(
+            w,
+            "  {} stored record(s) this build cannot decode (written by a newer version?) — a \
+             prune is REFUSED until they are readable, and the counts above are an over-estimate:",
+            report.undecodable_records.len()
+        )?;
+        for key in &report.undecodable_records {
+            writeln!(w, "    - {key:?}")?;
+        }
+    }
     Ok(())
 }
 

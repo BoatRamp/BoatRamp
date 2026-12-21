@@ -2298,9 +2298,14 @@ impl HandlerRuntime {
         let projects = deploy.discover_projects().await.unwrap_or_default();
         for project_name in &projects {
             let project = boatramp_core::project::ProjectRef::new(project_name);
-            let Ok(fns) = deploy.list_stored_functions(project).await else {
+            // A report: list the decodable functions, and name (never silently drop) any record
+            // this build cannot decode.
+            let Ok((fns, undecodable)) = deploy.list_stored_functions_lossy(project).await else {
                 continue;
             };
+            for key in &undecodable {
+                tracing::warn!(%key, "async status: a stored function record this build cannot decode");
+            }
             for function in fns {
                 let key = async_shard_key_function(project_name, &function.name);
                 if !inner.async_shard_owns(deploy, &key).await {
