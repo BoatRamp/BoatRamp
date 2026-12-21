@@ -13,6 +13,7 @@
 //   const rates = await (await http.get("https://api.example.com/rates")).json();
 //   const hook = http.dynamic.request(tenantHost, { method: "POST", path: "/hooks", json: event });
 
+import { isSensitiveHeader } from "../redact.js";
 import { CapabilityError } from "../error.js";
 
 export * as dynamic from "./dynamic.js";
@@ -48,8 +49,6 @@ export interface FetchInit extends RequestInit {
 /** The default response-body cap of `fetch` (16 MiB). */
 export const DEFAULT_BODY_LIMIT = 16 * 1024 * 1024;
 
-/** Request headers that carry credentials (never re-sent across a followed redirect). */
-const CREDENTIAL_HEADERS = ["authorization", "cookie", "proxy-authorization"];
 
 /** `body` capped at `limit` bytes: the stream errors with `too-large` past it. */
 function capped(body: ReadableStream<Uint8Array>, limit: number, context: string): ReadableStream<Uint8Array> {
@@ -93,8 +92,8 @@ export function redact(url: string): string {
  * Redirects are NOT followed by default (`redirect: "manual"`, like the Rust SDK): a redirect comes
  * back to you — per the Fetch standard as an `opaqueredirect` response. Opt in with
  * `redirect: "follow"` (each hop is a new outbound request, re-gated by the host's egress policy);
- * a request carrying a credential header (`authorization`, `cookie`, `proxy-authorization`) is then
- * refused (`invalid`), since the runtime could re-send it to another origin — follow such a
+ * a request carrying a credential header (`authorization`, `cookie`, `x-api-key`, any `*-token` /
+ * `*-key` / `*secret*` / `*signature*` header — the rule the Rust SDK redacts by) is then refused (`invalid`), since the runtime could re-send it to another origin — follow such a
  * redirect yourself. The body is capped at `limit` bytes (default 16 MiB).
  */
 export async function fetch(url: string, init: FetchInit = {}): Promise<Response> {
@@ -111,7 +110,7 @@ export async function fetch(url: string, init: FetchInit = {}): Promise<Response
   const headers = new Headers(rest.headers);
   const req: RequestInit = { ...rest, headers, redirect: rest.redirect ?? "manual" };
   const context = `${req.method ?? "GET"} ${redact(url)}`;
-  if (req.redirect === "follow" && CREDENTIAL_HEADERS.some((h) => headers.has(h))) {
+  if (req.redirect === "follow" && [...headers.keys()].some(isSensitiveHeader)) {
     throw new FetchError(
       "invalid",
       'redirect: "follow" with a credential header could re-send it to another origin: follow the redirect yourself',

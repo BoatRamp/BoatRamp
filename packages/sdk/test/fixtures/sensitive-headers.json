@@ -1,0 +1,13 @@
+{
+  "_comment": "One credential-header rule for both SDKs: Rust `redact::sensitive` (Debug redaction) and TS `isSensitiveHeader` (Debug-free, but refuses following a redirect with such a header). Both suites assert every case here.",
+  "sensitive": [
+    "authorization", "Authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "x-apikey", "api-key", "x-auth-token", "x-csrf-token", "x-amz-security-token",
+    "x-client-secret", "x-password", "x-hub-signature-256", "x-signature", "x-goog-api-key",
+    "stripe-signature", "x-shopify-access-token"
+  ],
+  "not_sensitive": [
+    "content-type", "accept", "user-agent", "x-request-id", "host", "content-length",
+    "x-forwarded-for", "keyword", "x-keyboard"
+  ]
+}

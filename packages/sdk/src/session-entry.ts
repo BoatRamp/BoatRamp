@@ -15,6 +15,44 @@ export interface SessionInput {
   readonly frames: readonly Uint8Array[];
 }
 
+const INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+/**
+ * The batch the host delivered, as a value whose printed forms (`String`, `JSON.stringify`,
+ * `console.log`) show the id and sizes only — frames and checkpoints are the client's data (often
+ * credentials, on a listener session) and never reach a log.
+ */
+class Batch implements SessionInput {
+  readonly id: string;
+  readonly resumed: Uint8Array | undefined;
+  readonly frames: readonly Uint8Array[];
+
+  constructor(id: string, resumed: Uint8Array | undefined, frames: readonly Uint8Array[]) {
+    this.id = id;
+    this.resumed = resumed;
+    this.frames = Object.freeze([...frames]);
+    Object.freeze(this);
+  }
+
+  #summary(): string {
+    const sizes = this.frames.map((f) => `${f.length} bytes`).join(", ");
+    const r = this.resumed === undefined ? "none" : `${this.resumed.length} bytes`;
+    return `SessionInput { id: ${this.id}, resumed: ${r}, frames: [${sizes}] }`;
+  }
+
+  toString(): string {
+    return this.#summary();
+  }
+
+  toJSON(): { id: string; resumed: number | null; frames: number[] } {
+    return { id: this.id, resumed: this.resumed?.length ?? null, frames: this.frames.map((f) => f.length) };
+  }
+
+  [INSPECT](): string {
+    return this.#summary();
+  }
+}
+
 /** A session handler body. */
 export type SessionFn = (input: SessionInput) => void;
 
@@ -49,7 +87,7 @@ const SESSION_TAGS = new Set(["access-denied", "frame-too-large", "buffer-full",
 export const sessionHandler = {
   handle(input: { id: string; resumed?: Uint8Array; frames: Uint8Array[] }): void {
     try {
-      reenter({ id: input.id, resumed: input.resumed, frames: input.frames });
+      reenter(new Batch(input.id, input.resumed, input.frames));
     } catch (e) {
       // A session error the handler propagated keeps its case; anything else is `other`.
       const kind = (e as { kind?: string; capability?: string }).capability === "session"

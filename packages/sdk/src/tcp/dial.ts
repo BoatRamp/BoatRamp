@@ -80,6 +80,7 @@ export class Plaintext implements Connection {
   }
 
   shutdownOutput(): void {
+    if (this.#upgraded) throw new EgressError("other", "this plaintext connection was handed to start-tls");
     this.#c.shutdownOutput();
   }
 
@@ -88,11 +89,18 @@ export class Plaintext implements Connection {
    * it after the protocol's own upgrade exchange. NEVER read past the peer's affirmative reply
    * before upgrading (read line by line): bytes you read in the plaintext phase are plaintext — the
    * host itself never reads ahead, so pipelined bytes reach the TLS handshake and fail it instead
-   * (the STARTTLS command-injection class, RFC 3207 §4). This connection is unusable afterwards.
+   * (the STARTTLS command-injection class, RFC 3207 §4). This connection's streams are unusable
+   * afterwards — whether the upgrade succeeded or failed (they throw).
    */
   startTls(sni: string, verify: Verify = "strict"): Tls {
     if (this.#upgraded) throw new EgressError("other", "start-tls was already called on this connection");
     this.#upgraded = true;
+    // The plaintext phase is over whatever the outcome: its streams must not be used again (after a
+    // failed upgrade, falling back to them would carry on in plaintext on a connection the peer
+    // expects to be TLS — or send plaintext a peer reads as handshake bytes).
+    const reason = "this plaintext connection was handed to start-tls: use the returned TLS connection";
+    this.input.detach(reason);
+    this.output.detach(reason);
     try {
       this.#c.startTls(sni, verify);
     } catch (e) {

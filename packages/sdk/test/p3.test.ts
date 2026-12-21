@@ -66,7 +66,9 @@ test("session: one handler, re-entry, checkpoint and typed errors through the ex
   session(() => {});
   expect(() => reenter({ id: "x", resumed: undefined, frames: [] })).toThrow("more than one session(...)");
   host.answer("session.promote", new HostError({ tag: "not-authorized" }));
-  expect(() => s.promote({ host: "imap.example", port: 143, preamble: "P" })).toThrow(s.PromoteError);
+  expect(() => s.promote({ host: "imap.example", port: 143, tls: "plaintext", preamble: "P" })).toThrow(s.PromoteError);
+  // No transport default: the choice is explicit.
+  expect(() => s.promote({ host: "imap.example", port: 993 } as never)).toThrow("explicitly");
 });
 
 test("tcp: the connection entry point reads and writes the streams; dials and start-tls", () => {
@@ -88,6 +90,20 @@ test("tcp: the connection entry point reads and writes the streams; dials and st
   const tls = plain.startTls("mx.example", "strict");
   expect(dec.decode(tls.input.read() as Uint8Array)).toBe("hello-1");
   expect(() => plain.startTls("mx.example")).toThrow("already called");
+  // After start-tls the plaintext streams are detached.
+  expect(() => plain.input.read()).toThrow("handed to start-tls");
+  expect(() => plain.output.write("x")).toThrow("handed to start-tls");
+  // A FAILED upgrade detaches them too: a try/catch fallback cannot carry on in plaintext.
+  const p2 = tcp.connectPlaintext("mx.example", 25);
+  host.answer("tcp.start-tls", new HostError({ tag: "tls-failure", val: "bad cert" }));
+  try {
+    p2.startTls("mx.example");
+    expect.unreachable();
+  } catch (e) {
+    expect(e).toBeInstanceOf(tcp.EgressError);
+  }
+  expect(() => p2.output.write("MAIL FROM:<a@b>")).toThrow("handed to start-tls");
+  expect(() => p2.input.read()).toThrow("handed to start-tls");
   expect(host.calls.find((c) => c.fn === "connect-tls")).toBeUndefined();
   tcp.connectTls("imap.example", 993);
   expect(host.calls.find((c) => c.fn === "connect-tls")?.args).toEqual(["imap.example", 993, "imap.example", "strict"]);
@@ -244,4 +260,21 @@ test("async generators are refused as entry points; read(max) tolerates a bad ma
   });
   tcpConnectionHandler.handle("p", input, new MemOutput());
   expect(input.calls).toEqual([65536n, 10n]);
+});
+
+test("session batches and promote preambles never print", async () => {
+  const { inspect } = await import("node:util");
+  let seen: s.SessionInput | undefined;
+  session((input) => {
+    seen = input;
+  });
+  sessionHandler.handle({ id: "S9", resumed: enc.encode("hunter2"), frames: [enc.encode("PASS hunter2")] });
+  const shown = [String(seen), JSON.stringify(seen), inspect(seen)];
+  for (const v of shown) {
+    expect(v).not.toContain("hunter2");
+    expect(v).toContain("S9");
+  }
+  expect(dec.decode(seen?.frames[0])).toBe("PASS hunter2");
+  s.promote({ host: "imap.example", port: 993, tls: "implicit-tls", preamble: new Secret("a1 LOGIN ada hunter2") });
+  expect(host.calls.at(-1)?.args).toEqual(["imap.example", 993, "implicit-tls", undefined, "a1 LOGIN ada hunter2"]);
 });

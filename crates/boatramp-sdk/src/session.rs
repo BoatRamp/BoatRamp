@@ -64,8 +64,10 @@ impl From<SessionError> for Error {
     }
 }
 
-/// One re-entry's batch: the session id, the last checkpoint, and the pending inbound frames.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One re-entry's batch: the session id, the last checkpoint, and the pending inbound frames. Its
+/// `Debug` shows the id and sizes only — frames and checkpoints are the client's data (often
+/// credentials, on a listener session) and never reach a log.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionInput {
     /// The session id (host-assigned).
@@ -74,6 +76,29 @@ pub struct SessionInput {
     pub resumed: Option<Vec<u8>>,
     /// The inbound frames, in order.
     pub frames: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SessionInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionInput")
+            .field("id", &self.id)
+            .field(
+                "resumed",
+                &self
+                    .resumed
+                    .as_ref()
+                    .map(|r| format!("[{} bytes]", r.len())),
+            )
+            .field(
+                "frames",
+                &self
+                    .frames
+                    .iter()
+                    .map(|fr| format!("[{} bytes]", fr.len()))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl SessionInput {
@@ -172,8 +197,11 @@ impl From<PromoteError> for Error {
     }
 }
 
-/// A promotion of the current listener connection to a persistent splice with an upstream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A promotion of the current listener connection to a persistent splice with an upstream. Choose
+/// the upstream's transport explicitly — [`Promote::tls`] (implicit TLS, terminated and verified
+/// strictly by the host) or [`Promote::plaintext`] — there is no default. The preamble (typically a
+/// replayed authenticated `LOGIN`) is a secret: redacted in `Debug`, zeroed on drop.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Promote {
     /// The upstream host (gated exactly like a `tcp` dial).
@@ -184,35 +212,58 @@ pub struct Promote {
     pub tls: UpstreamTls,
     /// The SNI for an implicit-TLS upstream (`None`: the host name).
     pub sni: Option<String>,
-    /// Bytes written to the upstream before splicing (e.g. a replayed authenticated `LOGIN`).
-    pub preamble: Vec<u8>,
+    /// Bytes written to the upstream before splicing.
+    pub preamble: crate::secret::SecretBytes,
+}
+
+impl std::fmt::Debug for Promote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Promote")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("sni", &self.sni)
+            .field("preamble", &self.preamble)
+            .finish()
+    }
 }
 
 impl Promote {
-    /// Splice to `host:port` (plaintext upstream, no preamble).
-    #[must_use]
-    pub fn to(host: impl Into<String>, port: u16) -> Self {
+    fn new(host: String, port: u16, tls: UpstreamTls) -> Self {
         Self {
-            host: host.into(),
+            host,
             port,
-            tls: UpstreamTls::Plaintext,
+            tls,
             sni: None,
-            preamble: Vec::new(),
+            preamble: crate::secret::SecretBytes::new(Vec::new()),
         }
     }
 
-    /// Terminate implicit TLS to the upstream (strict), optionally with an explicit SNI.
+    /// Splice to `host:port` over implicit TLS the host terminates (strict verification; SNI =
+    /// the host name unless [`sni`](Self::sni) says otherwise).
     #[must_use]
-    pub fn implicit_tls(mut self, sni: Option<String>) -> Self {
-        self.tls = UpstreamTls::ImplicitTls;
-        self.sni = sni;
+    pub fn tls(host: impl Into<String>, port: u16) -> Self {
+        Self::new(host.into(), port, UpstreamTls::ImplicitTls)
+    }
+
+    /// Splice to `host:port` in PLAINTEXT (raw TCP: the preamble and every spliced byte cross the
+    /// network unencrypted) — only for an upstream on a trusted network.
+    #[must_use]
+    pub fn plaintext(host: impl Into<String>, port: u16) -> Self {
+        Self::new(host.into(), port, UpstreamTls::Plaintext)
+    }
+
+    /// The SNI to verify an implicit-TLS upstream against.
+    #[must_use]
+    pub fn sni(mut self, sni: impl Into<String>) -> Self {
+        self.sni = Some(sni.into());
         self
     }
 
     /// The preamble to write to the upstream first.
     #[must_use]
     pub fn preamble(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        self.preamble = bytes.into();
+        self.preamble = crate::secret::SecretBytes::new(bytes);
         self
     }
 }
@@ -292,16 +343,16 @@ mod host {
             UpstreamTls::Plaintext => t::PromoteTls::Plaintext,
             UpstreamTls::ImplicitTls => t::PromoteTls::ImplicitTls,
         };
-        s::promote_connection(&p.host, p.port, tls, p.sni.as_deref(), &p.preamble).map_err(|e| {
-            match e {
+        s::promote_connection(&p.host, p.port, tls, p.sni.as_deref(), p.preamble.expose()).map_err(
+            |e| match e {
                 t::PromoteError::NotAuthorized => PromoteError::NotAuthorized,
                 t::PromoteError::UpstreamUnreachable(m) => PromoteError::UpstreamUnreachable(m),
                 t::PromoteError::NotPromotable => PromoteError::NotPromotable,
                 t::PromoteError::Capacity => PromoteError::Capacity,
                 t::PromoteError::PreambleTooLarge => PromoteError::PreambleTooLarge,
                 t::PromoteError::Other(m) => PromoteError::Other(m),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -321,5 +372,28 @@ mod host {
     }
     pub(super) fn promote(_: Promote) -> Result<(), PromoteError> {
         Err(PromoteError::Other(OFF.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Promote, SessionInput, UpstreamTls};
+
+    #[test]
+    fn session_data_and_promote_preambles_never_print() {
+        let p = Promote::tls("imap.example", 993).preamble(b"a1 LOGIN ada hunter2\r\n".to_vec());
+        assert_eq!(p.tls, UpstreamTls::ImplicitTls);
+        assert!(!format!("{p:?}").contains("hunter2"), "{p:?}");
+        assert_eq!(
+            Promote::plaintext("10.0.0.2", 143).tls,
+            UpstreamTls::Plaintext
+        );
+        let i = SessionInput::new(
+            "s1",
+            Some(b"hunter2".to_vec()),
+            vec![b"PASS hunter2".to_vec()],
+        );
+        let d = format!("{i:?}");
+        assert!(!d.contains("hunter2") && d.contains("s1"), "{d}");
     }
 }

@@ -14,6 +14,7 @@
 
 import { checkpoint as hostCheckpoint, close as hostClose, promoteConnection, send as hostSend } from "boatramp:handlers/session";
 import { CapabilityError, rethrowHost } from "./error.js";
+import { Secret } from "./secret.js";
 
 export { reenter, type SessionFn, type SessionInput, session } from "./session-entry.js";
 
@@ -95,16 +96,19 @@ export function close(reason: string): void {
   }
 }
 
-/** A promotion of the current listener connection to a persistent splice. */
+/**
+ * A promotion of the current listener connection to a persistent splice. `tls` is REQUIRED — no
+ * default: `implicit-tls` (terminated and verified strictly by the host) or `plaintext` (raw TCP;
+ * the preamble and every spliced byte cross the network unencrypted — a trusted network only).
+ */
 export interface Promote {
   host: string;
   port: number;
-  /** `plaintext` (default) or `implicit-tls` (terminated strict by the host). */
-  tls?: "plaintext" | "implicit-tls";
+  tls: "plaintext" | "implicit-tls";
   /** The SNI for an implicit-TLS upstream (default: the host name). */
   sni?: string;
-  /** Bytes written to the upstream before splicing. */
-  preamble?: Uint8Array | string;
+  /** Bytes written to the upstream before splicing (typically a replayed `LOGIN`: pass a `Secret`). */
+  preamble?: Secret | Uint8Array | string;
 }
 
 /**
@@ -112,8 +116,12 @@ export interface Promote {
  * authenticated. On success the handler is not re-entered again on this connection.
  */
 export function promote(p: Promote): void {
+  if (p.tls !== "plaintext" && p.tls !== "implicit-tls") {
+    throw new TypeError('session.promote: choose `tls: "implicit-tls"` or `tls: "plaintext"` explicitly');
+  }
+  const pre = p.preamble instanceof Secret ? p.preamble.expose() : bytes(p.preamble ?? new Uint8Array());
   try {
-    promoteConnection(p.host, p.port, p.tls ?? "plaintext", p.sni, bytes(p.preamble ?? new Uint8Array()));
+    promoteConnection(p.host, p.port, p.tls, p.sni, pre);
   } catch (e) {
     rethrowHost(e, (kind, detail) => new PromoteError(kind as PromoteErrorKind, detail, "promote"), "other");
   }

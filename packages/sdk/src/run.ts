@@ -3,7 +3,9 @@
 // An emitter `create()`s a run and reports `progress` and a terminal `result` / `fail` / `end`; any
 // number of attachers `attach` and read its events in `seq` order, resuming losslessly after a
 // disconnect from the last `seq` they saw. The host fences a run to its creator's tenant and
-// project (the guest names only the id), so a foreign id is simply `not-found`. A cancelled or
+// project (the guest names only the id), so a foreign id is simply `not-found`; within it the id is
+// the only key — ANY component there holding it can attach, emit or cancel, so treat a run id as a
+// capability and authorize the routes that take one. A cancelled or
 // concluded run refuses further emits with `cancelled` / `terminal` — `RunError.isStop` is the
 // signal a long-lived emitter checks to stop working.
 //

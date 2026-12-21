@@ -5,7 +5,9 @@
 //! [`end`](Run::end); any number of attachers [`attach`] and read its events in order, resuming
 //! losslessly after a disconnect from the last `seq` they saw. The host fences a run to its
 //! creator's tenant and project (it composes the key from this invocation's resolved tenant — the
-//! guest names only the run id), so a run id from another tenant is simply not found.
+//! guest names only the run id), so a run id from another tenant is simply not found. Within that
+//! tenant and project the id is the only key: ANY component there holding it can attach, emit or
+//! cancel — treat a run id as a capability and authorize the routes that take one.
 //!
 //! **Stopping.** When the run was cancelled, or already concluded, an emit returns
 //! [`RunError::Cancelled`] / [`RunError::Terminal`]: [`RunError::is_stop`] is the signal a

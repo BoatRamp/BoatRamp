@@ -273,6 +273,11 @@ test("http.fetch: redirects are manual by default, credentials never follow, the
     await expect(
       http.fetch("https://api.example/a", { redirect: "follow", headers: { authorization: "Bearer t" } }),
     ).rejects.toThrow("follow the redirect yourself");
+    for (const h of ["x-api-key", "x-auth-token", "stripe-signature", "x-client-secret"]) {
+      await expect(
+        http.fetch("https://api.example/a", { redirect: "follow", headers: { [h]: "v" } }),
+      ).rejects.toThrow("follow the redirect yourself");
+    }
     expect(seen.length).toBe(2);
     const small = await http.fetch("https://api.example/a", { limit: 10 });
     await expect(small.text()).rejects.toThrow(/exceeds 10 bytes/);
@@ -280,4 +285,26 @@ test("http.fetch: redirects are manual by default, credentials never follow, the
   } finally {
     globalThis.fetch = real;
   }
+});
+
+test("one credential-header rule for both SDKs (shared vectors)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { isSensitiveHeader } = await import("../src/redact.js");
+  const v = JSON.parse(readFileSync(new URL("./fixtures/sensitive-headers.json", import.meta.url), "utf8")) as {
+    sensitive: string[];
+    not_sensitive: string[];
+  };
+  for (const n of v.sensitive) expect(isSensitiveHeader(n), n).toBe(true);
+  for (const n of v.not_sensitive) expect(isSensitiveHeader(n), n).toBe(false);
+});
+
+test("migrate: the lossless JSON parser refuses deep nesting as malformed (no stack exhaustion)", () => {
+  const deep = `${"[".repeat(100000)}${"]".repeat(100000)}`;
+  expect(() => migrate.parseLossless(deep)).toThrow(/malformed|nesting deeper/);
+  try {
+    migrate.parseLossless(deep);
+  } catch (e) {
+    expect((e as migrate.MigrateError).kind).toBe("malformed");
+  }
+  expect(migrate.parseLossless(`${"[".repeat(100)}1${"]".repeat(100)}`).t).toBe("arr");
 });

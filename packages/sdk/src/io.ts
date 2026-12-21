@@ -25,16 +25,24 @@ function streamError(e: unknown): { closed: boolean; message: string } {
 /** The read half of a byte stream. */
 export class InputStream {
   #s: HostInput | undefined;
+  #detached: string | undefined;
 
   /** @internal */
   constructor(s: HostInput) {
     this.#s = s;
   }
 
+  /** @internal Make this stream unusable (every later read throws `reason`). */
+  detach(reason: string): void {
+    this.#s = undefined;
+    this.#detached = reason;
+  }
+
   /** The next chunk of at most `max` bytes, blocking until one is available; `undefined` at EOF. */
   read(max = 64 * 1024): Uint8Array | undefined {
     const n = Number.isFinite(max) ? Math.max(1, Math.min(Math.trunc(max), 64 * 1024)) : 64 * 1024;
     for (;;) {
+      if (this.#detached !== undefined) throw new Error(this.#detached);
       const s = this.#s;
       if (!s) return undefined;
       try {
@@ -59,14 +67,22 @@ export class InputStream {
 /** The write half of a byte stream. */
 export class OutputStream {
   #s: HostOutput | undefined;
+  #detached: string | undefined;
 
   /** @internal */
   constructor(s: HostOutput) {
     this.#s = s;
   }
 
+  /** @internal Make this stream unusable (every later write throws `reason`). */
+  detach(reason: string): void {
+    this.#s = undefined;
+    this.#detached = reason;
+  }
+
   /** Write (and flush) all of `bytes` (a string is written as UTF-8). Throws once the peer closed. */
   write(bytes: Uint8Array | string): void {
+    if (this.#detached !== undefined) throw new Error(this.#detached);
     const s = this.#s;
     if (!s) throw new Error("the stream is closed");
     const b = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;

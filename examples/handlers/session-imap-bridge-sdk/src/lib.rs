@@ -22,7 +22,7 @@ fn bridge(input: SessionInput) -> Result<()> {
             let mut parts = rest.split_whitespace();
             let host = parts.next().unwrap_or("");
             let port: u16 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            match session::promote(Promote::to(host, port).preamble(PREAMBLE)) {
+            match session::promote(Promote::plaintext(host, port).preamble(PREAMBLE)) {
                 // Spliced: no further re-entry on this connection.
                 Ok(()) => return Ok(()),
                 Err(_) => {

@@ -85,9 +85,13 @@ type Lossless =
   | { t: "arr"; v: Lossless[]; src: string }
   | { t: "obj"; v: Map<string, Lossless>; src: string };
 
+/** Nesting deeper than this is refused (`malformed`) rather than recursed into (stack exhaustion). */
+const MAX_DEPTH = 128;
+
 /** @internal Parse JSON losslessly (see `Lossless`). Throws `MigrateError("malformed")`. */
 export function parseLossless(text: string): Lossless {
   let i = 0;
+  let depth = 0;
   const bad = (what: string): never => {
     throw new MigrateError("malformed", `${what} at offset ${i}`);
   };
@@ -106,6 +110,18 @@ export function parseLossless(text: string): Lossless {
     ws();
     const c = text[i];
     const start = i;
+    if (c === "{" || c === "[") {
+      depth += 1;
+      if (depth > MAX_DEPTH) bad(`nesting deeper than ${MAX_DEPTH}`);
+      try {
+        return container(c, start);
+      } finally {
+        depth -= 1;
+      }
+    }
+    return scalar(c);
+  };
+  const container = (c: string, start: number): Lossless => {
     if (c === "{") {
       i += 1;
       const v = new Map<string, Lossless>();
@@ -156,6 +172,9 @@ export function parseLossless(text: string): Lossless {
         bad("expected `,` or `]`");
       }
     }
+    return bad("expected a value");
+  };
+  const scalar = (c: string | undefined): Lossless => {
     if (c === '"') return { t: "str", v: str() };
     if (text.startsWith("true", i)) {
       i += 4;

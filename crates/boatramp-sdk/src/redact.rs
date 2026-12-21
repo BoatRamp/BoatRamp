@@ -71,3 +71,21 @@ mod tests {
         assert!(shown[0].contains("text/plain"), "{}", shown[0]);
     }
 }
+
+#[cfg(test)]
+mod shared_vectors {
+    /// The same vectors the TypeScript SDK's `isSensitiveHeader` is tested against.
+    #[test]
+    fn one_rule_for_both_sdks() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../packages/sdk/test/fixtures/sensitive-headers.json"
+        ))
+        .unwrap();
+        for n in v["sensitive"].as_array().unwrap() {
+            assert!(super::sensitive(n.as_str().unwrap()), "{n}");
+        }
+        for n in v["not_sensitive"].as_array().unwrap() {
+            assert!(!super::sensitive(n.as_str().unwrap()), "{n}");
+        }
+    }
+}
