@@ -671,6 +671,44 @@ impl ComputeBinding {
         self
     }
 
+    /// The env vars this binding injects into the workload by default: the endpoint
+    /// [`url_env`](Self::url_env), its credential `<url_env>_AUTH_TOKEN`, and — when explicitly
+    /// set — the managed-SQL [`migration_url_env`](Self::migration_url_env). Empty for an
+    /// `invoke` binding (declared only; nothing is injected). Two bindings injecting the same
+    /// name would make one of them unreachable, so [`ComputeSpec::validate_binding_env`] refuses it.
+    pub fn injected_env(&self) -> Vec<String> {
+        if self.kind == BindingKind::Invoke {
+            return Vec::new();
+        }
+        let url = self.url_env();
+        let mut out = vec![format!("{url}_AUTH_TOKEN"), url];
+        if let Some(m) = &self.migration_url_env {
+            out.push(m.clone());
+        }
+        out
+    }
+
+    /// How an operator names this binding: `<kind>[:<name>][@<site>]` (the `--bind` grammar).
+    pub fn label(&self) -> String {
+        let kind = match self.kind {
+            BindingKind::Sql => "sql",
+            BindingKind::Kv => "kv",
+            BindingKind::Blob => "blob",
+            BindingKind::Messaging => "messaging",
+            BindingKind::Invoke => "invoke",
+        };
+        let mut out = kind.to_string();
+        if !self.name.is_empty() {
+            out.push(':');
+            out.push_str(&self.name);
+        }
+        if let Some(site) = &self.site {
+            out.push('@');
+            out.push_str(site);
+        }
+        out
+    }
+
     /// The env var the endpoint URL is injected as (explicit `url_env`, else the kind
     /// default). The auth token is injected as this name plus `_AUTH_TOKEN`.
     pub fn url_env(&self) -> String {
@@ -718,6 +756,46 @@ impl BindingKind {
 }
 
 impl ComputeSpec {
+    /// Refuse a spec whose [`bindings`](Self::bindings) would inject the SAME env var twice — two
+    /// bindings of any kinds with the same (default or explicit) `url_env`, e.g. several named
+    /// `blob:<container>` bindings without their own `url_env`, or a bare `blob` beside a
+    /// `blob:<container>` — or would inject a var the operator also sets in [`env`](Self::env) as a
+    /// literal. Only one value per name reaches the workload, so every other binding would be
+    /// unreachable (its token never delivered). An operator `env` value that is a template
+    /// (`{{…}}`) is rendered from the bindings, so it is not a collision. Shared by the server's
+    /// `PUT …/compute` (the authority, `400`) and the CLI's fail-fast.
+    pub fn validate_binding_env(&self) -> Result<(), String> {
+        let mut owner: BTreeMap<String, String> = BTreeMap::new();
+        for b in &self.bindings {
+            for var in b.injected_env() {
+                if let Some(other) = owner.get(&var) {
+                    return Err(format!(
+                        "bindings `{other}` and `{}` both inject `{var}`: only one value can reach \
+                         the workload, so the other binding would be unusable. Give each binding its \
+                         own `url_env` (`--bind {}=<ENV_VAR>`), or bind the kind ONCE without a name \
+                         (a bare `--bind blob` / `kv` / `messaging` reaches every container / bucket \
+                         / topic of its namespace)",
+                        b.label(),
+                        b.label()
+                    ));
+                }
+                if let Some(value) = self.env.get(&var)
+                    && !value.contains("{{")
+                {
+                    return Err(format!(
+                        "binding `{}` injects `{var}`, which `env` also sets to a literal: the \
+                         binding's value would never reach the workload. Remove the `env` entry, \
+                         template it from the binding (`{{{{…}}}}`), or give the binding another \
+                         `url_env`",
+                        b.label()
+                    ));
+                }
+                owner.insert(var, b.label());
+            }
+        }
+        Ok(())
+    }
+
     /// The content hash of this spec — its `computever/<hash>` id. Computed over
     /// the canonical JSON so identical specs dedupe (like a deployment id).
     pub fn id(&self) -> String {
@@ -2094,6 +2172,92 @@ mod tests {
         b.pull_policy = PullPolicy::IfNotPresent;
         assert_ne!(a.id(), b.id(), "a non-default pull_policy changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("pull_policy"));
+    }
+
+    /// Bindings that would inject the same env var are refused (only one value could reach the
+    /// workload): several named `blob` binds without their own `url_env`, a bare bind beside a
+    /// named one, two kinds forced onto one name, or an `env` literal for an injected var. Distinct
+    /// `url_env`s, different kinds' defaults, and an `env` TEMPLATE are fine.
+    #[test]
+    fn bindings_that_inject_the_same_env_var_are_refused() {
+        let with = |bindings: Vec<ComputeBinding>| {
+            ComputeSpec::builder(RootSource::Image("app:1".into()), 1, 128, 8080)
+                .bindings(bindings)
+                .build()
+        };
+        let blob = |name: &str| ComputeBinding::new(BindingKind::Blob).with_name(name);
+        let four = with(vec![blob("a"), blob("b"), blob("c"), blob("d")]);
+        let err = four.validate_binding_env().unwrap_err();
+        assert!(
+            err.contains("`blob:a`")
+                && err.contains("`blob:b`")
+                && err.contains("BOATRAMP_BLOB_URL"),
+            "{err}"
+        );
+        let distinct = with(
+            ["a", "b", "c", "d"]
+                .iter()
+                .map(|n| blob(n).with_url_env(Some(format!("BLOB_{}_URL", n.to_uppercase()))))
+                .collect(),
+        );
+        assert!(distinct.validate_binding_env().is_ok());
+        assert!(
+            with(vec![blob(""), blob("a")])
+                .validate_binding_env()
+                .is_err()
+        );
+        assert!(
+            with(vec![
+                ComputeBinding::new(BindingKind::Sql),
+                ComputeBinding::new(BindingKind::Kv),
+                blob(""),
+                ComputeBinding::new(BindingKind::Messaging),
+            ])
+            .validate_binding_env()
+            .is_ok()
+        );
+        // Two kinds forced onto one name — or onto each other's token var.
+        assert!(
+            with(vec![
+                ComputeBinding::new(BindingKind::Kv).with_url_env(Some("X".into())),
+                blob("").with_url_env(Some("X".into())),
+            ])
+            .validate_binding_env()
+            .is_err()
+        );
+        assert!(
+            with(vec![
+                ComputeBinding::new(BindingKind::Kv).with_url_env(Some("X".into())),
+                blob("").with_url_env(Some("X_AUTH_TOKEN".into())),
+            ])
+            .validate_binding_env()
+            .is_err()
+        );
+        // An `env` literal for an injected var hides the binding's value; a template does not.
+        let mut literal = with(vec![blob("")]);
+        literal
+            .env
+            .insert("BOATRAMP_BLOB_URL_AUTH_TOKEN".into(), "x".into());
+        assert!(
+            literal
+                .validate_binding_env()
+                .unwrap_err()
+                .contains("literal")
+        );
+        let mut templated = with(vec![blob("a")]);
+        templated
+            .env
+            .insert("BOATRAMP_BLOB_URL".into(), "{{blob.a.url}}".into());
+        assert!(templated.validate_binding_env().is_ok());
+        // `invoke` injects nothing.
+        assert!(
+            with(vec![
+                ComputeBinding::new(BindingKind::Invoke),
+                ComputeBinding::new(BindingKind::Invoke).with_name("x"),
+            ])
+            .validate_binding_env()
+            .is_ok()
+        );
     }
 
     #[test]

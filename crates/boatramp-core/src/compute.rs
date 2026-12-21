@@ -7131,7 +7131,21 @@ async fn launch_with_artifact(
     // A hand-set operator literal that WINS is NOT recorded (provenance, not name). This
     // reuses the exact distinction the fold already makes; see [`RedactionSet`].
     let mut redaction = RedactionSet::new();
+    // A binding-contributed value that cannot reach the workload — a second binding injecting the
+    // same name, or an operator literal for it — is never dropped SILENTLY: such specs are refused
+    // at `PUT …/compute` now (`ComputeSpec::validate_binding_env`), but one stored before keeps
+    // running as it did (the first value wins) and raises an alert naming the variables, so the
+    // operator fixes the spec instead of the workload dying on upgrade.
+    let mut applied: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut unreachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (k, v) in extra_env {
+        if let Some(prev) = applied.get(k.as_str()) {
+            if *prev != v.as_str() {
+                unreachable.insert(k.clone());
+            }
+            continue;
+        }
+        applied.insert(k.as_str(), v.as_str());
         match spec.env.get(k) {
             // Operator templated this var — take the rendered (secret-sourced) value.
             Some(existing) if existing.contains("{{") => {
@@ -7139,7 +7153,11 @@ async fn launch_with_artifact(
                 redaction.push(v.clone());
             }
             // Hand-set literal — operator wins, keep it (NOT secret-sourced).
-            Some(_) => {}
+            Some(existing) => {
+                if existing != v {
+                    unreachable.insert(k.clone());
+                }
+            }
             // Unset — inject the binding default (secret-sourced).
             None => {
                 spec.env.insert(k.clone(), v.clone());
@@ -7147,6 +7165,23 @@ async fn launch_with_artifact(
             }
         }
     }
+    if !unreachable.is_empty() {
+        tracing::error!(
+            %project,
+            %workload,
+            vars = ?unreachable,
+            "compute bindings inject env vars that collide (with another binding or an `env` \
+             literal): only the first value reaches the workload — give each binding its own \
+             `url_env` (the spec is refused if set again as it is)"
+        );
+    }
+    crate::health_alert::held_records::report(
+        &format!(
+            "{}{project}/{workload}",
+            crate::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+        ),
+        unreachable,
+    );
     // Carry this workload's PROJECT redaction opt-out preference (loaded once per workload by
     // the reconcile from the deploy store). Advisory — the backend honors it only under the
     // node-global admission gate (see `RedactionSet::project_opt_out` / `should_redact`).
@@ -9162,6 +9197,64 @@ mod tests {
             !*backend.opt_out.lock().unwrap(),
             "no per-project opt-out was requested for this launch"
         );
+    }
+
+    /// A stored spec (pre-0.78) whose bindings inject the same env var twice keeps launching as it
+    /// did — the first value wins, nothing dies on upgrade — but the dropped binding value is never
+    /// silent: the `compute_env_collision` alert names the variables (and clears once fixed). Equal
+    /// duplicates (the same shim URL from two bindings) are not a collision.
+    #[tokio::test]
+    async fn colliding_binding_env_keeps_the_first_value_and_alerts() {
+        let backend = RedactionCaptureBackend::default();
+        let s = spec(1, 128);
+        let source = format!(
+            "{}acme/uploads",
+            crate::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+        );
+        let extra_env = vec![
+            ("BOATRAMP_BLOB_URL".to_string(), "http://shim".to_string()),
+            (
+                "BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string(),
+                "tok-a".to_string(),
+            ),
+            ("BOATRAMP_BLOB_URL".to_string(), "http://shim".to_string()),
+            (
+                "BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string(),
+                "tok-b".to_string(),
+            ),
+        ];
+        launch_one(
+            &backend, "acme", "uploads", 0, 1, None, &s, "spec-a", &extra_env, None, None, false,
+            None,
+        )
+        .await
+        .expect("still launches");
+        let env = backend.env.lock().unwrap().clone();
+        assert_eq!(
+            env.get("BOATRAMP_BLOB_URL_AUTH_TOKEN").map(String::as_str),
+            Some("tok-a"),
+            "first value kept"
+        );
+        let held = crate::health_alert::held_records::snapshot();
+        assert_eq!(
+            held.get(&source)
+                .map(|k| k.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string()]),
+            "only the colliding (different-valued) var is reported"
+        );
+        // Fixed (distinct url_env per binding): the alert clears.
+        let fixed = vec![
+            ("A_URL".to_string(), "http://shim".to_string()),
+            ("A_URL_AUTH_TOKEN".to_string(), "tok-a".to_string()),
+            ("B_URL".to_string(), "http://shim".to_string()),
+            ("B_URL_AUTH_TOKEN".to_string(), "tok-b".to_string()),
+        ];
+        launch_one(
+            &backend, "acme", "uploads", 0, 1, None, &s, "spec-b", &fixed, None, None, false, None,
+        )
+        .await
+        .expect("launch");
+        assert!(!crate::health_alert::held_records::snapshot().contains_key(&source));
     }
 
     /// `launch_one` carries the per-project redaction OPT-OUT preference onto the

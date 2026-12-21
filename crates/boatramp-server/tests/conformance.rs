@@ -1846,6 +1846,66 @@ async fn put_compute_kernel_only_required_for_microvm() {
     );
 }
 
+/// Bindings that would inject the same env var are refused (`400`, naming them): four named
+/// `blob:<container>` binds without their own `url_env` all wrote `BOATRAMP_BLOB_URL` +
+/// `…_AUTH_TOKEN`, and only the first reached the container (the rest 403'd). Distinct `url_env`s
+/// are accepted; a bare `blob` beside a named one collides too.
+#[tokio::test]
+async fn put_compute_refuses_bindings_that_inject_the_same_env_var() {
+    let deploy = seed().await;
+    let (auth, admin) = token_auth(&[GrantedRole::global("admin")]).await;
+    let spec = |bindings: serde_json::Value| {
+        serde_json::json!({
+            "spec": {
+                "root": { "image": "alpine:3.20" }, "vcpus": 1, "mem_mib": 64, "port": 0,
+                "bindings": bindings
+            },
+            "replicas": 1
+        })
+    };
+    let put = |name: &str, body: serde_json::Value| {
+        with_bearer(
+            json_request("PUT", &format!("/api/compute/{name}"), &body),
+            &admin,
+        )
+    };
+    let four = spec(serde_json::json!([
+        {"kind": "blob", "name": "a"}, {"kind": "blob", "name": "b"},
+        {"kind": "blob", "name": "c"}, {"kind": "blob", "name": "d"}
+    ]));
+    let (status, _, body) = send_as(&deploy, auth.clone(), put("four", four), [127, 0, 0, 1]).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("blob:a") && body.contains("BOATRAMP_BLOB_URL"),
+        "{body}"
+    );
+
+    let distinct = spec(serde_json::json!([
+        {"kind": "blob", "name": "a", "url_env": "BLOB_A_URL"},
+        {"kind": "blob", "name": "b", "url_env": "BLOB_B_URL"},
+        {"kind": "blob", "name": "c", "url_env": "BLOB_C_URL"},
+        {"kind": "blob", "name": "d", "url_env": "BLOB_D_URL"}
+    ]));
+    let (status, _, body) = send_as(
+        &deploy,
+        auth.clone(),
+        put("distinct", distinct),
+        [127, 0, 0, 1],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let mixed = spec(serde_json::json!([{"kind": "blob"}, {"kind": "blob", "name": "a"}]));
+    let (status, _, _) = send_as(&deploy, auth, put("mixed", mixed), [127, 0, 0, 1]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn access_control_basic_auth_and_ip() {
     let deploy = seed().await;

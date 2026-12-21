@@ -143,6 +143,9 @@ rolling back.
   - `token mint` (offline) needs `--incarnation <project>=<id>` for every project a scoped role
     targets; `boatramp project show <project>` prints the id (the `x-boatramp-project-incarnation`
     response header of `GET /api/projects/<project>`).
+- **A compute spec whose bindings inject the same env var is refused** (`400`); see **Fixed**.
+  An `env` literal for a variable a binding injects (say `BOATRAMP_BLOB_URL`) is refused too: the
+  binding's value would never reach the workload. A `{{…}}` template is fine.
 - **Finish the default-scope migration before naming a project like a default-project site.** While
   the store is un-migrated or in migration 2's dual soak, such a project is refused (`409`), and so
   is a new default-project site or compute workload named like an existing project.
@@ -348,6 +351,10 @@ rolling back.
     `retain_current_incarnation_grants`; `project` gains `CredentialIncarnation`,
     `credential_incarnation_holds`, `is_live_incarnation`, `is_legacy_incarnation` and
     `INCARNATION_HEADER`; `legacy_incarnation` takes only the creation time.
+  - **`boatramp-types`, compute:** `ComputeBinding::{injected_env, label}` and
+    `ComputeSpec::validate_binding_env`.
+  - **`boatramp-core`:** `health_alert::signal::COMPUTE_ENV_COLLISION` and
+    `health_alert::COMPUTE_ENV_COLLISION_SOURCE`.
   - **`boatramp-node`:** `project_data::NodeProjectDataPurger::new` takes the messaging payload
     store; `tenant_tombstone` gains `LeftoverKind::Detached`, `Tombstone::markers` and
     `detach_stale_state`.
@@ -507,6 +514,22 @@ These structs derive `Default` but are not `#[non_exhaustive]`, so a struct lite
 
 ### Fixed
 
+- **A compute workload with several bindings of one kind reached only one of them (0.77.3 and
+  earlier).**
+  - **Cause:** every binding injects its endpoint as its `url_env` (default
+    `BOATRAMP_<KIND>_URL`) and its token as `<url_env>_AUTH_TOKEN`. Several named
+    `blob:<container>` bindings without their own `url_env` (or a bare `blob` beside a named one)
+    all wrote the same pair; the launch kept the first value per name and silently dropped the
+    rest, so the container got one container-bound token and every other bound container
+    answered `403`.
+  - **Fix:** a `PUT …/compute` (and so `apply` and `compute set`) whose bindings would inject the
+    same env var — two bindings of any kinds, or a binding and a literal `env` entry — is refused
+    with `400`, naming the bindings and the variable. Give each binding its own `url_env`
+    (`compute set --bind blob:assets=ASSETS_URL`, new), template the binding into the variable
+    you need (`{{blob.<container>.token}}`), or bind the kind once without a name (namespace-wide).
+  - **Workloads stored before 0.78** with such a collision keep running exactly as before (the
+    first value wins, nothing dies on upgrade), and raise the new `compute_env_collision`
+    node-health alert naming the variables until the spec is fixed.
 - **A consumer group could miss a message published right after it registered on another node
   (cluster).**
   - **Cause:** a publisher decided whether to retain a message for the topic's groups from its OWN

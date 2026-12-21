@@ -1545,6 +1545,12 @@ pub(super) async fn put_compute(
     if let Err(reason) = request.spec.validate_ephemeral_mounts() {
         return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
     }
+    // Two bindings injecting the same env var (several named `blob:<container>` binds without
+    // their own `url_env`, say) would leave all but one unreachable — only one value per name
+    // reaches the workload. Refused, naming the bindings.
+    if let Err(reason) = request.spec.validate_binding_env() {
+        return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
+    }
     // A kernel applies only to the micro-VM source (`RootSource::Rootfs` boots
     // `vmlinux` + a rootfs image). For an OCI image (docker/cloudflare) or a tar
     // rootfs (native container) the kernel is ignored, so we neither require nor

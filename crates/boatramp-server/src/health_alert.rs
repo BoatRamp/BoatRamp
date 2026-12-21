@@ -340,6 +340,30 @@ pub(crate) fn held_records_firing(
         .filter(|(_, keys)| !keys.is_empty())
         .map(|(source, keys)| {
             let shown: Vec<&str> = keys.iter().take(5).map(String::as_str).collect();
+            let more = if keys.len() > shown.len() {
+                ", …"
+            } else {
+                ""
+            };
+            // A compute workload whose binding env vars collide rides the same registry.
+            if let Some(workload) =
+                source.strip_prefix(boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE)
+            {
+                return FiringCondition {
+                    signal: signal::COMPUTE_ENV_COLLISION,
+                    subject: workload.to_string(),
+                    severity: AlertSeverity::Warning,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!(
+                        "compute workload {workload}: {} binding env var(s) collide with another \
+                         binding or an `env` literal, so only the first value reaches the \
+                         workload: {}{more} — give each binding its own `url_env`",
+                        keys.len(),
+                        shown.join(", "),
+                    ),
+                };
+            }
             FiringCondition {
                 signal: signal::UNDECODABLE_RECORDS,
                 subject: source.clone(),
@@ -348,14 +372,9 @@ pub(crate) fn held_records_firing(
                 threshold: 0.0,
                 message: format!(
                     "{} stored record(s) this node cannot decode are held (kept, not acted on): \
-                     {}{}",
+                     {}{more}",
                     keys.len(),
                     shown.join(", "),
-                    if keys.len() > shown.len() {
-                        ", …"
-                    } else {
-                        ""
-                    }
                 ),
             }
         })
@@ -821,6 +840,20 @@ mod tests {
         assert_eq!(f[0].subject, "compute-reconcile");
         assert!(f[0].message.contains("project/acme/compute/web"));
         assert!(held_records_firing(&BTreeMap::new()).is_empty());
+        // A compute workload's colliding binding env rides the same registry, under its own signal.
+        let mut collision: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        collision.insert(
+            format!(
+                "{}acme/uploads",
+                boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+            ),
+            BTreeSet::from(["BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string()]),
+        );
+        let f = held_records_firing(&collision);
+        assert_eq!(f[0].signal, signal::COMPUTE_ENV_COLLISION);
+        assert_eq!(f[0].subject, "acme/uploads");
+        assert!(f[0].message.contains("BOATRAMP_BLOB_URL_AUTH_TOKEN"));
+        assert!(f[0].message.contains("url_env"));
     }
 
     /// One workload record this build cannot decode keeps the desired set intact (it used to

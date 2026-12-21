@@ -375,7 +375,15 @@ pub mod signal {
     /// compute workload whose replicas are left as they are, a leftover database record the
     /// reaper skips. See [`held_records`](super::held_records).
     pub const UNDECODABLE_RECORDS: &str = "undecodable_records";
+    /// A compute workload stored before 0.78 whose bindings inject the same env var twice (or one
+    /// its `env` sets as a literal): only the first value reaches the workload. Reported through
+    /// [`held_records`](super::held_records) under the source
+    /// [`COMPUTE_ENV_COLLISION_SOURCE`](super::COMPUTE_ENV_COLLISION_SOURCE)`<project>/<workload>`.
+    pub const COMPUTE_ENV_COLLISION: &str = "compute_env_collision";
 }
+
+/// The [`held_records`] source prefix of a [`signal::COMPUTE_ENV_COLLISION`] report.
+pub const COMPUTE_ENV_COLLISION_SOURCE: &str = "compute-env-collision/";
 
 /// The process-wide registry of stored records this node is HOLDING because it cannot decode
 /// them. Each source (the compute reconcile, the volume reaper, the managed-database leftover

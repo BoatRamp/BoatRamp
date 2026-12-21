@@ -674,7 +674,7 @@ managed database is one) for state-changing commands.
 A native compute workload (container/microVM/docker — not a wasm handler) can reach
 the **same** per-site managed data stores a wasm handler sees through
 `wasi:keyvalue`/`wasi:blobstore`/`wasi:messaging`/`sql`, via `compute set --bind
-<kind>[:<name>]` (repeatable):
+<kind>[:<name>][@<site>][=<ENV_VAR>]` (repeatable):
 
 ```sh
 boatramp compute set app --image myapp:latest --port 8080 \
@@ -709,6 +709,28 @@ below.
 > namespace under **this workload's name** as the site-identity segment
 > (`hkv/{project}/{workload}/…`), so a `kv`-bound worker shares a site's key/value store only
 > when it is **named after that site**.
+
+**Each binding needs its own env names.** A binding injects its endpoint as its kind's default
+variable (the table above) and its token as that name plus `_AUTH_TOKEN`; a trailing
+`=<ENV_VAR>` on `--bind` (`url_env` in a spec) names another. Only one value per name can reach
+the workload, so `compute set` (and `PUT …/compute`, `apply`) **refuses** two bindings that would
+inject the same name — several named `blob:<container>` binds without their own names, or a bare
+`blob` beside a named one — and a binding whose name `env` also sets as a literal. Pick one:
+
+```sh
+# one env pair per container
+boatramp compute set uploads --image app:1 --port 8080 \
+  --bind blob:avatars=AVATARS_URL --bind blob:exports=EXPORTS_URL
+#   → AVATARS_URL + AVATARS_URL_AUTH_TOKEN, EXPORTS_URL + EXPORTS_URL_AUTH_TOKEN
+
+# or ONE namespace-wide binding that reaches every container of the workload's namespace
+boatramp compute set uploads --image app:1 --port 8080 --bind blob
+```
+
+or template what each client reads from the named binding's variables
+(`env: {"AVATARS_TOKEN": "{{blob.avatars.token}}"}` — see the template table below). A workload
+stored by an earlier version with such a collision keeps running (the first value wins) and
+raises the `compute_env_collision` node-health alert until you fix its spec.
 
 A bare `kv`/`blob` (no `:<name>`) is **namespace-wide** — the workload can read/write
 every bucket/container in its namespace; a bare `messaging` is
