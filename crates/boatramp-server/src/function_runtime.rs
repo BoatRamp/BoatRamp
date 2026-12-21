@@ -3157,15 +3157,11 @@ pub(super) async fn dispatch_function_triggers(
                     continue; // already fired this minute
                 }
                 enqueue_scheduled_invocation(deploy, project, function, now.minute_stamp).await;
-                // Stamp the fire with a compare-and-swap on the record we listed: if the trigger
-                // was unregistered (a deploy dropped it, `function rm`) while this fired, the stale
+                // Stamp the fire with a compare-and-swap on the stored record: if the trigger was
+                // unregistered (a deploy dropped it, `function rm`) while this fired, the stale
                 // write-back must not resurrect it.
-                let stamped = boatramp_core::function::FunctionTrigger {
-                    last_fired_minute: Some(now.minute_stamp),
-                    ..trigger.clone()
-                };
                 if let Err(err) = deploy
-                    .update_trigger(project, &function.name, &trigger, &stamped)
+                    .stamp_trigger_fire(project, &function.name, &trigger, now.minute_stamp)
                     .await
                 {
                     tracing::warn!(function = %function.name, id = %trigger.id, %err, "stamping a cron fire failed");

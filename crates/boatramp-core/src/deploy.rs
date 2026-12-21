@@ -2179,25 +2179,40 @@ impl DeployStore {
         Ok(())
     }
 
-    /// Replace stored trigger `previous` with `next` ONLY if the stored record is still exactly
-    /// `previous` (a compare-and-swap): a trigger unregistered (or rewritten) meanwhile is never
-    /// resurrected by a stale write-back (the scheduler's post-fire stamp). `Ok(false)` when the
-    /// record changed or is gone.
-    pub async fn update_trigger(
+    /// Record a fire of the stored trigger `listed` (set its `last_fired_minute`) as a
+    /// compare-and-swap against the stored record's RAW bytes, so a trigger unregistered meanwhile
+    /// is never resurrected by the write-back (the scheduler's post-fire stamp), and a trigger
+    /// rewritten into a different one (another `kind`) is left alone. The CAS compares what is
+    /// actually stored — never a re-serialization of `listed`, which an older serialized shape of
+    /// the same record would not match. A lost race re-reads the fresh record and retries once.
+    /// `Ok(false)` when the trigger is gone, became another trigger, or kept changing.
+    pub async fn stamp_trigger_fire(
         &self,
         project: ProjectRef<'_>,
         function: &str,
-        previous: &crate::function::FunctionTrigger,
-        next: &crate::function::FunctionTrigger,
+        listed: &crate::function::FunctionTrigger,
+        minute_stamp: i64,
     ) -> Result<bool, DeployError> {
-        let key = crate::function::keys::trigger(project.as_str(), function, &previous.id);
-        let expected =
-            serde_json::to_vec(previous).map_err(|e| DeployError::Serde(e.to_string()))?;
-        let bytes = serde_json::to_vec(next).map_err(|e| DeployError::Serde(e.to_string()))?;
-        Ok(self
-            .kv
-            .compare_and_swap(&key, Some(&expected), bytes)
-            .await?)
+        let key = crate::function::keys::trigger(project.as_str(), function, &listed.id);
+        for _attempt in 0..2 {
+            let Some(raw) = self.kv.get(&key).await? else {
+                return Ok(false); // unregistered meanwhile: never resurrect it
+            };
+            let current: crate::function::FunctionTrigger =
+                serde_json::from_slice(&raw).map_err(|e| DeployError::Serde(e.to_string()))?;
+            if current.kind != listed.kind {
+                return Ok(false); // rewritten into another trigger: not the one that fired
+            }
+            let next = crate::function::FunctionTrigger {
+                last_fired_minute: Some(minute_stamp),
+                ..current
+            };
+            let bytes = serde_json::to_vec(&next).map_err(|e| DeployError::Serde(e.to_string()))?;
+            if self.kv.compare_and_swap(&key, Some(&raw), bytes).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Load one stored trigger, if any.
@@ -6964,13 +6979,16 @@ mod tests {
         );
     }
 
-    /// The review's L3: the scheduler's post-fire stamp is a compare-and-swap — it updates the
-    /// record it listed, and never resurrects a trigger unregistered (or rewritten) meanwhile.
+    /// The review's L3 (+ delta L4): the scheduler's post-fire stamp is a compare-and-swap on the
+    /// RAW stored bytes — it updates the record it fired (also one stored in an older serialized
+    /// shape), never resurrects a trigger unregistered meanwhile, and leaves a trigger rewritten
+    /// into another one alone.
     #[tokio::test]
     async fn a_stale_trigger_write_back_never_resurrects_it() {
         use crate::function::{FunctionTrigger, TriggerKind};
-        use crate::kv::MemoryKv;
-        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let listed = FunctionTrigger {
             id: "decl-cron-x".into(),
             kind: TriggerKind::Cron {
@@ -6979,51 +6997,38 @@ mod tests {
             },
             last_fired_minute: None,
         };
-        let stamped = FunctionTrigger {
-            last_fired_minute: Some(7),
-            ..listed.clone()
-        };
         let p = ProjectRef::DEFAULT;
-        store.put_trigger(p, "f", &listed).await.unwrap();
-        // Unchanged: the stamp lands.
-        assert!(
-            store
-                .update_trigger(p, "f", &listed, &stamped)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
-            Some(stamped.clone())
-        );
-        // Removed while the fire ran: the write-back is refused, nothing reappears.
+        let key = crate::function::keys::trigger(p.as_str(), "f", "decl-cron-x");
+        let get = || store.get_trigger(p, "f", "decl-cron-x");
+        // An OLDER serialized shape of the same record (field order, spacing, an explicit default):
+        // a re-serialization would never match it; the raw-bytes CAS stamps it.
+        kv.put(
+            &key,
+            br#"{ "kind": {"type":"cron","schedule":"* * * * *","overlap":"Skip"}, "id": "decl-cron-x" }"#
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(store.stamp_trigger_fire(p, "f", &listed, 7).await.unwrap());
+        assert_eq!(get().await.unwrap().unwrap().last_fired_minute, Some(7));
+        // Stamped again (the listing is stale: it still says `None`): lands on the fresh record.
+        assert!(store.stamp_trigger_fire(p, "f", &listed, 8).await.unwrap());
+        assert_eq!(get().await.unwrap().unwrap().last_fired_minute, Some(8));
+        // Removed while the fire ran: refused, nothing reappears.
         store.delete_trigger(p, "f", "decl-cron-x").await.unwrap();
-        assert!(
-            !store
-                .update_trigger(p, "f", &stamped, &stamped)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
-            None
-        );
-        // Rewritten meanwhile: refused, the newer record stays.
-        store.put_trigger(p, "f", &listed).await.unwrap();
+        assert!(!store.stamp_trigger_fire(p, "f", &listed, 9).await.unwrap());
+        assert_eq!(get().await.unwrap(), None);
+        // Rewritten into another trigger meanwhile: left alone.
         let other = FunctionTrigger {
-            last_fired_minute: Some(9),
+            kind: TriggerKind::Cron {
+                schedule: "0 0 * * *".into(),
+                overlap: Default::default(),
+            },
             ..listed.clone()
         };
-        assert!(
-            !store
-                .update_trigger(p, "f", &stamped, &other)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.get_trigger(p, "f", "decl-cron-x").await.unwrap(),
-            Some(listed)
-        );
+        store.put_trigger(p, "f", &other).await.unwrap();
+        assert!(!store.stamp_trigger_fire(p, "f", &listed, 10).await.unwrap());
+        assert_eq!(get().await.unwrap(), Some(other));
     }
 
     #[tokio::test]

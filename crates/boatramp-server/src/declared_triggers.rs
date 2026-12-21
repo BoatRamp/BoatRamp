@@ -205,11 +205,90 @@ pub(crate) async fn register_missing(
     Ok(())
 }
 
+/// Per-(project, function, trigger id) retry backoff for the scheduler's re-sync: a declared
+/// trigger whose registration failed is not retried every pass (a broken cloud provider would be
+/// hammered), but after a delay that doubles per failure — 30 s up to 30 min — and is forgotten on
+/// success.
+#[derive(Default)]
+pub(crate) struct ResyncBackoff {
+    entries: std::collections::HashMap<
+        (String, String, String),
+        (std::time::Instant, std::time::Duration),
+    >,
+}
+
+impl ResyncBackoff {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    fn key(project: ProjectRef<'_>, function: &str, id: &str) -> (String, String, String) {
+        (
+            project.as_str().to_string(),
+            function.to_string(),
+            id.to_string(),
+        )
+    }
+
+    /// Whether `id` may be retried at `now`.
+    pub(crate) fn ready(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+        id: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.entries
+            .get(&Self::key(project, function, id))
+            .is_none_or(|(until, _)| now >= *until)
+    }
+
+    /// Record a failed registration at `now`: the next retry waits the (doubled) delay.
+    pub(crate) fn failed(
+        &mut self,
+        project: ProjectRef<'_>,
+        function: &str,
+        id: &str,
+        now: std::time::Instant,
+    ) {
+        let key = Self::key(project, function, id);
+        let delay = self
+            .entries
+            .get(&key)
+            .map_or(Self::FIRST, |(_, d)| (*d * 2).min(Self::MAX));
+        self.entries.insert(key, (now + delay, delay));
+        if self.entries.len() > 4096 {
+            // Bounded: drop the expired ones (a stale entry only ever delays a retry).
+            self.entries.retain(|_, (until, _)| *until > now);
+        }
+    }
+
+    /// Forget `id` (registered, or no longer wanted).
+    pub(crate) fn succeeded(&mut self, project: ProjectRef<'_>, function: &str, id: &str) {
+        self.entries.remove(&Self::key(project, function, id));
+    }
+}
+
+/// Whether function `f` (as this re-sync pass read it) is still the stored one — same ACTIVE version,
+/// same config. Checked right before EVERY re-sync write: a deploy / rollback that lands mid-pass
+/// owns the triggers from then on, so a stale pass never writes against the new version.
+async fn still_current(
+    deploy: &DeployStore,
+    project: ProjectRef<'_>,
+    f: &boatramp_core::function::Function,
+) -> bool {
+    matches!(
+        deploy.get_function(project, &f.name).await,
+        Ok(Some(now)) if now.active == f.active && now.config == f.config
+    )
+}
+
 /// The scheduler's periodic self-heal: make function `f`'s deploy-managed triggers exactly what its
 /// ACTIVE version declares under its CURRENT config — removing any that drifted in (a failed prune,
-/// a concurrent writer) and registering any missing (a failed post-activation registration). The
-/// active component's declarations are cached by content hash, so a steady state costs one trigger
-/// listing per pass.
+/// a concurrent writer) and registering any missing (a failed post-activation registration, with a
+/// per-trigger backoff after a failure). The active component's declarations are cached by content
+/// hash, so a steady state costs one trigger listing per pass. Every write is preceded by a re-read
+/// of the function: if a deploy / rollback changed its active version or config meanwhile, the pass
+/// stops (the deploy path reconciles its own version).
 pub(crate) async fn resync(
     inner: &HandlerRuntimeInner,
     deploy: &DeployStore,
@@ -255,12 +334,52 @@ pub(crate) async fn resync(
         return;
     }
     tracing::info!(function = %f.name, "declared-trigger resync: correcting drift");
-    for result in [
-        prune(Some(inner), deploy, project, &f.name, &declared, &f.config).await,
-        register_missing(Some(inner), deploy, project, &f.name, &declared, &f.config).await,
-    ] {
-        if let Err(err) = result {
-            tracing::warn!(function = %f.name, %err, "declared-trigger resync failed");
+    for id in have.iter().filter(|id| !want.contains_key(*id)) {
+        if !still_current(deploy, project, f).await {
+            return;
+        }
+        if let Err(err) =
+            crate::function_runtime::unregister_trigger(Some(inner), deploy, project, &f.name, id)
+                .await
+        {
+            tracing::warn!(function = %f.name, %id, %err, "declared-trigger resync: unregistering failed");
+        }
+    }
+    for (id, t) in want.iter().filter(|(id, _)| !have.contains(*id)) {
+        let now = std::time::Instant::now();
+        let ready = inner
+            .declared_trigger_backoff
+            .lock()
+            .map(|b| b.ready(project, &f.name, id, now))
+            .unwrap_or(true);
+        if !ready {
+            continue;
+        }
+        let Some(kind) = t.to_kind() else { continue };
+        if !still_current(deploy, project, f).await {
+            return;
+        }
+        let trigger = boatramp_core::function::FunctionTrigger {
+            id: id.clone(),
+            kind,
+            last_fired_minute: None,
+        };
+        let result = crate::function_runtime::register_trigger(
+            Some(inner),
+            deploy,
+            project,
+            &f.name,
+            &trigger,
+        )
+        .await;
+        if let Ok(mut b) = inner.declared_trigger_backoff.lock() {
+            match &result {
+                Ok(()) => b.succeeded(project, &f.name, id),
+                Err(_) => b.failed(project, &f.name, id, now),
+            }
+        }
+        if let Err((_, msg)) = result {
+            tracing::warn!(function = %f.name, %id, error = %msg.trim(), "declared-trigger resync: registering failed (backing off)");
         }
     }
 }
@@ -318,4 +437,180 @@ pub(crate) fn reconcile_failed(name: &str, err: &str) -> Response {
         ),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRIGGERS_SDK: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/triggers-sdk.wasm");
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+
+    /// A runtime on an in-memory (UNWATCHABLE) store, the fixtures uploaded, and the config that
+    /// grants every trigger `triggers-sdk` declares.
+    async fn setup() -> (
+        HandlerRuntime,
+        DeployStore,
+        String,
+        String,
+        boatramp_core::function::FunctionConfig,
+    ) {
+        use futures::StreamExt as _;
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let storage: Arc<dyn boatramp_core::Storage> =
+            Arc::new(crate::tests::MemStorage::default());
+        let deploy = DeployStore::new(storage.clone(), kv.clone());
+        let engine =
+            boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 4).unwrap();
+        let rt = HandlerRuntime::new(engine, kv, storage, None, None);
+        let mut hashes = Vec::new();
+        for bytes in [TRIGGERS_SDK, HTTP_200] {
+            let hash = boatramp_core::deploy::sha256_hex(bytes);
+            let stream: boatramp_core::ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from_static(bytes)) }).boxed();
+            deploy.put_blob(&hash, stream).await.unwrap();
+            hashes.push(hash);
+        }
+        let config: boatramp_core::function::FunctionConfig = serde_json::from_value(serde_json::json!({
+            "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
+            "webhook": { "secret_env": "BR_TRIGGERS_WEBHOOK_SECRET" },
+        }))
+        .unwrap();
+        (rt, deploy, hashes.remove(0), hashes.remove(0), config)
+    }
+
+    fn function(
+        component: &str,
+        config: &boatramp_core::function::FunctionConfig,
+    ) -> boatramp_core::function::Function {
+        boatramp_core::function::Function::new(
+            "trig",
+            boatramp_core::function::Owner::Project("default".into()),
+            component,
+            config.clone(),
+            boatramp_core::function::Lifecycle::Independent,
+            0,
+        )
+    }
+
+    async fn decl_kinds(deploy: &DeployStore) -> Vec<String> {
+        let mut k: Vec<String> = deploy
+            .list_triggers(ProjectRef::DEFAULT, "trig")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.id.starts_with(DECLARED_ID_PREFIX))
+            .map(|t| t.id.split('-').nth(1).unwrap().to_string())
+            .collect();
+        k.sort();
+        k
+    }
+
+    /// The delta review's L1: a re-sync pass that read the function BEFORE a concurrent deploy /
+    /// rollback never writes against the new state — it re-reads the function before every write.
+    #[tokio::test]
+    async fn a_stale_resync_pass_never_writes() {
+        let (rt, deploy, triggers, raw, config) = setup().await;
+        let inner = rt.inner.as_deref().unwrap();
+        let p = ProjectRef::DEFAULT;
+        // Stored: the raw version (declares nothing). A stale pass still sees the triggers version:
+        // it would REGISTER its triggers — it must not.
+        let live = function(&raw, &config);
+        deploy.put_function(p, &live).await.unwrap();
+        let stale = function(&triggers, &config);
+        resync(inner, &deploy, p, &stale).await;
+        assert!(
+            decl_kinds(&deploy).await.is_empty(),
+            "registered against a superseded snapshot"
+        );
+        // A current pass on the triggers version registers them (blob fails: unwatchable store).
+        deploy.put_function(p, &stale).await.unwrap();
+        resync(inner, &deploy, p, &stale).await;
+        assert_eq!(decl_kinds(&deploy).await, ["cron", "queue"]);
+        // Stored: back to raw. A stale pass that still sees the triggers version would UNREGISTER
+        // nothing here; one that sees raw while triggers is live would prune them — must not.
+        let stale_raw = function(&raw, &config);
+        resync(inner, &deploy, p, &stale_raw).await;
+        assert_eq!(
+            decl_kinds(&deploy).await,
+            ["cron", "queue"],
+            "pruned against a superseded snapshot"
+        );
+        // A config change is a change too.
+        let mut other = config.clone();
+        other.trigger_grants.queue.clear();
+        resync(inner, &deploy, p, &function(&triggers, &other)).await;
+        assert_eq!(decl_kinds(&deploy).await, ["cron", "queue"]);
+    }
+
+    /// The delta review's L2: a declared trigger whose registration fails is not retried every pass
+    /// but backs off per (function, trigger).
+    #[tokio::test]
+    async fn a_failing_registration_backs_off() {
+        let (rt, deploy, triggers, _raw, config) = setup().await;
+        let inner = rt.inner.as_deref().unwrap();
+        let p = ProjectRef::DEFAULT;
+        let f = function(&triggers, &config);
+        deploy.put_function(p, &f).await.unwrap();
+        let blob = DeclaredTrigger::Blob {
+            source: "uploads/".into(),
+        }
+        .stored_id();
+        resync(inner, &deploy, p, &f).await;
+        let delay = |rt: &HandlerRuntime| {
+            rt.inner
+                .as_deref()
+                .unwrap()
+                .declared_trigger_backoff
+                .lock()
+                .unwrap()
+                .entries[&ResyncBackoff::key(p, "trig", &blob)]
+                .1
+        };
+        assert_eq!(delay(&rt), ResyncBackoff::FIRST);
+        // The next passes within the delay do not retry (a retry would double the delay).
+        resync(inner, &deploy, p, &f).await;
+        resync(inner, &deploy, p, &f).await;
+        assert_eq!(delay(&rt), ResyncBackoff::FIRST);
+        assert_eq!(decl_kinds(&deploy).await, ["cron", "queue"]);
+    }
+
+    #[test]
+    fn resync_backoff_doubles_to_a_cap_and_resets_on_success() {
+        let p = ProjectRef::DEFAULT;
+        let t0 = std::time::Instant::now();
+        let mut b = ResyncBackoff::default();
+        assert!(b.ready(p, "f", "decl-blob-1", t0));
+        b.failed(p, "f", "decl-blob-1", t0);
+        assert!(!b.ready(
+            p,
+            "f",
+            "decl-blob-1",
+            t0 + std::time::Duration::from_secs(29)
+        ));
+        assert!(b.ready(
+            p,
+            "f",
+            "decl-blob-1",
+            t0 + std::time::Duration::from_secs(30)
+        ));
+        // Per (function, trigger): another trigger is unaffected.
+        assert!(b.ready(p, "f", "decl-blob-2", t0));
+        assert!(b.ready(p, "g", "decl-blob-1", t0));
+        // Doubles per failure, capped at 30 min.
+        let mut now = t0;
+        let mut last = std::time::Duration::ZERO;
+        for _ in 0..12 {
+            now += std::time::Duration::from_secs(3600);
+            b.failed(p, "f", "decl-blob-1", now);
+            let (until, delay) = b.entries[&ResyncBackoff::key(p, "f", "decl-blob-1")];
+            assert!(delay >= last && delay <= ResyncBackoff::MAX);
+            assert_eq!(until, now + delay);
+            last = delay;
+        }
+        assert_eq!(last, ResyncBackoff::MAX);
+        b.succeeded(p, "f", "decl-blob-1");
+        assert!(b.ready(p, "f", "decl-blob-1", now));
+    }
 }

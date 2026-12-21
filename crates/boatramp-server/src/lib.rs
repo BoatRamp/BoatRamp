@@ -565,6 +565,8 @@ struct HandlerRuntimeInner {
     /// The declared triggers of a component, by its CONTENT hash (immutable, so never stale): the
     /// scheduler's declared-trigger re-sync reads a function's active component once, not every
     /// pass. Bounded (cleared when it grows past a cap).
+    /// The declared-trigger re-sync's per-trigger retry backoff (after a failed registration).
+    declared_trigger_backoff: std::sync::Mutex<crate::declared_triggers::ResyncBackoff>,
     declared_triggers_cache: std::sync::Mutex<
         std::collections::HashMap<
             String,
@@ -1125,6 +1127,7 @@ impl HandlerRuntime {
                 data_dir: std::sync::OnceLock::new(),
                 max_component_bytes: std::sync::OnceLock::new(),
                 allow_env_secret_refs: std::sync::OnceLock::new(),
+                declared_trigger_backoff: std::sync::Mutex::new(Default::default()),
                 declared_triggers_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
                 require_tenancy_declaration: std::sync::OnceLock::new(),
                 allow_cross_tenant_db: std::sync::OnceLock::new(),

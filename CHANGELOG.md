@@ -90,7 +90,10 @@ existing deployment's config, data or guests.
   function's deploy-managed (`decl-`) triggers always equal the active version's declarations: the
   ones a version drops are unregistered BEFORE it activates (a failure refuses the activation), the
   ones it adds after; the scheduler re-syncs them against the active version + config, so drift
-  self-heals; a rollback re-applies the target version's set (refused when the current config does
+  self-heals (each re-sync write re-checks that the function's active version and config are
+  unchanged, so a pass racing a deploy never writes against the new state, and a failing
+  registration backs off per trigger, 30 s doubling to 30 min); a rollback re-applies the target
+  version's set (refused when the current config does
   not grant it); `function rm` unregisters everything and refuses to finish if it cannot; an
   operator's `function trigger add/rm` cannot touch them. Every trigger delivery (cron, queue,
   blob, webhook) now carries the host-sealed `x-boatramp-trigger: <kind>` provenance, and the new
@@ -224,7 +227,9 @@ existing deployment's config, data or guests.
   pipeline.
 - **A removed function cron can no longer reappear.** The scheduler stamped a fired cron trigger
   with a blind write, which re-created a trigger removed while it fired; the stamp is now a
-  compare-and-swap on the record it fired.
+  compare-and-swap on the stored record's raw bytes (so a record in an older serialized shape is
+  still stamped), retried once against the fresh record, and never applied to a trigger removed or
+  rewritten into another one.
 
 - **A consumer group could miss a message published right after it registered on another node
   (cluster).**
