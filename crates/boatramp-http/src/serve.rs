@@ -186,7 +186,8 @@ impl<IO> Rewind<IO> {
     }
 
     /// The wrapped transport — so the `sendfile` fast-path can reach the underlying
-    /// socket through the classify wrapper.
+    /// socket through the classify wrapper. (Linux only, like that fast path.)
+    #[cfg(target_os = "linux")]
     pub(crate) fn get_ref(&self) -> &IO {
         &self.inner
     }
@@ -208,11 +209,6 @@ pub(crate) fn sendfile_socket<IO: std::any::Any>(io: &IO) -> Option<&tokio::net:
     if let Some(rw) = any.downcast_ref::<Rewind<tokio::net::TcpStream>>() {
         return Some(rw.get_ref());
     }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn sendfile_socket<IO: std::any::Any>(_io: &IO) -> Option<&tokio::net::TcpStream> {
     None
 }
 
