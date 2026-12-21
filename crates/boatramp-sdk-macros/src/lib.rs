@@ -88,6 +88,7 @@ struct HandlerArgs {
     caller_required: bool,
     authorize: Option<(String, Span)>,
     stream: bool,
+    subgraph: bool,
 }
 
 enum Arg {
@@ -96,6 +97,7 @@ enum Arg {
     Caller(Ident),
     Authorize(LitStr),
     Stream,
+    Subgraph,
 }
 
 impl Parse for Arg {
@@ -103,6 +105,7 @@ impl Parse for Arg {
         let key: Ident = input.parse()?;
         match key.to_string().as_str() {
             "stream" => Ok(Self::Stream),
+            "subgraph" => Ok(Self::Subgraph),
             "route" => {
                 input.parse::<Token![=]>()?;
                 Ok(Self::Route(input.parse()?))
@@ -134,7 +137,7 @@ impl Parse for Arg {
                 key.span(),
                 format!(
                     "unknown #[handler] argument `{other}` (expected route, methods, caller, \
-                     authorize, stream)"
+                     authorize, stream, subgraph)"
                 ),
             )),
         }
@@ -181,6 +184,7 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
             Arg::Caller(_) => "caller",
             Arg::Authorize(_) => "authorize",
             Arg::Stream => "stream",
+            Arg::Subgraph => "subgraph",
         };
         if !seen.insert(key) {
             return Err(syn::Error::new(
@@ -190,6 +194,7 @@ fn parse_handler_args(attr: TokenStream) -> syn::Result<HandlerArgs> {
         }
         match arg {
             Arg::Stream => out.stream = true,
+            Arg::Subgraph => out.subgraph = true,
             Arg::Route(l) => {
                 let v = l.value();
                 let (method, path) = match v.split_once(char::is_whitespace) {
@@ -339,6 +344,11 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
     }
     if stream {
         obj.insert("streaming".into(), true.into());
+    }
+    // A GraphQL federation subgraph: the host auto-registers it on deploy (it introspects
+    // `{ _service { sdl } }` and composes the supergraph).
+    if args.subgraph {
+        obj.insert("subgraph".into(), true.into());
     }
     if let Some((a, _)) = &args.authorize {
         obj.insert("authorize".into(), a.clone().into());
@@ -557,7 +567,10 @@ fn validate_pattern(p: &str) -> Result<(), String> {
 /// - `caller = required` — `401` before the handler runs without a host-verified caller;
 /// - `authorize = "<criterion>"` — evaluated by the component's policy before the handler runs;
 /// - `stream` — the handler writes a [`ResponseStream`]; the route is declared streaming in the
-///   manifest (configure the host route with `streaming = true`).
+///   manifest (configure the host route with `streaming = true`);
+/// - `subgraph` — the component is a GraphQL federation subgraph (the manifest's `subgraph`
+///   marker: the host introspects `{ _service { sdl } }` and registers it on deploy). Serve the
+///   route with `boatramp_sdk::subgraph::Subgraph`.
 ///
 /// The handler returns anything implementing `IntoResponse` (e.g. `Result<Response>`); an error
 /// becomes its HTTP status or a sanitized `500`. Each handler also emits its manifest line (the
@@ -582,7 +595,7 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// fn handle(ctx: Ctx, req: Request) -> Result<Response> { … }
 /// ```
 ///
-/// Accepts `caller = required` and `authorize = "…"` like [`macro@handler`].
+/// Accepts `caller = required`, `authorize = "…"` and `subgraph` like [`macro@handler`].
 #[proc_macro_attribute]
 pub fn http(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = match parse_handler_args(attr) {

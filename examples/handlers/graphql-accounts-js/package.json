@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-graphql-accounts-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The `accounts` GraphQL federation subgraph on @boatramp/sdk/subgraph (TypeScript): owns the User entity and the users root field.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

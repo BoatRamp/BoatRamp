@@ -76,6 +76,8 @@ export interface RouteRow {
   authorize: string | undefined;
   stream: boolean;
   http: boolean;
+  /** A federation subgraph route (`subgraph: true`). */
+  subgraph?: boolean;
 }
 
 /** What a build produced. */
@@ -252,6 +254,7 @@ interface ProbeHandler {
   caller: string;
   authorize: string | undefined;
   stream: boolean;
+  subgraph?: boolean;
   name: string | undefined;
   catchAll: boolean;
   site: string | undefined;
@@ -567,6 +570,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       authorize: h.authorize,
       stream: h.stream,
       http: h.catchAll,
+      ...(h.subgraph ? { subgraph: true } : {}),
     };
   });
   consumers.forEach((c, i) => {
@@ -748,6 +752,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       name: h.fn,
       ...(triggers ? { triggers } : {}),
       ...(h.stream ? { streaming: true } : {}),
+      ...(h.subgraph ? { subgraph: true } : {}),
       ...(h.authorize ? { authorize: h.authorize } : {}),
       handler: info,
     };

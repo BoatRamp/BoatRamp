@@ -19,6 +19,7 @@ interface Def {
   authorize: string | undefined;
   stream: boolean;
   name: string | undefined;
+  subgraph?: boolean;
   catchAll: boolean;
   site: string | undefined;
 }
@@ -38,6 +39,7 @@ try {
     authorize: d.authorize,
     stream: d.stream,
     name: d.name,
+    subgraph: d.subgraph === true,
     catchAll: d.catchAll,
     site: d.site,
   }));

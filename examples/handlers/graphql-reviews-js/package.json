@@ -1,0 +1,16 @@
+{
+  "name": "boatramp-example-graphql-reviews-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The `reviews` GraphQL federation subgraph on @boatramp/sdk/subgraph (TypeScript): contributes User.reviews (from _entities representations) and topReviews.",
+  "boatramp": {
+    "entry": "src/index.ts"
+  },
+  "scripts": {
+    "build": "boatramp function build"
+  },
+  "dependencies": {
+    "@boatramp/sdk": "file:../../../packages/sdk"
+  }
+}

@@ -64,6 +64,10 @@
       "types": "./dist/connect/index.d.ts",
       "default": "./dist/connect/index.js"
     },
+    "./subgraph": {
+      "types": "./dist/subgraph.d.ts",
+      "default": "./dist/subgraph.js"
+    },
     "./run": {
       "types": "./dist/run.d.ts",
       "default": "./dist/run.js"
@@ -180,7 +184,8 @@
     "@bytecodealliance/jco": "1.43.0",
     "acorn": "8.17.0",
     "acorn-walk": "8.3.5",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "graphql": "17.1.0"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.11.0"

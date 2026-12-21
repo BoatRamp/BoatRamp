@@ -76,6 +76,7 @@ pub mod secret;
 pub mod secrets;
 pub mod session;
 pub mod sql;
+pub mod subgraph;
 pub mod target_context;
 pub mod tcp;
 pub mod tenancy;

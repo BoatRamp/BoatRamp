@@ -1,0 +1,25 @@
+# The `accounts` GraphQL federation subgraph on the boatramp SDK (`subgraph`): owns the `User` entity
+# (keyed by `id`) and the `users` root field. The SDK port of `graphql-accounts` (kept as the raw ABI
+# fixture); the federation conformance test (boatramp-server) runs both. Built with
+# `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-graphql-accounts-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

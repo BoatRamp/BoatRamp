@@ -9747,16 +9747,128 @@ async fn site_handler_invoke_withheld_by_site() {
 #[cfg(feature = "handlers")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn federation_gateway_stitches_real_subgraph_functions() {
+    federation_gate(
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-accounts.wasm"),
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-reviews.wasm"),
+        "raw",
+    )
+    .await;
+}
+
+/// The same gate with both subgraphs written on the handler SDK (`subgraph`:
+/// `examples/handlers/graphql-{accounts,reviews}-sdk`), which also carry the manifest's
+/// `subgraph` marker.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federation_gateway_stitches_real_subgraph_functions_rust_sdk() {
+    federation_gate(
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-accounts-sdk.wasm"),
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-reviews-sdk.wasm"),
+        "rust-sdk",
+    )
+    .await;
+}
+
+/// The same gate with the JavaScript SDK's subgraphs (`@boatramp/sdk/subgraph`:
+/// `examples/handlers/graphql-{accounts,reviews}-js`, built into `BOATRAMP_JS_SDK_FIXTURES`).
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+async fn federation_gateway_stitches_real_subgraph_functions_js_sdk() {
+    let accounts = js_fixture::js_sdk_fixture("graphql-accounts-js");
+    let reviews = js_fixture::js_sdk_fixture("graphql-reviews-js");
+    federation_gate(&accounts, &reviews, "js-sdk").await;
+}
+
+/// A component that self-declares a subgraph (the SDK's `#[handler(…, subgraph)]` /
+/// `subgraph(...)` manifest marker) is AUTO-REGISTERED by a plain function deploy through the real
+/// `PUT /api/functions/<name>` path: the host reads the marker, introspects the pending version's
+/// `{ _service { sdl } }` on the engine and publishes the SDL. The raw fixture (no marker) deploys
+/// without touching the registry.
+#[cfg(feature = "handlers")]
+async fn subgraph_auto_registration_gate(marked: &[u8], label: &str) {
+    use boatramp_core::kv::KvStore;
+    use boatramp_handlers::{HandlerEngine, Limits};
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let engine = HandlerEngine::new(Limits::default(), 4).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    runtime.set_invoker(deploy.clone());
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+
+    let put = |name: &'static str, component: Vec<u8>| {
+        let (app, deploy) = (app.clone(), deploy.clone());
+        async move {
+            let hash = sha256_hex(&component);
+            let stream: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from(component)) }).boxed();
+            deploy.put_blob(&hash, stream).await.unwrap();
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/api/functions/{name}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({ "component": hash })).unwrap(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+
+    let (status, body) = put("accounts", marked.to_vec()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let sdl = kv
+        .get("graphql/default/subgraph/accounts")
+        .await
+        .unwrap()
+        .expect("the marked subgraph was auto-registered on deploy");
+    let sdl = String::from_utf8(sdl).unwrap();
+    assert!(sdl.contains("type User @key(fields: \"id\")"), "{sdl}");
+
+    const RAW: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-accounts.wasm");
+    let (status, body) = put("legacy", RAW.to_vec()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(
+        kv.get("graphql/default/subgraph/legacy")
+            .await
+            .unwrap()
+            .is_none(),
+        "a component without the marker deploys without touching the registry"
+    );
+    println!("SUBGRAPH AUTO-REGISTRATION OK [{label}]");
+}
+
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_declared_subgraph_auto_registers_on_deploy_rust_sdk() {
+    subgraph_auto_registration_gate(
+        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-accounts-sdk.wasm"),
+        "rust-sdk",
+    )
+    .await;
+}
+
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the JS SDK components built (BOATRAMP_JS_SDK_FIXTURES)"]
+async fn a_self_declared_subgraph_auto_registers_on_deploy_js_sdk() {
+    let accounts = js_fixture::js_sdk_fixture("graphql-accounts-js");
+    subgraph_auto_registration_gate(&accounts, "js-sdk").await;
+}
+
+#[cfg(feature = "handlers")]
+async fn federation_gate(accounts: &[u8], reviews: &[u8], label: &str) {
     use boatramp_core::config::{
         DeployConfig, HandlerConfig, HandlerGraphqlConfig, HandlersSiteConfig, SiteConfig,
     };
     use boatramp_core::kv::KvStore;
     use boatramp_handlers::{HandlerEngine, Limits};
 
-    const ACCOUNTS: &[u8] =
-        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-accounts.wasm");
-    const REVIEWS: &[u8] =
-        include_bytes!("../../boatramp-handlers/tests/fixtures/graphql-reviews.wasm");
     const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
 
     let storage = Arc::new(MemStorage::default());
@@ -9764,8 +9876,8 @@ async fn federation_gateway_stitches_real_subgraph_functions() {
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
     // The two subgraphs are ordinary functions; the gateway invokes each by name.
-    deploy_test_function(&deploy, "accounts", ACCOUNTS, Vec::new()).await;
-    deploy_test_function(&deploy, "reviews", REVIEWS, Vec::new()).await;
+    deploy_test_function(&deploy, "accounts", accounts, Vec::new()).await;
+    deploy_test_function(&deploy, "reviews", reviews, Vec::new()).await;
 
     // Seed the subgraph registry the way a successful publish would (the publish path has
     // its own unit tests). These two compose into a `User` supergraph: `accounts` owns the
@@ -9903,6 +10015,7 @@ async fn federation_gateway_stitches_real_subgraph_functions() {
         out["data"]["users"][1]["reviews"][0]["body"],
         serde_json::json!("review for 2")
     );
+    println!("FEDERATION GATEWAY STITCH OK [{label}]");
 }
 
 /// CI PERF GATE (image-serve-latency Ask B — gateway follow-up): the federated `/graphql` gateway

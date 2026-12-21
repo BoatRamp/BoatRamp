@@ -48,6 +48,10 @@ serde_json = { workspace = true }
 inventory = { workspace = true }
 # `connect`: the Connect / gRPC-web wire codec the host's own Connect paths use (std only).
 boatramp-connect-frame = { workspace = true }
+# `subgraph`: the GraphQL parser the host's own federation gateway uses (async-graphql's; no
+# async-graphql runtime), so a subgraph parses exactly what the gateway sends.
+async-graphql-parser = "7"
+async-graphql-value = "7"
 # `Timestamp` / `civil::Date` cells in typed rows (crate policy: jiff, never chrono).
 jiff = { workspace = true }
 

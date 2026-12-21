@@ -1,0 +1,26 @@
+# The `reviews` GraphQL federation subgraph on the boatramp SDK (`subgraph`): contributes
+# `User.reviews` (resolved from `_entities` representations) and `topReviews`. The SDK port of
+# `graphql-reviews` (kept as the raw ABI
+# fixture); the federation conformance test (boatramp-server) runs both. Built with
+# `boatramp function build`. Excluded from the workspace.
+[package]
+name = "boatramp-example-graphql-reviews-sdk"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root (also excluded by the repo root), so it builds the same from any checkout
+# location, including a nested git worktree.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boatramp-sdk = { path = "../../../crates/boatramp-sdk" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true

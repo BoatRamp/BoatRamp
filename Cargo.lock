@@ -2131,6 +2131,8 @@ dependencies = [
 name = "boatramp-sdk"
 version = "0.77.3"
 dependencies = [
+ "async-graphql-parser",
+ "async-graphql-value",
  "boatramp-connect-frame",
  "boatramp-sdk-macros",
  "boatramp-types",

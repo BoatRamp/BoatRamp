@@ -53,6 +53,12 @@ export interface HandlerOptions {
   stream?: boolean;
   /** A name for the route table (default: derived by the build from the declaration). */
   name?: string;
+  /**
+   * The component is a GraphQL federation subgraph (the manifest's `subgraph` marker: the host
+   * introspects `{ _service { sdl } }` and registers it on deploy). Serve the route with
+   * `Subgraph` from `@boatramp/sdk/subgraph`.
+   */
+  subgraph?: boolean;
 }
 
 /** What a handler may return: a `Response`, or a body (`string` → text, bytes, else JSON). */
@@ -77,6 +83,8 @@ export interface HandlerDef {
   readonly authorize: string | undefined;
   readonly stream: boolean;
   readonly name: string | undefined;
+  /** The component is a federation subgraph (`subgraph: true`). */
+  readonly subgraph: boolean;
   /** `http(fn)`: a single-function component (receives every request). */
   readonly catchAll: boolean;
   /** @internal Where `handler(...)` was called (build-time probe only). */
@@ -172,6 +180,7 @@ export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
     authorize: opts.authorize,
     stream: opts.stream === true,
     name: opts.name,
+    subgraph: opts.subgraph === true,
     catchAll: false,
     fn,
     pattern,
@@ -193,6 +202,7 @@ export function http(
     authorize: opts.authorize,
     stream: opts.stream === true,
     name: opts.name,
+    subgraph: opts.subgraph === true,
     catchAll: true,
     fn,
     pattern: undefined,
