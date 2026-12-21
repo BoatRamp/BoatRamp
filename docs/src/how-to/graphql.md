@@ -301,8 +301,9 @@ A **function subgraph** registers itself — no hand-written SDL, and often **no
 at all**:
 
 - **Zero-touch.** A component that self-declares a subgraph — a `"subgraph": true` entry in
-  its `boatramp:function-manifest` custom section (any guest toolchain that emits the marker
-  qualifies) — is **auto-registered on deploy**: boatramp reads the marker from the uploaded
+  its `boatramp:function-manifest` custom section, which the SDK writes for
+  `#[handler(…, subgraph)]` / `handler({ …, subgraph: true })` (any guest toolchain that emits
+  the marker qualifies) — is **auto-registered on deploy**: boatramp reads the marker from the uploaded
   component, introspects the pending version's `_service { sdl }`, and publishes it. Just
   `boatramp deploy` (or `PUT /api/functions/accounts`) — the subgraph joins the supergraph
   automatically.
@@ -378,10 +379,13 @@ subgraph** — it must expose the standard federation contract:
 - `Query._entities(representations: [_Any!]!): [_Entity]!` resolving entities by
   their `@key`.
 
-You do not write these by hand: a GraphQL library with federation support
-provides them. With [async-graphql], derive your entity types and mark their
-key with `#[graphql(entity)]` resolvers; the library generates `_service` and
-`_entities`. boatramp's gateway then speaks exactly this contract to your
+You do not write these by hand. With the handler SDK, declare the route as a subgraph and give
+`Subgraph` your SDL and resolvers — it answers `_service` and `_entities`, executes the root
+fields, and applies field-level `authorize` through your Policy
+([Serve a GraphQL subgraph](./author-with-the-sdk.md#serve-a-graphql-subgraph)); the `subgraph`
+marker it writes also makes a deploy register the subgraph. Any other GraphQL library with
+federation support works too (with [async-graphql], derive your entity types and mark their key
+with `#[graphql(entity)]` resolvers). boatramp's gateway then speaks exactly this contract to your
 subgraph — the schema semantics stay in your code.
 
 > **Scope.** Core federation — `@key` entities, `@external`/`@shareable`, root

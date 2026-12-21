@@ -441,6 +441,8 @@ pub enum FunctionOutput {
         requires: Vec<String>,
         /// The SDK handlers it registers.
         handlers: usize,
+        /// The deploy `imports` its imports need granted (what its project-config entry lists).
+        imports: Vec<String>,
     },
     /// `function routes` — the handlers a component registers.
     Routes(RoutesView),
@@ -534,6 +536,7 @@ impl crate::output::Rendered for FunctionOutput {
                 component,
                 requires,
                 handlers,
+                imports,
             } => {
                 writeln!(w, "built {}", component.display())?;
                 if *handlers > 0 {
@@ -549,6 +552,18 @@ impl crate::output::Rendered for FunctionOutput {
                         "(none)".to_string()
                     } else {
                         requires.join(", ")
+                    }
+                )?;
+                writeln!(
+                    w,
+                    "  imports: {}",
+                    if imports.is_empty() {
+                        "(none to grant)".to_string()
+                    } else {
+                        format!(
+                            "{} — list these in the component's `imports` (sync refuses an entry that does not)",
+                            imports.join(", ")
+                        )
                     }
                 )?;
                 writeln!(
@@ -844,6 +859,9 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
             let component = build_project(dir).await?;
             let bytes = tokio::fs::read(&component).await?;
             let (stamped, requires, handlers) = check_and_stamp(&bytes)?;
+            let imports = inspect::inspect(&stamped)
+                .map(|i| i.grant_tokens())
+                .unwrap_or_default();
             // Replace atomically (a new inode: never write through a hard link into cargo's deps/).
             let tmp = component.with_extension("wasm.stamping");
             tokio::fs::write(&tmp, &stamped).await?;
@@ -852,6 +870,7 @@ pub async fn run(args: FunctionArgs, config: &ProjectConfig) -> Result<FunctionO
                 component,
                 requires,
                 handlers,
+                imports,
             }
         }
         FunctionCommand::Routes { component, dir } => {
@@ -953,6 +972,8 @@ pub struct RoutesView {
     pub derived_requires: Vec<String>,
     /// The `requires` a build stamped into it (`None`: not stamped yet).
     pub stamped_requires: Option<Vec<String>>,
+    /// The deploy `imports` its imports need granted.
+    pub imports: Vec<String>,
 }
 
 impl RoutesView {
@@ -987,6 +1008,7 @@ impl RoutesView {
             complete: check.ok(),
             derived_requires: insp.derived_requires(),
             stamped_requires: insp.stamped_requires(),
+            imports: insp.grant_tokens(),
         })
     }
 
@@ -1105,6 +1127,7 @@ impl RoutesView {
                 t.join(", ")
             }
         };
+        writeln!(w, "imports to grant: {}", list(&self.imports))?;
         writeln!(w, "requires (derived): {}", list(&self.derived_requires))?;
         match &self.stamped_requires {
             Some(s) if *s == self.derived_requires => {

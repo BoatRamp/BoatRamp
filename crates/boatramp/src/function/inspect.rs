@@ -165,6 +165,18 @@ impl Inspection {
     }
 
     /// The handlers the manifest declares, with their lines.
+    /// The deploy `imports` tokens this component needs granted (sorted, unique): what its
+    /// handler / consumer entry in the project config must list — `sync` refuses an entry that
+    /// does not (`handler_validate`).
+    pub(crate) fn grant_tokens(&self) -> Vec<String> {
+        let tokens: BTreeSet<&str> = self
+            .imports
+            .iter()
+            .filter_map(|i| crate::handler_validate::import_token(i))
+            .collect();
+        tokens.into_iter().map(str::to_string).collect()
+    }
+
     pub(crate) fn declared(&self) -> Vec<(&HandlerInfo, &ManifestLine)> {
         self.lines
             .iter()
@@ -579,6 +591,22 @@ mod tests {
         assert!(counter.derived_requires().is_empty());
         assert!(counter.imports.contains("boatramp:handlers/sql-query"));
         assert!(!counter.imports.contains("boatramp:handlers/orm"));
+        // The grant lint: the deploy `imports` tokens the components need (what sync enforces).
+        #[cfg(feature = "handlers")]
+        {
+            assert_eq!(counter.grant_tokens(), ["sql"]);
+            assert!(
+                orders.grant_tokens().contains(&"sql".to_string()),
+                "{:?}",
+                orders.grant_tokens()
+            );
+            assert!(
+                !orders
+                    .grant_tokens()
+                    .iter()
+                    .any(|t| t.starts_with("wasi:http"))
+            );
+        }
         // The committed fixtures were built with `function build`: stamped, and in sync.
         assert_eq!(
             orders.stamped_requires(),

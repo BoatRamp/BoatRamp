@@ -258,7 +258,8 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdk-examples
         run: |
           for ex in sql-counter sql-named orders kv-counter event-consumer invoke-caller graphql-run-caller migrate-fn \
-            session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter; do
+            session-echo-sdk session-imap-bridge-sdk tcp-echo-sdk dns-publish-writer-sdk run-emitter \
+            connect-greeter-sdk connect-ticker-sdk graphql-accounts-sdk graphql-reviews-sdk; do
             ( cd "examples/handlers/$ex" \
               && cargo build --locked --release --target wasm32-wasip2 \
               && cargo clippy --locked --target wasm32-wasip2 -- -D warnings )
@@ -1277,7 +1278,8 @@ jobs:
   # migration function-step gate against a throwaway Postgres (owner DDL, binding split, ledger
   # guard, idempotent re-run, context gate, baseline). P3 adds session-echo-js (`session(...)`, the
   # session capability gate) and run-emitter-js (`run`, the durable-run gate, which runs its Rust
-  # twin here too). Each JS twin is `#[ignore]`d in-tree (it
+  # twin here too); P4 adds connect-js (`@boatramp/sdk/connect`, the greeter + ticker) under the four
+  # Connect gates. Each JS twin is `#[ignore]`d in-tree (it
   # needs the ~12 MB components built first, BOATRAMP_JS_SDK_FIXTURES) and run here with
   # `--include-ignored`; pass counts + markers grepped per gate, so a silent skip fails the merge.
   live-gate-js-sdk-data-plane:
@@ -1338,7 +1340,8 @@ jobs:
             cargo-zigbuild build --target '"$musl"' -p boatramp --no-default-features --features fs
             bin="$CARGO_TARGET_DIR/'"$musl"'/debug/boatramp"
             (cd packages/sdk && npm ci && npm run stage-wit && npm run build)
-            for n in kv-counter-js event-consumer-js migrate-fn-js session-echo-js run-emitter-js; do
+            for n in kv-counter-js event-consumer-js migrate-fn-js session-echo-js run-emitter-js connect-js \
+              graphql-accounts-js graphql-reviews-js; do
               (cd "examples/handlers/$n" && npm ci)
               "$bin" function build --dir "$PWD/examples/handlers/$n"
               cp "examples/handlers/$n/$n.wasm" "$BOATRAMP_JS_SDK_FIXTURES/"
@@ -1397,6 +1400,22 @@ jobs:
             -p boatramp-server --features session --test session_live session_capability
           gate run 2 'RUN SDK LIVE OK [rust-sdk]' 'RUN SDK LIVE OK [js-sdk]' -- \
             -p boatramp-server --features run-streaming --test run_sdk_live
+          # P4: the Connect greeter + ticker served by the JS SDK guest (`connect-js`) under the four
+          # Connect gates (the raw + Rust-SDK runs of the same gates are in their own connect jobs).
+          gate connect-unary 1 'CONNECT UNARY LIVE OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,compression --test connect_unary_live js_sdk
+          gate connect-server-stream-guest 1 'CONNECT SERVER-STREAM GUEST LIVE OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live js_sdk
+          gate connect-client-unary 1 'CONNECT CLIENT UNARY LIVE OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,compression --test connect_client_unary_live js_sdk
+          gate connect-client-server-stream 1 'CONNECT CLIENT SERVER-STREAM LIVE OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,compression --test connect_client_server_stream_live js_sdk
+          # P4: the federation subgraphs on the JS SDK (`@boatramp/sdk/subgraph`): the gateway stitch
+          # conformance gate, and auto-registration of the self-declared (`subgraph: true`) component.
+          gate federation-js 1 'FEDERATION GATEWAY STITCH OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,oidc --test conformance federation_gateway_stitches_real_subgraph_functions_js_sdk
+          gate subgraph-auto-registration-js 1 'SUBGRAPH AUTO-REGISTRATION OK [js-sdk]' -- \
+            -p boatramp-server --features handlers,oidc --test conformance a_self_declared_subgraph_auto_registers_on_deploy_js_sdk
           echo "js-sdk-data-plane live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)
@@ -1630,7 +1649,7 @@ jobs:
           echo "::group::measurement (connect-unary)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_unary_live -- --include-ignored --nocapture --skip js_sdk' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1639,10 +1658,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::connect-unary live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::connect-unary live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'CONNECT UNARY LIVE OK' "$log" \
-            || { echo "::error::connect-unary live gate never reached its marker: CONNECT UNARY LIVE OK" >&2; exit 1; }
+          for m in 'CONNECT UNARY LIVE OK [raw]' 'CONNECT UNARY LIVE OK [rust-sdk]'; do
+            grep -qF "$m" "$log" \
+              || { echo "::error::connect-unary live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "connect-unary live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)
@@ -1752,7 +1773,7 @@ jobs:
           echo "::group::measurement (connect-server-stream-guest)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_server_stream_guest_live -- --include-ignored --nocapture --skip js_sdk' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1761,10 +1782,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::connect-server-stream-guest live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::connect-server-stream-guest live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'CONNECT SERVER-STREAM GUEST LIVE OK' "$log" \
-            || { echo "::error::connect-server-stream-guest live gate never reached its marker: CONNECT SERVER-STREAM GUEST LIVE OK" >&2; exit 1; }
+          for m in 'CONNECT SERVER-STREAM GUEST LIVE OK [raw]' 'CONNECT SERVER-STREAM GUEST LIVE OK [rust-sdk]'; do
+            grep -qF "$m" "$log" \
+              || { echo "::error::connect-server-stream-guest live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "connect-server-stream-guest live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)
@@ -1834,7 +1857,7 @@ jobs:
           echo "::group::measurement (connect-client-unary)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_unary_live -- --include-ignored --nocapture --skip js_sdk' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1843,10 +1866,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::connect-client-unary live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::connect-client-unary live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'CONNECT CLIENT UNARY LIVE OK' "$log" \
-            || { echo "::error::connect-client-unary live gate never reached its marker: CONNECT CLIENT UNARY LIVE OK" >&2; exit 1; }
+          for m in 'CONNECT CLIENT UNARY LIVE OK [raw]' 'CONNECT CLIENT UNARY LIVE OK [rust-sdk]'; do
+            grep -qF "$m" "$log" \
+              || { echo "::error::connect-client-unary live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "connect-client-unary live gate: GREEN"
 
       - name: "live gate: connect-client-server-stream"
@@ -1874,7 +1899,7 @@ jobs:
           echo "::group::measurement (connect-client-server-stream)"
           measure_start=$(date +%s)
           nix develop -c bash -c \
-            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live -- --include-ignored --nocapture' \
+            'cargo-zigbuild test --target x86_64-unknown-linux-musl -p boatramp-server --features handlers,compression --test connect_client_server_stream_live -- --include-ignored --nocapture --skip js_sdk' \
             2>&1 | tee "$log"
           measure_rc=$?
           measure_end=$(date +%s)
@@ -1883,10 +1908,12 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::connect-client-server-stream live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          grep -qE 'test result: ok\. 1 passed' "$log" \
+          grep -qE 'test result: ok\. 2 passed' "$log" \
             || { echo "::error::connect-client-server-stream live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
-          grep -qF 'CONNECT CLIENT SERVER-STREAM LIVE OK' "$log" \
-            || { echo "::error::connect-client-server-stream live gate never reached its marker: CONNECT CLIENT SERVER-STREAM LIVE OK" >&2; exit 1; }
+          for m in 'CONNECT CLIENT SERVER-STREAM LIVE OK [raw]' 'CONNECT CLIENT SERVER-STREAM LIVE OK [rust-sdk]'; do
+            grep -qF "$m" "$log" \
+              || { echo "::error::connect-client-server-stream live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "connect-client-server-stream live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

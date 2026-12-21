@@ -6,7 +6,8 @@ The boatramp SDK is the first-party way to write a handler in Rust. It gives you
 routing, a verified caller, typed database queries and raw SQL, migrations, key/value and blob
 storage, messaging (publish and consumers), outbound HTTP, email, function calls, GraphQL,
 sessions, raw TCP, durable runs, DNS, tenant secrets, sealed state, capabilities, upload
-credentials, project administration and runtime egress on top of boatramp's native capabilities, and it works out which capabilities your component needs from
+credentials, project administration, runtime egress, Connect RPC serving and GraphQL federation
+subgraphs on top of boatramp's native capabilities, and it works out which capabilities your component needs from
 what your code actually uses — you never declare `requires` by hand. (A
 TypeScript SDK, `@boatramp/sdk`, follows the same design.)
 
@@ -539,12 +540,99 @@ secrets are write-only and SMTP passwords are sealed host-side — no call retur
 replaces this workload's own runtime egress list (validated as a whole, applied from the next
 invocation).
 
+## Serve Connect RPCs
+
+`connect` serves [Connect](https://connectrpc.com/) / gRPC-web RPCs — unary and server-streaming —
+from handlers: one route per RPC, `POST /<package>.<Service>/<Method>`, answering every wire a
+Connect or gRPC-web client speaks (Connect unary, Connect streaming, gRPC-web; binary protobuf or
+proto3 JSON). The service code is generated from your `.proto`:
+
+- **Rust:** boatramp's codegen (`just codegen`, `tools/connect-codegen`) emits the `prost`
+  messages with their proto3-JSON serde impls, a service trait, and a
+  `serve_<package>_<service>!(impl)` macro that declares one handler per RPC (see
+  `examples/connect-services` and `examples/handlers/connect-greeter-sdk`).
+- **TypeScript:** `protoc-gen-es` (protobuf-es v2, a peer dependency) generates the message
+  types and service descriptors; `connect.service(Descriptor, impl)` is typed from them.
+
+```rust
+use boatramp_connect_services::connect::greeter::v1::{Greeter, SayHelloRequest, SayHelloResponse};
+use boatramp_sdk::{Ctx, connect::Status};
+
+struct Hello;
+impl Greeter for Hello {
+    fn say_hello(&self, _ctx: &Ctx, req: SayHelloRequest) -> Result<SayHelloResponse, Status> {
+        Ok(SayHelloResponse { greeting: format!("hello, {}!", req.name) })
+    }
+}
+boatramp_connect_services::serve_connect_greeter_v1_greeter!(Hello);
+```
+
+```ts
+import * as connect from "@boatramp/sdk/connect";
+import { Greeter } from "./gen/connect/greeter/v1/greeter_pb.js";
+
+connect.service(Greeter, {
+  sayHello: (_ctx, req) => ({ greeting: `hello, ${req.name}!` }),
+});
+```
+
+A server-streaming method gets a sender (`out.send(&msg)?` / `out.send(msg)`) and is declared as a
+`stream` route — configure the host route `streaming = true`. A method returns (or throws) a
+`Status`: its code and message reach the client as written. Any other error becomes `internal`
+with no detail (it is logged), compressed requests are refused (`unimplemented`), and responses are
+never compressed. Without codegen, call `connect::unary` / `connect::server_stream` (TS:
+`connect.unary` / `connect.serverStream`) from a handler yourself. To call a service, see
+[Generate a Connect / gRPC-web client](./connect-clients.md).
+
+## Serve a GraphQL subgraph
+
+A federation **subgraph** handler answers the queries boatramp's gateway plans for it. Mark the
+route `subgraph` — the manifest marker makes a deploy introspect `{ _service { sdl } }` and
+register the subgraph — and serve it with `Subgraph`: your SDL plus resolvers that return JSON.
+
+```rust
+use boatramp_sdk::{Ctx, Request, Response, subgraph::Subgraph};
+use serde_json::json;
+
+const SDL: &str = r#"type Query { users: [User] } type User @key(fields: "id") { id: ID! name: String email: String }"#;
+
+#[boatramp_sdk::handler(route = "POST /", subgraph)]
+fn graphql(ctx: Ctx, req: Request) -> Response {
+    Subgraph::new(SDL)
+        .query("users", |_ctx, _args| Ok(json!([{ "id": "1", "name": "Alice" }])))
+        .entity("User", |_ctx, repr| Ok(json!({ "id": repr["id"], "name": "Alice" })))
+        .authorize("User.email", "role(staff)")
+        .serve(&ctx, &req)
+}
+```
+
+```ts
+import { handler } from "@boatramp/sdk";
+import { Subgraph } from "@boatramp/sdk/subgraph";
+
+const sg = new Subgraph(SDL)
+  .query("users", () => [{ id: "1", name: "Alice" }])
+  .entity("User", (_ctx, repr) => ({ id: repr.id, name: "Alice" }))
+  .authorize("User.email", "role(staff)");
+handler({ route: "POST /", subgraph: true }, (ctx, req) => sg.serve(ctx, req));
+```
+
+`Subgraph` answers `_service` and `_entities`, executes the root fields, and projects nested
+selections from the JSON your resolvers return (aliases, fragments, `@skip` / `@include`,
+variables, GraphQL null propagation); `field("Type", "field", …)` computes a field instead of reading
+it. **Field-level authorization:** `authorize("Type.field", criterion)` is decided by your
+component's Policy against the caller the host verified — declare `verify_caller` on the subgraph's
+function (the gateway forwards the caller's bearer on every fetch). A denied field is `null` with an
+`UNAUTHENTICATED` or `FORBIDDEN` error at its path, and its resolver never runs. In TypeScript a
+resolver may be `async`. See [Federation](./graphql.md#federation).
+
 ## Entry points follow use
 
 A component exposes only the entry points its code declares: the `wasi:http` handler export when
 it has a `#[handler]` / `#[http]` (`handler(...)` / `http(...)`), the messaging-consumer export
 when it has a `#[consumer]` (`consumer(...)`), the session export for a `#[session]`
 (`session(...)`), and the TCP-connection export for a `#[tcp_connection]` (`tcpConnection(...)`).
+A Connect service or a GraphQL subgraph is an HTTP handler like any other.
 A consumer-only component is not an HTTP handler, and an HTTP-only component is not a consumer. `boatramp function routes` prints the component's
 entry points with its route table.
 
@@ -560,10 +648,11 @@ boatramp function build
 built target/wasm32-wasip2/release/boatramp_example_orders.wasm
   handlers: 7 registered (all declared handlers present)
   requires: orm-own-pref, orm-subquery, streaming
+  imports: sql — list these in the component's `imports` (sync refuses an entry that does not)
   deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/boatramp_example_orders.wasm
 ```
 
-Besides compiling, `function build` does two things:
+Besides compiling, `function build` does three things:
 
 - **It works out what the component needs.** It reads the built component's
   imports and the SDK's usage markers (a correlated roll-up needs `orm-subquery`,
@@ -575,6 +664,10 @@ Besides compiling, `function build` does two things:
   the built component; one that is declared but was not linked (for example a
   handler in a dependency crate the linker dropped) fails the build, naming the
   handler and its source line.
+- **It names the grants the component needs.** The `imports:` line is the set of deploy
+  `imports` tokens its imported capabilities map to — what its `routing.handlers` (or consumer)
+  entry in `project.cfg` must list. `boatramp sync` refuses an entry that grants less, naming the
+  route; `boatramp function routes` prints the same list for any built component.
 
 `boatramp function deploy` does the same stamping for a component built some other
 way (a bare `cargo build`). To see what a component serves:

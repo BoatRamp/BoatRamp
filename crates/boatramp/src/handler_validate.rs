@@ -44,7 +44,16 @@ pub fn validate_deploy(_dir: &Path, _config: &DeployConfig) -> Result<()> {
 }
 
 #[cfg(feature = "handlers")]
-pub use imp::{HostCapabilities, host_capabilities, validate_deploy};
+pub use imp::{HostCapabilities, host_capabilities, import_token, validate_deploy};
+
+/// The deploy `imports` token that grants the imported interface `iface` (`pkg:name/iface`,
+/// unversioned): `Some(token)` for a grantable capability, `None` for a baseline interface (no
+/// grant needed) or one no token grants. (Without the `handlers` feature nothing is known: `None`.)
+#[cfg(not(feature = "handlers"))]
+#[must_use]
+pub fn import_token(_iface: &str) -> Option<&'static str> {
+    None
+}
 
 /// The capability surface a host advertises (`boatramp capabilities` /
 /// `/api/capabilities`): the `boatramp:handlers` package version it implements and
@@ -483,6 +492,18 @@ mod imp {
     ) -> std::result::Result<(), String> {
         let (imports, exports) = decode_interfaces(bytes)?;
         check_interface_policy(&imports, &exports, declared, role)
+    }
+
+    /// The deploy `imports` token that grants the imported interface `iface` (`pkg:name/iface`,
+    /// unversioned); `None` for a baseline interface or one no token grants (the same table the
+    /// sync validator enforces).
+    #[must_use]
+    pub fn import_token(iface: &str) -> Option<&'static str> {
+        let (pkg, name) = iface.split_once('/')?;
+        if BASELINE_PKGS.contains(&pkg) {
+            return None;
+        }
+        capability_token(pkg, name)
     }
 
     /// Validate every declared handler/consumer component in `config`, reading

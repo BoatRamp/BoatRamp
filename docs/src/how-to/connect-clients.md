@@ -3,9 +3,10 @@
 **For: app developers**
 
 A boatramp function can serve a [Connect](https://connectrpc.com/) / gRPC-web RPC service — a
-protobuf `service` reachable over plain HTTP, no HTTP/2 trailers required (the serving side is the
-`boatramp-connect` shim). This guide is the other half: how to **generate a client** from that
-service's `.proto` and call it.
+protobuf `service` reachable over plain HTTP, no HTTP/2 trailers required. The serving side is the
+handler SDK's `connect` module ([Serve Connect RPCs](./author-with-the-sdk.md#serve-connect-rpcs)).
+This guide is the other half: how to **generate a client** from that service's `.proto` and call
+it.
 
 Everything a client needs that is boatramp-specific is small — three things:
 
@@ -13,11 +14,13 @@ Everything a client needs that is boatramp-specific is small — three things:
 |---|---|
 | **Endpoint URL shape** | `{site-origin}/{package}.{Service}/{Method}` — e.g. `https://app.example.com/connect.greeter.v1.Greeter/SayHello`. If you address a site by its internal route prefix rather than its domain, include it: `https://node.example.com/_sites/<site>/connect.greeter.v1.Greeter/SayHello`. |
 | **Auth header** | The boatramp token as a standard bearer: `Authorization: Bearer <token>`. Whether a call is rejected without one is up to the service's `authorize = …` (see [Restrict visitor access](./visitor-access.md) and [Bootstrap authentication](./auth-bootstrap.md)); the host forwards the header to the function for in-guest verification. |
-| **Connect protocol version** | `1`. Connect clients send `Connect-Protocol-Version: 1` on unary requests; every upstream Connect client and the boatramp client shim do this automatically. |
+| **Connect protocol version** | `1`. Connect clients send `Connect-Protocol-Version: 1` on unary requests; every upstream Connect client and the boatramp client library do this automatically. |
 
 The transport is binary protobuf over one of the Connect / gRPC-web content types
 (`application/proto` for Connect unary, `application/connect+proto` for a Connect stream, or
-`application/grpc-web+proto`). The JSON codec is not yet supported — use binary proto.
+`application/grpc-web+proto`). Services written on the SDK also accept the proto3-JSON codec
+(`application/json`, `application/connect+json`, `application/grpc-web+json`); the generated Rust
+client below speaks binary proto.
 
 > Client-streaming and bidirectional streaming are out of scope on this transport. A service exposes
 > **unary** and **server-streaming** methods only.
@@ -44,7 +47,7 @@ rerun `just codegen`.
 
 ## Rust
 
-The generated client is a thin typed wrapper over the `boatramp-connect-client` shim, which carries
+The generated client is a thin typed wrapper over the `boatramp-connect-client` library, which carries
 the call over a pluggable [`Transport`]. The shipped `PlaintextHttpTransport` speaks `http://`
 (enough for a loopback or overlay-tunneled dial); for a production `https://` endpoint, implement
 `Transport` over any TLS-capable HTTP client — about ten lines over `reqwest::blocking` (see the

@@ -16,7 +16,7 @@ skipped, and unknown fields are ignored.
 | `requires` | list\<string\> | Capability features the component needs. At deploy (`PUT /api/functions/{name}`) and at a site route's activation, any token the host does not implement refuses the deployment `422`, naming the tokens. `boatramp capabilities` lists a host's features. |
 | `triggers` | list\<object\> | What reaches an entry: `{"on":"http","route":"METHOD /path"}` (or `"/path"`), `{"on":"cron","schedule":…}`, `{"on":"queue","channel":…}`, `{"on":"invoke","name":…}`, `{"on":"blob","source":…}`. |
 | `streaming` | bool | The entry's HTTP routes stream their response. Activation warns when such a route is not configured `streaming = true`. |
-| `subgraph` | bool | The component is a GraphQL federation subgraph (auto-registered on first deploy). |
+| `subgraph` | bool | The component is a GraphQL federation subgraph (auto-registered on first deploy). The SDK writes it for `#[handler(…, subgraph)]` / `handler({ …, subgraph: true })`. |
 | `name`, `authorize`, `handler` | — | Descriptive. `handler` is the SDK's record of a `#[handler]` (`fn` = `<crate module path>::<fn>`, source `file` and `line`, `route`, `methods`, `caller` rule; `"http": true` and no route for an `#[http]` single-function handler) used by `boatramp function build` and `boatramp function routes`. |
 | `policy` | string | Ignored by the host. `register_policy!` records the registered policy (`module::NAME`); `boatramp function build` fails if a declared policy's registration was not linked, or if more than one policy is registered. |
 | `derived` | bool | Marks the line the build tool appended (see below). |
