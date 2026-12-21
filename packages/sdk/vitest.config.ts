@@ -15,6 +15,13 @@ export default defineConfig({
       { find: /^boatramp:handlers\/target-context$/, replacement: stub("target-context") },
       { find: /^wasi:cli\/environment@0\.2\.10$/, replacement: stub("environment") },
       { find: /^wasi:logging\/logging$/, replacement: stub("logging") },
+      { find: /^boatramp:handlers\/run$/, replacement: stub("run") },
+      { find: /^boatramp:handlers\/session$/, replacement: stub("session") },
+      { find: /^boatramp:handlers\/(?:tcp-egress|tcp-connection-context)$/, replacement: stub("tcp") },
+      {
+        find: /^boatramp:handlers\/(?:dns-resolve|dns-publish|tenant-secrets|sealed-state|capability-minter|blob-upload|egress-register|admin)$/,
+        replacement: stub("misc"),
+      },
       { find: /^boatramp:handlers\/migrate-ddl$/, replacement: stub("migrate-ddl") },
       { find: /^boatramp:handlers\/messaging-producer$/, replacement: stub("messaging-producer") },
       { find: /^boatramp:handlers\/messaging-stats$/, replacement: stub("messaging-stats") },

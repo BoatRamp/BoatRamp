@@ -60,6 +60,62 @@
       "types": "./dist/graphql.d.ts",
       "default": "./dist/graphql.js"
     },
+    "./run": {
+      "types": "./dist/run.d.ts",
+      "default": "./dist/run.js"
+    },
+    "./session": {
+      "types": "./dist/session.d.ts",
+      "default": "./dist/session.js"
+    },
+    "./tcp": {
+      "types": "./dist/tcp/index.d.ts",
+      "default": "./dist/tcp/index.js"
+    },
+    "./io": {
+      "types": "./dist/io.d.ts",
+      "default": "./dist/io.js"
+    },
+    "./dns": {
+      "types": "./dist/dns/index.d.ts",
+      "default": "./dist/dns/index.js"
+    },
+    "./secrets": {
+      "types": "./dist/secrets.d.ts",
+      "default": "./dist/secrets.js"
+    },
+    "./sealed-state": {
+      "types": "./dist/sealed-state.d.ts",
+      "default": "./dist/sealed-state.js"
+    },
+    "./capability": {
+      "types": "./dist/capability.d.ts",
+      "default": "./dist/capability.js"
+    },
+    "./blob-upload": {
+      "types": "./dist/blob-upload.d.ts",
+      "default": "./dist/blob-upload.js"
+    },
+    "./admin": {
+      "types": "./dist/admin.d.ts",
+      "default": "./dist/admin.js"
+    },
+    "./egress": {
+      "types": "./dist/egress.d.ts",
+      "default": "./dist/egress.js"
+    },
+    "./tenancy": {
+      "types": "./dist/tenancy.d.ts",
+      "default": "./dist/tenancy.js"
+    },
+    "./target-context": {
+      "types": "./dist/target-context.d.ts",
+      "default": "./dist/target-context.js"
+    },
+    "./secret": {
+      "types": "./dist/secret.d.ts",
+      "default": "./dist/secret.js"
+    },
     "./env": {
       "types": "./dist/env.d.ts",
       "default": "./dist/env.js"

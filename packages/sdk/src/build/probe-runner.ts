@@ -27,6 +27,8 @@ try {
   const m = (await import(pathToFileURL(bundle).href)) as {
     registered: () => readonly Def[];
     registeredConsumers: () => readonly { topic: string | undefined; name: string | undefined; site: string | undefined }[];
+    registeredSessions: () => readonly { name: string | undefined; site: string | undefined }[];
+    registeredTcpConnections: () => readonly { name: string | undefined; site: string | undefined }[];
     user: Record<string, unknown>;
   };
   const handlers = m.registered().map((d) => ({
@@ -40,7 +42,13 @@ try {
     site: d.site,
   }));
   const consumers = m.registeredConsumers().map((c) => ({ topic: c.topic, name: c.name, site: c.site }));
-  process.stdout.write(JSON.stringify({ ok: true, handlers, consumers, exports: Object.keys(m.user) }));
+  const entries = (kind: string, defs: readonly { name: string | undefined; site: string | undefined }[]) =>
+    defs.map((d) => ({ kind, name: d.name, site: d.site }));
+  const singletons = [
+    ...entries("session", m.registeredSessions()),
+    ...entries("tcp", m.registeredTcpConnections()),
+  ];
+  process.stdout.write(JSON.stringify({ ok: true, handlers, consumers, singletons, exports: Object.keys(m.user) }));
 } catch (e) {
   const err = e as Error;
   process.stdout.write(JSON.stringify({ ok: false, error: err.stack ?? String(err) }));

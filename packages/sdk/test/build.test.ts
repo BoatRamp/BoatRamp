@@ -200,6 +200,36 @@ describe("a full build", () => {
     expect(both.worldExports).toEqual(["wasi:http/incoming-handler@0.2.10", "boatramp:handlers/messaging-handler"]);
   });
 
+  test("session and TCP entry points follow use too (and derive their requires)", async () => {
+    const sess = await build({
+      projectDir: project({
+        "src/index.ts": 'import { session } from "@boatramp/sdk";\nimport * as s from "@boatramp/sdk/session";\nsession((i) => { for (const f of i.frames) s.send(f); });\n',
+      }),
+      out: "c.wasm",
+      ...quiet,
+    });
+    expect(sess.worldExports).toEqual(["boatramp:handlers/session-handler"]);
+    expect(sess.requires).toEqual(["session"]);
+    const conn = await build({
+      projectDir: project({
+        "src/index.ts": 'import { tcpConnection } from "@boatramp/sdk";\ntcpConnection((c) => { for (const b of c.input) c.output.write(b); });\n',
+      }),
+      out: "c.wasm",
+      ...quiet,
+    });
+    expect(conn.worldExports).toEqual(["boatramp:handlers/tcp-connection-handler"]);
+    expect(conn.requires).toEqual(["tcp-listener"]);
+    await expect(
+      build({
+        projectDir: project({
+          "src/index.ts": 'import { session } from "@boatramp/sdk";\nsession(() => {});\nsession(() => {});\n',
+        }),
+        out: "c.wasm",
+        ...quiet,
+      }),
+    ).rejects.toThrow("2 session(...) handlers");
+  });
+
   test("an async consumer fails the build (the probe evaluates its registration)", async () => {
     const dir = project({
       "src/index.ts": 'import { consumer } from "@boatramp/sdk";\nconsumer(async () => { await 0; });\n',

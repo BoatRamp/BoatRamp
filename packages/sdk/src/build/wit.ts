@@ -92,6 +92,10 @@ export const WORLD_NAME = "handler";
 export const HTTP_EXPORT = "wasi:http/incoming-handler@0.2.10";
 /** The messaging-consumer entry point (`consumer(...)`). */
 export const CONSUMER_EXPORT = "boatramp:handlers/messaging-handler";
+/** The session entry point (`session(...)`). */
+export const SESSION_EXPORT = "boatramp:handlers/session-handler";
+/** The TCP-listener connection entry point (`tcpConnection(...)`). */
+export const TCP_EXPORT = "boatramp:handlers/tcp-connection-handler";
 
 /**
  * The world text importing exactly `imports` and exporting exactly `exports` — the entry points of

@@ -7,3 +7,4 @@ export function currentPrincipalIssuer() {
   host.record("tenancy", "current-principal-issuer", []);
   return host.principalIssuer;
 }
+export const presentToken = (token: string): void => host.call("tenancy", "present-token", [token]);

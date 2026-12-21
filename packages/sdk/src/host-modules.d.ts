@@ -208,3 +208,132 @@ declare module "boatramp:handlers/graphql" {
   }): Uint8Array;
   export function runPersisted(hash: string, variables: string, authorization: string | undefined): Uint8Array;
 }
+
+declare module "boatramp:handlers/run" {
+  export class RunStream {
+    next(): { runId: string; seq: bigint; kind: "progress" | "result" | "error" | "end" | "cancelled"; timestampMs: bigint; payload: Uint8Array } | undefined;
+  }
+  export function create(): string;
+  export function emit(id: string, kind: "progress" | "result" | "error" | "end" | "cancelled", payload: Uint8Array): bigint;
+  export function attach(id: string, afterSeq: bigint | undefined): RunStream;
+  export function cancel(id: string): void;
+  export function status(id: string): "active" | "ended" | "errored" | "cancelled";
+}
+
+declare module "boatramp:handlers/session" {
+  export function send(payload: Uint8Array): bigint;
+  export function checkpoint(snapshot: Uint8Array): void;
+  export function close(reason: string): void;
+  export function promoteConnection(
+    host: string,
+    port: number,
+    tls: "plaintext" | "implicit-tls",
+    sni: string | undefined,
+    preamble: Uint8Array,
+  ): void;
+}
+
+declare module "boatramp:handlers/tcp-connection-context" {
+  export function security(): "plaintext" | "tls" | "starttls-pending";
+  export function tlsActive(): boolean;
+}
+
+declare module "boatramp:handlers/tcp-egress" {
+  import type { HostInput, HostOutput } from "./io.js";
+  export class Connection {
+    takeInput(): HostInput | undefined;
+    takeOutput(): HostOutput | undefined;
+    shutdownOutput(): void;
+    startTls(sni: string, verify: "strict" | "opportunistic"): void;
+  }
+  export function connectTls(host: string, port: number, sni: string, verify: "strict" | "opportunistic"): Connection;
+  export function connectPlaintext(host: string, port: number): Connection;
+}
+
+declare module "boatramp:handlers/dns-resolve" {
+  export function resolveMx(domain: string): { preference: number; exchange: string }[];
+  export function resolveAddr(host: string): string[];
+  export function resolveTxt(name: string): string[];
+}
+
+declare module "boatramp:handlers/dns-publish" {
+  export type DnsRecord = { name: string; ttl: number; data: { tag: string; val: unknown } };
+  export function registerZoneCredential(zoneRoot: string, provider: string, credential: { name: string; value: string }[]): void;
+  export function unregisterZoneCredential(zoneRoot: string): void;
+  export function upsert(rec: DnsRecord): void;
+  function del(rec: DnsRecord): void;
+  export { del as delete };
+  export function upsertSet(records: DnsRecord[]): void;
+}
+
+declare module "boatramp:handlers/tenant-secrets" {
+  export interface SecretMeta {
+    name: string;
+    createdAt: bigint;
+    updatedAt: bigint;
+    revision: number;
+  }
+  export function get(name: string): Uint8Array | undefined;
+  export function set(name: string, value: Uint8Array): SecretMeta;
+  function del(name: string): boolean;
+  export { del as delete };
+  export function list(): SecretMeta[];
+}
+
+declare module "boatramp:handlers/sealed-state" {
+  export function mint(request: { pkce?: string; nonce?: string; ttlSeconds: bigint }): string;
+}
+
+declare module "boatramp:handlers/capability-minter" {
+  export function mint(request: {
+    targetTenant: string;
+    publicSubset: string;
+    appContext: [string, string][];
+    ttlSeconds: bigint;
+  }): string;
+}
+
+declare module "boatramp:handlers/blob-upload" {
+  export function mint(request: {
+    container: string;
+    target: { key?: string; prefix?: string };
+    perms: ("put" | "multipart")[];
+    constraints: { maxBytes?: bigint; contentType?: string; requireSha256: boolean; createOnly: boolean };
+    ttlSeconds: bigint;
+  }): { tag: "presigned-put" | "temp-credentials"; val: unknown };
+}
+
+declare module "boatramp:handlers/egress-register" {
+  export function setEgress(hosts: string[]): void;
+}
+
+declare module "boatramp:handlers/admin" {
+  export function domainAdd(site: string, host: string, method: string): { host: string; method: string; token: string };
+  export function domainVerify(site: string, host: string): boolean;
+  export function domainRemove(site: string, host: string): void;
+  export function domainList(site: string): string[];
+  export function emailSet(
+    name: string,
+    profile: {
+      host?: string;
+      port?: number;
+      security?: string;
+      username?: string;
+      password?: string;
+      from?: string;
+      durable?: boolean;
+      clearAuth: boolean;
+    },
+  ): void;
+  export function emailDelete(name: string): void;
+  export function emailList(): string[];
+  export function siteConfigGet(site: string): string;
+  export function siteConfigPut(site: string, config: string): void;
+  export function secretSet(name: string, value: string): void;
+  export function secretDelete(name: string): void;
+  export function secretList(): string[];
+}
+
+declare module "boatramp:handlers/tenancy" {
+  export function presentToken(token: string): void;
+}

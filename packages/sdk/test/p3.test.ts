@@ -1,0 +1,185 @@
+// The P3 capability modules against the in-memory host stubs: entry points, typed errors that keep
+// every host case, secrets that never print, and the tenant-provenance type.
+import { beforeEach, expect, test } from "vitest";
+import * as admin from "../src/admin.js";
+import * as blobUpload from "../src/blob-upload.js";
+import * as capability from "../src/capability.js";
+import { Caller } from "../src/caller.js";
+import * as dns from "../src/dns/index.js";
+import * as egress from "../src/egress.js";
+import * as run from "../src/run.js";
+import * as sealedState from "../src/sealed-state.js";
+import { Secret } from "../src/secret.js";
+import * as secrets from "../src/secrets.js";
+import * as s from "../src/session.js";
+import { reenter, resetSessions, session, sessionHandler } from "../src/session-entry.js";
+import * as tcp from "../src/tcp/index.js";
+import { resetTcpConnections, tcpConnection, tcpConnectionHandler } from "../src/tcp-entry.js";
+import * as tenancy from "../src/tenancy.js";
+import { host, HostError } from "./stubs/host.js";
+import { MemInput, MemOutput } from "./stubs/tcp.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+beforeEach(() => {
+  host.reset();
+  resetSessions();
+  resetTcpConnections();
+});
+
+test("session: one handler, re-entry, checkpoint and typed errors through the export", () => {
+  session((input) => {
+    let n = input.resumed ? new DataView(input.resumed.buffer, input.resumed.byteOffset).getUint32(0, true) : 0;
+    for (const f of input.frames) {
+      if (dec.decode(f) === "cancel") {
+        s.close("client cancel");
+        return;
+      }
+      s.send(`echo#${++n}:${dec.decode(f)}`);
+    }
+    const cp = new Uint8Array(4);
+    new DataView(cp.buffer).setUint32(0, n, true);
+    s.checkpoint(cp);
+  });
+  const resumed = new Uint8Array([2, 0, 0, 0]);
+  sessionHandler.handle({ id: "S1", resumed, frames: [enc.encode("a"), enc.encode("b")] });
+  expect(host.calls.map((c) => [c.fn, c.args[0]])).toEqual([
+    ["send", "echo#3:a"],
+    ["send", "echo#4:b"],
+    ["checkpoint", new Uint8Array([4, 0, 0, 0])],
+  ]);
+  // A session error the handler propagates keeps its case for the host.
+  host.answer("session.send", new HostError({ tag: "buffer-full" }));
+  try {
+    sessionHandler.handle({ id: "S1", frames: [enc.encode("x")] });
+    expect.unreachable();
+  } catch (e) {
+    expect((e as { payload: unknown }).payload).toEqual({ tag: "buffer-full" });
+  }
+  // At most one handler; async refused.
+  expect(() => session(async () => {})).toThrow("synchronous");
+  resetSessions();
+  session(() => {});
+  session(() => {});
+  expect(() => reenter({ id: "x", resumed: undefined, frames: [] })).toThrow("more than one session(...)");
+  host.answer("session.promote", new HostError({ tag: "not-authorized" }));
+  expect(() => s.promote({ host: "imap.example", port: 143, preamble: "P" })).toThrow(s.PromoteError);
+});
+
+test("tcp: the connection entry point reads and writes the streams; dials and start-tls", () => {
+  const out = new MemOutput();
+  tcpConnection((conn) => {
+    for (const chunk of conn.input) conn.output.write(chunk);
+  });
+  tcpConnectionHandler.handle("1.2.3.4:5", new MemInput([enc.encode("ab"), new Uint8Array(), enc.encode("c")]), out);
+  expect(out.written.map((c) => dec.decode(c))).toEqual(["ab", "c"]);
+  // A failing handler answers the host's `connection-error`.
+  resetTcpConnections();
+  tcpConnection(() => {
+    throw new Error("boom");
+  });
+  expect(() => tcpConnectionHandler.handle("p", new MemInput([]), new MemOutput())).toThrow("boom");
+
+  const plain = tcp.connectPlaintext("mx.example", 25);
+  expect(dec.decode(plain.input.read() as Uint8Array)).toBe("hello-0");
+  const tls = plain.startTls("mx.example", "strict");
+  expect(dec.decode(tls.input.read() as Uint8Array)).toBe("hello-1");
+  expect(() => plain.startTls("mx.example")).toThrow("already called");
+  expect(host.calls.find((c) => c.fn === "connect-tls")).toBeUndefined();
+  tcp.connectTls("imap.example", 993);
+  expect(host.calls.find((c) => c.fn === "connect-tls")?.args).toEqual(["imap.example", 993, "imap.example", "strict"]);
+  expect(tcp.context.security()).toBe("tls");
+});
+
+test("run: typed stop signals, attach iterates events", () => {
+  const r = run.create();
+  expect(r.id).toBe("run-1");
+  r.progress({ step: 1 });
+  expect(host.calls.at(-1)?.args).toEqual(["run-1", "progress", '{"step":1}']);
+  host.answer("run.emit", new HostError({ tag: "cancelled" }));
+  try {
+    r.result({ ok: true });
+    expect.unreachable();
+  } catch (e) {
+    expect((e as run.RunError).isStop).toBe(true);
+  }
+  host.answer("run.emit", new HostError({ tag: "backend", val: "kv down" }));
+  try {
+    r.end();
+  } catch (e) {
+    expect((e as run.RunError).isStop).toBe(false);
+    expect((e as run.RunError).detail).toBe("kv down");
+  }
+  const events = [
+    { runId: "run-1", seq: 1n, kind: "progress", timestampMs: 1000n, payload: enc.encode('{"a":1}') },
+    { runId: "run-1", seq: 2n, kind: "result", timestampMs: 2000n, payload: enc.encode("true") },
+  ];
+  host.answer("run.attach", { next: () => events.shift() });
+  const got = [...run.attach("run-1", 0)];
+  expect(got.map((e) => [e.seq, e.kind, e.terminal])).toEqual([
+    [1n, "progress", false],
+    [2n, "result", true],
+  ]);
+  expect(got[0]?.json()).toEqual({ a: 1 });
+  expect(host.calls.find((c) => c.fn === "attach")?.args).toEqual(["run-1", 0n]);
+});
+
+test("secrets never print; every module keeps its host cases", () => {
+  host.answer("secrets.get", enc.encode("hunter2"));
+  const v = secrets.get("k") as Secret;
+  expect(String(v)).toBe("[redacted]");
+  expect(JSON.stringify({ v })).toBe('{"v":"[redacted]"}');
+  expect(v.exposeText()).toBe("hunter2");
+  v.wipe();
+  expect(v.length).toBe(0);
+  host.answer("secrets.get", new HostError({ tag: "no-resolved-tenant" }));
+  expect(() => secrets.get("k")).toThrow("no-resolved-tenant");
+  expect(secrets.set("k", new Secret("v")).revision).toBe(1);
+
+  const token = sealedState.mint({ pkce: new Secret("verifier"), ttlSeconds: 60 });
+  expect(String(token)).toBe("[redacted]");
+  expect(host.calls.at(-1)?.args[0]).toEqual({ pkce: "verifier", nonce: undefined, ttlSeconds: 60n });
+
+  host.answer("mint.mint", {
+    tag: "temp-credentials",
+    val: { accessKeyId: "AK", secret: "sk-secret", sessionToken: "st-secret", endpoint: "e", region: "r", bucket: "b", forcePathStyle: true, expiresAt: 1n, expiresInSecs: 1n, enforced: [], advisory: [] },
+  });
+  const cred = blobUpload.mint({ container: "c", key: "k" });
+  expect(JSON.stringify(cred, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v))).not.toMatch(/sk-secret|st-secret/);
+  host.answer("mint.mint", new HostError({ tag: "no-resolved-site" }));
+  expect(() => blobUpload.mint({ container: "c", key: "k" })).toThrow("no-resolved-site");
+
+  host.answer("egress.set-egress", new HostError({ tag: "invalid-entry", val: "10.0.0.1:443" }));
+  expect(() => egress.set(["10.0.0.1:443"])).toThrow(egress.RegisterError);
+  host.answer("admin.domain-verify", new HostError({ tag: "rate-limited" }));
+  expect(() => admin.domains.verify("s", "h")).toThrow("rate-limited");
+  admin.secrets.set("n", new Secret("v"));
+  expect(host.calls.at(-1)?.args).toEqual(["n", "v"]);
+
+  host.answer("dns.resolve-mx", [
+    { preference: 20, exchange: "b" },
+    { preference: 10, exchange: "a" },
+  ]);
+  expect(dns.resolveMx("x").map((m) => m.exchange)).toEqual(["a", "b"]);
+  dns.publish.upsert(dns.publish.mx("app.example.com", 10, "mx.example.net"));
+  expect(host.calls.at(-1)?.args[0]).toEqual({
+    name: "app.example.com",
+    ttl: 300,
+    data: { tag: "mx", val: { preference: 10, exchange: "mx.example.net" } },
+  });
+  host.answer("dns-publish.upsert", new HostError({ tag: "apex-refused", val: "apex NS" }));
+  expect(() => dns.publish.upsert(dns.publish.ns("app.example.com", "ns1"))).toThrow("apex-refused");
+});
+
+test("Tenant records provenance; capability.mint names it", () => {
+  expect(tenancy.Tenant.fromCaller(new Caller({ tenant: "acme" }, "http"))?.hostVerified).toBe(true);
+  expect(tenancy.Tenant.fromCaller(new Caller({ tenant: "acme" }, "guest"))).toBeUndefined();
+  const t = tenancy.Tenant.chosenByApp("tag-7");
+  expect(t.hostVerified).toBe(false);
+  const tok = capability.mint({ tenant: t, publicSubset: "orders", context: { sub: "c1" } });
+  expect(String(tok)).toBe("[redacted]");
+  expect(host.calls.at(-1)?.args[0]).toEqual({ targetTenant: "tag-7", publicSubset: "orders", appContext: [["sub", "c1"]], ttlSeconds: 3600n });
+  host.principal = { tenant: "acme", persona: undefined };
+  expect(tenancy.currentPrincipal()?.tenant.hostVerified).toBe(true);
+});

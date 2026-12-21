@@ -33,6 +33,8 @@ import {
   deriveWorld,
   HTTP_EXPORT,
   indexWit,
+  SESSION_EXPORT,
+  TCP_EXPORT,
   type WitSources,
   WORLD_NAME,
   WORLD_PACKAGE,
@@ -65,6 +67,10 @@ export interface RouteRow {
   route: string | undefined;
   /** A consumer's topic pattern (`""` = the topic-less one, which takes what no pattern claims); absent for HTTP. */
   consumer?: string;
+  /** A `session(...)` handler. */
+  session?: boolean;
+  /** A `tcpConnection(...)` handler. */
+  tcp?: boolean;
   methods: string[];
   caller: string;
   authorize: string | undefined;
@@ -261,6 +267,12 @@ export function parseSite(site: string | undefined): [string, number] | undefine
   return [p, Number(m[2])];
 }
 
+interface ProbeSingleton {
+  kind: "session" | "tcp";
+  name: string | undefined;
+  site: string | undefined;
+}
+
 interface ProbeConsumer {
   topic: string | undefined;
   name: string | undefined;
@@ -271,7 +283,7 @@ function runProbe(
   projectDir: string,
   probeOut: string,
   namesFile: string,
-): ProbeHandler[] & { exports?: string[]; consumers?: ProbeConsumer[] } {
+): ProbeHandler[] & { exports?: string[]; consumers?: ProbeConsumer[]; singletons?: ProbeSingleton[] } {
   const runner = join(dirname(fileURLToPath(import.meta.url)), "probe-runner.js");
   const r = spawnSync(process.execPath, ["--enable-source-maps", runner, probeOut, namesFile], {
     cwd: projectDir,
@@ -282,6 +294,7 @@ function runProbe(
     ok: boolean;
     handlers?: ProbeHandler[];
     consumers?: ProbeConsumer[];
+    singletons?: ProbeSingleton[];
     exports?: string[];
     error?: string;
   };
@@ -295,9 +308,14 @@ function runProbe(
   if (!parsed.ok) {
     throw new BuildError(`loading the component's modules (build probe) failed:\n${parsed.error}`);
   }
-  const hs = (parsed.handlers ?? []) as ProbeHandler[] & { exports?: string[]; consumers?: ProbeConsumer[] };
+  const hs = (parsed.handlers ?? []) as ProbeHandler[] & {
+    exports?: string[];
+    consumers?: ProbeConsumer[];
+    singletons?: ProbeSingleton[];
+  };
   hs.exports = parsed.exports ?? [];
   hs.consumers = parsed.consumers ?? [];
+  hs.singletons = parsed.singletons ?? [];
   return hs;
 }
 
@@ -324,6 +342,8 @@ function describe(d: Declaration, projectDir: string): string {
       ? "http(...)"
       : d.kind === "consumer"
         ? `consumer(${d.topic === undefined ? "" : `{ topic: ${JSON.stringify(d.topic)} }, `}…)`
+        : d.kind === "session" || d.kind === "tcpConnection"
+          ? `${d.kind}(…)`
         : `handler({ route: ${d.route === undefined ? "…" : JSON.stringify(d.route)} })`;
   return `${where}  ${d.binding ? `${d.binding} = ` : ""}${what}`;
 }
@@ -448,7 +468,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   const probeEntry = join(buildDir, "probe-entry.mjs");
   writeFileSync(
     probeEntry,
-    `export * as user from ${JSON.stringify(entry)};\nexport { registered, registeredConsumers } from "@boatramp/sdk";\n`,
+    `export * as user from ${JSON.stringify(entry)};\nexport { registered, registeredConsumers, registeredSessions, registeredTcpConnections } from "@boatramp/sdk";\n`,
   );
   const probeOut = join(buildDir, "probe.mjs");
   const probeMeta = await bundle(projectDir, probeEntry, probeOut, entry, true);
@@ -461,6 +481,13 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   const probed = runProbe(projectDir, probeOut, namesFile);
   const userExports = probed.exports ?? [];
   const consumers = probed.consumers ?? [];
+  const singletons = probed.singletons ?? [];
+  for (const kind of ["session", "tcp"] as const) {
+    const n = singletons.filter((x) => x.kind === kind).length;
+    if (n > 1) {
+      throw new BuildError(`${n} ${kind === "tcp" ? "tcpConnection" : "session"}(...) handlers: a component has at most one`);
+    }
+  }
 
   // ---- 2. completeness -------------------------------------------------------------------------
   const bundled = new Set(
@@ -472,7 +499,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   );
   const files = new Set([...bundled, ...projectSources(projectDir)]);
   const declared = [...files].flatMap((f) => scanFile(f));
-  const sites = [...probed.map((h) => h.site), ...consumers.map((c) => c.site)]
+  const sites = [...probed.map((h) => h.site), ...consumers.map((c) => c.site), ...singletons.map((x) => x.site)]
     .map((s) => parseSite(s))
     .filter((s): s is [string, number] => s !== undefined);
   checkCompleteness(projectDir, entry, declared, bundled, sites);
@@ -492,10 +519,10 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       `${topicless} consumer(...) calls without a topic: at most one receives what no topic pattern claims`,
     );
   }
-  const raw = probed.length === 0 && consumers.length === 0;
+  const raw = probed.length === 0 && consumers.length === 0 && singletons.length === 0;
   if (raw && !userExports.includes("incomingHandler")) {
     throw new BuildError(
-      `${rel(entry)} registers no handler: declare one with handler({ route }, fn) or consumer(fn) from "@boatramp/sdk" (or export a raw \`incomingHandler\`)`,
+      `${rel(entry)} registers no handler: declare one with handler({ route }, fn), consumer(fn), session(fn) or tcpConnection(fn) from "@boatramp/sdk" (or export a raw \`incomingHandler\`)`,
     );
   }
   if (!raw && userExports.includes("incomingHandler")) {
@@ -553,12 +580,37 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       http: false,
     });
   });
+  singletons.forEach((x, i) => {
+    const site = parseSite(x.site);
+    const decl = site ? declBySite.get(`${site[0]}:${site[1]}`) : undefined;
+    const file = site ? rel(site[0]) : rel(entry);
+    const line = site?.[1] ?? 0;
+    let fn = fnName(file, x.name ?? decl?.binding ?? `${x.kind}@${line || i}`);
+    if (used.has(fn)) fn = `${fn}@${line || i}`;
+    used.add(fn);
+    handlers.push({
+      fn,
+      file,
+      line,
+      route: undefined,
+      ...(x.kind === "session" ? { session: true } : { tcp: true }),
+      methods: [],
+      caller: "optional",
+      authorize: undefined,
+      stream: false,
+      http: false,
+    });
+  });
   log(
     raw
       ? `${rel(entry)}: a raw incomingHandler (no SDK handlers)`
       : `handlers: ${handlers.length} registered — every declared handler is present`,
   );
   for (const h of handlers) {
+    if (h.session || h.tcp) {
+      log(`  ${(h.session ? "session" : "tcp").padEnd(8)} ${"(entry point)".padEnd(24)} ${h.fn}  ${h.file}:${h.line}`);
+      continue;
+    }
     if (h.consumer !== undefined) {
       log(`  ${"consume".padEnd(8)} ${(h.consumer === "" ? "(any topic)" : h.consumer).padEnd(24)} ${h.fn}  ${h.file}:${h.line}`);
       continue;
@@ -588,6 +640,8 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   // a consumer did.
   const httpKinds = probed.length > 0;
   const consumerKinds = consumers.length > 0;
+  const sessionKinds = singletons.some((x) => x.kind === "session");
+  const tcpKinds = singletons.some((x) => x.kind === "tcp");
   writeFileSync(
     mainEntry,
     raw
@@ -596,6 +650,8 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
           `import ${JSON.stringify(entry)};`,
           ...(httpKinds ? ['import { serve } from "@boatramp/sdk";', "serve();"] : []),
           ...(consumerKinds ? ['export { messagingHandler } from "@boatramp/sdk";'] : []),
+          ...(sessionKinds ? ['export { sessionHandler } from "@boatramp/sdk";'] : []),
+          ...(tcpKinds ? ['export { tcpConnectionHandler } from "@boatramp/sdk";'] : []),
           "",
         ].join("\n"),
   );
@@ -615,6 +671,8 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   }
   const exports = raw || httpKinds ? [HTTP_EXPORT] : [];
   if (consumerKinds) exports.push(CONSUMER_EXPORT);
+  if (sessionKinds) exports.push(SESSION_EXPORT);
+  if (tcpKinds) exports.push(TCP_EXPORT);
   const world = deriveWorld(specifiers, exports);
   const witDir = join(buildDir, "wit");
   writeWitTree(witDir, sources, world);
@@ -651,6 +709,12 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
 
   // ---- 7. stamp --------------------------------------------------------------------------------
   const lines: ManifestLine[] = handlers.map((h) => {
+    if (h.session || h.tcp) {
+      return {
+        name: h.fn,
+        handler: { fn: h.fn, file: h.file, line: h.line, ...(h.session ? { session: true } : { tcp: true }) },
+      };
+    }
     if (h.consumer !== undefined) {
       return {
         name: h.fn,

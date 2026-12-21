@@ -39,6 +39,10 @@ export interface HandlerInfo {
    * topic-less consumer that receives every delivery no pattern claims. Absent for an HTTP handler.
    */
   consumer?: string;
+  /** A `session(...)` / `#[session]` handler. */
+  session?: boolean;
+  /** A `tcpConnection(...)` / `#[tcp_connection]` handler. */
+  tcp?: boolean;
 }
 
 /** One NDJSON line of the function manifest. */
@@ -83,6 +87,8 @@ function canonicalHandler(h: HandlerInfo): Record<string, unknown> {
   if (h.caller) out.caller = h.caller;
   if (h.http) out.http = true;
   if (h.consumer !== undefined) out.consumer = h.consumer;
+  if (h.session) out.session = true;
+  if (h.tcp) out.tcp = true;
   return out;
 }
 

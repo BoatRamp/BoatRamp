@@ -14,11 +14,14 @@
 //
 // Capability modules are subpath exports, so a handler bundles (and its component imports) only
 // what it uses: `@boatramp/sdk/sql`, `/orm`, `/migrate`, `/kv`, `/blob`, `/messaging`, `/http`,
-// `/email`, `/invoke`, `/graphql`, `/env`, `/id`, `/log`, `/lanes`.
+// `/email`, `/invoke`, `/graphql`, `/run`, `/session`, `/tcp`, `/io`, `/dns`, `/secrets`,
+// `/sealed-state`, `/capability`, `/blob-upload`, `/admin`, `/egress`, `/tenancy`,
+// `/target-context`, `/secret`, `/env`, `/id`, `/log`, `/lanes`.
 //
 // Entry points follow use too: the component exports `wasi:http/incoming-handler` only when a
-// `handler(...)`/`http(...)` registered, and `boatramp:handlers/messaging-handler` only when a
-// `consumer(...)` did.
+// `handler(...)`/`http(...)` registered, `boatramp:handlers/messaging-handler` only for a
+// `consumer(...)`, `session-handler` only for a `session(...)`, and `tcp-connection-handler` only
+// for a `tcpConnection(...)`.
 // The package also ships the exact host WIT of its boatramp release under `wit/` and generated
 // low-level typings for the `boatramp:handlers/*` module specifiers under `types/`.
 
@@ -69,7 +72,23 @@ export {
   messagingHandler,
   registeredConsumers,
 } from "./consumer.js";
+export {
+  reenter,
+  registeredSessions,
+  type SessionFn,
+  type SessionInput,
+  session,
+  sessionHandler,
+} from "./session-entry.js";
+export {
+  registeredTcpConnections,
+  type TcpConnection,
+  type TcpConnectionFn,
+  tcpConnection,
+  tcpConnectionHandler,
+} from "./tcp-entry.js";
 export { CapabilityError, HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
+export { Secret } from "./secret.js";
 export { Row, Rows } from "./rows.js";
 export { MAX_PATH_BYTES, methodMatches, Pattern, pathIsCanonical } from "./router.js";
 export {

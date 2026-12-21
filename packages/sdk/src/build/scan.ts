@@ -18,7 +18,7 @@ export interface Declaration {
   file: string;
   /** 1-based line of the call. */
   line: number;
-  /** `handler`, `http` or `consumer`. */
+  /** `handler`, `http`, `consumer`, `session` or `tcpConnection`. */
   kind: Kind;
   /** The route literal, when the first argument is `{ route: "<literal>" }`. */
   route: string | undefined;
@@ -29,8 +29,8 @@ export interface Declaration {
 }
 
 const SDK = "@boatramp/sdk";
-type Kind = "handler" | "http" | "consumer";
-const KINDS = new Set<string>(["handler", "http", "consumer"]);
+type Kind = "handler" | "http" | "consumer" | "session" | "tcpConnection";
+const KINDS = new Set<string>(["handler", "http", "consumer", "session", "tcpConnection"]);
 
 /** Whether a path is a source file the scan reads. */
 export function isSourceFile(path: string): boolean {
