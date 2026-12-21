@@ -168,6 +168,54 @@ describe("a full build", () => {
     expect(withJson.requires).toEqual(["sql-json"]);
   });
 
+  test("entry points follow use: a consumer-only component exports ONLY messaging-handler", async () => {
+    const dir = project({
+      "src/index.ts": [
+        'import { consumer } from "@boatramp/sdk";',
+        'import * as kv from "@boatramp/sdk/kv";',
+        'export const onOrder = consumer({ topic: "orders/*" }, (m) => { kv.open().set(m.topic, m.data); });',
+        "consumer(() => {});",
+      ].join("\n"),
+    });
+    const r = await build({ projectDir: dir, out: "c.wasm", ...quiet });
+    expect(r.worldExports).toEqual(["boatramp:handlers/messaging-handler"]);
+    // Only `store` is used: the atomics / batch modules (and their imports) are tree-shaken.
+    expect(r.worldImports).toEqual(["wasi:keyvalue/store@0.2.0-draft"]);
+    expect(r.requires).toEqual([]);
+    const bytes = new Uint8Array(readFileSync(join(dir, "c.wasm")));
+    const lines = readTopLevelSections(bytes, SECTION).flatMap((s) => parseLines(new TextDecoder().decode(s)));
+    expect(lines.filter((l) => l.handler).map((l) => [l.name, l.triggers, l.handler?.consumer])).toEqual([
+      ["src/index::onOrder", [{ on: "queue", channel: "orders/*" }], "orders/*"],
+      ["src/index::consumer@4", undefined, "*"],
+    ]);
+    // An HTTP-only component exports only the HTTP entry point; both kinds export both.
+    const both = await build({
+      projectDir: project({
+        "src/index.ts":
+          'import { consumer, handler } from "@boatramp/sdk";\nconsumer(() => {});\nhandler({ route: "/a" }, () => "a");\n',
+      }),
+      out: "c.wasm",
+      ...quiet,
+    });
+    expect(both.worldExports).toEqual(["wasi:http/incoming-handler@0.2.10", "boatramp:handlers/messaging-handler"]);
+  });
+
+  test("a separately-gated capability is imported (and required) only when used: blob listPage", async () => {
+    const files = (page: boolean) => ({
+      "src/index.ts": [
+        'import { handler } from "@boatramp/sdk";',
+        'import * as blob from "@boatramp/sdk/blob";',
+        `handler({ route: "/x" }, () => ${page ? 'blob.listPage("c").names.join()' : 'blob.container("c").getText("k")'});`,
+      ].join("\n"),
+    });
+    const plain = await build({ projectDir: project(files(false)), out: "c.wasm", ...quiet });
+    expect(plain.worldImports).not.toContain("boatramp:handlers/blob-list");
+    expect(plain.requires).toEqual([]);
+    const paged = await build({ projectDir: project(files(true)), out: "c.wasm", ...quiet });
+    expect(paged.worldImports).toEqual(["boatramp:handlers/blob-list"]);
+    expect(paged.requires).toEqual(["blob-list"]);
+  });
+
   test("an import outside the host WIT is refused", async () => {
     const dir = project({
       "src/index.ts":

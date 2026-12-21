@@ -1,6 +1,6 @@
 // The build probe (run by `boatramp function build` in a child `node --enable-source-maps`):
-// load the probe bundle with the host imports stubbed, and report the handlers that registered
-// (with their call sites, mapped back to the original sources) and the entry's exports.
+// load the probe bundle with the host imports stubbed, and report the handlers and consumers that
+// registered (with their call sites, mapped back to the original sources) and the entry's exports.
 //   node probe-runner.js <probe.mjs> <names.json>
 
 import { readFileSync } from "node:fs";
@@ -26,6 +26,7 @@ interface Def {
 try {
   const m = (await import(pathToFileURL(bundle).href)) as {
     registered: () => readonly Def[];
+    registeredConsumers: () => readonly { topic: string | undefined; name: string | undefined; site: string | undefined }[];
     user: Record<string, unknown>;
   };
   const handlers = m.registered().map((d) => ({
@@ -38,7 +39,8 @@ try {
     catchAll: d.catchAll,
     site: d.site,
   }));
-  process.stdout.write(JSON.stringify({ ok: true, handlers, exports: Object.keys(m.user) }));
+  const consumers = m.registeredConsumers().map((c) => ({ topic: c.topic, name: c.name, site: c.site }));
+  process.stdout.write(JSON.stringify({ ok: true, handlers, consumers, exports: Object.keys(m.user) }));
 } catch (e) {
   const err = e as Error;
   process.stdout.write(JSON.stringify({ ok: false, error: err.stack ?? String(err) }));

@@ -28,7 +28,16 @@ import type { HandlerInfo, ManifestLine, Trigger } from "../manifest.js";
 import { type Declaration, isSourceFile, scanFile } from "./scan.js";
 import { HANDLER_MARKER_PREFIX, manifestSection, usageSection } from "./section.js";
 import { deriveRequires, unversioned } from "./table.js";
-import { deriveWorld, indexWit, type WitSources, WORLD_NAME, WORLD_PACKAGE, writeWitTree } from "./wit.js";
+import {
+  CONSUMER_EXPORT,
+  deriveWorld,
+  HTTP_EXPORT,
+  indexWit,
+  type WitSources,
+  WORLD_NAME,
+  WORLD_PACKAGE,
+  writeWitTree,
+} from "./wit.js";
 
 /** The pinned toolchain (this package's exact dependencies). */
 export const JCO_VERSION = "1.43.0";
@@ -48,12 +57,14 @@ export interface BuildOptions {
   checkOnly?: boolean;
 }
 
-/** One registered handler, as the route table records it. */
+/** One registered handler (or consumer), as the route table records it. */
 export interface RouteRow {
   fn: string;
   file: string;
   line: number;
   route: string | undefined;
+  /** A consumer's topic pattern (`*` = every delivery no pattern claims); absent for HTTP. */
+  consumer?: string;
   methods: string[];
   caller: string;
   authorize: string | undefined;
@@ -67,6 +78,8 @@ export interface BuildResult {
   size: number;
   /** The host imports the derived world names. */
   worldImports: string[];
+  /** The entry points the derived world exports (only those of the registered handler kinds). */
+  worldExports: string[];
   /** Every interface the built component imports (unversioned). */
   componentImports: string[];
   requires: string[];
@@ -248,14 +261,30 @@ export function parseSite(site: string | undefined): [string, number] | undefine
   return [p, Number(m[2])];
 }
 
-function runProbe(projectDir: string, probeOut: string, namesFile: string): ProbeHandler[] & { exports?: string[] } {
+interface ProbeConsumer {
+  topic: string | undefined;
+  name: string | undefined;
+  site: string | undefined;
+}
+
+function runProbe(
+  projectDir: string,
+  probeOut: string,
+  namesFile: string,
+): ProbeHandler[] & { exports?: string[]; consumers?: ProbeConsumer[] } {
   const runner = join(dirname(fileURLToPath(import.meta.url)), "probe-runner.js");
   const r = spawnSync(process.execPath, ["--enable-source-maps", runner, probeOut, namesFile], {
     cwd: projectDir,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
-  let parsed: { ok: boolean; handlers?: ProbeHandler[]; exports?: string[]; error?: string };
+  let parsed: {
+    ok: boolean;
+    handlers?: ProbeHandler[];
+    consumers?: ProbeConsumer[];
+    exports?: string[];
+    error?: string;
+  };
   try {
     parsed = JSON.parse(r.stdout);
   } catch {
@@ -266,8 +295,9 @@ function runProbe(projectDir: string, probeOut: string, namesFile: string): Prob
   if (!parsed.ok) {
     throw new BuildError(`loading the component's modules (build probe) failed:\n${parsed.error}`);
   }
-  const hs = (parsed.handlers ?? []) as ProbeHandler[] & { exports?: string[] };
+  const hs = (parsed.handlers ?? []) as ProbeHandler[] & { exports?: string[]; consumers?: ProbeConsumer[] };
   hs.exports = parsed.exports ?? [];
+  hs.consumers = parsed.consumers ?? [];
   return hs;
 }
 
@@ -289,7 +319,12 @@ function projectSources(dir: string, out: string[] = []): string[] {
 
 function describe(d: Declaration, projectDir: string): string {
   const where = `${relative(projectDir, d.file)}:${d.line}`;
-  const what = d.kind === "http" ? "http(...)" : `handler({ route: ${d.route === undefined ? "…" : JSON.stringify(d.route)} })`;
+  const what =
+    d.kind === "http"
+      ? "http(...)"
+      : d.kind === "consumer"
+        ? `consumer(${d.topic === undefined ? "" : `{ topic: ${JSON.stringify(d.topic)} }, `}…)`
+        : `handler({ route: ${d.route === undefined ? "…" : JSON.stringify(d.route)} })`;
   return `${where}  ${d.binding ? `${d.binding} = ` : ""}${what}`;
 }
 
@@ -413,7 +448,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   const probeEntry = join(buildDir, "probe-entry.mjs");
   writeFileSync(
     probeEntry,
-    `export * as user from ${JSON.stringify(entry)};\nexport { registered } from "@boatramp/sdk";\n`,
+    `export * as user from ${JSON.stringify(entry)};\nexport { registered, registeredConsumers } from "@boatramp/sdk";\n`,
   );
   const probeOut = join(buildDir, "probe.mjs");
   const probeMeta = await bundle(projectDir, probeEntry, probeOut, entry, true);
@@ -425,6 +460,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   );
   const probed = runProbe(projectDir, probeOut, namesFile);
   const userExports = probed.exports ?? [];
+  const consumers = probed.consumers ?? [];
 
   // ---- 2. completeness -------------------------------------------------------------------------
   const bundled = new Set(
@@ -436,7 +472,9 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
   );
   const files = new Set([...bundled, ...projectSources(projectDir)]);
   const declared = [...files].flatMap((f) => scanFile(f));
-  const sites = probed.map((h) => parseSite(h.site)).filter((s): s is [string, number] => s !== undefined);
+  const sites = [...probed.map((h) => h.site), ...consumers.map((c) => c.site)]
+    .map((s) => parseSite(s))
+    .filter((s): s is [string, number] => s !== undefined);
   checkCompleteness(projectDir, entry, declared, bundled, sites);
 
   const catchAll = probed.filter((h) => h.catchAll);
@@ -448,15 +486,26 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       "http(...) (receives every request) is mixed with handler(...) routes: use only handler({ route }) in a routed component",
     );
   }
-  const raw = probed.length === 0;
+  const topicless = consumers.filter((c) => c.topic === undefined).length;
+  if (topicless > 1) {
+    throw new BuildError(
+      `${topicless} consumer(...) calls without a topic: at most one receives what no topic pattern claims`,
+    );
+  }
+  const raw = probed.length === 0 && consumers.length === 0;
   if (raw && !userExports.includes("incomingHandler")) {
     throw new BuildError(
-      `${rel(entry)} registers no handler: declare one with handler({ route }, fn) from "@boatramp/sdk" (or export a raw \`incomingHandler\`)`,
+      `${rel(entry)} registers no handler: declare one with handler({ route }, fn) or consumer(fn) from "@boatramp/sdk" (or export a raw \`incomingHandler\`)`,
     );
   }
   if (!raw && userExports.includes("incomingHandler")) {
     throw new BuildError(
       `${rel(entry)} both exports a raw \`incomingHandler\` and registers SDK handlers: use one or the other`,
+    );
+  }
+  if (consumers.length > 0 && userExports.includes("messagingHandler")) {
+    throw new BuildError(
+      `${rel(entry)} both exports a raw \`messagingHandler\` and registers consumer(...)s: use one or the other`,
     );
   }
 
@@ -483,12 +532,37 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       http: h.catchAll,
     };
   });
+  consumers.forEach((c, i) => {
+    const site = parseSite(c.site);
+    const decl = site ? declBySite.get(`${site[0]}:${site[1]}`) : undefined;
+    const file = site ? rel(site[0]) : rel(entry);
+    const line = site?.[1] ?? 0;
+    let fn = fnName(file, c.name ?? decl?.binding ?? `consumer@${line || i}`);
+    if (used.has(fn)) fn = `${fn}@${line || i}`;
+    used.add(fn);
+    handlers.push({
+      fn,
+      file,
+      line,
+      route: undefined,
+      consumer: c.topic ?? "*",
+      methods: [],
+      caller: "optional",
+      authorize: undefined,
+      stream: false,
+      http: false,
+    });
+  });
   log(
     raw
       ? `${rel(entry)}: a raw incomingHandler (no SDK handlers)`
       : `handlers: ${handlers.length} registered — every declared handler is present`,
   );
   for (const h of handlers) {
+    if (h.consumer !== undefined) {
+      log(`  ${"consume".padEnd(8)} ${(h.consumer === "*" ? "(any topic)" : h.consumer).padEnd(24)} ${h.fn}  ${h.file}:${h.line}`);
+      continue;
+    }
     log(
       `  ${(h.methods.length ? h.methods.join(",") : "*").padEnd(8)} ${(h.route ?? "(every request)").padEnd(24)} ${h.fn}  ${h.file}:${h.line}${h.caller === "required" ? "  caller=required" : ""}${h.authorize ? `  authorize=${h.authorize}` : ""}${h.stream ? "  stream" : ""}`,
     );
@@ -498,6 +572,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       component: "",
       size: 0,
       worldImports: [],
+      worldExports: [],
       componentImports: [],
       requires: [],
       markers: [],
@@ -508,11 +583,21 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
 
   // ---- 3. bundle -------------------------------------------------------------------------------
   const mainEntry = join(buildDir, "entry.mjs");
+  // The entry exposes exactly the registered kinds' entry points: `serve()` wires the HTTP export
+  // (the runtime's fetch event) only when an HTTP handler registered, `messagingHandler` only when
+  // a consumer did.
+  const httpKinds = probed.length > 0;
+  const consumerKinds = consumers.length > 0;
   writeFileSync(
     mainEntry,
     raw
       ? `export * from ${JSON.stringify(entry)};\n`
-      : `import ${JSON.stringify(entry)};\nimport { serve } from "@boatramp/sdk";\nserve();\n`,
+      : [
+          `import ${JSON.stringify(entry)};`,
+          ...(httpKinds ? ['import { serve } from "@boatramp/sdk";', "serve();"] : []),
+          ...(consumerKinds ? ['export { messagingHandler } from "@boatramp/sdk";'] : []),
+          "",
+        ].join("\n"),
   );
   const bundleOut = join(buildDir, "bundle.js");
   await bundle(projectDir, mainEntry, bundleOut, entry, false);
@@ -528,10 +613,14 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
       `the bundle imports ${unknown.map((u) => JSON.stringify(u)).join(", ")}, which ${unknown.length === 1 ? "is not an interface" : "are not interfaces"} of the host WIT this SDK ships (boatramp:handlers/<interface>, or a versioned wasi:<pkg>/<interface>@0.2.10)`,
     );
   }
-  const world = deriveWorld(specifiers);
+  const exports = raw || httpKinds ? [HTTP_EXPORT] : [];
+  if (consumerKinds) exports.push(CONSUMER_EXPORT);
+  const world = deriveWorld(specifiers, exports);
   const witDir = join(buildDir, "wit");
   writeWitTree(witDir, sources, world);
-  log(`world: ${specifiers.length ? specifiers.join(", ") : "(no host capabilities)"} + export wasi:http/incoming-handler`);
+  log(
+    `world: ${specifiers.length ? specifiers.join(", ") : "(no host capabilities)"} + export ${exports.map((e) => e.replace(/@.*$/, "")).join(", ")}`,
+  );
 
   // ---- 5. componentize -------------------------------------------------------------------------
   const out = resolve(projectDir, opts.out ?? `${basename(projectDir)}.wasm`);
@@ -562,6 +651,13 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
 
   // ---- 7. stamp --------------------------------------------------------------------------------
   const lines: ManifestLine[] = handlers.map((h) => {
+    if (h.consumer !== undefined) {
+      return {
+        name: h.fn,
+        ...(h.consumer === "*" ? {} : { triggers: [{ on: "queue", channel: h.consumer } as Trigger] }),
+        handler: { fn: h.fn, file: h.file, line: h.line, consumer: h.consumer },
+      };
+    }
     const triggers: Trigger[] | undefined = h.http
       ? undefined
       : h.methods.length === 0
@@ -611,6 +707,7 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
     component: out,
     size: stamped.length,
     worldImports: specifiers,
+    worldExports: exports,
     componentImports: [...imports].sort(),
     requires,
     markers: [...markers].sort(),

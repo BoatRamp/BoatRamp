@@ -1,4 +1,5 @@
-// The static half of the build-time completeness check: every `handler(...)` / `http(...)` call
+// The static half of the build-time completeness check: every `handler(...)` / `http(...)` /
+// `consumer(...)` call
 // (imported from `@boatramp/sdk`) DECLARED in the project's sources, with its file + line.
 //
 // TypeScript/JSX is transformed with esbuild first (with a source map, so a declaration is reported
@@ -11,22 +12,25 @@ import * as walk from "acorn-walk";
 import { transformSync } from "esbuild";
 import { SourceMap } from "./sourcemap.js";
 
-/** A `handler(...)`/`http(...)` call found in a source file. */
+/** A `handler(...)`/`http(...)`/`consumer(...)` call found in a source file. */
 export interface Declaration {
   /** Absolute path. */
   file: string;
   /** 1-based line of the call. */
   line: number;
-  /** `handler` or `http`. */
-  kind: "handler" | "http";
+  /** `handler`, `http` or `consumer`. */
+  kind: Kind;
   /** The route literal, when the first argument is `{ route: "<literal>" }`. */
   route: string | undefined;
+  /** A consumer's topic literal, when the first argument is `{ topic: "<literal>" }`. */
+  topic?: string | undefined;
   /** The binding the call's result is assigned to (`const createOrder = handler(...)`), if any. */
   binding: string | undefined;
 }
 
 const SDK = "@boatramp/sdk";
-const KINDS = new Set(["handler", "http"]);
+type Kind = "handler" | "http" | "consumer";
+const KINDS = new Set<string>(["handler", "http", "consumer"]);
 
 /** Whether a path is a source file the scan reads. */
 export function isSourceFile(path: string): boolean {
@@ -74,7 +78,7 @@ export function scanSource(file: string, source: string): Declaration[] {
   }
 
   // Local names bound to the SDK's `handler`/`http`, and namespace imports of the SDK.
-  const locals = new Map<string, "handler" | "http">();
+  const locals = new Map<string, Kind>();
   const namespaces = new Set<string>();
   for (const stmt of (ast as unknown as { body: Node[] }).body) {
     if (stmt.type !== "ImportDeclaration") continue;
@@ -85,7 +89,7 @@ export function scanSource(file: string, source: string): Declaration[] {
         const imported = spec.imported as { name?: string; value?: string };
         const name = imported.name ?? imported.value;
         if (name && KINDS.has(name)) {
-          locals.set((spec.local as { name: string }).name, name as "handler" | "http");
+          locals.set((spec.local as { name: string }).name, name as Kind);
         }
       } else if (spec.type === "ImportNamespaceSpecifier") {
         namespaces.add((spec.local as { name: string }).name);
@@ -99,7 +103,7 @@ export function scanSource(file: string, source: string): Declaration[] {
     CallExpression(node: acorn.Node, _state: unknown, ancestors: acorn.Node[]) {
       const call = node as Node;
       const callee = call.callee as Node;
-      let kind: "handler" | "http" | undefined;
+      let kind: Kind | undefined;
       if (callee.type === "Identifier") {
         kind = locals.get(callee.name as string);
       } else if (
@@ -109,25 +113,28 @@ export function scanSource(file: string, source: string): Declaration[] {
         namespaces.has((callee.object as Node).name as string)
       ) {
         const prop = (callee.property as Node).name as string;
-        if (KINDS.has(prop)) kind = prop as "handler" | "http";
+        if (KINDS.has(prop)) kind = prop as Kind;
       }
       if (!kind) return;
       const loc = (call as acorn.Node).loc as acorn.SourceLocation;
       const line = map ? (map.originalLine(loc.start.line, loc.start.column) ?? loc.start.line) : loc.start.line;
       let route: string | undefined;
+      let topic: string | undefined;
       const first = (call.arguments as Node[])[0];
-      if (kind === "handler" && first?.type === "ObjectExpression") {
+      if ((kind === "handler" || kind === "consumer") && first?.type === "ObjectExpression") {
+        const want = kind === "handler" ? "route" : "topic";
         for (const p of first.properties as Node[]) {
           const key = p.key as Node | undefined;
           const value = p.value as Node | undefined;
           if (
             p.type === "Property" &&
             key &&
-            (key.name === "route" || key.value === "route") &&
+            (key.name === want || key.value === want) &&
             value?.type === "Literal" &&
             typeof value.value === "string"
           ) {
-            route = value.value;
+            if (kind === "handler") route = value.value;
+            else topic = value.value;
           }
         }
       }
@@ -136,7 +143,7 @@ export function scanSource(file: string, source: string): Declaration[] {
       if (parent?.type === "VariableDeclarator" && (parent.id as Node).type === "Identifier") {
         binding = (parent.id as Node).name as string;
       }
-      out.push({ file, line, kind, route, binding });
+      out.push({ file, line, kind, route, ...(kind === "consumer" ? { topic } : {}), binding });
     },
   });
   return out;

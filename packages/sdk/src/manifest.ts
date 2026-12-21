@@ -34,6 +34,11 @@ export interface HandlerInfo {
   caller?: string;
   /** A single-function handler (receives every request). */
   http?: boolean;
+  /**
+   * A messaging consumer (`consumer(...)` / `#[consumer]`): its topic pattern, `*` when it receives
+   * every delivery no pattern claims. Absent for an HTTP handler.
+   */
+  consumer?: string;
 }
 
 /** One NDJSON line of the function manifest. */
@@ -77,6 +82,7 @@ function canonicalHandler(h: HandlerInfo): Record<string, unknown> {
   if (h.methods && h.methods.length > 0) out.methods = [...h.methods];
   if (h.caller) out.caller = h.caller;
   if (h.http) out.http = true;
+  if (h.consumer !== undefined) out.consumer = h.consumer;
   return out;
 }
 

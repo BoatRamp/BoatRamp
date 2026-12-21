@@ -98,3 +98,53 @@ export function sqlError(e: unknown, context: string): never {
   }
   throw e;
 }
+
+/**
+ * A failed host call of a capability module (`migrate`, `kv`, `blob`, `messaging`, `http`,
+ * `email`, `invoke`, `graphql`): `kind` is the host's error case (its WIT name, e.g.
+ * `"access-denied"`, `"not-a-migration"`) and `detail` the case's message, when it carries one.
+ * Every case the host reports is kept; each module narrows `kind` to its own union (`KvError`,
+ * `MigrateError`, …). Thrown from a handler, it is answered with a sanitized `500` (like any
+ * non-`HttpError`).
+ */
+export class CapabilityError<K extends string = string> extends Error {
+  /** The module that failed (`"kv"`, `"migrate"`, …). */
+  readonly capability: string;
+  /** The host's error case. */
+  readonly kind: K;
+  /** The case's message (`""` when it carries none). */
+  readonly detail: string;
+
+  constructor(capability: string, kind: K, detail = "", context?: string) {
+    super(`${capability}${context ? ` ${context}` : ""}: ${kind}${detail ? `: ${detail}` : ""}`);
+    this.name = "CapabilityError";
+    this.capability = capability;
+    this.kind = kind;
+    this.detail = detail;
+  }
+}
+
+/**
+ * @internal Map a thrown host error through `make`: a `{ tag, val? }` variant payload keeps its
+ * case; a bare string payload (`wasi:blobstore`, `blob-list`) is `fallbackKind` with that message.
+ * Anything that is not a host error is rethrown unchanged.
+ */
+export function rethrowHost(
+  e: unknown,
+  make: (kind: string, detail: string) => Error,
+  fallbackKind = "failed",
+): never {
+  const p = hostErrorPayload(e);
+  if (p && typeof p === "object" && "tag" in p) {
+    const { tag, val } = p as { tag: unknown; val?: unknown };
+    const detail =
+      val === undefined
+        ? ""
+        : typeof val === "string"
+          ? val
+          : JSON.stringify(val, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v));
+    throw make(String(tag), detail);
+  }
+  if (typeof p === "string") throw make(fallbackKind, p);
+  throw e;
+}

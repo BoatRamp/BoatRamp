@@ -1,0 +1,235 @@
+// The P2 capability modules against the in-memory host stubs: every host case is kept as a typed
+// error, the wire shapes match the WIT, and the SDK's own refusals happen before the host.
+import { beforeEach, expect, test } from "vitest";
+import * as blob from "../src/blob/index.js";
+import { consumer, Delivered, deliver, messagingHandler, resetConsumers } from "../src/consumer.js";
+import * as email from "../src/email.js";
+import * as graphql from "../src/graphql.js";
+import * as http from "../src/http/index.js";
+import * as invoke from "../src/invoke.js";
+import * as kv from "../src/kv/index.js";
+import * as log from "../src/log.js";
+import * as messaging from "../src/messaging/index.js";
+import * as migrate from "../src/migrate.js";
+import { resetObjects } from "./stubs/blobstore.js";
+import { host, HostError } from "./stubs/host.js";
+
+const enc = new TextEncoder();
+
+beforeEach(() => {
+  host.reset();
+  resetObjects();
+  resetConsumers();
+});
+
+test("migrate: exec, the {columns, rows} query shape, and every refusal kept", () => {
+  migrate.exec("ALTER TABLE t ADD COLUMN x INT");
+  migrate.execBatch(["A", "B"]);
+  host.answer("migrate-ddl.query", '{"columns":["n","name","ok","score","meta","gone"],"rows":[[1,"ada",true,2.5,{"a":1},null]]}');
+  const row = migrate.query("SELECT ...").first();
+  expect(row?.int("n")).toBe(1);
+  expect(row?.text("name")).toBe("ada");
+  expect(row?.object()).toMatchObject({ n: 1, name: "ada", ok: true, score: 2.5 });
+  expect(host.calls.map((c) => c.fn)).toEqual(["exec", "exec-batch", "query"]);
+  for (const [payload, kind, detail] of [
+    [{ tag: "not-a-migration" }, "not-a-migration", ""],
+    [{ tag: "ledger-protected" }, "ledger-protected", ""],
+    [{ tag: "txn-control" }, "txn-control", ""],
+    [{ tag: "sql", val: "syntax error" }, "sql", "syntax error"],
+  ] as const) {
+    host.answer("migrate-ddl.exec", new HostError(payload));
+    try {
+      migrate.exec("X");
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(migrate.MigrateError);
+      expect((e as migrate.MigrateError).kind).toBe(kind);
+      expect((e as migrate.MigrateError).detail).toBe(detail);
+    }
+  }
+  expect(() => migrate.parseRows("[[1]]")).toThrow(migrate.MigrateError);
+  expect(() => migrate.parseRows('{"columns":["a"],"rows":[[1,2]]}')).toThrow("2 cells for 1 columns");
+});
+
+test("kv: bytes / text / JSON, atomic increments, batches, typed errors", () => {
+  const b = kv.open();
+  b.set("k", "v");
+  b.setJson("j", { a: 1 });
+  expect(host.calls.find((c) => c.fn === "set")?.args).toEqual(["", "k", enc.encode("v")]);
+  host.answer("kv.get", enc.encode('{"a":1}'));
+  expect(b.getJson("j")).toEqual({ a: 1 });
+  host.answer("kv.get", undefined);
+  expect(b.getText("absent")).toBeUndefined();
+  host.answer("kv.increment", 5n);
+  expect(kv.increment(b, "hits")).toBe(5);
+  expect(host.calls.find((c) => c.fn === "increment")?.args).toEqual(["", "hits", 1n]);
+  host.answer("kv.list-keys", { keys: ["a"], cursor: 1n });
+  host.answer("kv.list-keys", { keys: ["b"] });
+  expect(b.keys()).toEqual(["a", "b"]);
+  kv.setMany(b, [["x", "1"]]);
+  expect(kv.getMany(b, ["x", "y"])).toEqual([undefined, undefined]);
+  host.answer("kv.get", new HostError({ tag: "access-denied" }));
+  expect(() => b.get("k")).toThrow(kv.KvError);
+  host.answer("kv.get", new HostError({ tag: "other", val: "boom" }));
+  try {
+    b.get("k");
+  } catch (e) {
+    expect((e as kv.KvError).kind).toBe("other");
+    expect((e as kv.KvError).detail).toBe("boom");
+  }
+});
+
+test("blob: put streams the body and drops it before finish; reads, lists, pages", () => {
+  const c = blob.container("photos");
+  c.put("cat.txt", "x".repeat(10_000));
+  expect(c.getText("cat.txt").length).toBe(10_000);
+  expect(c.getRange("cat.txt", 0, 2)).toEqual(enc.encode("xxx"));
+  expect(host.calls.find((x) => x.fn === "get-data")?.args).toEqual(["photos", "cat.txt", 0n, 2n ** 64n - 1n]);
+  c.putJson("j", { a: 1 });
+  expect(c.getJson("j")).toEqual({ a: 1 });
+  expect(c.list().sort()).toEqual(["cat.txt", "j"]);
+  expect(c.has("j")).toBe(true);
+  c.delete("j");
+  expect(c.has("j")).toBe(false);
+  expect(() => c.get("nope")).toThrow("blob get \"nope\": failed: no such object: nope");
+  host.answer("blob-list.list-page", { names: ["der/a/0.jpg"], cursor: "c1" });
+  expect(blob.listPage("photos", { prefix: "der/", limit: 10 })).toEqual({ names: ["der/a/0.jpg"], cursor: "c1" });
+  expect(host.calls.at(-1)?.args).toEqual(["photos", "der/", undefined, 10]);
+});
+
+test("messaging: one delivery option per message, plain batches, stats", () => {
+  messaging.publish("t", "hi");
+  messaging.Message.json("t", { a: 1 }).delay(1500).send();
+  new messaging.Message("t", "p").ttl(60_000).send();
+  new messaging.Message("t", "p").priority(9).send();
+  expect(host.calls.map((c) => [c.fn, c.args[2]])).toEqual([
+    ["publish", undefined],
+    ["publish-delayed", 1500n],
+    ["publish-with-ttl", 60_000n],
+    ["publish-with-priority", 9],
+  ]);
+  const both = new messaging.Message("t", "p").delay(1).ttl(2);
+  expect(() => both.send()).toThrow(messaging.MessagingError);
+  expect(() => messaging.batch([new messaging.Message("t", "p").priority(1)])).toThrow("publish it alone");
+  messaging.batch([new messaging.Message("a", "1"), new messaging.Message("b", "2")]);
+  expect(host.calls.at(-1)?.fn).toBe("publish-batch");
+  host.answer("messaging.publish", new HostError({ tag: "access-denied" }));
+  try {
+    messaging.publish("t", "x");
+  } catch (e) {
+    expect((e as messaging.MessagingError).kind).toBe("access-denied");
+  }
+  host.answer("messaging-stats.get", { deadLetterCount: 2n, backlog: 3n, inFlight: 1n });
+  expect(messaging.stats.get("t")).toEqual({ deadLetterCount: 2, backlog: 3, inFlight: 1 });
+  host.answer("messaging-stats.groups", new HostError({ tag: "not-declared" }));
+  expect(() => messaging.stats.groups("bus:x")).toThrow("not-declared");
+});
+
+test("consumers route by topic (most specific wins), and the export maps failures to `err`", () => {
+  const seen: string[] = [];
+  consumer({ topic: "orders/*" }, (m) => {
+    seen.push(`orders:${m.topic}`);
+  });
+  consumer({ topic: "orders/created" }, (m) => {
+    seen.push(`created:${m.text()}`);
+  });
+  consumer((m) => {
+    if (m.text() === "fail") throw new Error("intentional consumer failure");
+    seen.push(`any:${m.topic}`);
+  });
+  deliver(new Delivered("orders/created", "1"));
+  deliver(new Delivered("orders/paid", "2"));
+  messagingHandler.handle({ topic: "invoices/1", data: enc.encode("x") });
+  expect(seen).toEqual(["created:1", "orders:orders/paid", "any:invoices/1"]);
+  try {
+    messagingHandler.handle({ topic: "x", data: enc.encode("fail") });
+    expect.unreachable();
+  } catch (e) {
+    expect((e as { payload: unknown }).payload).toEqual({ tag: "other", val: "intentional consumer failure" });
+  }
+  // A Promise-returning consumer is refused (the host acks when the call returns).
+  resetConsumers();
+  consumer(async () => {});
+  expect(() => deliver(new Delivered("t", "x"))).toThrow("a consumer is synchronous");
+  // No consumer claims the topic: an error (redelivered), never a silent ack.
+  resetConsumers();
+  consumer({ topic: "a/*" }, () => {});
+  expect(() => deliver(new Delivered("b/1", "x"))).toThrow("no consumer(...) matches topic `b/1`");
+  // ...and the registry is sealed once the component consumes.
+  expect(() => consumer(() => {})).toThrow("declare every consumer at module top level");
+  // Equally specific patterns that both match: an error.
+  resetConsumers();
+  consumer({ topic: "a/*" }, () => {});
+  consumer({ topic: "a/:id" }, () => {});
+  expect(() => deliver(new Delivered("a/1", "x"))).toThrow("equally");
+});
+
+test("http.dynamic: request shape, redirects surfaced, every refusal kept", () => {
+  host.answer("http-egress.emit-http-dynamic", { status: 302, headers: [{ name: "Location", value: "https://n/" }], body: new Uint8Array() });
+  const r = http.dynamic.request("hooks.example.com", { method: "POST", path: "/h", json: { a: 1 } });
+  expect(r.redirect()).toBe("https://n/");
+  expect(r.ok).toBe(false);
+  expect(host.calls.at(-1)?.args).toEqual([
+    "hooks.example.com",
+    443,
+    {
+      method: "POST",
+      path: "/h",
+      headers: [{ name: "content-type", value: "application/json" }],
+      body: enc.encode('{"a":1}'),
+    },
+  ]);
+  host.answer("http-egress.emit-http-dynamic", new HostError({ tag: "refused-by-gate" }));
+  try {
+    http.dynamic.request("x");
+  } catch (e) {
+    expect((e as http.dynamic.EgressError).kind).toBe("refused-by-gate");
+  }
+});
+
+test("http.fetch refuses a relative URL before calling the runtime", async () => {
+  await expect(http.fetch("/relative")).rejects.toThrow(http.FetchError);
+});
+
+test("email, invoke and graphql map their requests and keep every refusal", () => {
+  email.send({ to: ["a@x"], subject: "s", text: "t" });
+  expect(host.calls.at(-1)?.args[0]).toMatchObject({ to: ["a@x"], cc: [], bcc: [], subject: "s", text: "t" });
+  host.answer("email.send", new HostError({ tag: "unknown-profile", val: "mkt" }));
+  expect(() => email.send({ to: ["a@x"], subject: "s", profile: "mkt" })).toThrow("unknown-profile: mkt");
+
+  host.answer("invoke.invoke", { status: 201, headers: [{ name: "X-A", value: enc.encode("1") }], body: enc.encode('{"ok":true}') });
+  const r = invoke.invoke("orders", { method: "POST", path: "/o", json: { id: 1 }, headers: { "x-b": "2" } });
+  expect(r.ok && r.header("x-a")).toBe("1");
+  expect(r.json()).toEqual({ ok: true });
+  expect(host.calls.at(-1)?.args).toEqual([
+    "orders",
+    {
+      method: "POST",
+      path: "/o",
+      headers: [
+        { name: "x-b", value: enc.encode("2") },
+        { name: "content-type", value: enc.encode("application/json") },
+      ],
+      body: enc.encode('{"id":1}'),
+    },
+  ]);
+  host.answer("invoke.invoke", new HostError({ tag: "target-not-allowed", val: "orders" }));
+  expect(() => invoke.get("orders")).toThrow(invoke.InvokeError);
+
+  host.answer("graphql.run", enc.encode('{"data":{"me":{"name":"Ada"}}}'));
+  expect(graphql.run("{ me { name } }", { variables: { id: 1 }, authorization: "Bearer t" }).data()).toEqual({ me: { name: "Ada" } });
+  expect(host.calls.at(-1)?.args[0]).toEqual({ query: "{ me { name } }", variables: '{"id":1}', operationName: undefined, authorization: "Bearer t" });
+  host.answer("graphql.run", enc.encode('{"data":null,"errors":[{"message":"nope"}]}'));
+  expect(() => graphql.run("q").data()).toThrow("nope");
+  host.answer("graphql.run-persisted", new HostError({ tag: "not-safelisted" }));
+  expect(() => graphql.runPersisted("abc")).toThrow("not-safelisted");
+});
+
+test("log goes through wasi:logging with the level kept", () => {
+  log.warn("careful");
+  log.log("info", "hello", "orders");
+  expect(host.calls.map((c) => c.args)).toEqual([
+    ["warn", "app", "careful"],
+    ["info", "orders", "hello"],
+  ]);
+});

@@ -25,7 +25,10 @@ export const host = {
   principal: undefined as { tenant: string; persona: string | undefined } | undefined,
   principalIssuer: undefined as { issuer: string; trust: "single" | "multi" } | undefined,
   target: [] as [string, string][],
+  /** Queued answers per `iface.fn` for the capability-module stubs (a `HostError` is thrown). */
+  answers: new Map<string, unknown[]>(),
   reset(): void {
+    this.answers = new Map();
     this.calls = [];
     this.results = [];
     this.counts = [];
@@ -41,6 +44,20 @@ export const host = {
     const r = this.results.shift() ?? { columns: [], rows: [] };
     if (r instanceof HostError) throw r;
     return r;
+  },
+  /** Queue `value` as the next answer of `key` (`iface.fn`). */
+  answer(key: string, value: unknown): void {
+    const q = this.answers.get(key) ?? [];
+    q.push(value);
+    this.answers.set(key, q);
+  },
+  /** Record a call to `iface.fn` and return its next queued answer (else `fallback`). */
+  call<T>(iface: string, fn: string, args: unknown[], fallback?: T): T {
+    this.record(iface, fn, args);
+    const q = this.answers.get(`${iface}.${fn}`);
+    const r = q && q.length > 0 ? q.shift() : fallback;
+    if (r instanceof HostError) throw r;
+    return r as T;
   },
   nextCount(): bigint {
     const r = this.counts.shift() ?? 0n;

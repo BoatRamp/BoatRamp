@@ -13,7 +13,12 @@
 // what the bundle actually uses, componentizes it and stamps the route table into its manifest.
 //
 // Capability modules are subpath exports, so a handler bundles (and its component imports) only
-// what it uses: `@boatramp/sdk/sql`, `/orm`, `/env`, `/id`, `/log`, `/lanes`.
+// what it uses: `@boatramp/sdk/sql`, `/orm`, `/migrate`, `/kv`, `/blob`, `/messaging`, `/http`,
+// `/email`, `/invoke`, `/graphql`, `/env`, `/id`, `/log`, `/lanes`.
+//
+// Entry points follow use too: the component exports `wasi:http/incoming-handler` only when a
+// `handler(...)`/`http(...)` registered, and `boatramp:handlers/messaging-handler` only when a
+// `consumer(...)` did.
 // The package also ships the exact host WIT of its boatramp release under `wit/` and generated
 // low-level typings for the `boatramp:handlers/*` module specifiers under `types/`.
 
@@ -54,7 +59,17 @@ export {
   VERIFIED_CLAIMS_HEADER,
   VERIFIED_ISSUER_TRUST_HEADER,
 } from "./caller.js";
-export { HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
+export {
+  type ConsumerDef,
+  type ConsumerFn,
+  type ConsumerOptions,
+  consumer,
+  Delivered,
+  deliver,
+  messagingHandler,
+  registeredConsumers,
+} from "./consumer.js";
+export { CapabilityError, HttpError, OffHostError, SqlError, type SqlErrorKind } from "./error.js";
 export { Row, Rows } from "./rows.js";
 export { MAX_PATH_BYTES, methodMatches, Pattern, pathIsCanonical } from "./router.js";
 export {
