@@ -99,7 +99,14 @@ rolling back.
       - a compute shim admits a token only while its project still has the incarnation the token
         was minted under (a replica of the deleted project still running cannot reach the new one);
       - a credential minted before 0.78 (no binding) is honoured only by a project created before
-        0.78, so a project created — or re-created — by 0.78 never honours one.
+        0.78, so a project created — or re-created — by 0.78 never honours one. It cannot tell a
+        pre-0.78 project from one re-created by a 0.77 node, so the new posture knob
+        `[security] honour_unbound_tokens` (on for 0.78) turns that off once every such token has
+        been re-minted; `boatramp_unbound_token_uses_total` (and a `boatramp::audit` line naming
+        each token id) shows when that is safe;
+      - a write is authorized on a fresh (linearizable) read of the incarnation, so a lagging
+        node never lets an earlier owner's token mutate a just re-created project; a read may lag
+        by the same coherence window as the policy.
     - Creating a name is refused while anything of an earlier project remains;
       `project rm --force <name>` purges it.
   - **Residuals:** remote sqld per-site namespaces are dropped by hand. Cloud-native blob-upload
@@ -112,6 +119,10 @@ rolling back.
   - a project named like a default-project site or compute workload is not created, deleted,
     purged or counted for leftovers (`409`, "finish `boatramp migrate` first");
   - the `default` project gets no new site or compute workload named like an existing project.
+  - the collision is derived from the data actually stored under the name, not only from config:
+    the reserved scopes (`fn` — where the default project's functions live —, `bus`, `_compute`,
+    any `_…`) always collide, and so does a name whose KV, messaging, blob or per-site SQL data
+    has an item the project of that name does not own (its sites and compute workloads).
   Once the re-home is finalized the namespaces are disjoint and both are allowed.
 - **`project import` / `project sync` no longer trust the records in a bundle.**
   - **Dropped, never written:** managed-database credentials, ownership markers and leftover
@@ -144,8 +155,13 @@ rolling back.
     targets; `boatramp project show <project>` prints the id (the `x-boatramp-project-incarnation`
     response header of `GET /api/projects/<project>`).
 - **A compute spec whose bindings inject the same env var is refused** (`400`); see **Fixed**.
-  An `env` literal for a variable a binding injects (say `BOATRAMP_BLOB_URL`) is refused too: the
-  binding's value would never reach the workload. A `{{…}}` template is fine.
+- **A literal `env` value for a variable a binding injects is refused** (`400`). Before, the
+  literal silently won and the binding's value (say the `BOATRAMP_BLOB_URL_AUTH_TOKEN` token) never
+  reached the workload. To keep a variable under your control, TEMPLATE it from the binding
+  instead — `env: {"BOATRAMP_BLOB_URL": "{{blob.url}}"}` (or `{{blob.<container>.token}}`, …) —
+  or give the binding its own `url_env`. Only a complete `{{ name }}` placeholder makes a value a
+  template; a stray `{{` is a literal. A spec stored before keeps running (the literal still
+  wins) and raises the `compute_env_collision` alert.
 - **Finish the default-scope migration before naming a project like a default-project site.** While
   the store is un-migrated or in migration 2's dual soak, such a project is refused (`409`), and so
   is a new default-project site or compute workload named like an existing project.
@@ -347,12 +363,17 @@ rolling back.
       stored_project_incarnation, default_scope_rehome_unfinished, default_scope_name_collision}`.
     - `DeployStore::reset_stale_incarnation` refuses while live credentials remain under the name
       (the node moves them first).
+    - `deploy::{ScopeSegments, COMPUTE_SCOPE_SEGMENT}`; `ProjectDataPurger::scope_segments` and
+      `sql::SqlBackends::scope_segments` (both defaulted); `DeployStore::purge_project_prechecked`.
+    - `authz::retain_current_incarnation_grants` takes `honour_unbound`;
+      `security::{SecurityPosture, PostureOverrides}` gain `honour_unbound_tokens` (a struct
+      literal of `SecurityPosture` needs it).
   - **`boatramp-types`:** `authz` gains `bound_grant_projects` and
     `retain_current_incarnation_grants`; `project` gains `CredentialIncarnation`,
     `credential_incarnation_holds`, `is_live_incarnation`, `is_legacy_incarnation` and
     `INCARNATION_HEADER`; `legacy_incarnation` takes only the creation time.
   - **`boatramp-types`, compute:** `ComputeBinding::{injected_env, label}` and
-    `ComputeSpec::validate_binding_env`.
+    `ComputeSpec::validate_binding_env`; `compute::is_env_template`.
   - **`boatramp-core`:** `health_alert::signal::COMPUTE_ENV_COLLISION` and
     `health_alert::COMPUTE_ENV_COLLISION_SOURCE`.
   - **`boatramp-node`:** `project_data::NodeProjectDataPurger::new` takes the messaging payload

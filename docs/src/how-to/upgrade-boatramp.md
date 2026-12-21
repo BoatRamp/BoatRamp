@@ -381,7 +381,17 @@ inherited a lot from the earlier one:
     project re-created meanwhile.
 - **Re-mint project tokens after upgrading, where needed.** A project-scoped credential minted by
   0.77 or earlier carries no incarnation. It keeps working on a project created before 0.78, and
-  works on no project created (or re-created) by 0.78. A role on a project that does not exist is
+  works on no project created (or re-created) by 0.78. It cannot tell a pre-0.78 project from one
+  a 0.77 node re-created under the same name during the rollout, so once every pre-0.78
+  project-scoped token has been re-minted, turn `[security] honour_unbound_tokens` off (on by
+  default in 0.78; a later release defaults it off). Each use of such a token is counted in
+  `boatramp_unbound_token_uses_total{outcome="honoured"|"refused"}` and logged under
+  `boatramp::audit` with the token id; when `honoured` stays at zero, it is safe.
+- **Writes are decided on a fresh read.** A control-plane WRITE reads the project's incarnation
+  linearizably, so a node whose view still lags a delete + re-create never lets the earlier
+  owner's token mutate the new project. A READ may see the old incarnation for the same short
+  coherence window (a Raft follower's apply lag, the shared-mode cache fence) that already applies
+  to the RBAC policy. A role on a project that does not exist is
   refused by `token create` (`409`): create the project first. For an offline `token mint`, pass
   `--incarnation <project>=<id>` for each project a scoped role targets; `boatramp project show
   <project>` prints the id.
@@ -409,7 +419,12 @@ the site. So, while the migration is unfinished:
 
 - a project named like a `default`-project site or compute workload is not created, deleted, purged
   or counted for leftovers (`409`, naming the site), since anything under the name may be the
-  default project's data;
+  default project's data. The same holds for the reserved scopes — `fn` (where the default
+  project's functions live), `bus`, `_compute` — and for any name whose stored KV, messaging, blob
+  or per-site SQL data has an item the project of that name does not own (its sites and compute
+  workloads): the check reads the data itself, not only the configuration. So, for instance, a
+  project whose sites were deleted but left data behind cannot be deleted until the migration is
+  finished;
 - the `default` project gets no new site or compute workload named like an existing project.
 
 Finish the migration first — `boatramp migrate`, `boatramp blob rehome --finalize`, then
