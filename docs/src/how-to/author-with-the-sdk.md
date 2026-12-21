@@ -409,7 +409,9 @@ TypeScript); the host's `wasi:io` pollables stay internal. See [Sessions](./sess
 `run` is a durable, resumable event stream: an emitter creates a run and reports progress and a
 terminal result; any number of watchers attach and read events in order, resuming after the last
 `seq` they saw. The host fences a run to its creator's tenant and project, so a foreign id is
-`not-found`. When a run was cancelled or already concluded, an emit fails with a **stop signal**
+`not-found` — but within that tenant and project the id is the only key: **any** component there
+holding the id can attach to, emit on, or cancel the run. Treat a run id as a capability: hand it
+only to whoever may watch and cancel, and authorize your own routes that take one. When a run was cancelled or already concluded, an emit fails with a **stop signal**
 (`RunError::is_stop()` / `e.isStop`) — the emitter's cue to stop work, not an error to retry.
 
 ```rust
@@ -619,26 +621,41 @@ server never reads it.
 `boatramp_sdk::testing::call` runs a request through your component's real router
 in a normal `cargo test` — routing, the caller/authorization checks and error
 mapping included. Host calls (databases and so on) return `Error::OffHost` there;
-test those on a node.
+test those on a node. A test request is one your code built, so its identity headers verify
+nothing — exactly as on a node, where only the request the host delivered carries a verified
+caller. Wrap it in `testing::host(..)` to simulate the host's verified claims; the `testing`
+module is not compiled for `wasm32`, so this cannot reach a built component.
 
 ```rust
 #[test]
 fn staff_only() {
     use boatramp_sdk::caller::{VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER};
-    use boatramp_sdk::{Request, testing::call};
+    use boatramp_sdk::{Request, testing::{call, host}};
     let user = r#"{"sub":"u1","role":"user"}"#;
-    let r = call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user));
+    let r = call(host(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user)));
     assert_eq!(r.status(), 403);
     // A staff caller passes only under single-issuer trust, which the host signals beside
     // the claims (it reaches the handler, which then needs the host: 500 off-host).
     let staff = r#"{"sub":"u2","role":"staff"}"#;
-    let r = call(
+    let r = call(host(
         Request::new("POST", "/orders/1/pay")
             .with_header(VERIFIED_CLAIMS_HEADER, staff)
             .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single"),
-    );
+    ));
     assert_eq!(r.status(), 500);
 }
+```
+
+In TypeScript, `@boatramp/sdk/testing` does the same under vitest: `call(req)` dispatches, and
+`host(req)` simulates the host's delivery. `function build` refuses a component that bundles
+this module.
+
+```ts
+import { call, host } from "@boatramp/sdk/testing";
+
+const headers = { [VERIFIED_CLAIMS_HEADER]: '{"sub":"u1","role":"user"}' };
+expect((await call(host(new Request("http://x/orders/1/pay", { method: "POST", headers })))).status).toBe(403);
+expect((await call(new Request("http://x/orders/1/pay", { method: "POST", headers }))).status).toBe(401);
 ```
 
 A complete example lives in `examples/handlers/orders` in the boatramp repository.

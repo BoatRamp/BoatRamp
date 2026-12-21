@@ -52,7 +52,7 @@ export {
   type Decision,
   DefaultPolicy,
   decide,
-  httpCaller,
+  isHostRequest,
   type IssuerTrust,
   type Lane,
   parseCriterion,

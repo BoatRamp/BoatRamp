@@ -230,6 +230,19 @@ describe("a full build", () => {
     ).rejects.toThrow("2 session(...) handlers");
   });
 
+  test("a component that bundles the off-host test harness fails the build", async () => {
+    await expect(
+      build({
+        projectDir: project({
+          "src/index.ts":
+            'import { handler } from "@boatramp/sdk";\nimport { host } from "@boatramp/sdk/testing";\nhandler({ route: "GET /" }, (_c, r) => String(host(r) !== undefined));\n',
+        }),
+        out: "c.wasm",
+        ...quiet,
+      }),
+    ).rejects.toThrow("imports @boatramp/sdk/testing");
+  });
+
   test("an async consumer fails the build (the probe evaluates its registration)", async () => {
     const dir = project({
       "src/index.ts": 'import { consumer } from "@boatramp/sdk";\nconsumer(async () => { await 0; });\n',

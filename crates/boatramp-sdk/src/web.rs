@@ -17,6 +17,11 @@ pub struct Request {
     body: Vec<u8>,
     pub(crate) params: BTreeMap<String, String>,
     pub(crate) splat: Option<String>,
+    /// Set only by the SDK's export glue on the request the HOST delivered (and by the off-host
+    /// `testing::host` simulation): the host-verified identity headers are read only from such a
+    /// request. Any change to the headers clears it, so a request app code builds, clones or
+    /// rebuilds never carries host provenance.
+    host: bool,
 }
 
 impl Request {
@@ -30,14 +35,31 @@ impl Request {
             body: Vec::new(),
             params: BTreeMap::new(),
             splat: None,
+            host: false,
         }
     }
 
-    /// Add a header (appended; names are compared case-insensitively).
+    /// Mark this request as the one the host delivered (the export glue only).
+    #[must_use]
+    pub(crate) fn delivered_by_host(mut self) -> Self {
+        self.host = true;
+        self
+    }
+
+    /// Whether the host delivered this request unchanged (see [`caller`](crate::caller)): only then
+    /// are its identity headers host-verified facts.
+    #[must_use]
+    pub fn is_from_host(&self) -> bool {
+        self.host
+    }
+
+    /// Add a header (appended; names are compared case-insensitively). The result is a request the
+    /// app built: it no longer carries the host's provenance.
     #[must_use]
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
         self.headers
             .push((name.into().to_ascii_lowercase(), value.into()));
+        self.host = false;
         self
     }
 

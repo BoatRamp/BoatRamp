@@ -200,7 +200,7 @@ pub fn settings(_ctx: Ctx, _req: Request) -> Result<Response> {
 mod tests {
     use boatramp_sdk::Request;
     use boatramp_sdk::caller::{VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER};
-    use boatramp_sdk::testing::call;
+    use boatramp_sdk::testing::{call, host};
 
     // The router and prologue run off-host through the real dispatch (host calls fail OffHost, so
     // these exercise routing + authorization only — the live behaviour is the conformance test).
@@ -210,30 +210,37 @@ mod tests {
         assert_eq!(call(Request::new("DELETE", "/orders")).status(), 405);
         assert_eq!(call(Request::new("POST", "/orders")).status(), 401);
         let user = r#"{"sub":"u1","role":"user"}"#;
-        let r =
-            call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user));
+        let r = call(host(
+            Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, user),
+        ));
         assert_eq!(r.status(), 403);
         // Roles are issuer-bound: a staff claim from a verifier the host did NOT mark as
         // single-issuer (no trust verdict, or `multi`) is refused — `role(staff)` alone cannot tell
         // which issuer minted it.
         let staff = r#"{"sub":"u2","role":"staff"}"#;
-        let r =
-            call(Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, staff));
+        let r = call(host(
+            Request::new("POST", "/orders/1/pay").with_header(VERIFIED_CLAIMS_HEADER, staff),
+        ));
         assert_eq!(r.status(), 403);
-        let r = call(
+        let r = call(host(
             Request::new("POST", "/orders/1/pay")
                 .with_header(VERIFIED_CLAIMS_HEADER, staff)
                 .with_header(VERIFIED_ISSUER_TRUST_HEADER, "multi"),
-        );
+        ));
         assert_eq!(r.status(), 403);
         // Under single-issuer trust the staff caller passes the prologue and reaches the handler
         // (which then needs the host, so it fails off-host).
-        let r = call(
+        let r = call(host(
             Request::new("POST", "/orders/1/pay")
                 .with_header(VERIFIED_CLAIMS_HEADER, staff)
                 .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single"),
-        );
+        ));
         assert_eq!(r.status(), 500);
+        // The same identity headers on a request the app built (not the host's) verify nothing.
+        let forged = Request::new("POST", "/orders/1/pay")
+            .with_header(VERIFIED_CLAIMS_HEADER, staff)
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single");
+        assert_eq!(call(forged).status(), 401);
         assert_eq!(call(Request::new("GET", "/orders/x")).status(), 404);
     }
 }

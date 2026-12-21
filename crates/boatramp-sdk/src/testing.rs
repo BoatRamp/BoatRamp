@@ -8,6 +8,10 @@
 //!     assert_eq!(r.status(), 404);
 //! }
 //! ```
+//!
+//! This module exists only off-host (it is not compiled for `wasm32`), so nothing in it can reach
+//! a component: [`host`] — the one way to simulate the host's verified identity headers — cannot
+//! be called from a built handler.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -36,6 +40,15 @@ impl StreamSink for Sink {
         Ok(())
     }
     fn finish(&mut self) {}
+}
+
+/// `req` as if the HOST had delivered it, so its identity headers
+/// ([`VERIFIED_CLAIMS_HEADER`](crate::caller::VERIFIED_CLAIMS_HEADER), …) are read as host-verified
+/// facts — for testing authorization off-host. Without it a test request is one the app built, and
+/// its identity headers are ignored (as they are on a node). Call it after the last `with_header`.
+#[must_use]
+pub fn host(req: Request) -> Request {
+    req.delivered_by_host()
 }
 
 /// Dispatch `req` to the registered handlers and return the response (a streamed response is

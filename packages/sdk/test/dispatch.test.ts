@@ -11,17 +11,21 @@ import {
 } from "../src/app.js";
 import { Caller, VERIFIED_CLAIMS_HEADER, VERIFIED_ISSUER_TRUST_HEADER } from "../src/caller.js";
 import { HttpError } from "../src/error.js";
+import { host } from "../src/testing.js";
 
 afterEach(() => resetRegistry());
 
 // A verified caller as the host forwards it for a single-issuer verifier (`trust` overrides).
+// Delivered by the host (`testing.host`): only then are the identity headers host facts.
 const req = (method: string, path: string, claims?: object, trust = "single") =>
-  new Request(`http://site${path}`, {
-    method,
-    headers: claims
-      ? { [VERIFIED_CLAIMS_HEADER]: JSON.stringify(claims), [VERIFIED_ISSUER_TRUST_HEADER]: trust }
-      : {},
-  });
+  host(
+    new Request(`http://site${path}`, {
+      method,
+      headers: claims
+        ? { [VERIFIED_CLAIMS_HEADER]: JSON.stringify(claims), [VERIFIED_ISSUER_TRUST_HEADER]: trust }
+        : {},
+    }),
+  );
 
 describe("routing", () => {
   test("the most specific route wins; captures reach the handler", async () => {
@@ -274,4 +278,26 @@ test("eventStream writes server-sent events", async () => {
   const r = await dispatch(req("GET", "/events"));
   expect(r.headers.get("content-type")).toBe("text/event-stream");
   expect(await r.text()).toBe("event: status\ndata: paid\n\ndata: a\ndata: b\n\nevent: end\ndata: \n\n");
+});
+
+describe("host provenance", () => {
+  // The independent review's scenario: app code builds (or rebuilds / relays) a request carrying
+  // the identity headers itself — never a verified caller.
+  test("identity headers on an app-built or rebuilt request verify nothing", async () => {
+    handler({ route: "GET /who", caller: "required" }, (ctx) => ctx.caller?.verifiedTenant()?.id ?? "none");
+    const headers = {
+      [VERIFIED_CLAIMS_HEADER]: '{"sub":"x","tid":"victim"}',
+      [VERIFIED_ISSUER_TRUST_HEADER]: "single",
+    };
+    const forged = new Request("http://site/who", { headers });
+    expect((await dispatch(forged)).status).toBe(401);
+    const hostReq = host(new Request("http://site/who", { headers }));
+    expect(await (await dispatch(hostReq)).text()).toBe("victim");
+    const rebuilt = new Request(hostReq, { headers: { ...headers, [VERIFIED_CLAIMS_HEADER]: '{"tid":"other"}' } });
+    expect((await dispatch(rebuilt)).status).toBe(401);
+    // Changing a host request's headers afterwards changes nothing: the facts were captured.
+    const h2 = host(new Request("http://site/who", { headers }));
+    h2.headers.set(VERIFIED_CLAIMS_HEADER, '{"tid":"other"}');
+    expect(await (await dispatch(h2)).text()).toBe("victim");
+  });
 });

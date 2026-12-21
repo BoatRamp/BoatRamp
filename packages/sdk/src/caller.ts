@@ -176,11 +176,39 @@ export interface HasHeaders {
   readonly headers: { get(name: string): string | null };
 }
 
-/** The host-verified caller of an HTTP request (`x-boatramp-verified-claims`), if any. */
+/**
+ * The identity headers of each request the HOST delivered, captured when the SDK's serving glue
+ * received it. Only the SDK marks a request (`serve()`; the off-host `@boatramp/sdk/testing`
+ * simulation, which `function build` refuses to bundle), so a request app code builds, rebuilds
+ * (`new Request(req, …)`) or relays is never a host-verified identity — and changing a host
+ * request's headers afterwards changes nothing, because the values were captured.
+ */
+const HOST_FACTS = new WeakMap<object, { claims: string | null; trust: string | null; stream: string | null }>();
+
+/** @internal Record `req` as the request the host delivered (the SDK's serving glue only). */
+export function markHostRequest(req: HasHeaders): void {
+  HOST_FACTS.set(req, {
+    claims: req.headers.get(VERIFIED_CLAIMS_HEADER),
+    trust: req.headers.get(VERIFIED_ISSUER_TRUST_HEADER),
+    stream: req.headers.get(STREAM_PRINCIPAL_HEADER),
+  });
+}
+
+/** Whether the host delivered `req` (only then are its identity headers host-verified facts). */
+export function isHostRequest(req: object): boolean {
+  return HOST_FACTS.has(req);
+}
+
+/**
+ * @internal The host-verified caller of an HTTP request (`x-boatramp-verified-claims`), if any —
+ * only for the request the host delivered. Handlers read it as `ctx.caller`.
+ */
 export function httpCaller(req: HasHeaders): Caller | undefined {
-  const claims = claimsFrom(req.headers.get(VERIFIED_CLAIMS_HEADER));
+  const facts = HOST_FACTS.get(req);
+  if (!facts) return undefined;
+  const claims = claimsFrom(facts.claims);
   // A repeated header reads as "single, single" — never the host's one value — so it is `multi`.
-  const trust: IssuerTrust = req.headers.get(VERIFIED_ISSUER_TRUST_HEADER) === "single" ? "single" : "multi";
+  const trust: IssuerTrust = facts.trust === "single" ? "single" : "multi";
   return claims && hostCaller(claims, "http", trust);
 }
 
@@ -188,10 +216,13 @@ export function httpCaller(req: HasHeaders): Caller | undefined {
  * A stream authorizer's verified principal (`x-boatramp-stream-principal`). The host is the sole
  * writer of this header (a client- or guest-supplied copy is stripped on every lane) and sets it
  * only when it invokes the component as a stream authorizer, so it is present only in that role;
- * the dispatcher never reads it implicitly.
+ * the dispatcher never reads it implicitly. Like every identity header it is read only from the
+ * request the host delivered: a request app code built or rebuilt yields `undefined`.
  */
 export function streamPrincipal(req: HasHeaders): Caller | undefined {
-  const claims = claimsFrom(req.headers.get(STREAM_PRINCIPAL_HEADER));
+  const facts = HOST_FACTS.get(req);
+  if (!facts) return undefined;
+  const claims = claimsFrom(facts.stream);
   return claims && hostCaller(claims, "stream");
 }
 

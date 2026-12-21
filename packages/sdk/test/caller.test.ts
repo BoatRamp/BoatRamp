@@ -5,6 +5,7 @@ import {
   DefaultPolicy,
   decide,
   httpCaller,
+  markHostRequest,
   parseCriterion,
   STREAM_PRINCIPAL_HEADER,
   streamPrincipal,
@@ -96,7 +97,9 @@ test("the issuer trust is read from the host header", () => {
   const mk = (...trust: string[]) => {
     const h = new Headers({ [VERIFIED_CLAIMS_HEADER]: claims });
     for (const t of trust) h.append(VERIFIED_ISSUER_TRUST_HEADER, t);
-    return httpCaller({ headers: h }) as Caller;
+    const r = { headers: h };
+    markHostRequest(r);
+    return httpCaller(r) as Caller;
   };
   expect(mk().issuerTrust).toBe("multi");
   expect(mk("single").issuerTrust).toBe("single");
@@ -112,23 +115,35 @@ test("a policy that throws or answers anything but 'allow' denies", () => {
 });
 
 test("verified claims are read only from one well-formed host header", () => {
-  const req = new Request("http://h/", {
-    headers: { [VERIFIED_CLAIMS_HEADER]: '{"sub":"u42","tid":"acme","role":"staff"}' },
-  });
+  const hosted = <R extends { headers: { get(n: string): string | null } }>(r: R): R => {
+    markHostRequest(r);
+    return r;
+  };
+  const req = hosted(
+    new Request("http://h/", {
+      headers: { [VERIFIED_CLAIMS_HEADER]: '{"sub":"u42","tid":"acme","role":"staff"}' },
+    }),
+  );
   const c = httpCaller(req) as Caller;
   expect(c.sub).toBe("u42");
   expect(c.tenant).toBe("acme");
   expect(c.hasRole("staff")).toBe(true);
   expect(c.lane).toBe("http");
-  expect(httpCaller(new Request("http://h/"))).toBeUndefined();
+  expect(httpCaller(hosted(new Request("http://h/")))).toBeUndefined();
   const twice = new Headers();
   twice.append(VERIFIED_CLAIMS_HEADER, '{"sub":"a"}');
   twice.append(VERIFIED_CLAIMS_HEADER, "{}");
-  expect(httpCaller({ headers: twice }), "two values: not host-written").toBeUndefined();
-  expect(httpCaller(new Request("http://h/", { headers: { [VERIFIED_CLAIMS_HEADER]: "[1]" } }))).toBeUndefined();
-  const spoof = new Request("http://h/", { headers: { [STREAM_PRINCIPAL_HEADER]: '{"sub":"x"}' } });
+  expect(httpCaller(hosted({ headers: twice })), "two values: not host-written").toBeUndefined();
+  expect(httpCaller(hosted(new Request("http://h/", { headers: { [VERIFIED_CLAIMS_HEADER]: "[1]" } })))).toBeUndefined();
+  const spoof = hosted(new Request("http://h/", { headers: { [STREAM_PRINCIPAL_HEADER]: '{"sub":"x"}' } }));
   expect(httpCaller(spoof), "the stream principal is never the HTTP caller").toBeUndefined();
   expect(streamPrincipal(spoof)?.sub).toBe("x");
+  // Not delivered by the host: the same headers are nobody.
+  const built = new Request("http://h/", {
+    headers: { [VERIFIED_CLAIMS_HEADER]: '{"sub":"u42"}', [STREAM_PRINCIPAL_HEADER]: '{"sub":"x"}' },
+  });
+  expect(httpCaller(built)).toBeUndefined();
+  expect(streamPrincipal(built)).toBeUndefined();
 });
 
 test("the async and capability-target lanes read the host", () => {

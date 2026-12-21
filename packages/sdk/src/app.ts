@@ -24,6 +24,7 @@ import {
   DefaultPolicy,
   decide,
   httpCaller,
+  markHostRequest,
   parseCriterion,
   type Policy,
 } from "./caller.js";
@@ -497,6 +498,8 @@ export function serve(): void {
   (globalThis as unknown as {
     addEventListener(type: "fetch", f: (e: FetchEvent) => void): void;
   }).addEventListener("fetch", (event) => {
+    // The one place a host-delivered request is marked as such.
+    markHostRequest(event.request);
     event.respondWith(dispatch(event.request));
   });
 }

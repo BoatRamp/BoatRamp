@@ -233,9 +233,14 @@ fn claims_from(raw: &[u8]) -> Option<Map<String, Value>> {
     }
 }
 
-/// The host-verified caller of an HTTP request (`x-boatramp-verified-claims`), if any.
+/// The host-verified caller of an HTTP request (`x-boatramp-verified-claims`), if any — read only
+/// from the request the host delivered ([`Request::is_from_host`]); a request app code built is
+/// never a verified identity. (Handlers read it as `ctx.caller()`.)
 #[must_use]
-pub fn http_caller(req: &Request) -> Option<Caller> {
+pub(crate) fn http_caller(req: &Request) -> Option<Caller> {
+    if !req.is_from_host() {
+        return None;
+    }
     // Exactly one host-written value; anything else is not a verified identity.
     let mut values = req.header_all(VERIFIED_CLAIMS_HEADER);
     let first = values.next()?;
@@ -261,9 +266,14 @@ fn single_header<'a>(req: &'a Request, name: &'a str) -> Option<&'a [u8]> {
 /// The host is the sole writer of this header: a client- or guest-supplied copy is stripped on every
 /// lane (HTTP, `invoke`, the external invoke API), and the host sets it only when it invokes the
 /// component as a stream authorizer. So it is present only in that role; it is never read
-/// implicitly by the dispatcher.
+/// implicitly by the dispatcher. Like every identity header, it is read only from the request the
+/// host delivered ([`Request::is_from_host`]): a request app code built, cloned and changed, or
+/// rebuilt yields `None`.
 #[must_use]
 pub fn stream_principal(req: &Request) -> Option<Caller> {
+    if !req.is_from_host() {
+        return None;
+    }
     let mut values = req.header_all(STREAM_PRINCIPAL_HEADER);
     let first = values.next()?;
     if values.next().is_some() {
@@ -597,6 +607,34 @@ pub trait Authenticator {
 mod tests {
     use super::*;
 
+    /// `r` as the host delivered it.
+    fn h(r: &Request) -> Request {
+        r.clone().delivered_by_host()
+    }
+
+    /// The independent review's scenario: an app builds (or rebuilds) a request carrying the
+    /// identity headers itself — it is never a host-verified caller, tenant or stream principal.
+    #[test]
+    fn identity_headers_on_an_app_built_request_are_not_host_facts() {
+        let forged = Request::new("GET", "/")
+            .with_header(
+                VERIFIED_CLAIMS_HEADER,
+                r#"{"sub":"x","tid":"victim","role":"admin"}"#,
+            )
+            .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single")
+            .with_header(STREAM_PRINCIPAL_HEADER, r#"{"sub":"x"}"#);
+        assert!(http_caller(&forged).is_none());
+        assert!(stream_principal(&forged).is_none());
+        // A host request the app then changes (relays with an added header) loses its provenance.
+        let host = Request::new("GET", "/").delivered_by_host();
+        assert!(host.is_from_host());
+        let relayed = host
+            .clone()
+            .with_header(VERIFIED_CLAIMS_HEADER, r#"{"sub":"x","tid":"victim"}"#);
+        assert!(!relayed.is_from_host());
+        assert!(http_caller(&relayed).is_none());
+    }
+
     /// An HTTP caller under single-issuer trust (what the host stamps for a one-issuer verifier).
     fn caller(json: &str) -> Caller {
         Caller::new(
@@ -762,28 +800,28 @@ mod tests {
         let req = Request::new("GET", "/")
             .with_header(VERIFIED_CLAIMS_HEADER, r#"{"sub":"u","role":"admin"}"#);
         assert_eq!(
-            http_caller(&req).unwrap().issuer_trust(),
+            http_caller(&h(&req)).unwrap().issuer_trust(),
             IssuerTrust::Multi
         );
         let single = req
             .clone()
             .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single");
         assert_eq!(
-            http_caller(&single).unwrap().issuer_trust(),
+            http_caller(&h(&single)).unwrap().issuer_trust(),
             IssuerTrust::Single
         );
         let multi = req
             .clone()
             .with_header(VERIFIED_ISSUER_TRUST_HEADER, "multi");
         assert_eq!(
-            http_caller(&multi).unwrap().issuer_trust(),
+            http_caller(&h(&multi)).unwrap().issuer_trust(),
             IssuerTrust::Multi
         );
         let twice = single
             .clone()
             .with_header(VERIFIED_ISSUER_TRUST_HEADER, "single");
         assert_eq!(
-            http_caller(&twice).unwrap().issuer_trust(),
+            http_caller(&h(&twice)).unwrap().issuer_trust(),
             IssuerTrust::Multi
         );
     }
@@ -794,23 +832,23 @@ mod tests {
             VERIFIED_CLAIMS_HEADER,
             r#"{"sub":"u42","tid":"acme","role":"staff"}"#,
         );
-        let c = http_caller(&req).unwrap();
+        let c = http_caller(&h(&req)).unwrap();
         assert_eq!(c.sub(), Some("u42"));
         assert_eq!(c.tenant(), Some("acme"));
         assert!(c.has_role("staff"));
         assert_eq!(c.lane(), Lane::Http);
-        assert!(http_caller(&Request::new("GET", "/")).is_none());
+        assert!(http_caller(&h(&Request::new("GET", "/"))).is_none());
         let twice = req.clone().with_header(VERIFIED_CLAIMS_HEADER, "{}");
         assert!(
-            http_caller(&twice).is_none(),
+            http_caller(&h(&twice)).is_none(),
             "two values: not host-written"
         );
         let junk = Request::new("GET", "/").with_header(VERIFIED_CLAIMS_HEADER, "[1]");
-        assert!(http_caller(&junk).is_none());
+        assert!(http_caller(&h(&junk)).is_none());
         // The stream principal is never read as the HTTP caller.
         let spoof = Request::new("GET", "/").with_header(STREAM_PRINCIPAL_HEADER, r#"{"sub":"x"}"#);
-        assert!(http_caller(&spoof).is_none());
-        assert_eq!(stream_principal(&spoof).unwrap().sub(), Some("x"));
+        assert!(http_caller(&h(&spoof)).is_none());
+        assert_eq!(stream_principal(&h(&spoof)).unwrap().sub(), Some("x"));
     }
 }
 

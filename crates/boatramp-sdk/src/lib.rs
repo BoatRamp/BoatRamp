@@ -78,6 +78,7 @@ pub mod sql;
 pub mod target_context;
 pub mod tcp;
 pub mod tenancy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod testing;
 pub mod value;
 mod web;

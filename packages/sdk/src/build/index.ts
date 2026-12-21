@@ -489,6 +489,14 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
     }
   }
 
+  // The off-host test simulation (`@boatramp/sdk/testing`) marks requests as host-delivered: it must
+  // never reach a component.
+  if (Object.keys(probeMeta.inputs).some((p) => /@boatramp[\\/]sdk[\\/](?:dist|src)[\\/]testing\.[jt]s$/.test(p) || /packages[\\/]sdk[\\/](?:dist|src)[\\/]testing\.[jt]s$/.test(p))) {
+    throw new BuildError(
+      "the component imports @boatramp/sdk/testing (the off-host test harness): import it only from tests, never from handler code",
+    );
+  }
+
   // ---- 2. completeness -------------------------------------------------------------------------
   const bundled = new Set(
     Object.keys(probeMeta.inputs)

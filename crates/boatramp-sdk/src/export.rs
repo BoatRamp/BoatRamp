@@ -108,7 +108,8 @@ fn read_request(request: IncomingRequest) -> Option<Request> {
         }
         let _ = crate::raw::wasi::http::types::IncomingBody::finish(incoming);
     }
-    Some(req.with_body(body))
+    // The only place a host-delivered request is marked as such.
+    Some(req.with_body(body).delivered_by_host())
 }
 
 fn head(status: u16, headers: &[(String, Vec<u8>)]) -> OutgoingResponse {

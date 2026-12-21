@@ -763,7 +763,8 @@ mod tests {
             vec![&GET, &LIST, &CREATE, &BOOM, &WATCH, &WATCH_FAILS, &CUSTOM];
         let cap = Rc::new(RefCell::new(Captured::default()));
         let c2 = cap.clone();
-        match dispatch(&Table::new(&defs), req, move || {
+        // As the host delivers it (the identity headers in these tests are host-written).
+        match dispatch(&Table::new(&defs), req.delivered_by_host(), move || {
             ResponseStream::new(Box::new(Sink(c2)))
         }) {
             Reply::Full(r) => r,
