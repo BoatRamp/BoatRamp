@@ -16,8 +16,9 @@ A session differs from a [stream](../reference/routing.md#streams)
 code per client message and streams results back, across reconnects.
 
 > The `session` capability is **experimental** and ships in the default build behind the
-> `session` cargo feature. A component that uses it declares `requires = ["session"]`, so
-> deploying it to a host build without the capability is refused cleanly (see
+> `session` cargo feature. A component that serves sessions requires the host's `session`
+> feature — `boatramp function build` derives that from the export, so deploying it to a host
+> build without the capability is refused cleanly (see
 > [capability compatibility](./deploy-handler.md)).
 
 ## Declare a session route
@@ -196,8 +197,8 @@ long stream.
   verified caller's project; no id can reach another tenant's session.
 - **A session id is a bearer capability *within* a tenant.** Binding re-verifies the
   caller's tenant on every open/POST (a different tenant is refused `403`), but two users
-  of the *same* tenant are not distinguished — so **use an unguessable id** (a UUID; the
-  shim generates one) and don't treat a session as a per-user boundary beyond the tenant.
+  of the *same* tenant are not distinguished — so **use an unguessable id** (a UUID, e.g. the
+  SDK's `id` module) and don't treat a session as a per-user boundary beyond the tenant.
 - **Tenancy is host-forced.** Any `sql`/`orm` your handler runs per frame is scoped to
   the tenant resolved at open — never guest-spoofable, fail-closed, exactly as for a
   [handler](./tenant-isolation.md).

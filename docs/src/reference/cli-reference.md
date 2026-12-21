@@ -619,6 +619,7 @@ Scaffold a new function project from a language template
 | `<NAME>` | — | — | — | Function/project name (also the Rust crate name) |
 | `--lang <LANG>` | — | `rust` | — | Language template: `rust` (default), `js`, or `python` |
 | `--dir <DIR>` | — | — | — | Parent directory to create the project under (default: cwd) |
+| `--sdk-path <CHECKOUT>` | — | — | — | Build against the SDK of a boatramp checkout at this path (path / `file:` dependencies) instead of the published SDK at this CLI's version |
 
 ### `boatramp function build`
 

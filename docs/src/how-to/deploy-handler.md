@@ -13,6 +13,15 @@ bindings from guest code, see [Use handler bindings](./handler-bindings.md). To
 run the same kind of component *invoked by name* instead of behind a route, see
 [Deploy & invoke a function](./functions.md).
 
+## Write the handler
+
+Write it on the [handler SDK](./author-with-the-sdk.md) (Rust `boatramp-sdk` or TypeScript
+`@boatramp/sdk`) — `boatramp function init <name> [--lang js]` scaffolds a project — and build it
+with `boatramp function build`. The build checks that every declared handler is in the component,
+stamps the host features it requires, and prints the `imports` grants its route entry needs
+(step 1); `boatramp function routes <component>` prints its routes. Any other toolchain that
+produces a `wasi:http` component works too.
+
 ## Before you start
 
 - A component built to the `wasm32-wasip2` target that exports
