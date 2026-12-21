@@ -17,6 +17,162 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
+/// A self-describing buffer of one value that REFUSES a duplicate key in any map at any depth.
+/// Buffering through `serde_value::Value` / `ron::Value` keeps the last of two equal keys silently
+/// (`{"namespace": "a", "namespace": "b"}` → `b`), so both tenancy buffers use these instead.
+struct NoDupValue(serde_value::Value);
+
+impl<'de> Deserialize<'de> for NoDupValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NoDupValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::I64(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::U64(v)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::F64(v)))
+            }
+            fn visit_char<E>(self, v: char) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::Char(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::String(v)))
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::Bytes(v.to_vec())))
+            }
+            fn visit_none<E>(self) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::Option(None)))
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<NoDupValue, D::Error> {
+                let inner = NoDupValue::deserialize(d)?;
+                Ok(NoDupValue(serde_value::Value::Option(Some(Box::new(
+                    inner.0,
+                )))))
+            }
+            fn visit_unit<E>(self) -> Result<NoDupValue, E> {
+                Ok(NoDupValue(serde_value::Value::Unit))
+            }
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<NoDupValue, D::Error> {
+                let inner = NoDupValue::deserialize(d)?;
+                Ok(NoDupValue(serde_value::Value::Newtype(Box::new(inner.0))))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoDupValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<NoDupValue>()? {
+                    out.push(v.0);
+                }
+                Ok(NoDupValue(serde_value::Value::Seq(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoDupValue, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<NoDupValue, NoDupValue>()? {
+                    if let Some(old) = out.insert(k.0, v.0) {
+                        let _ = old;
+                        return Err(de::Error::custom("duplicate key in a tenancy value"));
+                    }
+                }
+                Ok(NoDupValue(serde_value::Value::Map(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The `ron::Value` twin of [`NoDupValue`], for the [`de_opt_tenancy`] bridge.
+struct NoDupRon(ron::Value);
+
+impl<'de> Deserialize<'de> for NoDupRon {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NoDupRon;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Number(ron::value::Number::from(v))))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Number(ron::value::Number::from(v))))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Number(ron::value::Number::from(v))))
+            }
+            fn visit_char<E>(self, v: char) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Char(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::String(v)))
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Bytes(v.to_vec())))
+            }
+            fn visit_none<E>(self) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Option(None)))
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<NoDupRon, D::Error> {
+                let inner = NoDupRon::deserialize(d)?;
+                Ok(NoDupRon(ron::Value::Option(Some(Box::new(inner.0)))))
+            }
+            fn visit_unit<E>(self) -> Result<NoDupRon, E> {
+                Ok(NoDupRon(ron::Value::Unit))
+            }
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<NoDupRon, D::Error> {
+                NoDupRon::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoDupRon, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<NoDupRon>()? {
+                    out.push(v.0);
+                }
+                Ok(NoDupRon(ron::Value::Seq(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NoDupRon, A::Error> {
+                let mut out = ron::Map::new();
+                while let Some((k, v)) = map.next_entry::<NoDupRon, NoDupRon>()? {
+                    let key_text = match &k.0 {
+                        ron::Value::String(s) => format!("{s:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    if out.insert(k.0, v.0).is_some() {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate key {key_text} in a tenancy value"
+                        )));
+                    }
+                }
+                Ok(NoDupRon(ron::Value::Map(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// The buffered form of an internally tagged map: the value to hand the derived decode, plus every
 /// key other than the tag (so the caller can refuse them beside a unit variant).
 struct Tagged {
@@ -96,7 +252,8 @@ fn strict_tagged<'de, D: Deserializer<'de>>(
                     let name = map.next_value::<TagName>()?.0;
                     out.insert(k, serde_value::Value::String(name));
                 } else {
-                    let value = map.next_value::<serde_value::Value>()?;
+                    // Nested values are buffered duplicate-checked at every depth.
+                    let value = map.next_value::<NoDupValue>()?.0;
                     others.push(key);
                     out.insert(k, value);
                 }
@@ -762,13 +919,22 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::Deserialize;
-    match Option::<ron::Value>::deserialize(deserializer)? {
+    // Which format the value comes from. serde gives a visitor no way to tell a RON bare
+    // identifier (`namespace: idpa`) from a JSON `null`: both arrive as `visit_unit`. The source
+    // deserializer's type does — every RON path (direct, wrapped by the strict config decoder, or
+    // buffered through serde's internal content with `ron::Error`) names a `ron::` type.
+    let from_ron = std::any::type_name::<D>().contains("ron::");
+    // Buffered duplicate-checked at every depth (a `ron::Value` keeps the last of two equal keys).
+    match Option::<NoDupRon>::deserialize(deserializer)?.map(|v| v.0) {
         Some(value) => {
-            // The bridge is LOSSY for a bare RON identifier: `ron::Value` records `namespace: idpa`
-            // as `Unit`, which `into_rust` then turns into `None` for an `Option<String>` — silently
-            // dropping the namespace (tenants from different IdPs would share keys). No tenancy
-            // field takes a unit value, so a `Unit` anywhere in the tree is refused.
-            if let Some(path) = find_unit(&value, &mut Vec::new()) {
+            // From RON the bridge is LOSSY for a bare identifier: `ron::Value` records
+            // `namespace: idpa` as `Unit`, which `into_rust` then turns into `None` for an
+            // `Option<String>` — silently dropping the namespace (tenants from different IdPs would
+            // share keys). No tenancy field takes a unit value, so a RON `Unit` is refused. From
+            // JSON the same `Unit` is a `null`, which an API client legitimately sends for an
+            // absent optional field: it decodes as `None` (a `null` in a required field still
+            // fails to decode).
+            if from_ron && let Some(path) = find_unit(&value, &mut Vec::new()) {
                 return Err(serde::de::Error::custom(format_args!(
                     "tenancy: {path:?} is a bare identifier or `()`; quote string values \
                      (e.g. \"value\")"
@@ -1776,6 +1942,65 @@ mod tests {
             )),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Duplicate keys are refused at every depth on both buffered paths (the tagged-map buffer's
+    /// nested values, and the `de_opt_tenancy` bridge a site / handler / function config decodes
+    /// through) — they used to be last-wins. A JSON `null` in an optional field is absent (an API
+    /// client sends it), while a bare RON identifier is still refused.
+    #[test]
+    fn nested_duplicates_are_refused_and_json_null_is_absent() {
+        #[derive(Debug, serde::Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "de_opt_tenancy")]
+            tenancy: Option<Tenancy>,
+        }
+        for text in [
+            r#"{"tenancy": {"mode": "scoped", "column": "a", "column": "b"}}"#,
+            r#"{"tenancy": {"mode": "scoped", "column": "a", "sources": [{"kind": "token", "namespace": "a", "namespace": "b"}]}}"#,
+            r#"{"tenancy": {"mode": "scoped", "column": "a", "sources": [{"kind": "token", "extract": {"syntax": "regex", "pattern": "x", "pattern": "y"}}]}}"#,
+        ] {
+            let err = serde_json::from_str::<W>(text).expect_err(text);
+            assert!(err.to_string().contains("duplicate"), "{text}: {err}");
+        }
+        // Direct (not via the bridge): the tagged buffer's nested values.
+        let err = serde_json::from_str::<TenantSource>(
+            r#"{"kind": "token", "extract": {"syntax": "regex", "pattern": "x", "pattern": "y"}}"#,
+        )
+        .expect_err("nested duplicate");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let err = serde_json::from_str::<Tenancy>(
+            r#"{"mode": "scoped", "column": "a", "sources": [{"kind": "token", "namespace": "a", "namespace": "b"}]}"#,
+        )
+        .expect_err("nested duplicate in a source");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let ron_opts = ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+        let err = ron_opts
+            .from_str::<W>(r#"(tenancy: (mode: "scoped", column: "a", column: "b"))"#)
+            .expect_err("RON duplicate");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // JSON null = absent; a bare RON identifier is still refused.
+        let ok: W = serde_json::from_str(
+            r#"{"tenancy": {"mode": "scoped", "column": "a", "sources": [{"kind": "token", "claim": "tid", "namespace": null}], "read": "own", "write": "own"}}"#,
+        )
+        .expect("JSON null is absent");
+        match ok.tenancy {
+            Some(Tenancy::Scoped { sources, .. }) => assert!(matches!(
+                &sources[0],
+                TenantSource::Token {
+                    namespace: None,
+                    ..
+                }
+            )),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            ron_opts
+                .from_str::<W>(r#"(tenancy: (mode: "scoped", column: "a", sources: [(kind: "token", namespace: idpa)], read: "own", write: "own"))"#)
+                .is_err()
+        );
     }
 
     /// Every UNIT variant of every strict tenancy enum refuses a key beside its tag (the check is

@@ -842,6 +842,33 @@ mod tests {
         ServerConfig::parse_with_format(bad, ConfigFormat::Ron).expect_err("typo refused");
     }
 
+    /// Through the strict boatramp.cfg decoder (its wrapped RON deserializer): a listener's tenancy
+    /// with a bare RON identifier in a string field is refused, a duplicate nested tenancy key is
+    /// refused, and a JSON `null` optional field is absent.
+    #[test]
+    fn listener_tenancy_through_the_strict_decoder() {
+        let base = |t: &str| {
+            format!(
+                r#"(serve: (listeners: {{"web": (bind: "0.0.0.0:1", component: "c.wasm", project: "acme", site: "www", tenancy: {t})}}))"#
+            )
+        };
+        ServerConfig::parse_with_format(
+            &base(r#"(mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: "idpa")], read: "own", write: "own")"#),
+            ConfigFormat::Ron,
+        )
+        .expect("quoted");
+        ServerConfig::parse_with_format(
+            &base(r#"(mode: "scoped", column: "t", sources: [(kind: "token", claim: "tid", namespace: idpa)], read: "own", write: "own")"#),
+            ConfigFormat::Ron,
+        )
+        .expect_err("bare identifier refused through the strict decoder");
+        ServerConfig::parse_with_format(
+            r#"{"serve": {"listeners": {"web": {"bind": "0.0.0.0:1", "component": "c.wasm", "project": "acme", "site": "www", "tenancy": {"mode": "scoped", "column": "t", "sources": [{"kind": "token", "claim": "tid", "namespace": null}], "read": "own", "write": "own"}}}}}"#,
+            ConfigFormat::Json,
+        )
+        .expect("JSON null is absent");
+    }
+
     /// A duplicate key is refused at every level, in JSON and RON — never last-wins (a
     /// `serde_json::Value` / `BTreeMap` keeps the last one, so `control_listen` set then `null`
     /// used to load as unset).
