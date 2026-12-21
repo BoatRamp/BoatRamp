@@ -95,9 +95,9 @@ use boatramp_storage::sql_compute::{
 use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use boatramp_storage::tenant_provision::{
     RLS_ENABLE_NOT_FORCE_COUNT_SQL, RUNTIME_ROLE_RLS_PRIVILEGED_PROBE_SQL,
-    force_rls_event_trigger_ddl, force_rls_sweep_ddl, grant_app_role_ddl, provision_ddl,
-    rls_app_role_name, sanitize_ident, soft_deprovision_ddl, tenant_db_name,
-    tenant_owner_role_name, tenant_role_name,
+    existing_tenant_objects_sql, force_rls_event_trigger_ddl, force_rls_sweep_ddl,
+    grant_app_role_ddl, provision_ddl, rls_app_role_name, sanitize_ident, soft_deprovision_ddl,
+    tenant_db_name, tenant_owner_role_name, tenant_role_name,
 };
 
 use crate::config::{ExternalDatabaseConfig, ServeAs, TenantIsolation, TenantScope};
@@ -717,22 +717,18 @@ async fn provision_shared(
         .await
         .map_err(|e| format!("superuser credential ({compute}): {e}"))?;
 
-    // The per-tenant login password, under the per-tenant credential key.
+    // OWNERSHIP (adoption guard): this node's sealed per-tenant credential is the record that THIS
+    // tenant's database + roles were provisioned by us. Read it (never mint) FIRST: when it is
+    // absent this is a FIRST provision, and any database / role that already carries the derived
+    // names belongs to someone else — e.g. a previous project of the same name deleted without a
+    // completed deprovision. Adopting it would re-password those roles to THIS tenant's new
+    // credentials (the DDL below `ALTER`s them) and expose the old tenant's data, so it is refused
+    // BEFORE any DDL runs or any credential is minted.
     let cred_workload = credential_workload_key(compute, tenant_ident);
-    let tenant_pw = creds
-        .password(project, &cred_workload)
+    let tenant_cred_existed = creds
+        .is_sealed(project, &cred_workload)
         .await
         .map_err(|e| format!("per-tenant credential ({}): {e}", names.role))?;
-
-    // The per-tenant OWNER/DDL-role password, sealed under a distinct key. This is the identity a
-    // schema migration connects as (a non-superuser role that owns this tenant's schema) — minted
-    // here at provision so it is present before the first migration; the migrate path resolves the
-    // same key. Never handed to the handler runtime.
-    let owner_cred_workload = owner_credential_workload_key(compute, tenant_ident);
-    let owner_pw = creds
-        .password(project, &owner_cred_workload)
-        .await
-        .map_err(|e| format!("per-tenant owner credential ({}): {e}", names.owner_role))?;
 
     // Connect to the MAINTENANCE database as the superuser (CREATE DATABASE cannot run
     // inside the database being created). Reuses the same endpoint-resolving backend
@@ -752,6 +748,53 @@ async fn provision_shared(
         false,
         Some(Duration::from_secs(10)),
     );
+
+    if !tenant_cred_existed {
+        let rows = admin
+            .run_query(&existing_tenant_objects_sql(
+                kind,
+                &names.database,
+                &names.role,
+                &names.owner_role,
+            ))
+            .await
+            .map_err(|e| format!("adoption probe for {}: {e}", names.database))?;
+        let existing: Vec<String> = rows
+            .rows
+            .into_iter()
+            .flatten()
+            .filter_map(|v| match v {
+                SqlValue::Text(t) => Some(t),
+                SqlValue::Blob(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                // Any other non-null cell is still an existing object (fail closed).
+                SqlValue::Null => None,
+                other => Some(format!("{other:?}")),
+            })
+            .collect();
+        // A concurrent first provision of THIS tenant may have minted the credential (and created
+        // the objects) between our read and the probe: that is our own tenant, not a foreign one.
+        let minted_meanwhile = creds
+            .is_sealed(project, &cred_workload)
+            .await
+            .map_err(|e| format!("per-tenant credential ({}): {e}", names.role))?;
+        adoption_guard(&names.database, &existing, minted_meanwhile)?;
+    }
+
+    // The per-tenant login password, under the per-tenant credential key.
+    let tenant_pw = creds
+        .password(project, &cred_workload)
+        .await
+        .map_err(|e| format!("per-tenant credential ({}): {e}", names.role))?;
+
+    // The per-tenant OWNER/DDL-role password, sealed under a distinct key. This is the identity a
+    // schema migration connects as (a non-superuser role that owns this tenant's schema) — minted
+    // here at provision so it is present before the first migration; the migrate path resolves the
+    // same key. Never handed to the handler runtime.
+    let owner_cred_workload = owner_credential_workload_key(compute, tenant_ident);
+    let owner_pw = creds
+        .password(project, &owner_cred_workload)
+        .await
+        .map_err(|e| format!("per-tenant owner credential ({}): {e}", names.owner_role))?;
 
     // Run each statement in order. The "database already exists" tolerance is
     // scoped to ONLY the bare `CREATE DATABASE` statement (idempotency contract);
@@ -871,6 +914,27 @@ async fn provision_shared(
         }
     }
     Ok(())
+}
+
+/// The adoption decision for a FIRST provision (this node holds no credential for the tenant):
+/// any of the tenant's derived objects that already exists on the server was not created for this
+/// tenant (a previous owner of the same name), so provisioning is refused rather than adopting it —
+/// unless a concurrent first provision of this same tenant minted the credential meanwhile.
+pub(crate) fn adoption_guard(
+    database: &str,
+    existing: &[String],
+    minted_meanwhile: bool,
+) -> Result<(), String> {
+    if existing.is_empty() || minted_meanwhile {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to provision {database:?}: {existing:?} already exist(s) on the shared server \
+         but this node holds no credential for this tenant, so they were not created for it \
+         (left by a previous project of the same name whose deprovision did not complete?). \
+         Adopting them would hand this tenant another tenant's data. An operator must inspect \
+         and drop (or restore to their owner) these objects first."
+    ))
 }
 
 /// Whether a SQL error is a benign "database already exists" (Postgres SQLSTATE
@@ -2628,11 +2692,14 @@ impl NodeTenantDeprovisioner {
                         .await;
                 }
             }
-            Err(e) => tracing::warn!(
+            // The force-delete cascade refuses BEFORE reaching here when a declaration cannot be
+            // decoded (its plan is incomplete), so this is only a store read fault mid-cascade.
+            Err(e) => tracing::error!(
                 project,
                 error = %e,
-                "could not enumerate the project's declared managed databases for deprovision \
-                 (best-effort; delete not blocked)"
+                "could not enumerate the project's declared managed databases for deprovision — \
+                 their databases may be left behind (the adoption guard refuses to hand them to \
+                 a re-created project of the same name)"
             ),
         }
     }
@@ -3781,6 +3848,26 @@ mod tests {
     /// The v0.3.11 fix: a non-default Single container's data volume is keyed to its own
     /// workload (isolated), while the default install keeps the shared `"data"` (so an
     /// existing deployment isn't re-initdb'd on upgrade). Two tenants never collide.
+    /// A FIRST provision (no credential held for the tenant) refuses to adopt any pre-existing
+    /// object carrying the tenant's derived names; a concurrent first provision of the same tenant
+    /// (credential minted meanwhile) and an empty server proceed.
+    #[test]
+    fn adoption_guard_refuses_foreign_objects_on_a_first_provision() {
+        let err = adoption_guard(
+            "appdb_acme",
+            &["appdb_acme".into(), "pg_acme_role".into()],
+            false,
+        )
+        .expect_err("foreign objects refused");
+        assert!(
+            err.contains("refusing to provision") && err.contains("appdb_acme"),
+            "{err}"
+        );
+        adoption_guard("appdb_acme", &[], false).expect("nothing pre-exists");
+        adoption_guard("appdb_acme", &["appdb_acme".into()], true)
+            .expect("our own concurrent first provision");
+    }
+
     #[test]
     fn managed_volume_name_isolates_non_default_tenants() {
         // Default single-tenant install: unchanged historical volume name.

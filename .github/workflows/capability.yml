@@ -368,6 +368,8 @@ jobs:
             || { echo "::error::tenant isolation test did not pass" >&2; exit 1; }
           grep -q 'TENANT ISOLATION OK: acme reaches acme, acme denied globex' tenant-iso.log \
             || { echo "::error::tenant isolation never reached the success marker (silent skip or cross-tenant breach?)" >&2; exit 1; }
+          grep -q 'ADOPTION GUARD OK: a re-created project is refused the previous owner' tenant-iso.log \
+            || { echo "::error::the managed-DB adoption guard never reached its marker (a re-created project could adopt a previous owner's database)" >&2; exit 1; }
 
       - name: rls_session guest-SQL guard holds live (hard gate — the RLS spoof invariant)
         run: |

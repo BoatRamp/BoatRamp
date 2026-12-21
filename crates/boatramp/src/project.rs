@@ -479,6 +479,25 @@ fn summarize_plan(name: &str, plan: &serde_json::Value) -> String {
             subgraphs.join(", ")
         ));
     }
+    let databases = arr("databases");
+    if !databases.is_empty() {
+        parts.push(format!(
+            "{} managed database{} ({})",
+            databases.len(),
+            if databases.len() == 1 { "" } else { "s" },
+            databases.join(", ")
+        ));
+    }
+    let undecodable = arr("undecodable_records");
+    if !undecodable.is_empty() {
+        parts.push(format!(
+            "{} record{} this version cannot decode — a force-delete is REFUSED until they are \
+             readable ({})",
+            undecodable.len(),
+            if undecodable.len() == 1 { "" } else { "s" },
+            undecodable.join(", ")
+        ));
+    }
     if let Some(other) = plan.get("other_families").and_then(|v| v.as_object()) {
         for (family, count) in other {
             let c = count.as_u64().unwrap_or(0);
@@ -535,6 +554,8 @@ fn plan_is_inert(plan: &serde_json::Value) -> bool {
         .and_then(|v| v.as_object())
         .is_none_or(|m| m.values().all(|v| v.as_u64().unwrap_or(0) == 0));
     empty_arr("sites")
+        && empty_arr("databases")
+        && empty_arr("undecodable_records")
         && empty_arr("functions")
         && compute_empty
         && empty_arr("secrets")

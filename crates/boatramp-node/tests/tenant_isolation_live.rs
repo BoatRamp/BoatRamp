@@ -326,6 +326,7 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
     // assertion held (a silent skip returns before this line; a failed assertion returns an
     // Err above and `expect` panics before here).
     println!("TENANT ISOLATION OK: acme reaches acme, acme denied globex");
+    println!("ADOPTION GUARD OK: a re-created project is refused the previous owner's database");
 }
 
 /// The isolation assertions, factored out so the caller can tear the container down on
@@ -433,6 +434,45 @@ async fn run_assertions(
         }
     }
     eprintln!("superuser reaches both provisioned databases  OK");
+
+    // === Assertion 4 (ADOPTION GUARD, cross-tenant): a project `ghost` is provisioned, then
+    // "deleted" WITHOUT a completed deprovision — its sealed credentials are gone (the project's
+    // KV was purged) but its database + roles remain on the server. A NEW project of the same
+    // name must be REFUSED, not handed the old tenant's database (provisioning would re-password
+    // the old roles to the new tenant's credentials). ===
+    provision_tenant(deploy, kv, envelope, &binding, "ghost", "-")
+        .await
+        .map_err(|e| format!("provision tenant ghost: {e}"))?;
+    let ghost = tenant_names_for(&binding, "ghost");
+    let ghost_old_pw = tenant_password(creds, COMPUTE, "ghost").await;
+    let ident = sanitize_ident("ghost");
+    for workload in [
+        format!("{COMPUTE}/{ident}"),
+        format!("{COMPUTE}/{ident}/owner"),
+    ] {
+        let _ = creds.delete("ghost", &workload).await;
+    }
+    let refused = provision_tenant(deploy, kv, envelope, &binding, "ghost", "-").await;
+    match refused {
+        Err(e) if e.contains("refusing to provision") => {}
+        other => {
+            return Err(format!(
+                "a re-created project must NOT adopt the previous owner's database: {other:?}"
+            ));
+        }
+    }
+    // The old role was NOT re-passworded: its ORIGINAL password still connects.
+    let old_conn = format!(
+        "postgresql://{}:{}@{}:{}/{}",
+        ghost.role, ghost_old_pw, host, port, ghost.database
+    );
+    let (ok, out) = psql(&old_conn, "select 1");
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "the refused provision must not have touched the old roles (got ok={ok}, out={out:?})"
+        ));
+    }
+    eprintln!("adoption guard: re-created `ghost` refused; old roles untouched  OK");
     Ok(())
 }
 

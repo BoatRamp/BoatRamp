@@ -846,6 +846,17 @@ pub struct ProjectTeardownPlan {
     /// dedicated field above, counted per family — a forward-compatible catch-all so a
     /// newly-added resource family is still previewed and swept.
     pub other_families: std::collections::BTreeMap<String, usize>,
+    /// The project's declared managed databases (each is deprovisioned — database, roles and
+    /// sealed credentials dropped — before its declaration is purged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
+    /// Records this build cannot decode (e.g. written by a newer version): a compute workload
+    /// (its volumes are unknown) or a managed-database declaration (its database could not be
+    /// deprovisioned). The plan is INCOMPLETE while any exist, so the cascade REFUSES — it never
+    /// purges a declaration whose database was not torn down (that would orphan the database, its
+    /// roles and its data).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecodable_records: Vec<String>,
 }
 
 impl ProjectTeardownPlan {
@@ -859,6 +870,8 @@ impl ProjectTeardownPlan {
             && self.safelist == 0
             && self.subgraphs.is_empty()
             && self.other_families.is_empty()
+            && self.databases.is_empty()
+            && self.undecodable_records.is_empty()
     }
 
     /// Every persistent-volume name referenced across the plan's compute workloads
@@ -4383,8 +4396,11 @@ impl DeployStore {
 
         // Compute workloads + the volumes their active spec mounts (captured now,
         // before the workload — and thus its spec pointer — is deleted).
+        let mut undecodable_records: Vec<String> = Vec::new();
         let mut compute = Vec::new();
-        for w in self.list_compute_workloads(pref).await? {
+        let (workloads, held) = self.list_compute_workloads_lossy(pref).await?;
+        undecodable_records.extend(held.into_iter().map(|h| h.key));
+        for w in workloads {
             let volumes = match self.get_compute_spec(&w.active).await? {
                 Some(spec) => spec.volumes.into_iter().map(|v| v.name).collect(),
                 None => Vec::new(),
@@ -4433,7 +4449,7 @@ impl DeployStore {
         // counted by family — the forward-compatible catch-all.
         let resource_prefix = crate::project::resource_prefix(project);
         let residual = self.kv.list_prefix(&resource_prefix).await?;
-        let covered = ["site", "functions", "compute", "secret"];
+        let covered = ["site", "functions", "compute", "secret", "database"];
         let mut other_families: std::collections::BTreeMap<String, usize> = Default::default();
         for key in &residual {
             let rest = key
@@ -4449,6 +4465,20 @@ impl DeployStore {
             *other_families.entry(family.to_string()).or_default() += 1;
         }
 
+        // Declared managed databases, read per record so an undecodable declaration is NAMED
+        // (the cascade must refuse rather than purge it with its database still provisioned).
+        let db_prefix = keys::project_database_prefix(pref);
+        let mut databases: Vec<String> = Vec::new();
+        for key in self.kv.list_prefix(&db_prefix).await? {
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes) {
+                    Ok(db) => databases.push(db.name),
+                    Err(_) => undecodable_records.push(key),
+                }
+            }
+        }
+        databases.sort();
+
         Ok(ProjectTeardownPlan {
             project: project.to_string(),
             sites,
@@ -4458,6 +4488,8 @@ impl DeployStore {
             safelist,
             subgraphs,
             other_families,
+            databases,
+            undecodable_records,
         })
     }
 

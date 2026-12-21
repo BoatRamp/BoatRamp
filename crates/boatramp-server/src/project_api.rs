@@ -228,6 +228,29 @@ async fn force_delete_project(
         return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
     }
 
+    // An INCOMPLETE plan (a record this build cannot decode — a managed-database declaration whose
+    // database cannot be deprovisioned, or a workload whose volumes are unknown) REFUSES the whole
+    // cascade before anything is touched: purging such a declaration would orphan its database,
+    // roles and data. The keys are the operator's own project's, so they are named.
+    if !plan.undecodable_records.is_empty() {
+        tracing::warn!(
+            project = %proj,
+            keys = ?plan.undecodable_records,
+            "project force-delete refused: records this build cannot decode"
+        );
+        return (
+            StatusCode::CONFLICT,
+            format!(
+                "project `{proj}` cannot be force-deleted by this server version: {} stored \
+                 record(s) cannot be decoded (written by a newer version?), so their databases / \
+                 volumes cannot be torn down: {}\n",
+                plan.undecodable_records.len(),
+                plan.undecodable_records.join(", ")
+            ),
+        )
+            .into_response();
+    }
+
     let pref = ProjectRef::new(proj);
 
     // 2. Deprovision managed DBs/roles/creds FIRST (best-effort, logged; a failure
@@ -576,6 +599,59 @@ mod tests {
         let after = deploy.kv().list_prefix("").await.unwrap().len();
         assert_eq!(before, after, "dry-run mutated the store");
         assert!(deploy.get_project("acme").await.unwrap().is_some());
+    }
+
+    /// A managed-database declaration this build cannot decode makes the teardown plan
+    /// INCOMPLETE: the dry-run names it, and the force cascade REFUSES (409) before touching
+    /// anything — it used to deprovision nothing ("best-effort") and then purge every declaration,
+    /// orphaning every managed database, role and its data.
+    #[tokio::test]
+    async fn force_delete_refuses_on_an_undecodable_database_declaration() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "acme").await;
+        let decl = "project/acme/database/app";
+        deploy
+            .kv()
+            .put(
+                decl,
+                b"{\"name\":\"app\",\"kind\":\"from-the-future\"}".to_vec(),
+            )
+            .await
+            .unwrap();
+        let deprov = Arc::new(RecordingDeprovisioner::default());
+        let vols = Arc::new(RecordingVolumes::default());
+        let call = |force: bool, dry_run: bool| {
+            delete_project(
+                State(deploy.clone()),
+                Extension(Some(deprov.clone() as Arc<dyn TenantDeprovisioner>)),
+                Extension(Some(vols.clone() as Arc<dyn ComputeVolumes>)),
+                Extension(None),
+                Path("acme".to_string()),
+                Query(DeleteProjectQuery { force, dry_run }),
+            )
+        };
+        let (st, plan) = body_json(call(false, true).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(plan["undecodable_records"], serde_json::json!([decl]));
+
+        let before = deploy.kv().list_prefix("").await.unwrap().len();
+        let resp = call(true, false).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(decl));
+        assert!(
+            deprov.projects.lock().unwrap().is_empty(),
+            "nothing deprovisioned"
+        );
+        assert!(vols.removed.lock().unwrap().is_empty(), "no volume removed");
+        assert_eq!(
+            deploy.kv().list_prefix("").await.unwrap().len(),
+            before,
+            "nothing purged — the declaration survives"
+        );
+        assert!(deploy.kv().get(decl).await.unwrap().is_some());
     }
 
     #[tokio::test]
