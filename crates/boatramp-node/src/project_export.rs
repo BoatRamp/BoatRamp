@@ -6435,12 +6435,15 @@ impl NodeProjectExport {
     /// This classifies the occupant and picks the FAIL-SAFE option:
     /// - absent / EMPTY (the unrestored-orphan signature) ⇒ no-op — the swap replaces it (a
     ///   fresh-identity sync replacing an empty orphan is fine).
-    /// - POPULATED ⇒ do NOT clobber: SOFT-DEPROVISION it to a recoverable `__deleted_<ts>` tombstone
-    ///   (reusing the v0.59.3 soft-delete + grace machinery via [`crate::tenant_sql::deprovision_tenant`]),
-    ///   which terminates sessions, renames the live db aside (FREEING the derived name), marks it
-    ///   `NOLOGIN`, KEEPS the sealed credential, and writes the grace tombstone. The restore then
-    ///   lands on the now-free name, and the preserved data is recoverable within the grace window (or
-    ///   droppable via `db drop database --orphan` once the operator has confirmed it is disposable).
+    /// - POPULATED and the project's OWN tenant (its credential's ownership marker names the current
+    ///   incarnation) ⇒ do NOT clobber: rename it to a recoverable `__deleted_<ts>` grace tombstone
+    ///   ([`crate::tenant_sql::preserve_own_occupant_aside`] — the same superuser-reaped record the
+    ///   atomic swap leaves for the live db it replaces), FREEING the derived name while the tenant's
+    ///   roles and credentials stay with the live tenant the restore re-provisions. The preserved data
+    ///   is recoverable within the grace window (or droppable via `db drop database --orphan`).
+    /// - POPULATED and NOT provably this incarnation's (no credential, or a foreign one — an earlier
+    ///   project's leftover) ⇒ REFUSED, the occupant untouched: an import never replaces, records or
+    ///   takes over a database it cannot prove is its own.
     ///
     /// SCOPE: the Shared recoverable cell only — a non-default Shared tenant (`shared_reprovision`
     /// is `Some`), whose per-tenant database is the deterministically-named thing a prior rm orphaned.
@@ -6488,23 +6491,21 @@ impl NodeProjectExport {
              recoverable `__deleted_` tombstone (grace recovery) instead of clobbering it, then landing \
              the restore on the freed name"
         );
-        crate::tenant_sql::deprovision_tenant(
+        // Only the project's OWN tenant is moved aside (its roles and credentials stay with the
+        // live tenant the restore re-provisions); an occupant this incarnation does not own is
+        // refused, never renamed, recorded or replaced.
+        crate::tenant_sql::preserve_own_occupant_aside(
             &self.deploy,
             &self.kv,
             envelope,
-            // No volume reclaim here: this is the `Shared`-Postgres soft-deprovision
-            // (non-zero grace → a recoverable `__deleted_` tombstone), which never routes
-            // to the `SingleDrop` arm, so no backend registry is needed.
-            None,
             cfg,
             project,
-            "",
             crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
         )
         .await
         .map_err(|e| {
             Perr::Other(format!(
-                "fresh-dest reconcile: failed to soft-deprovision the populated orphan at {:?} \
+                "fresh-dest reconcile: the populated database at {:?} was not moved aside \
                  (refusing to clobber real data; live left intact): {e}",
                 plan.live_db
             ))

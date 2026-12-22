@@ -61,7 +61,10 @@ name: CI
 #                       matrix), test-orm-tenancy (in-site isolation on libsql),
 #                       test-orm-tenancy-sqlx (SAME on real Postgres + MySQL service
 #                       containers, per-dialect — now also the raw-SQL own/session
-#                       confinement gate + its mutation loop), test-rawsql-own-confinement
+#                       confinement gate + its mutation loop), test-export-import-live
+#                       (the project export/import + managed-DB ownership live suite in a NixOS
+#                       VM — real pgvector Postgres + MySQL, construens self-heal, cross-node;
+#                       exact passed counts + every marker), test-rawsql-own-confinement
 #                       (the P0 marker-escape fix on libsql, mutation-verified),
 #                       test-gdc-target + test-target-plain-wasm
 #                       (target-tenant read/write isolation + the #470 three-key gate),
@@ -1825,6 +1828,42 @@ jobs:
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The project export/import + managed-DB live suite (real pgvector Postgres + MySQL, the
+  # ephemeral pg_dump/pg_restore/mysqldump client containers, the construens self-heal gates and
+  # the cross-node source-independence gate) as a MERGE gate, not only nightly/release-preflight:
+  # the v0.78.0 preflight caught two managed-DB ownership regressions here that every merge run had
+  # missed. The hermetic NixOS VM (its own docker daemon + an offline registry mirror) asserts the
+  # exact passed count AND every success marker of each binary, so a silent self-skip fails it.
+  test-export-import-live:
+    name: test (project export/import live — Postgres pgvector + MySQL, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the export-import-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.export-import-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
             [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
           fi
       - name: Host health (on failure — infra self-diagnosis)

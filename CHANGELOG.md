@@ -7,6 +7,35 @@ versions.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A project could not re-provision its own managed database after dropping it (0.78.0).** The
+  0.78.0 ownership guard refuses a first provision that meets existing roles, and two paths left
+  the project's OWN roles behind with no credential:
+  - **A hard drop** (`db drop database`, or a project/site delete with
+    `deprovision_grace_secs = 0`) dropped the database and the login role but not the `_owner`
+    role, then deleted the credentials. It now drops both roles, and deletes the credentials only
+    once both are gone; a role another of the tenant's databases still depends on is kept, with
+    its credentials.
+  - **A soft drop while the project lives** (a dropped declaration or site, or another binding of
+    the tenant on the same server) moves the credentials into a leftover record bound to the
+    project's incarnation and leaves the roles. The next provision of that tenant by the SAME
+    incarnation now takes the credentials back from its own record and continues; the dropped
+    data stays recoverable aside, and the record keeps only the aside database (so its reap never
+    drops a role the live tenant uses). Any other project — including one re-created under the
+    name — is still refused.
+- **A `project sync` landing on a populated database at the project's derived name.** The
+  fresh-destination reconcile soft-deprovisioned the occupant regardless of who owned it, moving
+  the project's own credentials out (so the restore's re-provision then refused its own roles) —
+  and, for an occupant the project does NOT own, renaming it aside and recording it against the
+  project. It now moves the occupant aside (recoverable, the same record the atomic swap leaves)
+  only when it is provably the project's own tenant (its credential's ownership marker names the
+  current incarnation), keeping the roles and credentials with the restored tenant; any other
+  occupant is refused and left untouched.
+- **CI:** the project export/import + managed-database live suite (with the construens self-heal
+  and cross-node gates) now runs on every merge, in a NixOS VM, not only nightly and in the
+  release preflight; the multi-binary preflight run no longer stops at the first failing binary.
+
 ## [0.78.0] — 2026-12-22
 
 A minor release: it closes several cross-project security gaps, tightens what the API and config

@@ -934,7 +934,21 @@ async fn provision_shared(
                 other => Some(format!("{other:?}")),
             })
             .collect();
-        adoption_guard(&names.database, &existing)?;
+        if !existing.is_empty()
+            && !reclaim_own_soft_deleted_roles(
+                &admin,
+                creds,
+                kind,
+                compute,
+                project,
+                &cred_workload,
+                names,
+                &existing,
+            )
+            .await?
+        {
+            adoption_guard(&names.database, &existing)?;
+        }
     }
 
     // The per-tenant login password, under the per-tenant credential key. A first provision mints
@@ -1098,6 +1112,98 @@ pub(crate) fn adoption_guard(database: &str, existing: &[String]) -> Result<(), 
          and drop (or restore to their owner) these objects first: `boatramp db leftovers ls`, \
          or `boatramp db drop database --orphan`."
     ))
+}
+
+/// The one first provision that MAY meet existing objects: a SOFT delete by THIS project
+/// incarnation (a dropped declaration, a removed binding, or another binding of the same tenant on
+/// this server — roles are per tenant and server) renamed a database aside and moved the tenant's
+/// credentials into its leftover record, leaving the derived roles in place (`NOLOGIN`) for the
+/// recovery. Those roles are provably this incarnation's: the record is bound to it and holds the
+/// credentials it minted for them. So the credentials come back from the record (re-marked for the
+/// current incarnation) and the provision continues as the tenant's own — instead of refusing its own
+/// roles as a stranger's.
+///
+/// Every existing object must be accounted for: the record names exactly these roles, and a database
+/// already at the derived name must be owned by the tenant's owner role (one owned by anyone else
+/// is refused by the guard as before). The roles now belong to the live tenant, so the record keeps
+/// only the aside database (superuser-reaped, recoverable by rename) — the reaper never drops a role
+/// the live tenant uses. Returns whether the objects were reclaimed. Postgres only (the soft-delete
+/// cell).
+#[allow(clippy::too_many_arguments)]
+async fn reclaim_own_soft_deleted_roles(
+    admin: &ComputeResolvedSqlBackend,
+    creds: &ManagedSqlCredentials,
+    kind: ExternalSqlKind,
+    compute: &str,
+    project: &str,
+    cred_workload: &str,
+    names: &TenantNames,
+    existing: &[String],
+) -> Result<bool, String> {
+    if kind != ExternalSqlKind::Postgres {
+        return Ok(false);
+    }
+    let incarnation = creds.incarnation(project).await?;
+    let mut records: Vec<Tombstone> = tenant_tombstone::list(creds.kv())
+        .await?
+        .into_iter()
+        .filter(|t| {
+            t.project == project
+                && t.incarnation == incarnation
+                && t.kind == tenant_tombstone::LeftoverKind::SoftDeleted
+                && t.compute == compute
+                && t.cred_workload == cred_workload
+                && t.role == names.role
+                && t.owner_role == names.owner_role
+                && !t.sealed_creds.is_empty()
+        })
+        .collect();
+    if records.is_empty() {
+        return Ok(false);
+    }
+    for object in existing {
+        if *object == names.role || *object == names.owner_role {
+            continue;
+        }
+        if *object != names.database {
+            return Ok(false);
+        }
+        let rows = admin
+            .run_query(&format!(
+                "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = '{}'",
+                names.database.replace('\'', "''")
+            ))
+            .await
+            .map_err(|e| format!("owner of {}: {e}", names.database))?;
+        let owner = rows.rows.into_iter().flatten().find_map(|v| match v {
+            SqlValue::Text(t) => Some(t),
+            _ => None,
+        });
+        if owner.as_deref() != Some(names.owner_role.as_str()) {
+            return Ok(false);
+        }
+    }
+    // The newest soft delete holds the credentials the roles carry now. Restore first, then strip
+    // the records: a crash in between leaves the credentials in both places (still this
+    // incarnation's), never in neither.
+    records.sort_by_key(|t| t.deleted_at);
+    let newest = records.last().expect("non-empty").sealed_blobs();
+    creds.restore_unit(project, &newest).await?;
+    for mut ts in records {
+        ts.role.clear();
+        ts.owner_role.clear();
+        ts.cred_workload.clear();
+        ts.sealed_creds.clear();
+        tenant_tombstone::put(creds.kv(), &ts).await?;
+    }
+    tracing::info!(
+        target: "boatramp::audit",
+        project,
+        database = %names.database,
+        "managed database: re-provisioning a tenant this project soft-deleted earlier; its roles and \
+         credentials return to the live tenant (the soft-deleted data stays recoverable aside)"
+    );
+    Ok(true)
 }
 
 /// Whether a SQL error is a benign "database already exists" (Postgres SQLSTATE
@@ -1394,6 +1500,7 @@ pub async fn deprovision_tenant_bound(
             compute,
             superuser,
             ddl,
+            roles,
             cred_workload,
             database,
         } => {
@@ -1405,6 +1512,34 @@ pub async fn deprovision_tenant_bound(
                     .run_script(&stmt)
                     .await
                     .map_err(|e| format!("deprovision {database}: {e}"))?;
+            }
+            // BOTH derived roles go with the database. The credentials are deleted only once they
+            // are gone: a credential is this incarnation's proof that the tenant's roles are its
+            // own, so deleting it while a role survives would turn the project's next provision of
+            // this tenant into a first provision that meets its own role as a stranger's (and
+            // refuses). A role something else still depends on — the tenant's other database on
+            // this server (roles are per tenant and server), or a soft-deleted aside — is left,
+            // with the credentials, for the tenant that still uses it.
+            let mut retained = Vec::new();
+            for role in &roles {
+                let role_id = boatramp_storage::tenant_provision::quote_ident(kind, role);
+                match admin
+                    .run_script(&format!("DROP ROLE IF EXISTS {role_id};"))
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if is_role_has_dependents_error(&e) => retained.push(role.clone()),
+                    Err(e) => return Err(format!("deprovision {database}: DROP ROLE {role}: {e}")),
+                }
+            }
+            if !retained.is_empty() {
+                tracing::info!(
+                    database = %database,
+                    roles = ?retained,
+                    "managed-database hard drop: derived roles still in use elsewhere are kept, \
+                     with the tenant's credentials"
+                );
+                return Ok(());
             }
             // The tenant's login credential AND everything derived from it (owner, per-replica
             // dynamic), each with its ownership marker.
@@ -1463,9 +1598,10 @@ pub async fn deprovision_tenant_bound(
 /// reserved default tenant is refused (its database IS the single-tenant install). Idempotent: every
 /// DROP is `IF EXISTS`, so clearing an already-absent orphan is a clean no-op.
 ///
-/// Unlike [`deprovision_tenant`]'s immediate Shared cell (which drops only the DB + login role and
-/// LEAKS the `_owner` role), this FULLY clears the per-tenant derived OWNER (`…_owner`) + login roles
-/// — even when they still OWN OBJECTS the single-name `DROP DATABASE` cannot reach (a `__deleted_` /
+/// Like [`deprovision_tenant`]'s immediate Shared cell (which drops the DB and both derived roles,
+/// leaving a role another object still depends on), this clears the per-tenant derived OWNER
+/// (`…_owner`) + login roles — and goes further: even when they still OWN OBJECTS the single-name
+/// `DROP DATABASE` cannot reach (a `__deleted_` /
 /// `__old_` aside a prior failed sync left behind, owner-owned: the construens v0.59.4 sixth-layer
 /// wall, where a plain `DROP ROLE` errors "cannot be dropped because some objects depend on it —
 /// owner of database <aside>", leaking the roles + the aside). It does so DATA-LOSS-SAFELY: a role is
@@ -1928,6 +2064,80 @@ async fn rename_db_aside(
         .await
         .map_err(|e| format!("self-heal: rename populated orphan {from} aside to {to}: {e}"))?;
     Ok(())
+}
+
+/// Move a POPULATED database occupying a Shared-Postgres tenant's derived name aside — the
+/// fresh-dest import reconcile (`project sync` landing a full restore on a name that is not free) —
+/// ONLY when the tenant is provably THIS project incarnation's own: its login credential's ownership
+/// marker names the current incarnation (or it is an adoptable pre-incarnation credential).
+///
+/// The occupant is then the project's own data: it is renamed to a recoverable `__deleted_<ts>`
+/// grace tombstone exactly like the one the atomic shadow swap leaves for the live database it
+/// replaces (a superuser-reaped record bound to the current incarnation), and the tenant's roles and
+/// credentials stay with the live tenant the restore re-provisions. Nothing is renamed, NOLOGIN'd or
+/// recorded for an occupant this incarnation does not own — no credential (an earlier project's
+/// leftover, or anything else at the name) or a foreign one — that is refused, so an import can
+/// neither destroy nor take over another tenant's database. Returns the tombstone name (`None` if the
+/// name turned out free or the occupant empty, which is dropped).
+#[cfg_attr(not(feature = "project-export"), allow(dead_code))]
+pub(crate) async fn preserve_own_occupant_aside(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    grace_secs: u64,
+) -> Result<Option<String>, String> {
+    let Some(compute) = binding.compute.as_deref().filter(|c| !c.is_empty()) else {
+        return Err("not a managed (compute-backed) database".to_string());
+    };
+    let kind = ExternalSqlKind::parse(&binding.kind)
+        .ok_or_else(|| format!("unparsable engine {:?}", binding.kind))?;
+    if kind != ExternalSqlKind::Postgres || !matches!(binding.tenant, TenantIsolation::Shared) {
+        return Err("only a Shared Postgres tenant's database is moved aside".to_string());
+    }
+    let (tenant_ident_raw, is_default) = tenant_key(binding.tenant_scope, project, "");
+    if is_default {
+        return Err("the reserved default tenant's database is never moved aside".to_string());
+    }
+    let database = binding.database.as_deref().unwrap_or_default();
+    let superuser = binding.user.as_deref().unwrap_or_default();
+    let names = tenant_names(binding.tenant, compute, database, &tenant_ident_raw, false);
+    let cred_workload = credential_workload_key(compute, &sanitize_ident(&tenant_ident_raw));
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    match creds.state(project, &cred_workload).await? {
+        CredState::Owned { .. } | CredState::LegacyUnbound => {}
+        CredState::Foreign(why) => return Err(foreign_refusal(&names.database, &why)),
+        CredState::Absent => {
+            return Err(format!(
+                "refusing to move {:?} aside: a populated database occupies this project's derived \
+                 name, but the project holds no credential for this tenant, so it was not created \
+                 for it (left by an earlier project of the same name?) and is never replaced or \
+                 taken over by an import. An operator must inspect it first: `boatramp db \
+                 leftovers ls`, or `boatramp db drop database --orphan`.",
+                names.database
+            ));
+        }
+    }
+    let admin = shared_admin_backend(deploy, &creds, kind, compute, superuser).await?;
+    match clear_db_dataloss_safe(
+        &admin,
+        deploy,
+        kv,
+        &creds,
+        kind,
+        compute,
+        superuser,
+        project,
+        grace_secs,
+        &names.database,
+        &names.database,
+    )
+    .await?
+    {
+        DbClear::Preserved(tombstone) => Ok(Some(tombstone)),
+        DbClear::Absent | DbClear::Dropped => Ok(None),
+    }
 }
 
 /// The disposition [`clear_db_dataloss_safe`] took on a database it was asked to clear.
@@ -2726,18 +2936,37 @@ fn plan_deprovision(
             }
         }
         // Shared + MySQL (no database rename) OR Shared-Postgres with grace = 0.
-        TenantIsolation::Shared => DeprovisionPlan::SharedImmediate {
-            kind,
-            compute: compute.to_string(),
-            superuser: superuser.to_string(),
-            ddl: boatramp_storage::tenant_provision::deprovision_ddl(
+        TenantIsolation::Shared => {
+            // Postgres drops the database here and BOTH derived roles (login + owner) after it,
+            // each through a dependency-aware `DROP ROLE` (see the `SharedImmediate` arm); MySQL
+            // has one derived user, dropped by its DDL.
+            let (ddl, roles) = match kind {
+                ExternalSqlKind::Postgres => (
+                    vec![format!(
+                        "DROP DATABASE IF EXISTS {};",
+                        boatramp_storage::tenant_provision::quote_ident(kind, &names.database)
+                    )],
+                    vec![names.role.clone(), names.owner_role.clone()],
+                ),
+                ExternalSqlKind::Mysql => (
+                    boatramp_storage::tenant_provision::deprovision_ddl(
+                        kind,
+                        &names.database,
+                        &names.role,
+                    ),
+                    Vec::new(),
+                ),
+            };
+            DeprovisionPlan::SharedImmediate {
                 kind,
-                &names.database,
-                &names.role,
-            ),
-            cred_workload: credential_workload_key(compute, &ident),
-            database: names.database,
-        },
+                compute: compute.to_string(),
+                superuser: superuser.to_string(),
+                ddl,
+                roles,
+                cred_workload: credential_workload_key(compute, &ident),
+                database: names.database,
+            }
+        }
     })
 }
 
@@ -2753,6 +2982,9 @@ enum DeprovisionPlan {
         compute: String,
         superuser: String,
         ddl: Vec<String>,
+        /// The derived roles dropped after `ddl` (Postgres: login + owner), each only when nothing
+        /// else depends on it.
+        roles: Vec<String>,
         cred_workload: String,
         database: String,
     },
@@ -6116,7 +6348,10 @@ mod tests {
     fn plan_grace_zero_takes_the_immediate_path_for_shared_postgres() {
         let binding = shared_binding();
         let plan = plan_deprovision(&binding, "acme", "", 0, 1_700_000_000).expect("a plan");
-        let DeprovisionPlan::SharedImmediate { ddl, kind, .. } = plan else {
+        let DeprovisionPlan::SharedImmediate {
+            ddl, kind, roles, ..
+        } = plan
+        else {
             panic!("grace=0 must be an immediate drop, got {plan:?}");
         };
         assert_eq!(kind, ExternalSqlKind::Postgres);
@@ -6129,6 +6364,10 @@ mod tests {
             !joined.contains("RENAME TO"),
             "grace=0 must NOT soft-rename"
         );
+        // BOTH derived roles go with the database (a surviving owner role with no credential would
+        // make the project's next provision of this tenant refuse its own role as a stranger's).
+        let names = tenant_names(TenantIsolation::Shared, "pg", "appdb", "acme", false);
+        assert_eq!(roles, vec![names.role, names.owner_role]);
     }
 
     /// The reserved default tenant and a bring-your-own binding yield no plan (the

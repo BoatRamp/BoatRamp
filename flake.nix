@@ -1418,6 +1418,22 @@
             testName = "project_sync_cross_node_source_independent_live";
           };
 
+          # The construens self-heal live gates (preserve-live, existing-dest heal, restore-failure
+          # atomicity) — the SAME pg server + docker daemon as the export/import suite, shipped into
+          # the `export-import-live` gate VM below so the merge gate runs them too.
+          construensSelfhealTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-node-construens-selfheal-test";
+            package = "boatramp-node";
+            features = "project-export";
+            testName = "construens_selfheal_empty_mirror_live";
+          };
+          construensAtomicSwapTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-node-construens-atomic-swap-test";
+            package = "boatramp-node";
+            features = "project-export";
+            testName = "construens_atomic_swap_live";
+          };
+
           # The exact Docker-Hub images the hermetic VM-tranche gates drive — pulled reproducibly
           # from the nix store as fixed-output derivations (digest + output hash both pinned) so
           # each VM can serve them from its own offline registry mirror with no internet. Shared
@@ -2607,6 +2623,8 @@
                 environment.systemPackages = [
                   projectExportTestBin
                   projectSyncXnodeTestBin
+                  construensSelfhealTestBin
+                  construensAtomicSwapTestBin
                   pkgs.skopeo
                 ];
                 # Seed the mirror from the nix-store image tarballs BEFORE the test runs. Each
@@ -2765,6 +2783,32 @@
                     "PROJECT SYNC CROSS-NODE MYSQL SOURCE-INDEPENDENT OK",
                 ]:
                     assert marker in xnode, f"missing success marker: {marker}"
+
+                # The construens self-heal gates (same servers; self-skip → gate on count + markers).
+                selfheal = machine.succeed(
+                    f"{env} construens_selfheal_empty_mirror_live --nocapture --test-threads=1 2>&1",
+                    timeout=1200,
+                )
+                print(selfheal)
+                assert re.search(r"test result: ok\. 1 passed", selfheal), (
+                    "the construens self-heal preserve-live test must run (silent skip?)"
+                )
+                assert "CONSTRUENS SELFHEAL PRESERVES LIVE OK" in selfheal, (
+                    "missing success marker: CONSTRUENS SELFHEAL PRESERVES LIVE OK"
+                )
+                swap = machine.succeed(
+                    f"{env} construens_atomic_swap_live --nocapture --test-threads=1 2>&1",
+                    timeout=1200,
+                )
+                print(swap)
+                assert re.search(r"test result: ok\. 2 passed", swap), (
+                    "both construens atomic-swap tests must run (silent skip?)"
+                )
+                for marker in [
+                    "CONSTRUENS EXISTING-DEST HEAL LANDS OK",
+                    "CONSTRUENS RESTORE-FAIL LIVE INTACT OK",
+                ]:
+                    assert marker in swap, f"missing success marker: {marker}"
 
                 machine.succeed("docker rm -f brexport-pg brexport-mysql || true")
               '';

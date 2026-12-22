@@ -3579,7 +3579,11 @@ async fn project_sync_shared_rls_force_replicate_live() {
 ///    tears down a project's OWN DECLARED managed database. MUTATION: pre-fix it walked only the
 ///    static map, so the declared db was orphaned ("owns nothing").
 /// 4. GAP 4 — the operator `db drop database` verb (`drop_database`) clears an orphaned managed
-///    database, hard, scoped to the project's derived name.
+///    database, hard, scoped to the project's derived name. The hard drop takes BOTH derived roles,
+///    so the project's next provision of the tenant is a clean first provision.
+/// 5. GAP 5 — a re-provision after the SAME project's SOFT drop reclaims the tenant's own roles (its
+///    leftover record holds their credentials) instead of refusing them, and the dropped data stays
+///    recoverable aside.
 ///
 /// Emits `PROJECT SYNC IDEMPOTENCY ORPHAN OK`.
 #[tokio::test]
@@ -4019,6 +4023,30 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         "GAP 1: `project rm`'s deprovisioner (empty static map) MUST drop the PROJECT-DECLARED db — \
          pre-fix it walked only the static map and orphaned it"
     );
+    // The hard drop takes BOTH derived roles with the database (and only then the credentials):
+    // a surviving role with no credential is exactly what the adoption guard refuses as a
+    // stranger's on the project's next provision of this tenant (GAP 4 below). MUTATION: drop only
+    // the login role (the pre-0.78 DDL) and the `_owner` role is left here.
+    let decl_ident = sanitize_ident(&decl);
+    let decl_roles = [
+        boatramp_storage::tenant_provision::tenant_role_name(&decl_compute, &decl_ident),
+        boatramp_storage::tenant_provision::tenant_owner_role_name(&decl_compute, &decl_ident),
+    ];
+    let (_c, left_roles) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT rolname FROM pg_roles WHERE rolname IN ('{}', '{}')",
+            decl_roles[0], decl_roles[1]
+        ),
+    )
+    .await;
+    assert!(
+        left_roles.trim().is_empty(),
+        "GAP 1: the hard drop must take BOTH derived roles (login + owner) with the database; \
+         left: {left_roles:?}"
+    );
 
     // === GAP 4: the operator orphan-drop verb (`db drop database`) clears an orphan. ===
     provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
@@ -4070,6 +4098,97 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         "the default project's install db must never be droppable"
     );
 
+    // === GAP 5: re-provision after a SOFT drop by the SAME project. The soft delete renames the db
+    //     aside, leaves the derived roles (NOLOGIN) and moves the credentials into a leftover record
+    //     bound to this incarnation; the next provision of the tenant meets those roles with no live
+    //     credential. They are provably this incarnation's (its own record holds their
+    //     credentials), so the provision reclaims them — instead of refusing its own roles as a
+    //     stranger's — while the soft-deleted data stays recoverable aside. MUTATION: without the
+    //     reclaim this provision is refused by the adoption guard. ===
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect("GAP 5: provision the declared tenant");
+    seed(decl_db.clone(), "('D','first-life')").await;
+    deprovision_tenant(
+        &deploy,
+        &kv,
+        &envelope,
+        None,
+        &decl_binding,
+        &decl,
+        "",
+        DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .expect("GAP 5: soft-drop the declared tenant");
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect(
+            "GAP 5: re-provision after this project's own soft drop MUST reclaim its own roles \
+             (they are this incarnation's: its leftover record holds their credentials)",
+        );
+    let (_c, fresh_tables) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &decl_db),
+        "SELECT count(*) FROM pg_tables WHERE tablename = 'marker'",
+    )
+    .await;
+    assert_eq!(
+        fresh_tables.trim(),
+        "0",
+        "GAP 5: the re-provisioned tenant starts on a FRESH database (the dropped one stays aside)"
+    );
+    let decl_aside_like = format!("{}%__deleted_%", &decl_db[..decl_db.len().min(30)]);
+    let (_c, decl_asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{decl_aside_like}'"),
+    )
+    .await;
+    let decl_aside = decl_asides
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .expect("GAP 5: the soft-dropped database stays recoverable aside")
+        .to_string();
+    let (_c, aside_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &decl_aside),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        aside_rows, "D:first-life",
+        "GAP 5: the aside keeps its data"
+    );
+    // The roles now belong to the live tenant: the leftover record keeps only the aside database,
+    // so its reap can never drop a role the live tenant uses.
+    let records: Vec<_> = boatramp_node::tenant_tombstone::list(&kv)
+        .await
+        .expect("list leftover records")
+        .into_iter()
+        .filter(|t| t.project == decl && t.renamed_db == decl_aside)
+        .collect();
+    assert_eq!(records.len(), 1, "GAP 5: one leftover record for the aside");
+    assert!(
+        records[0].role.is_empty()
+            && records[0].owner_role.is_empty()
+            && records[0].sealed_creds.is_empty(),
+        "GAP 5: the reclaimed roles and credentials left the record: {:?}",
+        records[0]
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{decl_aside}\""),
+    )
+    .await;
+    let _ = declare.drop_database(&decl, "idemapp").await;
+
     // === FINAL ISOLATION RE-CHECK: the sibling survived every dest/decl operation intact. ===
     let (_c, sib_final) = psql(
         backend.as_ref(),
@@ -4117,8 +4236,10 @@ async fn project_sync_idempotency_orphan_recovery_live() {
 ///    the target name) → the real `pg_restore` into the shadow → the atomic swap into the live name →
 ///    the SOURCE rows are genuinely present + correct in the live dest DB afterward (exact rows).
 /// 2. **FAIL-SAFE reconciliation (fix #1; DATA-LOSS-SENSITIVE, flagged for Security)**: a POPULATED
-///    orphan occupying the target name is NOT silently clobbered — it is soft-deprovisioned to a
-///    recoverable `__deleted_<ts>` tombstone (grace recovery), which still holds its REAL data.
+///    database occupying the target name that is the project's OWN tenant (its credential's
+///    ownership marker names the current incarnation) is NOT silently clobbered — it is moved to a
+///    recoverable `__deleted_<ts>` tombstone (grace recovery), which still holds its REAL data, while
+///    the tenant's roles and credentials stay with the restored live tenant.
 ///    MUTATION WITNESS: without the fix the orphan's data is destroyed with no recoverable aside — so
 ///    the "the preserved tombstone holds the real data" assertion fails on the unfixed code (the
 ///    construens silent-data-loss wall; the v0.59.2 restore mechanism itself had never completed
@@ -4128,6 +4249,9 @@ async fn project_sync_idempotency_orphan_recovery_live() {
 ///    through all the dest churn, and (this binding being the DEFAULT `serve_as: non-owner` posture)
 ///    the restored dest carries NO FORCE-on-ENABLE fence trigger: v0.59.4 "Option C" installs the
 ///    fence for the owner posture ONLY, since a non-owner runtime is already bound by plain `ENABLE`.
+/// 5. **Ownership, not presence (0.78 adoption guard)**: a populated database at a project's derived
+///    name that the project holds NO credential for (an earlier owner's leftover) is REFUSED — never
+///    moved aside, recorded against the project or replaced — and keeps its data at its name.
 /// 4. **Raw UNDECLARED-ORPHAN drop (fix #2)**: `drop_orphan_database` clears an orphan whose binding
 ///    is GONE (the "no CLI path" case `drop_database` `NotDeclared`s), deriving the physical db +
 ///    `_owner`/login roles STRUCTURALLY from `(project, name)` (never a raw name), and REFUSES the
@@ -4473,6 +4597,99 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
         &image,
         &maint,
         &format!("DROP DATABASE IF EXISTS \"{}\"", tombstones[0]),
+    )
+    .await;
+
+    // === (5) NOT PROVABLY THIS PROJECT'S ⇒ REFUSED, UNTOUCHED. The occupant above was the dest
+    //     project's OWN tenant (it provisioned it: its credential's marker names the current
+    //     incarnation), so moving it aside was right. A populated database at a project's derived
+    //     name that the project holds NO credential for — an earlier owner's leftover (planted here
+    //     directly as the superuser) — must never be renamed, recorded against this project or
+    //     replaced by an import: that would hand this project another tenant's data. The import's
+    //     target provision (which runs first) refuses it at the adoption guard; the fresh-dest
+    //     reconcile re-checks ownership before it would move anything. MUTATION: disable the
+    //     adoption guard and the import adopts the occupant (it is then "owned") and lands. ===
+    let foreign = format!("uorph-foreign-{s}");
+    let foreign_db = db_name(&foreign);
+    create_projects(&deploy, &[&foreign]).await;
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{foreign_db}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "plant the earlier owner's database: {o}");
+    seed(foreign_db.clone(), "('F','earlier-owner')").await;
+    // Every database on the server before the import — the import must add none of the earlier
+    // owner's (no aside, no swap), whatever other runs left on a shared server.
+    let list_dbs = || async {
+        let (_c, out) = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            "SELECT datname FROM pg_database ORDER BY datname",
+        )
+        .await;
+        out.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let dbs_before = list_dbs().await;
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    let refused = driver
+        .import(
+            &foreign,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = match refused {
+        Ok(_) => panic!(
+            "an import onto a populated database the project holds no credential for MUST be refused"
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("holds no credential"),
+        "the refusal names the missing ownership proof: {err}"
+    );
+    let (_c, still) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &foreign_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        still, "F:earlier-owner",
+        "the earlier owner's database stays at its name with its data (never moved or replaced)"
+    );
+    let added: Vec<_> = list_dbs().await.difference(&dbs_before).cloned().collect();
+    assert!(
+        added.is_empty(),
+        "nothing of the earlier owner's database was moved aside or swapped: {added:?}"
+    );
+    assert!(
+        boatramp_node::tenant_tombstone::list(&kv)
+            .await
+            .expect("list leftover records")
+            .iter()
+            .all(|t| t.project != foreign),
+        "nothing of the earlier owner's database is recorded against this project"
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{foreign_db}\""),
     )
     .await;
 
