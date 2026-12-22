@@ -327,6 +327,13 @@ A request whose timestamp is more than `N` seconds from the server's clock, or t
 timestamp, is refused (`401`), so a captured request cannot be replayed outside the window.
 Without the option, the body-only signature existing senders use keeps working.
 
+The timestamp is Unix seconds in **canonical decimal** — digits only, no sign, no leading zeros —
+and the signed string uses exactly that form (`1767225600.` + body); a header such as `+1767225600`
+or `01767225600` does not verify. The window bounds replay, it does not prevent it: a delivery
+captured in transit can be re-sent until its timestamp leaves the window. Make the receiving
+function **idempotent** — for example, key the work on an event id from the body and ignore a
+repeat — and keep the tolerance as small as your senders' clock skew allows.
+
 Add `--webhook-publish <topic>` to make the webhook an **ingress** instead: a
 verified request publishes its body onto the project bus at that topic (and returns
 `202`) rather than running the function — bringing external events into a
