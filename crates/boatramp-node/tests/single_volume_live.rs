@@ -96,6 +96,9 @@ use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The binding's configured compute-workload base. A `Single` tenant's dedicated
 /// workload is `<COMPUTE>-<ident>` (e.g. `pg-acme`), so its volume name is that same
 /// derived, unique workload — the v0.3.11 fix.
@@ -221,6 +224,9 @@ async fn single_mode_isolates_volumes_and_each_authenticates() {
         )
         .expect("backend"),
     );
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     // Run the assertions inside a closure so BOTH launched containers + the temp dir are
     // torn down on either outcome (a leaked rootless container would hold the single test

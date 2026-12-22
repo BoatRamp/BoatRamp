@@ -32,9 +32,22 @@ versions.
   only when it is provably the project's own tenant (its credential's ownership marker names the
   current incarnation), keeping the roles and credentials with the restored tenant; any other
   occupant is refused and left untouched.
+- **Managed-database leftover records are authenticated.** A `managed-sql-orphan/…` record (it
+  holds a tenant's sealed credentials and names the databases the reaper drops as the superuser)
+  is MAC'd under its own key derived from the ownership-marker master. A record without a valid
+  MAC is never reclaimed, recovered or reaped automatically (the reaper holds it and raises the
+  `managed-sql-leftover-unverified` alert); `boatramp db leftovers ls` marks it unverifiable, and
+  an operator can still reap or forget it.
+- **The fresh-destination reconcile also checks the database's owner:** with the tenant's
+  credential held, an occupant not owned by the tenant's owner role is refused, never moved aside.
 - **CI:** the project export/import + managed-database live suite (with the construens self-heal
   and cross-node gates) now runs on every merge, in a NixOS VM, not only nightly and in the
   release preflight; the multi-binary preflight run no longer stops at the first failing binary.
+  The managed-database ROOT gates (cross-tenant isolation with the adoption / incarnation / stale
+  guards, the `rls_session` guard on Postgres and MySQL, Single-mode volume isolation and
+  reconcile stability), the docker compute backend gates, the sync blob-robustness gate and the
+  admin / session capability gates moved from the manually disabled capability workflow to the
+  merge gate (NixOS VM and crane checks; one definition each).
 
 ## [0.78.0] — 2026-12-22
 

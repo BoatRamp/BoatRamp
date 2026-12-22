@@ -1144,7 +1144,7 @@ async fn reclaim_own_soft_deleted_roles(
         return Ok(false);
     }
     let incarnation = creds.incarnation(project).await?;
-    let mut records: Vec<Tombstone> = tenant_tombstone::list(creds.kv())
+    let records: Vec<Tombstone> = tenant_tombstone::list(creds.kv())
         .await?
         .into_iter()
         .filter(|t| {
@@ -1158,6 +1158,18 @@ async fn reclaim_own_soft_deleted_roles(
                 && !t.sealed_creds.is_empty()
         })
         .collect();
+    // Only an AUTHENTICATED record proves the roles are this incarnation's: one without a valid
+    // MAC (planted, or written before records were MAC'd) is not evidence, so its roles stay
+    // refused by the guard.
+    let mut verified = Vec::with_capacity(records.len());
+    for t in records {
+        if tenant_tombstone::verify(creds.kv(), creds.envelope(), &t).await? {
+            verified.push(t);
+        } else {
+            tracing::warn!(key = %t.key(), "{}", tenant_tombstone::unverifiable(&t));
+        }
+    }
+    let mut records = verified;
     if records.is_empty() {
         return Ok(false);
     }
@@ -1168,17 +1180,7 @@ async fn reclaim_own_soft_deleted_roles(
         if *object != names.database {
             return Ok(false);
         }
-        let rows = admin
-            .run_query(&format!(
-                "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = '{}'",
-                names.database.replace('\'', "''")
-            ))
-            .await
-            .map_err(|e| format!("owner of {}: {e}", names.database))?;
-        let owner = rows.rows.into_iter().flatten().find_map(|v| match v {
-            SqlValue::Text(t) => Some(t),
-            _ => None,
-        });
+        let owner = pg_database_owner(admin, &names.database).await?;
         if owner.as_deref() != Some(names.owner_role.as_str()) {
             return Ok(false);
         }
@@ -1194,7 +1196,7 @@ async fn reclaim_own_soft_deleted_roles(
         ts.owner_role.clear();
         ts.cred_workload.clear();
         ts.sealed_creds.clear();
-        tenant_tombstone::put(creds.kv(), &ts).await?;
+        tenant_tombstone::put(creds.kv(), creds.envelope(), &ts).await?;
     }
     tracing::info!(
         target: "boatramp::audit",
@@ -1204,6 +1206,24 @@ async fn reclaim_own_soft_deleted_roles(
          credentials return to the live tenant (the soft-deleted data stays recoverable aside)"
     );
     Ok(true)
+}
+
+/// The owner role of Postgres database `database` (`None` when it does not exist).
+async fn pg_database_owner(
+    admin: &ComputeResolvedSqlBackend,
+    database: &str,
+) -> Result<Option<String>, String> {
+    let rows = admin
+        .run_query(&format!(
+            "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = '{}'",
+            database.replace('\'', "''")
+        ))
+        .await
+        .map_err(|e| format!("owner of {database}: {e}"))?;
+    Ok(rows.rows.into_iter().flatten().find_map(|v| match v {
+        SqlValue::Text(t) => Some(t),
+        _ => None,
+    }))
 }
 
 /// Whether a SQL error is a benign "database already exists" (Postgres SQLSTATE
@@ -1576,7 +1596,7 @@ pub async fn deprovision_tenant_bound(
             // bound by their markers to this incarnation, and purged with the project), never lost.
             tombstone.incarnation = incarnation.to_string();
             tombstone.set_sealed_blobs(creds.unit_blobs(project, &tombstone.cred_workload).await?);
-            tenant_tombstone::put(kv, &tombstone).await?;
+            tenant_tombstone::put(kv, envelope, &tombstone).await?;
             creds.delete_unit(project, &tombstone.cred_workload).await?;
         }
     }
@@ -2120,6 +2140,21 @@ pub(crate) async fn preserve_own_occupant_aside(
         }
     }
     let admin = shared_admin_backend(deploy, &creds, kind, compute, superuser).await?;
+    // The credential proves the TENANT is this incarnation's; the database at the name must also
+    // be the tenant's own — owned by its owner role, as provisioning creates it. One owned by
+    // anyone else (created at the name by another hand) is not moved, recorded or replaced.
+    match pg_database_owner(&admin, &names.database).await? {
+        None => return Ok(None),
+        Some(owner) if owner == names.owner_role => {}
+        Some(owner) => {
+            return Err(format!(
+                "refusing to move {:?} aside: it is owned by {owner:?}, not by this tenant's owner \
+                 role, so it is not this project's database (an operator must inspect it first: \
+                 `boatramp db leftovers ls`, or `boatramp db drop database --orphan`)",
+                names.database
+            ));
+        }
+    }
     match clear_db_dataloss_safe(
         &admin,
         deploy,
@@ -2215,6 +2250,7 @@ async fn clear_db_dataloss_safe(
     rename_db_aside(admin, kind, db, &tombstone).await?;
     register_crash_tombstone(
         kv,
+        creds.envelope(),
         project,
         compute,
         superuser,
@@ -2253,6 +2289,7 @@ async fn clear_db_dataloss_safe(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_crash_tombstone(
     kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
     project: &str,
     compute: &str,
     superuser: &str,
@@ -2282,7 +2319,7 @@ pub(crate) async fn register_crash_tombstone(
         incarnation,
         ..Default::default()
     };
-    tenant_tombstone::put(kv, &record).await
+    tenant_tombstone::put(kv, envelope, &record).await
 }
 
 /// Fully clear an EXCLUSIVELY-owned per-tenant derived `role` DATA-LOSS-SAFELY, returning `true` if it
@@ -3030,6 +3067,9 @@ pub async fn recover_tenant(
             "{renamed_db:?} is a failed teardown, not a soft-deleted database; nothing to recover"
         ));
     }
+    if !tenant_tombstone::verify(kv, envelope, &ts).await? {
+        return Err(tenant_tombstone::unverifiable(&ts));
+    }
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let admin = shared_admin_backend(
         deploy,
@@ -3483,7 +3523,22 @@ pub async fn reap_due_with(
         }
     };
     let mut reaped = 0;
+    let mut unverified = Vec::new();
     for ts in due_tombstones(tombstones, now) {
+        // The reaper drops what a record NAMES, as the superuser: it acts only on records it can
+        // authenticate. An unverifiable one is held (alerted) for an operator to reap or forget.
+        match tenant_tombstone::verify(kv, envelope, &ts).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(key = %ts.key(), "{}", tenant_tombstone::unverifiable(&ts));
+                unverified.push(ts.key());
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(key = %ts.key(), error = %e, "tenant tombstone reaper: record not verified");
+                continue;
+            }
+        }
         let outcome = match ts.kind {
             tenant_tombstone::LeftoverKind::SoftDeleted => {
                 hard_drop_tombstone(deploy, kv, envelope, &ts).await
@@ -3512,6 +3567,10 @@ pub async fn reap_due_with(
             ),
         }
     }
+    boatramp_core::health_alert::held_records::report(
+        "managed-sql-leftover-unverified",
+        unverified,
+    );
     reaped
 }
 
@@ -3567,7 +3626,7 @@ async fn retry_failed_teardown(
                 })
             {
                 fresh.set_sealed_blobs(ts.sealed_blobs());
-                tenant_tombstone::put(kv, &fresh).await?;
+                tenant_tombstone::put(kv, envelope, &fresh).await?;
             }
             tenant_tombstone::delete(kv, ts).await
         }
@@ -3575,7 +3634,7 @@ async fn retry_failed_teardown(
             let mut next = ts.clone();
             next.error = e.clone();
             next.delete_after = now.saturating_add(FAILED_TEARDOWN_RETRY_SECS);
-            tenant_tombstone::put(kv, &next).await?;
+            tenant_tombstone::put(kv, envelope, &next).await?;
             Err(e)
         }
     }
@@ -3637,7 +3696,7 @@ pub(crate) async fn record_failed_teardown(
     };
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     record.set_sealed_blobs(creds.unit_blobs(project, &unit).await?);
-    tenant_tombstone::put(kv, &record).await?;
+    tenant_tombstone::put(kv, envelope, &record).await?;
     creds.delete_unit(project, &unit).await
 }
 
@@ -3709,6 +3768,9 @@ impl NodeManagedDbLeftovers {
     /// Refused when the name has no live incarnation, or a credential already exists at any of
     /// those keys (nothing is overwritten).
     async fn recover_detached(&self, ts: &Tombstone) -> Result<(), String> {
+        if !tenant_tombstone::verify(&self.kv, &self.envelope, ts).await? {
+            return Err(tenant_tombstone::unverifiable(ts));
+        }
         let creds = ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone());
         let blobs = ts.sealed_blobs();
         for w in blobs.keys() {
@@ -3852,17 +3914,21 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
                             ts.sealed_creds.len()
                         );
                     }
-                    info.project = ts.project;
-                    info.incarnation = ts.incarnation;
-                    info.database = ts.original_db;
+                    info.project = ts.project.clone();
+                    info.incarnation = ts.incarnation.clone();
+                    info.database = ts.original_db.clone();
                     if ts.kind == tenant_tombstone::LeftoverKind::SoftDeleted {
-                        info.aside = ts.renamed_db;
+                        info.aside = ts.renamed_db.clone();
                     }
-                    info.engine = ts.engine;
-                    info.compute = ts.compute;
+                    info.engine = ts.engine.clone();
+                    info.compute = ts.compute.clone();
                     info.deleted_at = ts.deleted_at;
                     info.due_at = ts.delete_after;
-                    info.error = ts.error;
+                    info.error = ts.error.clone();
+                    if !tenant_tombstone::verify(&self.kv, &self.envelope, &ts).await? {
+                        info.recoverable = false;
+                        info.error = tenant_tombstone::unverifiable(&ts);
+                    }
                     out.push(info);
                 }
             }
@@ -3906,8 +3972,14 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
                 .ok_or_else(|| format!("project `{name}` has no incarnation record"))?;
             // MOVE (never delete) the name's live credentials + markers into a recoverable record
             // bound to the stale incarnation, then bind a fresh one.
-            tenant_tombstone::detach_stale_state(&self.kv, name, &stale.id, now_unix_secs())
-                .await?;
+            tenant_tombstone::detach_stale_state(
+                &self.kv,
+                &self.envelope,
+                name,
+                &stale.id,
+                now_unix_secs(),
+            )
+            .await?;
             tracing::warn!(
                 target: "boatramp::audit",
                 project = name,
@@ -3922,11 +3994,15 @@ impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
                 .map_err(|e| e.to_string());
         }
         let ts = self.load(key).await?;
+        // An operator may reap an UNVERIFIABLE record (that is how one is cleared); it is audited
+        // as such.
+        let verified = tenant_tombstone::verify(&self.kv, &self.envelope, &ts).await?;
         tracing::warn!(
             target: "boatramp::audit",
             key = %ts.key(),
             project = %ts.project,
             database = %ts.original_db,
+            verified,
             "operator reap of a managed-database leftover (irreversible)"
         );
         match ts.kind {
@@ -6440,6 +6516,75 @@ mod tests {
         let ddl = recover_soft_deprovision_ddl("appdb__deleted_1", "appdb", "appdb_role");
         assert!(ddl[0].contains("RENAME TO \"appdb\""), "renames back");
         assert!(ddl[1].contains("LOGIN") && !ddl[1].contains("NOLOGIN"));
+    }
+
+    /// A leftover record without a valid MAC (planted in the KV, or written before records were
+    /// authenticated) is never acted on automatically: `recover` refuses it, the reaper holds it
+    /// (alerted) instead of dropping what it names, and the listing marks it unrecoverable. The
+    /// SAME record once MAC'd by boatramp passes the check (it then fails later, at the database
+    /// this test does not have).
+    #[tokio::test]
+    async fn unverifiable_leftover_records_are_never_recovered_or_auto_reaped() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let incarnation = deploy.project_incarnation("acme").await.unwrap();
+        let ts = Tombstone {
+            version: 1,
+            project: "acme".into(),
+            renamed_db: "victim__deleted_1".into(),
+            original_db: "victim".into(),
+            role: "victim_role".into(),
+            engine: "postgres".into(),
+            compute: "pg".into(),
+            superuser: "super".into(),
+            deleted_at: 1,
+            delete_after: 1,
+            incarnation,
+            ..Default::default()
+        };
+        // Planted raw: no MAC.
+        kv.put(&ts.key(), serde_json::to_vec(&ts).unwrap())
+            .await
+            .unwrap();
+        let err = recover_tenant(&deploy, &kv, &envelope, "acme", &ts.renamed_db)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unverifiable"), "{err}");
+        assert_eq!(reap_due(&deploy, &kv, &envelope, u64::MAX).await, 0);
+        let held = boatramp_core::health_alert::held_records::snapshot();
+        assert!(
+            held.get("managed-sql-leftover-unverified")
+                .is_some_and(|keys| keys.contains(&ts.key())),
+            "the reaper holds (alerts) the unverifiable record: {held:?}"
+        );
+        assert!(kv.get(&ts.key()).await.unwrap().is_some(), "and leaves it");
+        let leftovers =
+            NodeManagedDbLeftovers::new(deploy.clone(), kv.clone(), envelope.clone(), None);
+        let listed = boatramp_core::sql::ManagedDbLeftovers::list(&leftovers)
+            .await
+            .unwrap();
+        let info = listed.iter().find(|l| l.key == ts.key()).unwrap();
+        assert!(
+            !info.recoverable && info.error.contains("unverifiable"),
+            "{info:?}"
+        );
+
+        // MAC'd by boatramp: the check passes (the attempt then fails at the absent database).
+        tenant_tombstone::put(&kv, &envelope, &ts).await.unwrap();
+        let err = recover_tenant(&deploy, &kv, &envelope, "acme", &ts.renamed_db)
+            .await
+            .unwrap_err();
+        assert!(!err.contains("unverifiable"), "{err}");
+        reap_due(&deploy, &kv, &envelope, u64::MAX).await;
+        let held = boatramp_core::health_alert::held_records::snapshot();
+        assert!(
+            !held
+                .get("managed-sql-leftover-unverified")
+                .is_some_and(|keys| keys.contains(&ts.key())),
+            "a verified record is not held: {held:?}"
+        );
     }
 
     // ---- serve_as posture: serving-role selection + the owner-serving ⟺ FORCE guard --------

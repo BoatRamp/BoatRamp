@@ -64,7 +64,12 @@ name: CI
 #                       confinement gate + its mutation loop), test-export-import-live
 #                       (the project export/import + managed-DB ownership live suite in a NixOS
 #                       VM — real pgvector Postgres + MySQL, construens self-heal, cross-node;
-#                       exact passed counts + every marker), test-rawsql-own-confinement
+#                       exact passed counts + every marker), test-native-container-live
+#                       (the managed-DB root gates in a NixOS VM: cross-tenant isolation +
+#                       adoption/incarnation/stale guards, rls_session on pg + mysql, Single-mode
+#                       volume isolation + reconcile), test-boatramp-docker (docker backend VM),
+#                       test-admin-live + test-session-live (server-features matrix),
+#                       test-rawsql-own-confinement
 #                       (the P0 marker-escape fix on libsql, mutation-verified),
 #                       test-gdc-target + test-target-plain-wasm
 #                       (target-tenant read/write isolation + the #470 three-key gate),
@@ -385,6 +390,8 @@ jobs:
           - test-tcp-listener
           - test-engine-gates
           - test-session-egress
+          - test-admin-live
+          - test-session-live
           - test-tcp-egress
           - test-egress-register
           - test-mut-issuer-sysp-server
@@ -1856,6 +1863,107 @@ jobs:
           attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the export-import-live VM gate
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.export-import-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The managed-database ROOT gates (owner decision 2026-12-22: moved here from the manually
+  # disabled capability workflow): cross-tenant isolation with the adoption / incarnation / stale
+  # guards, the rls_session guard on Postgres and MySQL, Single-mode volume isolation and
+  # reconcile stability — root + the NATIVE container backend inside a NixOS VM (no host sudo),
+  # images fed offline from the pinned tarballs. Every gate runs before any is asserted; exact
+  # passed counts + every success marker.
+  test-native-container-live:
+    name: test (managed-DB root gates — native container backend, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the native-container-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.native-container-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The docker compute backend gates in their NixOS VM (project-net DNS + isolation, recreate,
+  # guest-log forwarding/redaction, and the managed-DB drop → re-provision volume reclaim on the
+  # docker backend). Defined in the flake but never wired; a merge gate now.
+  test-boatramp-docker:
+    name: test (docker compute backend + managed-DB drop/re-provision, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the test-boatramp-docker VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-boatramp-docker"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The project-sync blob-transfer robustness gate (mid-stream 503 ridden past) against a real
+  # S3 store (SeaweedFS in a NixOS VM) — moved here from the manually disabled capability workflow.
+  test-sync-blob-robustness-live:
+    name: test (project-sync blob-transfer robustness — SeaweedFS, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the sync-blob-robustness-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.sync-blob-robustness-live"
       - name: Push build outputs to the in-VM attic (deps + result)
         if: always()
         continue-on-error: true

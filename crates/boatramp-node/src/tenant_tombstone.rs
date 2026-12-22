@@ -40,6 +40,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use boatramp_core::envelope::KeyEnvelope;
 use boatramp_core::kv::{KvStore, WriteOp};
 use boatramp_core::managed_sql_state::{LEGACY_TOMBSTONE_PREFIX, ORPHAN_PREFIX};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,13 @@ pub struct Tombstone {
     /// inspection; a recovery writes fresh markers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub markers: BTreeMap<String, String>,
+    /// The record's MAC (hex HMAC-SHA256 under the leftover-record key derived from the
+    /// ownership-marker master — see [`put`]). A record without one, or whose MAC does not verify,
+    /// is UNVERIFIABLE: it is never reclaimed, recovered or reaped automatically (an operator may
+    /// still reap or forget it). Defence in depth: the records hold sealed credentials and name
+    /// databases the superuser drops, so a record planted in the KV must not steer either.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac: String,
 }
 
 /// serde default for [`Tombstone::version`].
@@ -186,9 +194,70 @@ fn key_for(project: &str, incarnation: &str, id: &str) -> String {
     format!("{ORPHAN_PREFIX}{project}/{incarnation}/{id}")
 }
 
-/// Write (or overwrite) a record into the KV.
-pub async fn put(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String> {
-    let bytes = serde_json::to_vec(ts).map_err(|e| format!("serialize tombstone: {e}"))?;
+/// The MAC of `ts` (its `mac` field excluded) under `key`: a version tag, the record's KV key,
+/// then its JSON, NUL-separated.
+fn record_mac(key: &[u8; 32], ts: &Tombstone) -> Result<String, String> {
+    use hmac::Mac;
+    let mut unsealed = ts.clone();
+    unsealed.mac.clear();
+    let body = serde_json::to_vec(&unsealed).map_err(|e| format!("serialize tombstone: {e}"))?;
+    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts any key length");
+    for part in [
+        b"leftover-v1".as_slice(),
+        ts.key().as_bytes(),
+        body.as_slice(),
+    ] {
+        mac.update(part);
+        mac.update(&[0]);
+    }
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// The serialized record, MAC'd.
+async fn sealed_bytes(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    ts: &Tombstone,
+) -> Result<Vec<u8>, String> {
+    let key = crate::managed_sql::leftover_mac_key(kv, envelope).await?;
+    let mut sealed = ts.clone();
+    sealed.mac = record_mac(&key, ts)?;
+    serde_json::to_vec(&sealed).map_err(|e| format!("serialize tombstone: {e}"))
+}
+
+/// Whether `ts` carries a MAC that verifies (constant-time). `false` for a record without one —
+/// written before records were MAC'd, or planted.
+pub async fn verify(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    ts: &Tombstone,
+) -> Result<bool, String> {
+    if ts.mac.is_empty() {
+        return Ok(false);
+    }
+    let key = crate::managed_sql::leftover_mac_key(kv, envelope).await?;
+    let expected = record_mac(&key, ts)?;
+    Ok(subtle::ConstantTimeEq::ct_eq(expected.as_bytes(), ts.mac.as_bytes()).into())
+}
+
+/// The refusal for acting automatically on a record whose MAC does not verify.
+pub fn unverifiable(ts: &Tombstone) -> String {
+    format!(
+        "leftover record {} is unverifiable (no valid MAC: written before records were \
+         authenticated, or not written by boatramp); it is never reclaimed, recovered or reaped \
+         automatically — inspect it, then reap or forget it as an operator",
+        ts.key()
+    )
+}
+
+/// Write (or overwrite) a record into the KV, MAC'd under the leftover-record key.
+pub async fn put(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    ts: &Tombstone,
+) -> Result<(), String> {
+    let bytes = sealed_bytes(kv, envelope, ts).await?;
     kv.put(&ts.key(), bytes)
         .await
         .map_err(|e| format!("store tombstone {}: {e}", ts.key()))
@@ -280,6 +349,7 @@ pub async fn delete(kv: &Arc<dyn KvStore>, ts: &Tombstone) -> Result<(), String>
 /// there was nothing to move.
 pub async fn detach_stale_state(
     kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
     project: &str,
     stale_incarnation: &str,
     now: u64,
@@ -321,7 +391,7 @@ pub async fn detach_stale_state(
         ..Default::default()
     };
     ts.set_sealed_blobs(creds);
-    let body = serde_json::to_vec(&ts).map_err(|e| e.to_string())?;
+    let body = sealed_bytes(kv, envelope, &ts).await?;
     ops.push(WriteOp::Put(ts.key(), body));
     kv.write_batch(ops).await.map_err(|e| e.to_string())?;
     tracing::warn!(
@@ -392,7 +462,7 @@ pub async fn migrate_legacy(
             }
             ts.set_sealed_blobs(blobs);
         }
-        let body = serde_json::to_vec(&ts).map_err(|e| e.to_string())?;
+        let body = sealed_bytes(kv, envelope, &ts).await?;
         ops.push(WriteOp::Put(ts.key(), body));
         ops.push(WriteOp::Delete(key.clone()));
         kv.write_batch(ops).await.map_err(|e| e.to_string())?;
@@ -508,7 +578,14 @@ mod tests {
             grace_secs: 0,
             error: String::new(),
             markers: BTreeMap::new(),
+            mac: String::new(),
         }
+    }
+
+    /// The record without its MAC (what was put).
+    fn unsealed(mut ts: Tombstone) -> Tombstone {
+        ts.mac.clear();
+        ts
     }
 
     #[test]
@@ -544,13 +621,15 @@ mod tests {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let ts = sample();
 
-        put(&kv, &ts).await.unwrap();
+        put(&kv, &env(), &ts).await.unwrap();
 
         let got = get(&kv, &ts.project, "inc1", &ts.renamed_db)
             .await
             .unwrap()
             .expect("tombstone present after put");
-        assert_eq!(got, ts, "get round-trips the exact record");
+        assert!(!got.mac.is_empty(), "put MACs the record");
+        assert!(verify(&kv, &env(), &got).await.unwrap(), "its MAC verifies");
+        assert_eq!(unsealed(got), ts, "get round-trips the exact record");
         assert!(
             get(&kv, &ts.project, "inc2", &ts.renamed_db)
                 .await
@@ -559,7 +638,7 @@ mod tests {
             "another incarnation of the same project name never sees it"
         );
 
-        let listed = list(&kv).await.unwrap();
+        let listed: Vec<_> = list(&kv).await.unwrap().into_iter().map(unsealed).collect();
         assert_eq!(listed, vec![ts.clone()], "list returns the one tombstone");
 
         delete(&kv, &ts).await.unwrap();
@@ -580,11 +659,11 @@ mod tests {
         b.renamed_db = "appdb_acme__deleted_1700000500".into();
         b.deleted_at = 1_700_000_500;
 
-        put(&kv, &a).await.unwrap();
-        put(&kv, &b).await.unwrap();
+        put(&kv, &env(), &a).await.unwrap();
+        put(&kv, &env(), &b).await.unwrap();
 
         assert_ne!(a.key(), b.key());
-        let mut listed = list(&kv).await.unwrap();
+        let mut listed: Vec<_> = list(&kv).await.unwrap().into_iter().map(unsealed).collect();
         listed.sort_by(|x, y| x.renamed_db.cmp(&y.renamed_db));
         assert_eq!(listed, vec![a, b], "both tombstones coexist");
     }
@@ -645,7 +724,7 @@ mod tests {
                 deleted_at,
                 ..sample()
             };
-            put(&kv, &ts).await.unwrap();
+            put(&kv, &env(), &ts).await.unwrap();
             kv.put(
                 &format!("managed-sql-cred/{project}/pg/acme_hash"),
                 b"login".to_vec(),
@@ -751,7 +830,7 @@ mod tests {
                 deleted_at,
                 ..sample()
             };
-            put(&kv, &ts).await.unwrap();
+            put(&kv, &env(), &ts).await.unwrap();
         }
         migrate_legacy(&kv, &env(), Some("old")).await.unwrap();
         for t in list(&kv).await.unwrap() {
@@ -776,6 +855,7 @@ mod tests {
         creds.mint("new", "pg/t", true).await.unwrap();
         put(
             &kv,
+            &env(),
             &Tombstone {
                 project: "new".into(),
                 incarnation: String::new(),
@@ -795,5 +875,52 @@ mod tests {
             .collect();
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].incarnation, inc, "bound by the marker proof");
+    }
+
+    /// A leftover record is MAC'd on write and verified on read: a record written without the
+    /// MAC (or planted), one whose content was altered, and one MAC'd under a different key (the
+    /// ownership-marker label) are all unverifiable.
+    #[tokio::test]
+    async fn leftover_records_are_maced_and_tampering_is_detected() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let ts = sample();
+        put(&kv, &env(), &ts).await.unwrap();
+        let stored = get(&kv, &ts.project, "inc1", &ts.renamed_db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(verify(&kv, &env(), &stored).await.unwrap());
+
+        // No MAC (a record from before records were authenticated, or planted raw).
+        kv.put(&ts.key(), serde_json::to_vec(&ts).unwrap())
+            .await
+            .unwrap();
+        let raw = get(&kv, &ts.project, "inc1", &ts.renamed_db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !verify(&kv, &env(), &raw).await.unwrap(),
+            "no MAC: unverifiable"
+        );
+
+        // Altered content under a valid-looking MAC (a different database to drop).
+        let mut tampered = stored.clone();
+        tampered.original_db = "victim_db".into();
+        assert!(
+            !verify(&kv, &env(), &tampered).await.unwrap(),
+            "altered content: unverifiable"
+        );
+
+        // A MAC computed under the OWNERSHIP-MARKER key never verifies as a leftover MAC.
+        let marker_key = crate::managed_sql::marker_mac_key(&kv, &env(), true)
+            .await
+            .unwrap();
+        let mut cross = ts.clone();
+        cross.mac = record_mac(&marker_key, &ts).unwrap();
+        assert!(
+            !verify(&kv, &env(), &cross).await.unwrap(),
+            "a MAC under another label: unverifiable"
+        );
     }
 }

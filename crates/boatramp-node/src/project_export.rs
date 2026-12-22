@@ -6896,8 +6896,15 @@ impl NodeProjectExport {
                     .expect("recoverable ⇒ shared_reprovision is Some");
                 let compute = rp.binding.compute.as_deref().unwrap_or_default();
                 let superuser = rp.binding.user.as_deref().unwrap_or_default();
+                let envelope = self.envelope.as_ref().ok_or_else(|| {
+                    Perr::Unavailable(
+                        "pg swap: registering the grace record needs a [secrets] envelope"
+                            .to_string(),
+                    )
+                })?;
                 crate::tenant_sql::register_crash_tombstone(
                     &self.kv,
+                    envelope,
                     &rp.project,
                     compute,
                     superuser,

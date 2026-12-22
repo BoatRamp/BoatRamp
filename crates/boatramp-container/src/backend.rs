@@ -847,6 +847,15 @@ impl ContainerBackend {
         self
     }
 
+    /// The configured user-namespace host base: a staged image rootfs is keyed
+    /// `data_dir/compute/images/<sha256(ref)>.b<base>` and, when running as root, its ownership is
+    /// shifted up by it (image uid `n` → host `base + n`). Read-only; lets tooling that pre-stages
+    /// the image cache (an offline/air-gapped feed) produce exactly the layout
+    /// [`ComputeBackend::materialize`] reuses without a pull.
+    pub fn userns_base(&self) -> u32 {
+        self.userns_base
+    }
+
     /// Supply the **air-gap** map of export/import client image reference → a preloaded
     /// rootfs (an absolute unpacked-rootfs path, or a Storage blob hash of a rootfs tar),
     /// so [`run_ephemeral`](ComputeBackend::run_ephemeral) resolves those images with no

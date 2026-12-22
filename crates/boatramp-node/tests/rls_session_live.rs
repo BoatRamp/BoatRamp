@@ -102,6 +102,9 @@ use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The shared Postgres server's compute-workload name (the binding's `compute`).
 const COMPUTE: &str = "pg";
 /// The binding's configured database name (the per-tenant base; `appdb_<ident>`).
@@ -263,6 +266,9 @@ async fn rls_session_guard_holds_live_postgres() {
         PathBuf::from(bin),
     )
     .expect("backend");
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     let mut spec = managed_db_spec(
         ManagedDbEngine::Postgres,

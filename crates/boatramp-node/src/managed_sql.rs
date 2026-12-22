@@ -1005,7 +1005,35 @@ pub(crate) async fn marker_mac_key(
     envelope: &Arc<dyn KeyEnvelope>,
     fresh: bool,
 ) -> Result<[u8; 32], String> {
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<Vec<u8>, [u8; 32]>>> =
+    master_derived_key(kv, envelope, fresh, MARKER_KEY_LABEL).await
+}
+
+/// The domain-separation label the leftover-record MAC key is derived under (distinct from the
+/// ownership-marker label, so a value MAC'd for one use never verifies as the other).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+const LEFTOVER_KEY_LABEL: &[u8] = b"boatramp/managed-sql/leftover-record/hmac-sha256/v1";
+
+/// The MAC key that authenticates managed-database leftover records (`managed-sql-orphan/…`) —
+/// derived from the same marker master under its own label. See [`crate::tenant_tombstone`].
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+pub(crate) async fn leftover_mac_key(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+) -> Result<[u8; 32], String> {
+    master_derived_key(kv, envelope, true, LEFTOVER_KEY_LABEL).await
+}
+
+/// A key derived from the marker MASTER under a domain-separation `label` (see
+/// [`marker_mac_key`]).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+async fn master_derived_key(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    fresh: bool,
+    label: &'static [u8],
+) -> Result<[u8; 32], String> {
+    type DerivedKeys = HashMap<(Vec<u8>, &'static [u8]), [u8; 32]>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<DerivedKeys>> =
         std::sync::LazyLock::new(Default::default);
     // A plain read serves a poll; an absent master is only ever decided on a fresh one.
     let plain = if fresh {
@@ -1066,7 +1094,7 @@ pub(crate) async fn marker_mac_key(
     if let Some(k) = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&sealed)
+        .get(&(sealed.clone(), label))
     {
         return Ok(*k);
     }
@@ -1074,7 +1102,7 @@ pub(crate) async fn marker_mac_key(
     use hmac::Mac;
     let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&master)
         .expect("HMAC accepts any key length");
-    mac.update(MARKER_KEY_LABEL);
+    mac.update(label);
     let derived: [u8; 32] = mac.finalize().into_bytes().into();
     let mut cache = CACHE
         .lock()
@@ -1082,7 +1110,7 @@ pub(crate) async fn marker_mac_key(
     if cache.len() > 64 {
         cache.clear();
     }
-    cache.insert(sealed, derived);
+    cache.insert((sealed, label), derived);
     Ok(derived)
 }
 
@@ -5193,7 +5221,9 @@ mod tests {
             cred_workload: "pg/gone".into(),
             ..Default::default()
         };
-        crate::tenant_tombstone::put(&kv, &ts).await.unwrap();
+        crate::tenant_tombstone::put(&kv, creds.envelope(), &ts)
+            .await
+            .unwrap();
         for w in ["pg/gone", "pg/gone/owner"] {
             assert!(
                 matches!(

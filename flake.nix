@@ -396,6 +396,18 @@
               src = workspaceSrc;
               operation = "test";
             };
+          # The admin + session capability live gates (in-process, no external service) as merge
+          # gates — previously only in the manually-disabled capability workflow.
+          boatrampMuslAdminLiveGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features admin";
+            testFilter = "--test admin_live -- --ignored --nocapture";
+            assertMarker = "ADMIN CAPABILITY GATE OK";
+          };
+          boatrampMuslSessionLiveGate = mkMuslScopedTest {
+            cargoSelect = "-p boatramp-server --features session";
+            testFilter = "--test session_live -- --ignored --nocapture";
+            assertMarker = "SESSION CAPABILITY GATE OK";
+          };
           # test-gdc-target: GDC @tenant(scope: target) read confines to B's public subset.
           boatrampMuslGdcTest = mkMuslScopedTest {
             cargoSelect = "-p boatramp-server --features handlers,oidc";
@@ -1279,6 +1291,9 @@
               package, # cargo `-p` target
               features, # comma-list for `--features`, or "" for none
               testName, # the `--test <name>` integration target (and the installed binary name)
+              # The dependency layer's name: test binaries of ONE (package, features) that pass the
+              # same `depsName` share a single dependency build. Default: per binary.
+              depsName ? null,
             }:
             let
               featArgs = lib.optionalString (features != "") "--features ${features}";
@@ -1297,7 +1312,7 @@
                 inherit buildInputs;
               };
               depArgs = commonCrane // {
-                pname = "${pname}-deps";
+                pname = if depsName != null then depsName else "${pname}-deps";
                 cargoExtraArgs = "-p ${package} ${featArgs} --tests";
               };
             in
@@ -1432,6 +1447,40 @@
             package = "boatramp-node";
             features = "project-export";
             testName = "construens_atomic_swap_live";
+          };
+
+          # The managed-database ROOT gates (cross-tenant isolation + the adoption / incarnation /
+          # stale guards, the rls_session guard on Postgres and MySQL, Single-mode volume isolation
+          # and reconcile stability) — the native container backend launching real pgvector / mysql
+          # containers as root. Shipped into the `native-container-live` gate VM below; one shared
+          # dependency layer.
+          nativeContainerTestBins =
+            map
+              (
+                testName:
+                mkWorkspaceTestBin {
+                  pname = "boatramp-node-${lib.replaceStrings [ "_" ] [ "-" ] testName}-test";
+                  package = "boatramp-node";
+                  features = "sql-postgres,sql-mysql";
+                  depsName = "boatramp-node-native-container-test-deps";
+                  inherit testName;
+                }
+              )
+              [
+                "tenant_isolation_live"
+                "rls_session_live"
+                "rls_session_mysql_live"
+                "single_volume_live"
+                "single_reconcile_live"
+              ];
+
+          # The project-sync blob-transfer robustness gate (a mid-stream 503 ridden past), against a
+          # real S3 store — shipped into the `sync-blob-robustness-live` gate VM below.
+          syncBlobRobustnessTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-node-sync-blob-robustness-test";
+            package = "boatramp-node";
+            features = "project-export,s3";
+            testName = "sync_blob_robustness_live";
           };
 
           # The exact Docker-Hub images the hermetic VM-tranche gates drive — pulled reproducibly
@@ -2225,6 +2274,8 @@
             test-tcp-listener = boatrampMuslTcpListenerGate;
             test-engine-gates = boatrampMuslEngineGates;
             test-session-egress = boatrampMuslSessionEgressGate;
+            test-admin-live = boatrampMuslAdminLiveGate;
+            test-session-live = boatrampMuslSessionLiveGate;
             test-tcp-egress = boatrampMuslTcpEgressGates;
             test-egress-register = boatrampMuslEgressRegisterGate;
             test-wildcard-server = boatrampMuslWildcardServer;
@@ -2811,6 +2862,172 @@
                     assert marker in swap, f"missing success marker: {marker}"
 
                 machine.succeed("docker rm -f brexport-pg brexport-mysql || true")
+              '';
+            };
+
+            # The managed-database ROOT gates as a merge gate (owner decision 2026-12-22: off the
+            # manually-disabled capability workflow, onto the pool): cross-tenant isolation with the
+            # adoption / incarnation / stale guards, the rls_session guard on Postgres AND MySQL,
+            # Single-mode volume isolation and reconcile stability. They need root + the NATIVE
+            # container backend (userns, veth into a bridge, cgroup-v2) — the VM is root, so no host
+            # sudo. The backend pulls images over its own HTTPS client and the sandbox has no
+            # network, so the pinned image tarballs are unpacked once at boot (`umoci`, as root, so
+            # ownership is the image's) and the tests pre-stage them into the backend's image cache
+            # exactly as a completed pull leaves it (`tests/support/offline_images.rs`). kind = "gate":
+            # exact passed counts + every success marker (a self-skip prints `ok` too).
+            native-container-live = vmtest.mkBoatrampVmTest {
+              name = "boatramp-native-container-live";
+              kind = "gate";
+              cores = 2;
+              memoryMB = 6144;
+              services = {
+                services.boatramp.enable = false;
+                # The gates' own bridge + the container traffic on it; nothing else listens.
+                networking.firewall.enable = false;
+                virtualisation.diskSize = 16000;
+                environment.systemPackages = nativeContainerTestBins ++ [
+                  pkgs.postgresql
+                  pkgs.iproute2
+                  pkgs.nftables
+                  pkgs.iptables
+                ];
+                # Unpack each image the gates launch from its pinned nix-store tarball into
+                # /var/lib/offline-images/<name>/{ref,rootfs,config.json} (see the test support
+                # module for the layout).
+                systemd.services.unpack-offline-images = {
+                  wantedBy = [ "multi-user.target" ];
+                  path = [
+                    pkgs.skopeo
+                    pkgs.umoci
+                    pkgs.jq
+                  ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                    TimeoutStartSec = "30min";
+                  };
+                  script = ''
+                    set -euo pipefail
+                    out=/var/lib/offline-images
+                    layout=/var/lib/offline-oci
+                    rm -rf "$out" "$layout"
+                    mkdir -p "$out"
+                    unpack() {
+                      name="$1" tar="$2" ref="$3"
+                      skopeo --insecure-policy copy "docker-archive:$tar" "oci:$layout:$name"
+                      mkdir -p "$out/$name"
+                      umoci raw unpack --image "$layout:$name" "$out/$name/rootfs"
+                      printf '%s\n' "$ref" > "$out/$name/ref"
+                      skopeo inspect --config "docker-archive:$tar" | jq '{
+                        entrypoint: (.config.Entrypoint // []),
+                        cmd: (.config.Cmd // []),
+                        env: (.config.Env // []),
+                        workdir: (.config.WorkingDir // "")
+                      }' > "$out/$name/config.json"
+                    }
+                    unpack pgvector ${exportImportImages.pgvector} pgvector/pgvector:pg16
+                    unpack mysql ${exportImportImages.mysql} mysql:8.0
+                    rm -rf "$layout"
+                  '';
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("unpack-offline-images.service", timeout=1800)
+
+                # The bridge + gateway the gates expect, and a delegated cgroup-v2 subtree with
+                # the controllers the backend writes limits for.
+                machine.succeed(
+                    "ip link add br-boatramp type bridge && "
+                    "ip addr add 10.0.0.1/24 dev br-boatramp && "
+                    "ip link set br-boatramp up && "
+                    "echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control && "
+                    "mkdir -p /sys/fs/cgroup/boatramp && "
+                    "echo '+cpu +memory +pids' > /sys/fs/cgroup/boatramp/cgroup.subtree_control"
+                )
+
+                env = (
+                    "BOATRAMP_BIN=${self'.packages.default}/bin/boatramp "
+                    "BOATRAMP_TEST_OFFLINE_IMAGES=/var/lib/offline-images "
+                    "RUST_BACKTRACE=1"
+                )
+                gates = {
+                    "tenant_isolation_live": [
+                        "TENANT ISOLATION OK: acme reaches acme, acme denied globex",
+                        "ADOPTION GUARD OK: a re-created project is refused the previous owner",
+                        "INCARNATION GUARD OK: soft-delete re-create, DSN mint and planted credential all refused",
+                        "STALE INCARNATION OK: a name re-created by a 0.77 node is refused and resolved without adoption",
+                    ],
+                    "rls_session_live": ["RLS SESSION GUARD OK"],
+                    "rls_session_mysql_live": ["RLS SESSION GUARD OK (mysql)"],
+                    "single_volume_live": ["SINGLE VOLUME ISOLATION OK"],
+                    "single_reconcile_live": ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"],
+                }
+                # Run EVERY gate before asserting (no fail-fast): one failing gate never hides
+                # another's result.
+                failures = []
+                for binary, markers in gates.items():
+                    status, out = machine.execute(
+                        f"{env} {binary} --ignored --test-threads=1 --nocapture 2>&1",
+                        timeout=1800,
+                    )
+                    print(f"===== {binary} (exit {status}) =====")
+                    print(out)
+                    if status != 0 or not re.search(r"test result: ok\. 1 passed", out):
+                        failures.append(f"{binary}: did not pass its one test (exit {status}; silent skip?)")
+                    for marker in markers:
+                        if marker not in out:
+                            failures.append(f"{binary}: missing success marker: {marker}")
+                assert not failures, "native-container live gates failed:\n" + "\n".join(failures)
+              '';
+            };
+
+            # The project-sync blob-transfer robustness gate as a merge gate (it touches the
+            # project export/import driver): a mid-stream 503 is ridden past, not an aborted run.
+            # A real S3 store — SeaweedFS, run natively in the VM (nixpkgs, no image) — behind the
+            # test's own fault-injecting proxy. Exact passed count + its success marker.
+            sync-blob-robustness-live = vmtest.mkBoatrampVmTest {
+              name = "boatramp-sync-blob-robustness-live";
+              kind = "gate";
+              memoryMB = 3072;
+              services = {
+                services.boatramp.enable = false;
+                environment.systemPackages = [
+                  syncBlobRobustnessTestBin
+                  pkgs.curl
+                ];
+                systemd.services.seaweedfs-s3 = {
+                  wantedBy = [ "multi-user.target" ];
+                  serviceConfig = {
+                    ExecStart = "${pkgs.seaweedfs}/bin/weed server -dir=/var/lib/seaweedfs -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3 -s3.port=8333";
+                    StateDirectory = "seaweedfs";
+                    Restart = "on-failure";
+                  };
+                };
+              };
+              testScript = ''
+                import re
+
+                machine.wait_for_unit("multi-user.target")
+                machine.wait_for_unit("seaweedfs-s3.service")
+                # Readiness, not a fixed sleep: the S3 face answers once the master + volume are up.
+                machine.wait_until_succeeds(
+                    "test \"$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8333/)\" = 200",
+                    timeout=300,
+                )
+                machine.succeed("curl -sf -X PUT http://127.0.0.1:8333/boatramp")
+                out = machine.succeed(
+                    "AWS_ACCESS_KEY_ID=anykey AWS_SECRET_ACCESS_KEY=anysecret AWS_REGION=us-east-1 "
+                    "BOATRAMP_TEST_S3_ENDPOINT=http://127.0.0.1:8333 BOATRAMP_TEST_S3_BUCKET=boatramp "
+                    "BOATRAMP_SYNC_GATE_BLOBS=50 BOATRAMP_SYNC_GATE_BLOB_KB=512 "
+                    "sync_blob_robustness_live --ignored --nocapture 2>&1",
+                    timeout=1200,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 1 passed", out), "the gate did not run (silent skip?)"
+                assert "SYNC BLOB ROBUSTNESS 503 RIDE-PAST OK" in out, "missing success marker"
               '';
             };
 

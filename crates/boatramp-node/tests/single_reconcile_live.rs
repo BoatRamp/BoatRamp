@@ -121,6 +121,9 @@ use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The binding's configured compute-workload base. A `Single` tenant's dedicated
 /// workload is `<COMPUTE>-<ident>` (e.g. `pg-exampleorg`) — the tenant-aware name that
 /// must be the ONLY managed workload for the tenant (no bare `pg`/`default` duplicate).
@@ -286,6 +289,9 @@ async fn single_tenant_reachable_credential_stable_and_operator_reaches_it() {
         )
         .expect("backend"),
     );
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     // Run the assertions inside a closure so the launched container(s) + the temp dir are
     // torn down on either outcome (a leaked rootless container would hold the single test

@@ -4121,6 +4121,30 @@ async fn project_sync_idempotency_orphan_recovery_live() {
     )
     .await
     .expect("GAP 5: soft-drop the declared tenant");
+    // Only an AUTHENTICATED record is evidence: the same record with its MAC stripped (as if
+    // planted, or written before records were MAC'd) reclaims nothing — the guard refuses.
+    // MUTATION: skip the reclaim's MAC check and this provision succeeds.
+    let decl_record = boatramp_node::tenant_tombstone::list(&kv)
+        .await
+        .expect("list leftover records")
+        .into_iter()
+        .find(|t| t.project == decl && !t.sealed_creds.is_empty())
+        .expect("GAP 5: the soft drop recorded the credentials");
+    let mut stripped = decl_record.clone();
+    stripped.mac.clear();
+    kv.put(&stripped.key(), serde_json::to_vec(&stripped).unwrap())
+        .await
+        .unwrap();
+    let refused = provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect_err("GAP 5: an unauthenticated leftover record must not reclaim the roles");
+    assert!(
+        refused.contains("holds no credential"),
+        "the adoption guard refuses: {refused}"
+    );
+    boatramp_node::tenant_tombstone::put(&kv, &envelope, &decl_record)
+        .await
+        .expect("re-MAC the record");
     provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
         .await
         .expect(
@@ -4252,6 +4276,8 @@ async fn project_sync_idempotency_orphan_recovery_live() {
 /// 5. **Ownership, not presence (0.78 adoption guard)**: a populated database at a project's derived
 ///    name that the project holds NO credential for (an earlier owner's leftover) is REFUSED — never
 ///    moved aside, recorded against the project or replaced — and keeps its data at its name.
+/// 6. **The database must be the tenant's too**: with the tenant credential held, an occupant owned
+///    by another role is refused the same way.
 /// 4. **Raw UNDECLARED-ORPHAN drop (fix #2)**: `drop_orphan_database` clears an orphan whose binding
 ///    is GONE (the "no CLI path" case `drop_database` `NotDeclared`s), deriving the physical db +
 ///    `_owner`/login roles STRUCTURALLY from `(project, name)` (never a raw name), and REFUSES the
@@ -4690,6 +4716,84 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
         &image,
         &maint,
         &format!("DROP DATABASE IF EXISTS \"{foreign_db}\""),
+    )
+    .await;
+
+    // === (6) THE CREDENTIAL IS NOT ENOUGH: the DATABASE must be the tenant's own too. The project
+    //     holds its tenant credential (it provisioned it), but the database at the derived name is
+    //     owned by another role (re-created there by another hand). It is not this project's
+    //     database, so the import refuses it and leaves it untouched. MUTATION: drop the owner
+    //     check in `preserve_own_occupant_aside` and it is moved aside into this project's
+    //     leftovers. ===
+    let alien = format!("uorph-alien-{s}");
+    let alien_db = db_name(&alien);
+    create_projects(&deploy, &[&alien]).await;
+    provision_tenant(&deploy, &kv, &envelope, &binding, &alien, "")
+        .await
+        .expect("provision the alien-occupant tenant");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("ALTER DATABASE \"{alien_db}\" OWNER TO \"{superuser}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "re-own the occupant: {o}");
+    seed(alien_db.clone(), "('Z','not-the-tenants')").await;
+    let dbs_before = list_dbs().await;
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    let refused = driver
+        .import(
+            &alien,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = match refused {
+        Ok(_) => panic!(
+            "an import onto a populated database not owned by the tenant's owner role MUST be refused"
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("not by this tenant's owner role"),
+        "the refusal names the ownership mismatch: {err}"
+    );
+    let (_c, still) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &alien_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        still, "Z:not-the-tenants",
+        "the occupant keeps its data at its name"
+    );
+    let added: Vec<_> = list_dbs().await.difference(&dbs_before).cloned().collect();
+    assert!(
+        added.is_empty(),
+        "nothing was moved aside or swapped: {added:?}"
+    );
+    assert!(
+        boatramp_node::tenant_tombstone::list(&kv)
+            .await
+            .expect("list leftover records")
+            .iter()
+            .all(|t| t.project != alien),
+        "nothing of the occupant is recorded against this project"
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{alien_db}\""),
     )
     .await;
 

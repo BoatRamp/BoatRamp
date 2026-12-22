@@ -69,6 +69,9 @@ use boatramp_storage::tenant_provision::{
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The shared Postgres server's compute-workload name (the binding's `compute`). One
 /// server; two tenants get two databases + two login roles inside it.
 const COMPUTE: &str = "pg";
@@ -231,6 +234,9 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
         PathBuf::from(bin),
     )
     .expect("backend");
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     let mut spec = managed_db_spec(
         ManagedDbEngine::Postgres,
