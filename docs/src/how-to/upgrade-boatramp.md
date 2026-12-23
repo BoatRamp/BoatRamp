@@ -107,9 +107,9 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
-## Upgrading 0.77.x → 0.78.0
+## Upgrading 0.77.x → 0.78.x
 
-0.78.0 needs no store migration. It does tighten several checks, so some configs,
+0.78 needs no store migration. It does tighten several checks, so some configs,
 requests and data that 0.77 accepted now behave differently. Check each item below
 before you roll.
 
@@ -466,7 +466,7 @@ already finalized, is unaffected.
 
 ### New config keys and rolling upgrades
 
-0.78.0 adds four optional keys. Each defaults to the 0.77 behaviour:
+0.78 adds four optional keys. Each defaults to the 0.77 behaviour:
 
 | Key | Where | Default |
 | --- | --- | --- |
@@ -485,7 +485,7 @@ new key. Its behaviour differs by key:
   `control_listen` config still serves `/api`, the console and `/mcp` on its
   public `serve.addr`.
 
-So, on a cluster, finish rolling every node to 0.78.0 first
+So, on a cluster, finish rolling every node to 0.78 first
 ([below](#3-roll-a-cluster-node-by-node)), then add the keys. If you
 [roll back](#rollback) to 0.77 after adding `control_listen`, keep the public
 listener firewalled the way your control surface needs, because 0.77 merges the

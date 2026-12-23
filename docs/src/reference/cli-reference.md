@@ -2829,7 +2829,7 @@ Upgrade an `apply` manifest to the current schema (v0.6.0). Runs the manifest mi
 
 ### `boatramp config check`
 
-Check a daemon config file (`boatramp.cfg`, or the file named by the global `--config`) OFFLINE against THIS binary's schema: every unknown key (with its section and a did-you-mean), plus any other parse or validation error. Run the NEW binary's check against your config before upgrading — v0.78.0+ refuses a config with an unknown key. Exits non-zero when the file would be refused. Purely client-side; env is not applied
+Check a daemon config file (`boatramp.cfg`, or the file named by the global `--config`) OFFLINE against THIS binary's schema: every unknown key (with its section and a did-you-mean), plus any other parse or validation error. Run the NEW binary's check against your config before upgrading — v0.78+ refuses a config with an unknown key. Exits non-zero when the file would be refused. Purely client-side; env is not applied
 
 **Usage:** `boatramp config check [OPTIONS]`
 

@@ -7,54 +7,13 @@ versions.
 
 ## [Unreleased]
 
-### Fixed
+## [0.78.1] — 2026-12-23
 
-- **A project could not re-provision its own managed database after dropping it (0.78.0).** The
-  0.78.0 ownership guard refuses a first provision that meets existing roles, and two paths left
-  the project's OWN roles behind with no credential:
-  - **A hard drop** (`db drop database`, or a project/site delete with
-    `deprovision_grace_secs = 0`) dropped the database and the login role but not the `_owner`
-    role, then deleted the credentials. It now drops both roles, and deletes the credentials only
-    once both are gone; a role another of the tenant's databases still depends on is kept, with
-    its credentials.
-  - **A soft drop while the project lives** (a dropped declaration or site, or another binding of
-    the tenant on the same server) moves the credentials into a leftover record bound to the
-    project's incarnation and leaves the roles. The next provision of that tenant by the SAME
-    incarnation now takes the credentials back from its own record and continues; the dropped
-    data stays recoverable aside, and the record keeps only the aside database (so its reap never
-    drops a role the live tenant uses). Any other project — including one re-created under the
-    name — is still refused.
-- **A `project sync` landing on a populated database at the project's derived name.** The
-  fresh-destination reconcile soft-deprovisioned the occupant regardless of who owned it, moving
-  the project's own credentials out (so the restore's re-provision then refused its own roles) —
-  and, for an occupant the project does NOT own, renaming it aside and recording it against the
-  project. It now moves the occupant aside (recoverable, the same record the atomic swap leaves)
-  only when it is provably the project's own tenant (its credential's ownership marker names the
-  current incarnation), keeping the roles and credentials with the restored tenant; any other
-  occupant is refused and left untouched.
-- **Managed-database leftover records are authenticated.** A `managed-sql-orphan/…` record (it
-  holds a tenant's sealed credentials and names the databases the reaper drops as the superuser)
-  is MAC'd under its own key derived from the ownership-marker master. A record without a valid
-  MAC is never reclaimed, recovered or reaped automatically (the reaper holds it and raises the
-  `managed-sql-leftover-unverified` alert); `boatramp db leftovers ls` marks it unverifiable, and
-  an operator can still reap or forget it.
-- **The fresh-destination reconcile also checks the database's owner:** with the tenant's
-  credential held, an occupant not owned by the tenant's owner role is refused, never moved aside.
-- **CI:** the project export/import + managed-database live suite (with the construens self-heal
-  and cross-node gates) now runs on every merge, in a NixOS VM, not only nightly and in the
-  release preflight; the multi-binary preflight run no longer stops at the first failing binary.
-  The managed-database ROOT gates (cross-tenant isolation with the adoption / incarnation / stale
-  guards, the `rls_session` guard on Postgres and MySQL, Single-mode volume isolation and
-  reconcile stability), the docker compute backend gates, the sync blob-robustness gate and the
-  admin / session capability gates moved from the manually disabled capability workflow to the
-  merge gate (NixOS VM and crane checks; one definition each).
-
-## [0.78.0] — 2026-12-22
-
-A minor release: it closes several cross-project security gaps, tightens what the API and config
-accept, and changes some public library-crate APIs. No store migration is needed. Read
+The first published 0.78 release (0.78.0 was tagged but not released). A minor release: it
+closes several cross-project security gaps, tightens what the API and config accept, and changes
+some public library-crate APIs. No store migration is needed. Read
 **Breaking changes (behaviour)** and the
-[0.77.x → 0.78.0 upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-077x--0780) before
+[0.77.x → 0.78.x upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-077x--078x) before
 you roll, and run the 0.78 binary's `boatramp config check --config <path>` against every node's
 config first.
 
@@ -112,6 +71,23 @@ back.
     System·Admin, audited).
   - **0.77 tombstones** bind to the current project only with a marker proof, or with a creation
     time clearly before the delete (one-hour margin); never by a close or skewed clock.
+  - **Leftover records are authenticated:** each `managed-sql-orphan/…` record (it holds sealed
+    credentials and names the databases the reaper drops as the superuser) is MAC'd under its own
+    key derived from the marker master. A record without a valid MAC is never reclaimed,
+    recovered or reaped automatically: the reaper holds it and raises the
+    `managed-sql-leftover-unverified` alert, `boatramp db leftovers ls` marks it unverifiable, and
+    an operator can still reap or forget it.
+  - **The project's own drops stay its own:** a hard drop takes both derived roles with the
+    database and deletes the credentials only once both are gone (a role another of the tenant's
+    databases still uses is kept, with its credentials). After a soft drop while the project lives
+    (a dropped declaration or site), the next provision of that tenant by the SAME incarnation
+    takes its credentials back from its own authenticated leftover record; the dropped data stays
+    recoverable aside. Any other project, including one re-created under the name, is refused.
+  - **`project sync` onto an occupied name:** a populated database at the derived name is moved
+    aside (a recoverable grace tombstone) only when it is provably the project's own — its
+    credential's marker names the current incarnation AND the database is owned by the tenant's
+    owner role. Any other occupant is refused and left untouched, never replaced or recorded
+    against the project.
   - **Operator advisory:** after upgrading, run `boatramp db leftovers ls` (or
     `boatramp project doctor`) and audit your shared servers for orphaned databases. See
     [Managed databases: ownership is bound to the project](docs/src/how-to/upgrade-boatramp.md#managed-databases-ownership-is-bound-to-the-project-not-its-name),
@@ -509,7 +485,8 @@ compiling with `..Default::default()`.
   add or withdraw operator acknowledgements of undecodable records
   (`/api/compute/maintenance/undecodable-acks`).
 - **Node-health alerts** `undecodable_records` (per source: compute reconcile, volume reaper, blob
-  prune, managed-database leftovers) and `compute_env_collision`.
+  prune, managed-database leftovers), `managed-sql-leftover-unverified` and
+  `compute_env_collision`.
 - **`boatramp config check`**: checks a `boatramp.cfg` offline against this binary's schema, lists
   every unknown key (with its section and a did-you-mean) plus any other parse or validation
   error, and exits non-zero when the file would be refused.
@@ -598,6 +575,18 @@ compiling with `..Default::default()`.
   - A failed pool job dumps host health so infrastructure faults can be diagnosed.
   - The cluster raft suite uses per-job cargo directories under `$RUNNER_TEMP`.
   - Every third-party action on the release path is pinned to a full commit SHA.
+  - The merge gate now runs the project export/import + managed-database live suite (with the
+    construens self-heal and cross-node gates), the managed-database root gates (cross-tenant
+    isolation with the adoption / incarnation / stale guards, `rls_session` on Postgres and MySQL,
+    Single-mode volume isolation and reconcile), the docker compute backend gates, the sync
+    blob-robustness gate and the admin / session capability gates — NixOS VM and crane checks,
+    one definition each — instead of only nightly, the release preflight or the disabled
+    capability workflow. The multi-binary preflight run no longer stops at the first failing
+    binary.
+
+## [0.78.0] — 2026-12-22
+
+0.78.0 — tagged but not released (the release preflight failed; its contents ship in 0.78.1).
 
 ## [0.77.3] — 2026-12-03
 
