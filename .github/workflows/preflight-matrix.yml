@@ -33,6 +33,21 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  # The static publish-order gate (no network): `crate_order` lists exactly the publishable workspace
+  # crates, each after its normal/build workspace dependencies — what `just publish` relies on.
+  crate-order:
+    name: crate order (publish)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: crate_order is complete and dependency-ordered
+        run: |
+          set -euo pipefail
+          node --test scripts/check-crate-order.test.mjs
+          node scripts/check-crate-order.mjs
+
   test:
     name: test (all features)
     runs-on: ubuntu-latest

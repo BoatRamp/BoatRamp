@@ -331,6 +331,8 @@ bump-version version:
 
 # The workspace crates in dependency (publish) order — leaf crates first, so each
 # crate's internal deps are already on crates.io by the time it publishes.
+# Hand-maintained, but GATED: `node scripts/check-crate-order.mjs` (merge CI + release preflight)
+# fails on a missing / extra / misordered crate. Run it locally: `just check-crate-order`.
 crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-sdk-build boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
 
 # Stage the canonical host WIT into the SDK packages (PLAN-first-party-ergonomic-sdk D2): the SDK's
@@ -382,6 +384,11 @@ registry-preflight:
     npm ci --prefix scripts/release-guard --no-audit --no-fund --silent
     node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
+
+# The static publish-order gate (no network): `crate_order` is complete and dependency-ordered.
+check-crate-order:
+    node --test scripts/check-crate-order.test.mjs
+    node scripts/check-crate-order.mjs
 
 publish-dry: sdk-stage-wit
     #!/usr/bin/env bash

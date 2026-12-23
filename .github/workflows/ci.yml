@@ -129,6 +129,17 @@ jobs:
             exit 1
           fi
 
+      # The static publish-order gate (no network, no build): the justfile `crate_order` lists
+      # exactly the publishable workspace crates (`publish` not false), each after every normal /
+      # build workspace dependency (dev-deps ignored, as `cargo publish` strips them) — so a new
+      # crate or a new internal dependency can't break `just publish` halfway through a release.
+      # (`just publish-dry` stays the manual, network-backed packaging check.)
+      - name: crate_order is complete and dependency-ordered
+        run: |
+          set -euo pipefail
+          node --test scripts/check-crate-order.test.mjs
+          node scripts/check-crate-order.mjs
+
       # Every `#[ignore]` (a capability-gated live seam that runs nowhere automated on
       # a stock runner) MUST carry a `= "reason"` explaining its gate, so the coverage it
       # represents stays auditable and an ignore is never an unexplained silent skip. A
