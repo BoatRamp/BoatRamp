@@ -2480,24 +2480,12 @@
                   echo "compute firewall nft ruleset realized + validated" > $out
                 '';
 
-            nixos-service = pkgs.testers.runNixOSTest {
+            # Through `mkBoatrampVmTest` like every VM gate (stress-tolerant guest, heartbeat,
+            # qemu-exit postmortem). Its defaults ARE this check's node: the service module,
+            # `enable`d, the flake-built binary, and the minimal `127.0.0.1:8080` config.
+            nixos-service = vmtest.mkBoatrampVmTest {
               name = "boatramp-service";
-              nodes.machine =
-                { pkgs, ... }:
-                {
-                  imports = [ inputs.self.nixosModules.default ];
-                  # `runNixOSTest` threads the host `pkgs` into the node read-only,
-                  # which already pins `nixpkgs.overlays` — so re-setting it here
-                  # collides. Point the service straight at the flake's built binary
-                  # instead of pulling it in through the overlay.
-                  services.boatramp = {
-                    enable = true;
-                    package = self'.packages.default;
-                    configFile = pkgs.writeText "boatramp.cfg" ''
-                      (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"))
-                    '';
-                  };
-                };
+              kind = "gate";
               # The hardened unit must reach `active` and bind its port under the
               # full ProtectSystem/Restrict* sandbox — that's the whole point.
               testScript = ''
@@ -3846,32 +3834,35 @@
                   rulesetCmd = if nftables then "${pkgs.nftables}/bin/nft list ruleset" else "iptables -S";
                   suffix = (if nftables then "nftables" else "iptables") + (if compute then "" else "-nocompute");
                 in
-                pkgs.testers.runNixOSTest {
+                # Through `mkBoatrampVmTest` like every VM gate (stress-tolerant guest, heartbeat,
+                # qemu-exit postmortem); `services` overrides its service defaults (stub package,
+                # `compute`, the shim URL) and `peer` rides in as an extra node.
+                vmtest.mkBoatrampVmTest {
                   name = "boatramp-compute-net-turnkey-${suffix}";
-                  nodes = {
-                    machine =
-                      { pkgs, ... }:
-                      {
-                        imports = [ inputs.self.nixosModules.default ];
-                        networking.nftables.enable = nftables;
-                        services.boatramp = {
-                          enable = true;
-                          inherit compute;
-                          # Single source: the shim URL both configures the server (env) and
-                          # auto-derives the firewall port opened on the boatramp bridges —
-                          # and (v0.69.1) does so independently of `compute`.
-                          computeShimUrls.kv = "http://10.77.0.1:${toString cntPort}";
-                          # Stub binary — this gate is about the firewall, not the process.
-                          package = pkgs.writeShellScriptBin "boatramp" "exec ${pkgs.coreutils}/bin/sleep infinity";
-                          configFile = pkgs.writeText "boatramp.cfg" ''
-                            (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"))
-                          '';
-                        };
-                        environment.systemPackages = [
-                          pkgs.iproute2
-                          pkgs.curl
-                        ];
+                  kind = "gate";
+                  services =
+                    { pkgs, ... }:
+                    {
+                      networking.nftables.enable = nftables;
+                      services.boatramp = {
+                        enable = true;
+                        inherit compute;
+                        # Single source: the shim URL both configures the server (env) and
+                        # auto-derives the firewall port opened on the boatramp bridges —
+                        # and (v0.69.1) does so independently of `compute`.
+                        computeShimUrls.kv = "http://10.77.0.1:${toString cntPort}";
+                        # Stub binary — this gate is about the firewall, not the process.
+                        package = pkgs.writeShellScriptBin "boatramp" "exec ${pkgs.coreutils}/bin/sleep infinity";
+                        configFile = pkgs.writeText "boatramp.cfg" ''
+                          (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"))
+                        '';
                       };
+                      environment.systemPackages = [
+                        pkgs.iproute2
+                        pkgs.curl
+                      ];
+                    };
+                  extraNodes = {
                     peer =
                       { pkgs, ... }:
                       {
